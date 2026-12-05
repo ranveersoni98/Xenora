@@ -1869,11 +1869,12 @@ fills the gap with zero bytes. A text-mode seek to any offset is allowed,
 where Microsoft guarantees only offsets `ftell` returned. Positions of the
 standard streams are not modelled and stop the guest. `remove` deletes a
 file: `ENOENT` when it is missing or the name is rejected, `EACCES` for a
-directory. `rename` moves a file's bytes to a new name: `ENOENT` when the old
-name holds nothing, `EACCES` when the new name exists or its directory does
-not, `EINVAL` for a null or rejected name; renaming a directory is not
-modelled and stops the guest. Neither is stopped by an open stream, whose
-later operations fail with `EBADF`. `fseek`, `ftell` and `rewind` remain
+directory or a file a kernel handle holds. `rename` moves a file's bytes to a
+new name: `ENOENT` when the old name holds nothing, `EACCES` when a kernel
+handle holds the old name or the new name exists or its directory does not,
+`EINVAL` for a null or rejected name; renaming a directory is not modelled and
+stops the guest. Neither is stopped by an open stream, whose later operations
+fail with `EBADF`. `fseek`, `ftell` and `rewind` remain
 unprovided here; #312 holds them. `remove` is `implemented`, the other five
 `partial`.
 
@@ -2182,6 +2183,14 @@ directory names, ASCII case folding, synchronous I/O, per-open file positions, a
 read/write sharing. SetFilePointerEx supports seeking from the beginning,
 current position, and end. SetEndOfFile truncates or zero-extends writable
 files at the current position. Seeks alone do not change file length.
+SetFilePointer without a high pointer takes a signed 32-bit distance and fails
+with `ERROR_INVALID_PARAMETER` when the new position does not fit in 32 bits.
+A directory handle, the `NUL` device and a link opened as itself have no
+content: size queries and end-relative seeks answer zero, SetEndOfFile refuses
+them and a link refuses transfers. A handle whose file a temporary C runtime
+stream or descriptor removed fails content operations with
+`ERROR_FILE_NOT_FOUND`. These refusal codes are Xenora's choices, not compared
+with Windows.
 Paths cannot access host files. The drive supports
 256 files and 16 MiB of data, with a 1 MiB limit per transfer.
 CreateDirectoryW and RemoveDirectoryW manage up to 256 directories. Parents

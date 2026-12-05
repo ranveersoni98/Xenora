@@ -1481,10 +1481,11 @@ pub(super) fn read_write_file_typed(
     if file.access & required == 0 {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
-    if file.directory {
+    if file.directory || file.reparse {
         // A directory handle supports no transfer, exactly as on
         // Windows: the open exists to prove the entry and to close
-        // again, never to read or write through.
+        // again, never to read or write through. A link opened as itself
+        // has no content either; refusing it alike is Xenora's choice.
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     let overlapped_transfer = if overlapped == 0 {
@@ -1539,7 +1540,10 @@ pub(super) fn read_write_file_typed(
         return Ok(1);
     }
     let used = if writing { files_used_bytes(files) } else { 0 };
-    let data = files.get(&file.path).expect("open file exists");
+    let Some(data) = files.get(&file.path) else {
+        // A temporary C runtime stream or descriptor removed the file.
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    };
     let mut file_data = data.lock().expect("synthetic file");
     let position = overlapped_transfer.as_ref().map_or_else(
         || file.position.load(Ordering::Relaxed),
@@ -2527,6 +2531,13 @@ impl super::ObjectState {
         true
     }
 
+    /// Whether a kernel file handle holds the name.
+    pub(super) fn drive_is_held(&self, path: &str) -> bool {
+        self.handles
+            .values()
+            .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
+    }
+
     /// Delete a file. False when it does not exist. Streams that have it
     /// open keep their path, so their operations fail afterwards. Deleting
     /// one hard link of several only drops that name, exactly as the file
@@ -2832,6 +2843,20 @@ pub(super) fn set_handle_information_typed(
     }
 }
 
+/// The length of what an open handle names. A directory, the `NUL` device and a
+/// link opened as itself have no content. A handle whose file a temporary C
+/// runtime stream or descriptor removed is refused.
+fn open_length(
+    files: &BTreeMap<String, Arc<Mutex<SparsePageStorage>>>,
+    file: &OpenFile,
+) -> Result<u64, u32> {
+    if file.directory || file.reparse || is_nul_path(&file.path) {
+        return Ok(0);
+    }
+    let data = files.get(&file.path).ok_or(FILE_NOT_FOUND)?;
+    Ok(data.lock().expect("synthetic file").len())
+}
+
 pub(super) fn get_file_size_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -2843,11 +2868,10 @@ pub(super) fn get_file_size_typed(
     let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0xFFFF_FFFF);
     };
-    let length = objects
-        .files
-        .get(&file.path)
-        .map(|data| data.lock().expect("synthetic file").len())
-        .unwrap_or_default();
+    let length = match open_length(&objects.files, file) {
+        Ok(length) => length,
+        Err(error) => return state.fail(teb, error, 0xFFFF_FFFF),
+    };
     if high_out != 0 {
         if memory.check_write(high_out, 4).is_err() {
             return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
@@ -2870,13 +2894,10 @@ pub(super) fn get_file_size_ex_typed(
     let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
-    let bytes = objects
-        .files
-        .get(&file.path)
-        .expect("open file exists")
-        .lock()
-        .expect("synthetic file")
-        .len();
+    let bytes = match open_length(&objects.files, file) {
+        Ok(length) => length,
+        Err(error) => return state.fail(teb, error, 0),
+    };
     if output == 0 || memory.write_u64(output, bytes).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
@@ -3384,23 +3405,23 @@ pub(super) fn set_file_pointer_typed(
     let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, u32::MAX as u64);
     };
+    // Without a high pointer the distance is a signed 32-bit value. With one,
+    // the two halves form a signed 64-bit value.
     let low = low as u32;
-    let high_in = if high_ptr == 0 {
-        0i32
+    let distance = if high_ptr == 0 {
+        i64::from(low as i32)
     } else {
-        memory.read_u32(high_ptr).unwrap_or(0) as i32
+        let high = memory.read_u32(high_ptr).unwrap_or(0) as i32;
+        (i64::from(high) << 32) | i64::from(low)
     };
-    let distance = ((high_in as i64) << 32) | (low as i64 & 0xFFFF_FFFF);
     let position = file.position.load(Ordering::Relaxed) as i64;
-    let length = objects
-        .files
-        .get(&file.path)
-        .map(|data| data.lock().expect("synthetic file").len() as i64)
-        .unwrap_or(0);
     let base = match method as u32 {
         0 => 0,
         1 => position,
-        2 => length,
+        2 => match open_length(&objects.files, file) {
+            Ok(length) => length as i64,
+            Err(error) => return state.fail(teb, error, u32::MAX as u64),
+        },
         _ => return state.fail(teb, ERROR_INVALID_PARAMETER, u32::MAX as u64),
     };
     let Some(new_position) = base.checked_add(distance) else {
@@ -3409,11 +3430,22 @@ pub(super) fn set_file_pointer_typed(
     if new_position < 0 {
         return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
     }
+    // Without a high pointer the new position has to fit in 32 bits. The
+    // documentation names no error code; this one is Xenora's choice.
+    if high_ptr == 0 && new_position > i64::from(u32::MAX) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, u32::MAX as u64);
+    }
     file.position.store(new_position as u64, Ordering::Relaxed);
     if high_ptr != 0 {
         let _ = memory.write_u32(high_ptr, (new_position >> 32) as u32);
     }
-    Ok(new_position as u64 & 0xFFFF_FFFF)
+    let low = new_position as u64 & 0xFFFF_FFFF;
+    // A low half can equal `INVALID_SET_FILE_POINTER`; the caller tells such a
+    // success from a failure by the last error.
+    if low == u64::from(u32::MAX) {
+        return state.fail(teb, 0, low);
+    }
+    Ok(low)
 }
 
 // Keep the documented ABI arguments explicit in the typed service bridge.
@@ -3501,11 +3533,21 @@ pub(super) fn set_end_of_file_typed(
     if file.access & WRITE == 0 {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
+    // There is no end of file to set without content. Both codes are Xenora's
+    // choice.
+    if file.directory || file.reparse {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if is_nul_path(&file.path) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
     let position = file.position.load(Ordering::Relaxed);
     if position > MAX_LOGICAL_FILE_SIZE {
         return state.fail(teb, DISK_FULL, 0);
     }
-    let data = files.get(&file.path).expect("open file exists");
+    let Some(data) = files.get(&file.path) else {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    };
     data.lock().expect("synthetic file").set_len(position);
     let canonical = hardlinks
         .get(&file.path)
@@ -3535,14 +3577,10 @@ pub(super) fn set_file_pointer_ex_typed(
     let origin = match method as u32 {
         0 => None,
         1 => Some(file.position.load(Ordering::Relaxed)),
-        2 => Some(
-            files
-                .get(&file.path)
-                .expect("open file exists")
-                .lock()
-                .expect("synthetic file")
-                .len(),
-        ),
+        2 => match open_length(files, file) {
+            Ok(length) => Some(length),
+            Err(error) => return state.fail(teb, error, 0),
+        },
         _ => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
     };
     let position = match origin {

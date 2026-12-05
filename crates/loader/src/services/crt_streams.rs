@@ -1074,19 +1074,19 @@ impl StandardStreams {
         Ok(base + FILE_BYTES * u64::from(index))
     }
 
-    /// Addresses of the live buffer fields for one of our standard streams.
-    /// File streams returned by fopen are not represented by this layout:
-    /// their zeroed legacy `_iobuf` keeps `_cnt` at zero, so the CRT macros
-    /// reach `_filbuf`/`_flsbuf` for every byte instead of a buffer.
+    /// PHOENIX CI: layout-aware stream fields.
+    /// Return addresses, not values, in the UCRT accessor's base/ptr/count
+    /// order. Opened streams retain the legacy unbuffered iobuf representation.
     pub(super) fn standard_buffer_fields(&self, file: u64) -> Result<[u64; 3], ExitReason> {
-        let Some(base) = self.files else {
-            return Err(RUNTIME_LIMIT);
-        };
-        let offset = file.wrapping_sub(base);
-        if ![0, FILE_BYTES, FILE_BYTES * 2].contains(&offset) {
-            return Err(RUNTIME_LIMIT);
+        if let Some(base) = self.files {
+            if [0, FILE_BYTES, FILE_BYTES * 2].contains(&file.wrapping_sub(base)) {
+                return Ok([file + 8, file, file + 16]);
+            }
         }
-        Ok([file + 8, file, file + 16])
+        if self.opened.contains(file) || self.legacy_stream(file).is_some() {
+            return Ok([file + 16, file, file + 8]);
+        }
+        Err(RUNTIME_LIMIT)
     }
 
     /// `__iob_func`: the legacy CRT's array of three 48-byte `_iobuf`
@@ -4080,6 +4080,44 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+    }
+
+
+    #[test]
+    fn phoenix_ci_buffer_fields_follow_live_stream_layout_and_lifetime() {
+        let (mut streams, mut memory, mut drive) = fixture();
+        // Opened streams work even before any standard UCRT stream exists.
+        let file = streams.opened.open(&mut memory, &mut drive, b"ci", b"w+", false).unwrap();
+        let fields = streams.standard_buffer_fields(file).unwrap();
+        assert_eq!(fields, [file + 16, file, file + 8]);
+        assert_eq!(memory.read_u64(fields[0]).unwrap(), 0);
+        assert_eq!(memory.read_u64(fields[1]).unwrap(), 0);
+        assert_eq!(memory.read_u32(fields[2]).unwrap(), 0);
+        memory.write_u32(fields[2], 0xffff_ffff).unwrap();
+        assert_eq!(memory.read_u32(file + 8).unwrap(), 0xffff_ffff);
+        memory.write_u32(fields[2], 0).unwrap();
+        assert!(streams.standard_buffer_fields(file + 1).is_err());
+        assert!(streams.opened.close(&mut memory, &mut drive, file));
+        assert!(streams.standard_buffer_fields(file).is_err());
+        let temp = streams.opened.open_temporary(&mut memory, &mut drive).unwrap();
+        let fields = streams.standard_buffer_fields(temp).unwrap();
+        assert_eq!(fields, [temp + 16, temp, temp + 8]);
+        assert_eq!(memory.read_u64(fields[0]).unwrap(), 0);
+        assert_eq!(memory.read_u32(fields[2]).unwrap(), 0);
+        assert!(streams.opened.close(&mut memory, &mut drive, temp));
+        let fd = streams.opened.open_descriptor(&mut drive, b"ci", 1, false).unwrap();
+        let fdfile = streams.opened.fdopen_stream(&mut memory, &drive, fd, false).unwrap();
+        assert_eq!(streams.standard_buffer_fields(fdfile).unwrap(), [fdfile+16,fdfile,fdfile+8]);
+        assert_eq!(memory.read_u64(fdfile+16).unwrap(), 0);
+        assert!(streams.opened.close(&mut memory, &mut drive, fdfile));
+        let legacy = streams.materialize_legacy_files(&mut memory).unwrap();
+        for n in 0..3 {
+            let at = legacy + n * LEGACY_FILE_BYTES;
+            assert_eq!(streams.standard_buffer_fields(at).unwrap(), [at+16,at,at+8]);
+            let std = streams.file(&mut memory, n as u32).unwrap();
+            assert_eq!(streams.standard_buffer_fields(std).unwrap(), [std+8,std,std+16]);
+        }
+        assert!(streams.standard_buffer_fields(0x1234).is_err());
     }
 
     fn fixture() -> (StandardStreams, GuestMemory, ObjectState) {

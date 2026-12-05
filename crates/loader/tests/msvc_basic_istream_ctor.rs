@@ -204,3 +204,47 @@ fn basic_istream_services_keep_windows_x64_register_and_memory_invariants() {
     guest.memory.write_u64(object + 32, 1).unwrap();
     assert_eq!(guest.fails(DTOR, &[object]), LIMIT);
 }
+
+// PHOENIX C: inherited narrow istream regression.
+#[test]
+fn phoenix_c_inherited_istream_uses_caller_vbtable() {
+    const IOS_DTOR: &str = "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ";
+    const EXTRA: &[(&str, &str)] = &[
+        (MSVCP, CTOR), (MSVCP, IOS_DTOR), (KERNEL32, "GetProcessHeap"),
+        (KERNEL32, "HeapSize"),
+    ];
+    let mut guest = Guest::new(EXTRA, &[]);
+    let object = SCRATCH;
+    let table = SCRATCH + 0x300;
+    let buffer = object + 0x10;
+    let heap = guest.call("GetProcessHeap", &[]);
+    for displacement in [0x88u64, 0xb0] {
+        for offset in (0..0x200u64).step_by(8) {
+            guest.memory.write_u64(object + offset, 0xA5A5_0000_0000_0000 | offset).unwrap();
+        }
+        guest.memory.write_u64(table, displacement << 32).unwrap();
+        guest.memory.write_u64(object, table).unwrap();
+        let ios = object + displacement;
+        let original_buffer = guest.u64_at(buffer);
+        let original_vptr = guest.u64_at(ios);
+        let old_slot = guest.u64_at(object + 0x60);
+        assert_eq!(guest.call(CTOR, &[object, buffer, 0, 0]), object);
+        assert_eq!(guest.u64_at(object), table);
+        assert_eq!(guest.u64_at(object + 8), 0);
+        assert_eq!(guest.u64_at(buffer), original_buffer);
+        assert_eq!(guest.u64_at(object + 0x60), old_slot);
+        assert_eq!(guest.u64_at(ios), original_vptr);
+        assert_eq!(guest.u32_at(ios + 16), 0);
+        assert_eq!(guest.u64_at(ios + 72), buffer);
+        let locale = guest.u64_at(ios + 64);
+        assert_ne!(locale, 0);
+        assert_ne!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
+        assert_eq!(guest.call(IOS_DTOR, &[ios]), 0);
+        assert_eq!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
+    }
+    // A malformed displacement must not touch gcount or the buffer.
+    guest.memory.write_u64(table, 8u64 << 32).unwrap();
+    guest.memory.write_u64(object + 8, 0x1234).unwrap();
+    assert_eq!(guest.fails(CTOR, &[object, buffer, 0, 0]), LIMIT);
+    assert_eq!(guest.u64_at(object + 8), 0x1234);
+}

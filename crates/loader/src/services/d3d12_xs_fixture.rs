@@ -357,6 +357,9 @@ fn register_inner(
         ServiceStatus::Partial,
         move |a, _, m| {
             // Public argument order: adapter, parameters, RIID, ppDevice.
+            if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+                eprintln!("[phoenix-cxv] D3D12XboxCreateDevice adapter={:#x} params={:#x} iid={:#x} out={:#x}", a.rcx, a.rdx, a.r8, a.r9);
+            }
             if a.r9 == 0 || a.r8 == 0 || a.rdx == 0 {
                 return Ok(POINTER);
             }
@@ -392,7 +395,11 @@ fn register_inner(
                 }
                 let mut iid = [0; 16];
                 m.read_bytes(a.r8, &mut iid).map_err(fault)?;
-                return super::d3d12_device::create_xbox_device_object(&h, objs, m, &iid, a.r9);
+                let result = super::d3d12_device::create_xbox_device_object(&h, objs, m, &iid, a.r9);
+                if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+                    eprintln!("[phoenix-cxv] D3D12XboxCreateDevice version={tag_or_version:#x} iid={iid:02x?} result={result:?} out={:?}", m.read_u64(a.r9));
+                }
+                return result;
             }
             if !readable(m, a.rdx, 8) {
                 return Ok(INVALID);

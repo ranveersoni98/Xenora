@@ -10,7 +10,7 @@ __declspec(dllimport) void ExitProcess(u32);
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) u64 HeapSize(void* heap, u32 flags, const void* address);
 
-__declspec(dllimport) Iostream* raw_construct(Iostream* object, Streambuf* buffer)
+__declspec(dllimport) Iostream* raw_construct(Iostream* object, Streambuf* buffer, int most_derived)
     __asm("??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z");
 __declspec(dllimport) void raw_destroy(Iostream* object)
     __asm("??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ");
@@ -81,7 +81,7 @@ static void normal_case() {
     alignas(8) u8 buffer[64] = {};
 
     fill_storage(object);
-    Iostream* result = raw_construct(object, reinterpret_cast<Streambuf*>(buffer));
+    Iostream* result = raw_construct(object, reinterpret_cast<Streambuf*>(buffer), 1);
     if (result != object) {
         ExitProcess(5);
     }
@@ -92,7 +92,7 @@ static void normal_case() {
     check_locale_freed(first_locale);
 
     fill_storage(object);
-    result = raw_construct(object, nullptr);
+    result = raw_construct(object, nullptr, 1);
     if (result != object) {
         ExitProcess(6);
     }
@@ -104,7 +104,7 @@ static void normal_case() {
 
     // A second construction in the same storage must not depend on prior state.
     fill_storage(object);
-    result = raw_construct(object, reinterpret_cast<Streambuf*>(buffer));
+    result = raw_construct(object, reinterpret_cast<Streambuf*>(buffer), 1);
     if (result != object) {
         ExitProcess(7);
     }
@@ -116,7 +116,7 @@ static void normal_case() {
 
 extern "C" void entry() {
 #if defined(XENORA_FAULT_CONSTRUCT)
-    raw_construct(reinterpret_cast<Iostream*>(~u64(0)), nullptr);
+    raw_construct(reinterpret_cast<Iostream*>(~u64(0)), nullptr, 1);
     ExitProcess(9);
 #elif defined(XENORA_FAULT_DESTROY)
     raw_destroy(reinterpret_cast<Iostream*>(~u64(0)));
@@ -125,7 +125,7 @@ extern "C" void entry() {
     alignas(8) static u8 storage[sizeof(Mirror) + 64];
     auto* object = reinterpret_cast<Iostream*>(storage);
     fill_storage(object);
-    raw_construct(object, nullptr);
+    raw_construct(object, nullptr, 1);
     view(object)->standard = 1;
     raw_destroy(object);
     ExitProcess(9);
@@ -133,7 +133,7 @@ extern "C" void entry() {
     alignas(8) static u8 storage[sizeof(Mirror) + 64];
     auto* object = reinterpret_cast<Iostream*>(storage);
     fill_storage(object);
-    raw_construct(object, nullptr);
+    raw_construct(object, nullptr, 1);
     view(object)->callbacks = reinterpret_cast<u64>(storage);
     raw_destroy(object);
     ExitProcess(9);

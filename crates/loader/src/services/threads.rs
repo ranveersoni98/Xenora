@@ -360,7 +360,45 @@ pub(crate) struct ThreadTable {
     module_catalog: super::modules::ModuleCatalog,
 }
 
+// PHOENIX_CIX_SCHEDULER: a finite Sleep cannot complete early.
+fn cix_sleep_not_due(wait: Option<&Pending>, now: u64) -> bool {
+    matches!(wait, Some(Pending::Sleep(Some(deadline))) if now < *deadline)
+}
+
 impl ThreadTable {
+    pub(crate) fn cix_defer_sleep(&self, id: u32, now: u64) -> bool {
+        self.threads.get(&id).is_some_and(|thread| {
+            thread.exit.is_none() && cix_sleep_not_due(self.waits.get(&thread.teb), now)
+        })
+    }
+
+    pub(crate) fn cix_trace(&self, now: u64, steps: &BTreeMap<u32, usize>) {
+        for (&id, thread) in &self.threads {
+            let rip = thread.cpu.as_ref().map_or(0, |cpu| cpu.rip);
+            let wait = self.waits.get(&thread.teb);
+            let kind = match wait {
+                None => "none",
+                Some(Pending::Sleep(_)) => "sleep",
+                Some(Pending::Objects(_)) => "objects",
+                Some(Pending::Srw { .. }) => "srw",
+                Some(Pending::Condition(_)) => "condition",
+                Some(Pending::Address(_)) => "address",
+                Some(Pending::TaskQueue { .. }) => "taskqueue",
+                Some(Pending::Threadpool { .. }) => "threadpool",
+            };
+            let deadline = wait.and_then(Pending::deadline);
+            let remaining_ms = deadline.map(|d| d.saturating_sub(now) / TICKS_PER_MILLI);
+            let target = match wait {
+                Some(Pending::Srw { lock, .. }) => *lock,
+                Some(Pending::Condition(sleep)) => sleep.variable,
+                Some(Pending::Address(wait)) => wait.address,
+                _ => 0,
+            };
+            eprintln!("[phoenix-cix-thread] id={id} teb={:#x} rip={rip:#x} state={:?} suspend={} steps={} wait={kind} target={target:#x} deadline={deadline:?} remaining_ms={remaining_ms:?}",
+                thread.teb, thread.run, thread.suspend, steps.get(&id).copied().unwrap_or(0));
+        }
+    }
+
     pub(crate) fn ticket(&mut self) -> u64 {
         self.sequence += 1;
         self.sequence
@@ -1439,5 +1477,49 @@ mod tests {
                 ..
             }
         ));
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_cix_tests {
+    use super::*;
+
+    #[test]
+    fn cix_only_defers_unexpired_finite_sleeps() {
+        let wait = Pending::Sleep(Some(10_000));
+        assert!(cix_sleep_not_due(Some(&wait), 0));
+        assert!(cix_sleep_not_due(Some(&wait), 9_999));
+        assert!(!cix_sleep_not_due(Some(&wait), 10_000));
+        assert!(!cix_sleep_not_due(Some(&wait), 10_001));
+        assert!(!cix_sleep_not_due(None, 0));
+        assert!(!cix_sleep_not_due(Some(&Pending::Sleep(None)), 0));
+        assert!(!cix_sleep_not_due(Some(&Pending::Address(AddressWait {
+            address: 0x1000, deadline: Some(10_000), ticket: 1, woken: false,
+        })), 0));
+    }
+
+    #[test]
+    fn cix_sleep_resumes_at_unchanged_clock_deadline() {
+        let clock = Arc::new(super::super::MockClock::new(0));
+        let state = ServicesState::new(clock.clone());
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        assert_eq!(state.sleep_thread(main.gs_base, 1000), Err(ExitReason::GuestBlocked));
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&id).unwrap().run = RunState::Blocked(1);
+            assert!(table.cix_defer_sleep(id, 0));
+            assert_eq!(table.next_deadline(), Some(1000 * TICKS_PER_MILLI));
+            assert!(!table.cix_defer_sleep(id, 1000 * TICKS_PER_MILLI));
+        }
+        clock.advance(999 * TICKS_PER_MILLI);
+        assert_eq!(state.sleep_thread(main.gs_base, 1000), Err(ExitReason::GuestBlocked));
+        clock.advance(TICKS_PER_MILLI);
+        assert_eq!(state.sleep_thread(main.gs_base, 1000), Ok(0));
+        assert!(!state.threads.lock().unwrap().cix_defer_sleep(id, 1000 * TICKS_PER_MILLI));
+        state.detach_scheduler(&mut memory, None);
     }
 }

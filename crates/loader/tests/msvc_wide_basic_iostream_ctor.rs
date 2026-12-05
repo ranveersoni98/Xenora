@@ -146,7 +146,7 @@ fn wide_basic_iostream_services_keep_windows_x64_register_and_memory_invariants(
     // The constructor zeroes gcount and the shared basic_ios data but leaves
     // the guest-owned vtable, vbtable and vtordisp words untouched.
     fill_object(&mut guest);
-    assert_eq!(guest.call(CTOR, &[object, buffer]), object);
+    assert_eq!(guest.call(CTOR, &[object, buffer, 1]), object);
     for offset in [0, 16, 24, 32] {
         assert_eq!(
             guest.u64_at(object + offset),
@@ -182,8 +182,88 @@ fn wide_basic_iostream_services_keep_windows_x64_register_and_memory_invariants(
 
     // A null stream buffer sets badbit without touching gcount's neighbours.
     fill_object(&mut guest);
-    assert_eq!(guest.call(CTOR, &[object, 0]), object);
+    assert_eq!(guest.call(CTOR, &[object, 0, 1]), object);
     assert_eq!(guest.u32_at(object + 48), 4);
     assert_eq!(guest.u64_at(object + 104), 0);
     assert_eq!(guest.call(DTOR, &[object]), 0);
+}
+
+
+#[test]
+fn phoenix_xciv_wide_iostream_uses_caller_vbtables() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let object = SCRATCH;
+    let buffer = SCRATCH + 0x400;
+    let first = SCRATCH + 0x300;
+    let second = SCRATCH + 0x320;
+    // Exercise two layouts; no title-specific addresses or displacements.
+    for displacement in [0x98u64, 0xc0] {
+        for offset in (0..0x200u64).step_by(8) {
+            guest.memory.write_u64(object + offset, 0xA5A5_0000_0000_0000 | offset).unwrap();
+        }
+        guest.memory.write_u64(first, displacement << 32).unwrap();
+        guest.memory.write_u64(second, (displacement - 16) << 32).unwrap();
+        guest.memory.write_u64(object, first).unwrap();
+        guest.memory.write_u64(object + 16, second).unwrap();
+        let ios = object + displacement;
+        let original_vptr = guest.u64_at(ios);
+        let old_standalone_slot = guest.u64_at(object + 0x68);
+        assert_eq!(guest.call(CTOR, &[object, buffer, 0]), object);
+        assert_eq!(guest.u64_at(object), first);
+        assert_eq!(guest.u64_at(object + 16), second);
+        assert_eq!(guest.u64_at(object + 8), 0);
+        assert_eq!(guest.u64_at(object + 0x68), old_standalone_slot);
+        assert_eq!(guest.u64_at(ios), original_vptr);
+        assert_eq!(guest.u64_at(ios + 72), buffer);
+        assert_eq!(guest.u64_at(ios + 80), 0);
+        assert_eq!(guest.u32_at(ios + 16), 0);
+        assert_eq!(guest.u16_at(ios + 88), 0x20);
+    }
+}
+
+
+#[test]
+fn phoenix_xcix_adjusted_wide_dtor_leaves_virtual_base_for_caller() {
+    // Separate process so environment-selected ABI does not affect existing
+    // standalone fixtures running in parallel. No process-global env mutation.
+    const CHILD: &str = "XENORA_XCIX_DTOR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "phoenix_xcix_adjusted_wide_dtor_leaves_virtual_base_for_caller", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XENORA_MSVC_IOSTREAM_DTOR_ABI", "base")
+            .output().unwrap();
+        assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        return;
+    }
+    const BASE_DTOR: &str = "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ";
+    const DTOR_IMPORTS: &[(&str, &str)] = &[
+        (MSVCP, CTOR), (MSVCP, DTOR), (MSVCP, BASE_DTOR),
+        (KERNEL32, "GetProcessHeap"), (KERNEL32, "HeapSize"),
+    ];
+    let mut guest = Guest::new(DTOR_IMPORTS, &[]);
+    let object = SCRATCH;
+    let first = SCRATCH + 0x300;
+    let second = SCRATCH + 0x320;
+    let buffer = SCRATCH + 0x400;
+    for disp in [0x98u64, 0xc0] {
+        for offset in (0..0x200u64).step_by(8) {
+            guest.memory.write_u64(object+offset, 0xA5A5_0000_0000_0000 | offset).unwrap();
+        }
+        guest.memory.write_u64(first, disp << 32).unwrap();
+        guest.memory.write_u64(second, (disp-16) << 32).unwrap();
+        guest.memory.write_u64(object, first).unwrap();
+        guest.memory.write_u64(object+16, second).unwrap();
+        let ios = object+disp;
+        assert_eq!(guest.call(CTOR, &[object, buffer, 0]), object);
+        let locale = guest.u64_at(ios+64);
+        let heap = guest.call("GetProcessHeap", &[]);
+        let before: Vec<_> = (0..12).map(|i| guest.u64_at(ios+8*i)).collect();
+        assert_eq!(guest.call(DTOR, &[object+32]), 0);
+        let after: Vec<_> = (0..12).map(|i| guest.u64_at(ios+8*i)).collect();
+        assert_eq!(before, after);
+        assert_ne!(guest.call("HeapSize", &[heap,0,locale]), u64::MAX);
+        assert_eq!(guest.call(BASE_DTOR, &[ios]), 0);
+        assert_eq!(guest.call("HeapSize", &[heap,0,locale]), u64::MAX);
+    }
 }

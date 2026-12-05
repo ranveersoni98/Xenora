@@ -3116,7 +3116,7 @@ service msvcp140.dll ??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ(ob
     ref iostream ios lifecycle
     test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
 
-service msvcp140.dll ??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z(object: ptr, buffer: ptr) -> u64
+service msvcp140.dll ??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z(object: ptr, buffer: ptr, most_derived: u64) -> u64
     handler wide_basic_iostream_ctor
     status partial
     fails never of its own: the object arithmetic the contract documents is the whole behavior
@@ -3124,7 +3124,7 @@ service msvcp140.dll ??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEA
     test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
 
 service msvcp140.dll ??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ(object: ptr) -> u64
-    handler basic_iostream_dtor
+    handler wide_basic_iostream_dtor
     status partial
     fails never of its own: the object arithmetic the contract documents is the whole behavior
     ref iostream ios lifecycle
@@ -5736,7 +5736,7 @@ service msvcp140.dll ?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IE
     ref iostream streambuf
     test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
 
-service msvcp140.dll ?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ(result: ptr, object: ptr) -> u64
+service msvcp140.dll ?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ(object: ptr, result: ptr) -> u64
     handler sb_narrow_getloc
     status partial
     fails never of its own: the getloc locale query is the whole documented contract

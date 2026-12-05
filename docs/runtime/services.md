@@ -9,7 +9,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | Services with a declared ABI | 1156 |
 | Data exports (variables, not functions) | 15 |
 | Generated adapters | 1141 |
-| Unique handler implementations | 1065 |
+| Unique handler implementations | 1066 |
 | Implemented | 296 |
 | Partial | 855 |
 | Stub | 5 |
@@ -373,7 +373,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
 | `msvcp140.dll!??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z` | `(object: ptr, buffer: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
 | `msvcp140.dll!??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
-| `msvcp140.dll!??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z` | `(object: ptr, buffer: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z` | `(object: ptr, buffer: ptr, most_derived: u64) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
 | `msvcp140.dll!??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
 | `msvcp140.dll!?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
 | `msvcp140.dll!?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z` | `(object: ptr, buffer: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
@@ -700,7 +700,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z` | `(object: ptr, buffer: ptr, count: u64) -> u64` | partial | never of its own: the wide base answers the object itself is the whole documented contract |
 | `msvcp140.dll!?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z` | `(object: ptr, buffer: ptr, count: u64) -> u64` | partial | never of its own: the wide xsputn compatibility answer is the whole documented contract |
 | `msvcp140.dll!?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide _Pninc internal operation is the whole documented contract |
-| `msvcp140.dll!?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ` | `(result: ptr, object: ptr) -> u64` | partial | never of its own: the getloc locale query is the whole documented contract |
+| `msvcp140.dll!?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ` | `(object: ptr, result: ptr) -> u64` | partial | never of its own: the getloc locale query is the whole documented contract |
 | `msvcp140.dll!?_Incref@facet@locale@std@@UEAAXXZ` | `(facet: ptr) -> u64` | partial | with the memory fault unmapped count storage answers |
 | `msvcp140.dll!?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ` | `(facet: ptr) -> u64` | partial | with the memory fault unmapped count storage answers |
 | `msvcp140.dll!?do_widen@?$ctype@D@std@@MEBADD@Z` | `(facet: ptr, narrow: u64) -> u64` | partial | never: the identity widening always answers |

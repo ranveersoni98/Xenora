@@ -442,8 +442,9 @@ impl FileStreams {
         if self.open.len() >= MAX_OPEN_STREAMS {
             return Err(EMFILE);
         }
+        // PHOENIX CI: all opened FILEs expose the same unbuffered legacy fields.
         let file = memory
-            .map_heap_allocation(PROCESS_HEAP, 8)
+            .map_heap_allocation(PROCESS_HEAP, 48)
             .map_err(|_| ENOMEM)?;
         let path = self.temporary_name(drive);
         if !drive.drive_create(&path) {
@@ -1077,8 +1078,9 @@ impl FileStreams {
         if self.open.len() >= MAX_OPEN_STREAMS {
             return Err(EMFILE);
         }
+        // PHOENIX CI: all opened FILEs expose the same unbuffered legacy fields.
         let file = memory
-            .map_heap_allocation(PROCESS_HEAP, 8)
+            .map_heap_allocation(PROCESS_HEAP, 48)
             .map_err(|_| ENOMEM)?;
         match self.descriptors.remove(&fd) {
             Some(Descriptor::Owned(stream)) => {

@@ -6,6 +6,12 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Phoenix CXXXII: accept validated explicit null shader-resource views without inventing resources, preserve their type through descriptor copies and sparse heaps, and return zero texels for supported Texture2D sampling. Add opt-in SRV rejection diagnostics and bounded null unordered-access views, and unbound null constant-buffer views. An independently compiled Win64 header witness confirms the desktop SRV union at byte 16, UAV union at byte 8, and Texture2D view dimension value 4 for both; the older byte-12 SRV and dimension-3 encoding requires an explicit experimental opt-in. Regenerated authored PE fixtures now exercise the verified desktop layout. Existing desktop resource views retain their prior component-mapping behavior; unsupported null view dimensions and UAV shader execution remain explicit limits. Local regression and native build results are reported separately from external executable verification.
+
+- Phoenix CXXXI: admit the five locally observed extended descriptor heap configurations, including a 1,245,184-descriptor shader heap. COM heaps now have a separate 2,097,152-descriptor ceiling and keep large empty descriptor slots sparse. A zero requested address with an exact nonzero byte span allocates writable guest backing owned by the COM heap; an explicit address still requires a completely writable, nonoverlapping range. In the opt-in extended mode, COM heap-start methods return their eight-byte handles in `RAX`, as exercised by an original PE32+ fixture; the existing desktop fixture ABI remains unchanged. Traces include a rejection reason and effective CPU base. Literal service vectors and the fixture's atomic initialization pass locally through Xenora's guest execution engine; game execution and the proposed Xbox ABI remain unverified.
+
+- Phoenix CXXX: add opt-in tracing for D3D12 descriptor heap creation and an experimental 32-byte descriptor mode. Validated mapped guest ranges can supply CPU descriptor handles; desktop heaps retain their existing handles. COM descriptor heaps now admit up to 1,048,576 slots with checked allocation, including RTV and DSV heaps; root-table parsing retains its separate 64-descriptor bound. This is local synthetic compatibility work, not evidence of game execution or Xbox hardware behavior.
+
 - Phoenix XCIII: report supervisor and worker module configuration
   counts, including empty stores, and verify CLI provisioning handoff.
 

@@ -2672,6 +2672,28 @@ virtual addresses are an explicit reservation and mapping model with bounds,
 overlap, alignment and translation checks; no guest address is cast to a host
 pointer and the model makes no Xbox page-table claim.
 
+The separate `d3d12.dll` COM device path uses vtable slot 14 for
+`CreateDescriptorHeap` and slot 15 for `GetDescriptorHandleIncrementSize`.
+`XENORA_CXXX_HEAP_TRACE=1` logs the creation descriptor, interface ID, output
+pointer, returned object, effective CPU base, HRESULT and rejection reason.
+`XENORA_CXXX_EXTENDED_HEAP=1` opts into
+an experimental 32-byte input layout: four 32-bit words for type, count,
+flags and node mask, followed by a 64-bit requested CPU address and 64-bit
+byte span. A nonzero address must name a writable mapped range aligned to the
+reported 32-byte increment, and the span must equal count times 32. A zero
+address with an exact nonzero span allocates writable guest memory, released
+with the heap. Heap ranges cannot overlap. The descriptor contents remain in Xenora's checked
+host-side slots; the guest address is used as the CPU descriptor handle.
+Shader-visible heaps retain their existing GPU handle encoding. In extended
+mode, the COM heap-start vtable methods return eight-byte CPU and GPU handles
+in `RAX`; desktop mode retains the authored fixture's output-pointer ABI.
+The 32-byte
+layout is a candidate inferred from local traces, not a verified Xbox ABI.
+Without the opt-in switch, desktop calls read only the 16-byte public input.
+COM heaps admit at most 2,097,152 descriptors, with sparse storage for large
+empty heaps; the public `xenora_graphics.dll`
+heap and root-table limits remain 64.
+
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 

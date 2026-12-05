@@ -403,11 +403,11 @@ void entry(void) {
     ib[1] = 1;
     ib[2] = 2;
 
-    u8 srv_desc[24];
+    u8 srv_desc[40];
     zero_bytes(srv_desc, sizeof(srv_desc));
     *(u32 *)(srv_desc + 0) = DXGI_FORMAT_R8G8B8A8_UNORM;
-    *(u32 *)(srv_desc + 4) = 3;
-    *(u32 *)(srv_desc + 16) = 1;
+    *(u32 *)(srv_desc + 4) = 4;
+    *(u32 *)(srv_desc + 20) = 1;
     ((void(*)(void *, void *, const void *, u64))VT(device)[18])(device, tex, srv_desc, srv_cpu);
 
     u8 samp_desc[52];

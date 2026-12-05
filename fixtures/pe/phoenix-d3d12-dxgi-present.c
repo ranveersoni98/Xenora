@@ -490,19 +490,19 @@ void entry(void) {
     *(u32 *)(cbv_desc + 12) = 0;
     ((void(*)(void *, const void *, u64))VT(device)[17])(device, cbv_desc, srv_cpu);
 
-    u8 srv_desc[24];
+    u8 srv_desc[40];
     zero_bytes(srv_desc, sizeof(srv_desc));
     *(u32 *)(srv_desc + 0) = DXGI_FORMAT_R8G8B8A8_UNORM;
-    *(u32 *)(srv_desc + 4) = 3; // TEXTURE2D
-    *(u32 *)(srv_desc + 12) = 0; // MostDetailedMip = 0
-    *(u32 *)(srv_desc + 16) = 1; // MipLevels = 1
+    *(u32 *)(srv_desc + 4) = 4; // TEXTURE2D
+    *(u32 *)(srv_desc + 16) = 0; // MostDetailedMip = 0
+    *(u32 *)(srv_desc + 20) = 1; // MipLevels = 1
     ((void(*)(void *, void *, const void *, u64))VT(device)[18])(
         device, tex, srv_desc, srv_cpu + view_inc);
-    *(u32 *)(srv_desc + 12) = 1; // MostDetailedMip = 1
+    *(u32 *)(srv_desc + 16) = 1; // MostDetailedMip = 1
     ((void(*)(void *, void *, const void *, u64))VT(device)[18])(
         device, tex, srv_desc, srv_cpu + view_inc * 2);
 
-    u8 uav_desc[28];
+    u8 uav_desc[40];
     zero_bytes(uav_desc, sizeof(uav_desc));
     *(u32 *)(uav_desc + 4) = 1;  // BUFFER
     *(u32 *)(uav_desc + 16) = 16;

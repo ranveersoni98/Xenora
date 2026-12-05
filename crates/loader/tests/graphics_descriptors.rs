@@ -319,3 +319,25 @@ fn rewriting_the_srv_slot_after_recording_is_observed_at_execution() {
         .expect("execute");
     assert_eq!(outcome.pixels, [0u8, 255, 0, 255].repeat(4));
 }
+
+#[test]
+fn null_srv_copied_after_recording_reads_zero_without_a_resource() {
+    let mut rig = rig();
+    record(&mut rig).expect("record textured draw");
+    let start = rig
+        .ctx
+        .cpu_descriptor_handle_for_heap_start(rig.srv_heap)
+        .unwrap();
+    rig.ctx
+        .create_null_shader_resource_view(SrvDimension::Texture2D, start.offset(1).unwrap())
+        .unwrap();
+    rig.ctx
+        .copy_descriptors_simple(rig.srv_heap, 0, 1, 1)
+        .unwrap();
+    rig.ctx.close_command_list(rig.list).unwrap();
+    let outcome = rig
+        .ctx
+        .execute_command_list(rig.queue, rig.list, &rig.memory)
+        .unwrap();
+    assert_eq!(outcome.pixels, [0u8, 0, 0, 0].repeat(4));
+}

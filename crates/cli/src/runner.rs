@@ -35,6 +35,10 @@ use xenora_shader::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT};
 mod diagnostics;
 use diagnostics::{Collector, FailurePhase, Reporter, Stage, Termination};
 
+#[path = "runner_package.rs"]
+mod package_drive;
+use package_drive::PackageDriveOptions;
+
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/pe/trusted-runner.exe");
 const SERVICES_FIXTURE: &[u8] = include_bytes!("../../../fixtures/pe/runtime-services.exe");
 const WALL_LIMIT: Duration = Duration::from_secs(15);
@@ -59,12 +63,14 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--parallel-workers <1..=64>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--save-root <directory>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--env <name>=<value>]... [--package-mount <dir> [--overlay-dir <dir>]] [--trace] [--startup-report] [--max-steps <n>] [--parallel-workers <1..=64>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--save-root <directory>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
        --system-fixture admits an independently authored snapshot in the synthetic system location
        --runtime-image admits an identity-checked DLL in that location; existing registry owners cannot be replaced
        --env supplies one variable to the isolated guest environment and may be repeated
+       --package-mount puts a host directory on the guest drive P:, which is never written
+       --overlay-dir names a separate directory, created if missing, that receives the guest's changes to P:; without it P: is read-only
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
        --save-root selects the host directory below which local XGameSave data persists; without it saves use this process's temporary namespace
@@ -116,6 +122,8 @@ struct Options {
     /// Authorized module snapshots admitted to the closed-world store.
     modules: Vec<ProvisionedModuleArg>,
     environment: EnvironmentOptions,
+    /// The host directories behind the guest drive `P:`, if any.
+    package_drive: PackageDriveOptions,
     max_steps: Option<usize>,
     /// Opt-in native workers for guest-thread execution; absent selects the
     /// deterministic cooperative scheduler.
@@ -165,6 +173,7 @@ impl Options {
         let mut package = Vec::new();
         let mut modules = Vec::new();
         let mut environment = EnvironmentOptions::default();
+        let mut package_drive = PackageDriveOptions::default();
         let mut max_steps = None;
         let mut parallel_workers = None;
         let mut digest = None;
@@ -185,6 +194,9 @@ impl Options {
                     path = Some(PathBuf::from(args.next().ok_or("missing --pe path")?));
                 }
                 Some("--env") => environment.push(args.next())?,
+                Some(flag @ (package_drive::MOUNT_FLAG | package_drive::OVERLAY_FLAG)) => {
+                    package_drive.set(flag, args.next())?;
+                }
                 Some("--package") => {
                     let module = args.next().ok_or("missing --package path")?;
                     if module.is_empty() {
@@ -315,6 +327,10 @@ impl Options {
             return Err("--parallel-workers does not yet apply to --package execution".into());
         }
         environment.validate()?;
+        if worker && !program && !package_drive.is_empty() {
+            return Err("--package-mount applies to a hosted program".into());
+        }
+        package_drive.validate()?;
         if (worker && startup_report) || (!worker && report_fd.is_some()) {
             return Err("invalid startup report option for this runner".into());
         }
@@ -334,6 +350,7 @@ impl Options {
             package,
             modules,
             environment,
+            package_drive,
             max_steps,
             parallel_workers,
             wall_seconds,
@@ -414,6 +431,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             || !options.package.is_empty()
             || !options.modules.is_empty()
             || !options.environment.is_empty()
+            || !options.package_drive.is_empty()
             || verify_fixture(&options.path).is_err()
     };
     let (steps, wall) = match options.limits(program) {
@@ -551,6 +569,7 @@ fn launch_worker(
             command.arg(module.flag()).arg(argument);
         }
         options.environment.forward(&mut command);
+        options.package_drive.forward(&mut command);
         command.arg("--").args(&options.arguments);
     }
 
@@ -696,6 +715,7 @@ fn start_deadline(
                 let _ = stdout.flush();
                 let _ = std::io::stderr().write_all(&state.standard_error());
                 eprintln!("{}", deadline_message(wall));
+                package_drive::sync_before_exit(&state);
             } else {
                 reporter.deadline();
             }
@@ -912,6 +932,16 @@ fn run_program(
         .environment
         .install(&state)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    let package_writable = options
+        .package_drive
+        .mount(&state)
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    if options.trace
+        && let Some(writable) = package_writable
+    {
+        let overlay = if writable { "yes" } else { "no" };
+        eprintln!("trace package-drive=P: overlay={overlay}");
+    }
     // The image stays available to the guest itself: a `_spawnve` of the
     // program's own path loads the child from these bytes, not the host disk.
     state.set_spawn_image(name, &bytes);
@@ -1108,6 +1138,15 @@ fn run_program(
     std::io::stderr().write_all(&state.standard_error())?;
     if options.trace && options.graphics_backend.is_some() {
         graphics::trace(&state);
+    }
+    // A change the package drive cannot write out fails the run, whatever the
+    // guest reported.
+    if let Err(error) = state.sync_package_drive() {
+        reporter.failed(FailurePhase::Execution, &error);
+        if let Err(first) = &execution {
+            eprintln!("run failed: {first}");
+        }
+        return Err(error.into());
     }
     let execution = execution?;
     if options.trace {

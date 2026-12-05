@@ -629,6 +629,7 @@ dependencies = [
  "xenora-frame",
  "xenora-gameinput",
  "xenora-metal",
+ "xenora-package-vfs",
  "xenora-profile",
  "xenora-ref",
  "xenora-save",

@@ -20,6 +20,7 @@
 
 use super::GuestObject;
 use super::ObjectState;
+use super::files::overlay_mount::is_package_key;
 use super::files::{DriveEntry, is_nul_path};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
 use std::collections::BTreeMap;
@@ -345,7 +346,7 @@ impl FileStreams {
         // nor a name the drive accepts. Xenora's choice: so is any other mode
         // it does not open and any other name the drive rejects.
         let mode = parse_mode(mode, default_binary).ok_or(EINVAL)?;
-        let path = ObjectState::drive_path(name).ok_or(EINVAL)?;
+        let path = drive.stream_path(name).ok_or(EINVAL)?;
         if self.open.len() >= MAX_OPEN_STREAMS {
             return Err(EMFILE);
         }
@@ -370,6 +371,9 @@ impl FileStreams {
                 DriveEntry::Missing { parent: true } => true,
             }
         };
+        if is_package_key(&path) {
+            admit_package_open(drive, &path, mode.writable, create, mode.truncate)?;
+        }
         // The FILE object is allocated before the drive is touched, so a
         // failed fopen neither creates a file nor destroys the contents of
         // one. The object spans the legacy CRT's 48-byte `_iobuf`, zeroed:
@@ -390,8 +394,9 @@ impl FileStreams {
             memory.release_heap_allocation(PROCESS_HEAP, file);
             return Err(EACCES);
         }
-        if mode.truncate {
-            drive.drive_truncate(&path);
+        if mode.truncate && !drive.drive_truncate(&path) && is_package_key(&path) {
+            memory.release_heap_allocation(PROCESS_HEAP, file);
+            return Err(EACCES);
         }
         self.open.insert(
             file,
@@ -429,6 +434,9 @@ impl FileStreams {
         if stream.temporary {
             drive.drive_remove(&stream.path);
         }
+        // A refusal was already reported by `commit_stream`; the content
+        // stays cached for the host's synchronization to report again.
+        let _ = drive.file_closed(&stream.path);
         if let Some(backing) = &stream.pipe {
             // The stream owned the kernel handle exactly as the descriptor
             // did: closing it is the close of one pipe reference.
@@ -437,6 +445,28 @@ impl FileStreams {
         self.drop_descriptors_of(file);
         memory.release_heap_allocation(PROCESS_HEAP, file);
         true
+    }
+
+    /// Writes the package file a stream names to the overlay before it
+    /// closes, so `fclose` can report a refusal.
+    pub(super) fn commit_stream(&self, drive: &ObjectState, file: u64) -> Result<(), u32> {
+        self.open
+            .get(&file)
+            .map_or(Ok(()), |stream| drive.commit_file(&stream.path))
+    }
+
+    /// The same for the file a descriptor names.
+    pub(super) fn commit_descriptor_file(&self, drive: &ObjectState, fd: u32) -> Result<(), u32> {
+        let Ok(fd) = self.descriptor_terminal(fd) else {
+            return Ok(());
+        };
+        match self.descriptors.get(&fd) {
+            Some(Descriptor::Owned(stream)) => drive.commit_file(&stream.path),
+            Some(Descriptor::Shared(file)) => self.commit_stream(drive, *file),
+            Some(Descriptor::Handle(handle)) => commit_handle(drive, *handle),
+            Some(Descriptor::FileHandle(handle)) => commit_handle(drive, **handle),
+            _ => Ok(()),
+        }
     }
 
     /// A name `tmpnam` and `tmpfile` can use: `tmp` and a decimal counter,
@@ -1061,7 +1091,8 @@ impl FileStreams {
     /// hosted drive is the storage - writes land in it with no cache below
     /// to flush - so a valid file descriptor has nothing to do and answers
     /// success, while anything that is not a file-backed descriptor is the
-    /// caller's error, as the CRT answers `EBADF` for one.
+    /// caller's error, as the CRT answers `EBADF` for one. A package file's
+    /// overlay write is the caller's, through `commit_descriptor_file`.
     pub(super) fn commit_descriptor(&mut self, fd: u32) -> Result<(), u32> {
         self.stream_of_descriptor_mut(fd).map(|_| ())
     }
@@ -1367,7 +1398,7 @@ impl FileStreams {
         flags: u32,
         default_binary: bool,
     ) -> Result<u32, u32> {
-        let path = ObjectState::drive_path(name).ok_or(EINVAL)?;
+        let path = drive.stream_path(name).ok_or(EINVAL)?;
         let (readable, writable) = match flags & 3 {
             0 => (true, false),
             1 => (false, true),
@@ -1420,11 +1451,14 @@ impl FileStreams {
         if !self.has_descriptor_room() {
             return Err(EMFILE);
         }
+        if is_package_key(&path) {
+            admit_package_open(drive, &path, writable, create, truncate)?;
+        }
         if create && !device && !drive.drive_create(&path) {
             return Err(ENOSPC);
         }
-        if truncate && !device {
-            drive.drive_truncate(&path);
+        if truncate && !device && !drive.drive_truncate(&path) && is_package_key(&path) {
+            return Err(EACCES);
         }
         let mut stream = FileStream {
             path,
@@ -1840,8 +1874,11 @@ impl FileStreams {
                     for other in rewire {
                         self.descriptors.insert(other, Descriptor::Alias(heir));
                     }
-                } else if stream.temporary {
-                    drive.drive_remove(&stream.path);
+                } else {
+                    if stream.temporary {
+                        drive.drive_remove(&stream.path);
+                    }
+                    let _ = drive.file_closed(&stream.path);
                 }
                 true
             }
@@ -1851,7 +1888,7 @@ impl FileStreams {
                 if matches!(drive.handles.get(&handle), Some(GuestObject::Pipe { .. })) {
                     let _ = drive.close_pipe_handle(handle);
                 } else {
-                    drive.handles.remove(&handle);
+                    let _ = drive.close_file_handle(handle);
                 }
                 true
             }
@@ -1867,10 +1904,11 @@ impl FileStreams {
             // of it is gone; removing this entry is all this table owns.
             Some(Descriptor::Socket(_)) => true,
             Some(Descriptor::Shared(file)) => {
-                if let Some(stream) = self.open.remove(&file)
-                    && let Some(backing) = &stream.pipe
-                {
-                    let _ = drive.close_pipe_handle(backing.handle);
+                if let Some(stream) = self.open.remove(&file) {
+                    if let Some(backing) = &stream.pipe {
+                        let _ = drive.close_pipe_handle(backing.handle);
+                    }
+                    let _ = drive.file_closed(&stream.path);
                 }
                 memory.release_heap_allocation(PROCESS_HEAP, file);
                 true
@@ -1982,8 +2020,34 @@ const FILE_WRITE: u32 = 0x4000_0000;
 
 fn release_file_handle(drive: &mut ObjectState, handle: Arc<u64>) {
     if let Some(handle) = Arc::into_inner(handle) {
-        drive.handles.remove(&handle);
+        let _ = drive.close_file_handle(handle);
     }
+}
+
+fn commit_handle(drive: &ObjectState, handle: u64) -> Result<(), u32> {
+    match drive.handles.get(&handle) {
+        Some(GuestObject::File(file)) => drive.commit_file(file.path()),
+        _ => Ok(()),
+    }
+}
+
+/// What a C runtime open of a package file is refused for before anything is
+/// allocated: a change on a read-only drive, and content that cannot be
+/// cached.
+fn admit_package_open(
+    drive: &ObjectState,
+    path: &str,
+    writable: bool,
+    create: bool,
+    truncate: bool,
+) -> Result<(), u32> {
+    if (writable || create || truncate) && !drive.package_writable() {
+        return Err(EACCES);
+    }
+    if !create && !truncate && drive.package_storage(path).is_err() {
+        return Err(EACCES);
+    }
+    Ok(())
 }
 
 /// `_read` of a handle descriptor: the pipe drains, the oldest byte first.

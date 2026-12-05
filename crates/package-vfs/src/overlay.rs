@@ -14,6 +14,7 @@
 //! case-insensitively, refuses traversal components, control characters and
 //! symlinks, and keeps every host path inside its own root.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,8 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    MAX_FILE_BYTES, MountInner, PackageMount, PackageVfs, ParsedPath, VfsError, parse_virtual_path,
-    reject_symlink, resolve,
+    DirectoryEntry, EntryMetadata, MAX_DIRECTORY_ENTRIES, MAX_FILE_BYTES, MountInner, PackageMount,
+    PackageVfs, ParsedPath, VfsError, named_root, parse_virtual_path, reject_symlink, resolve,
+    stored_components,
 };
 
 /// Maximum number of content files retained in one overlay tree.
@@ -31,6 +33,9 @@ pub const MAX_OVERLAY_FILES: usize = 4096;
 pub const MAX_OVERLAY_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum bytes in one written overlay file. Shared with the package bound.
 pub const MAX_OVERLAY_FILE_BYTES: u64 = MAX_FILE_BYTES;
+/// Directory count at which [`UserOverlayVfs::create_directory`] stops
+/// creating more. Parents that a file write creates are not refused by it.
+pub const MAX_OVERLAY_DIRECTORIES: usize = 1024;
 
 /// Prefix of a whiteout marker file inside the overlay tree.
 const WHITEOUT_PREFIX: &str = ".xnwhiteout-";
@@ -52,9 +57,11 @@ fn is_temporary_name(name: &str) -> bool {
 }
 
 /// Reports whether a virtual component would collide with the overlay's own
-/// marker and temporary file namespace.
-fn is_reserved_component_name(component: &str) -> bool {
-    component.starts_with(WHITEOUT_PREFIX) || is_temporary_name(component)
+/// marker and temporary file namespace. The comparison folds letter case, as
+/// the default macOS volume does.
+pub(crate) fn is_reserved_component_name(component: &str) -> bool {
+    let folded = folded_key(component);
+    folded.starts_with(WHITEOUT_PREFIX) || folded.starts_with(TEMPORARY_PREFIX)
 }
 
 /// Case-folded overlay key. Unicode lowercase is the documented host
@@ -369,6 +376,121 @@ fn package_file(base: &PackageVfs, parsed: &ParsedPath) -> Result<Option<PathBuf
     }
 }
 
+/// How the overlay tree affects one complete virtual path in the merged view.
+enum OverlayView {
+    /// A regular overlay file.
+    File(PathBuf),
+    /// An overlay directory.
+    Directory(PathBuf),
+    /// A whiteout, or an overlay file standing where a directory would be:
+    /// nothing below it is visible from the package.
+    Hidden,
+    /// The overlay says nothing about the path.
+    Absent,
+}
+
+fn view_overlay(inner: &OverlayInner, parsed: &ParsedPath) -> Result<OverlayView, VfsError> {
+    reject_symlink(&inner.root)?;
+    let mut current = inner.root.join(parsed.drive.to_string());
+    match fs::symlink_metadata(&current) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(OverlayView::Absent),
+        Err(error) => return Err(io_error(error)),
+        Ok(metadata) if !metadata.is_dir() => return Err(VfsError::InvalidPath),
+        Ok(_) => {}
+    }
+    let last = parsed.components.len().saturating_sub(1);
+    for (index, component) in parsed.components.iter().enumerate() {
+        match scan_overlay_directory(&current, component)? {
+            DirectoryMatch::Content(path) => {
+                return Ok(if index == last {
+                    OverlayView::File(path)
+                } else {
+                    OverlayView::Hidden
+                });
+            }
+            DirectoryMatch::Directory(path) => current = path,
+            DirectoryMatch::Marker => return Ok(OverlayView::Hidden),
+            DirectoryMatch::Temporary | DirectoryMatch::None => return Ok(OverlayView::Absent),
+        }
+    }
+    Ok(OverlayView::Directory(current))
+}
+
+/// Counts the directories below the overlay root.
+fn count_overlay_directories(root: &Path) -> Result<usize, VfsError> {
+    let mut count = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            if entry.file_type().map_err(io_error)?.is_dir() {
+                count += 1;
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// The host identity of an existing directory. Comparing identities rather
+/// than path text holds across letter case, aliases and firmlinks.
+#[cfg(unix)]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok()
+}
+
+/// Refuses an overlay location that is, lies inside, or contains a package
+/// root, before anything is created: otherwise an overlay write would be a
+/// package write.
+fn ensure_disjoint(base: &PackageVfs, requested: &Path) -> Result<(), VfsError> {
+    let absolute = std::path::absolute(requested).map_err(io_error)?;
+    let mut location = PathBuf::new();
+    let mut missing = false;
+    for component in absolute.components() {
+        if missing && component == std::path::Component::ParentDir {
+            return Err(VfsError::InvalidMount(
+                "overlay path climbs out of a directory that does not exist",
+            ));
+        }
+        location.push(component);
+        if !missing {
+            match fs::canonicalize(&location) {
+                Ok(resolved) => location = resolved,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+    }
+    for mount in &base.inner.mounts {
+        let package = identity(&mount.root).ok_or(VfsError::NotFound)?;
+        let inside = location
+            .ancestors()
+            .filter_map(identity)
+            .any(|ancestor| ancestor == package);
+        let around = identity(&location).is_some_and(|overlay| {
+            mount
+                .root
+                .ancestors()
+                .filter_map(identity)
+                .any(|ancestor| ancestor == overlay)
+        });
+        if inside || around {
+            return Err(VfsError::InvalidMount(
+                "overlay and package directories must be disjoint",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A writable user overlay above one immutable read-only package mount table.
 ///
 /// The overlay root is a dedicated host directory owned by this instance.
@@ -383,20 +505,23 @@ impl UserOverlayVfs {
     ///
     /// The overlay directory is created if absent. Existing overlay content
     /// is validated against the documented bounds, and stale temporary write
-    /// files are removed. A symlinked overlay root is refused.
+    /// files are removed. A symlinked overlay root is refused, as is one
+    /// that is, lies inside, or contains a package root.
     pub fn new(
         mounts: Vec<PackageMount>,
         overlay_root: impl AsRef<Path>,
     ) -> Result<Self, VfsError> {
         let base = PackageVfs::new(mounts)?;
-        let requested = overlay_root.as_ref();
-        reject_symlink(requested)?;
-        fs::create_dir_all(requested).map_err(io_error)?;
+        let requested = named_root(overlay_root.as_ref());
+        reject_symlink(&requested)?;
+        ensure_disjoint(&base, &requested)?;
+        fs::create_dir_all(&requested).map_err(io_error)?;
         let root = requested.canonicalize().map_err(io_error)?;
         if !root.is_dir() {
             return Err(VfsError::InvalidMount("overlay root is not a directory"));
         }
         reject_symlink(&root)?;
+        ensure_disjoint(&base, &root)?;
         remove_stale_temporary_files(&root)?;
         let (files, bytes) = walk_overlay(&root)?;
         if files > MAX_OVERLAY_FILES {
@@ -567,9 +692,10 @@ impl UserOverlayVfs {
         Ok(())
     }
 
-    /// Deletes the visible file. The overlay copy is removed and a whiteout
-    /// marker shadows the immutable package layer, so the file disappears
-    /// from both layers until it is written again. Deleting an absent file
+    /// Deletes the visible file. The overlay copy is removed and, when the
+    /// package layer holds the file, a whiteout marker shadows it, so the
+    /// file disappears from both layers until it is written again. A file
+    /// only the overlay held leaves no marker behind. Deleting an absent file
     /// reports [`VfsError::NotFound`] and changes nothing; deleting an
     /// already shadowed package file succeeds.
     pub fn delete_file(&self, path: &str) -> Result<(), VfsError> {
@@ -592,7 +718,11 @@ impl UserOverlayVfs {
 
         match self.inner.resolve_overlay(&parsed)? {
             OverlayEntry::File(host_path) => {
-                self.shadow(&directory, name)?;
+                if package.is_some() {
+                    self.shadow(&directory, name)?;
+                } else if let Some(parent) = host_path.parent() {
+                    remove_markers(parent, name)?;
+                }
                 let removed = fs::symlink_metadata(&host_path)
                     .map_err(io_error)
                     .and_then(|metadata| {
@@ -623,6 +753,150 @@ impl UserOverlayVfs {
                 self.shadow(&directory, name)
             }
         }
+    }
+
+    fn parse_view(&self, path: &str) -> Result<ParsedPath, VfsError> {
+        self.inner.active()?;
+        let parsed = parse_virtual_path(path)?;
+        self.inner.base.mount(parsed.drive)?;
+        Ok(parsed)
+    }
+
+    /// Reports what a virtual path names in the merged view, without reading
+    /// it. An overlay file wins over the package; a whiteout hides it. A
+    /// directory both layers hold keeps the package's letter case.
+    pub fn metadata(&self, path: &str) -> Result<EntryMetadata, VfsError> {
+        let parsed = self.parse_view(path)?;
+        let drive_root = self.inner.root.join(parsed.drive.to_string());
+        match view_overlay(&self.inner, &parsed)? {
+            OverlayView::File(host_path) => {
+                let metadata = fs::symlink_metadata(&host_path).map_err(io_error)?;
+                Ok(EntryMetadata {
+                    components: stored_components(&drive_root, &host_path)?,
+                    is_directory: false,
+                    len: metadata.len(),
+                    from_overlay: true,
+                })
+            }
+            OverlayView::Hidden => Err(VfsError::NotFound),
+            OverlayView::Directory(host_path) => match self.inner.base.metadata(path) {
+                Ok(package) if package.is_directory => Ok(package),
+                // The drive root exists in the package even before the
+                // overlay holds anything for it.
+                Ok(_) | Err(VfsError::NotFound) => Ok(EntryMetadata {
+                    components: stored_components(&drive_root, &host_path)?,
+                    is_directory: true,
+                    len: 0,
+                    from_overlay: true,
+                }),
+                Err(error) => Err(error),
+            },
+            OverlayView::Absent => self.inner.base.metadata(path),
+        }
+    }
+
+    /// Lists one directory of the merged view, sorted by case-folded name:
+    /// each name once, overlay files in place of package files, shadowed
+    /// package files and the overlay's own markers left out.
+    pub fn read_directory(&self, path: &str) -> Result<Vec<DirectoryEntry>, VfsError> {
+        if !self.metadata(path)?.is_directory {
+            return Err(VfsError::NotDirectory);
+        }
+        let parsed = self.parse_view(path)?;
+        let package = match self.inner.base.read_directory(path) {
+            Ok(listing) => listing,
+            Err(VfsError::NotFound | VfsError::NotDirectory) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let mut shadowed = BTreeSet::new();
+        let mut own = BTreeMap::new();
+        if let OverlayView::Directory(directory) = view_overlay(&self.inner, &parsed)? {
+            for entry in fs::read_dir(&directory).map_err(io_error)? {
+                let entry = entry.map_err(io_error)?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| VfsError::InvalidPath)?;
+                reject_symlink(&entry.path())?;
+                if is_whiteout_name(&name) {
+                    shadowed.insert(folded_key(&name[WHITEOUT_PREFIX.len()..]));
+                    continue;
+                }
+                if is_reserved_component_name(&name) {
+                    continue;
+                }
+                let file_type = entry.file_type().map_err(io_error)?;
+                if !file_type.is_dir() && !file_type.is_file() {
+                    return Err(VfsError::InvalidPath);
+                }
+                let len = if file_type.is_file() {
+                    entry.metadata().map_err(io_error)?.len()
+                } else {
+                    0
+                };
+                let entry = DirectoryEntry {
+                    name,
+                    is_directory: file_type.is_dir(),
+                    len,
+                };
+                if own.insert(folded_key(&entry.name), entry).is_some() {
+                    return Err(VfsError::InvalidPath);
+                }
+            }
+        }
+        let mut merged: BTreeMap<String, DirectoryEntry> = package
+            .into_iter()
+            .map(|entry| (folded_key(&entry.name), entry))
+            .filter(|(key, _)| !shadowed.contains(key))
+            .collect();
+        for (key, entry) in own {
+            let keep_package_name =
+                entry.is_directory && merged.get(&key).is_some_and(|package| package.is_directory);
+            if !keep_package_name {
+                merged.insert(key, entry);
+            }
+        }
+        if merged.len() > MAX_DIRECTORY_ENTRIES {
+            return Err(VfsError::DirectoryLimit);
+        }
+        Ok(merged.into_values().collect())
+    }
+
+    /// Creates one directory in the overlay. The parent must be visible in
+    /// the merged view and the name free in it.
+    pub fn create_directory(&self, path: &str) -> Result<(), VfsError> {
+        let parsed = self.parse(path)?;
+        if parsed
+            .components
+            .iter()
+            .any(|component| is_reserved_component_name(component))
+        {
+            return Err(VfsError::InvalidPath);
+        }
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .map_err(|_| VfsError::Io(io::ErrorKind::Other))?;
+        match self.metadata(path) {
+            Ok(_) => return Err(VfsError::AlreadyExists),
+            Err(VfsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let parents = &parsed.components[..parsed.components.len() - 1];
+        let parent = format!("{}:\\{}", parsed.drive, parents.join("\\"));
+        if !self.metadata(&parent)?.is_directory {
+            return Err(VfsError::NotFound);
+        }
+        if count_overlay_directories(&self.inner.root)? >= MAX_OVERLAY_DIRECTORIES {
+            return Err(VfsError::DirectoryLimit);
+        }
+        ensure_overlay_directory(&self.inner.root, &self.inner.overlay_path(&parsed))
+    }
+
+    /// Content bytes the overlay currently holds, markers excluded.
+    pub fn content_bytes(&self) -> u64 {
+        self.inner.total_bytes.load(Ordering::SeqCst)
     }
 
     /// Records the canonical whiteout marker for `name` in `directory`,

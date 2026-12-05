@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Bounded synthetic C: drive with no host filesystem mapping.
+//! Bounded synthetic C: drive with no host filesystem mapping. A host may
+//! additionally mount one package directory on `P:` (`overlay_mount`); only
+//! names on that drive reach the host filesystem.
 
-use super::crt_files::{EEXIST, ENOENT, ENOSPC};
+pub(super) mod overlay_mount;
+
+use super::crt_files::{EACCES, EEXIST, ENOENT, ENOSPC};
 use super::iocp::FileCompletion;
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
@@ -12,6 +16,7 @@ use super::{
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, SPARSE_PAGE_SIZE, SparsePageStorage};
+use overlay_mount::{OpenRequest, is_package_key, package_name};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,6 +78,11 @@ impl OpenFile {
     /// is now, and the two move independently afterward exactly as a real
     /// CRT stream's buffered position and its kernel handle do.
     pub(super) fn for_interop(path: String, access: u32, position: u64) -> Self {
+        let path = if is_package_key(&path) {
+            path.to_lowercase()
+        } else {
+            path
+        };
         OpenFile {
             path,
             position: Arc::new(AtomicU64::new(position)),
@@ -207,7 +217,15 @@ fn valid_key(name: &str) -> bool {
 /// is the volume root. `None` when any component is not a name the drive
 /// accepts.
 fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
-    let cwd = state.crt_streams().working_directory();
+    let cwd = {
+        let streams = state.crt_streams();
+        // The routed services took package names before coming here. For any
+        // other service, dropping the drive letter would act on `C:`.
+        if streams.package_drive_name(name).is_some() {
+            return None;
+        }
+        streams.working_directory()
+    };
     // A drive prefix (`c:`) anchors at the volume; what remains resolves
     // against the working directory, dot segments included.
     let stripped = name.replace('/', "\\");
@@ -723,6 +741,18 @@ fn find_first(
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    open_search(&mut objects, memory, entries, output, write)
+}
+
+/// Writes the first entry of a snapshot and opens the search handle for the
+/// rest.
+fn open_search(
+    objects: &mut super::ObjectState,
+    memory: &mut GuestMemory,
+    entries: Vec<SearchEntry>,
+    output: u64,
+    write: fn(&mut GuestMemory, u64, &SearchEntry) -> Result<(), MemoryError>,
+) -> Result<u64, u32> {
     let Some(first) = entries.first() else {
         return Err(FILE_NOT_FOUND);
     };
@@ -743,6 +773,20 @@ fn find_first(
     }
     objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
     Ok(handle)
+}
+
+/// `FindFirstFile` on the package drive, over the merged listing.
+fn find_package(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    name: Option<String>,
+    output: u64,
+    write: fn(&mut GuestMemory, u64, &SearchEntry) -> Result<(), MemoryError>,
+    search_op: u32,
+) -> Result<u64, u32> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let entries = overlay_mount::search(&objects, name, search_op)?;
+    open_search(&mut objects, memory, entries, output, write)
 }
 
 /// The display form of a normalized drive name, `c:\name`, or nothing for
@@ -766,6 +810,16 @@ fn full_name(cwd: &str, name: &str) -> Option<String> {
         return None;
     }
     Some(format!("c:\\{resolved}"))
+}
+
+/// [`full_name`] in the running process, where a name on the mounted package
+/// drive stays on it.
+fn process_full_name(state: &ServicesState, name: &str) -> Option<String> {
+    let streams = state.crt_streams();
+    match streams.package_drive_name(name) {
+        Some(packaged) => packaged,
+        None => full_name(&streams.working_directory(), name),
+    }
 }
 
 /// The CRT `_finddata64i32_t` layout of mingw-w64: attributes at 0, the
@@ -1186,6 +1240,30 @@ pub(super) fn create_file_typed(
     if matches!(disposition, 2 | 5) && access & WRITE == 0 {
         return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
     }
+    if let Some(name) =
+        package_name(state, memory, path_ptr, narrow).map_err(ExitReason::MemoryFault)?
+    {
+        let request = OpenRequest {
+            access,
+            share,
+            disposition,
+            backup_semantics,
+            overlapped,
+        };
+        let outcome = overlay_mount::parsed(name).and_then(|path| {
+            let mut objects = state.objects.lock().expect("guest object state");
+            overlay_mount::create_file(&mut objects, path, &request)
+        });
+        return match outcome {
+            Ok((handle, last_error)) => {
+                if let Some(error) = last_error {
+                    state.fail(teb, error, 0)?;
+                }
+                Ok(handle)
+            }
+            Err(error) => state.fail(teb, error, INVALID_HANDLE),
+        };
+    }
     let read = if narrow {
         read_guest_path_a
     } else {
@@ -1472,6 +1550,7 @@ pub(super) fn read_write_file_typed(
         files,
         file_times,
         hardlinks,
+        package,
         ..
     } = &mut *objects;
     let Some(GuestObject::File(file)) = handles.get_mut(&handle) else {
@@ -1538,13 +1617,36 @@ pub(super) fn read_write_file_typed(
             .map_err(ExitReason::MemoryFault)?;
         return Ok(1);
     }
-    let used = if writing { files_used_bytes(files) } else { 0 };
-    let data = files.get(&file.path).expect("open file exists");
-    let mut file_data = data.lock().expect("synthetic file");
+    let packaged = is_package_key(&file.path);
+    let used = if writing && !packaged {
+        files_used_bytes(files)
+    } else {
+        0
+    };
     let position = overlapped_transfer.as_ref().map_or_else(
         || file.position.load(Ordering::Relaxed),
         |(offset, _)| *offset,
     );
+    let data = if packaged {
+        let Some(package) = package.as_ref() else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        let content = if writing && count != 0 {
+            match position.checked_add(count as u64) {
+                Some(end) => package.reserve(&file.path, end),
+                None => Err(DISK_FULL),
+            }
+        } else {
+            package.storage(&file.path)
+        };
+        match content {
+            Ok(content) => content,
+            Err(error) => return state.fail(teb, error, 0),
+        }
+    } else {
+        Arc::clone(files.get(&file.path).expect("open file exists"))
+    };
+    let mut file_data = data.lock().expect("synthetic file");
     let transferred = if writing {
         if count == 0 {
             0
@@ -1560,18 +1662,23 @@ pub(super) fn read_write_file_typed(
             if buffer == 0 || memory.read_bytes(buffer, &mut input).is_err() {
                 return state.fail(teb, ERROR_NOACCESS, 0);
             }
-            let growth = storage_write_growth(&file_data, position, &input);
-            if growth > MAX_BYTES.saturating_sub(used) {
+            if !packaged
+                && storage_write_growth(&file_data, position, &input)
+                    > MAX_BYTES.saturating_sub(used)
+            {
                 return state.fail(teb, DISK_FULL, 0);
             }
             file_data
                 .write_at(position, &input)
                 .map_err(ExitReason::MemoryFault)?;
-            let canonical = hardlinks
-                .get(&file.path)
-                .map_or(file.path.as_str(), String::as_str);
-            let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
-            times[2] = now;
+            // Package files keep no times.
+            if !packaged {
+                let canonical = hardlinks
+                    .get(&file.path)
+                    .map_or(file.path.as_str(), String::as_str);
+                let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+                times[2] = now;
+            }
             count
         }
     } else {
@@ -1628,8 +1735,7 @@ pub(super) fn crt_fullpath_typed(
     let Some(name) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
         return fail(memory, teb, super::crt_files::EINVAL);
     };
-    let cwd = state.crt_streams().working_directory();
-    let Some(resolved) = full_name(&cwd, &name) else {
+    let Some(resolved) = process_full_name(state, &name) else {
         return fail(memory, teb, super::crt_files::EINVAL);
     };
     // `full_name` already answers the machine's display form — the
@@ -1687,11 +1793,18 @@ pub(super) fn crt_findfirst_typed(
     input: u64,
     output: u64,
 ) -> Result<u64, ExitReason> {
-    let Some(path) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
-        super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
-        return Ok(u64::MAX);
+    let outcome = if let Some(name) =
+        package_name(state, memory, input, true).map_err(ExitReason::MemoryFault)?
+    {
+        find_package(state, memory, name, output, crt_write_finddata64i32, 0)
+    } else {
+        let Some(path) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
+            super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
+            return Ok(u64::MAX);
+        };
+        find_first(state, memory, &path, output, crt_write_finddata64i32, 0)
     };
-    match find_first(state, memory, &path, output, crt_write_finddata64i32, 0) {
+    match outcome {
         Ok(handle) => Ok(handle),
         Err(code) => {
             let errno = match code {
@@ -1752,20 +1865,27 @@ pub(super) fn find_first_file_typed(
     output: u64,
     narrow: bool,
 ) -> Result<u64, ExitReason> {
-    let reader = if narrow {
-        read_guest_path_a
-    } else {
-        read_guest_path
-    };
-    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
-        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
-    };
     let write = if narrow {
         write_find_data_a
     } else {
         write_find_data
     };
-    match find_first(state, memory, &path, output, write, 0) {
+    let outcome = if let Some(name) =
+        package_name(state, memory, input, narrow).map_err(ExitReason::MemoryFault)?
+    {
+        find_package(state, memory, name, output, write, 0)
+    } else {
+        let reader = if narrow {
+            read_guest_path_a
+        } else {
+            read_guest_path
+        };
+        let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+            return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+        };
+        find_first(state, memory, &path, output, write, 0)
+    };
+    match outcome {
         Ok(handle) => Ok(handle),
         Err(error) => state.fail(teb, error, INVALID_HANDLE),
     }
@@ -1789,20 +1909,27 @@ pub(super) fn find_first_file_ex_typed(
     if level as u32 > 1 || search_op as u32 > 2 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
     }
-    let reader = if narrow {
-        read_guest_path_a
-    } else {
-        read_guest_path
-    };
-    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
-        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
-    };
     let write = if narrow {
         write_find_data_a
     } else {
         write_find_data
     };
-    match find_first(state, memory, &path, output, write, search_op as u32) {
+    let outcome = if let Some(name) =
+        package_name(state, memory, input, narrow).map_err(ExitReason::MemoryFault)?
+    {
+        find_package(state, memory, name, output, write, search_op as u32)
+    } else {
+        let reader = if narrow {
+            read_guest_path_a
+        } else {
+            read_guest_path
+        };
+        let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+            return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+        };
+        find_first(state, memory, &path, output, write, search_op as u32)
+    };
+    match outcome {
         Ok(handle) => Ok(handle),
         Err(error) => state.fail(teb, error, INVALID_HANDLE),
     }
@@ -1972,10 +2099,17 @@ pub(super) fn get_file_information_by_handle_typed(
         let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
             return state.fail(teb, ERROR_INVALID_HANDLE, 0);
         };
-        let Some(data) = objects.files.get(&file.path) else {
-            return state.fail(teb, FILE_NOT_FOUND, 0);
+        let file_len = if is_package_key(&file.path) {
+            match objects.package_file_len(&file.path) {
+                Ok(length) => length,
+                Err(error) => return state.fail(teb, error, 0),
+            }
+        } else {
+            let Some(data) = objects.files.get(&file.path) else {
+                return state.fail(teb, FILE_NOT_FOUND, 0);
+            };
+            data.lock().expect("synthetic file").len()
         };
-        let file_len = data.lock().expect("synthetic file").len();
         let link_count = 1 + objects
             .hardlinks
             .values()
@@ -2064,8 +2198,7 @@ pub(super) fn get_full_path_name_typed(
     let Some(name) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
         return state.fail(teb, INVALID_NAME, 0);
     };
-    let cwd = state.crt_streams().working_directory();
-    let Some(full_path) = full_name(&cwd, &name) else {
+    let Some(full_path) = process_full_name(state, &name) else {
         return state.fail(teb, INVALID_NAME, 0);
     };
     let size = size as usize;
@@ -2368,7 +2501,23 @@ impl super::ObjectState {
         valid_key(&path).then_some(path)
     }
 
+    /// The key of a resolved C runtime name: a mounted package name keeps its
+    /// letter case, which a creation through it records, and any other name
+    /// is a `drive_path` key.
+    pub(super) fn stream_path(&self, name: &[u8]) -> Option<String> {
+        if self.package.is_some()
+            && let Ok(text) = std::str::from_utf8(name)
+            && let Some(path) = overlay_mount::crt_name(text)
+        {
+            return path;
+        }
+        Self::drive_path(name)
+    }
+
     pub(super) fn drive_entry(&self, path: &str) -> DriveEntry {
+        if is_package_key(path) {
+            return self.package_entry(path);
+        }
         if self.symlinks.contains_key(path) {
             return DriveEntry::Link;
         }
@@ -2389,6 +2538,9 @@ impl super::ObjectState {
     /// name has to be free, and the drive holds at most its many. The errno
     /// is the caller's mapping of the false.
     pub(super) fn drive_mkdir(&mut self, path: &str) -> Result<(), u32> {
+        if is_package_key(path) {
+            return self.package_mkdir(path);
+        }
         let parent = parent(path);
         if !parent.is_empty() && !self.directories.contains(parent) {
             return Err(ENOENT);
@@ -2410,6 +2562,10 @@ impl super::ObjectState {
     /// Remove an empty directory, as `_rmdir` does: nothing it holds may
     /// remain, file or directory.
     pub(super) fn drive_rmdir(&mut self, path: &str) -> Result<(), u32> {
+        // Removing a directory is not modelled on the package drive.
+        if is_package_key(path) {
+            return Err(EACCES);
+        }
         if !self.directories.contains(path) {
             return Err(ENOENT);
         }
@@ -2447,6 +2603,9 @@ impl super::ObjectState {
     /// Create an empty file. False when the drive already holds as many files
     /// as it can.
     pub(super) fn drive_create(&mut self, path: &str) -> bool {
+        if is_package_key(path) {
+            return self.package_create(path);
+        }
         if self.files.len() >= MAX_FILES {
             return false;
         }
@@ -2460,6 +2619,9 @@ impl super::ObjectState {
     }
 
     pub(super) fn drive_file_arc(&self, path: &str) -> Option<Arc<Mutex<SparsePageStorage>>> {
+        if is_package_key(path) {
+            return self.package_storage(path).ok();
+        }
         let followed = self
             .drive_follow(path, true)
             .unwrap_or_else(|| path.to_owned());
@@ -2471,11 +2633,17 @@ impl super::ObjectState {
     }
 
     pub(super) fn drive_file_len(&self, path: &str) -> Option<u64> {
+        if is_package_key(path) {
+            return self.package_len(path);
+        }
         self.drive_file_arc(path)
             .map(|data| data.lock().expect("synthetic file").len())
     }
 
     pub(super) fn drive_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        if is_package_key(path) {
+            return self.package_bytes(path);
+        }
         self.drive_file_arc(path).and_then(|data| {
             data.lock()
                 .expect("synthetic file")
@@ -2488,6 +2656,9 @@ impl super::ObjectState {
     }
 
     pub(super) fn drive_is_readonly(&self, path: &str) -> bool {
+        if is_package_key(path) {
+            return !self.package_writable();
+        }
         let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
         self.readonly.contains(canonical)
     }
@@ -2498,6 +2669,9 @@ impl super::ObjectState {
     /// and a path names a file or a directory but never both, so the one
     /// mark set serves the two without confusion.
     pub(super) fn drive_chmod(&mut self, path: &str, readonly: bool) -> bool {
+        if is_package_key(path) {
+            return self.package_chmod(path, readonly).is_ok();
+        }
         let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
         if !self.files.contains_key(canonical) && !self.directories.contains(path) {
             return false;
@@ -2513,6 +2687,9 @@ impl super::ObjectState {
     /// Create a directory. False when the parent is missing, the name is
     /// taken or the drive holds all the directories it can.
     pub(super) fn drive_create_dir(&mut self, path: &str) -> bool {
+        if is_package_key(path) {
+            return self.package_mkdir(path).is_ok();
+        }
         let parent = parent(path);
         if self.directories.len() >= MAX_DIRECTORIES
             || (!parent.is_empty() && !self.directories.contains(parent))
@@ -2533,6 +2710,10 @@ impl super::ObjectState {
     /// on Windows dies with its last name: when the canonical name goes
     /// while aliases survive, one of them takes over the content.
     pub(super) fn drive_remove(&mut self, path: &str) -> bool {
+        // A package file an open handle or mapping uses stays.
+        if is_package_key(path) {
+            return self.package_remove(path);
+        }
         // Deleting a symlink deletes the link, exactly as unlink on Windows
         // removes the reparse point rather than anything it names.
         if self.symlinks.remove(path).is_some() {
@@ -2619,6 +2800,9 @@ impl super::ObjectState {
 
     /// Empty a file. False when it does not exist.
     pub(super) fn drive_truncate(&mut self, path: &str) -> bool {
+        if is_package_key(path) {
+            return self.package_truncate(path);
+        }
         if self.drive_is_readonly(path) {
             return false;
         }
@@ -2642,6 +2826,9 @@ impl super::ObjectState {
     /// the file does not exist; `Some(false)`, with nothing written, when the
     /// write would pass the drive's size bound.
     pub(super) fn drive_write(&mut self, path: &str, position: u64, bytes: &[u8]) -> Option<bool> {
+        if is_package_key(path) {
+            return self.package_write(path, position, bytes);
+        }
         if self.drive_is_readonly(path) {
             return Some(false);
         }
@@ -2843,11 +3030,18 @@ pub(super) fn get_file_size_typed(
     let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0xFFFF_FFFF);
     };
-    let length = objects
-        .files
-        .get(&file.path)
-        .map(|data| data.lock().expect("synthetic file").len())
-        .unwrap_or_default();
+    let length = if is_package_key(&file.path) {
+        match objects.package_file_len(&file.path) {
+            Ok(length) => length,
+            Err(error) => return state.fail(teb, error, 0xFFFF_FFFF),
+        }
+    } else {
+        objects
+            .files
+            .get(&file.path)
+            .map(|data| data.lock().expect("synthetic file").len())
+            .unwrap_or_default()
+    };
     if high_out != 0 {
         if memory.check_write(high_out, 4).is_err() {
             return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
@@ -2870,13 +3064,20 @@ pub(super) fn get_file_size_ex_typed(
     let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
-    let bytes = objects
-        .files
-        .get(&file.path)
-        .expect("open file exists")
-        .lock()
-        .expect("synthetic file")
-        .len();
+    let bytes = if is_package_key(&file.path) {
+        match objects.package_file_len(&file.path) {
+            Ok(length) => length,
+            Err(error) => return state.fail(teb, error, 0),
+        }
+    } else {
+        objects
+            .files
+            .get(&file.path)
+            .expect("open file exists")
+            .lock()
+            .expect("synthetic file")
+            .len()
+    };
     if output == 0 || memory.write_u64(output, bytes).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
@@ -2895,6 +3096,12 @@ pub(super) fn flush_file_buffers_typed(
     };
     if file.access & WRITE == 0 {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if is_package_key(&file.path)
+        && !file.directory
+        && let Err(error) = objects.package_commit(&file.path)
+    {
+        return state.fail(teb, error, 0);
     }
     Ok(1)
 }
@@ -2947,6 +3154,22 @@ pub(super) fn get_file_attributes_ex_typed(
     if class != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
+    if let Some(name) =
+        package_name(state, memory, path_ptr, narrow).map_err(ExitReason::MemoryFault)?
+    {
+        let found = overlay_mount::parsed(name).and_then(|path| {
+            let objects = state.objects.lock().expect("guest object state");
+            overlay_mount::attributes(&objects, &path)
+        });
+        let (attributes, size) = match found {
+            Ok(found) => found,
+            Err(error) => return state.fail(teb, error, 0),
+        };
+        if output == 0 {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        return write_attribute_data(memory, output, attributes, EPOCH_FILETIME3, size);
+    }
     let reader = if narrow {
         read_guest_path_a
     } else {
@@ -2982,9 +3205,6 @@ pub(super) fn get_file_attributes_ex_typed(
         };
         return state.fail(teb, error, 0);
     };
-    memory
-        .write_u32(output, attributes)
-        .map_err(ExitReason::MemoryFault)?;
     let times_key = objects
         .hardlinks
         .get(&path)
@@ -2994,6 +3214,21 @@ pub(super) fn get_file_attributes_ex_typed(
         .get(times_key)
         .copied()
         .unwrap_or(EPOCH_FILETIME3);
+    write_attribute_data(memory, output, attributes, times, size)
+}
+
+/// The WIN32_FILE_ATTRIBUTE_DATA layout: attributes, three FILETIMEs and the
+/// size, high word first.
+fn write_attribute_data(
+    memory: &mut GuestMemory,
+    output: u64,
+    attributes: u32,
+    times: [u64; 3],
+    size: u64,
+) -> Result<u64, ExitReason> {
+    memory
+        .write_u32(output, attributes)
+        .map_err(ExitReason::MemoryFault)?;
     for (slot, offset) in [4u64, 12, 20].into_iter().enumerate() {
         memory
             .write_u64(output + offset, times[slot])
@@ -3016,6 +3251,21 @@ pub(super) fn set_file_attributes_typed(
     attributes: u64,
     narrow: bool,
 ) -> Result<u64, ExitReason> {
+    if let Some(name) =
+        package_name(state, memory, path_ptr, narrow).map_err(ExitReason::MemoryFault)?
+    {
+        if attributes != 0x80 && attributes != 0x20 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let outcome = overlay_mount::parsed(name).and_then(|path| {
+            let objects = state.objects.lock().expect("guest object state");
+            overlay_mount::set_attributes(&objects, &path)
+        });
+        return match outcome {
+            Ok(()) => Ok(1),
+            Err(error) => state.fail(teb, error, 0),
+        };
+    }
     let reader = if narrow {
         kernel32_path_a
     } else {
@@ -3045,6 +3295,18 @@ pub(super) fn get_file_attributes_typed(
     narrow: bool,
 ) -> Result<u64, ExitReason> {
     const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
+    if let Some(name) =
+        package_name(state, memory, path_ptr, narrow).map_err(ExitReason::MemoryFault)?
+    {
+        let found = overlay_mount::parsed(name).and_then(|path| {
+            let objects = state.objects.lock().expect("guest object state");
+            overlay_mount::attributes(&objects, &path)
+        });
+        return match found {
+            Ok((attributes, _)) => Ok(u64::from(attributes)),
+            Err(error) => state.fail(teb, error, INVALID_ATTRIBUTES),
+        };
+    }
     let reader = if narrow {
         kernel32_path_a
     } else {
@@ -3087,6 +3349,9 @@ pub(super) fn set_file_time_typed(
     };
     if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if is_package_key(&file.path) {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     let path = file.path.clone();
     let times_key = objects
@@ -3145,6 +3410,18 @@ pub(super) fn create_directory_typed(
     if security != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
+    if let Some(name) =
+        package_name(state, memory, path_ptr, narrow).map_err(ExitReason::MemoryFault)?
+    {
+        let outcome = overlay_mount::parsed(name).and_then(|path| {
+            let objects = state.objects.lock().expect("guest object state");
+            overlay_mount::create_directory(&objects, &path)
+        });
+        return match outcome {
+            Ok(()) => Ok(1),
+            Err(error) => state.fail(teb, error, 0),
+        };
+    }
     let reader = if narrow {
         kernel32_path_a
     } else {
@@ -3173,6 +3450,20 @@ pub(super) fn move_file_ex_typed(
     const DELAY_UNTIL_REBOOT: u64 = 4;
     if flags & DELAY_UNTIL_REBOOT != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    const COPY_ALLOWED: u64 = 2;
+    if let Some(outcome) = package_move(
+        state,
+        memory,
+        [source_ptr, target_ptr],
+        narrow,
+        flags & REPLACE_EXISTING != 0,
+        flags & COPY_ALLOWED != 0,
+    )? {
+        return match outcome {
+            Ok(()) => Ok(1),
+            Err(error) => state.fail(teb, error, 0),
+        };
     }
     let reader = if narrow {
         read_guest_path_a
@@ -3203,6 +3494,32 @@ pub(super) fn move_file_ex_typed(
     }
 }
 
+/// A move naming the package drive on either side, or `None` for one that
+/// stays on the synthetic drive.
+fn package_move(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    pointers: [u64; 2],
+    narrow: bool,
+    replace: bool,
+    copy_allowed: bool,
+) -> Result<Option<Result<(), u32>>, ExitReason> {
+    let [source, target] = pointers;
+    let source = package_name(state, memory, source, narrow).map_err(ExitReason::MemoryFault)?;
+    let target = package_name(state, memory, target, narrow).map_err(ExitReason::MemoryFault)?;
+    if source.is_none() && target.is_none() {
+        return Ok(None);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    Ok(Some(overlay_mount::move_between(
+        &objects,
+        source,
+        target,
+        replace,
+        copy_allowed,
+    )))
+}
+
 pub(super) fn move_file_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -3211,6 +3528,15 @@ pub(super) fn move_file_typed(
     target_ptr: u64,
     narrow: bool,
 ) -> Result<u64, ExitReason> {
+    // `MoveFile` copies across volumes, which the package drive does not.
+    if let Some(outcome) =
+        package_move(state, memory, [source_ptr, target_ptr], narrow, false, true)?
+    {
+        return match outcome {
+            Ok(()) => Ok(1),
+            Err(error) => state.fail(teb, error, 0),
+        };
+    }
     let reader = if narrow {
         kernel32_path_a
     } else {
@@ -3236,6 +3562,13 @@ pub(super) fn remove_directory_typed(
     path_ptr: u64,
     narrow: bool,
 ) -> Result<u64, ExitReason> {
+    // Removing a directory is not modelled on the package drive.
+    if package_name(state, memory, path_ptr, narrow)
+        .map_err(ExitReason::MemoryFault)?
+        .is_some()
+    {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
     let reader = if narrow {
         kernel32_path_a
     } else {
@@ -3257,6 +3590,18 @@ pub(super) fn delete_file_typed(
     teb: u64,
     path_ptr: u64,
 ) -> Result<u64, ExitReason> {
+    if let Some(name) =
+        package_name(state, memory, path_ptr, false).map_err(ExitReason::MemoryFault)?
+    {
+        let outcome = overlay_mount::parsed(name).and_then(|path| {
+            let objects = state.objects.lock().expect("guest object state");
+            overlay_mount::delete_file(&objects, &path)
+        });
+        return match outcome {
+            Ok(()) => Ok(1),
+            Err(error) => state.fail(teb, error, 0),
+        };
+    }
     let Some(path) = guest_path(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
         return state.fail(teb, INVALID_NAME, 0);
     };
@@ -3400,6 +3745,10 @@ pub(super) fn set_file_pointer_typed(
     let base = match method as u32 {
         0 => 0,
         1 => position,
+        2 if is_package_key(&file.path) => match objects.package_file_len(&file.path) {
+            Ok(length) => length as i64,
+            Err(error) => return state.fail(teb, error, u32::MAX as u64),
+        },
         2 => length,
         _ => return state.fail(teb, ERROR_INVALID_PARAMETER, u32::MAX as u64),
     };
@@ -3493,6 +3842,7 @@ pub(super) fn set_end_of_file_typed(
         files,
         file_times,
         hardlinks,
+        package,
         ..
     } = &mut *objects;
     let Some(GuestObject::File(file)) = handles.get(&handle) else {
@@ -3504,6 +3854,18 @@ pub(super) fn set_end_of_file_typed(
     let position = file.position.load(Ordering::Relaxed);
     if position > MAX_LOGICAL_FILE_SIZE {
         return state.fail(teb, DISK_FULL, 0);
+    }
+    if is_package_key(&file.path) {
+        let Some(package) = package.as_ref().filter(|_| !file.directory) else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        return match package.reserve(&file.path, position) {
+            Ok(data) => {
+                data.lock().expect("package file").set_len(position);
+                Ok(1)
+            }
+            Err(error) => state.fail(teb, error, 0),
+        };
     }
     let data = files.get(&file.path).expect("open file exists");
     data.lock().expect("synthetic file").set_len(position);
@@ -3525,7 +3887,12 @@ pub(super) fn set_file_pointer_ex_typed(
     method: u64,
 ) -> Result<u64, ExitReason> {
     let mut objects = state.objects.lock().expect("guest object state");
-    let super::ObjectState { handles, files, .. } = &mut *objects;
+    let super::ObjectState {
+        handles,
+        files,
+        package,
+        ..
+    } = &mut *objects;
     let Some(GuestObject::File(file)) = handles.get_mut(&handle) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
@@ -3535,6 +3902,13 @@ pub(super) fn set_file_pointer_ex_typed(
     let origin = match method as u32 {
         0 => None,
         1 => Some(file.position.load(Ordering::Relaxed)),
+        2 if is_package_key(&file.path) => {
+            match package.as_ref().map(|package| package.len(&file.path)) {
+                Some(Ok(length)) => Some(length),
+                Some(Err(error)) => return state.fail(teb, error, 0),
+                None => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+            }
+        }
         2 => Some(
             files
                 .get(&file.path)

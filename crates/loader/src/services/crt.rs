@@ -2176,18 +2176,25 @@ pub(super) fn crt_chdir(
     path: u64,
 ) -> Result<u64, ExitReason> {
     let input = read_crt_string(memory, path, 260).map_err(ExitReason::MemoryFault)?;
+    // The working directory stays on the synthetic drive: a name on the
+    // package drive resolves to no directory here.
     let resolved = {
         let streams = state.crt_streams();
-        resolve_directory(&streams.working_directory(), &input)
+        streams
+            .package_drive_name(&input)
+            .is_none()
+            .then(|| resolve_directory(&streams.working_directory(), &input))
     };
-    let exists = resolved.is_empty() || {
-        let objects = state.objects.lock().expect("guest object state");
-        objects.directories.contains(&resolved)
-    };
-    if !exists {
+    let exists = resolved.as_ref().is_some_and(|resolved| {
+        resolved.is_empty() || {
+            let objects = state.objects.lock().expect("guest object state");
+            objects.directories.contains(resolved)
+        }
+    });
+    let Some(resolved) = resolved.filter(|_| exists) else {
         set_errno(memory, teb, ENOENT)?;
         return Ok(u64::from(u32::MAX));
-    }
+    };
     state.crt_streams().set_working_directory(resolved);
     Ok(0)
 }

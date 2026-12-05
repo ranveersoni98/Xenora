@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 mod overlay;
 
 pub use overlay::{
-    MAX_OVERLAY_FILE_BYTES, MAX_OVERLAY_FILES, MAX_OVERLAY_TOTAL_BYTES, UserOverlayVfs,
+    MAX_OVERLAY_DIRECTORIES, MAX_OVERLAY_FILE_BYTES, MAX_OVERLAY_FILES, MAX_OVERLAY_TOTAL_BYTES,
+    UserOverlayVfs,
 };
 
 /// Maximum number of package mounts in one table.
@@ -35,6 +36,34 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_FILE_HANDLES: usize = 256;
 /// Maximum payload bytes reserved by concurrent reads in one VFS.
 pub const MAX_PENDING_READ_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum entries one directory listing returns.
+pub const MAX_DIRECTORY_ENTRIES: usize = 4096;
+
+/// What one virtual path currently names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryMetadata {
+    /// The stored name of every component below the drive root, in the letter
+    /// case recorded by the layer that provides it. Empty for the drive root.
+    pub components: Vec<String>,
+    /// Whether the entry is a directory.
+    pub is_directory: bool,
+    /// Byte length of a file; zero for a directory.
+    pub len: u64,
+    /// Whether the writable overlay, rather than a package mount, provides
+    /// the entry. A directory both hold is the package's.
+    pub from_overlay: bool,
+}
+
+/// One name in a directory listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    /// The stored name, in the letter case recorded by its layer.
+    pub name: String,
+    /// Whether the entry is a directory.
+    pub is_directory: bool,
+    /// Byte length of a file; zero for a directory.
+    pub len: u64,
+}
 
 /// Errors reported by the package VFS.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +90,12 @@ pub enum VfsError {
     OverlayByteLimit,
     /// A write would exceed the user-overlay file-count bound.
     OverlayFileLimit,
+    /// The name to be created is already taken.
+    AlreadyExists,
+    /// The target of a directory operation is not a directory.
+    NotDirectory,
+    /// A listing or the overlay would exceed its directory bound.
+    DirectoryLimit,
     /// Host I/O failed; only the error kind is retained.
     Io(io::ErrorKind),
 }
@@ -79,6 +114,9 @@ impl fmt::Display for VfsError {
             Self::ReadBudgetExceeded => f.write_str("package read memory budget exceeded"),
             Self::OverlayByteLimit => f.write_str("user overlay total byte budget exceeded"),
             Self::OverlayFileLimit => f.write_str("user overlay file-count budget exceeded"),
+            Self::AlreadyExists => f.write_str("package path already exists"),
+            Self::NotDirectory => f.write_str("package target is not a directory"),
+            Self::DirectoryLimit => f.write_str("package directory bound exceeded"),
             Self::Io(kind) => write!(f, "package I/O error: {kind:?}"),
         }
     }
@@ -269,6 +307,28 @@ fn resolve(mount: &MountInner, parsed: &ParsedPath) -> Result<PathBuf> {
     Ok(current)
 }
 
+/// The names of `path` below `root`, as the host volume records them.
+fn stored_components(root: &Path, path: &Path) -> Result<Vec<String>> {
+    path.strip_prefix(root)
+        .map_err(|_| VfsError::InvalidPath)?
+        .components()
+        .map(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .map(str::to_owned)
+                .ok_or(VfsError::InvalidPath)
+        })
+        .collect()
+}
+
+/// A caller-supplied root without trailing separators or interior `.`
+/// components. `symlink_metadata("link/")` follows the link, so the symlink
+/// check must see the name itself.
+fn named_root(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 /// Immutable read-only multi-package mount table.
 pub struct PackageVfs {
     inner: Arc<VfsInner>,
@@ -292,8 +352,9 @@ impl PackageVfs {
             {
                 return Err(VfsError::InvalidMount("duplicate drive letter"));
             }
-            reject_symlink(&mount.root)?;
-            let root = mount.root.canonicalize().map_err(io_error)?;
+            let requested = named_root(&mount.root);
+            reject_symlink(&requested)?;
+            let root = requested.canonicalize().map_err(io_error)?;
             if !root.is_dir() {
                 return Err(VfsError::InvalidMount("mount root is not a directory"));
             }
@@ -349,6 +410,71 @@ impl PackageVfs {
     /// Reads one complete bounded regular file.
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         self.open_file(path)?.read_all()
+    }
+
+    /// Reports what a virtual path names without opening or reading it. The
+    /// drive root is a directory.
+    pub fn metadata(&self, path: &str) -> Result<EntryMetadata> {
+        self.inner.active()?;
+        let parsed = parse_virtual_path(path)?;
+        let mount = self.mount(parsed.drive)?;
+        let host_path = resolve(mount, &parsed)?;
+        let metadata = fs::symlink_metadata(&host_path).map_err(io_error)?;
+        if !metadata.is_dir() && !metadata.is_file() {
+            return Err(VfsError::InvalidPath);
+        }
+        Ok(EntryMetadata {
+            components: stored_components(&mount.root, &host_path)?,
+            is_directory: metadata.is_dir(),
+            len: if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            },
+            from_overlay: false,
+        })
+    }
+
+    /// Lists one directory, sorted by case-folded name. Symlinks, other
+    /// non-regular entries, names that are not UTF-8 and the overlay's own
+    /// marker namespace are left out, as none of them can be opened.
+    pub fn read_directory(&self, path: &str) -> Result<Vec<DirectoryEntry>> {
+        self.inner.active()?;
+        let parsed = parse_virtual_path(path)?;
+        let mount = self.mount(parsed.drive)?;
+        let host_path = resolve(mount, &parsed)?;
+        if !fs::symlink_metadata(&host_path).map_err(io_error)?.is_dir() {
+            return Err(VfsError::NotDirectory);
+        }
+        let mut listing = Vec::new();
+        for entry in fs::read_dir(&host_path).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if overlay::is_reserved_component_name(&name) {
+                continue;
+            }
+            let file_type = entry.file_type().map_err(io_error)?;
+            if !file_type.is_dir() && !file_type.is_file() {
+                continue;
+            }
+            if listing.len() >= MAX_DIRECTORY_ENTRIES {
+                return Err(VfsError::DirectoryLimit);
+            }
+            let len = if file_type.is_file() {
+                entry.metadata().map_err(io_error)?.len()
+            } else {
+                0
+            };
+            listing.push(DirectoryEntry {
+                name,
+                is_directory: file_type.is_dir(),
+                len,
+            });
+        }
+        listing.sort_by_cached_key(|entry| folded(&entry.name));
+        Ok(listing)
     }
 }
 

@@ -23,6 +23,7 @@ xenora-frame = { path = "../frame" }
 xenora-xaudio2 = { path = "../xaudio2" }
 xenora-gameinput = { path = "../gameinput" }
 xenora-audio = { path = "../audio" }
+xenora-package-vfs = { path = "../package-vfs" }
 xenora-profile = { path = "../profile" }
 xenora-save = { path = "../save" }
 sha1 = "0.10.6"

@@ -108,6 +108,17 @@ It is a host interface for authored geometry: no guest or loader path uses it,
 no other GPU was tested, nothing here shows dedicated ray tracing hardware or
 Xbox behaviour, and independent acceptance is pending (#2868).
 
+## Guest package drive
+
+An opt-in [guest package drive](runtime/package-vfs.md#guest-package-drive)
+serves one host package directory to guest programs on `P:`, read-only or under
+a copy-on-write overlay. An original x86-64 PE program passed its read, change,
+persistence, refusal and C runtime scenarios on the interpreter and the ARM64
+translator in local runs on Apple Silicon. A file holds at most 64 MiB and the
+overlay 256 MiB and 4096 files. Independent acceptance and the human
+host-filesystem security review are pending; there is no Windows or Xbox
+comparison and no authentic package format.
+
 ## Remaining work
 
 - Native parallel guest execution is present only as an experimental opt-in

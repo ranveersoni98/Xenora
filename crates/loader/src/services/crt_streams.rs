@@ -23,6 +23,7 @@ use super::crt_files::{self, EACCES, EBADF, EEXIST, EINVAL, ENOENT, ENOSPC, ERAN
 use super::crt_format::{self, Floats, FormatError, Source};
 use super::crt_scan;
 use super::files::DriveEntry;
+use super::files::overlay_mount::is_package_key;
 use super::{ObjectState, ServicesState};
 use crate::cpu::ExitReason;
 use std::sync::Arc;
@@ -107,6 +108,8 @@ pub(super) struct StandardStreams {
     /// moves it, a spawned child inherits a copy of it, and relative file
     /// paths resolve against it (#1336).
     cwd: String,
+    /// Whether names on the package drive resolve, because a host mounted it.
+    package_drive: bool,
 }
 
 /// The standard input: bytes the host supplied before the run, after the
@@ -228,6 +231,14 @@ struct Scratch {
     message: Option<(u64, u64)>,
     /// The block `localeconv` returns.
     locale: Option<u64>,
+}
+
+/// `_chmod` of a package file: only making it writable can succeed.
+fn package_chmod(drive: &ObjectState, path: &str, mode: u32) -> Result<i32, Failed<i32>> {
+    drive
+        .package_chmod(path, mode & 0x80 == 0)
+        .map(|()| 0)
+        .map_err(|errno| Failed(-1, errno))
 }
 
 /// What a service returns when it fails with a result and an `errno` value:
@@ -744,12 +755,27 @@ impl StandardStreams {
         self.cwd = cwd;
     }
 
+    /// A name on the mounted package drive, normalized. The outer `None`
+    /// means the name is not one, the inner that the drive rejects it. A
+    /// service without a package drive route refuses such a name rather than
+    /// read it as a synthetic one.
+    pub(super) fn package_drive_name(&self, name: &str) -> Option<Option<String>> {
+        if self.package_drive {
+            super::files::overlay_mount::crt_name(name)
+        } else {
+            None
+        }
+    }
+
     /// A guest file name as the drive stores it, resolved against the
     /// working directory first exactly as the CRT resolves relative paths
     /// on Windows: absolute input passes through unchanged, so a path the
     /// caller already resolved is safe to resolve again.
     pub(super) fn resolve_path(&self, name: &[u8]) -> Option<String> {
         let text = std::str::from_utf8(name).ok()?;
+        if let Some(path) = self.package_drive_name(text) {
+            return path;
+        }
         let resolved = super::crt::resolve_directory(&self.cwd, text);
         ObjectState::drive_path(resolved.as_bytes())
     }
@@ -764,8 +790,13 @@ impl StandardStreams {
                 ..Input::default()
             },
             cwd: self.cwd.clone(),
+            package_drive: self.package_drive,
             ..StandardStreams::default()
         }
+    }
+
+    pub(super) fn enable_package_drive(&mut self) {
+        self.package_drive = true;
     }
 
     pub(super) fn output(&self) -> &[u8] {
@@ -1414,13 +1445,18 @@ impl StandardStreams {
         )
     }
 
-    /// `_commit`: the hosted drive is the storage, so a valid file-backed
-    /// descriptor has nothing to flush and answers success.
-    pub(super) fn commit_descriptor(&mut self, fd: i32) -> Outcome<i32> {
+    /// `_commit`: a valid file-backed descriptor answers success, after a
+    /// package file reached its overlay.
+    pub(super) fn commit_descriptor(&mut self, drive: &ObjectState, fd: i32) -> Outcome<i32> {
         if fd < 0 {
             return Ok(Err(Failed(-1, EBADF)));
         }
-        Ok(match self.opened.commit_descriptor(fd as u32) {
+        let fd = fd as u32;
+        let committed = self
+            .opened
+            .commit_descriptor(fd)
+            .and_then(|()| self.opened.commit_descriptor_file(drive, fd));
+        Ok(match committed {
             Ok(()) => Ok(0),
             Err(errno) => Err(Failed(-1, errno)),
         })
@@ -1441,6 +1477,7 @@ impl StandardStreams {
         // standard stream itself, which closes as on Windows - the CRT does
         // not reserve them - and every later operation on it fails with
         // EBADF. A second close has nothing to close and fails.
+        let committed = self.opened.commit_descriptor_file(drive, fd as u32);
         let closed = if fd < 3 && !self.opened.has_descriptor(fd as u32) {
             !self.opened.closed[fd as usize]
         } else {
@@ -1453,7 +1490,7 @@ impl StandardStreams {
             }
         }
         Ok(if closed {
-            Ok(0)
+            committed.map(|()| 0).map_err(|errno| Failed(-1, errno))
         } else {
             Err(Failed(-1, EBADF))
         })
@@ -2364,8 +2401,9 @@ impl StandardStreams {
         }
         match self.stream(file)? {
             Stream::File(file) => {
+                let committed = self.opened.commit_stream(drive, file);
                 self.opened.close(memory, drive, file);
-                Ok(Ok(0))
+                Ok(committed.map(|()| 0).map_err(|errno| Failed(-1, errno)))
             }
             // Closing a standard stream is legal on Windows - the CRT does
             // not reserve them - and every later operation on the descriptor
@@ -2476,8 +2514,11 @@ impl StandardStreams {
             // point of Windows dies rather than anything it names - the
             // drive remove resolves the matrix.
             DriveEntry::File | DriveEntry::Link => {
-                drive.drive_remove(&path);
-                Ok(0)
+                if !drive.drive_remove(&path) && is_package_key(&path) {
+                    Err(Failed(-1, EACCES))
+                } else {
+                    Ok(0)
+                }
             }
             DriveEntry::Directory => Err(Failed(-1, EACCES)),
             DriveEntry::Missing { .. } => Err(Failed(-1, ENOENT)),
@@ -2504,6 +2545,12 @@ impl StandardStreams {
         let (Some(from), Some(to)) = (from, to) else {
             return Ok(Err(Failed(-1, EINVAL)));
         };
+        if is_package_key(&from) || is_package_key(&to) {
+            return Ok(drive
+                .package_rename(&from, &to)
+                .map(|()| 0)
+                .map_err(|errno| Failed(-1, errno)));
+        }
         match drive.drive_entry(&from) {
             // Renaming a symlink renames the link itself, exactly as the
             // reparse point of Windows moves rather than its target.
@@ -2965,6 +3012,12 @@ impl StandardStreams {
         let Some(Some(path)) = self.drive_name_wide_resolved(memory, name)? else {
             return Ok(Err(Failed(-1, EINVAL)));
         };
+        if is_package_key(&path) {
+            return Ok(drive
+                .drive_mkdir(&path)
+                .map(|()| 0)
+                .map_err(|errno| Failed(-1, errno)));
+        }
         match drive.drive_entry(&path) {
             DriveEntry::Missing { parent: true } => {
                 if drive.drive_create_dir(&path) {
@@ -2991,6 +3044,9 @@ impl StandardStreams {
         let Some(Some(path)) = self.drive_name_resolved(memory, name)? else {
             return Ok(Err(Failed(-1, EINVAL)));
         };
+        if is_package_key(&path) {
+            return Ok(package_chmod(drive, &path, mode));
+        }
         if drive.drive_chmod(&path, mode & 0x80 == 0) {
             Ok(Ok(0))
         } else {
@@ -3012,6 +3068,9 @@ impl StandardStreams {
         let Some(Some(path)) = self.drive_name_wide_resolved(memory, name)? else {
             return Ok(Err(Failed(-1, EINVAL)));
         };
+        if is_package_key(&path) {
+            return Ok(package_chmod(drive, &path, mode));
+        }
         if drive.drive_chmod(&path, mode & 0x80 == 0) {
             Ok(Ok(0))
         } else {

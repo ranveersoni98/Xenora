@@ -111,16 +111,22 @@ Xbox behaviour, and independent acceptance is pending (#2868).
 ## Remaining work
 
 - Native parallel guest execution is present only as an experimental opt-in
-  integration (`Scheduler::run_parallel`, `--parallel-workers`). It uses
-  worker-local DBT arenas and a conservative process-wide checked-memory
-  boundary; pure register-only translated work can overlap, but memory,
-  atomics, translation probes and service calls serialize. Correctness
-  witnesses now pass with one, two, four and eight workers, while local release
-  medians on one Apple M1 Max show the memory-writing fixed workload slowing
-  from about 22-23 ms cooperatively to about 36/66/65 ms with 2/4/8 native
-  workers. Before it can be treated as a production multicore runtime it still
-  needs a realtime in-block executable-memory mutation retirement gate, a
-  page-granular memory model, audio integration, package startup support,
-  priority/affinity modeling and independent validation.
+  integration (`Scheduler::run_parallel`, `--parallel-workers`). The former
+  process-wide checked-memory mutex is replaced by a page-granular model:
+  striped read/write page locks (multiply-mixed 4 KiB page to stripe) carry
+  data exclusion, while backing-storage stability uses thread-local
+  announcements with a mutation flag/quiescence scan, so hot translated
+  accesses never read-modify-write a shared global cache line. Service
+  dispatch and memory-structure mutation remain serialized through the
+  structural boundary, and locked fallback instructions hold every stripe
+  because their operand is decoded inside the interpreter. Before it can be
+  treated as a production multicore runtime it still needs a realtime in-block
+  executable-memory mutation retirement gate with direct-link re-enablement,
+  service-side per-thread priority/affinity recording (the dispatch layer
+  already honors both), and independent validation. Workers now park
+  reactively on the dispatch condition variable instead of polling, the audio
+  pump is integrated through deadline-tightened parking, package startup
+  accepts `--parallel-workers`, and an adversarial cross-thread code-patching
+  witness passes with two and four workers.
 
 See the [current limitations](../README.md#current-limitations) for the outstanding items. The active research steps are: finish the remaining RDNA2 wave execution and mesh stages, translated texture sampling, broader resource binding and synchronization. Close independent claims, status, history and review findings against the current candidates, and verify the [runtime redistribution blockers](licenses.md#runtime-redistribution-review) before closing the redistribution gate (G11).

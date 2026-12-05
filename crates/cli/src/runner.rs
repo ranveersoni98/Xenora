@@ -311,9 +311,6 @@ impl Options {
         if worker && !program && !environment.is_empty() {
             return Err("--env applies to a hosted program".into());
         }
-        if parallel_workers.is_some() && !package.is_empty() {
-            return Err("--parallel-workers does not yet apply to --package execution".into());
-        }
         environment.validate()?;
         if (worker && startup_report) || (!worker && report_fd.is_some()) {
             return Err("invalid startup report option for this runner".into());
@@ -1037,58 +1034,81 @@ fn run_program(
                 wall.as_millis()
             );
         }
-        xenora_loader::package::run_package_startup_with_entry_observer(
-            &package,
-            xenora_loader::PackageStartupLayout {
-                arena: xenora_loader::module_layout::ModuleLayoutArena {
-                    base: IMAGE_BASE,
-                    size: options.mapped_image_budget,
+        let package_layout = xenora_loader::PackageStartupLayout {
+            arena: xenora_loader::module_layout::ModuleLayoutArena {
+                base: IMAGE_BASE,
+                size: options.mapped_image_budget,
+            },
+            stack_top: 0x200010000,
+            thread_tls_base: 0x300000000,
+        };
+        let package_scheduler = Some((Arc::clone(&state), DEFAULT_QUANTUM));
+        let startup = if let Some(workers) = options.parallel_workers {
+            xenora_loader::package::run_package_startup_parallel_with_entry_observer(
+                &package,
+                package_layout,
+                0,
+                imports,
+                steps,
+                package_scheduler,
+                workers,
+                |event| match event {
+                    xenora_loader::package::PackageEntryEvent::Entering { .. } => {
+                        entered = true;
+                        report_package_startup_stages(reporter, true);
+                        reporter.stage(Stage::EntryStarted);
+                    }
+                    xenora_loader::package::PackageEntryEvent::Leaving => left_entry = true,
                 },
-                stack_top: 0x200010000,
-                thread_tls_base: 0x300000000,
-            },
-            0,
-            imports,
-            steps,
-            Some((Arc::clone(&state), DEFAULT_QUANTUM)),
-            |event| match event {
-                xenora_loader::package::PackageEntryEvent::Entering { .. } => {
-                    entered = true;
-                    report_package_startup_stages(reporter, true);
-                    reporter.stage(Stage::EntryStarted);
+            )
+        } else {
+            xenora_loader::package::run_package_startup_with_entry_observer(
+                &package,
+                package_layout,
+                0,
+                imports,
+                steps,
+                package_scheduler,
+                |event| match event {
+                    xenora_loader::package::PackageEntryEvent::Entering { .. } => {
+                        entered = true;
+                        report_package_startup_stages(reporter, true);
+                        reporter.stage(Stage::EntryStarted);
+                    }
+                    xenora_loader::package::PackageEntryEvent::Leaving => left_entry = true,
+                },
+            )
+        };
+        startup
+            .map_err(|error| {
+                match &error {
+                    PackageStartupError::Graph(
+                        ModuleGraphError::InvalidPe { module, .. }
+                        | ModuleGraphError::TruncatedDataDirectory { module, .. },
+                    ) if module.index == 0 => {}
+                    PackageStartupError::Graph(_) => failure_phase = FailurePhase::Admission,
+                    PackageStartupError::Initialization { .. } => {
+                        report_package_startup_stages(reporter, false);
+                    }
+                    _ => {}
                 }
-                xenora_loader::package::PackageEntryEvent::Leaving => left_entry = true,
-            },
-        )
-        .map_err(|error| {
-            match &error {
-                PackageStartupError::Graph(
-                    ModuleGraphError::InvalidPe { module, .. }
-                    | ModuleGraphError::TruncatedDataDirectory { module, .. },
-                ) if module.index == 0 => {}
-                PackageStartupError::Graph(_) => failure_phase = FailurePhase::Admission,
-                PackageStartupError::Initialization { .. } => {
-                    report_package_startup_stages(reporter, false);
+                Box::new(error) as Box<dyn Error>
+            })
+            .map(|result| {
+                package_initialization_started = !result.diagnostics.initialization.is_empty();
+                if options.trace {
+                    eprintln!(
+                        "trace package imports={} initialization={}",
+                        result.diagnostics.imports.len(),
+                        result.diagnostics.initialization.len()
+                    );
                 }
-                _ => {}
-            }
-            Box::new(error) as Box<dyn Error>
-        })
-        .map(|result| {
-            package_initialization_started = !result.diagnostics.initialization.is_empty();
-            if options.trace {
-                eprintln!(
-                    "trace package imports={} initialization={}",
-                    result.diagnostics.imports.len(),
-                    result.diagnostics.initialization.len()
-                );
-            }
-            let shutdown = result.diagnostics.shutdown;
-            package_shutdown_fault = shutdown
-                .into_iter()
-                .find(|record| matches!(record.outcome, InitializationOutcome::Fault(_)));
-            result.execution
-        })
+                let shutdown = result.diagnostics.shutdown;
+                package_shutdown_fault = shutdown
+                    .into_iter()
+                    .find(|record| matches!(record.outcome, InitializationOutcome::Fault(_)));
+                result.execution
+            })
     };
     // Whatever the program wrote is shown, however the run ended. From here
     // the deadline no longer writes it.

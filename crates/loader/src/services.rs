@@ -6315,6 +6315,32 @@ pub(crate) mod handlers {
         Ok(CURRENT_PROCESS)
     }
 
+    /// `FlushInstructionCache`. On the x86-64 hardware being emulated the
+    /// instruction fetch is already coherent with data writes after the
+    /// documented cross-modifying-code synchronization, and in Xenora every
+    /// block selection revalidates the guest source bytes of both engines, so
+    /// the synchronization this call represents is architecturally complete
+    /// without further action. What remains is the contract: the process must
+    /// be this one, and the range must wrap nothing.
+    pub fn flush_instruction_cache(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        base: u64,
+        size: u64,
+    ) -> Outcome<bool> {
+        if !context.state.is_current_process(context.teb, process) {
+            return context
+                .state
+                .fail(context.teb, ERROR_INVALID_PARAMETER, false);
+        }
+        if size != 0 && base.checked_add(size).is_none() {
+            return context
+                .state
+                .fail(context.teb, ERROR_INVALID_PARAMETER, false);
+        }
+        Ok(true)
+    }
+
     pub fn get_process_id(context: &mut ServiceContext<'_>, process: u64) -> Outcome<u32> {
         if context.state.is_current_process(context.teb, process) {
             return Ok(context.state.process_id);

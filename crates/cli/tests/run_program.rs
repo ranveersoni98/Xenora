@@ -413,6 +413,30 @@ fn parallel_workers_option_runs_a_threaded_program_end_to_end() {
 }
 
 #[test]
+fn parallel_workers_option_runs_a_packaged_threaded_program_end_to_end() {
+    // The lock-free ring root is freestanding; the unrelated committed scene
+    // DLL only selects package startup. Two native workers then schedule the
+    // ring's guest threads through the parallel package path.
+    let companion = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pe/package-scene/xenora_scene.dll");
+    let run = run_program(
+        &lockfree_ring(),
+        &[
+            "--parallel-workers",
+            "2",
+            "--package",
+            companion.to_str().unwrap(),
+            "--max-steps",
+            "40000000",
+        ],
+        &[],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert_eq!(run.stderr, "");
+}
+
+#[test]
 fn any_executable_runs_with_its_arguments_output_and_exit_status() {
     for level in ["O0", "O1", "O2", "Os"] {
         let name = format!("gate-a2-{level}");

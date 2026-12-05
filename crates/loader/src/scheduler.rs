@@ -176,7 +176,7 @@ struct SharedMemoryPtr {
 }
 
 // SAFETY: the pointer is only an opaque capability. Parallel code materializes
-// references solely while holding PARALLEL_MEMORY_LOCK.
+// references solely while holding the structural write side of the page-lock table.
 unsafe impl Send for SharedMemoryPtr {}
 // SAFETY: as for Send; shared ownership of the capability does not itself
 // permit unsynchronized access.
@@ -186,9 +186,7 @@ fn with_parallel_memory<R>(
     memory: SharedMemoryPtr,
     operation: impl FnOnce(&mut GuestMemory) -> R,
 ) -> R {
-    let _guard = crate::parallel::shared_memory::PARALLEL_MEMORY_LOCK
-        .lock()
-        .expect("parallel guest memory lock");
+    let _guard = crate::parallel::page_locks::PARALLEL_PAGE_LOCKS.structural();
     // SAFETY: the guard above is the shared-memory exclusion boundary and the
     // scheduler keeps the addressed GuestMemory alive for the scoped run.
     unsafe { operation(&mut *memory.pointer) }
@@ -416,6 +414,53 @@ impl Scheduler {
     /// one worker wins each advancement and all workers observe the same
     /// monotonic count, rather than jumping directly to a deadline while a
     /// signal retry is still pending.
+    /// Seal admission when only untimed externally wakeable work remains. The
+    /// dispatch primitive still owns the resulting deadlock observation.
+    /// Reactive rather than polled: the idle transition can only happen when
+    /// a lease is returned, and the returning worker always passes through
+    /// this tick before parking, waking every parked claimer through the
+    /// sealing notification.
+    fn parallel_idle_tick(&self, shared: &ParallelShared) {
+        if shared.dispatch.idle().unwrap_or(false) {
+            let _ = shared.dispatch.seal_if_idle();
+        }
+    }
+
+    /// Advance the audio model when its quantum is due, mirroring the
+    /// cooperative scheduler's per-turn pump. The pump thread it creates is
+    /// an ordinary service-side guest thread: the mirroring pass in the same
+    /// worker iteration admits it to dispatch.
+    fn parallel_audio_tick(&self, shared: &ParallelShared) {
+        let due = self
+            .state
+            .audio_deadline()
+            .is_some_and(|deadline| self.state.clock.performance_count() >= deadline);
+        if !due {
+            return;
+        }
+        let fault = with_parallel_memory(shared.memory, |memory| {
+            self.state.schedule_audio_pump(memory)
+        })
+        .err();
+        if let Some(reason) = fault {
+            shared.record(Outcome::Fault {
+                thread: 0,
+                reason,
+                rip: 0,
+            });
+            let _ = shared.dispatch.cancel();
+        }
+    }
+
+    /// Host instant of the next audio quantum, so a parked worker wakes in
+    /// time to pump even when no guest thread is runnable.
+    fn parallel_audio_host_deadline(&self) -> Option<Instant> {
+        let deadline = self.state.audio_deadline()?;
+        let now = self.state.clock.performance_count();
+        let remaining = deadline.saturating_sub(now);
+        Some(Instant::now() + Duration::from_nanos(remaining.saturating_mul(100)))
+    }
+
     fn parallel_clock_tick(&self, shared: &ParallelShared) {
         let elapsed =
             u64::try_from(shared.clock_started.elapsed().as_nanos() / 100).unwrap_or(u64::MAX);
@@ -444,14 +489,6 @@ impl Scheduler {
                 }
                 return;
             }
-        }
-    }
-
-    /// Seal admission when only untimed externally wakeable work remains. The
-    /// dispatch primitive still owns the resulting deadlock observation.
-    fn parallel_idle_tick(&self, shared: &ParallelShared) {
-        if shared.dispatch.idle().unwrap_or(false) {
-            let _ = shared.dispatch.seal_if_idle();
         }
     }
 
@@ -514,11 +551,21 @@ impl Scheduler {
                 return;
             }
             self.parallel_clock_tick(&shared);
+            self.parallel_audio_tick(&shared);
             self.parallel_mirror_threads(&shared);
             self.parallel_idle_tick(&shared);
-            let claim = shared
-                .dispatch
-                .claim(worker, Instant::now() + Duration::from_millis(2));
+            // Park reactively: every event that can produce work — submit,
+            // wake, lease return, cancel — notifies the dispatch condvar;
+            // timed retries wake claimers at their own deadlines; terminal
+            // sealing happens inside the claim evaluation itself. The distant
+            // caller deadline is only a safety net, never a polling loop; an
+            // audio quantum due sooner tightens it so the pump keeps time
+            // even with every guest thread parked.
+            let mut deadline = Instant::now() + Duration::from_secs(3600);
+            if let Some(audio) = self.parallel_audio_host_deadline() {
+                deadline = deadline.min(audio);
+            }
+            let claim = shared.dispatch.claim(worker, deadline);
             let lease = match claim {
                 Ok(crate::parallel::dispatch::Claim::Work(lease)) => lease,
                 Ok(crate::parallel::dispatch::Claim::Timeout) => continue,
@@ -927,10 +974,9 @@ impl Scheduler {
             // Memory is the outermost lock in parallel mode. Service dispatch
             // already uses memory -> thread-table order; taking the table first
             // here would deadlock against a concurrent service call.
-            let _memory_guard = crate::parallel::shared_memory::PARALLEL_MEMORY_LOCK
-                .lock()
-                .expect("parallel guest memory lock");
-            // SAFETY: the guard above is the shared-memory exclusion boundary.
+            let _memory_guard = crate::parallel::page_locks::PARALLEL_PAGE_LOCKS.structural();
+            // SAFETY: the structural write side above is the shared-memory
+            // exclusion boundary for every participant.
             let memory = unsafe { &mut *memory.pointer };
             let mut table = self.state.threads.lock().expect("guest thread table");
             let Some(thread) = table.threads.get_mut(&id) else {

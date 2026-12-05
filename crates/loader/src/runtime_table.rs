@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1169] = [
+pub static SERVICES: [ServiceMetadata; 1170] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -41,6 +41,17 @@ pub static SERVICES: [ServiceMetadata; 1169] = [
         failure: "never",
         reference: "processthreadsapi.h GetCurrentProcess",
         tests: &["identity_services_return_documented_pseudo_handles_and_ids"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlushInstructionCache",
+        parameters: &[Parameter { name: "process", kind: "handle" }, Parameter { name: "base", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "bool32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER",
+        reference: "processthreadsapi.h FlushInstructionCache",
+        tests: &["guest_smc_patch::parallel_workers_observe_the_cross_thread_patch"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -12905,6 +12916,16 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_current_process(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlushInstructionCache", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::flush_instruction_cache(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

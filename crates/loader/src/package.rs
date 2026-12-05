@@ -453,9 +453,60 @@ pub fn run_package_startup_with_entry_observer(
     package: &[PackageModule<'_>],
     layout: PackageStartupLayout,
     entry_image: usize,
+    imports: ImportRegistry,
+    entry_budget: usize,
+    scheduler: Option<(Arc<ServicesState>, usize)>,
+    observe: impl FnMut(PackageEntryEvent),
+) -> Result<PackageStartupResult, PackageStartupError> {
+    run_package_startup_impl(
+        package,
+        layout,
+        entry_image,
+        imports,
+        entry_budget,
+        scheduler,
+        None,
+        observe,
+    )
+}
+
+/// Parallel-scheduler variant of [`run_package_startup_with_entry_observer`].
+/// The entry point runs under `Scheduler::run_parallel` with `workers` native
+/// workers while package initialization and detach callbacks keep their
+/// existing single-threaded semantics. `workers` uses the same contract as
+/// the standalone startup path.
+#[allow(clippy::too_many_arguments)]
+pub fn run_package_startup_parallel_with_entry_observer(
+    package: &[PackageModule<'_>],
+    layout: PackageStartupLayout,
+    entry_image: usize,
+    imports: ImportRegistry,
+    entry_budget: usize,
+    scheduler: Option<(Arc<ServicesState>, usize)>,
+    workers: usize,
+    observe: impl FnMut(PackageEntryEvent),
+) -> Result<PackageStartupResult, PackageStartupError> {
+    run_package_startup_impl(
+        package,
+        layout,
+        entry_image,
+        imports,
+        entry_budget,
+        scheduler,
+        Some(workers),
+        observe,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_package_startup_impl(
+    package: &[PackageModule<'_>],
+    layout: PackageStartupLayout,
+    entry_image: usize,
     mut imports: ImportRegistry,
     entry_budget: usize,
     scheduler: Option<(Arc<ServicesState>, usize)>,
+    parallel_workers: Option<usize>,
     mut observe: impl FnMut(PackageEntryEvent),
 ) -> Result<PackageStartupResult, PackageStartupError> {
     if package.is_empty() {
@@ -901,8 +952,13 @@ pub fn run_package_startup_with_entry_observer(
             main_teb: entry_cpu.gs_base,
         });
         let result = if let Some((state, quantum)) = scheduler {
-            crate::scheduler::Scheduler::new(state, quantum)
-                .run(&mut engine, &mut memory, &entry_cpu, entry_budget)
+            let scheduler = crate::scheduler::Scheduler::new(state, quantum);
+            let scheduled = if let Some(workers) = parallel_workers {
+                scheduler.run_parallel(&engine, &mut memory, &entry_cpu, entry_budget, workers)
+            } else {
+                scheduler.run(&mut engine, &mut memory, &entry_cpu, entry_budget)
+            };
+            scheduled
                 .map(|report| ExecutionResult {
                     instructions_executed: report.instructions,
                     final_state: report.main,

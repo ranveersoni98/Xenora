@@ -44,6 +44,13 @@ service kernel32.dll GetCurrentProcess() -> handle
     ref processthreadsapi.h GetCurrentProcess
     test identity_services_return_documented_pseudo_handles_and_ids
 
+service kernel32.dll FlushInstructionCache(process: handle, base: ptr, size: u64) -> bool32
+    handler flush_instruction_cache
+    status implemented
+    fails 0 with ERROR_INVALID_PARAMETER
+    ref processthreadsapi.h FlushInstructionCache
+    test guest_smc_patch::parallel_workers_observe_the_cross_thread_patch
+
 service kernel32.dll GetProcessId(process: handle) -> u32
     handler get_process_id
     status partial

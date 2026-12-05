@@ -772,15 +772,16 @@ fn compat_destroy_wide(memory: &mut GuestMemory, object: u64) -> Result<u64, Exi
     Ok(object)
 }
 
-fn compat_getloc(memory: &mut GuestMemory, ret: u64, object: u64) -> Result<u64, ExitReason> {
+// PHOENIX CII: streambuf locale ABI.
+fn compat_getloc(memory: &mut GuestMemory, shared: &LocaleShared, object: u64, ret: u64) -> Result<u64, ExitReason> {
     compat_validate(memory, object)?;
-    let locale = memory
-        .read_u64(field(object, PLOCALE)?)
-        .map_err(ExitReason::MemoryFault)?;
-    memory
-        .write_u64(field(ret, 0)?, locale)
-        .map_err(ExitReason::MemoryFault)?;
-    Ok(locale)
+    let wrapper = memory.read_u64(field(object, PLOCALE)?).map_err(ExitReason::MemoryFault)?;
+    let expanded = std::env::var_os("XENORA_MSVC_GETLOC_LAYOUT").as_deref() == Some(std::ffi::OsStr::new("ptr8"));
+    let result = super::msvc_locale::cii_copy_stream_locale(memory, shared, wrapper, ret, object, expanded)?;
+    if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+        eprintln!("[phoenix-cii-getloc] object={object:#x} wrapper={wrapper:#x} result={result:#x} expanded={expanded}");
+    }
+    Ok(result)
 }
 
 fn compat_wide_pninc(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
@@ -1524,9 +1525,8 @@ pub(super) fn sb_wide_pninc_typed(
 pub(super) fn sb_narrow_getloc_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
-    result: u64,
     object: u64,
+    result: u64,
 ) -> Result<u64, ExitReason> {
-    let _ = state;
-    compat_getloc(memory, result, object)
+    compat_getloc(memory, &state.msvc_locale_shared, object, result)
 }

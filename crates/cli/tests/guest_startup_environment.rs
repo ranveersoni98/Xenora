@@ -80,7 +80,11 @@ fn persistent_cli_worker_receives_the_explicit_environment_before_ready() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"ready\ndone frames=0\n");
-    assert!(output.stderr.is_empty());
+    assert!(
+        output.stderr.is_empty(),
+        "Unexpected worker stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

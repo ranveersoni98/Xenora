@@ -356,6 +356,9 @@ struct ObjectState {
     /// Pending launches and open handles own the process objects.
     child_processes: BTreeMap<u32, Weak<ChildProcess>>,
     files: BTreeMap<String, Arc<Mutex<SparsePageStorage>>>,
+    // PHOENIX_CXIII_STREAM: metadata entries share the existing name/handle
+    // model; actual bytes are obtained only through the admitted descriptor.
+    cxiii_streams: BTreeMap<String, std::fs::File>,
     /// Per-file times as Windows FILETIMEs: creation, access, write. An
     /// entry appears when the file does and moves with it; a file without
     /// one reports the fixed Unix epoch, the answer of a drive that does
@@ -1607,7 +1610,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     graphics::register(registry, &state);
     graphics_frame::register(registry, &state);
     ffx_loader_public::register(registry);
-    dstorage_identity::register(registry);
+    dstorage_identity::register(registry, &state);
     xg_linear::register(registry);
     texture_layout_fixture::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
@@ -1805,9 +1808,30 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             Ok(1)
         },
     );
+    // CXIV: opt-in, guest-owned physical-page descriptors. No native GPU mappings.
+    if std::env::var_os("XENORA_CXIV_PHYSICAL_PAGES").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let s = state.clone();
+        registry.register_with_status("xmem.dll", "XMemAllocatePhysicalPages", ServiceStatus::Partial,
+            move |a, c, m| match m.cxiv_allocate_pages(a.rcx, a.rdx, a.r8) {
+                Ok(n) => {
+                    eprintln!("[phoenix-cxiv] allocate flags={:#x} pages={} bytes={}", a.rcx, n, n * 65536);
+                    Ok(1)
+                },
+                Err(e) => { eprintln!("[phoenix-cxiv] allocate rejected flags={:#x} error={}", a.rcx, e); s.fail(c.gs_base, e, 0) }
+            });
+        let s = state.clone();
+        registry.register_with_status("xmem.dll", "XMemFreePhysicalPages", ServiceStatus::Partial,
+            move |a, c, m| match m.cxiv_free_pages(a.rcx, a.rdx) {
+                Ok(()) => { eprintln!("[phoenix-cxiv] free pages={}", a.rcx); Ok(1) },
+                Err(e) => s.fail(c.gs_base, e, 0),
+            });
+    } else {
+        for sym in ["XMemAllocatePhysicalPages", "XMemFreePhysicalPages"] {
+            registry.register_with_status("xmem.dll", sym, ServiceStatus::Partial,
+                |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)));
+        }
+    }
     for sym in [
-        "XMemAllocatePhysicalPages",
-        "XMemFreePhysicalPages",
         "XMemMapPhysicalPages",
         "XMemMapPhysicalPagesScatter",
         "XMemTransferMemory",
@@ -3301,18 +3325,25 @@ pub(crate) mod handlers {
         context: &mut ServiceContext<'_>,
         object: u64,
         buffer: u64,
+        most_derived: u64,
     ) -> Outcome<u64> {
         super::msvc_ios_lifecycle::wide_basic_iostream_ctor_typed(
             context.state,
             context.memory,
             object,
             buffer,
+            most_derived,
         )
     }
 
     /// basic_iostream destructor, narrow and wide spellings.
     pub fn basic_iostream_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
         super::msvc_ios_lifecycle::basic_iostream_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// Wide basic_iostream destructor: optional compiler-adjusted base ABI.
+    pub fn wide_basic_iostream_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::wide_basic_iostream_dtor_typed(context.state, context.memory, object)
     }
 
     /// rdbuf query.
@@ -10130,10 +10161,10 @@ pub(crate) mod handlers {
 
     pub fn sb_narrow_getloc(
         context: &mut ServiceContext<'_>,
-        result: u64,
         object: u64,
+        result: u64,
     ) -> Outcome<u64> {
-        super::msvc_streambuf::sb_narrow_getloc_typed(context.state, context.memory, result, object)
+        super::msvc_streambuf::sb_narrow_getloc_typed(context.state, context.memory, object, result)
     }
 
     pub fn sb_overflow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {

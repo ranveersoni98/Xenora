@@ -228,9 +228,8 @@ pub(super) fn destroy_basic_ios(
 /// A true `_Isstd` would claim a global standard-stream slot, which Xenora's
 /// synthesized standard streams do not own; refuse before mutating the object.
 /// The Microsoft x64 compiler passes a hidden trailing most-derived argument:
-/// a zero value means the object is being inherited into a further-derived
-/// stream, whose construction vtables and shared-base ownership stay explicit
-/// refusals here.
+/// a zero value means inherited construction; resolve the caller-owned
+/// vbtable in the bounded aligned forward-layout contract.
 fn construct_basic_istream(
     memory: &mut GuestMemory,
     object: u64,
@@ -239,21 +238,32 @@ fn construct_basic_istream(
     most_derived: bool,
     locale_state: &LocaleShared,
 ) -> Result<u64, ExitReason> {
-    if standard || !most_derived {
+    if standard {
         return Err(LIMIT);
     }
-    validate(memory, object, ISTREAM_IOS + 88)?;
-    memory
-        .write_u64(field(object, ISTREAM_GCOUNT)?, 0)
-        .map_err(ExitReason::MemoryFault)?;
-    initialize(
-        memory,
-        field(object, ISTREAM_IOS)?,
-        buffer,
-        false,
-        false,
-        locale_state,
-    )?;
+    // PHOENIX C: inherited narrow istream uses the caller's vbtable.
+    // A complete object retains the existing standalone layout contract.
+    let ios = if most_derived {
+        validate(memory, object, ISTREAM_IOS + 88)?;
+        field(object, ISTREAM_IOS)?
+    } else {
+        let table = memory.read_u64(object).map_err(ExitReason::MemoryFault)?;
+        // Uninitialized/foreign vbtables remain a bounded refusal. Do not
+        // substitute the standalone offset or write to guessed storage.
+        let displacement = memory.read_u32(field(table, 4)?).map_err(|_| LIMIT)? as i32;
+        if displacement < ISTREAM_IOS as i32 || displacement % 8 != 0 {
+            return Err(LIMIT);
+        }
+        field(object, displacement as u64)?
+    };
+    let gcount = field(object, ISTREAM_GCOUNT)?;
+    memory.validate_access(gcount, 8, "write").map_err(ExitReason::MemoryFault)?;
+    memory.validate_access(ios, 96, "write").map_err(ExitReason::MemoryFault)?;
+    initialize(memory, ios, buffer, false, false, locale_state)?;
+    memory.write_u64(gcount, 0).map_err(ExitReason::MemoryFault)?;
+    if !most_derived && std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+        eprintln!("[phoenix-c-istream] object={object:#x} ios={ios:#x} buffer={buffer:#x}");
+    }
     Ok(object)
 }
 
@@ -545,8 +555,8 @@ pub(super) fn basic_istream_ctor_typed(
         memory,
         object,
         buffer,
-        noinit != 0,
-        vbase != 0,
+        noinit as u8 != 0,
+        vbase as u32 != 0,
         &state.msvc_locale_shared,
     )
 }
@@ -581,13 +591,48 @@ pub(super) fn basic_iostream_ctor_typed(
 }
 
 /// basic_iostream constructor, wide spelling.
+// PHOENIX XCIV: resolve the caller-owned wide iostream virtual base.
+// The hidden MS x64 constructor argument is a 32-bit integer. A zero
+// identifies a base-subobject construction, whose vbtables the caller owns.
+fn wide_iostream_base(
+    memory: &GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let first = memory.read_u64(object).map_err(ExitReason::MemoryFault)?;
+    let second_base = field(object, 16)?;
+    let second = memory.read_u64(second_base).map_err(ExitReason::MemoryFault)?;
+    let first_disp = memory.read_u32(field(first, 4)?).map_err(ExitReason::MemoryFault)? as i32;
+    let second_disp = memory.read_u32(field(second, 4)?).map_err(ExitReason::MemoryFault)? as i32;
+    // This bounded model supports the normal forward, aligned virtual-base
+    // layout, with both the istream and ostream vbtable agreeing. Never
+    // turn an invalid table into a standalone layout or guess a displacement.
+    if first_disp < IOSTREAM_IOS as i32 || first_disp % 8 != 0
+        || i64::from(first_disp) != 16 + i64::from(second_disp)
+    {
+        return Err(LIMIT);
+    }
+    let ios = field(object, first_disp as u64)?;
+    validate(memory, ios, BASIC_IOS_LAST_FIELD)?;
+    Ok(ios)
+}
+
 pub(super) fn wide_basic_iostream_ctor_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
     object: u64,
     buffer: u64,
+    most_derived: u64,
 ) -> Result<u64, ExitReason> {
-    construct_basic_iostream(memory, object, buffer, true, &state.msvc_locale_shared)
+    if most_derived as u32 != 0 {
+        // Retain the existing bounded complete-object contract.
+        return construct_basic_iostream(memory, object, buffer, true, &state.msvc_locale_shared);
+    }
+    let ios = wide_iostream_base(memory, object)?;
+    // Validate the gcount location before allocating/initializing the base.
+    memory.read_u64(field(object, IOSTREAM_GCOUNT)?).map_err(ExitReason::MemoryFault)?;
+    initialize(memory, ios, buffer, false, true, &state.msvc_locale_shared)?;
+    memory.write_u64(field(object, IOSTREAM_GCOUNT)?, 0).map_err(ExitReason::MemoryFault)?;
+    Ok(object)
 }
 
 /// basic_iostream destructors, both narrow and wide spellings.
@@ -596,6 +641,40 @@ pub(super) fn basic_iostream_dtor_typed(
     memory: &mut GuestMemory,
     object: u64,
 ) -> Result<u64, ExitReason> {
+    destroy_basic_iostream(memory, &state.msvc_ios_storage, object)
+}
+
+// PHOENIX XCIX: adjusted wide iostream base destructor.
+// Under the Microsoft x64 vtordisp(2) ABI, the ordinary ??1 entry for this
+// virtual-base class receives this adjusted by its standalone virtual-base
+// offset (32). The caller owns destruction of the shared virtual basic_ios.
+// The public iostream/istream/ostream destructor bodies own no other data.
+// Keep the historical complete-object synthetic fixture contract by default.
+fn wide_iostream_base_dtor(
+    memory: &GuestMemory,
+    adjusted: u64,
+) -> Result<u64, ExitReason> {
+    let object = adjusted.checked_sub(IOSTREAM_IOS).ok_or(LIMIT)?;
+    let ios = wide_iostream_base(memory, object)?;
+    // Refuse unrelated/unreadable objects instead of falling back to cleanup
+    // at an invented offset. The separate basic_ios dtor owns the locale.
+    memory.read_u64(field(ios, 64)?).map_err(ExitReason::MemoryFault)?;
+    if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+        eprintln!("[xcix-iostream-dtor] adjusted={adjusted:#x} object={object:#x} ios={ios:#x} mode=base-only");
+    }
+    Ok(0)
+}
+
+pub(super) fn wide_basic_iostream_dtor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    if std::env::var_os("XENORA_MSVC_IOSTREAM_DTOR_ABI").as_deref()
+        == Some(std::ffi::OsStr::new("base"))
+    {
+        return wide_iostream_base_dtor(memory, object);
+    }
     destroy_basic_iostream(memory, &state.msvc_ios_storage, object)
 }
 

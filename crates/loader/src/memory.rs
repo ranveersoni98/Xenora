@@ -700,6 +700,8 @@ struct RuntimeTlsSlot {
 #[derive(Default, Clone)]
 pub struct GuestMemory {
     regions: Vec<MappedRegion>,
+    cxiv_physical_pages: std::collections::BTreeMap<u64, SparsePageStorage>,
+    cxiv_next_physical: u64,
     /// Exact requested size of each live heap allocation, keyed by owning
     /// heap and base. Heap commits are page granular (see
     /// `map_heap_allocation`), so the region length is the commit, not the
@@ -5161,5 +5163,88 @@ impl GuestMemory {
             }
         }
         union
+    }
+}
+
+impl GuestMemory {
+
+    /// Experimental allocation-only contract: 64 KiB guest-owned logical
+    /// pages, with zero-initialized sparse backing; no CPU or GPU aliases yet.
+    pub(crate) fn cxiv_allocate_pages(&mut self, flags: u64, count_ptr: u64, array: u64) -> Result<u64, u32> {
+        const MAX_PAGES: usize = 16 * 1024 * 1024 * 1024usize / 65536;
+        if flags != 0x280 { return Err(50); }
+        if count_ptr == 0 || array == 0 || count_ptr % 8 != 0 || array % 8 != 0 { return Err(87); }
+        let count = self.read_u64(count_ptr).map_err(|_| 998u32)?;
+        let n = usize::try_from(count).map_err(|_| 87u32)?;
+        if n == 0 || n > MAX_PAGES { return Err(87); }
+        if n > MAX_PAGES.saturating_sub(self.cxiv_physical_pages.len()) { return Err(8); }
+        let bytes = n.checked_mul(8).ok_or(87u32)?;
+        let end = array.checked_add(bytes as u64).ok_or(87u32)?;
+        let count_end = count_ptr.checked_add(8).ok_or(87u32)?;
+        if array < count_end && count_ptr < end { return Err(87); }
+        self.validate_access(array, bytes, "write").map_err(|_| 998u32)?;
+        self.validate_access(count_ptr, 8, "write").map_err(|_| 998u32)?;
+        // Tokens are software-only aligned identifiers, not host PFNs.
+        let first = self.cxiv_next_physical.max(0x10000);
+        let next = first.checked_add(count.checked_mul(16).ok_or(8u32)?).ok_or(8u32)?;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(bytes).map_err(|_| 8u32)?;
+        for i in 0..count { raw.extend_from_slice(&(first + i * 16).to_le_bytes()); }
+        // Full allocation only. The in/out count already equals the actual count.
+        self.write_bytes(array, &raw).map_err(|_| 998u32)?;
+        for i in 0..count {
+            let mut page = SparsePageStorage::default();
+            page.set_len(65536);
+            self.cxiv_physical_pages.insert(first + i * 16, page);
+        }
+        self.cxiv_next_physical = next;
+        Ok(count)
+    }
+
+    pub(crate) fn cxiv_free_pages(&mut self, count: u64, array: u64) -> Result<(), u32> {
+        let n = usize::try_from(count).map_err(|_| 87u32)?;
+        if n == 0 || n > self.cxiv_physical_pages.len() || array == 0 || array % 8 != 0 { return Err(87); }
+        let bytes = n.checked_mul(8).ok_or(87u32)?;
+        self.validate_access(array, bytes, "read").map_err(|_| 998u32)?;
+        let mut tokens = std::collections::BTreeSet::new();
+        for i in 0..count {
+            let p = array.checked_add(i * 8).ok_or(87u32)?;
+            let token = self.read_u64(p).map_err(|_| 998u32)?;
+            if !self.cxiv_physical_pages.contains_key(&token) || !tokens.insert(token) { return Err(87); }
+        }
+        for token in tokens { self.cxiv_physical_pages.remove(&token); }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod phoenix_cxiv_tests {
+    use super::*;
+    #[test]
+    fn cxiv_physical_lifetime_and_rejections() {
+        let mut m = GuestMemory::new();
+        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        let count = 0x100000;
+        let array = 0x100100;
+        m.write_u64(count, 2).unwrap();
+        assert_eq!(m.cxiv_allocate_pages(0, count, array), Err(50));
+        assert_eq!(m.cxiv_allocate_pages(0x280, count, count), Err(87));
+        assert!(m.cxiv_physical_pages.is_empty());
+        assert_eq!(m.cxiv_allocate_pages(0x280, count, array), Ok(2));
+        assert_eq!(m.read_u64(count).unwrap(), 2);
+        let a = m.read_u64(array).unwrap();
+        let b = m.read_u64(array + 8).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(m.cxiv_physical_pages[&a].len(), 65536);
+        assert_eq!(m.cxiv_physical_pages[&a].allocated_bytes(), 0);
+        m.write_u64(array + 8, a).unwrap();
+        assert_eq!(m.cxiv_free_pages(2, array), Err(87));
+        assert_eq!(m.cxiv_physical_pages.len(), 2);
+        m.write_u64(array + 8, b).unwrap();
+        assert_eq!(m.cxiv_free_pages(2, array), Ok(()));
+        assert_eq!(m.cxiv_free_pages(2, array), Err(87));
+        assert!(m.cxiv_physical_pages.is_empty());
+        assert_eq!(m.cxiv_allocate_pages(0x280, count, array), Ok(2));
+        assert_ne!(m.read_u64(array).unwrap(), a);
     }
 }

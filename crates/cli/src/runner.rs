@@ -239,6 +239,91 @@ fn install_fixture_data(options: &Options, state: &ServicesState) -> Result<(), 
     Ok(())
 }
 
+// PHOENIX CXII: bounded multi-asset snapshots.
+// The original environment variable remains one literal path. EXTRA accepts
+// native OS path-list syntax. Only explicitly selected regular files are read.
+fn install_asset_snapshot(state: &ServicesState) -> Result<(), Box<dyn Error>> {
+    const PER_FILE: usize = 8 * 1024 * 1024;
+    const TOTAL: usize = 12 * 1024 * 1024;
+    let mut paths = Vec::<PathBuf>::new();
+    if let Some(source) = std::env::var_os("XENORA_ASSET_SNAPSHOT") {
+        paths.push(PathBuf::from(source));
+    }
+    if let Some(extra) = std::env::var_os("XENORA_ASSET_SNAPSHOT_EXTRA") {
+        for path in std::env::split_paths(&extra) {
+            if paths.len() >= 4 {
+                return Err("asset snapshot count exceeds four".into());
+            }
+            paths.push(path);
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str())
+            .ok_or("asset snapshot requires a UTF-8 basename")?;
+        if name.is_empty() || name.len() > 128 || name.starts_with('.')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || !name.to_ascii_lowercase().ends_with(".rpf") {
+            return Err("asset snapshot requires an ordinary .rpf basename".into());
+        }
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err("duplicate asset snapshot basename".into());
+        }
+        let mut file = open_regular(&path, None, "asset snapshot must be a regular file")?;
+        let remaining = TOTAL.saturating_sub(total);
+        let bytes = read_program_snapshot(&mut file, PER_FILE.min(remaining) as _)?;
+        total = total.checked_add(bytes.len()).filter(|n| *n <= TOTAL)
+            .ok_or("asset snapshots exceed aggregate admission limit")?;
+        state.provision_asset_snapshot(name, &bytes)?;
+        eprintln!("[phoenix-cvi-asset] admitted name={name:?} bytes={} mode=snapshot", bytes.len());
+        eprintln!("[phoenix-cxii] admitted name={name:?} bytes={} total={total}", bytes.len());
+    }
+    Ok(())
+}
+
+// PHOENIX_CXIII_STREAM: host-selected directory, root regular RPFs only.
+// No guest path is ever concatenated with a host path. Descriptors are
+// opened once, read-only; data is fetched by the existing bounded ReadFile.
+fn install_asset_streams(state: &ServicesState) -> Result<(), Box<dyn Error>> {
+    let Some(root) = std::env::var_os("XENORA_ASSET_STREAM_ROOT") else { return Ok(()); };
+    if std::env::var_os("XENORA_ASSET_SNAPSHOT").is_some()
+        || std::env::var_os("XENORA_ASSET_SNAPSHOT_EXTRA").is_some() {
+        return Err("choose archive streams OR snapshots, not both".into());
+    }
+    let root = fs::canonicalize(PathBuf::from(root))?;
+    if !root.is_dir() { return Err("asset stream root must be a directory".into()); }
+    let mut archives = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        if !name.to_ascii_lowercase().ends_with(".rpf") { continue; }
+        if !entry.file_type()?.is_file() { continue; }
+        if archives.len() >= 32 { return Err("too many root RPF archives".into()); }
+        archives.push((name.to_owned(), entry.path()));
+    }
+    archives.sort_by(|a, b| a.0.cmp(&b.0));
+    if archives.is_empty() { return Err("no regular RPF archives found at stream root".into()); }
+    let mut total = 0u64;
+    for (name, path) in archives {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Darwin O_NOFOLLOW | O_NONBLOCK; reject replacement symlinks/FIFOs.
+            options.custom_flags(0x0100 | 0x0004);
+        }
+        let file = options.open(&path)?;
+        let bytes = file.metadata()?.len();
+        state.provision_asset_stream(&name, file)?;
+        total = total.checked_add(bytes).ok_or("archive total overflow")?;
+        eprintln!("[phoenix-cxiii] admitted name={name:?} bytes={bytes} total={total} mode=stream");
+    }
+    Ok(())
+}
+
 struct Options {
     path: PathBuf,
     /// Explicit package modules loaded beside the entry executable.
@@ -799,11 +884,6 @@ fn launch_worker(
             .arg("--max-executable-bytes")
             .arg(options.executable_budget.to_string());
         if options.trace {
-            eprintln!(
-                "trace session-config supervisor modules={} packages={}",
-                options.modules.len(),
-                options.package.len()
-            );
             command.arg("--trace");
         }
         if let Some(digest) = options.digest {
@@ -906,6 +986,23 @@ fn launch_worker(
         Ok((child, export)) => (wait_for_worker(child, started, limit), export),
         Err(error) => (Err(error), None),
     };
+    // Preserve the first trace record and terminal deadline diagnostic.
+    if program
+        && options.trace
+        && matches!(
+            &stopped,
+            Ok(Some(status))
+                if status.code().is_some_and(
+                    |code| code != i32::from(DEADLINE_CODE)
+                )
+        )
+    {
+        eprintln!(
+            "\ntrace session-config supervisor modules={} packages={}",
+            options.modules.len(),
+            options.package.len()
+        );
+    }
     let publication = match (&stopped, staged_export) {
         (Ok(Some(status)), Some(export)) if status.success() => export.publish(),
         _ => Ok(()),
@@ -1288,6 +1385,10 @@ fn run_program_inner(
         .install(&state)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     install_fixture_data(options, &state)
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    install_asset_snapshot(&state)
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    install_asset_streams(&state)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     if let Some(config) = &options.microsoft_game_config {
         let mut file = open_regular(config, None, "MicrosoftGame.config must be a regular file")?;

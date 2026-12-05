@@ -35,6 +35,8 @@ const WM_NCCREATE: u64 = 0x0081;
 const WM_NCDESTROY: u64 = 0x0082;
 
 struct WindowClass {
+    cxv_style: u32,
+    cxv_brush: u64,
     name: Vec<u8>,
     instance: u64,
     entry: u64,
@@ -204,14 +206,23 @@ fn register_class(
     {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    // The headless model has no extra window/class storage, icons, brush,
-    // system cursor or menu. Redraw style bits require an actual surface.
-    if read_u32(&bytes, 4) != 0
+    // CXV: register the redraw policy and system-color brush as metadata.
+    // This does not implement GDI painting, background erasure or native
+    // resize invalidation; the guest renderer still owns presentation.
+    let style = read_u32(&bytes, 4);
+    let brush = read_u64(&bytes, 48);
+    const REDRAW: u32 = 0x0003; // CS_VREDRAW | CS_HREDRAW
+    const COLOR_WINDOW_BRUSH: u64 = 6; // COLOR_WINDOW + 1
+    if style & !REDRAW != 0
+        || !matches!(brush, 0 | COLOR_WINDOW_BRUSH)
         || read_u64(&bytes, 16) != 0
-        || [32, 40, 48, 56, 72]
+        || [32, 40, 56, 72]
             .into_iter()
             .any(|offset| read_u64(&bytes, offset) != 0)
     {
+        if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+            eprintln!("[phoenix-cxv] RegisterClassExA unsupported style={style:#x} brush={brush:#x}");
+        }
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     let name = match class_name(memory, read_u64(&bytes, 64)) {
@@ -236,11 +247,17 @@ fn register_class(
     windows.classes.insert(
         atom,
         WindowClass {
+            cxv_style: style,
+            cxv_brush: brush,
             name,
             instance,
             entry,
         },
     );
+    if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+        let c = &windows.classes[&atom];
+        eprintln!("[phoenix-cxv] RegisterClassExA atom={atom:#x} style={:#x} brush={:#x} instance={instance:#x} wndproc={entry:#x}", c.cxv_style, c.cxv_brush);
+    }
     Ok(u64::from(atom))
 }
 
@@ -355,6 +372,9 @@ impl CallbackTask for CreateTask {
         };
         match self.phase {
             CreatePhase::Nonclient => {
+                if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+                    eprintln!("[phoenix-cxv] WM_NCCREATE rejected hwnd={:#x} result={result:#x}", self.window.hwnd);
+                }
                 window.destroying = true;
                 self.phase = CreatePhase::RejectedNonclient;
                 Ok(self.window.next(WM_NCDESTROY, 0, 0))
@@ -366,6 +386,9 @@ impl CallbackTask for CreateTask {
             }
             CreatePhase::Client => {
                 self.committed = true;
+                if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+                    eprintln!("[phoenix-cxv] CreateWindowExA committed hwnd={:#x}", self.window.hwnd);
+                }
                 Ok(CallbackStep::Return(self.window.hwnd))
             }
             CreatePhase::RejectedDestroy => {
@@ -442,6 +465,9 @@ fn start_creation(
         return Err(ExitReason::MemoryFault(error));
     }
     let entry = windows.classes[&atom].entry;
+    if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+        eprintln!("[phoenix-cxv] CreateWindowExA begin hwnd={hwnd:#x} atom={atom:#x} style={style:#x} width={} height={}", width as i32, height as i32);
+    }
     windows.windows.insert(
         hwnd,
         Window {
@@ -948,4 +974,49 @@ pub(super) fn register(
             })
         },
     );
+}
+
+#[cfg(test)]
+mod phoenix_cxv_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn cxv_redraw_system_brush_registration() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let windows = Arc::new(Mutex::new(WindowState::default()));
+        let mut memory = GuestMemory::new();
+        let data = 0x10000;
+        let code = 0x20000;
+        memory.map_region(data, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region_with_data(code, 4096, MemoryPermissions::READ_EXECUTE, &[0xc3]).unwrap();
+        let mut bytes = [0u8; WINDOW_CLASS_SIZE];
+        bytes[0..4].copy_from_slice(&(WINDOW_CLASS_SIZE as u32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        bytes[8..16].copy_from_slice(&code.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x150000000u64.to_le_bytes());
+        bytes[48..56].copy_from_slice(&6u64.to_le_bytes());
+        bytes[64..72].copy_from_slice(&(data + 256).to_le_bytes());
+        memory.write_bytes(data + 256, b"CXVFixture\0").unwrap();
+        memory.write_bytes(data, &bytes).unwrap();
+        let atom = register_class(&windows, &state, 0, &memory, data).unwrap();
+        assert!((0xc000..0xc040).contains(&atom));
+        {
+            let w = windows.lock().unwrap();
+            let c = &w.classes[&(atom as u16)];
+            assert_eq!(c.cxv_style, 3);
+            assert_eq!(c.cxv_brush, 6);
+            assert_eq!(c.entry, code);
+            assert_eq!(w.class_atom(ClassSelector::Name(b"cxvfixture".to_vec()), 0x150000000), Some(atom as u16));
+        }
+        assert_eq!(register_class(&windows, &state, 0, &memory, data).unwrap(), 0);
+        memory.write_bytes(data + 256, b"OtherFixture\0").unwrap();
+        memory.write_u32(data + 4, 4).unwrap();
+        assert_eq!(register_class(&windows, &state, 0, &memory, data).unwrap(), 0);
+        memory.write_u32(data + 4, 3).unwrap();
+        memory.write_u64(data + 48, 0x12345678).unwrap();
+        assert_eq!(register_class(&windows, &state, 0, &memory, data).unwrap(), 0);
+        assert_eq!(windows.lock().unwrap().classes.len(), 1);
+    }
 }

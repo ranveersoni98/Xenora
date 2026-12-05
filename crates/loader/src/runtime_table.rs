@@ -3912,7 +3912,7 @@ pub static SERVICES: [ServiceMetadata; 1156] = [
     ServiceMetadata {
         library: "msvcp140.dll",
         symbol: "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z",
-        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }],
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "most_derived", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
@@ -7511,7 +7511,7 @@ pub static SERVICES: [ServiceMetadata; 1156] = [
     ServiceMetadata {
         library: "msvcp140.dll",
         symbol: "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ",
-        parameters: &[Parameter { name: "result", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }],
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "result", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
@@ -15817,8 +15817,9 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::wide_basic_iostream_ctor(&mut context, a0, a1)?;
+        let result: u64 = handlers::wide_basic_iostream_ctor(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -15826,7 +15827,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::basic_iostream_dtor(&mut context, a0)?;
+        let result: u64 = handlers::wide_basic_iostream_dtor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

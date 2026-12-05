@@ -149,8 +149,16 @@ pub fn parse_with_test_suites(
             continue;
         }
         if keyword == "callback" {
-            let mut service = parse_signature(rest).map_err(|message| at(&message))?;
+            // A callback task may also carry the registry-local module
+            // catalog, for services that both call guest code and resolve
+            // modules. The combined `callback module_service` prefix opts in.
+            let (module_service, signature) = match rest.split_once(char::is_whitespace) {
+                Some(("module_service", signature)) => (true, signature.trim_start()),
+                _ => (false, rest),
+            };
+            let mut service = parse_signature(signature).map_err(|message| at(&message))?;
             service.callback = true;
+            service.module_service = module_service;
             services.push(service);
             seen_fields.clear();
             continue;
@@ -481,6 +489,11 @@ pub fn generate_rust(services: &[Service]) -> String {
             // extract straight from the argument positions, since the task
             // path carries no CPU for the XMM-reading Call adapter.
             let args_name = if count == 0 { "_args" } else { "args" };
+            if service.module_service {
+                out.push_str(
+                    "    let module_context = crate::services::modules::ModuleServiceContext::new(registry);\n",
+                );
+            }
             let _ = writeln!(
                 out,
                 "    let s = state.clone();\n    registry.register_callback_task({:?}, {:?}, ServiceStatus::{}, move |{args_name}, teb, memory, scratch| {{",
@@ -500,9 +513,14 @@ pub fn generate_rust(services: &[Service]) -> String {
                 };
                 let _ = writeln!(out, "        let a{index} = {read};");
             }
+            let module_argument = if service.module_service {
+                ", &module_context"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "        handlers::{}(&s, memory, teb, scratch{names})\n    }});",
+                "        handlers::{}(&s{module_argument}, memory, teb, scratch{names})\n    }});",
                 service.handler
             );
             if let Some((ordinal, _)) = &service.ordinal {
@@ -923,6 +941,26 @@ mod tests {
         assert!(
             generated.contains("args.get(0, memory)"),
             "parameters extract from the argument positions:\n{generated}"
+        );
+    }
+
+    #[test]
+    fn callback_tasks_can_capture_the_module_registry() {
+        let text = entry("kernel32.dll F(a: u64) -> u64", "").replacen(
+            "service ",
+            "callback module_service ",
+            1,
+        );
+        let services = parse(&text, TESTS).expect("a combined prefix parses");
+        assert!(services[0].callback && services[0].module_service);
+        let generated = generate_rust(&services);
+        assert!(
+            generated.contains("ModuleServiceContext::new(registry)"),
+            "the task captures the registry's catalog:\n{generated}"
+        );
+        assert!(
+            generated.contains("handlers::h(&s, &module_context, memory, teb, scratch, a0)"),
+            "the handler receives the catalog before the task pieces:\n{generated}"
         );
     }
 

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1169] = [
+pub static SERVICES: [ServiceMetadata; 1171] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11339,6 +11339,28 @@ pub static SERVICES: [ServiceMetadata; 1169] = [
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
     ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ResolveDelayLoadedAPI",
+        parameters: &[Parameter { name: "parent", kind: "ptr" }, Parameter { name: "descriptor", kind: "ptr" }, Parameter { name: "failure_dll_hook", kind: "ptr" }, Parameter { name: "failure_system_hook", kind: "ptr" }, Parameter { name: "thunk", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-delayload-l1-1-1.dll", "kernelbase.dll"],
+        failure: "null with ERROR_INVALID_PARAMETER for a nonzero Flags, an unmapped or non-PE32+ parent base, a descriptor outside the delay directory, a thunk outside the delayed IAT, or a malformed name; ERROR_MOD_NOT_FOUND or ERROR_PROC_NOT_FOUND when no hook recovers; ERROR_DLL_INIT_FAILED when a loaded initializer refuses; ERROR_NOT_SUPPORTED after process shutdown or during a module notification; other loader error codes pass through",
+        reference: "Microsoft Learn ResolveDelayLoadedAPI, DELAYLOAD_INFO and DelayLoadFailureHook",
+        tests: &["delayload::resolve_delay_loaded_api_is_registered_for_kernel32_kernelbase_and_l1_1_1"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ResolveDelayLoadsFromDll",
+        parameters: &[Parameter { name: "parent", kind: "ptr" }, Parameter { name: "dll_name", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-delayload-l1-1-1.dll", "kernelbase.dll"],
+        failure: "0xC000000D for a nonzero Flags, an unmapped parent base, a malformed DLL name or a malformed descriptor table; 0xC0000135 when the image lists no delayed import for the DLL or the module cannot be loaded; 0xC0000142 when a loaded initializer refuses; 0xC000007A when a listed export is missing",
+        reference: "Microsoft Learn ResolveDelayLoadsFromDll",
+        tests: &["delayload::resolve_delay_loads_from_dll_is_absent_from_the_l1_1_0_set"],
+    },
+    ServiceMetadata {
         library: "msvcp140.dll",
         symbol: "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
         parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "i32" }, Parameter { name: "protection", kind: "i32" }],
@@ -22137,6 +22159,25 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_proc_address(&mut context, &module_context, a0, a1)?;
         Ok(result.place(cpu))
+    });
+    let module_context = crate::services::modules::ModuleServiceContext::new(registry);
+    let s = state.clone();
+    registry.register_callback_task("kernel32.dll", "ResolveDelayLoadedAPI", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a2 = args.get(2, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a3 = args.get(3, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a4 = args.get(4, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a5 = args.get(5, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        handlers::resolve_delay_loaded_api(&s, &module_context, memory, teb, scratch, a0, a1, a2, a3, a4, a5)
+    });
+    let module_context = crate::services::modules::ModuleServiceContext::new(registry);
+    let s = state.clone();
+    registry.register_callback_task("kernel32.dll", "ResolveDelayLoadsFromDll", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a2 = args.get(2, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        handlers::resolve_delay_loads_from_dll(&s, &module_context, memory, teb, scratch, a0, a1, a2)
     });
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", ServiceStatus::Partial, move |args, cpu, memory| {

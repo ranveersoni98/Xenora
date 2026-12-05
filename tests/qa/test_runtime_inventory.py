@@ -71,6 +71,26 @@ class RuntimeInventory(unittest.TestCase):
         self.assertTrue(services[-1].callback)
         self.assertTrue(all(not service.module_service for service in services[1:]))
 
+    def test_parse_callback_task_with_module_service(self):
+        services = parse_services_text(
+            CALLBACK_SAMPLE.replace(
+                "callback kernel32.dll", "callback module_service kernel32.dll"
+            )
+        )
+        self.assertEqual(len(services), 1)
+        task = services[0]
+        self.assertTrue(task.callback)
+        self.assertTrue(task.module_service)
+        self.assertEqual(task.key, "kernel32.dll!FlsFree")
+        self.assertEqual(task.signature, "(index: u32) -> u32")
+        self.assertEqual(task.handler, "fls_free")
+        with self.assertRaisesRegex(ValueError, "bad service header"):
+            parse_services_text(
+                CALLBACK_SAMPLE.replace(
+                    "callback kernel32.dll", "service module_service kernel32.dll"
+                )
+            )
+
     def test_parse_callback_task_record(self):
         services = parse_services_text(SAMPLE + CALLBACK_SAMPLE)
         self.assertEqual(len(services), 4)

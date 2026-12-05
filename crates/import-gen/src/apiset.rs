@@ -128,6 +128,10 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             // localization set the code pages of winnls.h.
             "api-ms-win-core-string-l1-1-0.dll",
             "api-ms-win-core-localization-l1-2-0.dll",
+            // The delay-load resolve functions are documented exports of the
+            // l1-1-1 set only; the l1-1-0 set forwards DelayLoadFailureHook,
+            // which Xenora does not implement.
+            "api-ms-win-core-delayload-l1-1-1.dll",
         ],
         "ucrtbase.dll" => &[
             "api-ms-win-crt-math-l1-1-0.dll",

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1169 |
+| Services with a declared ABI | 1171 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1154 |
-| Unique handler implementations | 1076 |
+| Generated adapters | 1156 |
+| Unique handler implementations | 1078 |
 | Implemented | 299 |
-| Partial | 864 |
+| Partial | 866 |
 | Stub | 6 |
-| Conformance-tested through guest dispatch | 1169 |
-| API-set aliases (not services) | 965 |
+| Conformance-tested through guest dispatch | 1171 |
+| API-set aliases (not services) | 969 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -1048,6 +1048,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!K32GetModuleInformation` | `(process: handle, module: handle, info: ptr, size: u32) -> bool32` | partial | 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output |
 | `psapi.dll!GetModuleInformation` | `(process: handle, module: handle, info: ptr, size: u32) -> bool32` | partial | 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output |
 | `kernel32.dll!GetProcAddress` | `(module: handle, name: ptr) -> ptr` | partial | 0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault |
+| `kernel32.dll!ResolveDelayLoadedAPI` | `(parent: ptr, descriptor: ptr, failure_dll_hook: ptr, failure_system_hook: ptr, thunk: ptr, flags: u32) -> ptr` | partial | null with ERROR_INVALID_PARAMETER for a nonzero Flags, an unmapped or non-PE32+ parent base, a descriptor outside the delay directory, a thunk outside the delayed IAT, or a malformed name; ERROR_MOD_NOT_FOUND or ERROR_PROC_NOT_FOUND when no hook recovers; ERROR_DLL_INIT_FAILED when a loaded initializer refuses; ERROR_NOT_SUPPORTED after process shutdown or during a module notification; other loader error codes pass through |
+| `kernel32.dll!ResolveDelayLoadsFromDll` | `(parent: ptr, dll_name: ptr, flags: u32) -> u32` | partial | 0xC000000D for a nonzero Flags, an unmapped parent base, a malformed DLL name or a malformed descriptor table; 0xC0000135 when the image lists no delayed import for the DLL or the module cannot be loaded; 0xC0000142 when a loaded initializer refuses; 0xC000007A when a listed export is missing |
 | `msvcp140.dll!?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z` | `(name: ptr, flags: i32, protection: i32) -> ptr` | partial | null on open failure; unsupported sharing or modes stop the guest |
 | `msvcp140.dll!?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z` | `(name: ptr, flags: i32, protection: i32) -> ptr` | partial | null on open failure; unsupported sharing or modes stop the guest |
 | `ucrtbase.dll!__stdio_common_vfwprintf` | `(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32` | partial | -1 on invalid parameters or stream errors; unsupported formatting stops the guest |

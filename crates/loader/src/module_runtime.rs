@@ -120,7 +120,7 @@ impl RuntimeServiceKeys {
         }
     }
 
-    fn owns_module(&self, module: &str) -> bool {
+    pub(crate) fn owns_module(&self, module: &str) -> bool {
         self.keys
             .keys()
             .any(|(registered, _)| registered.eq_ignore_ascii_case(module))
@@ -130,6 +130,22 @@ impl RuntimeServiceKeys {
         self.keys
             .get(&(module.to_ascii_lowercase(), name.clone()))
             .copied()
+    }
+
+    /// Whether a host service key is a data object. The delay-load helper can
+    /// only bind functions, so a data export is an explicit refusal rather
+    /// than a trampoline to its cell provider.
+    pub(crate) fn is_data_import(&self, module: &str, name: &ImportName) -> bool {
+        self.lookup(module, name)
+            .is_some_and(|(_, _, data_import)| data_import)
+    }
+
+    /// The dynamic trampoline `GetProcAddress` returns for one host service
+    /// export. A data cell is refused: a delay-load slot holds a function
+    /// pointer, not the address of its provider.
+    pub(crate) fn export_address(&self, module: &str, name: &ImportName) -> Option<u64> {
+        let (index, _, data_import) = self.lookup(module, name)?;
+        (!data_import).then(|| self.trampolines.expose(index))
     }
 }
 

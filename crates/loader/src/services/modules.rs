@@ -346,6 +346,21 @@ fn read_name(
 }
 
 impl Modules {
+    /// Declared `SizeOfImage` of a mapped image this catalog owns. Built-in
+    /// service identities are not images.
+    fn image_size(&self, memory: &GuestMemory, base: u64) -> Option<u32> {
+        if let Some(image) = memory.main_image
+            && image.base == base
+        {
+            return Some(image.size);
+        }
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        dynamic
+            .by_base
+            .get(&base)
+            .map(|&index| dynamic.modules[index].size)
+    }
+
     /// Handle of a module a normalized closed-world reference names. Built-in
     /// identities are checked first because provisioned stores refuse a module
     /// identity already owned by the service registry.
@@ -865,14 +880,26 @@ impl Modules {
                         }
                         forwarder_hops += 1;
                         let (target_module, target_export) = parse_forwarder(&target).ok()?;
-                        let target_handle = self.handle_for_normalized(&target_module)?;
-                        let target_loaded = {
-                            let references = self.references.lock().expect("module references");
-                            references.is_loaded(memory, target_handle)
+                        let target_handle =
+                            self.handle_for_normalized(&target_module)
+                                .filter(|&target_handle| {
+                                    let references =
+                                        self.references.lock().expect("module references");
+                                    references.is_loaded(memory, target_handle)
+                                });
+                        let Some(target_handle) = target_handle else {
+                            // A forwarder may name a host service DLL that has
+                            // no image handle. Resolve it through the same
+                            // runtime service keys a static import uses; a
+                            // guest module that is not loaded still fails.
+                            let import = match &target_export {
+                                ExportKey::Name(name) => ImportName::Name(name.clone()),
+                                ExportKey::Ordinal(ordinal) => {
+                                    ImportName::Ordinal(u16::try_from(*ordinal).ok()?)
+                                }
+                            };
+                            return self.host_service_export(&target_module, &import);
                         };
-                        if !target_loaded {
-                            return None;
-                        }
                         handle = target_handle;
                         key = target_export;
                         continue;
@@ -888,6 +915,21 @@ impl Modules {
             return exports.get(&import).map(|&index| trampolines.expose(index));
         }
     }
+
+    /// The dynamic trampoline for one host service export. Data cells are
+    /// refused, and a module identity outside the service registry answers
+    /// `None`.
+    fn host_service_export(&self, module: &str, export: &ImportName) -> Option<u64> {
+        self.runtime_keys.as_ref()?.export_address(module, export)
+    }
+
+    /// Whether the host service registry owns this module identity, even when
+    /// no image handle names it.
+    fn host_service_owns(&self, module: &str) -> bool {
+        self.runtime_keys
+            .as_ref()
+            .is_some_and(|keys| keys.owns_module(module))
+    }
 }
 
 fn export_target(table: &ExportTable, key: &ExportKey) -> Option<ExportTarget> {
@@ -899,6 +941,194 @@ fn export_target(table: &ExportTable, key: &ExportKey) -> Option<ExportTarget> {
             ExportKey::Ordinal(ordinal) => entry.ordinal == *ordinal,
         })
         .map(|entry| entry.target.clone())
+}
+
+/// What a fresh runtime module load produced.
+pub(crate) enum RuntimeLoadStart {
+    /// The module batch has no guest initializer left to run.
+    Loaded(u64),
+    /// The batch has published its images and entered the first guest
+    /// initializer. The caller owns the task until it answers
+    /// [`crate::imports::CallbackStep::Return`] with the module handle.
+    Initialize {
+        task: Box<crate::module_runtime::RuntimeLoadTask>,
+        entry: u64,
+        args: [u64; 4],
+    },
+}
+
+/// Why a fresh runtime module load could not start.
+pub(crate) enum RuntimeLoadFailure {
+    /// Guest memory refused a read or a mapping operation.
+    Memory(MemoryError),
+    /// The guest-visible Win32 error the caller stores in its last-error
+    /// slot. The load contract and its mapping are those of `LoadLibrary`.
+    Code(u32),
+}
+
+fn load_error_code(error: &crate::module_runtime::RuntimeLoadError) -> u32 {
+    use crate::module_runtime::RuntimeLoadError;
+    match error {
+        RuntimeLoadError::UnknownModule { .. } => MODULE_NOT_FOUND,
+        RuntimeLoadError::UnsupportedDataImport { .. }
+        | RuntimeLoadError::StubService { .. }
+        | RuntimeLoadError::SharedCycle { .. }
+        | RuntimeLoadError::TransitioningProvider { .. } => ERROR_NOT_SUPPORTED,
+        _ => ERROR_DLL_INIT_FAILED,
+    }
+}
+
+/// Map and prepare the closed-world dependency closure of `canonical`, publish
+/// its catalog entries and static TLS templates, and start its initializer
+/// sequence.
+///
+/// The caller must have established that `canonical` is not already loaded,
+/// that the current thread may load, and that the process is not shutting
+/// down. Reference ownership, catalog phases, static TLS publication and the
+/// initializer order are exactly the `LoadLibrary` contract; the returned task
+/// continues it. A caller that needs the whole sequence to finish must keep
+/// resuming the task and only use the handle after it answers.
+pub(crate) fn begin_runtime_load(
+    state: &Arc<ServicesState>,
+    catalog: &ModuleCatalog,
+    canonical: &str,
+    flags: u32,
+    teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<RuntimeLoadStart, RuntimeLoadFailure> {
+    let modules = catalog.get().expect("built-in module catalog");
+    let store = state
+        .provisioned_modules()
+        .ok_or(RuntimeLoadFailure::Code(MODULE_NOT_FOUND))?;
+    if store
+        .get(canonical)
+        .is_none_or(|module| !matches_search(module.location(), flags))
+    {
+        return Err(RuntimeLoadFailure::Code(MODULE_NOT_FOUND));
+    }
+    let selected_store = store.selected(|module| {
+        matches_search(module.location(), flags)
+            || modules
+                .handle_for_normalized(module.canonical_name())
+                .is_some()
+    });
+    let tls_base = memory
+        .read_u64(teb + crate::startup::TEB_TLS_POINTER)
+        .map_err(RuntimeLoadFailure::Memory)?;
+    let other_tls_bases = state
+        .other_static_tls_arrays(teb, tls_base, memory)
+        .map_err(|_| RuntimeLoadFailure::Code(ERROR_DLL_INIT_FAILED))?;
+    let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
+    let preparation = crate::module_runtime::prepare_runtime_module_load(
+        &selected_store,
+        canonical,
+        keys,
+        modules,
+        tls_base,
+        &other_tls_bases,
+        memory,
+    )
+    .map_err(|error| RuntimeLoadFailure::Code(load_error_code(&error)))?;
+    // Registration publishes each image in the catalog before its initializer
+    // runs, matching the visibility a `DllMain` expects of its own module.
+    // Ownership is reference-counted, but another load cannot acquire the
+    // image until initialization completes.
+    let bases: Vec<u64> = preparation
+        .registrations
+        .iter()
+        .map(|(_, base, _, _)| *base)
+        .collect();
+    // Capture each module's detach initializers from the attach sequence
+    // before it is consumed: the same TLS callbacks and DllMain entry run
+    // again with the detach reason when the module unloads.
+    let mut detach_inits: BTreeMap<u64, DetachInit> = BTreeMap::new();
+    for call in &preparation.initializers {
+        let base = call.args[0];
+        let init = detach_inits.entry(base).or_insert_with(|| DetachInit {
+            tls_callbacks: Vec::new(),
+            dll_main: 0,
+        });
+        if call.dll_main {
+            init.dll_main = call.entry;
+        } else {
+            init.tls_callbacks.push(call.entry);
+        }
+    }
+    for (name, base, size, exports) in preparation.registrations {
+        let detach = detach_inits.get(&base).cloned();
+        let batch_members = preparation
+            .dependencies
+            .get(&base)
+            .cloned()
+            .unwrap_or_default();
+        if modules
+            .register_dynamic(DynamicModuleRegistration {
+                name,
+                base,
+                size,
+                exports,
+                detach,
+                batch_members,
+            })
+            .is_err()
+        {
+            return Err(RuntimeLoadFailure::Code(ERROR_DLL_INIT_FAILED));
+        }
+        modules.set_dynamic_phase(base, ModulePhase::Initializing);
+    }
+    // Publish each incoming edge only after the whole fresh batch has been
+    // registered, before any guest initializer.
+    for &base in preparation
+        .additional_refs
+        .iter()
+        .chain(&preparation.resident_refs)
+    {
+        assert!(
+            modules.increment_count(base),
+            "reference increase was preflighted"
+        );
+    }
+    if preparation.cyclic_batch {
+        modules.restrict_cycle_batch_members(&bases, preparation.root_handle);
+    }
+    // Static TLS replication publishes with the catalog: workers created
+    // afterwards initialize correct storage for the runtime-loaded modules
+    // through the shared template list.
+    state.append_static_tls_templates(preparation.tls_templates.clone());
+    // Batch modules carry no process-resident pin: one count is the batch's
+    // own reference, so the root unloads when the guest's count reaches zero
+    // and the cascade then drops the batch reference of every member in
+    // reverse order.
+    let mut calls: VecDeque<_> = preparation.initializers.into();
+    match calls.pop_front() {
+        None => {
+            for &base in &bases {
+                modules.set_dynamic_phase(base, ModulePhase::Ready);
+            }
+            Ok(RuntimeLoadStart::Loaded(preparation.root_handle))
+        }
+        Some(first) => {
+            let task = crate::module_runtime::RuntimeLoadTask {
+                calls,
+                handle: preparation.root_handle,
+                pending_dll_main: first.dll_main,
+                state: Arc::clone(state),
+                catalog: catalog.clone(),
+                tls_templates: state.static_tls_templates_shared(),
+                bases,
+                resident_refs: preparation.resident_refs,
+                failure_unload: None,
+                initialized: Vec::new(),
+                in_flight: first.args[0],
+                unwinding: false,
+            };
+            Ok(RuntimeLoadStart::Initialize {
+                task: Box::new(task),
+                entry: first.entry,
+                args: first.args,
+            })
+        }
+    }
 }
 
 use crate::runtime::ServiceContext;
@@ -917,6 +1147,81 @@ impl ModuleServiceContext {
             catalog: registry.module_catalog.clone(),
             trampolines: registry.dynamic_trampolines(),
         }
+    }
+
+    /// Declared `SizeOfImage` of a mapped image this catalog owns: the main
+    /// image or a dynamic guest module. Built-in service identities have no
+    /// image and answer `None`.
+    pub(crate) fn image_size(&self, memory: &GuestMemory, base: u64) -> Option<u32> {
+        self.catalog.get()?.image_size(memory, base)
+    }
+
+    /// Handle of a module that is loaded right now, addressed by its
+    /// normalized closed-world name.
+    pub(crate) fn loaded_handle(&self, memory: &GuestMemory, normalized: &str) -> Option<u64> {
+        let modules = self.catalog.get()?;
+        let handle = modules.handle_for_normalized(normalized)?;
+        let references = modules.references.lock().expect("module references");
+        references.is_loaded(memory, handle).then_some(handle)
+    }
+
+    /// Address of one export, following guest forwarders and API-set aliases
+    /// through the same lookup `GetProcAddress` uses.
+    pub(crate) fn resolve_export(
+        &self,
+        memory: &GuestMemory,
+        module: u64,
+        export: &ImportName,
+    ) -> Option<u64> {
+        self.catalog
+            .get()?
+            .procedure_address(memory, module, export, &self.trampolines)
+    }
+
+    /// Whether a fresh runtime load may start now: the catalog exists and no
+    /// module notification sequence is in progress.
+    pub(crate) fn can_load(&self) -> bool {
+        self.catalog
+            .get()
+            .is_some_and(|modules| !modules.notifying())
+    }
+
+    /// Whether the named import names a host service data object. The delay
+    /// load helper does not bind data imports, and neither does this one.
+    pub(crate) fn is_data_export(&self, normalized: &str, export: &ImportName) -> bool {
+        self.catalog
+            .get()
+            .and_then(|modules| modules.runtime_keys.as_ref())
+            .is_some_and(|keys| keys.is_data_import(normalized, export))
+    }
+
+    /// Whether the host service registry owns this DLL identity, even when no
+    /// image handle names it. Only `kernel32.dll`, `kernelbase.dll`,
+    /// `ucrtbase.dll` and their aliases have catalog handles; every other
+    /// registered service DLL is resolved from the runtime service keys.
+    pub(crate) fn host_service_owns(&self, normalized: &str) -> bool {
+        self.catalog
+            .get()
+            .is_some_and(|modules| modules.host_service_owns(normalized))
+    }
+
+    /// The dynamic trampoline for one host service export, following the same
+    /// service keys a static import uses. Data cells and unknown procedures
+    /// answer `None`.
+    pub(crate) fn host_service_export(&self, normalized: &str, export: &ImportName) -> Option<u64> {
+        self.catalog.get()?.host_service_export(normalized, export)
+    }
+
+    /// Start a fresh runtime load through the `LoadLibrary` contract.
+    pub(crate) fn begin_load(
+        &self,
+        state: &Arc<ServicesState>,
+        canonical: &str,
+        flags: u32,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<RuntimeLoadStart, RuntimeLoadFailure> {
+        begin_runtime_load(state, &self.catalog, canonical, flags, teb, memory)
     }
 }
 
@@ -1361,153 +1666,21 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     data.mappings.insert(handle, base);
                     return Ok(CallbackStart::Return(handle));
                 }
-                let selected_store = store.selected(|module| {
-                    matches_search(module.location(), flags)
-                        || modules
-                            .handle_for_normalized(module.canonical_name())
-                            .is_some()
-                });
-                let tls_base = memory
-                    .read_u64(teb + crate::startup::TEB_TLS_POINTER)
-                    .map_err(ExitReason::MemoryFault)?;
-                let other_tls_bases = match state.other_static_tls_arrays(teb, tls_base, memory) {
-                    Ok(arrays) => arrays,
-                    Err(_) => {
-                        return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
+                match begin_runtime_load(
+                    &load_state,
+                    &catalog_handle,
+                    &canonical,
+                    flags,
+                    teb,
+                    memory,
+                ) {
+                    Ok(RuntimeLoadStart::Loaded(handle)) => Ok(CallbackStart::Return(handle)),
+                    Ok(RuntimeLoadStart::Initialize { task, entry, args }) => {
+                        Ok(CallbackStart::Call { task, entry, args })
                     }
-                };
-                let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
-                let preparation =
-                    match crate::module_runtime::prepare_runtime_module_load(
-                        &selected_store,
-                        &canonical,
-                        keys,
-                        modules,
-                        tls_base,
-                        &other_tls_bases,
-                        memory,
-                    ) {
-                        Ok(preparation) => preparation,
-                        Err(error) => {
-                            let code = match error {
-                        crate::module_runtime::RuntimeLoadError::UnknownModule { .. } => {
-                            MODULE_NOT_FOUND
-                        }
-                        crate::module_runtime::RuntimeLoadError::UnsupportedDataImport { .. }
-                        | crate::module_runtime::RuntimeLoadError::StubService { .. }
-                        | crate::module_runtime::RuntimeLoadError::SharedCycle { .. }
-                        | crate::module_runtime::RuntimeLoadError::TransitioningProvider { .. } => {
-                            ERROR_NOT_SUPPORTED
-                        }
-                        _ => ERROR_DLL_INIT_FAILED,
-                    };
-                            return state.fail(teb, code, CallbackStart::Return(0));
-                        }
-                    };
-                // Registration publishes each image in the catalog before its
-                // initializer runs, matching the visibility a `DllMain` expects
-                // of its own module. Ownership is reference-counted, but another
-                // load cannot acquire the image until initialization completes.
-                let bases: Vec<u64> = preparation
-                    .registrations
-                    .iter()
-                    .map(|(_, base, _, _)| *base)
-                    .collect();
-                // Capture each module's detach initializers from the attach
-                // sequence before it is consumed: the same TLS callbacks and
-                // DllMain entry run again with the detach reason when the
-                // module unloads.
-                let mut detach_inits: std::collections::BTreeMap<
-                    u64,
-                    crate::services::modules::DetachInit,
-                > = std::collections::BTreeMap::new();
-                for call in &preparation.initializers {
-                    let base = call.args[0];
-                    let init = detach_inits.entry(base).or_insert_with(|| {
-                        crate::services::modules::DetachInit {
-                            tls_callbacks: Vec::new(),
-                            dll_main: 0,
-                        }
-                    });
-                    if call.dll_main {
-                        init.dll_main = call.entry;
-                    } else {
-                        init.tls_callbacks.push(call.entry);
-                    }
-                }
-                for (name, base, size, exports) in preparation.registrations {
-                    let detach = detach_inits.get(&base).cloned();
-                    let batch_members = preparation
-                        .dependencies
-                        .get(&base)
-                        .cloned()
-                        .unwrap_or_default();
-                    if modules
-                        .register_dynamic(crate::services::modules::DynamicModuleRegistration {
-                            name,
-                            base,
-                            size,
-                            exports,
-                            detach,
-                            batch_members,
-                        })
-                        .is_err()
-                    {
-                        return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
-                    }
-                    modules.set_dynamic_phase(base, ModulePhase::Initializing);
-                }
-                // Publish each incoming edge only after the whole fresh
-                // batch has been registered, before any guest initializer.
-                for &base in preparation
-                    .additional_refs
-                    .iter()
-                    .chain(&preparation.resident_refs)
-                {
-                    assert!(
-                        modules.increment_count(base),
-                        "reference increase was preflighted"
-                    );
-                }
-                if preparation.cyclic_batch {
-                    modules.restrict_cycle_batch_members(&bases, preparation.root_handle);
-                }
-                // Static TLS replication publishes with the catalog: workers
-                // created afterwards initialize correct storage for the
-                // runtime-loaded modules through the shared template list.
-                state.append_static_tls_templates(preparation.tls_templates.clone());
-                // Batch modules carry no process-resident pin: one count is
-                // the batch's own reference, so the root unloads when the
-                // guest's count reaches zero and the cascade then drops the
-                // batch reference of every member in reverse order.
-                let mut calls: std::collections::VecDeque<_> = preparation.initializers.into();
-                match calls.pop_front() {
-                    None => {
-                        for &base in &bases {
-                            modules.set_dynamic_phase(base, ModulePhase::Ready);
-                        }
-                        Ok(CallbackStart::Return(preparation.root_handle))
-                    }
-                    Some(first) => {
-                        let task = crate::module_runtime::RuntimeLoadTask {
-                            calls,
-                            handle: preparation.root_handle,
-                            pending_dll_main: first.dll_main,
-                            state: Arc::clone(&load_state),
-                            catalog: catalog_handle,
-                            tls_templates: state.static_tls_templates_shared(),
-                            bases,
-                            resident_refs: preparation.resident_refs,
-                            failure_unload: None,
-                            initialized: Vec::new(),
-                            in_flight: first.args[0],
-                            unwinding: false,
-                        };
-                        Ok(CallbackStart::Call {
-                            task: Box::new(task),
-                            entry: first.entry,
-                            args: first.args,
-                        })
+                    Err(RuntimeLoadFailure::Memory(source)) => Err(ExitReason::MemoryFault(source)),
+                    Err(RuntimeLoadFailure::Code(code)) => {
+                        state.fail(teb, code, CallbackStart::Return(0))
                     }
                 }
             },
@@ -1989,6 +2162,10 @@ mod tests {
                 &["ChainedValue"],
             ),
             slot(Target::Forward("provider.#2"), &["ForwardedOrdinal"]),
+            slot(
+                Target::Forward("xaudio2_9.XAudio2Create"),
+                &["ForwardedHostService"],
+            ),
         ];
         let forwarder_spec = ExportSpec {
             module_name: "Forwarder.dll",
@@ -2047,6 +2224,9 @@ mod tests {
         memory.write_bytes(0x30120, b"ForwardedOrdinal\0").unwrap();
         memory.write_bytes(0x30140, b"kernel32\0").unwrap();
         memory.write_bytes(0x30180, b"GetLastError\0").unwrap();
+        memory
+            .write_bytes(0x301c0, b"ForwardedHostService\0")
+            .unwrap();
         memory.write_bytes(0x30200, b"Provider.\0").unwrap();
         memory.write_bytes(0x30240, b"value\0").unwrap();
 
@@ -2210,6 +2390,25 @@ mod tests {
             0,
         );
         assert_eq!(service, direct_service);
+
+        // A forwarder may name a host service DLL that has no image handle;
+        // it resolves through the same runtime service keys.
+        let forwarded_host = call_service(
+            &registry,
+            &mut memory,
+            "GetProcAddress",
+            forwarder,
+            0x301c0,
+            0,
+        );
+        let host_index = registry
+            .service_index("xaudio2_9.dll", "XAudio2Create")
+            .expect("a registered host service");
+        assert_eq!(
+            forwarded_host,
+            registry.dynamic_trampolines().expose(host_index)
+        );
+        assert!(registry.is_service_trampoline(forwarded_host));
 
         // A dynamic module file name is its closed-world logical name, not a
         // host path. The original ASCII casing is preserved in the answer.

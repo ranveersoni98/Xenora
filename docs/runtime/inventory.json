@@ -774,6 +774,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "ResolveDelayLoadedAPI",
+      "kind": "name",
+      "library": "api-ms-win-core-delayload-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "ResolveDelayLoadedAPI"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "ResolveDelayLoadsFromDll",
+      "kind": "name",
+      "library": "api-ms-win-core-delayload-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "ResolveDelayLoadsFromDll"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FormatMessageA",
       "kind": "name",
       "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
@@ -10104,6 +10124,26 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "ResolveDelayLoadedAPI",
+      "kind": "name",
+      "library": "kernelbase.dll",
+      "status": "partial",
+      "symbol": "ResolveDelayLoadedAPI"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "ResolveDelayLoadsFromDll",
+      "kind": "name",
+      "library": "kernelbase.dll",
+      "status": "partial",
+      "symbol": "ResolveDelayLoadsFromDll"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "VirtualAlloc2",
       "kind": "name",
       "library": "kernelbase.dll",
@@ -17012,6 +17052,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ResetEvent"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResolveDelayLoadedAPI"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResolveDelayLoadsFromDll"
     },
     {
       "data_import": false,
@@ -34665,9 +34725,9 @@
     }
   ],
   "summary": {
-    "aliases": 1214,
-    "api_set_aliases": 994,
-    "canonical_services": 2233,
+    "aliases": 1218,
+    "api_set_aliases": 996,
+    "canonical_services": 2235,
     "data_import_services": 24,
     "duplicate_registrations": 0,
     "implemented": 435,
@@ -34675,11 +34735,11 @@
     "libraries": 68,
     "manual_services": 1064,
     "ordinal_aliases": 36,
-    "partial": 1719,
+    "partial": 1721,
     "structural_consistency_findings": 6,
     "stub": 79,
-    "typed_registry_entries": 1169,
-    "typed_services": 1169,
+    "typed_registry_entries": 1171,
+    "typed_services": 1171,
     "wanted_imports": null,
     "wanted_missing": null
   },

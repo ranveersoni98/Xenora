@@ -48,6 +48,7 @@ mod cxx_abi;
 mod d3d12_xs_fixture;
 mod d3d_root_blob;
 mod datetime;
+mod delayload;
 mod dstorage_identity;
 mod environment;
 mod errors;
@@ -1971,6 +1972,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    pub(crate) use super::delayload::{resolve_delay_loaded_api, resolve_delay_loads_from_dll};
 
     pub(crate) use super::modules::{
         get_module_file_name_a, get_module_file_name_w, get_module_handle_a,

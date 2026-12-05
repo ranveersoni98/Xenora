@@ -594,8 +594,13 @@ exception code, leaves `exit_status`
 uncommitted and can retain handles and runtime ownership. CRT shutdown inside
 detach can close the handles and commit the reserved status without completing
 the runtime DLL cleanup. Static package and CRT shutdown remain separate.
-Stock delay-load helper compatibility remains unverified;
-`DONT_RESOLVE_DLL_REFERENCES` remains unsupported. `prepare_runtime_load` remains the crate-internal
+Stock delay-load helper compatibility remains unverified end to end. The
+Windows resolver exports are implemented (see "Delay-load resolution" below),
+but a stock MSVC `/DELAYLOAD` image also imports `DelayLoadFailureHook` from
+`api-ms-win-core-delayload-l1-1-0.dll`, and Xenora neither binds that export
+nor raises its `VcppException`, so such an image cannot start until that is
+implemented. The MSVC `__delayLoadHelper2` wrapper and its exception stub have
+not been run. `DONT_RESOLVE_DLL_REFERENCES` remains unsupported. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
 their in-package transitive dependencies, including circular components. It uses the existing layout planner with caller-supplied
 occupied ranges, then composes batch mapping, relocation, exception-directory
@@ -622,6 +627,78 @@ embedded logical module name: one omits the function export and one refuses
 LLVM toolchain. No initializer execution, registry publication, reference
 counting, unloading or end-to-end dynamic loading is implied.
 
+### Delay-load resolution (#2871)
+
+`kernel32.dll` exports `ResolveDelayLoadedAPI` and `ResolveDelayLoadsFromDll`,
+also reachable through `kernelbase.dll` and
+`api-ms-win-core-delayload-l1-1-1.dll`. Microsoft's API-set data lists both as
+exports of the l1-1-1 set; the `api-ms-win-core-delayload-l1-1-0.dll` contract
+lists `DelayLoadFailureHook` and neither resolve function, so Xenora does not
+register the resolve functions there. The resolver reads the importing image's
+mapped headers back from guest memory, accepts only descriptors inside the
+declared delay-load directory with the documented `RvaBased` attribute, and
+binds only thunks that fall on an eight-byte slot of the descriptor's delayed
+import address table and have a nonzero name-table entry.
+
+`ResolveDelayLoadedAPI` reads its fifth argument (`ThunkAddress`) and the
+reserved sixth (`Flags`) from the caller's Win64 stack slots, as the documented
+six-argument signature requires; a nonzero `Flags` answers null with
+`ERROR_INVALID_PARAMETER`. Resolution follows the same path as
+`GetProcAddress`: host services and their API-set aliases produce service
+trampolines, including a registered service DLL that has no image handle
+(`xaudio2_9.dll` and `advapi32.dll`, for example, resolve to the same
+trampoline a static import would use; such a DLL has no `GetModuleHandle`
+image handle); loaded guest modules resolve directly;
+guest forwarders are followed, including one that names a handle-less host
+service DLL; and an unloaded module named by the closed-world provisioned
+store is loaded through the `LoadLibrary` sequence (mapping, relocation,
+import binding, static TLS preparation, TLS callbacks, `DllMain`) before the
+first export lookup. The resolved address is written into the
+delayed import address table slot and returned.
+
+A load or procedure failure records the loader error it observed
+(`ERROR_MOD_NOT_FOUND`, `ERROR_DLL_INIT_FAILED`, `ERROR_NOT_SUPPORTED` or
+`ERROR_PROC_NOT_FOUND`), then calls the caller's DLL failure hook with the
+documented `dliFailLoadLib` or `dliFailGetProc` notification and a 72-byte
+`DELAYLOAD_INFO` allocated from the guest process heap: size, descriptor,
+thunk address, target DLL name, name-or-ordinal descriptor, module base and
+last error. A hook that returns a module handle continues resolution; a hook
+that returns zero, or an invocation without a hook, falls through to the
+caller's system failure routine with the DLL name and procedure name. When
+neither hook answers, the resolver returns zero and leaves the slot unchanged.
+Xenora does not install a failure stub that raises the delay-load exception.
+A host-service data cell is refused rather than bound to its cell provider; a
+guest image's data export is not distinguished from code and would be bound to
+its address.
+
+`ResolveDelayLoadsFromDll` resolves every delayed import the parent image lists
+for one DLL. It answers `STATUS_SUCCESS`, `STATUS_DLL_NOT_FOUND` when no
+descriptor names the DLL or the module cannot be loaded, and
+`STATUS_PROCEDURE_NOT_FOUND` when a listed export is missing, and
+`STATUS_DLL_INIT_FAILED` when a loaded initializer refuses. A batch whose
+export lookup fails leaves every slot unchanged; a guest write fault stops at
+the faulting slot after the earlier slots were written. The reserved `Flags`
+argument must be zero (`STATUS_INVALID_PARAMETER` otherwise).
+
+Local evidence: `cargo test -p xenora-loader` drives both exports against the
+original `fixtures/pe/delay-imports.exe` image for a named host service, a
+host service DLL outside `kernel32`, an API-set alias, a `GetProcAddress`
+forwarder to a handle-less host service DLL (the shared resolution path), the
+generated six-argument adapter with stack arguments 5 and 6, two-entry
+batches, both failure notifications, the system routine, a hook-supplied
+module, an ordinal failure, a fresh load of the compiler-linked
+`fixtures/pe/delay-runtime/xenora_delay.dll` driven through its initializer
+callback, a batch fresh load, a refusing initializer reported as a load
+failure for both entries, a batch with a missing export and no partial writes,
+a malformed short optional header, malformed parameters, and the documented
+export placement. Not covered: the
+stock MSVC `__delayLoadHelper2` path end to end, guest execution of the newly
+loaded image's initializer by this resolver (the unit tests answer the
+callback directly; the CLI delay-runtime fixture executes the same provider's
+`DllMain` through `LoadLibraryA`), the notify notifications the image's own
+helper raises around the call, unloading a delay-loaded DLL, a raising failure
+stub, and any Windows or Xbox comparison. Independent acceptance is pending.
+
 `xenora probe --mode static` inventories ordinary and delay-loaded PE imports
 without guest execution. Without `--report` it writes to `diagnostics/probe`,
 where `xenora imports sync` also looks. `missing_imports.csv` lists unresolved ordinary keys
@@ -640,9 +717,11 @@ the full inventory.
 Delay-loaded imports come from the PE32+ delay-load directory, data directory
 13 in Microsoft's PE format. The probe reports each one with its DLL, symbol or
 ordinal, and slot in the delay import address table, after the ordinary rows.
-Binding does not resolve them: the PE format leaves that to a delay-load helper
-inside the image. The totals above and `missing_imports.csv` therefore cover
-ordinary imports only, and the JSON report counts delayed slots and DLLs in
+Static inspection does not resolve them: the PE format leaves that to a
+delay-load helper, and the probe stays read-only even though the runtime now
+supplies the Windows resolver exports. The totals above and
+`missing_imports.csv` therefore cover ordinary imports only, and the JSON
+report counts delayed slots and DLLs in
 `delayed_imports` and `delayed_imported_dlls_count`. `xenora imports sync`
 leaves delayed rows out of its backlog for the same reason.
 

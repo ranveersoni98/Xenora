@@ -66,7 +66,7 @@ class RuntimeInventory:
 
 
 _SERVICE_HEAD = re.compile(
-    r"^(service|callback|module_service)\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
+    r"^(service|callback|module_service)(\s+module_service)?\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
 )
 _DATA_HEAD = re.compile(r"^data\s+(\S+)\s+(\S+)\s*$")
 
@@ -123,7 +123,9 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
             match = _SERVICE_HEAD.match(line)
             if not match:
                 raise ValueError(f"bad service header: {line}")
-            kind, library, symbol, params, result = match.groups()
+            kind, combined_module_service, library, symbol, params, result = match.groups()
+            if combined_module_service and kind != "callback":
+                raise ValueError(f"bad service header: {line}")
             if kind == "callback":
                 _validate_callback_parameters(params)
             current = ServiceRecord(
@@ -133,7 +135,7 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
                 handler="",
                 status="",
                 callback=kind == "callback",
-                module_service=kind == "module_service",
+                module_service=kind == "module_service" or bool(combined_module_service),
             )
             services.append(current)
             seen_fields.clear()

@@ -653,7 +653,7 @@ impl ServicesState {
             .has_thread_fls_callbacks(teb)
     }
 
-    fn start_thread_exit(
+    pub(super) fn start_thread_exit(
         self: &Arc<Self>,
         teb: u64,
         code: u32,
@@ -676,11 +676,12 @@ impl ServicesState {
             thread.fls_cleanup_started = true;
             id
         };
+        let owner = self.fls_owner_key(teb);
         let mut callbacks = self
             .synch
             .lock()
             .expect("guest synchronization state")
-            .take_thread_fls_callbacks(teb)
+            .take_owner_fls_callbacks(owner)
             .into_iter();
         let Some((entry, value)) = callbacks.next() else {
             return Err(self.finish_thread_exit(id, code));
@@ -778,10 +779,21 @@ impl ServicesState {
             .lock()
             .expect("WASAPI state")
             .retire_thread(memory, thread.teb);
-        self.synch
+        let (fiber_owners, fiber_reservations) = self
+            .fibers
             .lock()
-            .expect("guest synchronization state")
+            .expect("guest fiber state")
             .retire_thread(thread.teb);
+        {
+            let mut synch = self.synch.lock().expect("guest synchronization state");
+            for owner in fiber_owners {
+                synch.retire_fls_owner(owner);
+            }
+            synch.retire_thread(thread.teb);
+        }
+        for (base, size) in fiber_reservations {
+            let _ = memory.virtual_release(base, size);
+        }
         memory
             .callback_frames
             .retain(|&(teb, _), _| teb != thread.teb);

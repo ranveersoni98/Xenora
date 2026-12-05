@@ -54,6 +54,7 @@ mod errors;
 mod eventing;
 mod events;
 mod ffx_loader_public;
+pub(crate) mod fibers;
 mod file_mapping;
 mod files;
 mod gameinput_v0;
@@ -148,6 +149,8 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_ALREADY_FIBER: u32 = 1280;
+const ERROR_NOT_FIBER: u32 = 1281;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 /// Locking a range that overlaps an existing lock fails with this error.
 pub(crate) const ERROR_LOCK_VIOLATION: u32 = 33;
@@ -536,6 +539,7 @@ pub struct ServicesState {
     pub(crate) winrt: Mutex<winrt::WinRt>,
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
+    pub(crate) fibers: Mutex<fibers::FiberSet>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
     /// Process-local winpthreads key values and default mutex ownership.
     pub(crate) pthreads: Mutex<static_cxx::Pthreads>,
@@ -839,6 +843,7 @@ impl ServicesState {
             crt_arguments: Mutex::default(),
             startup: Mutex::default(),
             synch: Mutex::default(),
+            fibers: Mutex::default(),
             crt_streams: Mutex::default(),
             pthreads: Mutex::default(),
             guest_registry: Mutex::default(),
@@ -1462,6 +1467,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     }
     registry.hooks = Some(Arc::clone(&state.hooks));
     threads::register(registry, &state);
+    fibers::register(registry, &state);
     static_cxx::register(registry, Arc::clone(&state));
     msvc_stl::register(registry, &state);
     msvc_thread::register(registry, &state);

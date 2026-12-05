@@ -188,10 +188,11 @@ impl Synch {
     }
 
     /// Take one snapshot of the exiting thread's values in slot order.
-    pub(super) fn take_thread_fls_callbacks(&mut self, teb: u64) -> Vec<(u64, u64)> {
+    /// Take one snapshot of one fiber/thread owner key's values in slot order.
+    pub(super) fn take_owner_fls_callbacks(&mut self, owner: u64) -> Vec<(u64, u64)> {
         let slots = &self.fls_slots;
         self.fls_values
-            .extract_if((teb, 0)..=(teb, u32::MAX), |_, _| true)
+            .extract_if((owner, 0)..=(owner, u32::MAX), |_, _| true)
             .filter_map(|((_, index), value)| {
                 let entry = slots.get(&index)?.callback;
                 (entry != 0).then_some((entry, value))
@@ -1315,6 +1316,14 @@ pub(super) fn tls_set_value(
     Ok(1)
 }
 
+impl Synch {
+    /// Drop fiber-local values belonging to one owner key without running
+    /// their destructors. TLS remains thread-owned and is not affected.
+    pub(super) fn retire_fls_owner(&mut self, owner: u64) {
+        self.fls_values.retain(|&(key, _), _| key != owner);
+    }
+}
+
 /// `FlsAlloc`: allocate a fiber slot carrying its cleanup callback.
 pub(super) fn fls_alloc(state: &ServicesState, teb: u64, callback: u64) -> Result<u64, ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
@@ -1334,12 +1343,13 @@ pub(super) fn fls_get_value(
     teb: u64,
     index: u32,
 ) -> Result<u64, ExitReason> {
+    let owner = state.fls_owner_key(teb);
     let synch = state.synch.lock().expect("guest synchronization state");
     if !synch.fls_slots.contains_key(&index) {
         drop(synch);
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    let value = synch.fls_values.get(&(teb, index)).copied().unwrap_or(0);
+    let value = synch.fls_values.get(&(owner, index)).copied().unwrap_or(0);
     drop(synch);
     state.set_last_error(teb, 0);
     Ok(value)
@@ -1359,16 +1369,19 @@ pub(super) fn fls_set_value(
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
     if value == 0 {
-        synch.fls_values.remove(&(teb, index));
+        synch.fls_values.remove(&(state.fls_owner_key(teb), index));
     } else {
-        synch.fls_values.insert((teb, index), value);
+        synch
+            .fls_values
+            .insert((state.fls_owner_key(teb), index), value);
     }
     Ok(1)
 }
 
 /// `FlsFree`: release the slot, then run its cleanup callback for each
-/// thread's nonnull value through the task machinery. The slot is released
-/// first; the callbacks then run in TEB order on the calling thread.
+/// fiber or unconverted thread's nonnull value through the task machinery.
+/// The slot is released first; the callbacks then run in owner-key order on
+/// the calling thread.
 pub(super) fn fls_free(
     state: &Arc<ServicesState>,
     teb: u64,
@@ -1380,8 +1393,9 @@ pub(super) fn fls_free(
         state.fail(teb, ERROR_INVALID_PARAMETER, 0)?;
         return Ok(CallbackStart::Return(0));
     };
-    // The slot is released first; its callback then receives each
-    // thread's nonnull value, in TEB order, on the calling thread.
+    // The slot is released first; its callback then receives each fiber or
+    // unconverted thread's nonnull value, in owner-key order, on the calling
+    // thread.
     let mut values = Vec::new();
     synch.fls_values.retain(|&(_, slot), value| {
         if slot == index {

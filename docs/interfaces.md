@@ -2293,14 +2293,54 @@ one-time initialization that another thread has pending.
   Headers and entries must be 16-byte aligned. Updates are atomic with
   respect to other services. They are not atomic with respect to guest
   instructions that modify the header directly on another host thread.
-- TLS provides the documented 1,088 indexes. FLS provides the 128
-  `FLS_MAXIMUM_AVAILABLE` slots defined in the MinGW-w64 headers. Values are
-  per guest thread, new indexes read as zero everywhere, and successful
-  `TlsGetValue` calls clear the last error; `TlsGetValue2` leaves it unchanged.
-  Values live in the runtime, not in the TEB
-  `TlsSlots` array, so guest code that reads the TEB directly does not see
-  them. `FlsFree` releases the slot, then calls its cleanup callback on the
-  calling thread for each thread's nonnull value, in TEB order.
+- TLS provides the documented 1,088 indexes and remains thread-local. FLS
+  provides the 128 `FLS_MAXIMUM_AVAILABLE` slots defined in the MinGW-w64
+  headers. New indexes read as zero everywhere, and successful `TlsGetValue`
+  calls clear the last error; `TlsGetValue2` leaves it unchanged. Values live
+  in the runtime, not in the TEB `TlsSlots` array, so guest code that reads
+  the TEB directly does not see them. On a thread that has not converted to a
+  fiber, FLS values keep the existing thread owner key; after conversion they
+  are isolated per fiber. `FlsFree` releases the slot, then calls its cleanup
+  callback on the calling thread for each fiber or unconverted thread's
+  nonnull value, in owner-key order.
+
+### Win32 fibers
+
+`ConvertThreadToFiber`, `ConvertThreadToFiberEx`, `CreateFiber`,
+`CreateFiberEx`, `SwitchToFiber`, `DeleteFiber`, `ConvertFiberToThread` and
+`IsThreadAFiber` implement a bounded user-mode fiber subset. At most 128
+fiber objects exist in one guest process. Created fiber stacks are committed
+whole, capped at 8 MiB and bracketed by inaccessible guard pages; the commit
+size is validated but incremental stack growth is not modelled. `CreateFiber`
+requires the calling thread to be converted first and reports
+`ERROR_NOT_FIBER` otherwise. Repeating thread conversion reports
+`ERROR_ALREADY_FIBER`; converting back when the current thread is not a fiber
+reports `ERROR_NOT_FIBER`.
+
+`SwitchToFiber` saves the suspended fiber at the documented service-return
+continuation and restores the target in both the ARM64 DBT and the x86-64
+interpreter. It preserves the Win64 nonvolatile integer registers and flags;
+when `FIBER_FLAG_FLOAT_SWITCH` is set for a fiber it also preserves that
+fiber's XMM6-XMM15, MXCSR and x87 state. Without the flag the floating-point
+state deliberately remains the thread's current state, matching the documented
+corruption hazard rather than inventing isolation. Fibers may be resumed by a
+different guest thread; the runtime retargets the thread's TEB while keeping
+the fiber context. `NT_TIB.StackBase`, `StackLimit` and `FiberData` (`teb +
+0x08/0x10/0x20`) are updated on every conversion and switch, so
+`GetCurrentThreadStackLimits`, the `GetCurrentFiber`/`GetFiberData` macros and
+SEH stack walking observe the active fiber. Those two macros are header
+macros, not extra exported kernel32 services; the witness reads the public
+`gs:0x20` layout directly.
+
+Deleting an inactive fiber releases its stack and runs nonnull FLS callbacks
+for that fiber through the guest callback machinery. `ConvertFiberToThread`
+does the same for the converted thread fiber. Deleting the currently running
+fiber enters the existing thread-exit path, as Microsoft documents; deleting a
+fiber active on another thread is refused explicitly instead of corrupting
+that thread. A fiber start routine that returns reaches a sentinel and is a
+guest ABI violation. Fiber state is process-local and no preemptive fiber
+scheduling, APC, fiber-local storage in the TEB, sparse/commit-on-demand fiber
+stack growth, Windows comparison or Xbox execution is implemented or claimed.
 
 ### System information, calendar time and sleeping
 

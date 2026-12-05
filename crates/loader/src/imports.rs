@@ -1115,6 +1115,7 @@ impl ImportRegistry {
             || rip == crate::exceptions::EH3_CATCH
             || rip == crate::tls::TLS_CALLBACK_RETURN
             || rip == crate::services::threads::THREAD_RETURN
+            || rip == crate::services::fibers::FIBER_RETURN
             || self.trampoline_to_service.contains_key(&rip)
             || self.dynamic_trampolines.get(rip).is_some()
     }
@@ -1171,6 +1172,9 @@ impl ImportRegistry {
         }
         if rip == crate::exceptions::EH3_CATCH {
             return crate::exceptions::eh3_catch(cpu, memory);
+        }
+        if rip == crate::services::fibers::FIBER_RETURN {
+            return Err(ExitReason::ServiceAbiViolation);
         }
         if rip == crate::tls::TLS_CALLBACK_RETURN || rip == crate::services::threads::THREAD_RETURN
         {

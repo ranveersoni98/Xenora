@@ -287,7 +287,7 @@ pub fn run_v4() -> Vec<Record> {
     ];
     let unsupported_gaps = [
         "engine.dll!EngineLog",
-        "xenora_graphics.dll!XenoraSetGraphicsRootConstantBufferView",
+        "xenora_graphics.dll!XenoraDefinitelyUnsupportedGraphicsCall",
         "xgameruntime.dll!XGameRuntimeInitialize",
         "xgameruntime.dll!XGameRuntimeUninitialize",
     ];

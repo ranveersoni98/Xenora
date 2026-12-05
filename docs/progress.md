@@ -61,6 +61,24 @@ scripts/audit/dependencies.sh
 The independent CPU validation tests are part of the workspace. The native suite and optional LLVM oracle run separately so CPU-only CI can report them accurately. Final local logs are under ignored `artifacts/`. Keep the historical lab and candidate logs separate.
 
 
+## Win32 fibers and fiber-local storage
+
+The guest runtime now implements a bounded Win32 fiber subset: thread
+conversion, explicit fiber creation, cooperative context switches, deletion,
+per-fiber FLS ownership and FLS destructor dispatch. Fiber switches preserve
+Win64 nonvolatile integer state, conditionally preserve XMM6-XMM15/MXCSR/x87
+state under `FIBER_FLAG_FLOAT_SWITCH`, and update the public `NT_TIB` stack
+and fiber-data fields used by stack-limit queries, the fiber macros and SEH.
+An original freestanding PE32+ witness exercises a three-fiber ring, deep
+recursion, register and floating-point preservation, fiber FLS isolation and
+destructors, `RaiseException` inside an active fiber, independent fibers on
+worker threads, and deletion of the running fiber. It passes locally in the
+ARM64 DBT and x86-64 interpreter, including cooperative quanta 1 and 64; two
+additional opt-in two-worker parallel DBT runs pass as compatibility evidence
+only and are not schedule-deterministic. No preemptive fiber scheduler,
+commit-on-demand fiber stack growth, APC, Windows comparison, Xbox execution
+or independent acceptance is claimed.
+
 ## GameInput v0 input path
 
 The guest GameInput v0 COM subset is implemented over the deterministic

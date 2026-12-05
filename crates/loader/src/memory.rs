@@ -1462,6 +1462,43 @@ impl GuestMemory {
         true
     }
 
+
+    /// CLXXVII: identify a readable span contained in one live
+    /// software sparse allocation, excluding physical mappings.
+    /// This is admission-time provenance, not a lifetime token.
+    pub(crate) fn clxxvii_sparse_backing(
+        &self,
+        base: u64,
+        size: u64,
+    ) -> Option<(u64, u64)> {
+        if size == 0 {
+            return None;
+        }
+
+        let end = base.checked_add(size)?;
+        let len = usize::try_from(size).ok()?;
+
+        let region = self.regions.iter().find(|r| {
+            r.allocation == AllocationKind::Wave49Committed
+                && matches!(&r.data, RegionData::Wave49 { .. })
+                && base >= r.base
+                && r.base.checked_add(r.data.len() as u64)
+                    .is_some_and(|hi| end <= hi)
+        })?;
+
+        if !self.can_read(base, len) {
+            return None;
+        }
+
+        if self.cxxvii_mapped_ranges.iter().any(
+            |(&lo, &(hi, _, _))| base < hi && lo < end
+        ) {
+            return None;
+        }
+
+        Some((region.base, region.data.len() as u64))
+    }
+
     /// Explicit fixture release only; native Xbox release flags remain unknown.
     pub(crate) fn wave49_release_gpu_va(&mut self, base: u64) -> bool {
         if self.cxxvii_mapped_ranges.contains_key(&base) {
@@ -5727,5 +5764,67 @@ mod phoenix_clxviii_tests {
         }
 
         assert!(m.release_virtual_allocation(existing));
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_clxxvii_tests {
+    use super::*;
+
+    #[test]
+    fn phoenix_clxxvii_sparse_containment() {
+        let mut m = GuestMemory::new();
+
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 2 * W49_ALIGN,
+            resident: 2 * W49_PAGE as u64,
+        });
+
+        m.wave48_configure_gpu_va(4).unwrap();
+
+        let base = m.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+
+        assert_eq!(
+            m.clxxvii_sparse_backing(base, 6144),
+            Some((base, W49_ALIGN))
+        );
+
+        assert_eq!(
+            m.clxxvii_sparse_backing(base + 4096, 6144),
+            Some((base, W49_ALIGN))
+        );
+
+        assert_eq!(
+            m.clxxvii_sparse_backing(base + W49_ALIGN - 2, 4),
+            None
+        );
+
+        assert_eq!(m.clxxvii_sparse_backing(base, 0), None);
+        assert_eq!(m.clxxvii_sparse_backing(u64::MAX, 2), None);
+
+        // Provenance disappears on release.
+        assert!(m.wave49_release_gpu_va(base));
+
+        assert_eq!(
+            m.clxxvii_sparse_backing(base, 6144),
+            None
+        );
+    }
+
+    #[test]
+    fn phoenix_clxxvii_reject_ordinary_memory() {
+        let mut m = GuestMemory::new();
+
+        m.map_region(
+            0x10000,
+            4096,
+            MemoryPermissions::READ_WRITE,
+        ).unwrap();
+
+        assert_eq!(
+            m.clxxvii_sparse_backing(0x10000, 64),
+            None
+        );
     }
 }

@@ -1036,6 +1036,22 @@ pub fn execute(
         // instruction starts, on one host thread, so guest accesses are already
         // totally ordered and a fence has nothing further to enforce.
         Op::Lfence | Op::Mfence | Op::Sfence => {}
+
+        // CLWB and CLFLUSHOPT validate their address like a load.
+        // Xenora's synchronous guest RAM has no deferred writeback or
+        // per-thread data cache, so ordinary stores are already logically
+        // visible and a cache-line operation has no additional architectural
+        // effect here. This does not model persistent memory, non-temporal
+        // durability or GPU cache domains.
+        Op::Clwb | Op::Clflushopt => {
+            let RmOperand::Mem(operand) = rm_operand(insn)? else {
+                return Err(ExitReason::IllegalInstruction(0x66));
+            };
+            let _ = read_mem(memory, address(cpu, &operand), 1)?;
+            std::sync::atomic::fence(
+                std::sync::atomic::Ordering::SeqCst
+            );
+        }
         // PREFETCHh only moves data closer to the processor when the
         // implementation chooses to do so. It fetches no architectural state
         // and an unmapped address is silently ignored (Intel SDM Vol. 2,

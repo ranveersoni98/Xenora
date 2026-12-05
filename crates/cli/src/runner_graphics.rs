@@ -383,6 +383,9 @@ fn render_sampled(
             )
             .map_err(backend_error)
         }
+        TextureFormat::R32Uint => Err(GraphicsError::Unsupported(
+            "integer (R32_UINT) texture sampling in the native RGBA8 renderer",
+        )),
         TextureFormat::Bc1Unorm => {
             let row_pitch = width.div_ceil(4) * 8;
             let desc = Bc1UploadDesc {

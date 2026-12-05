@@ -13,6 +13,7 @@ mod advapi;
 mod apu_memory;
 mod audio_hal_fixture;
 mod bink_allocator;
+mod phoenix_clxiv_xmem;
 mod bink_container;
 mod bink_playback_fixture;
 mod bink_workers;
@@ -1457,7 +1458,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     d3d12_xs_fixture::register_with_objects(registry, &state, &d3d_objects);
     dxgi::register(registry, &state, &d3d_objects);
     xg_linear_computer::register(registry);
-    bvh_fixture_bridge::register(registry);
+    bvh_fixture_bridge::register_with_device_context(registry, &state, &d3d_objects);
     if registry
         .service_index("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature")
         .is_none()
@@ -1759,10 +1760,33 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             else {
                 return Ok(0);
             };
-            let alloc_addr = xmem_s
-                .next_alloc_addr
+            if std::env::var_os("XENORA_CLXVI_RESOURCE_ARENA").is_some_and(|v| v == "1") {
+                let usage = mem.usage();
+
+                let result = mem.map_xmem_allocation(
+                    0,
+                    aligned_size,
+                    MemoryPermissions::READ_WRITE,
+                );
+
+                return Ok(match result {
+                    Ok(base) => {
+                        eprintln!(
+                            "[CLXVII] XMemAllocDefault mapped base={base:#x} size={aligned_size:#x} attr={attr:#x} usage_before={usage:?}"
+                        );
+                        base
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[CLXVII] XMemAllocDefault failed size={aligned_size:#x} attr={attr:#x} usage={usage:?} error={error:?}"
+                        );
+                        0
+                    }
+                });
+            }
+
+            let alloc_addr = xmem_s.next_alloc_addr
                 .fetch_add(aligned_size as u64, Ordering::SeqCst);
-            let _ = attr;
             Ok(mem
                 .map_xmem_allocation(alloc_addr, aligned_size, MemoryPermissions::READ_WRITE)
                 .unwrap_or(0))
@@ -1783,6 +1807,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             Ok(0)
         },
     );
+    phoenix_clxiv_xmem::register(registry, &state);
+    d3d12_device::clxvi_register_arena(registry, &state, &d3d_objects);
     registry.register_with_status(
         "xmem.dll",
         "XMemIsToolsMemAvailable",

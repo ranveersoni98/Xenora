@@ -2694,6 +2694,27 @@ COM heaps admit at most 2,097,152 descriptors, with sparse storage for large
 empty heaps; the public `xenora_graphics.dll`
 heap and root-table limits remain 64.
 
+Null descriptor support is typed, and descriptor creation is a separate
+capability from shader execution. A null SRV records its declared
+`D3D12_SRV_DIMENSION` and DXGI format. The executing pipeline performs a 2D
+float `Texture2D.Sample`, so a null view binds only when its dimension is
+`TEXTURE2D` and its format is a float sampling format. An integer format such
+as `R32_UINT` is rejected with an explicit unsupported binding error rather than
+being sampled as zero. `D3D12_SRV_DIMENSION` value 11 is the raytracing
+acceleration-structure view, not a buffer view; it is recognised and rejected
+explicitly. `XENORA_CXXXVI_NULL_HEADER=1` admits the experimentally observed
+all-zero null SRV/UAV union, and every union word defined by the view dimension
+must be zero. The UAV description is read with the documented per-dimension
+union size, so only the active `D3D12_*_UAV` member is compared; `BUFFER`
+dimension 1 is included in the experimental null admission, and a non-NULL
+resource keeps strict validation. A UAV destination must be an increment-aligned
+slot in a `CBV_SRV_UAV` heap owned by the calling device.
+Null render-target and depth-stencil descriptors can also be
+created; binding or clearing one is a no-op. `XENORA_CXXXIX_SHADER_TRACE=1`
+reports shader container magic, byte length, content fingerprint and pipeline
+rejection fields. The fingerprint is a local pipeline-cache identity diagnostic,
+not a signature or a security boundary.
+
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 

@@ -83,6 +83,7 @@ const FENCE: [u8; 16] = [
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
+    QueryHeap,
     Device,
     Queue,
     Allocator,
@@ -105,6 +106,7 @@ impl Kind {
             return true;
         }
         match self {
+            Self::QueryHeap => *iid == CLXXI_QUERY_HEAP_IID,
             Self::Device => is_device_iid(iid),
             Self::Queue => *iid == QUEUE,
             Self::Allocator => *iid == ALLOCATOR,
@@ -122,6 +124,7 @@ impl Kind {
 
     fn iid(self) -> [u8; 16] {
         match self {
+            Self::QueryHeap => CLXXI_QUERY_HEAP_IID,
             Self::Device => DEVICE,
             Self::Queue => QUEUE,
             Self::Allocator => ALLOCATOR,
@@ -173,6 +176,7 @@ const DXIL_PIPELINE: [u8; 16] = [
     0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c, 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45,
 ];
 pub(super) struct Object {
+    clxxi_query_heap: Option<[u32; 3]>,
     pub(super) kind: Kind,
     pub(super) references: u32,
     pub(super) handle: GraphicsHandle,
@@ -185,6 +189,7 @@ pub(super) struct Object {
     cxviii_queue_desc: Option<[u8; 16]>,
     cxx_list_desc: Option<[u8; 16]>,
     cxxviii_placed_desc: Option<[u8; 64]>,
+    clxvi_backing: Option<(u64, u64)>,
     pub(super) dxgi: Option<super::dxgi::DxgiObject>,
 }
 #[derive(Default)]
@@ -265,6 +270,8 @@ pub(super) fn allocate(
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,
+            clxxi_query_heap: None,
+            clxvi_backing: None,
             dxgi: None,
         },
     );
@@ -347,6 +354,8 @@ pub(super) fn release(
                 first = false;
                 continue;
             }
+            // Final arena-backed release must run the guest free callback.
+            if object.clxvi_backing.is_some() { return Err(FAULT); }
             first = false;
             match object.kind {
                 Kind::Device => graphics.destroy_device(object.handle),
@@ -364,6 +373,7 @@ pub(super) fn release(
                 Kind::RootSignature => graphics.destroy_root_signature(object.handle),
                 Kind::Rdna2Pipeline => graphics.destroy_rdna2_pipeline(object.handle),
                 Kind::RtvHeap
+                | Kind::QueryHeap
                 | Kind::EmptyRoot
                 | Kind::DxilPipeline
                 | Kind::DxgiFactory
@@ -1410,6 +1420,259 @@ fn cxxviii_create_placed_resource_x(
     }
 }
 
+
+// Phoenix CXLIX: bounded experimental display-resource allocation.
+// Preserve observed resource metadata without claiming Xbox tiling support.
+fn cxlix_create_committed_resource3_x(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+    enabled: bool,
+) -> Result<u64, ExitReason> {
+    if !enabled {
+        return Err(FAULT);
+    }
+
+    let layout = a.get(4, m)
+        .map_err(ExitReason::MemoryFault)? as u32;
+    let clear = a.get(5, m)
+        .map_err(ExitReason::MemoryFault)?;
+    let session = a.get(6, m)
+        .map_err(ExitReason::MemoryFault)?;
+    let cast_count = a.get(7, m)
+        .map_err(ExitReason::MemoryFault)?;
+    let cast_formats = a.get(8, m)
+        .map_err(ExitReason::MemoryFault)?;
+    let iid = a.get(9, m)
+        .map_err(ExitReason::MemoryFault)?;
+    let out = a.get(10, m)
+        .map_err(ExitReason::MemoryFault)?;
+
+    if a.rdx == 0 || a.r9 == 0 || out == 0
+        || clear == 0 || iid == 0
+    {
+        return Ok(INVALID);
+    }
+
+    let out_end = out.checked_add(8).ok_or(FAULT)?;
+
+    let overlaps = |ptr: u64, len: u64| {
+        ptr.checked_add(len)
+            .is_none_or(|end| out < end && ptr < out_end)
+    };
+
+    if overlaps(a.rdx, 20)
+        || overlaps(a.r9, 64)
+        || overlaps(clear, 20)
+        || overlaps(iid, 16)
+    {
+        return Ok(INVALID);
+    }
+
+    let mut o = objects.lock().unwrap();
+
+    for &ptr in o.0.keys() {
+        let len = m.heap_allocation_size(
+            PROCESS_HEAP, ptr
+        ).ok_or(FAULT)?;
+
+        if overlaps(ptr, len as u64) {
+            return Ok(INVALID);
+        }
+    }
+
+    m.check_write(out, 8)
+        .map_err(ExitReason::MemoryFault)?;
+
+    m.write_u64(out, 0)
+        .map_err(ExitReason::MemoryFault)?;
+
+    if read_iid(m, iid)? != Some(RESOURCE) {
+        return Ok(NO_INTERFACE);
+    }
+
+    if a.r8 != 8
+        || layout != 3
+        || session != 0
+        || cast_count != 0
+        || cast_formats != 0
+    {
+        eprintln!("[CXLIX] unsupported creation arguments");
+        return Ok(UNSUPPORTED);
+    }
+
+    let mut heap = [0u8; 20];
+    let mut raw = [0u8; 64];
+    let mut optimized_clear = [0u8; 20];
+
+    m.read_bytes(a.rdx, &mut heap)
+        .map_err(ExitReason::MemoryFault)?;
+
+    m.read_bytes(a.r9, &mut raw)
+        .map_err(ExitReason::MemoryFault)?;
+
+    m.read_bytes(clear, &mut optimized_clear)
+        .map_err(ExitReason::MemoryFault)?;
+
+    if read32(&heap, 0) != 1
+        || read32(&heap, 4) != 0
+        || read32(&heap, 8) != 0
+        || read32(&heap, 12) != 1
+        || read32(&heap, 16) != 1
+    {
+        eprintln!("[CXLIX] unsupported heap properties");
+        return Ok(UNSUPPORTED);
+    }
+
+    let width = read64(&raw, 16);
+    let height = read32(&raw, 24);
+    let flags = read32(&raw, 48);
+
+    if read32(&raw, 0) != 3
+        || read64(&raw, 8) != 0
+        || !(1..=4096).contains(&width)
+        || !(1..=4096).contains(&height)
+        || read16(&raw, 28) != 1
+        || read16(&raw, 30) != 1
+        || read32(&raw, 32) != 28
+        || read32(&raw, 36) != 1
+        || read32(&raw, 40) != 0
+        || read32(&raw, 44) != 0
+        || flags != 0x00300005
+        || raw[52..].iter().any(|&b| b != 0)
+    {
+        eprintln!(
+            "[CXLIX] unsupported resource description width={width} height={height} flags={flags:#x}"
+        );
+        return Ok(UNSUPPORTED);
+    }
+
+    if read32(&optimized_clear, 0) != 28
+        || optimized_clear[4..].iter().any(|&b| b != 0)
+    {
+        eprintln!("[CXLIX] unsupported optimized clear value");
+        return Ok(UNSUPPORTED);
+    }
+
+    let bytes = width
+        .checked_mul(u64::from(height))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(FAULT)?;
+
+    const MAX_DISPLAY_RESOURCE: u64 = 64 * 1024 * 1024;
+    const MAX_DISPLAY_TOTAL: u64 = 256 * 1024 * 1024;
+
+    if bytes > MAX_DISPLAY_RESOURCE {
+        return Ok(OUT_OF_MEMORY);
+    }
+
+    let total: u64 = o.0.values()
+        .filter(|x| x.cxxviii_placed_desc.is_none())
+        .filter_map(|x| x.resource.as_ref())
+        .map(|r| r.bytes as u64)
+        .sum();
+
+    if total.saturating_add(bytes) > MAX_DISPLAY_TOTAL {
+        eprintln!("[CXLIX] display resource budget exhausted");
+        return Ok(OUT_OF_MEMORY);
+    }
+
+    let Some(device) = o.0.get(&a.rcx) else {
+        return Ok(INVALID);
+    };
+
+    if device.kind != Kind::Device {
+        return Ok(INVALID);
+    }
+
+    if device.references == u32::MAX {
+        return Ok(OUT_OF_MEMORY);
+    }
+
+    let dev = device.handle;
+    let vt = o.2.clone();
+
+    if vt.len() < 12 {
+        return Err(FAULT);
+    }
+
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Texture2D,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: true,
+    };
+
+    // Public enhanced-barrier mapping:
+    // layout 3 = UNORDERED_ACCESS.
+    let initial = ResourceStates::UNORDERED_ACCESS;
+
+    let mut g = state.graphics.lock().unwrap();
+
+    let handle = match g.create_committed_resource(
+        dev, desc, initial, None
+    ) {
+        Ok(h) => h,
+        Err(error) => {
+            eprintln!("[CXLIX] allocation failed: {error:?}");
+            return Ok(OUT_OF_MEMORY);
+        }
+    };
+
+    match allocate(
+        m,
+        &mut o,
+        Kind::Resource,
+        handle,
+        Some(a.rcx),
+        &vt,
+    ) {
+        Ok(Some(ptr)) => {
+            o.0.get_mut(&ptr).ok_or(FAULT)?.resource =
+                Some(ResourceInfo {
+                    bytes: bytes as usize,
+                    upload: None,
+                    dimension: ResourceDimension::Texture2D,
+                    width,
+                    height,
+                    mip_levels: 1,
+                    format: 28,
+                    initial_state: initial.0,
+                    flags,
+                    device_ptr: a.rcx,
+                    maps: 0,
+                });
+
+            if let Err(error) = m.write_u64(out, ptr) {
+                g.destroy_resource(handle).map_err(|_| FAULT)?;
+                o.0.remove(&ptr);
+                o.0.get_mut(&a.rcx).ok_or(FAULT)?.references -= 1;
+                m.release_heap_allocation(PROCESS_HEAP, ptr);
+                return Err(ExitReason::MemoryFault(error));
+            }
+
+            eprintln!(
+                "[CXLIX] committed texture object={ptr:#x} handle={handle:?} width={width} height={height} bytes={bytes} flags={flags:#x} layout={layout} state={:#x}",
+                initial.0
+            );
+
+            Ok(0)
+        }
+        other => {
+            g.destroy_resource(handle)
+                .map_err(|_| FAULT)?;
+
+            match other {
+                Err(e) => Err(e),
+                _ => Ok(OUT_OF_MEMORY),
+            }
+        }
+    }
+}
+
 fn new_resource(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -1484,7 +1747,7 @@ fn new_resource(
         3 if heap_type == 1
             && (1..=4096).contains(&width)
             && (1..=4096).contains(&height)
-            && matches!(format, 28 | 29 | 71 | 87 | 91 | 40 | 45)
+            && matches!(format, 28 | 29 | 42 | 71 | 87 | 91 | 40 | 45)
             && layout == 0
             && flags & !7 == 0
             && matches!(
@@ -1574,7 +1837,13 @@ fn new_resource(
             backing,
         )
     } else {
-        g.create_committed_resource(dev, desc, ResourceStates(initial), backing)
+        g.create_committed_resource_with_texture_format(
+            dev,
+            desc,
+            tex_format,
+            ResourceStates(initial),
+            backing,
+        )
     };
     let h = match created {
         Ok(h) => h,
@@ -2073,6 +2342,182 @@ fn rtv_slot(o: &Objects, token: u64) -> Option<(u64, usize)> {
         (i < heap.slots.len()).then_some((ptr, i))
     })
 }
+/// Formats this compatibility layer can name in a render-target or depth
+/// view description. The list mirrors the resource formats `new_resource`
+/// admits plus the two sampled formats the renderer already handles.
+fn known_view_format(format: u32) -> bool {
+    matches!(format, 0 | 28 | 29 | 40 | 42 | 45 | 71 | 87 | 91)
+}
+
+// Phoenix CXLIII: experimentally observed GPU-address-backed
+// raw buffer SRV. This is not a verified public Xbox ABI.
+fn cxliii_parse_raw_srv(
+    raw: &[u8; 48],
+) -> Option<(u64, u64, u32)> {
+    let format = read32(raw, 0);
+    let dimension = read32(raw, 4);
+    let mapping = read32(raw, 8);
+    let first = read64(raw, 16);
+    let count = read32(raw, 24);
+    let stride = read32(raw, 28);
+    let flags = read32(raw, 32);
+    let extension = read32(raw, 36);
+    let base = read64(raw, 40);
+
+    if format != 39
+        || dimension != 1
+        || mapping != 5768
+        || stride != 0
+        || flags != 1
+        || extension != 0xffff
+        || count == 0
+        || base == 0
+        || base % 16 != 0
+    {
+        return None;
+    }
+
+    let offset = first.checked_mul(4)?;
+
+    if offset % 16 != 0 {
+        return None;
+    }
+
+    let bytes = u64::from(count).checked_mul(4)?;
+    base.checked_add(offset.checked_add(bytes)?)?;
+
+    Some((base, offset, count))
+}
+
+fn cxliii_create_raw_srv_x(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+    enabled: bool,
+) -> Result<u64, ExitReason> {
+    if !enabled {
+        return Err(FAULT);
+    }
+
+    let trace = std::env::var_os(
+        "XENORA_CXXXII_DESCRIPTOR_TRACE"
+    ).is_some();
+
+    let result = (|| -> Result<(), &'static str> {
+        if a.rdx == 0 || a.r8 == 0 {
+            return Err("missing resource or view description");
+        }
+
+        let mut resource_desc = [0u8; 52];
+        let mut view_desc = [0u8; 48];
+
+        m.read_bytes(a.rdx, &mut resource_desc)
+            .map_err(|_| "unreadable resource description")?;
+
+        m.read_bytes(a.r8, &mut view_desc)
+            .map_err(|_| "unreadable extended SRV description")?;
+
+        let width = read64(&resource_desc, 16);
+
+        if read32(&resource_desc, 0) != 1
+            || width == 0
+            || read32(&resource_desc, 24) != 1
+            || read16(&resource_desc, 28) != 1
+            || read16(&resource_desc, 30) != 1
+            || read32(&resource_desc, 32) != 0
+            || read32(&resource_desc, 36) != 1
+            || read32(&resource_desc, 40) != 0
+            || read32(&resource_desc, 44) != 1
+        {
+            return Err("unsupported buffer resource description");
+        }
+
+        let (base, offset, count) =
+            cxliii_parse_raw_srv(&view_desc)
+                .ok_or("unsupported extended raw SRV layout")?;
+
+        let bytes = u64::from(count)
+            .checked_mul(4)
+            .ok_or("view size overflow")?;
+
+        let end = offset.checked_add(bytes)
+            .ok_or("view range overflow")?;
+
+        if end > width {
+            return Err("view exceeds described buffer");
+        }
+
+        let o = objects.lock().unwrap();
+
+        if !o.0.get(&a.rcx)
+            .is_some_and(|x| x.kind == Kind::Device)
+        {
+            return Err("invalid device");
+        }
+
+        let slot = decode_view_heap_slot(
+            &o, state, a.rcx, a.r9
+        ).ok_or("invalid destination heap slot")?;
+
+        // Resolve only an existing, matching placed buffer.
+        // Never manufacture a resource for an unknown GPU address.
+        let mut candidates = o.0.values().filter_map(|obj| {
+            let info = obj.resource.as_ref()?;
+
+            if obj.cxxviii_placed_desc.is_some()
+                && info.device_ptr == a.rcx
+                && info.dimension == ResourceDimension::Buffer
+                && info.upload == Some(base)
+                && info.width == width
+                && end <= info.bytes as u64
+            {
+                Some(obj.handle)
+            } else {
+                None
+            }
+        });
+
+        let handle = candidates.next()
+            .ok_or("no matching live placed buffer")?;
+
+        if candidates.next().is_some() {
+            return Err("ambiguous placed buffer");
+        }
+
+        if !m.cxxviii_is_physical_span(base, width) {
+            return Err("placed buffer backing is no longer valid");
+        }
+
+        state.graphics.lock().unwrap()
+            .create_raw_buffer_shader_resource_view(
+                handle,
+                offset,
+                count,
+                CpuDescriptorHandle(a.r9),
+            )
+            .map_err(|_| "raw SRV installation rejected")?;
+
+        if trace {
+            eprintln!(
+                "[CXLIII] RawSrvX base={base:#x} offset={offset} count={count} bytes={bytes} resource={handle:?} slot={slot:?}"
+            );
+        }
+
+        Ok(())
+    })();
+
+    if trace {
+        eprintln!(
+            "[CXLIII] Slot70 resource_desc={:#x} view_desc={:#x} dest={:#x} result={result:?}",
+            a.rdx, a.r8, a.r9
+        );
+    }
+
+    result.map_err(|_| FAULT)?;
+    Ok(0)
+}
+
 fn resolve_upload_buffer(
     o: &Objects,
     device: u64,
@@ -2105,8 +2550,130 @@ fn decode_view_heap_slot(
         .then_some((handle, index))
 }
 
+/// Number of defined 32-bit words in the active `D3D12_UNORDERED_ACCESS_VIEW_DESC`
+/// union member, or `None` for an undocumented dimension. The values come from
+/// the documented `D3D12_*_UAV` structures, not from a guessed padded size.
+fn uav_union_words(dimension: u32) -> Option<usize> {
+    Some(match dimension {
+        1 => 7, // D3D12_BUFFER_UAV: FirstElement(2), NumElements, Stride, CounterOffset(2), Flags
+        2 => 1, // D3D12_TEX1D_UAV: MipSlice
+        3 => 3, // D3D12_TEX1D_ARRAY_UAV: MipSlice, FirstArraySlice, ArraySize
+        4 => 2, // D3D12_TEX2D_UAV: MipSlice, PlaneSlice
+        5 => 4, // D3D12_TEX2D_ARRAY_UAV: MipSlice, FirstArraySlice, ArraySize, PlaneSlice
+        6 => 1, // D3D12_TEX2DMS_UAV: UnusedField_NothingToDefine
+        7 => 2, // D3D12_TEX2DMS_ARRAY_UAV: FirstArraySlice, ArraySize
+        8 => 3, // D3D12_TEX3D_UAV: MipSlice, FirstWSlice, WSize
+        _ => return None,
+    })
+}
+
+/// Read a UAV description bounded to the words its dimension actually defines.
+/// `fields[0]` is the format, `fields[1]` the dimension, and the rest hold the
+/// active union member; undefined union words stay zero and are never read from
+/// guest memory.
+fn read_uav_fields(
+    m: &GuestMemory,
+    addr: u64,
+    dimension: u32,
+) -> Result<[u32; 9], ExitReason> {
+    let mut fields = [0u32; 9];
+    let count = 2 + uav_union_words(dimension).unwrap_or(0);
+    let mut raw = [0u8; 8 + 7 * 4];
+    m.read_bytes(addr, &mut raw[..count * 4])
+        .map_err(ExitReason::MemoryFault)?;
+    for (index, field) in fields.iter_mut().enumerate().take(count) {
+        *field = read32(&raw, index * 4);
+    }
+    Ok(fields)
+}
+
+/// The experimental zero-filled null UAV policy.
+///
+/// A NULL resource UAV is a null descriptor whose reads return zero and whose
+/// writes are discarded. The observed guest fills the description with the
+/// `R32_UINT` format and leaves every defined union word zero, including a
+/// `BUFFER` view. Only the words the dimension defines are compared, so stale
+/// bytes beyond the active union member cannot reject an otherwise valid null
+/// descriptor. This remains an explicit Xenora compatibility experiment, not a
+/// verified Xbox ABI, and it never applies to a non-NULL resource.
+fn experimental_zero_filled_null_uav(
+    enabled: bool,
+    format: u32,
+    dimension: u32,
+    fields: &[u32; 9],
+) -> bool {
+    enabled
+        && format == 42
+        && matches!(dimension, 1..=8)
+        && uav_union_words(dimension)
+            .is_some_and(|words| fields[2..2 + words].iter().all(|&word| word == 0))
+}
+
+/// Decode and validate the destination of a UAV creation. The handle must land
+/// on a slot boundary inside a `CBV_SRV_UAV` heap owned by this device.
+fn decode_uav_destination(
+    o: &Objects,
+    state: &ServicesState,
+    device: u64,
+    cpu_addr: u64,
+) -> Result<(GraphicsHandle, u32), &'static str> {
+    let slot = decode_view_heap_slot(o, state, device, cpu_addr)
+        .ok_or("destination is not a slot in this device's view heap")?;
+    let heap_type = state
+        .graphics
+        .lock()
+        .map_err(|_| "graphics lock unavailable")?
+        .descriptor_heap_info(slot.0)
+        .map_err(|_| "destination heap is unknown")?
+        .0;
+    if heap_type != 0 {
+        return Err("destination heap is not CBV/SRV/UAV");
+    }
+    Ok(slot)
+}
+
 /// Desktop Win64 uses a 16-byte SRV header. The older 12-byte experimental
 /// encoding remains available only by explicit opt-in.
+// Phoenix CXXXVI/CXXXIX: experimental zero-filled null SRV views.
+//
+// D3D12 treats a NULL resource as a null descriptor whose shader loads read
+// zero. The desktop debug layer accepts an all-zero union for a null view,
+// while a non-null resource with a zero mip count remains invalid. Xenora keeps
+// that strict split: the zero union is admitted only when the resource is NULL,
+// only for the observed `R32_UINT` format and default component mapping, and
+// only behind an explicit opt-in. This is a Xenora compatibility experiment,
+// not a verified Xbox ABI.
+fn experimental_zero_mip_null_srv(
+    enabled: bool,
+    format: u32,
+    dimension: u32,
+    mapping: u32,
+    union_words: &[u32; 5],
+) -> bool {
+    enabled
+        && format == 42
+        && matches!(dimension, 1..=10)
+        && mapping == 5768
+        && union_words.iter().all(|&word| word == 0)
+}
+
+fn srv_dimension_from_d3d12(dimension: u32) -> Option<SrvDimension> {
+    Some(match dimension {
+        1 => SrvDimension::Buffer,
+        2 => SrvDimension::Texture1D,
+        3 => SrvDimension::Texture1DArray,
+        4 => SrvDimension::Texture2D,
+        5 => SrvDimension::Texture2DArray,
+        6 => SrvDimension::Texture2DMs,
+        7 => SrvDimension::Texture2DMsArray,
+        8 => SrvDimension::Texture3D,
+        9 => SrvDimension::TextureCube,
+        10 => SrvDimension::TextureCubeArray,
+        11 => SrvDimension::RaytracingAccelerationStructure,
+        _ => return None,
+    })
+}
+
 fn srv_union_offset(packed_experimental: bool) -> u64 {
     if packed_experimental { 12 } else { 16 }
 }
@@ -2117,16 +2684,29 @@ fn read_srv_fields(
     dimension: u32,
     packed_experimental: bool,
 ) -> Result<[u32; 5], &'static str> {
-    let len = match dimension {
-        1 => 20,
-        4 if !packed_experimental => 16,
-        3 if packed_experimental => 16,
+    // Exact union sizes from the documented D3D12_SHADER_RESOURCE_VIEW_DESC
+    // layout. Words past the declared union stay zero so the caller can verify
+    // every field that the dimension actually defines.
+    // Buffer SRV: UINT64 FirstElement, NumElements, StructureByteStride, Flags.
+    let len = match (dimension, packed_experimental) {
+        (1, _) => 20,
+        (2, _) => 12,               // Texture1D
+        (3, true) => 16,            // Experimental packed Texture2D
+        (3, false) => 16,           // Texture1DArray
+        (4, false) => 16,           // Texture2D
+        (5, false) => 20,           // Texture2DArray (incl. PlaneSlice)
+        (6, false) => 4,            // Texture2DMS
+        (7, false) => 8,            // Texture2DMSArray
+        (8, false) => 8,            // Texture3D
+        (9, false) => 8,            // TextureCube
+        (10, false) => 16,          // TextureCubeArray
+        (11, false) => 8,           // Raytracing acceleration structure (UINT64)
         _ => return Err("unsupported SRV dimension"),
     };
     let start = address
         .checked_add(srv_union_offset(packed_experimental))
         .ok_or("SRV description address overflow")?;
-    let mut raw = [0u8; 20];
+    let mut raw = [0u8; 24];
     memory
         .read_bytes(start, &mut raw[..len])
         .map_err(|_| "unreadable SRV dimension fields")?;
@@ -2236,38 +2816,89 @@ fn rtv_method(
             }
         }
         "CreateCbv" => {
-            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+            let trace = std::env::var_os(
+                "XENORA_CXXXII_DESCRIPTOR_TRACE"
+            ).is_some();
+
+            let slot = decode_view_heap_slot(
+                &o, state, a.rcx, a.r8
+            );
+
+            if !o.0.get(&a.rcx)
+                .is_some_and(|x| x.kind == Kind::Device)
+                || slot.is_none()
+            {
+                if trace {
+                    eprintln!(
+                        "[CXLI] CreateCbv invalid device or destination dest={:#x} slot={slot:?}",
+                        a.r8
+                    );
+                }
                 return Err(FAULT);
             }
-            if a.rdx == 0 {
-                state
-                    .graphics
-                    .lock()
-                    .unwrap()
-                    .create_null_constant_buffer_view(CpuDescriptorHandle(a.r8))
-                    .map_err(|_| FAULT)?;
-                return Ok(0);
+
+            let mut va = 0u64;
+            let mut size = 0u32;
+
+            if a.rdx != 0 {
+                let mut raw = [0u8; 16];
+
+                m.read_bytes(a.rdx, &mut raw)
+                    .map_err(ExitReason::MemoryFault)?;
+
+                va = read64(&raw, 0);
+                size = read32(&raw, 8);
             }
-            let mut raw = [0u8; 16];
-            m.read_bytes(a.rdx, &mut raw)
-                .map_err(ExitReason::MemoryFault)?;
-            let va = read64(&raw, 0);
-            let size = read32(&raw, 8);
-            let (res_handle, offset) =
-                resolve_upload_buffer(&o, a.rcx, va, size as usize).ok_or(FAULT)?;
-            state
-                .graphics
-                .lock()
-                .unwrap()
-                .create_constant_buffer_view(
-                    res_handle,
-                    &ConstantBufferViewDesc {
-                        offset_bytes: offset as u64,
-                        size_bytes: size,
-                    },
-                    CpuDescriptorHandle(a.r8),
-                )
-                .map_err(|_| FAULT)?;
+
+            let experimental = std::env::var_os(
+                "XENORA_CXLI_NULL_CBV"
+            ).is_some();
+
+            let explicit_null =
+                experimental
+                && a.rdx != 0
+                && va == 0
+                && size == 0;
+
+            let result = (|| -> Result<(), &'static str> {
+                if a.rdx == 0 || explicit_null {
+                    state.graphics.lock().unwrap()
+                        .create_null_constant_buffer_view(
+                            CpuDescriptorHandle(a.r8)
+                        )
+                        .map_err(|_| "null CBV destination rejected")?;
+
+                    return Ok(());
+                }
+
+                let (resource, offset) =
+                    resolve_upload_buffer(
+                        &o, a.rcx, va, size as usize
+                    )
+                    .ok_or("CBV GPU address unresolved")?;
+
+                state.graphics.lock().unwrap()
+                    .create_constant_buffer_view(
+                        resource,
+                        &ConstantBufferViewDesc {
+                            offset_bytes: offset as u64,
+                            size_bytes: size,
+                        },
+                        CpuDescriptorHandle(a.r8),
+                    )
+                    .map_err(|_| "CBV resource or range rejected")?;
+
+                Ok(())
+            })();
+
+            if trace {
+                eprintln!(
+                    "[CXLI] CreateCbv desc={:#x} dest={:#x} va={:#x} size={} slot={slot:?} explicit_null={} result={result:?}",
+                    a.rdx, a.r8, va, size, explicit_null
+                );
+            }
+
+            result.map_err(|_| FAULT)?;
             Ok(0)
         }
         "CreateSrv" => {
@@ -2302,17 +2933,111 @@ fn rtv_method(
                     dimension = read32(&header, 4);
                     mapping = read32(&header, 8);
                     let packed = std::env::var_os("XENORA_CXXXII_PACKED_SRV_LAYOUT").is_some();
+                    if trace {
+                        let mut words = [None; 10];
+                        for (i, word) in words.iter_mut().enumerate() {
+                            let mut bytes = [0u8; 4];
+                            if let Some(addr) = a.r8.checked_add((i * 4) as u64) {
+                                if m.read_bytes(addr, &mut bytes).is_ok() {
+                                    *word = Some(u32::from_le_bytes(bytes));
+                                }
+                            }
+                        }
+                        eprintln!(
+                            "[CXXXV] SRV raw words={words:08x?}"
+                        );
+                        eprintln!(
+                            "[CXXXV] packed mip={:?} levels={:?} lod={:?}; aligned mip={:?} levels={:?} lod={:?}",
+                            words[3], words[4], words[5],
+                            words[4], words[5], words[6]
+                        );
+                    }
                     let parsed = read_srv_fields(m, a.r8, dimension, packed)?;
-                    let texture2d = (!packed && dimension == 4) || (packed && dimension == 3);
+                    let view_dimension = if packed && dimension == 3 {
+                        SrvDimension::Texture2D
+                    } else {
+                        srv_dimension_from_d3d12(dimension)
+                            .ok_or("unsupported SRV dimension")?
+                    };
+                    if view_dimension == SrvDimension::RaytracingAccelerationStructure {
+                        return Err("raytracing acceleration structure SRV unsupported");
+                    }
+                    let texture2d = view_dimension == SrvDimension::Texture2D;
+                    let texture1d = view_dimension == SrvDimension::Texture1D;
+                    let buffer = view_dimension == SrvDimension::Buffer;
                     fields.copy_from_slice(&parsed[..4]);
                     if a.rdx == 0 && mapping != 5768 {
                         return Err("unsupported component mapping");
                     }
-                    if texture2d {
-                        if a.rdx == 0 && fields[1] == 0 {
+                    let zero_null = a.rdx == 0
+                        && experimental_zero_mip_null_srv(
+                            std::env::var_os("XENORA_CXXXVI_NULL_HEADER").is_some(),
+                            format,
+                            dimension,
+                            mapping,
+                            &parsed,
+                        );
+                    if zero_null {
+                        if trace {
+                            eprintln!(
+                                "[CXXXIX] experimental zero-filled null SRV admitted dimension={dimension} format={format}"
+                            );
+                        }
+                    } else if a.rdx == 0 {
+                        // A null view without the experimental zero-union policy
+                        // still has to describe one of the supported families.
+                        if texture1d {
+                            if format != 42 {
+                                return Err("unsupported Texture1D null SRV format");
+                            }
+                            if fields[1] == 0 {
+                                return Err("zero Texture1D SRV mip count");
+                            }
+                            let lod = f32::from_bits(fields[2]);
+                            if !lod.is_finite() || lod < 0.0 {
+                                return Err("invalid Texture1D SRV minimum LOD clamp");
+                            }
+                        } else if texture2d {
+                            if fields[1] == 0 {
+                                return Err("zero SRV mip count");
+                            }
+                            if fields[2] != 0 {
+                                return Err("unsupported SRV plane slice");
+                            }
+                            if !f32::from_bits(fields[3]).is_finite()
+                                || f32::from_bits(fields[3]) < 0.0
+                            {
+                                return Err("invalid SRV minimum LOD clamp");
+                            }
+                            if format != 28 && format != 71 {
+                                return Err("unsupported Texture2D SRV format");
+                            }
+                        } else if buffer {
+                            // Buffer null views are retained as typed descriptors,
+                            // but buffer shader execution remains outside the
+                            // supported graphics subset.
+                            if (parsed[4] & !1) != 0 || fields[2] == 0 {
+                                return Err("invalid or unsupported buffer SRV fields");
+                            }
+                            if format == 0 && fields[3] == 0 {
+                                return Err("structured buffer SRV requires stride");
+                            }
+                            if format != 0 && fields[3] != 0 {
+                                return Err("typed buffer SRV must have zero stride");
+                            }
+                        } else {
+                            return Err("unsupported null SRV dimension");
+                        }
+                    } else {
+                        // Resource-backed views remain restricted to the
+                        // single-slice Texture2D subset the renderer executes.
+                        if !texture2d {
+                            return Err("resource-backed SRV of unsupported dimension");
+                        }
+                        if fields[1] == 0 {
                             return Err("zero SRV mip count");
                         }
-                        if a.rdx == 0 && fields[2] != 0 {
+                        if fields[2] != 0 {
                             return Err("unsupported SRV plane slice");
                         }
                         if !f32::from_bits(fields[3]).is_finite() || f32::from_bits(fields[3]) < 0.0
@@ -2322,26 +3047,10 @@ fn rtv_method(
                         if format != 28 && format != 71 {
                             return Err("unsupported Texture2D SRV format");
                         }
-                    } else if a.rdx == 0 {
-                        // Buffer null views are retained as typed descriptors, but buffer shader
-                        // execution remains outside the supported graphics subset.
-                        if (parsed[4] & !1) != 0 || fields[2] == 0 {
-                            return Err("invalid or unsupported buffer SRV fields");
-                        }
-                        if format == 0 && fields[3] == 0 {
-                            return Err("structured buffer SRV requires stride");
-                        }
-                        if format != 0 && fields[3] != 0 {
-                            return Err("typed buffer SRV must have zero stride");
-                        }
                     }
                     ShaderResourceViewDesc {
                         format,
-                        view_dimension: if texture2d {
-                            SrvDimension::Texture2D
-                        } else {
-                            SrvDimension::Buffer
-                        },
+                        view_dimension,
                         most_detailed_mip: fields[0],
                         mip_levels: fields[1],
                     }
@@ -2351,6 +3060,7 @@ fn rtv_method(
                     graphics
                         .create_null_shader_resource_view(
                             srv_desc.view_dimension,
+                            format,
                             CpuDescriptorHandle(a.r9),
                         )
                         .map_err(|_| "null SRV destination rejected")
@@ -2372,7 +3082,12 @@ fn rtv_method(
                             &srv_desc,
                             CpuDescriptorHandle(a.r9),
                         )
-                        .map_err(|_| "SRV format, mip range or destination rejected")
+                        .map_err(|error| {
+                            if trace {
+                                eprintln!("[CLI] CreateSrv graphics error: {error:?}");
+                            }
+                            "SRV format, mip range or destination rejected"
+                        })
                 }
             })();
             if trace {
@@ -2391,68 +3106,242 @@ fn rtv_method(
             Ok(0)
         }
         "CreateUav" => {
+            let trace = std::env::var_os("XENORA_CXXXII_DESCRIPTOR_TRACE").is_some();
+            // The fifth Win64 argument carries the destination descriptor.
             let dest = a.get(4, m).map_err(ExitReason::MemoryFault)?;
-            if a.r8 != 0 || a.r9 == 0 {
-                return Err(FAULT);
-            }
-            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
-                return Err(FAULT);
-            }
-            let mut raw = [0u8; 36];
-            m.read_bytes(a.r9, &mut raw)
-                .map_err(ExitReason::MemoryFault)?;
-            let dim = read32(&raw, 4);
-            let texture2d = dim == 4
-                || (dim == 3 && std::env::var_os("XENORA_CXXXII_PACKED_SRV_LAYOUT").is_some());
-            if a.rdx == 0 {
-                let valid = match dim {
-                    // Texture2D, mip zero, no plane selection.
-                    _ if texture2d => {
-                        read32(&raw, 0) == 28 && read32(&raw, 8) == 0 && read32(&raw, 12) == 0
-                    }
-                    // Structured buffer with a nonzero element count and stride.
-                    1 => {
-                        read32(&raw, 0) == 0
-                            && read32(&raw, 16) != 0
-                            && read32(&raw, 20) != 0
-                            && read64(&raw, 24) == 0
-                            && read32(&raw, 32) == 0
-                    }
-                    _ => false,
-                };
-                if !valid {
-                    return Err(FAULT);
+            let destination = decode_uav_destination(&o, state, a.rcx, dest);
+            let slot = destination.ok();
+            let packed =
+                std::env::var_os("XENORA_CXXXII_PACKED_SRV_LAYOUT").is_some();
+            let mut format = 0;
+            let mut dimension = 0;
+            let mut fields = [0u32; 9];
+            let result = (|| -> Result<(), &'static str> {
+                if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                    return Err("invalid device");
                 }
+                // The counter resource precedes the description in the
+                // provider ABI. A null resource never names a counter.
+                if a.r8 != 0 {
+                    return Err("counter resources are unsupported");
+                }
+                if a.r9 == 0 {
+                    return Err("UAV description is required");
+                }
+                // A null resource still needs a description to name the view
+                // type; only the resource-backed path may omit it.
+                if let Err(reason) = destination {
+                    return Err(reason);
+                }
+                let mut header = [0u8; 8];
+                m.read_bytes(a.r9, &mut header)
+                    .map_err(|_| "unreadable UAV description header")?;
+                format = read32(&header, 0);
+                dimension = read32(&header, 4);
+                if uav_union_words(dimension).is_none() {
+                    return Err("unsupported UAV dimension");
+                }
+                fields = read_uav_fields(m, a.r9, dimension)
+                    .map_err(|_| "unreadable UAV description union")?;
+                if a.rdx == 0 {
+                    // The zero-filled null policy mirrors the SRV experiment. A
+                    // null resource never takes a resource-backed path, and the
+                    // admission is gated on the explicit opt-in.
+                    if experimental_zero_filled_null_uav(
+                        std::env::var_os("XENORA_CXXXVI_NULL_HEADER").is_some(),
+                        format,
+                        dimension,
+                        &fields,
+                    ) {
+                        state
+                            .graphics
+                            .lock()
+                            .map_err(|_| "graphics lock unavailable")?
+                            .create_null_unordered_access_view(
+                                dimension,
+                                format,
+                                CpuDescriptorHandle(dest),
+                            )
+                            .map_err(|_| "null UAV destination rejected")?;
+                        return Ok(());
+                    }
+                    match dimension {
+                        // Texture2D, mip zero, no plane selection. The packed
+                        // experimental encoding names Texture2D as value 3.
+                        dim if dim == 4 || (dim == 3 && packed) => {
+                            if format != 28 {
+                                return Err("null Texture2D UAV requires R8G8B8A8_UNORM");
+                            }
+                            if fields[2] != 0 {
+                                return Err("null Texture2D UAV requires mip zero");
+                            }
+                            if fields[3] != 0 {
+                                return Err("null Texture2D UAV requires plane zero");
+                            }
+                        }
+                        // Structured buffer with a nonzero element count and stride.
+                        1 => {
+                            if format != 0 {
+                                return Err("null Buffer UAV requires UNKNOWN format");
+                            }
+                            if fields[4] == 0 || fields[5] == 0 {
+                                return Err("null Buffer UAV requires nonzero elements and stride");
+                            }
+                            if fields[6] != 0 || fields[7] != 0 {
+                                return Err("null Buffer UAV requires zero counter offset");
+                            }
+                            if fields[8] != 0 {
+                                return Err("null Buffer UAV requires zero flags");
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "experimental null UAV dimension requires XENORA_CXXXVI_NULL_HEADER",
+                            );
+                        }
+                    }
+                    state
+                        .graphics
+                        .lock()
+                        .map_err(|_| "graphics lock unavailable")?
+                        .create_null_unordered_access_view(
+                            dimension,
+                            format,
+                            CpuDescriptorHandle(dest),
+                        )
+                        .map_err(|_| "null UAV destination rejected")?;
+                    return Ok(());
+                }
+                let res = o.0.get(&a.rdx).ok_or("unknown UAV resource")?;
+                let info = res
+                    .resource
+                    .as_ref()
+                    .ok_or("UAV object is not a resource")?;
+                if info.device_ptr != a.rcx {
+                    return Err("resource belongs to another device");
+                }
+                if info.flags & 4 == 0 {
+                    return Err("resource was not created with ALLOW_UNORDERED_ACCESS");
+                }
+                let desc = match (dimension, info.dimension) {
+                    (1, ResourceDimension::Buffer) => {
+                        if fields[6] != 0 || fields[7] != 0 {
+                            return Err("counter offset requires a counter resource");
+                        }
+                        // Phoenix CXLV: resource-backed raw buffer UAV.
+                        if fields[8] == 1 {
+                            if format != 39 {
+                                return Err("raw UAV requires R32_TYPELESS");
+                            }
+
+                            if fields[5] != 0 {
+                                return Err("raw UAV requires zero structure stride");
+                            }
+
+                            if fields[4] == 0 {
+                                return Err("raw UAV requires nonzero elements");
+                            }
+
+                            let first = u64::from(fields[2])
+                                | (u64::from(fields[3]) << 32);
+
+                            let offset = first.checked_mul(4)
+                                .ok_or("raw UAV offset overflow")?;
+
+                            let count = fields[4];
+
+                            let bytes = u64::from(count)
+                                .checked_mul(4)
+                                .ok_or("raw UAV size overflow")?;
+
+                            let end = offset.checked_add(bytes)
+                                .ok_or("raw UAV range overflow")?;
+
+                            if end > info.bytes as u64 {
+                                return Err("raw UAV exceeds resource");
+                            }
+
+                            state.graphics.lock()
+                                .map_err(|_| "graphics lock unavailable")?
+                                .create_raw_buffer_unordered_access_view(
+                                    res.handle,
+                                    offset,
+                                    count,
+                                    CpuDescriptorHandle(dest),
+                                )
+                                .map_err(|_| "raw UAV installation rejected")?;
+
+                            if trace {
+                                eprintln!(
+                                    "[CXLV] RawUav resource={:?} offset={} count={} bytes={} dest={:#x}",
+                                    res.handle, offset, count, bytes, dest
+                                );
+                            }
+
+                            return Ok(());
+                        }
+
+                        if fields[8] != 0 {
+                            return Err("buffer UAV flags are unsupported");
+                        }
+                        if fields[4] == 0 {
+                            return Err("buffer UAV requires a nonzero element count");
+                        }
+                        if format != 0 {
+                            return Err("typed buffer UAVs are unsupported");
+                        }
+                        if fields[5] == 0 {
+                            return Err("buffer UAV requires a nonzero structure stride");
+                        }
+                        UnorderedAccessViewDesc {
+                            element_count: fields[4],
+                            stride_bytes: fields[5],
+                        }
+                    }
+                    (4, ResourceDimension::Texture2D) => UnorderedAccessViewDesc {
+                        element_count: 1,
+                        stride_bytes: 4,
+                    },
+                    (3, ResourceDimension::Texture2D)
+                        if std::env::var_os("XENORA_CXXXII_PACKED_SRV_LAYOUT").is_some() =>
+                    {
+                        UnorderedAccessViewDesc {
+                            element_count: 1,
+                            stride_bytes: 4,
+                        }
+                    }
+                    (1, _) => return Err("buffer UAV requires a buffer resource"),
+                    (_, ResourceDimension::Texture2D) => {
+                        return Err("unsupported Texture2D UAV dimension");
+                    }
+                    _ => return Err("unsupported UAV resource dimension"),
+                };
                 state
                     .graphics
                     .lock()
-                    .unwrap()
-                    .create_null_unordered_access_view(CpuDescriptorHandle(dest))
-                    .map_err(|_| FAULT)?;
-                return Ok(0);
+                    .map_err(|_| "graphics lock unavailable")?
+                    .create_unordered_access_view(
+                        res.handle,
+                        &desc,
+                        CpuDescriptorHandle(dest),
+                    )
+                    .map_err(|_| "UAV range or destination rejected")?;
+                Ok(())
+            })();
+            if trace {
+                eprintln!(
+                    "[CXL] CreateUav resource={:#x} counter={:#x} desc={:#x} dest={:#x} format={} dimension={} words={:?} slot={slot:?} result={:?}",
+                    a.rdx,
+                    a.r8,
+                    a.r9,
+                    dest,
+                    format,
+                    dimension,
+                    &fields[..],
+                    result.as_ref().err().copied().unwrap_or("ok")
+                );
             }
-            let res = o.0.get(&a.rdx).ok_or(FAULT)?;
-            let info = res.resource.as_ref().ok_or(FAULT)?;
-            if info.device_ptr != a.rcx || info.flags & 4 == 0 {
-                return Err(FAULT);
-            }
-            let desc = match (dim, info.dimension) {
-                (1, ResourceDimension::Buffer) => UnorderedAccessViewDesc {
-                    element_count: read32(&raw, 16),
-                    stride_bytes: read32(&raw, 20),
-                },
-                (_, ResourceDimension::Texture2D) if texture2d => UnorderedAccessViewDesc {
-                    element_count: 1,
-                    stride_bytes: 4,
-                },
-                _ => return Err(FAULT),
-            };
-            state
-                .graphics
-                .lock()
-                .unwrap()
-                .create_unordered_access_view(res.handle, &desc, CpuDescriptorHandle(dest))
-                .map_err(|_| FAULT)?;
+            result.map_err(|_| FAULT)?;
             Ok(0)
         }
         "CreateSampler" => {
@@ -2608,20 +3497,54 @@ fn rtv_method(
             Ok(0)
         }
         "CreateRtv" => {
-            if a.r8 != 0 {
-                return Err(FAULT);
-            }
             let (hp, i) = rtv_slot(&o, a.r9).ok_or(FAULT)?;
             let heap = o.0.get(&hp).ok_or(FAULT)?;
-            let res = o.0.get(&a.rdx).ok_or(FAULT)?;
-            let info = res.resource.as_ref().ok_or(FAULT)?;
             if heap.parent != Some(a.rcx)
                 || heap.rtv.as_ref().is_none_or(|r| r.heap_type != 2)
-                || info.device_ptr != a.rcx
+            {
+                return Err(FAULT);
+            }
+            if a.rdx == 0 {
+                // A null render target still requires an explicit view
+                // description. It owns no resource and later binds/clears as a
+                // null slot.
+                if a.r8 == 0 {
+                    return Err(FAULT);
+                }
+                let mut view = [0u8; 12];
+                m.read_bytes(a.r8, &mut view)
+                    .map_err(ExitReason::MemoryFault)?;
+                let format = read32(&view, 0);
+                let dimension = read32(&view, 4);
+                let mip = read32(&view, 8);
+                if !known_view_format(format) || dimension != 4 || mip != 0 {
+                    return Err(FAULT);
+                }
+                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] =
+                    Some((0, GraphicsHandle::NULL));
+                return Ok(0);
+            }
+            let res = o.0.get(&a.rdx).ok_or(FAULT)?;
+            let info = res.resource.as_ref().ok_or(FAULT)?;
+            if info.device_ptr != a.rcx
                 || info.dimension != ResourceDimension::Texture2D
                 || (info.flags & 1 == 0 && info.initial_state != 4)
             {
                 return Err(FAULT);
+            }
+            if a.r8 != 0 {
+                let mut view = [0u8; 12];
+                m.read_bytes(a.r8, &mut view)
+                    .map_err(ExitReason::MemoryFault)?;
+                let format = read32(&view, 0);
+                let dimension = read32(&view, 4);
+                let mip = read32(&view, 8);
+                if format != info.format
+                    || dimension != 4
+                    || mip >= u32::from(info.mip_levels)
+                {
+                    return Err(FAULT);
+                }
             }
             let handle = res.handle;
             o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
@@ -2633,15 +3556,56 @@ fn rtv_method(
             }
             let (hp, i) = rtv_slot(&o, a.r9).ok_or(FAULT)?;
             let heap = o.0.get(&hp).ok_or(FAULT)?;
-            let res = o.0.get(&a.rdx).ok_or(FAULT)?;
-            let info = res.resource.as_ref().ok_or(FAULT)?;
             if heap.parent != Some(a.rcx)
                 || heap.rtv.as_ref().is_none_or(|r| r.heap_type != 3)
-                || info.device_ptr != a.rcx
+            {
+                return Err(FAULT);
+            }
+            if a.rdx == 0 {
+                if a.r8 == 0 {
+                    return Err(FAULT);
+                }
+                let mut view = [0u8; 16];
+                m.read_bytes(a.r8, &mut view)
+                    .map_err(ExitReason::MemoryFault)?;
+                let format = read32(&view, 0);
+                let dimension = read32(&view, 4);
+                let flags = read32(&view, 8);
+                let mip = read32(&view, 12);
+                if !known_view_format(format)
+                    || dimension != 3
+                    || flags & !3 != 0
+                    || mip != 0
+                {
+                    return Err(FAULT);
+                }
+                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] =
+                    Some((0, GraphicsHandle::NULL));
+                return Ok(0);
+            }
+            let res = o.0.get(&a.rdx).ok_or(FAULT)?;
+            let info = res.resource.as_ref().ok_or(FAULT)?;
+            if info.device_ptr != a.rcx
                 || info.dimension != ResourceDimension::Texture2D
                 || info.flags & 2 == 0
             {
                 return Err(FAULT);
+            }
+            if a.r8 != 0 {
+                let mut view = [0u8; 16];
+                m.read_bytes(a.r8, &mut view)
+                    .map_err(ExitReason::MemoryFault)?;
+                let format = read32(&view, 0);
+                let dimension = read32(&view, 4);
+                let flags = read32(&view, 8);
+                let mip = read32(&view, 12);
+                if format != info.format
+                    || dimension != 3
+                    || flags & !3 != 0
+                    || mip >= u32::from(info.mip_levels)
+                {
+                    return Err(FAULT);
+                }
             }
             let handle = res.handle;
             o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
@@ -2666,6 +3630,10 @@ fn rtv_method(
                 return Err(FAULT);
             }
             let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
+            if ptr == 0 {
+                // Clearing a null depth view has no effect.
+                return Ok(0);
+            }
             let res = o.0.get(&ptr).ok_or(FAULT)?;
             let info = res.resource.as_ref().ok_or(FAULT)?;
             if res.handle != handle || info.device_ptr != device {
@@ -2688,6 +3656,10 @@ fn rtv_method(
                 return Err(FAULT);
             }
             let (ptr, handle) = heap.rtv.as_ref().ok_or(FAULT)?.slots[i].ok_or(FAULT)?;
+            if ptr == 0 {
+                // Clearing a null render target has no effect.
+                return Ok(0);
+            }
             let res = o.0.get(&ptr).ok_or(FAULT)?;
             let info = res.resource.as_ref().ok_or(FAULT)?;
             if res.handle != handle || info.device_ptr != device {
@@ -2909,6 +3881,30 @@ fn new_empty_root(
         }
     }
 }
+/// Name a shader container by its public magic where one is known.
+fn shader_container_kind(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"XR2S") {
+        "XR2S"
+    } else if bytes.starts_with(b"DXBC") {
+        "DXBC"
+    } else if bytes.starts_with(b"DXIL") {
+        "DXIL"
+    } else {
+        "unknown"
+    }
+}
+
+/// FNV-1a fingerprint of a shader blob. It identifies a pipeline cache entry
+/// by content within diagnostics; it is not a signature or security boundary.
+fn shader_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn new_dxil_pipeline(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -2942,11 +3938,29 @@ fn new_dxil_pipeline(
             .map_err(ExitReason::MemoryFault)?;
         shaders.push(bytes);
     }
+    let shader_trace = std::env::var_os("XENORA_CXXXIX_SHADER_TRACE").is_some();
+    if shader_trace {
+        eprintln!(
+            "[CXXXIX] CreateGraphicsPipelineState vs={} ({} bytes, {:016x}) ps={} ({} bytes, {:016x}) identical={}",
+            shader_container_kind(&shaders[0]),
+            shaders[0].len(),
+            shader_fingerprint(&shaders[0]),
+            shader_container_kind(&shaders[1]),
+            shaders[1].len(),
+            shader_fingerprint(&shaders[1]),
+            shaders[0] == shaders[1]
+        );
+    }
     let is_xr2s = shaders[0].starts_with(b"XR2S") && shaders[1].starts_with(b"XR2S");
     if is_xr2s {
         let input_ptr = read64(&raw, 552);
         let input_count = read32(&raw, 560);
         if input_count > 4 || (input_count > 0 && input_ptr == 0) {
+            if shader_trace {
+                eprintln!(
+                    "[CXXXIX] XR2S input layout rejected: count={input_count} ptr={input_ptr:#x}"
+                );
+            }
             return Ok(UNSUPPORTED);
         }
         if input_count > 0 {
@@ -2959,6 +3973,15 @@ fn new_dxil_pipeline(
             || !matches!(read32(&raw, 580), 28 | 87)
             || read32(&raw, 616) != 1
         {
+            if shader_trace {
+                eprintln!(
+                    "[CXXXIX] XR2S pipeline state rejected: prim={} rtv={} format={} samples={}",
+                    read32(&raw, 572),
+                    read32(&raw, 576),
+                    read32(&raw, 580),
+                    read32(&raw, 616)
+                );
+            }
             return Ok(UNSUPPORTED);
         }
         let mut o = objects.lock().unwrap();
@@ -2978,7 +4001,14 @@ fn new_dxil_pipeline(
             let mut g = state.graphics.lock().unwrap();
             match g.create_rdna2_pipeline(dev_handle, &shaders[0], &shaders[1]) {
                 Ok(h) => h,
-                Err(_) => return Ok(UNSUPPORTED),
+                Err(error) => {
+                    if shader_trace {
+                        eprintln!(
+                            "[CXXXIX] XR2S pipeline translation rejected: {error:?}"
+                        );
+                    }
+                    return Ok(UNSUPPORTED);
+                }
             }
         };
         if a.r9 == 0 {
@@ -3008,6 +4038,9 @@ fn new_dxil_pipeline(
         }
     }
     if shaders.iter().any(|s| s.len() < 32) {
+        if shader_trace {
+            eprintln!("[CXXXIX] shader container shorter than 32 bytes");
+        }
         return Ok(INVALID);
     }
     // Resource-free VS/PS, no stream output, no vertex inputs, one RGBA8
@@ -3034,6 +4067,18 @@ fn new_dxil_pipeline(
         || read32(&raw, 624) > 1
         || (584..612).step_by(4).any(|i| read32(&raw, i) != 0)
     {
+        if shader_trace {
+            eprintln!(
+                "[CXXXIX] DXIL pipeline rejected: root={:#x} node_mask={:#x} prim={} rtv={} format={} samples={} dsv={}",
+                read64(&raw, 0),
+                read64(&raw, 552),
+                read32(&raw, 572),
+                read32(&raw, 576),
+                read32(&raw, 580),
+                read32(&raw, 616),
+                read32(&raw, 624)
+            );
+        }
         return Ok(UNSUPPORTED);
     }
     let mut o = objects.lock().unwrap();
@@ -3056,6 +4101,13 @@ fn new_dxil_pipeline(
         .unwrap()
         .provisioned_dxil_id(&shaders[0], &shaders[1])
     else {
+        if shader_trace {
+            eprintln!(
+                "[CXXXIX] no provisioned DXIL renderer for vs={} ps={}",
+                shader_container_kind(&shaders[0]),
+                shader_container_kind(&shaders[1])
+            );
+        }
         return Ok(UNSUPPORTED);
     };
     if a.r9 == 0 {
@@ -3179,12 +4231,14 @@ fn dxil_method(
                     })
                     .ok_or(FAULT)?;
                 let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
-                let res = o.0.get(&ptr).ok_or(FAULT)?;
-                let info = res.resource.as_ref().ok_or(FAULT)?;
-                if res.handle != handle || info.device_ptr != device {
-                    return Err(FAULT);
+                if ptr != 0 {
+                    let res = o.0.get(&ptr).ok_or(FAULT)?;
+                    let info = res.resource.as_ref().ok_or(FAULT)?;
+                    if res.handle != handle || info.device_ptr != device {
+                        return Err(FAULT);
+                    }
+                    target_handle = Some(handle);
                 }
-                target_handle = Some(handle);
             }
             if dsv_ptr != 0 {
                 let dsv_token = m.read_u64(dsv_ptr).map_err(ExitReason::MemoryFault)?;
@@ -3197,10 +4251,12 @@ fn dxil_method(
                     })
                     .ok_or(FAULT)?;
                 let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
-                let res = o.0.get(&ptr).ok_or(FAULT)?;
-                let info = res.resource.as_ref().ok_or(FAULT)?;
-                if res.handle != handle || info.device_ptr != device {
-                    return Err(FAULT);
+                if ptr != 0 {
+                    let res = o.0.get(&ptr).ok_or(FAULT)?;
+                    let info = res.resource.as_ref().ok_or(FAULT)?;
+                    if res.handle != handle || info.device_ptr != device {
+                        return Err(FAULT);
+                    }
                 }
             }
             let mut g = state.graphics.lock().unwrap();
@@ -3723,35 +4779,126 @@ fn device_get_resource_allocation_info(
     a: &Win64Args,
     m: &mut GuestMemory,
 ) -> Result<u64, ExitReason> {
-    if !objects
-        .lock()
-        .unwrap()
-        .0
-        .get(&a.rcx)
-        .is_some_and(|x| x.kind == Kind::Device)
-    {
-        return Err(FAULT);
-    }
-    let out = a.rdx;
-    if out == 0 {
-        return Err(FAULT);
-    }
-    m.check_write(out, 16).map_err(ExitReason::MemoryFault)?;
-    let num_descs = a.r9 as u32;
-    let p_descs = a.get(4, m).map_err(ExitReason::MemoryFault)?;
-    let mut total_size = 0u64;
-    if num_descs > 0 && p_descs != 0 && num_descs <= 64 {
-        for i in 0..u64::from(num_descs) {
-            let mut raw = [0u8; 56];
-            m.read_bytes(p_descs + i * 56, &mut raw)
-                .map_err(ExitReason::MemoryFault)?;
-            total_size = total_size.saturating_add(resource_desc_size(&raw).max(65536));
+    // Phoenix CXLVI: support both the existing fixture ABI
+    // and the observed hidden-return-buffer-first ABI.
+    let (device, out, layout) = {
+        let o = objects.lock().unwrap();
+
+        match (o.0.get(&a.rcx), o.0.get(&a.rdx)) {
+            (Some(x), None) if x.kind == Kind::Device => {
+                (a.rcx, a.rdx, "this-first")
+            }
+            (None, Some(x)) if x.kind == Kind::Device => {
+                (a.rdx, a.rcx, "sret-first")
+            }
+            _ => return Err(FAULT),
         }
+    };
+
+    let trace = std::env::var_os(
+        "XENORA_CXXXII_DESCRIPTOR_TRACE"
+    ).is_some();
+
+    if out == 0 || !matches!(a.r8, 0 | 1) {
+        return Err(FAULT);
     }
+
+    let out_end = out.checked_add(16).ok_or(FAULT)?;
+
+    let object_size = m.heap_allocation_size(
+        PROCESS_HEAP, device
+    ).ok_or(FAULT)?;
+
+    let object_end = device.checked_add(
+        object_size as u64
+    ).ok_or(FAULT)?;
+
+    if out < object_end && device < out_end {
+        return Err(FAULT);
+    }
+
+    m.check_write(out, 16)
+        .map_err(ExitReason::MemoryFault)?;
+
+    let num_descs = a.r9 as u32;
+    let p_descs = a.get(4, m)
+        .map_err(ExitReason::MemoryFault)?;
+
+    if trace {
+        eprintln!(
+            "[CXLVI] GetResourceAllocationInfo layout={layout} device={device:#x} out={out:#x} node={} count={} descs={p_descs:#x}",
+            a.r8, num_descs
+        );
+    }
+
+    if num_descs == 0 || num_descs > 64 || p_descs == 0 {
+        return Err(FAULT);
+    }
+
+    let desc_end = p_descs.checked_add(
+        u64::from(num_descs) * 56
+    ).ok_or(FAULT)?;
+
+    if out < desc_end && p_descs < out_end {
+        return Err(FAULT);
+    }
+
+    let mut total_size = 0u64;
+
+    for index in 0..u64::from(num_descs) {
+        let mut raw = [0u8; 56];
+
+        let addr = p_descs.checked_add(index * 56)
+            .ok_or(FAULT)?;
+
+        m.read_bytes(addr, &mut raw)
+            .map_err(ExitReason::MemoryFault)?;
+
+        let dim = read32(&raw, 0);
+        let width = read64(&raw, 16);
+        let height = read32(&raw, 24);
+        let depth = read16(&raw, 28);
+        let mips = read16(&raw, 30);
+        let format = read32(&raw, 32);
+
+        if trace {
+            eprintln!(
+                "[CXLVI] allocation-desc index={index} dim={dim} width={width} height={height} depth={depth} mips={mips} format={format} words={:08x?}",
+                (0..14).map(|i| read32(&raw, i * 4))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Retain existing supported sizing logic.
+        // Exact Xbox texture tiling remains a separate contract.
+        if !matches!(dim, 1..=4)
+            || width == 0
+            || width > (1u64 << 40)
+            || mips > 32
+        {
+            return Err(FAULT);
+        }
+
+        let size = resource_desc_size(&raw).max(65536);
+
+        total_size = total_size.checked_add(size)
+            .ok_or(FAULT)?;
+    }
+
     let mut info = [0u8; 16];
+
     info[0..8].copy_from_slice(&total_size.to_le_bytes());
     info[8..16].copy_from_slice(&65536u64.to_le_bytes());
-    m.write_bytes(out, &info).map_err(ExitReason::MemoryFault)?;
+
+    m.write_bytes(out, &info)
+        .map_err(ExitReason::MemoryFault)?;
+
+    if trace {
+        eprintln!(
+            "[CXLVI] allocation-result size={total_size} alignment=65536 result=ok"
+        );
+    }
+
     Ok(out)
 }
 
@@ -4091,6 +5238,8 @@ pub(super) fn create_xbox_device_object(
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,
+            clxxi_query_heap: None,
+            clxvi_backing: None,
             dxgi: None,
         },
     );
@@ -4277,6 +5426,165 @@ fn register_resource_services(
         ServiceStatus::Partial,
         move |a, _, m| new_resource(&st, &o, &vt, a, m),
     );
+}
+
+// CLXVI: use the existing guest callback dispatcher for display resources.
+// The attribute is an experimental allocation class, not a general Xbox ABI.
+const CLXVI_ATTR: u64 = 0x00808000;
+const CLXVI_GRAN: u64 = 65536;
+fn clxvi_aligned(bytes: usize) -> Option<u64> {
+    u64::try_from(bytes).ok()?.checked_add(CLXVI_GRAN - 1)
+        .map(|n| n & !(CLXVI_GRAN - 1)).filter(|n| *n != 0)
+}
+
+pub(super) fn clxvi_register_arena(
+    registry: &mut ImportRegistry,
+    state: &Arc<ServicesState>,
+    objects: &Arc<Mutex<Objects>>,
+) {
+    use crate::imports::{CallbackStart, CallbackStep, CallbackTask};
+    if std::env::var_os("XENORA_CLXVI_RESOURCE_ARENA").as_deref()
+        != Some(std::ffi::OsStr::new("1")) { return; }
+    assert_eq!(std::env::var_os("XENORA_CLXIV_XMEM_HOOKS").as_deref(), Some(std::ffi::OsStr::new("1")));
+    for name in ["CreateCommittedResource3X", "Release"] {
+        assert!(registry.can_attach_phoenix_callback(PRIVATE, name));
+    }
+    let tramp = registry.dynamic_trampolines();
+    let alloc = tramp.expose(registry.service_index("xmem.dll", "XMemAlloc").expect("XMemAlloc"));
+    let free = tramp.expose(registry.service_index("xmem.dll", "XMemFree").expect("XMemFree"));
+
+    struct Create {
+        state: Arc<ServicesState>,
+        objects: Arc<Mutex<Objects>>,
+        object: u64,
+        out: u64,
+        bytes: u64,
+        free: u64,
+        rollback: bool,
+    }
+    impl CallbackTask for Create {
+        fn resume(&mut self, value: u64, _: u64, m: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+            if self.rollback { return Ok(CallbackStep::Return(OUT_OF_MEMORY)); }
+            // Never publish a resource whose allocator returned null, a bad span,
+            // an overlapping span, or a non-aligned address.
+            let valid = value != 0 && value % CLXVI_GRAN == 0
+                && usize::try_from(self.bytes).ok().is_some_and(|n| m.validate_access(value, n, "write").is_ok())
+                && value.checked_add(self.bytes).is_some()
+                && m.check_write(self.out, 8).is_ok();
+            let accepted = if valid {
+                let mut o = self.objects.lock().map_err(|_| FAULT)?;
+                let end = value + self.bytes;
+                let overlaps = (self.out < end && value < self.out.saturating_add(8))
+                    || o.0.iter().any(|(&p, x)| {
+                        m.heap_allocation_size(PROCESS_HEAP, p).is_none_or(|n| p < end && value < p.saturating_add(n as u64))
+                        || x.clxvi_backing.is_some_and(|(p, n)| p < end && value < p.saturating_add(n))
+                    });
+                if overlaps { false } else if let Some(obj) = o.0.get_mut(&self.object) {
+                    let mut g = self.state.graphics.lock().map_err(|_| FAULT)?;
+                    if g.clxvi_bind_guest_backing(obj.handle, value).is_ok() {
+                        obj.clxvi_backing = Some((value, self.bytes));
+                        true
+                    } else { false }
+                } else { false }
+            } else { false };
+            if accepted {
+                m.write_u64(self.out, self.object).map_err(ExitReason::MemoryFault)?;
+                eprintln!("[CLXVI] display resource={:#x} guest_backing={value:#x} bytes={:#x} attr={CLXVI_ATTR:#x}", self.object, self.bytes);
+                return Ok(CallbackStep::Return(0));
+            }
+            eprintln!("[CLXVI] allocator returned unusable backing={value:#x} size={:#x}", self.bytes);
+            release(&self.objects, &self.state, m, self.object)?;
+            if value == 0 { return Ok(CallbackStep::Return(OUT_OF_MEMORY)); }
+            self.rollback = true;
+            Ok(CallbackStep::Call { entry: self.free, args: [value, CLXVI_ATTR, 0, 0] })
+        }
+    }
+
+    struct Free;
+    impl CallbackTask for Free {
+        fn resume(&mut self, _: u64, _: u64, _: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+            Ok(CallbackStep::Return(0))
+        }
+    }
+
+    let st = state.clone();
+    let objs = objects.clone();
+    registry.attach_phoenix_callback(PRIVATE, "CreateCommittedResource3X", move |a, _, m, _| {
+        if super::phoenix_clxiv_xmem::hooks(m)?.is_none() {
+            eprintln!("[CLXVI] no mapped title allocator hook");
+            return Ok(CallbackStart::Return(UNSUPPORTED));
+        }
+        // Reuse all CXLIX validation and host shadow allocation. The resource
+        // remains unpublished during the callback; no graphics lock spans it.
+        let out = a.get(10, m).map_err(ExitReason::MemoryFault)?;
+        let hr = cxlix_create_committed_resource3_x(&st, &objs, a, m,
+            std::env::var_os("XENORA_CXLIX_DISPLAY_RESOURCE").is_some_and(|v| v == "1"))?;
+        if hr != 0 { return Ok(CallbackStart::Return(hr)); }
+        let object = m.read_u64(out).map_err(ExitReason::MemoryFault)?;
+        let bytes = {
+            let o = objs.lock().map_err(|_| FAULT)?;
+            let info = o.0.get(&object).and_then(|x| x.resource.as_ref()).ok_or(FAULT)?;
+            clxvi_aligned(info.bytes).filter(|n| *n <= 64 * 1024 * 1024).ok_or(FAULT)?
+        };
+        m.write_u64(out, 0).map_err(ExitReason::MemoryFault)?;
+        eprintln!("[CLXVI] request guest backing resource={object:#x} size={bytes:#x} attr={CLXVI_ATTR:#x}");
+        Ok(CallbackStart::Call { entry: alloc, args: [bytes, CLXVI_ATTR, 0, 0],
+            task: Box::new(Create { state: st.clone(), objects: objs.clone(), object, out, bytes, free, rollback: false }) })
+    });
+
+    let st = state.clone();
+    let objs = objects.clone();
+    registry.attach_phoenix_callback(PRIVATE, "Release", move |a, _, m, _| {
+        let backing = {
+            let mut o = objs.lock().map_err(|_| FAULT)?;
+            match o.0.get_mut(&a.rcx) {
+                Some(obj) if obj.references == 1 => obj.clxvi_backing.take(),
+                _ => None,
+            }
+        };
+        let Some((ptr, bytes)) = backing else {
+            return release(&objs, &st, m, a.rcx).map(CallbackStart::Return);
+        };
+        match release(&objs, &st, m, a.rcx) {
+            Ok(0) => {
+                eprintln!("[CLXVI] release guest backing={ptr:#x} bytes={bytes:#x}");
+                Ok(CallbackStart::Call { entry: free, args:[ptr, CLXVI_ATTR, 0, 0], task:Box::new(Free) })
+            }
+            result => {
+                if let Some(obj) = objs.lock().map_err(|_| FAULT)?.0.get_mut(&a.rcx) {
+                    obj.clxvi_backing = Some((ptr, bytes));
+                }
+                result.and_then(|_| Err(FAULT))
+            }
+        }
+    });
+    eprintln!("[CLXVI] installed committed-resource allocator callbacks");
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_clxvi_allocation_rounding() {
+    assert_eq!(clxvi_aligned(3840 * 2160 * 4), Some(33_226_752));
+    assert_eq!(clxvi_aligned(0), None);
+    assert_eq!(clxvi_aligned(1), Some(65536));
+    assert_eq!(clxvi_aligned(65536), Some(65536));
+    assert_eq!(clxvi_aligned(usize::MAX), None);
+    assert_eq!(CLXVI_ATTR & 0xc000, 0x8000);
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_clxvi_backing_binding() {
+    let mut g = crate::graphics::GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let res = g.create_committed_resource(device, ResourceDesc {
+        dimension: ResourceDimension::Texture2D, width: 32, height: 32,
+        depth_or_array_size: 1, mip_levels: 1, format_rgba8: true,
+    }, ResourceStates::COMMON, None).unwrap();
+    assert!(g.clxvi_bind_guest_backing(res, 0x1234).is_err());
+    g.clxvi_bind_guest_backing(res, 0x10000).unwrap();
+    assert!(g.clxvi_bind_guest_backing(res, 0x20000).is_err());
+    g.destroy_resource(res).unwrap();
 }
 
 #[cfg(test)]
@@ -4507,6 +5815,19 @@ pub(super) fn register_objects(
         get_device,
         unsupported,
     );
+    // CLXXI: ID3D12QueryHeap derives from ID3D12Pageable (8 base slots).
+    let mut clxxi_vt = vec![unsupported; 8];
+    clxxi_vt[..3].copy_from_slice(&base);
+    clxxi_vt[6] = set_name;
+    clxxi_vt[7] = get_device;
+    let clxxi_objects = Arc::clone(&objects);
+    registry.register_with_status(PRIVATE, "CreateQueryHeap", ServiceStatus::Partial,
+        move |a, _, m| {
+            if !std::env::var_os("XENORA_CLXXI_QUERY_HEAP").is_some_and(|v| v == "1") {
+                return Err(FAULT);
+            }
+            clxxi_create_query_heap(&clxxi_objects, &clxxi_vt, a, m)
+        });
     let mut device = vec![unsupported; 82];
     device[..3].copy_from_slice(&base);
     device[6] = set_name;
@@ -4673,6 +5994,30 @@ pub(super) fn register_objects(
     device[24] = trampoline(registry, "CopyDescriptorsSimple");
     device[10] = trampoline(registry, "CreateDxilGraphicsPipeline");
     device[16] = trampoline(registry, "CreateEmptyRootSignature");
+
+    let cxliii_st = Arc::clone(&state);
+    let cxliii_objects = Arc::clone(&objects);
+
+    registry.register_with_status(
+        PRIVATE,
+        "CreateRawSrvX",
+        ServiceStatus::Partial,
+        move |a, _, m| {
+            let enabled = std::env::var_os(
+                "XENORA_CXLIII_RAW_SRV"
+            ).is_some_and(|v| v == "1");
+
+            cxliii_create_raw_srv_x(
+                &cxliii_st,
+                &cxliii_objects,
+                a,
+                m,
+                enabled,
+            )
+        },
+    );
+
+
     device[73] = trampoline(registry, "CreateCommandListX");
     device[76] = device[27];
     // Keep the public desktop vtable unchanged. Every unimplemented Xbox
@@ -4689,7 +6034,43 @@ pub(super) fn register_objects(
             result
         });
     let mut xbox_device = device.clone();
+    xbox_device[39] = trampoline(registry, "CreateQueryHeap");
     xbox_device.resize(134, unsupported);
+    xbox_device[70] = trampoline(registry, "CreateRawSrvX");
+
+    // Phoenix CXLIX: slot 127 resource creation.
+    let cxlix_st = Arc::clone(&state);
+    let cxlix_objects = Arc::clone(&objects);
+
+    registry.register_with_status(
+        PRIVATE,
+        "CreateCommittedResource3X",
+        ServiceStatus::Partial,
+        move |a, _, m| {
+            let enabled = std::env::var_os(
+                "XENORA_CXLIX_DISPLAY_RESOURCE"
+            ).is_some_and(|v| v == "1");
+
+            let result = cxlix_create_committed_resource3_x(
+                &cxlix_st,
+                &cxlix_objects,
+                a,
+                m,
+                enabled,
+            );
+
+            eprintln!(
+                "[CXLIX] CreateCommittedResource3X result={result:?}"
+            );
+
+            result
+        },
+    );
+
+    xbox_device[127] = trampoline(
+        registry, "CreateCommittedResource3X"
+    );
+
     xbox_device[133] = trampoline(registry, "CreatePlacedResourceX");
     objects.lock().unwrap().3 = xbox_device;
     registry.register_with_status(
@@ -4958,6 +6339,30 @@ mod phoenix_iv_tests {
                 .unwrap(),
             1
         );
+        // Phoenix CXXXIV: standard Win64 null Texture1D R32_UINT.
+        let mut desc1d = [0u8; 40];
+        desc1d[0..4].copy_from_slice(&42u32.to_le_bytes());
+        desc1d[4..8].copy_from_slice(&2u32.to_le_bytes());
+        desc1d[8..12].copy_from_slice(&5768u32.to_le_bytes());
+        desc1d[20..24].copy_from_slice(&1u32.to_le_bytes());
+        memory.write_bytes(0x10380, &desc1d).unwrap();
+
+        let srv1d = Win64Args {
+            r8: 0x10380,
+            r9: 0x20000 + 60 * 32,
+            ..srv
+        };
+
+        assert_eq!(
+            rtv_method("CreateSrv", &state, &objects, &srv1d, &mut memory).unwrap(),
+            0
+        );
+
+        memory.write_u32(0x10380 + 20, 0).unwrap();
+        assert!(
+            rtv_method("CreateSrv", &state, &objects, &srv1d, &mut memory).is_err()
+        );
+
         let mut uav_desc = [0u8; 40];
         uav_desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // BUFFER
         uav_desc[16..20].copy_from_slice(&4u32.to_le_bytes()); // NumElements at +16
@@ -4995,6 +6400,346 @@ mod phoenix_iv_tests {
     }
 
     #[test]
+    fn phoenix_cxxxvi_zero_mip_null_policy() {
+        let zero = [0u32; 5];
+
+        // Every texture/buffer SRV family is admitted only as a null view with
+        // the observed R32_UINT format and the default component mapping.
+        // Raytracing acceleration structures share the enum range but are not
+        // a zero-filled texture union, so dimension 11 is never admitted here.
+        for dimension in 1..=10 {
+            assert!(
+                experimental_zero_mip_null_srv(true, 42, dimension, 5768, &zero),
+                "dimension {dimension}"
+            );
+        }
+        assert!(experimental_zero_mip_null_srv(true, 42, 2, 5768, &zero));
+        assert!(experimental_zero_mip_null_srv(true, 42, 4, 5768, &zero));
+        assert!(!experimental_zero_mip_null_srv(
+            false, 42, 2, 5768, &zero
+        ));
+        assert!(!experimental_zero_mip_null_srv(
+            true, 28, 2, 5768, &zero
+        ));
+        assert!(!experimental_zero_mip_null_srv(
+            true, 42, 0, 5768, &zero
+        ));
+        assert!(!experimental_zero_mip_null_srv(
+            true, 42, 11, 5768, &zero
+        ));
+        assert!(!experimental_zero_mip_null_srv(
+            true, 42, 12, 5768, &zero
+        ));
+        assert!(!experimental_zero_mip_null_srv(
+            true, 42, 2, 0, &zero
+        ));
+        // Every word the dimension defines must be zero, including the fifth
+        // word (buffer flags, Texture2DArray plane slice, cube-array counts).
+        assert!(!experimental_zero_mip_null_srv(
+            true, 42, 2, 5768, &[1, 0, 0, 0, 0]
+        ));
+        assert!(!experimental_zero_mip_null_srv(
+            true, 42, 2, 5768, &[0, 0, 0, 0, 1]
+        ));
+    }
+
+    #[test]
+    fn phoenix_cxliii_raw_srv_parser() {
+        let mut raw = [0u8; 48];
+
+        raw[0..4].copy_from_slice(&39u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&1u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&5768u32.to_le_bytes());
+        raw[24..28].copy_from_slice(&256u32.to_le_bytes());
+        raw[32..36].copy_from_slice(&1u32.to_le_bytes());
+        raw[36..40].copy_from_slice(&0xffffu32.to_le_bytes());
+        raw[40..48].copy_from_slice(&0x100000u64.to_le_bytes());
+
+        assert_eq!(
+            cxliii_parse_raw_srv(&raw),
+            Some((0x100000, 0, 256))
+        );
+
+        raw[32..36].copy_from_slice(&0u32.to_le_bytes());
+        assert!(cxliii_parse_raw_srv(&raw).is_none());
+
+        raw[32..36].copy_from_slice(&1u32.to_le_bytes());
+        raw[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert!(cxliii_parse_raw_srv(&raw).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxl_uav_union_words_are_dimension_specific() {
+        // Documented D3D12_*_UAV member sizes in 32-bit words. A Buffer is the
+        // widest member; the array and 3D members differ from the SRV table.
+        let cases = [
+            (1, 7),
+            (2, 1),
+            (3, 3),
+            (4, 2),
+            (5, 4),
+            (6, 1),
+            (7, 2),
+            (8, 3),
+        ];
+        for (dimension, words) in cases {
+            assert_eq!(uav_union_words(dimension), Some(words), "dimension {dimension}");
+        }
+        for dimension in [0, 9, 11, 12] {
+            assert_eq!(uav_union_words(dimension), None, "dimension {dimension}");
+        }
+
+        // A Texture2D description at the very end of a mapped page has room for
+        // the header and its two union words but not for the wider Buffer
+        // member. The bounded reader must succeed for Texture2D and fault for
+        // Buffer, proving the union size follows the active dimension.
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x21000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let tail = 0x21000 + 4096 - 16;
+        let mut desc = [0u8; 16];
+        desc[0..4].copy_from_slice(&42u32.to_le_bytes());
+        desc[4..8].copy_from_slice(&4u32.to_le_bytes());
+        memory.write_bytes(tail, &desc).unwrap();
+        let fields = read_uav_fields(&memory, tail, 4).unwrap();
+        assert_eq!(fields[..4], [42, 4, 0, 0]);
+        assert!(fields[4..].iter().all(|&word| word == 0));
+        assert!(read_uav_fields(&memory, tail, 1).is_err());
+    }
+
+    #[test]
+    fn phoenix_cxl_zero_filled_null_uav_policy() {
+        let zero = [0u32; 9];
+        // Every documented UAV dimension is admitted, including BUFFER (1).
+        for dimension in 1..=8 {
+            assert!(
+                experimental_zero_filled_null_uav(true, 42, dimension, &zero),
+                "dimension {dimension}"
+            );
+        }
+        assert!(!experimental_zero_filled_null_uav(
+            false, 42, 4, &zero
+        ));
+        assert!(!experimental_zero_filled_null_uav(true, 28, 4, &zero));
+        assert!(!experimental_zero_filled_null_uav(true, 42, 0, &zero));
+        assert!(!experimental_zero_filled_null_uav(true, 42, 9, &zero));
+        assert!(!experimental_zero_filled_null_uav(
+            true, 42, 11, &zero
+        ));
+
+        // A nonzero word the active member defines rejects the admission.
+        let mut texture = [0u32; 9];
+        texture[2] = 1; // MipSlice
+        assert!(!experimental_zero_filled_null_uav(true, 42, 4, &texture));
+        let mut buffer = [0u32; 9];
+        buffer[8] = 1; // Flags, the seventh union word
+        assert!(!experimental_zero_filled_null_uav(true, 42, 1, &buffer));
+
+        // Words beyond the active member are undefined and ignored, so a
+        // reused description buffer cannot reject a valid Texture2D null view.
+        let mut stale = [0u32; 9];
+        stale[4] = 0xdead_beef;
+        assert!(experimental_zero_filled_null_uav(true, 42, 4, &stale));
+    }
+
+    #[test]
+    fn phoenix_cxl_create_uav_null_descriptions_and_destination_checks() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        for base in [0x8000, 0x10000, 0x20000, 0x22000] {
+            memory
+                .map_region(base, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        create_xbox_device_object(&state, &objects, &mut memory, &DEVICE, 0x10100).unwrap();
+        let device = memory.read_u64(0x10100).unwrap();
+        memory.write_bytes(0x10040, &RTV_HEAP).unwrap();
+
+        // One CBV/SRV/UAV heap and one sampler heap, both owned by the device.
+        for (desc, ty, base) in [(0x10200u64, 0u32, 0x20000u64), (0x10240, 1, 0x22000)] {
+            let mut heap = [0u8; 32];
+            heap[0..4].copy_from_slice(&ty.to_le_bytes());
+            heap[4..8].copy_from_slice(&64u32.to_le_bytes());
+            heap[8..12].copy_from_slice(&1u32.to_le_bytes());
+            heap[16..24].copy_from_slice(&base.to_le_bytes());
+            heap[24..32].copy_from_slice(&2048u64.to_le_bytes());
+            memory.write_bytes(desc, &heap).unwrap();
+            let args = Win64Args {
+                rcx: device,
+                rdx: desc,
+                r8: 0x10040,
+                r9: 0x10108,
+                rsp: 0x8000,
+            };
+            assert_eq!(
+                new_rtv_heap_inner(&state, &objects, &[0; 11], &args, &mut memory, true).unwrap(),
+                0
+            );
+        }
+
+        let uav = Win64Args {
+            rcx: device,
+            rdx: 0,
+            r8: 0,
+            r9: 0x10400,
+            rsp: 0x8000,
+        };
+        // Null Texture2D: R8G8B8A8_UNORM, mip 0, plane 0.
+        let mut desc = [0u8; 16];
+        desc[0..4].copy_from_slice(&28u32.to_le_bytes());
+        desc[4..8].copy_from_slice(&4u32.to_le_bytes());
+        memory.write_bytes(uav.r9, &desc).unwrap();
+        memory.write_u64(0x8000 + 40, 0x20000 + 5 * 32).unwrap();
+        assert_eq!(
+            rtv_method("CreateUav", &state, &objects, &uav, &mut memory).unwrap(),
+            0
+        );
+
+        // A nonzero mip on the null Texture2D description is rejected.
+        desc[8..12].copy_from_slice(&1u32.to_le_bytes());
+        memory.write_bytes(uav.r9, &desc).unwrap();
+        assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut memory).is_err());
+
+        // A null structured Buffer is accepted, but a counter offset without a
+        // counter resource is rejected.
+        let mut buffer = [0u8; 36];
+        buffer[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buffer[16..20].copy_from_slice(&4u32.to_le_bytes());
+        buffer[20..24].copy_from_slice(&16u32.to_le_bytes());
+        memory.write_bytes(uav.r9, &buffer).unwrap();
+        assert_eq!(
+            rtv_method("CreateUav", &state, &objects, &uav, &mut memory).unwrap(),
+            0
+        );
+        buffer[28..32].copy_from_slice(&4096u32.to_le_bytes());
+        memory.write_bytes(uav.r9, &buffer).unwrap();
+        assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut memory).is_err());
+
+        // Destination must be an increment-aligned slot of a CBV/SRV/UAV heap
+        // owned by this device.
+        let mut valid_desc = desc;
+        valid_desc[8..12].copy_from_slice(&0u32.to_le_bytes());
+        memory.write_bytes(uav.r9, &valid_desc).unwrap();
+        for dest in [
+            0x20000 + 6 * 32 + 1,  // misaligned
+            0x20000 + 64 * 32,     // outside the heap
+            0x22000,               // sampler heap
+            0x21000,               // unmapped
+        ] {
+            memory.write_u64(0x8000 + 40, dest).unwrap();
+            assert!(
+                rtv_method("CreateUav", &state, &objects, &uav, &mut memory).is_err(),
+                "destination {dest:#x}"
+            );
+        }
+    }
+
+
+    #[test]
+    fn phoenix_cxxxix_srv_dimension_table_covers_the_documented_values() {
+        let cases = [
+            (1, SrvDimension::Buffer),
+            (2, SrvDimension::Texture1D),
+            (3, SrvDimension::Texture1DArray),
+            (4, SrvDimension::Texture2D),
+            (5, SrvDimension::Texture2DArray),
+            (6, SrvDimension::Texture2DMs),
+            (7, SrvDimension::Texture2DMsArray),
+            (8, SrvDimension::Texture3D),
+            (9, SrvDimension::TextureCube),
+            (10, SrvDimension::TextureCubeArray),
+            (
+                11,
+                SrvDimension::RaytracingAccelerationStructure,
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(srv_dimension_from_d3d12(raw), Some(expected));
+        }
+        assert_eq!(srv_dimension_from_d3d12(0), None);
+        assert_eq!(srv_dimension_from_d3d12(12), None);
+        // Only a 2D texture satisfies the executing 2D sample contract.
+        assert!(SrvDimension::Texture2D.supports_texture2d_sample());
+        for dimension in [
+            SrvDimension::Buffer,
+            SrvDimension::Texture1D,
+            SrvDimension::Texture1DArray,
+            SrvDimension::Texture2DArray,
+            SrvDimension::Texture2DMs,
+            SrvDimension::Texture2DMsArray,
+            SrvDimension::Texture3D,
+            SrvDimension::TextureCube,
+            SrvDimension::TextureCubeArray,
+            SrvDimension::RaytracingAccelerationStructure,
+        ] {
+            assert!(
+                !dimension.supports_texture2d_sample(),
+                "{dimension:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phoenix_cxxxix_srv_union_sizes_verify_every_defined_word() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // Texture2DArray defines five words; a nonzero plane slice must remain
+        // visible to the zero-filled null check instead of being truncated.
+        let mut plane = [0u8; 40];
+        plane[16..20].copy_from_slice(&7u32.to_le_bytes());
+        plane[20..24].copy_from_slice(&1u32.to_le_bytes());
+        plane[32..36].copy_from_slice(&9u32.to_le_bytes());
+        memory.write_bytes(0x10000, &plane).unwrap();
+        let words = read_srv_fields(&memory, 0x10000, 5, false).unwrap();
+        assert_eq!(words, [7, 1, 0, 0, 9]);
+        // Texture3D defines two words; the trailing words stay zero.
+        let mut cube = [0u8; 32];
+        cube[16..20].copy_from_slice(&9u32.to_le_bytes());
+        cube[20..24].copy_from_slice(&2u32.to_le_bytes());
+        cube[24..28].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        memory.write_bytes(0x10100, &cube).unwrap();
+        assert_eq!(
+            read_srv_fields(&memory, 0x10100, 8, false).unwrap(),
+            [9, 2, 0, 0, 0]
+        );
+        // Raytracing acceleration structures carry an eight-byte GPU address.
+        let mut accel = [0u8; 32];
+        accel[16..24].copy_from_slice(&0x1234u64.to_le_bytes());
+        memory.write_bytes(0x10200, &accel).unwrap();
+        assert_eq!(
+            read_srv_fields(&memory, 0x10200, 11, false).unwrap()[..2],
+            [0x1234, 0]
+        );
+    }
+
+    #[test]
+    fn phoenix_cxxxix_shader_container_and_fingerprint_diagnostics() {
+        assert_eq!(shader_container_kind(b"XR2S-payload"), "XR2S");
+        assert_eq!(shader_container_kind(b"DXBC-payload"), "DXBC");
+        assert_eq!(shader_container_kind(b"DXIL-payload"), "DXIL");
+        assert_eq!(shader_container_kind(b"abcd-payload"), "unknown");
+        assert_eq!(
+            shader_fingerprint(b""),
+            0xcbf2_9ce4_8422_2325
+        );
+        assert_eq!(
+            shader_fingerprint(b"a"),
+            0xaf63_dc4c_8601_ec8c
+        );
+        assert_ne!(
+            shader_fingerprint(b"x9-varying-vs"),
+            shader_fingerprint(b"x9-varying-vs\0")
+        );
+    }
+
+    #[test]
     fn phoenix_cxxxii_desktop_and_opt_in_packed_srv_offsets() {
         let mut memory = GuestMemory::new();
         memory
@@ -5018,7 +6763,13 @@ mod phoenix_iv_tests {
             read_srv_fields(&memory, 0x10100, 3, true).unwrap()[..2],
             [4, 5]
         );
-        assert!(read_srv_fields(&memory, 0x10100, 3, false).is_err());
+        // The expanded desktop table reads Texture1DArray at byte 16 as well;
+        // dimension 3 remains the packed-layout Texture2D spelling.
+        assert_eq!(
+            read_srv_fields(&memory, 0x10100, 3, false).unwrap()[..2],
+            [5, 0]
+        );
+        assert!(read_srv_fields(&memory, 0x10100, 12, false).is_err());
     }
 
     #[test]
@@ -7968,5 +9719,155 @@ mod phoenix_iv_tests {
             assert_eq!(call_slot(&r, &mut m, ptr, 2, &[]).unwrap(), 0);
         }
         assert!(objects.lock().unwrap().0.is_empty());
+    }
+}
+
+
+// CLXXI: public D3D12 query-heap creation. Query results are not fabricated;
+// command-list query execution is outside this creation/lifetime contract.
+const CLXXI_QUERY_HEAP_IID: [u8; 16] = [
+    0xae, 0x58, 0x96, 0x0d, 0x45, 0xed, 0x9e, 0x46,
+    0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4,
+];
+const CLXXI_MAX_QUERIES: u32 = 65536;
+const CLXXI_MAX_TOTAL_QUERIES: usize = 262144;
+
+fn clxxi_create_query_heap(
+    objects: &Mutex<Objects>, vt: &[u64], a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if a.rdx == 0 || a.r8 == 0 { return Ok(INVALID); }
+    let mut o = objects.lock().map_err(|_| FAULT)?;
+    if a.r9 != 0 {
+        let end = a.r9.checked_add(8).ok_or(FAULT)?;
+        let overlaps = |p: u64, n: u64| {
+            p.checked_add(n).is_none_or(|stop| a.r9 < stop && p < end)
+        };
+        if overlaps(a.rdx, 12) || overlaps(a.r8, 16) {
+            return Ok(INVALID);
+        }
+        // Never clear or publish through another live COM object's storage.
+        for &p in o.0.keys() {
+            let n = m.heap_allocation_size(PROCESS_HEAP, p).ok_or(FAULT)?;
+            if overlaps(p, n as u64) { return Ok(INVALID); }
+        }
+        m.check_write(a.r9, 8).map_err(ExitReason::MemoryFault)?;
+        m.write_u64(a.r9, 0).map_err(ExitReason::MemoryFault)?;
+    }
+    let Some(dev) = o.0.get(&a.rcx).filter(|d| d.kind == Kind::Device) else {
+        return Ok(INVALID);
+    };
+    let refs = dev.references;
+    let iid = read_iid(m, a.r8)?;
+    if iid != Some(CLXXI_QUERY_HEAP_IID) && iid != Some(UNKNOWN) {
+        return Ok(NO_INTERFACE);
+    }
+    let mut raw = [0u8; 12];
+    m.read_bytes(a.rdx, &mut raw).map_err(ExitReason::MemoryFault)?;
+    let desc = [read32(&raw, 0), read32(&raw, 4), read32(&raw, 8)];
+    let [ty, count, node] = desc;
+    eprintln!("[CLXXI] CreateQueryHeap device={:#x} type={ty} count={count} node={node:#x} out={:#x}", a.rcx, a.r9);
+    if count == 0 || !matches!(node, 0 | 1) { return Ok(INVALID); }
+    // Public heap types: occlusion, timestamps, pipeline statistics.
+    if !matches!(ty, 0..=2) { return Ok(UNSUPPORTED); }
+    if count > CLXXI_MAX_QUERIES { return Ok(OUT_OF_MEMORY); }
+    // NULL output is a documented descriptor-validation probe, not creation.
+    if a.r9 == 0 { return Ok(1); }
+    let live: usize = o.0.values().filter_map(|x| x.clxxi_query_heap)
+        .map(|d| d[1] as usize).sum();
+    if live.checked_add(count as usize).is_none_or(|n| n > CLXXI_MAX_TOTAL_QUERIES)
+        || refs == u32::MAX {
+        return Ok(OUT_OF_MEMORY);
+    }
+    let Some(p) = allocate(m, &mut o, Kind::QueryHeap,
+        GraphicsHandle::NULL, Some(a.rcx), vt)? else {
+        return Ok(OUT_OF_MEMORY);
+    };
+    // Keep the validated descriptor and reserved logical slots in the COM
+    // object. No query is valid/resolved until a real execution path exists.
+    o.0.get_mut(&p).expect("new query heap").clxxi_query_heap = Some(desc);
+    if let Err(e) = m.write_u64(a.r9, p) {
+        o.0.remove(&p);
+        o.0.get_mut(&a.rcx).expect("parent device").references -= 1;
+        if !m.release_heap_allocation(PROCESS_HEAP, p) { return Err(FAULT); }
+        return Err(ExitReason::MemoryFault(e));
+    }
+    eprintln!("[CLXXI] query heap created object={p:#x} type={ty} count={count} execution=unsupported");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod phoenix_clxxi_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn phoenix_clxxi_query_heap_lifetime() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        assert_eq!(create_xbox_device_object(&state, &objects, &mut m, &DEVICE, 0x10050).unwrap(), 0);
+        let dev = m.read_u64(0x10050).unwrap();
+        m.write_u32(0x10000, 2).unwrap();
+        m.write_u32(0x10004, 32).unwrap();
+        m.write_u32(0x10008, 1).unwrap();
+        m.write_bytes(0x10020, &CLXXI_QUERY_HEAP_IID).unwrap();
+        let mut a = Win64Args { rcx: dev, rdx: 0x10000, r8: 0x10020, r9: 0x10040, rsp: 0 };
+        let vt = [0x1234u64; 8];
+        assert_eq!(clxxi_create_query_heap(&objects, &vt, &a, &mut m).unwrap(), 0);
+        let p = m.read_u64(a.r9).unwrap();
+        assert_ne!(p, 0);
+        {
+            let o = objects.lock().unwrap();
+            assert!(o.0[&p].kind == Kind::QueryHeap);
+            assert_eq!(o.0[&p].clxxi_query_heap, Some([2, 32, 1]));
+            assert_eq!(o.0[&p].parent, Some(dev));
+            assert_eq!(o.0[&dev].references, 2);
+        }
+        a.rcx = p;
+        a.rdx = 0x10020;
+        a.r8 = 0x10060;
+        assert_eq!(query(&objects, &a, &mut m).unwrap(), 0);
+        assert_eq!(m.read_u64(0x10060).unwrap(), p);
+        assert_eq!(release(&objects, &state, &mut m, p).unwrap(), 1);
+        assert_eq!(release(&objects, &state, &mut m, p).unwrap(), 0);
+        assert!(!objects.lock().unwrap().0.contains_key(&p));
+        assert_eq!(objects.lock().unwrap().0[&dev].references, 1);
+        assert_eq!(release(&objects, &state, &mut m, dev).unwrap(), 0);
+    }
+
+    #[test]
+    fn phoenix_clxxi_query_heap_validation() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        assert_eq!(create_xbox_device_object(&state, &objects, &mut m, &DEVICE, 0x10050).unwrap(), 0);
+        let dev = m.read_u64(0x10050).unwrap();
+        m.write_bytes(0x10020, &CLXXI_QUERY_HEAP_IID).unwrap();
+        let mut a = Win64Args { rcx: dev, rdx: 0x10000, r8: 0x10020, r9: 0x10040, rsp: 0 };
+        let vt = [0x1234u64; 8];
+        for (ty, count, node, expected) in [
+            (0, 0, 1, INVALID), (2, 1, 3, INVALID),
+            (4, 1, 1, UNSUPPORTED), (0, CLXXI_MAX_QUERIES + 1, 1, OUT_OF_MEMORY),
+        ] {
+            m.write_u32(0x10000, ty).unwrap();
+            m.write_u32(0x10004, count).unwrap();
+            m.write_u32(0x10008, node).unwrap();
+            assert_eq!(clxxi_create_query_heap(&objects, &vt, &a, &mut m).unwrap(), expected);
+            assert_eq!(m.read_u64(a.r9).unwrap(), 0);
+        }
+        m.write_u32(0x10000, 0).unwrap();
+        m.write_u32(0x10004, 8).unwrap();
+        m.write_u32(0x10008, 1).unwrap();
+        a.r9 = 0;
+        assert_eq!(clxxi_create_query_heap(&objects, &vt, &a, &mut m).unwrap(), 1);
+        a.r9 = 0x10000;
+        assert_eq!(clxxi_create_query_heap(&objects, &vt, &a, &mut m).unwrap(), INVALID);
+        assert_eq!(objects.lock().unwrap().0.len(), 1);
+        assert_eq!(release(&objects, &state, &mut m, dev).unwrap(), 0);
     }
 }

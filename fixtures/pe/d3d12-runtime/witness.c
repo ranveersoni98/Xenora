@@ -1057,6 +1057,69 @@ int entry(void) {
     CHECK(lin1[0] == 127 && lin1[1] == 127 && lin1[2] == 0 && lin1[3] == 255);
     CALL(texreadback, 9, 0ULL, 0ULL);
 
+    // ---- Frame nine: instanced draws. The instanced vertex shader reads
+    // SV_InstanceID from v2.x, converts it with utof and shifts the triangle
+    // right by half the instance number. One DrawInstanced(3,2,0,0) must
+    // produce both the base-position and the shifted triangle. ----
+    struct GraphicsPso ipso;
+    memset(&ipso, 0, sizeof(ipso));
+    ipso.root = groot;
+    ipso.vs = vertex_instanced_dxbc;
+    ipso.vs_len = sizeof(vertex_instanced_dxbc);
+    ipso.ps = pixel_dxbc;
+    ipso.ps_len = sizeof(pixel_dxbc);
+    ipso.input_elements = elements;
+    ipso.input_count = 2;
+    ipso.topology_type = 3;
+    ipso.num_rts = 1;
+    ipso.rtv_formats[0] = 28;
+    ipso.cull = 1;
+    ipso.rt[0].write_mask = 15;
+    ipso.sample_mask = 0xffffffffu;
+    ipso.sample_count = 1;
+    Obj *ipso_obj = 0;
+    OK(CALL(dev, 10, &ipso, &iid_pso, &ipso_obj));
+    CHECK(ipso_obj != 0);
+    Obj *alloc11 = 0, *list11 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc11));
+    OK(CALL(dev, 12, 0ULL, 0ULL, alloc11, 0ULL, &iid_list, &list11));
+    CHECK(alloc11 != 0 && list11 != 0);
+    struct Barrier rt10 = {0, 0, rt, 0, 0x200, 0x4, 0};
+    CALL(list11, 26, 1ULL, &rt10);
+    CALL(list11, 25, (u64)ipso_obj);
+    CALL(list11, 30, (u64)groot);
+    CALL(list11, 46, 1ULL, rts_arr, 0ULL, 0ULL);
+    CALL(list11, 21, 1ULL, vp);
+    CALL(list11, 48, rtv_cpu, clear, 0ULL, 0ULL);
+    CALL(list11, 36, 0ULL, 8ULL, identity, 0ULL);
+    CALL(list11, 44, 0ULL, 1ULL, &vbview);
+    CALL(list11, 20, 4ULL);
+    CALL(list11, 12, 3ULL, 2ULL, 0ULL, 0ULL); // DrawInstanced(3,2,0,0)
+    struct Barrier rtcopy9 = {0, 0, rt, 0, 0x4, 0x200, 0};
+    CALL(list11, 26, 1ULL, &rtcopy9);
+    CALL(list11, 16, &dstloc, 0ULL, 0ULL, 0ULL, &srcloc, 0ULL);
+    OK(CALL(list11, 9, 0ULL));
+    Obj *lists11[1] = {list11};
+    OK(CALL(queue, 10, 1ULL, lists11));
+    OK(CALL(queue, 14, (u64)fence, 10ULL));
+    u64 event10 = CreateEventW(0, 0, 0, 0);
+    CHECK(event10 != 0);
+    OK(CALL(fence, 9, 10ULL, event10));
+    CHECK(WaitForSingleObject(event10, 5000) == 0);
+    CloseHandle(event10);
+    u8 *pixels9 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &pixels9));
+    CHECK(pixels9 != 0);
+    // Row 40: base triangle covers column 24 (instance 0), the shifted copy
+    // covers column 46 (instance 1), column 12 stays clear.
+    u8 *inst_a = pixels9 + 40 * 256 + 24 * 4;
+    CHECK(inst_a[0] == 0xff && inst_a[1] == 0x00 && inst_a[2] == 0xff);
+    u8 *inst_b = pixels9 + 40 * 256 + 46 * 4;
+    CHECK(inst_b[0] == 0xff && inst_b[1] == 0x00 && inst_b[2] == 0xff);
+    u8 *inst_c = pixels9 + 40 * 256 + 12 * 4;
+    CHECK(inst_c[0] == 0x00 && inst_c[1] == 0x00 && inst_c[2] == 0x00);
+    CALL(texreadback, 9, 0ULL, 0ULL);
+
     // ---- Negative: a sampling draw whose texture never left COPY_DEST
     // must fail ExecuteCommandLists — the PIXEL_SHADER_RESOURCE barrier
     // validation is load-bearing, not advisory. ----

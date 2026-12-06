@@ -156,6 +156,7 @@ pub enum Execution<'a> {
         instance_count: usize,
         inputs: &'a RasterInputs<'a>,
         state: &'a RasterState,
+        instances: u32,
     },
 }
 

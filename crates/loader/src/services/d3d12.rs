@@ -481,11 +481,13 @@ enum Command {
     ScissorRects([i32; 4]),
     DrawIndexed {
         indices: u32,
+        instances: u32,
         start_index: u32,
         base_vertex: i32,
     },
     Draw {
         vertices: u32,
+        instances: u32,
         start: u32,
     },
     CopyTexture {
@@ -2118,12 +2120,14 @@ impl D3d12 {
                 }
                 Command::DrawIndexed {
                     indices,
+                    instances,
                     start_index,
                     base_vertex,
                 } => {
                     self.execute_draw_indexed(
                         pso.ok_or(E_FAIL)?,
                         indices,
+                        instances,
                         start_index,
                         base_vertex,
                         &graphics_constants,
@@ -2138,10 +2142,15 @@ impl D3d12 {
                         &graphics_tables,
                     )?;
                 }
-                Command::Draw { vertices, start } => {
+                Command::Draw {
+                    vertices,
+                    instances,
+                    start,
+                } => {
                     self.execute_draw(
                         pso.ok_or(E_FAIL)?,
                         vertices,
+                        instances,
                         start,
                         &graphics_constants,
                         &vertex_buffers,
@@ -2229,6 +2238,7 @@ impl D3d12 {
         &mut self,
         pso: u64,
         indices: u32,
+        instances: u32,
         start_index: u32,
         base_vertex: i32,
         graphics_constants: &BTreeMap<u32, Vec<u32>>,
@@ -2286,6 +2296,7 @@ impl D3d12 {
         self.execute_draw(
             pso,
             indices,
+            instances,
             0,
             graphics_constants,
             vertex_buffers,
@@ -2328,6 +2339,7 @@ impl D3d12 {
         &mut self,
         pso: u64,
         vertices: u32,
+        instances: u32,
         start: u32,
         graphics_constants: &BTreeMap<u32, Vec<u32>>,
         vertex_buffers: &BTreeMap<u32, (u64, u32, u32)>,
@@ -2342,7 +2354,7 @@ impl D3d12 {
     ) -> Result<(), u64> {
         use xenora_dxbc::interp::{
             AlphaBlend, BlendState, Compare, CullMode, DepthAttachment, DepthFormat, RasterInputs,
-            RasterState, SamplerState, render_bound,
+            RasterState, SamplerState, render_bound_instanced,
         };
         if vertices == 0 {
             return Ok(());
@@ -2697,7 +2709,8 @@ impl D3d12 {
         let ps_container =
             xenora_dxbc::container::Container::parse(&ps_bytes).map_err(|_| E_FAIL)?;
         let ps = ps_container.shader().map_err(|_| E_FAIL)?;
-        let result = render_bound(&vs, &ps, &inputs, &raster).map_err(|_| E_FAIL)?;
+        let result =
+            render_bound_instanced(&vs, &ps, &inputs, &raster, instances).map_err(|_| E_FAIL)?;
         if native && let Some(execute) = self.backend.clone() {
             let source =
                 xenora_dxbc::msl::graphics_msl_bound(&vs, &ps).map_err(|_| E_INVALIDARG)?;
@@ -2705,6 +2718,7 @@ impl D3d12 {
                 source: &source,
                 inputs: &inputs,
                 state: &raster,
+                instances,
             }) {
                 Ok(ExecutionResult::Draw(gpu)) if gpu == result => {}
                 Ok(ExecutionResult::Draw(gpu)) => {
@@ -3383,11 +3397,12 @@ impl D3d12 {
             "DrawInstanced" => {
                 let vertices = arg(args, memory, 1)? as u32;
                 let instances = arg(args, memory, 2)? as u32;
-                if instances != 1 {
-                    return Err(E_NOTIMPL);
+                if instances == 0 || arg(args, memory, 4)? as u32 != 0 {
+                    return Err(E_NOTIMPL); // zero instances or nonzero start-instance
                 }
                 push!(Command::Draw {
                     vertices,
+                    instances,
                     start: arg(args, memory, 3)? as u32,
                 })
             }
@@ -3475,13 +3490,15 @@ impl D3d12 {
                 // instances must be 1 in this slice; baseVertex is a signed
                 // 32-bit stack parameter masked to width.
                 let indices = arg(args, memory, 1)? as u32;
-                if arg(args, memory, 2)? as u32 != 1 || arg(args, memory, 5)? as u32 != 0 {
+                let instances = arg(args, memory, 2)? as u32;
+                if instances == 0 || arg(args, memory, 5)? as u32 != 0 {
                     return Err(E_NOTIMPL);
                 }
                 let start_index = arg(args, memory, 3)? as u32;
                 let base_vertex = arg(args, memory, 4)? as u32 as i32;
                 push!(Command::DrawIndexed {
                     indices,
+                    instances,
                     start_index,
                     base_vertex,
                 })

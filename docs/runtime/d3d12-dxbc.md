@@ -132,6 +132,17 @@ texture dimension, extent and format exactly.
   halfway between two row-zero texels whose channels are 254 and 0, so
   the bilinear blend must yield exactly 127 per channel — point
   sampling would produce one pure texel.
+- A ninth frame proves instanced draws: the vertex shader declares
+  `SV_InstanceID` through `dcl_input_siv` (system value 8 in v2),
+  converts it with `utof` and shifts the triangle right by half the
+  instance number. One `DrawInstanced(3,2,0,0)` produces both the
+  base-position and the shifted copy — verified at columns inside each
+  copy and outside both — while zero instances and nonzero start
+  instances refuse `E_NOTIMPL`. The shared DXBC interpreter feeds the
+  zero-based instance number through a widened per-lane input
+  aperture, the generated MSL reads Metal's `[[instance_id]]` builtin,
+  and the native validation harness executes the same instanced draw
+  on the GPU with matching pixels.
 - A fifth frame proves classic alpha blending: the blend-enabled
   pipeline state admits only the SRC_ALPHA/INV_SRC_ALPHA/ADD
   combination (others are rejected at creation time, negative-tested),

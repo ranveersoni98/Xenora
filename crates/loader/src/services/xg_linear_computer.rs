@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Experimental native-name boundary for a single-mip, single-layer linear
-//! 1D texture. No tiled formats, arbitrary resource layouts or GPU simulation.
+//! Experimental native-name boundary for bounded explicit linear 1D/2D
+//! textures. No tiled formats, arbitrary resource layouts or GPU simulation.
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::PROCESS_HEAP;
@@ -108,6 +108,11 @@ fn parse(d: &[u8; 56]) -> Result<Linear, u64> {
         layer_bytes,
         total_bytes,
     })
+}
+
+// Shared admission for the authored explicit-linear service subset.
+pub(super) fn validate_explicit_linear(d: &[u8; 56]) -> Result<(), u64> {
+    parse(d).map(|_| ())
 }
 
 impl Linear {

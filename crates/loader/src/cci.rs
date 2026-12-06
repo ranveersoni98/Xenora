@@ -70,8 +70,8 @@ impl ShaderStage {
             Self::Hull => 3,
             Self::Domain => 4,
             Self::Compute => 5,
-            Self::Mesh => 6,
-            Self::Amplification => 7,
+            Self::Mesh => 13,
+            Self::Amplification => 14,
         }
     }
 
@@ -97,8 +97,9 @@ impl ShaderStage {
             3 => Self::Hull,
             4 => Self::Domain,
             5 => Self::Compute,
-            6 => Self::Mesh,
-            7 => Self::Amplification,
+            // Public DXIL ShaderKind: 6 is Library, 7..=12 are ray stages.
+            13 => Self::Mesh,
+            14 => Self::Amplification,
             _ => return None,
         })
     }
@@ -827,14 +828,17 @@ impl ContainerBuilder {
 pub fn build_dxil_part(stage: ShaderStage, model: u8, xdat: &[u8]) -> Vec<u8> {
     // Header (24 bytes), XDAT directory, then the four-byte placeholder the
     // declared bitcode region points at.
-    let body_len = DXIL_HEADER_BYTES + xdat.len() + 4;
+    // The public DXIL envelope declares its total in dwords. Keep the
+    // authored trailing placeholder aligned without changing entry sizes.
+    let padded_xdat_len = xdat.len().next_multiple_of(4);
+    let body_len = DXIL_HEADER_BYTES + padded_xdat_len + 4;
     let mut out = vec![0u8; body_len];
     let version = (u32::from(stage.dxil_kind()) << 16) | u32::from(model);
     out[0..4].copy_from_slice(&version.to_le_bytes());
     out[4..8].copy_from_slice(&((body_len / 4) as u32).to_le_bytes());
     out[8..12].copy_from_slice(&DXIL_MAGIC);
     out[12..16].copy_from_slice(&0x106u32.to_le_bytes());
-    let placeholder_offset = DXIL_HEADER_BYTES + xdat.len() - 8;
+    let placeholder_offset = DXIL_HEADER_BYTES + padded_xdat_len - 8;
     out[16..20].copy_from_slice(&(placeholder_offset as u32).to_le_bytes());
     out[20..24].copy_from_slice(&4u32.to_le_bytes());
     out[DXIL_HEADER_BYTES..DXIL_HEADER_BYTES + xdat.len()].copy_from_slice(xdat);
@@ -849,7 +853,11 @@ pub fn build_xdat(entries: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut offsets = Vec::with_capacity(entries.len());
     for (_, payload) in entries {
         offsets.push(cursor);
-        cursor += payload.len();
+        // Pad outside the record, not inside its declared payload.
+        cursor = cursor
+            .checked_add(payload.len())
+            .expect("authored XDAT size overflow")
+            .next_multiple_of(4);
     }
     let mut out = vec![0u8; cursor];
     out[..4].copy_from_slice(&XDAT_MAGIC);
@@ -1044,6 +1052,42 @@ mod tests {
     use super::*;
 
     const CODE: &[u8] = &[0x00, 0x00, 0x81, 0xbf];
+
+    #[test]
+    fn public_dxil_shader_kind_ids_do_not_alias_authored_stage_ids() {
+        // Microsoft's public DXIL ShaderKind enumeration, not XR2S/FSSM.
+        assert_eq!(ShaderStage::Mesh.dxil_kind(), 13);
+        assert_eq!(ShaderStage::Amplification.dxil_kind(), 14);
+        assert_eq!(ShaderStage::from_dxil_kind(13), Some(ShaderStage::Mesh));
+        assert_eq!(ShaderStage::from_dxil_kind(14), Some(ShaderStage::Amplification));
+        for kind in 6..=12 {
+            assert_eq!(ShaderStage::from_dxil_kind(kind), None);
+        }
+        assert_eq!(ShaderStage::Mesh.code(), 6);
+        assert_eq!(ShaderStage::Amplification.code(), 7);
+    }
+
+    #[test]
+    fn authored_xdat_builder_aligns_odd_records_without_changing_sizes() {
+        let mut xdat = build_xdat(&[(*b"ODD1", vec![1, 2, 3]), (*b"ODD2", vec![4])]);
+        assert_eq!(xdat.len(), 40);
+        assert_eq!(word(&xdat, 12).unwrap(), 32);
+        assert_eq!(word(&xdat, 16).unwrap(), 3);
+        assert_eq!(word(&xdat, 24).unwrap(), 36);
+        assert_eq!(word(&xdat, 28).unwrap(), 1);
+        assert_eq!(&xdat[32..40], &[1, 2, 3, 0, 4, 0, 0, 0]);
+        let directory = XdatDirectory::parse(&xdat).unwrap();
+        assert_eq!(directory.entry(b"ODD1").unwrap().payload, &[1, 2, 3]);
+        assert_eq!(directory.entry(b"ODD2").unwrap().payload, &[4]);
+        // Exercise a caller-provided directory lacking final padding.
+        xdat.truncate(37);
+        let dxil = build_dxil_part(ShaderStage::Vertex, 0x66, &xdat);
+        assert_eq!(dxil.len(), 68);
+        assert_eq!(word(&dxil, 4).unwrap(), 17);
+        assert_eq!(word(&dxil, 16).unwrap(), 56);
+        assert!(matches!(DxilEnvelope::parse(&dxil).unwrap().program, DxilProgram::Xdat(_)));
+    }
+
 
     fn shader(stage: ShaderStage) -> Vec<u8> {
         build_console_shader(stage, 0x66, CODE, 2, 0b11)
@@ -1318,6 +1362,18 @@ mod tests {
         }
         let container = ContainerBuilder::new()
             .part(*b"DXIL", build_dxil_part(ShaderStage::Vertex, 0x66, &xdat))
+            .build();
+        let parsed = ConsoleShader::parse(&container, ShaderStage::Vertex).unwrap();
+        assert_eq!(parsed.code(ShaderStage::Vertex), Some(CODE));
+
+        // The compressed record can precede metadata even when its encoded
+        // length is not dword-aligned. Padding belongs to the directory builder.
+        let reversed = build_xdat(&[
+            (NATIVE_ENTRY_MAGIC, xbch.clone()),
+            (FSSM_MAGIC, build_fssm(ShaderStage::Vertex, 0, 0)),
+        ]);
+        let container = ContainerBuilder::new()
+            .part(*b"DXIL", build_dxil_part(ShaderStage::Vertex, 0x66, &reversed))
             .build();
         let parsed = ConsoleShader::parse(&container, ShaderStage::Vertex).unwrap();
         assert_eq!(parsed.code(ShaderStage::Vertex), Some(CODE));

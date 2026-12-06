@@ -414,8 +414,6 @@ int entry(void) {
     CHECK(alloc2 != 0 && list2 != 0);
     struct Barrier to_rt = {0, 0, rt, 0, 0, 0x4, 0}; // COMMON -> RENDER_TARGET
     CALL(list2, 26, 1ULL, &to_rt);
-    CALL(list2, 25, (u64)gpso_obj); // SetPipelineState
-    CALL(list2, 30, (u64)groot); // SetGraphicsRootSignature
     u64 rts_arr[1] = {rtv_cpu};
     CALL(list2, 46, 1ULL, rts_arr, 0ULL, 0ULL); // OMSetRenderTargets
     float vp[6] = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
@@ -423,15 +421,27 @@ int entry(void) {
     float clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     CALL(list2, 48, rtv_cpu, clear, 0ULL, 0ULL); // ClearRenderTargetView
     float transform[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 1.0f, 1.0f};
-    CALL(list2, 36, 0ULL, 8ULL, transform, 0ULL); // SetGraphicsRoot32BitConstants
     u64 vbva = CALL(vb, 11, 0ULL);
     CHECK(vbva != 0);
     struct VbView vbview = {vbva, 96, 32};
-    CALL(list2, 44, 0ULL, 1ULL, &vbview); // IASetVertexBuffers
-    CALL(list2, 20, 4ULL); // IASetPrimitiveTopology triangle list
     struct Barrier indirect_bar = {0, 0, argsbuf, 0, 0x2c3, 0x100, 0}; // GENERIC_READ -> INDIRECT_ARGUMENT
     CALL(list2, 26, 1ULL, &indirect_bar);
-    CALL(list2, 59, (u64)sig, 1ULL, argsva, 0ULL, 0ULL, 0ULL); // ExecuteIndirect(sig,1,args,0,0,0)
+    // The pipeline binding, input assembly and the indirect draw itself
+    // record into a BUNDLE-type list (type 1): legal bundle content per
+    // Microsoft Learn, inheriting render targets and viewport from the
+    // calling direct list at execution.
+    Obj *balloc = 0, *bundle = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &balloc));
+    OK(CALL(dev, 12, 0ULL, 1ULL, balloc, 0ULL, &iid_list, &bundle));
+    CHECK(balloc != 0 && bundle != 0);
+    CALL(bundle, 25, (u64)gpso_obj); // SetPipelineState
+    CALL(bundle, 30, (u64)groot); // SetGraphicsRootSignature
+    CALL(bundle, 36, 0ULL, 8ULL, transform, 0ULL); // SetGraphicsRoot32BitConstants
+    CALL(bundle, 44, 0ULL, 1ULL, &vbview); // IASetVertexBuffers
+    CALL(bundle, 20, 4ULL); // IASetPrimitiveTopology triangle list
+    CALL(bundle, 59, (u64)sig, 1ULL, argsva, 0ULL, 0ULL, 0ULL); // ExecuteIndirect
+    OK(CALL(bundle, 9, 0ULL)); // Close the bundle
+    CALL(list2, 27, (u64)bundle); // ExecuteBundle in the direct list
     struct Barrier to_copy = {0, 0, rt, 0, 0x4, 0x200, 0}; // RENDER_TARGET -> COPY_SOURCE
     CALL(list2, 26, 1ULL, &to_copy);
     struct TexCopyLoc dstloc = {texreadback, 2, 0, 0, 28, 64, 64, 1, 256};
@@ -1425,6 +1435,17 @@ int entry(void) {
     Obj *nlists[1] = {nlist};
     OK(CALL(queue, 10, 1ULL, nlists)); // ExecuteCommandLists
     CHECK(CALL(chain, 8, 0ULL, 0ULL) != 0); // Present must fail in RENDER_TARGET
+
+    // ---- Negatives: bundle legality. A resource barrier and a nested
+    // ExecuteBundle are illegal inside a bundle and must fail at record
+    // time, exactly as Microsoft Learn documents. ----
+    Obj *nballoc = 0, *nbundle = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &nballoc));
+    OK(CALL(dev, 12, 0ULL, 1ULL, nballoc, 0ULL, &iid_list, &nbundle));
+    CHECK(nballoc != 0 && nbundle != 0);
+    struct Barrier illegal_bar = {0, 0, rt, 0, 0, 0x4, 0};
+    CHECK(CALL(nbundle, 26, 1ULL, &illegal_bar) != 0); // ResourceBarrier in bundle
+    CHECK(CALL(nbundle, 27, (u64)bundle) != 0); // nested ExecuteBundle
 
     // ---- Negative: ExecuteIndirect over an argument buffer that never
     // entered INDIRECT_ARGUMENT state must fail execution. The pipeline

@@ -422,6 +422,7 @@ struct Allocator {
 struct CmdList {
     allocator: u64,
     closed: bool,
+    bundle: bool,
     commands: Vec<Command>,
     pso: Option<u64>,
     constants: BTreeMap<u32, Vec<u32>>,
@@ -447,6 +448,7 @@ enum Command {
         y: u32,
         z: u32,
     },
+    ExecuteBundle(u64),
     ExecuteIndirect {
         /// 0 = DRAW, 1 = DRAW_INDEXED, 2 = DISPATCH.
         arg_type: u32,
@@ -934,6 +936,10 @@ impl D3d12 {
             }
             "CreateCommandList" => {
                 // (nodeMask u32, type u32, allocator, initialPso, riid, out)
+                // Type 0 is DIRECT and type 1 is BUNDLE in the public
+                // D3D12_COMMAND_LIST_TYPE enumeration; compute and copy
+                // lists remain unimplemented.
+                let list_type = arg(args, memory, 2)? as u32;
                 let allocator = arg(args, memory, 3)?;
                 let pso = arg(args, memory, 4)?;
                 let out = arg(args, memory, 6)?;
@@ -956,12 +962,16 @@ impl D3d12 {
                 {
                     alloc.in_use = true;
                 }
+                if list_type > 1 {
+                    return Err(E_NOTIMPL);
+                }
                 let list = self.create(
                     memory,
                     Iface::CommandList,
                     Kind::CmdList(Box::new(CmdList {
                         allocator,
                         closed: false,
+                        bundle: list_type == 1,
                         commands: Vec::new(),
                         pso: pso_check,
                         constants: BTreeMap::new(),
@@ -2320,6 +2330,23 @@ impl D3d12 {
                         direct_uav.insert(index, gpuva);
                     }
                 },
+                Command::ExecuteBundle(bundle) => {
+                    // Splice the bundle's recorded commands inline so
+                    // pipeline state flows in and back out exactly as the
+                    // documented inheritance rules require. The bundle
+                    // must be closed to execute.
+                    let bundle_commands = {
+                        let list = self.kind(bundle, |kind| match kind {
+                            Kind::CmdList(c) => Some(c),
+                            _ => None,
+                        })?;
+                        if !list.closed {
+                            return Err(E_FAIL);
+                        }
+                        list.commands.clone()
+                    };
+                    commands.splice(pc..pc, bundle_commands);
+                }
                 Command::ExecuteIndirect {
                     arg_type,
                     stride,
@@ -3733,6 +3760,36 @@ impl D3d12 {
                 Err(error) => Err(error),
             }
         };
+        // Bundle legality, exactly as Microsoft Learn documents: a bundle
+        // cannot record barriers, render-target binding, clears, copies,
+        // viewport or scissor state, and cannot nest another bundle.
+        const BUNDLE_FORBIDDEN: &[&str] = &[
+            "ResourceBarrier",
+            "OMSetRenderTargets",
+            "ClearRenderTargetView",
+            "ClearDepthStencilView",
+            "ClearUnorderedAccessViewUint",
+            "ClearUnorderedAccessViewFloat",
+            "CopyBufferRegion",
+            "CopyResource",
+            "CopyTextureRegion",
+            "CopyTiles",
+            "RSSetViewports",
+            "RSSetScissorRects",
+            "ExecuteBundle",
+        ];
+        let bundle_check = |method: &str| -> Result<(), u64> {
+            if !BUNDLE_FORBIDDEN.contains(&method) {
+                return Ok(());
+            }
+            match self.kind(this, |kind| match kind {
+                Kind::CmdList(c) => Some(c),
+                _ => None,
+            }) {
+                Ok(list) if list.bundle => Err(E_INVALIDARG),
+                _ => Ok(()),
+            }
+        };
         macro_rules! push {
             ($command:expr) => {{
                 open_check()?;
@@ -3742,6 +3799,7 @@ impl D3d12 {
                 Ok(S_OK)
             }};
         }
+        bundle_check(method)?;
         match method {
             "GetType" => Ok(0),
             "Close" => {
@@ -4120,13 +4178,28 @@ impl D3d12 {
                     count_offset,
                 })
             }
+            "ExecuteBundle" => {
+                // The target must be a bundle-type command list and the
+                // caller must be direct: nesting is rejected by the
+                // bundle legality gate above before this arm runs.
+                let bundle = arg(args, memory, 1)?;
+                let target_is_bundle = self
+                    .kind(bundle, |kind| match kind {
+                        Kind::CmdList(c) => Some(c),
+                        _ => None,
+                    })
+                    .map(|list| list.bundle)?;
+                if !target_is_bundle {
+                    return Err(E_INVALIDARG);
+                }
+                push!(Command::ExecuteBundle(bundle))
+            }
             "SetDescriptorHeaps"
             | "SetGraphicsRoot32BitConstant"
             | "SetGraphicsRootConstantBufferView"
             | "SetGraphicsRootShaderResourceView"
             | "SetGraphicsRootUnorderedAccessView"
-            | "ClearState"
-            | "ExecuteBundle" => {
+            | "ClearState" => {
                 open_check()?;
                 Ok(S_OK)
             }

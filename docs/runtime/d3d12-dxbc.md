@@ -202,6 +202,17 @@ the non-reentrant DXGI service mutex self-deadlocked when the GetBuffer
 dispatch re-acquired it through the bridge — the classification now
 drops the guard before dispatching.
 
+`CreateCommandList` now honors the BUNDLE command-list type and
+`ExecuteBundle` replays bundle commands inline at the point of call, so
+pipeline state inherits from the calling list and propagates back out
+exactly as the documented inheritance rules require; indirect expansion
+nests correctly inside bundle replay. Bundle legality is enforced at
+record time — barriers, render-target binding, clears, copies, viewport
+and scissor state and nested bundles are rejected, as Microsoft Learn
+specifies. The witness records its verified indirect draw into a bundle
+executed from the direct list, and both legality negatives are
+mutation-tested as load-bearing.
+
 `CreateCommandSignature` and `ExecuteIndirect` now replay indirect
 draws and dispatches. Signatures are bounded to a single argument
 descriptor of type DRAW, DRAW_INDEXED or DISPATCH with validated byte

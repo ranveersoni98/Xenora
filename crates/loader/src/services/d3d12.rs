@@ -1446,7 +1446,80 @@ impl D3d12 {
                     _ => Err(E_INVALIDARG),
                 }
             }
-            "CopyDescriptors" | "CopyDescriptorsSimple" => Ok(S_OK),
+            "CopyDescriptorsSimple" => {
+                // (numDescriptors, destStart, srcStart, heapType) — copies
+                // a single contiguous range of descriptor entries between
+                // heaps of the matching type, replacing the silent no-op.
+                let num = arg(args, memory, 1)? as u32;
+                let dest = arg(args, memory, 2)?;
+                let src = arg(args, memory, 3)?;
+                let heap_type = arg(args, memory, 4)? as u32;
+                self.copy_descriptor_range(memory, num, dest, src, heap_type)
+            }
+            "CopyDescriptors" => {
+                // (numDestRanges, destStarts*, destSizes*, numSrcRanges,
+                // srcStarts*, srcSizes*, heapType) — bounded to parallel
+                // range lists walked in lockstep, exactly as the hardware
+                // contract documents: each destination range receives from
+                // the next source entries in order.
+                let num_dest = arg(args, memory, 1)? as u32;
+                let dest_starts = arg(args, memory, 2)?;
+                let dest_sizes = arg(args, memory, 3)?;
+                let num_src = arg(args, memory, 4)? as u32;
+                let src_starts = arg(args, memory, 5)?;
+                let src_sizes = arg(args, memory, 6)?;
+                let heap_type = arg(args, memory, 7)? as u32;
+                if num_dest == 0 || num_src == 0 || num_dest > 16 || num_src > 16 {
+                    return Err(E_INVALIDARG);
+                }
+                let mut result = Ok(S_OK);
+                let mut src_range = 0u32;
+                let mut src_offset = 0u32;
+                'outer: for range in 0..num_dest {
+                    let start = memory
+                        .read_u64(dest_starts + u64::from(range) * 8)
+                        .map_err(|_| E_POINTER)?;
+                    let mut count = memory
+                        .read_u32(dest_sizes + u64::from(range) * 4)
+                        .map_err(|_| E_POINTER)?;
+                    let mut index = 0u32;
+                    while count > 0 {
+                        if src_range >= num_src {
+                            result = Err(E_INVALIDARG);
+                            break 'outer;
+                        }
+                        let src_start = memory
+                            .read_u64(src_starts + u64::from(src_range) * 8)
+                            .map_err(|_| E_POINTER)?;
+                        let src_count = memory
+                            .read_u32(src_sizes + u64::from(src_range) * 4)
+                            .map_err(|_| E_POINTER)?;
+                        let available = src_count.saturating_sub(src_offset);
+                        if available == 0 {
+                            src_range += 1;
+                            src_offset = 0;
+                            continue;
+                        }
+                        let step = available.min(count);
+                        let src_handle = src_start + u64::from(src_offset) * 32;
+                        let dest_handle = start + u64::from(index) * 32;
+                        result = self.copy_descriptor_range(
+                            memory,
+                            step,
+                            dest_handle,
+                            src_handle,
+                            heap_type,
+                        );
+                        if result.is_err() {
+                            break 'outer;
+                        }
+                        src_offset += step;
+                        index += step;
+                        count -= step;
+                    }
+                }
+                result
+            }
             "GetCopyableFootprints" => {
                 // (desc, first, count, base, layouts*, rows*, rowSize*, total*)
                 let desc = arg(args, memory, 1)?;
@@ -3843,6 +3916,76 @@ impl D3d12 {
             }
             _ => Ok(S_OK),
         }
+    }
+
+    /// Copy `num` contiguous descriptor entries of the given heap type
+    /// from the source handle range into the destination handle range.
+    /// Handles encode the heap object in the high bits and the byte
+    /// offset (index times the 32-byte increment) in the low 16 bits.
+    /// Source slots that carry no view clear the destination, matching
+    /// the raw-copy semantics Microsoft Learn documents.
+    fn copy_descriptor_range(
+        &mut self,
+        memory: &mut GuestMemory,
+        num: u32,
+        dest: u64,
+        src: u64,
+        heap_type: u32,
+    ) -> Result<u64, u64> {
+        let _ = memory;
+        if num == 0 {
+            return Ok(S_OK);
+        }
+        let dest_heap_address = dest & !0xffff;
+        let src_heap_address = src & !0xffff;
+        let dest_index = ((dest & 0xffff) / 32) as u32;
+        let src_index = ((src & 0xffff) / 32) as u32;
+        // Validate both heaps exist, share the type being copied and
+        // admit the full ranges before mutating anything.
+        let (dest_count, src_count) = {
+            let dest_heap = self.kind(dest_heap_address, |kind| match kind {
+                Kind::Heap(h) if h.heap_type == heap_type => Some(h),
+                _ => None,
+            })?;
+            let src_heap = self.kind(src_heap_address, |kind| match kind {
+                Kind::Heap(h) if h.heap_type == heap_type => Some(h),
+                _ => None,
+            })?;
+            (dest_heap.count, src_heap.count)
+        };
+        if dest_index + num > dest_count || src_index + num > src_count {
+            return Err(E_INVALIDARG);
+        }
+        // Collect the source views first so overlapping copies within
+        // one heap observe pre-copy contents, as raw semantics require.
+        let views: Vec<Option<View>> = {
+            let src_heap = self.kind(src_heap_address, |kind| match kind {
+                Kind::Heap(h) => Some(h),
+                _ => None,
+            })?;
+            (0..num)
+                .map(|offset| src_heap.entries.get(&(src_index + offset)).cloned())
+                .collect()
+        };
+        let dest_heap = match self
+            .live_mut(dest_heap_address)
+            .map(|object| &mut object.kind)
+        {
+            Some(Kind::Heap(heap)) => heap,
+            _ => return Err(E_INVALIDARG),
+        };
+        for (offset, view) in views.into_iter().enumerate() {
+            let slot = dest_index + offset as u32;
+            match view {
+                Some(view) => {
+                    dest_heap.entries.insert(slot, view);
+                }
+                None => {
+                    dest_heap.entries.remove(&slot);
+                }
+            }
+        }
+        Ok(S_OK)
     }
 
     fn heap_invoke(

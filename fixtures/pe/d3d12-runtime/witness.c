@@ -1338,6 +1338,13 @@ int entry(void) {
     Obj *rtv_heap11 = 0;
     OK(CALL(dev, 14, &rtvh11, &iid_heap, &rtv_heap11));
     CHECK(rtv_heap11 != 0);
+    // A second RTV heap receives copies through CopyDescriptorsSimple;
+    // the clears below run through the copied handles, so a broken copy
+    // path breaks the pixel-exact verification.
+    Obj *rtv_heap_copy = 0;
+    OK(CALL(dev, 14, &rtvh11, &iid_heap, &rtv_heap_copy));
+    CHECK(rtv_heap_copy != 0);
+    u64 copy_base = CALL(rtv_heap_copy, 9, 0ULL);
     u64 rtv_base = CALL(rtv_heap11, 9, 0ULL);
     u64 rtv_stride = CALL(dev, 15, 2ULL); // GetDescriptorHandleIncrementSize RTV
     CHECK(rtv_stride != 0);
@@ -1350,12 +1357,15 @@ int entry(void) {
         OK(CALL(chain, 9, (u64)frame, &iid_resource, &bb)); // GetBuffer
         CHECK(bb != 0);
         CALL(dev, 20, (u64)bb, 0ULL, rtv_base + frame * rtv_stride); // CreateRenderTargetView
+        // Copy the descriptor into the second heap; the copy, not the
+        // original, drives the render-target binding below.
+        OK(CALL(dev, 24, 1ULL, copy_base + frame * rtv_stride, rtv_base + frame * rtv_stride, 2ULL)); // CopyDescriptorsSimple
         Obj *palloc = 0, *plist = 0;
         OK(CALL(dev, 9, 0ULL, &iid_allocator, &palloc));
         OK(CALL(dev, 12, 0ULL, 0ULL, palloc, 0ULL, &iid_list, &plist));
         struct Barrier to_rt = {0, 0, bb, 0, 0, 0x4, 0}; // COMMON -> RENDER_TARGET
         CALL(plist, 26, 1ULL, &to_rt);
-        u64 rtvs[1] = {rtv_base + frame * rtv_stride};
+        u64 rtvs[1] = {copy_base + frame * rtv_stride};
         CALL(plist, 46, 1ULL, rtvs, 0ULL, 0ULL); // OMSetRenderTargets
         float rgba[4] = {frame_colors[frame][0], frame_colors[frame][1], frame_colors[frame][2], frame_colors[frame][3]};
         CALL(plist, 48, rtvs[0], rgba, 0ULL, 0ULL); // ClearRenderTargetView

@@ -202,6 +202,15 @@ the non-reentrant DXGI service mutex self-deadlocked when the GetBuffer
 dispatch re-acquired it through the bridge — the classification now
 drops the guard before dispatching.
 
+`CopyDescriptorsSimple` and a bounded `CopyDescriptors` now perform
+real descriptor copies between same-type heaps — replacing what was a
+silent no-op returning success. Ranges validate heap types and bounds,
+overlapping copies within one heap observe pre-copy contents, and empty
+source slots clear the destination, matching the raw-copy semantics
+Microsoft Learn documents. The witness proves the path load-bearing:
+every render-target clear flows through a copied descriptor, and
+neutering the copy flips the witness to failure on both engines.
+
 `Present` now validates the documented state machine for d3d12 chains:
 the current back buffer must have transitioned back to the present
 state, cross-checked against the live resource object the d3d12 service

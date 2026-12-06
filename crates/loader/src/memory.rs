@@ -6542,6 +6542,18 @@ mod phoenix_shared_physical_tests {
         assert!(m.read_u64(alias + 3 * PAGE).is_err());
         assert!(m.cxiv_free_pages(1, 0x100100).is_err());
         assert!(!m.wave49_release_gpu_va(alias));
+
+        // PHOENIX_STREAM_BATCH_V1: unaligned bulk writes crossing a 64 KiB
+        // physical-page boundary are visible through every live alias.
+        let mut block = [0u8; 32];
+        for (i, byte) in block.iter_mut().enumerate() { *byte = (i+1) as u8; }
+        m.write_bytes(alias + PAGE - 16, &block).unwrap();
+        let mut observed = [0u8;32];
+        m.read_bytes(base + PAGE - 16, &mut observed).unwrap();
+        assert_eq!(observed, block);
+        let mut tail = [0u8;16];
+        m.read_bytes(alias + 3 * PAGE - 16, &mut tail).unwrap();
+        assert_eq!(&tail[..], &block[..16]);
     }
 
     #[test]

@@ -884,6 +884,16 @@ fn present_frame(
     } else {
         DxgiPresentUpdate::Full
     };
+    // D3D12 chains validate the documented present state machine: the
+    // current back buffer must have transitioned back to PRESENT before
+    // presentation, exactly as Microsoft Learn specifies.
+    if chain.device12.is_some() {
+        let buffer = chain.buffers[chain.index];
+        let object_state = crate::services::d3d12::backbuffer_live_state(state, buffer);
+        if object_state != Some(0) {
+            return DXGI_ERROR_INVALID_CALL;
+        }
+    }
     let result = state.graphics.lock().unwrap().dxgi_present_with_rotation(
         chain.queue,
         chain.buffers[chain.index],
@@ -1022,6 +1032,17 @@ fn resize_buffers(
         .surfaces
         .iter()
         .any(|&address| d.live(address).is_some())
+    {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    // Microsoft Learn requires every ID3D12Resource handed out through
+    // GetBuffer to be released before a D3D12 swapchain resizes; a live
+    // alias means an outstanding reference.
+    if old.device12.is_some()
+        && old
+            .buffers
+            .iter()
+            .any(|&buffer| crate::services::d3d12::backbuffer_live_state(state, buffer).is_some())
     {
         return DXGI_ERROR_INVALID_CALL;
     }

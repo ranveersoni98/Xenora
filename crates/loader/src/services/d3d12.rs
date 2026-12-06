@@ -3989,6 +3989,27 @@ pub(crate) fn back_buffer_resource(
     Ok(object)
 }
 
+/// Report the live barrier state of a swapchain back-buffer resource
+/// object, keyed by its graphics buffer handle, for cross-service DXGI
+/// present and resize validation. `None` means no live object aliases
+/// the buffer (either never handed out or fully released).
+pub(crate) fn backbuffer_live_state(
+    state: &ServicesState,
+    buffer: crate::graphics::GraphicsHandle,
+) -> Option<u32> {
+    let d = state.d3d12.lock().expect("D3D12 state");
+    let object = *d.backbuffer_aliases.get(&buffer.to_u64())?;
+    if d.live(object).is_none() {
+        return None;
+    }
+    d.kind(object, |kind| match kind {
+        Kind::Resource(r) => Some(r),
+        _ => None,
+    })
+    .ok()
+    .map(|resource: &Resource| resource.state)
+}
+
 /// Resolve a live D3D12 command queue object to its graphics queue handle
 /// and the owning device object, for cross-service DXGI swapchain creation.
 pub(crate) fn resolve_queue_graphics(

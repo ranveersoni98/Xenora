@@ -1364,6 +1364,27 @@ int entry(void) {
         OK(CALL(chain, 8, 0ULL, 0ULL)); // Present
     }
 
+    // ---- Negative: ResizeBuffers while GetBuffer references are still
+    // live must fail with DXGI_ERROR_INVALID_CALL, exactly as Microsoft
+    // Learn requires; the references above were never released. ----
+    CHECK(CALL(chain, 13, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL) != 0);
+
+    // ---- Negative: presenting a back buffer that never transitioned
+    // back to PRESENT must fail. Buffer zero is moved to RENDER_TARGET
+    // and presented without the return transition. ----
+    Obj *bbn = 0;
+    OK(CALL(chain, 9, 0ULL, &iid_resource, &bbn));
+    CHECK(bbn != 0);
+    Obj *nalloc = 0, *nlist = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &nalloc));
+    OK(CALL(dev, 12, 0ULL, 0ULL, nalloc, 0ULL, &iid_list, &nlist));
+    struct Barrier to_rt_neg = {0, 0, bbn, 0, 0, 0x4, 0}; // COMMON -> RENDER_TARGET
+    CALL(nlist, 26, 1ULL, &to_rt_neg);
+    OK(CALL(nlist, 9, 0ULL)); // Close
+    Obj *nlists[1] = {nlist};
+    OK(CALL(queue, 10, 1ULL, nlists)); // ExecuteCommandLists
+    CHECK(CALL(chain, 8, 0ULL, 0ULL) != 0); // Present must fail in RENDER_TARGET
+
     // ---- Negative: a sampling draw whose texture never left COPY_DEST
     // must fail ExecuteCommandLists — the PIXEL_SHADER_RESOURCE barrier
     // validation is load-bearing, not advisory. ----

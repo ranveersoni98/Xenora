@@ -202,6 +202,17 @@ the non-reentrant DXGI service mutex self-deadlocked when the GetBuffer
 dispatch re-acquired it through the bridge — the classification now
 drops the guard before dispatching.
 
+`Present` now validates the documented state machine for d3d12 chains:
+the current back buffer must have transitioned back to the present
+state, cross-checked against the live resource object the d3d12 service
+tracks. `IDXGISwapChain3::GetCurrentBackBufferIndex` reports the
+rotating flip index, and `ResizeBuffers` rejects the call while any
+`GetBuffer` reference is still live — the witness proves both negatives
+mutation-tested: neutering the present validation flips the witness to
+failure, confirming the check is load-bearing rather than vacuous. The
+resize rejection is enforced jointly with the graphics engine's surface
+alias lifetime rules.
+
 ## Honest gaps (not implemented in this slice)
 
 - Graphics is a bounded slice: one render target, depth is D32-float
@@ -212,8 +223,9 @@ drops the guard before dispatching.
   linear filtering and wrap/clamp addressing, and `CopyTextureRegion`
   admits only full-resource copies. Swapchain presentation is
   bounded to flip-model RGBA8/BGRA8 swapchains on d3d12 direct queues
-  with clear/draw content: copies into back buffers are rejected, and
-  `IDXGISwapChain3` composition, resize and fullscreen transitions
-  remain follow-up work.
+  with clear/draw content: copies into back buffers are rejected, the
+  present-state and outstanding-reference validations run, and
+  `IDXGISwapChain3` composition, positive-path resize and fullscreen
+  transitions remain follow-up work.
 - Static samplers are accepted but not yet bound.
 These gaps are tracked in issue #2963 and define the follow-up slices.

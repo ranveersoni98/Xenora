@@ -16,26 +16,28 @@ HERE = Path(__file__).resolve().parent
 MASK = 0xffffffff
 
 OP = {
-    "mad": 50, "mov": 54, "ret": 62,
-    "dcl_constant_buffer": 89, "dcl_input": 95, "dcl_input_ps": 98,
+    "mad": 50, "mov": 54, "ret": 62, "sample": 69,
+    "dcl_resource": 88, "dcl_constant_buffer": 89, "dcl_sampler": 90,
+    "dcl_input": 95, "dcl_input_ps": 98, "dcl_temps": 104,
     "dcl_output": 101, "dcl_output_siv": 103, "dcl_global_flags": 106,
 }
-KIND = {"r": 0, "v": 1, "o": 2, "cb": 8}
+KIND = {"r": 0, "v": 1, "o": 2, "s": 6, "t": 7, "cb": 8}
 
 
 def words(*values):
     return struct.pack("<" + "I" * len(values), *values)
 
 
-def operand(kind, *indexes, mask=None, swizzle="xyzw"):
+def operand(kind, *indexes, mask=None, swizzle="xyzw", none=False):
     token = (KIND[kind] << 12) | (len(indexes) << 20)
-    token |= 2  # four components
-    if mask is not None:
-        token |= sum(1 << (4 + "xyzw".index(c)) for c in mask)
-    else:
-        token |= 4 | sum(
-            "xyzw".index(c) << (4 + 2 * i) for i, c in enumerate(swizzle)
-        )
+    if not none:
+        token |= 2  # four components
+        if mask is not None:
+            token |= sum(1 << (4 + "xyzw".index(c)) for c in mask)
+        else:
+            token |= 4 | sum(
+                "xyzw".index(c) << (4 + 2 * i) for i, c in enumerate(swizzle)
+            )
     return [token, *indexes]
 
 
@@ -72,6 +74,23 @@ def pixel_program():
         inst("dcl_input_ps", operand("v", 0, mask="xyzw"), control=2 << 11),
         inst("dcl_output", operand("o", 0, mask="xyzw")),
         inst("mov", operand("o", 0, mask="xyzw"), operand("v", 0)),
+        inst("ret"),
+    ]
+
+
+def pixel_textured_program():
+    # Sample t0 with sampler s0 at the interpolated varying; the COLOR
+    # semantic carries uv coordinates in xy for this fixture.
+    return [
+        inst("dcl_global_flags"),
+        inst("dcl_resource", operand("t", 0, mask="xyzw"), [0x5555], control=3 << 11),
+        inst("dcl_sampler", operand("s", 0, none=True)),
+        inst("dcl_input_ps", operand("v", 0, mask="xyzw"), control=2 << 11),
+        inst("dcl_output", operand("o", 0, mask="xyzw")),
+        inst("dcl_temps", [1]),
+        inst("sample", operand("r", 0, mask="xyzw"), operand("v", 0),
+             operand("t", 0), operand("s", 0, none=True)),
+        inst("mov", operand("o", 0, mask="xyzw"), operand("r", 0)),
         inst("ret"),
     ]
 
@@ -215,6 +234,43 @@ def pixel_dxbc():
     ])
 
 
+def pixel_textured_dxbc():
+    ps = pixel_textured_program()
+    color_in = ("COLOR", 0, 0, 3, 0, 15, 15)
+    pixel_out = ("SV_Target", 0, 64, 3, 0, 15, 0)
+    resources = [("Texture0", 2, 5, 4, 0, 0, 1, 0), ("Sampler0", 3, 0, 0, 0, 0, 1, 0)]
+    return container([
+        ("RDEF", reflection(0xffff0500, [], resources)),
+        ("ISGN", signature([color_in])),
+        ("OSGN", signature([pixel_out])),
+        ("SHEX", shader(0, ps)),
+        ("STAT", statistics(ps, 1)),
+    ])
+
+
+def textured_rts0_payload() -> bytes:
+    # Version 1, three parameters: eight 32-bit constants at b0, a descriptor
+    # table with one SRV range (t0) and a descriptor table with one sampler
+    # range (s0). Range payloads are 20 bytes after the 8-byte table header.
+    out = bytearray()
+    out += struct.pack("<6I", 1, 3, 24, 0, 0, 0)
+    payload = 24 + 12 * 3
+    bodies = bytearray()
+    entries = [(1, 0, payload)]
+    bodies += struct.pack("<3I", 0, 0, 8)
+    for range_kind, register in ((0, 0), (3, 0)):
+        table_start = payload + len(bodies)
+        range_start = table_start + 8
+        entries.append((0, 0, table_start))
+        bodies += struct.pack("<2I", 1, range_start)
+        bodies += struct.pack("<5I", range_kind, 1, register, 0, 0)
+    for kind, visibility, start in entries:
+        out += struct.pack("<3I", kind, visibility, start)
+    end = payload + len(bodies)
+    struct.pack_into("<I", out, 16, end)
+    return bytes(out + bodies)
+
+
 def graphics_rts0_payload() -> bytes:
     # Version 1, one parameter: eight 32-bit constants at b0, all-stage
     # visibility. Same blob layout as the compute payload.
@@ -285,6 +341,10 @@ def build() -> str:
         + c_array("pixel_dxbc", pixel_dxbc())
         + "\n"
         + c_array("graphics_rts0_blob", graphics_rts0_payload())
+        + "\n"
+        + c_array("pixel_textured_dxbc", pixel_textured_dxbc())
+        + "\n"
+        + c_array("textured_rts0_blob", textured_rts0_payload())
         + "\n"
     )
 

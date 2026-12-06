@@ -440,6 +440,10 @@ enum Command {
         index: u32,
         handle: u64,
     },
+    SetGraphicsTable {
+        index: u32,
+        handle: u64,
+    },
     SetDirect {
         kind: u32,
         index: u32,
@@ -511,6 +515,9 @@ struct DescHeap {
 struct View {
     resource: u64,
     kind: u32,
+    /// Sampler entries carry (filter, address_u, address_v) instead of a
+    /// resource reference.
+    sampler_modes: Option<(u32, u32, u32)>,
 }
 
 struct Pso {
@@ -1258,7 +1265,14 @@ impl D3d12 {
                 let index = ((dest & 0xffff) / 32) as u32;
                 match self.live_mut(heap_address).map(|object| &mut object.kind) {
                     Some(Kind::Heap(heap)) if heap.heap_type == HEAP_RTV && index < heap.count => {
-                        heap.entries.insert(index, View { resource, kind: 3 });
+                        heap.entries.insert(
+                            index,
+                            View {
+                                resource,
+                                kind: 3,
+                                sampler_modes: None,
+                            },
+                        );
                         Ok(S_OK)
                     }
                     _ => Err(E_INVALIDARG),
@@ -1282,13 +1296,57 @@ impl D3d12 {
                 let index = ((dest & 0xffff) / 32) as u32;
                 match self.live_mut(heap_address).map(|object| &mut object.kind) {
                     Some(Kind::Heap(heap)) if heap.heap_type == HEAP_DSV && index < heap.count => {
-                        heap.entries.insert(index, View { resource, kind: 4 });
+                        heap.entries.insert(
+                            index,
+                            View {
+                                resource,
+                                kind: 4,
+                                sampler_modes: None,
+                            },
+                        );
                         Ok(S_OK)
                     }
                     _ => Err(E_INVALIDARG),
                 }
             }
-            "CreateSampler" | "CopyDescriptors" | "CopyDescriptorsSimple" => Ok(S_OK),
+            "CreateSampler" => {
+                // (desc, destHandle) — void method. D3D12_SAMPLER_DESC:
+                // filter u32 @0, addressU @4, addressV @8. This slice admits
+                // point/linear filtering and wrap/clamp addressing.
+                let desc = arg(args, memory, 1)?;
+                let dest = arg(args, memory, 2)?;
+                if desc == 0 {
+                    return Err(E_POINTER);
+                }
+                let filter = memory.read_u32(desc).map_err(|_| E_POINTER)?;
+                let address_u = memory.read_u32(desc + 4).map_err(|_| E_POINTER)?;
+                let address_v = memory.read_u32(desc + 8).map_err(|_| E_POINTER)?;
+                if !matches!(filter, 0 | 0x15)
+                    || !matches!(address_u, 1 | 3)
+                    || !matches!(address_v, 1 | 3)
+                {
+                    return Err(E_NOTIMPL);
+                }
+                let heap_address = dest & !0xffff;
+                let index = ((dest & 0xffff) / 32) as u32;
+                match self.live_mut(heap_address).map(|object| &mut object.kind) {
+                    Some(Kind::Heap(heap))
+                        if heap.heap_type == HEAP_SAMPLER && index < heap.count =>
+                    {
+                        heap.entries.insert(
+                            index,
+                            View {
+                                resource: 0,
+                                kind: 5,
+                                sampler_modes: Some((filter, address_u, address_v)),
+                            },
+                        );
+                        Ok(S_OK)
+                    }
+                    _ => Err(E_INVALIDARG),
+                }
+            }
+            "CopyDescriptors" | "CopyDescriptorsSimple" => Ok(S_OK),
             "GetCopyableFootprints" => {
                 // (desc, first, count, base, layouts*, rows*, rowSize*, total*)
                 let desc = arg(args, memory, 1)?;
@@ -1401,7 +1459,14 @@ impl D3d12 {
         let _ = desc;
         match self.live_mut(heap_address).map(|object| &mut object.kind) {
             Some(Kind::Heap(heap)) if heap.heap_type == HEAP_CBV_SRV_UAV && index < heap.count => {
-                heap.entries.insert(index, View { resource, kind });
+                heap.entries.insert(
+                    index,
+                    View {
+                        resource,
+                        kind,
+                        sampler_modes: None,
+                    },
+                );
                 Ok(())
             }
             _ => Err(E_INVALIDARG),
@@ -1915,6 +1980,7 @@ impl D3d12 {
         let mut depth_target: u64 = 0;
         let mut index_buffer: Option<(u64, u32, u32)> = None;
         let mut scissor: Option<[i32; 4]> = None;
+        let mut graphics_tables: BTreeMap<u32, u64> = BTreeMap::new();
         for command in commands {
             match command {
                 Command::Barrier(transitions) => {
@@ -2047,6 +2113,9 @@ impl D3d12 {
                     index_buffer = Some((gpuva, size, format));
                 }
                 Command::ScissorRects(rect) => scissor = Some(rect),
+                Command::SetGraphicsTable { index, handle } => {
+                    graphics_tables.insert(index, handle);
+                }
                 Command::DrawIndexed {
                     indices,
                     start_index,
@@ -2066,6 +2135,7 @@ impl D3d12 {
                         index_buffer.ok_or(E_FAIL)?,
                         scissor,
                         native,
+                        &graphics_tables,
                     )?;
                 }
                 Command::Draw { vertices, start } => {
@@ -2082,6 +2152,7 @@ impl D3d12 {
                         None,
                         scissor,
                         native,
+                        &graphics_tables,
                     )?;
                 }
                 Command::CopyTexture {
@@ -2169,6 +2240,7 @@ impl D3d12 {
         index_buffer: (u64, u32, u32),
         scissor: Option<[i32; 4]>,
         native: bool,
+        graphics_tables: &BTreeMap<u32, u64>,
     ) -> Result<(), u64> {
         let (gpuva, size, format) = index_buffer;
         let width = match format {
@@ -2224,6 +2296,7 @@ impl D3d12 {
             Some(map),
             scissor,
             native,
+            graphics_tables,
         )
     }
 
@@ -2265,6 +2338,7 @@ impl D3d12 {
         index_map: Option<Vec<u32>>,
         scissor: Option<[i32; 4]>,
         native: bool,
+        graphics_tables: &BTreeMap<u32, u64>,
     ) -> Result<(), u64> {
         use xenora_dxbc::interp::{
             AlphaBlend, BlendState, Compare, CullMode, DepthAttachment, DepthFormat, RasterInputs,
@@ -2322,6 +2396,69 @@ impl D3d12 {
                 _ => None,
             })?
             .clone();
+        // Descriptor tables bind the pixel-shader texture and its sampler.
+        // Each range resolves against the self-describing heap handle; one
+        // texture and one sampler are the bounded shape of this slice.
+        let mut texture_input: Option<xenora_dxbc::interp::Texture> = None;
+        let mut sampler_state: Option<(u32, u32, u32)> = None;
+        for (index, parameter) in signature.parameters.iter().enumerate() {
+            let Binding::Table(ranges) = &parameter.binding else {
+                continue;
+            };
+            let handle = graphics_tables
+                .get(&(index as u32))
+                .copied()
+                .ok_or(E_FAIL)?;
+            for range in ranges {
+                let heap_address = handle & !0xffff;
+                let base_index = ((handle & 0xffff) / 32) as u32;
+                let entries: Vec<View> = {
+                    let heap = self.kind(heap_address, |k| match k {
+                        Kind::Heap(h) => Some(h),
+                        _ => None,
+                    })?;
+                    (0..range.count)
+                        .filter_map(|n| heap.entries.get(&(base_index + n)).cloned())
+                        .collect()
+                };
+                if entries.len() != range.count as usize {
+                    return Err(E_FAIL);
+                }
+                for view in entries {
+                    if let Some(modes) = view.sampler_modes {
+                        if sampler_state.is_some() {
+                            return Err(E_NOTIMPL);
+                        }
+                        sampler_state = Some(modes);
+                        continue;
+                    }
+                    let r = self.kind(view.resource, |k| match k {
+                        Kind::Resource(r) => Some(r),
+                        _ => None,
+                    })?;
+                    if view.kind != 0 || r.dimension_buffer {
+                        return Err(E_NOTIMPL);
+                    }
+                    // Pixel-shader textures must hold the SRV state bit.
+                    if r.state & STATE_PIXEL_SRV == 0 {
+                        return Err(E_FAIL);
+                    }
+                    if r.format != 28
+                        || r.bytes.len() != (r.width * u64::from(r.height) * 4) as usize
+                    {
+                        return Err(E_NOTIMPL); // RGBA8 textures only
+                    }
+                    if texture_input.is_some() {
+                        return Err(E_NOTIMPL);
+                    }
+                    texture_input = Some(xenora_dxbc::interp::Texture {
+                        width: r.width as usize,
+                        height: r.height as usize,
+                        rgba8: r.bytes.clone(),
+                    });
+                }
+            }
+        }
         if render_targets.len() != num_rts as usize {
             return Err(E_INVALIDARG);
         }
@@ -2502,7 +2639,7 @@ impl D3d12 {
                 format: DepthFormat::D32Float,
                 words: &depth_words_ref,
             }),
-            texture: None,
+            texture: texture_input.as_ref(),
         };
         let cull = match cull_mode {
             1 => CullMode::None,
@@ -2537,10 +2674,23 @@ impl D3d12 {
                     AlphaBlend::OneZero
                 },
             },
-            sampler: SamplerState {
-                filter: xenora_dxbc::interp::Filter::Point,
-                address_u: xenora_dxbc::interp::AddressMode::Clamp,
-                address_v: xenora_dxbc::interp::AddressMode::Clamp,
+            sampler: {
+                let (filter, address_u, address_v) = sampler_state.unwrap_or((0, 3, 3));
+                let filter = match filter {
+                    0 => xenora_dxbc::interp::Filter::Point,
+                    0x15 => xenora_dxbc::interp::Filter::Linear,
+                    _ => return Err(E_NOTIMPL),
+                };
+                let address = |mode: u32| match mode {
+                    1 => Ok(xenora_dxbc::interp::AddressMode::Wrap),
+                    3 => Ok(xenora_dxbc::interp::AddressMode::Clamp),
+                    _ => Err(E_NOTIMPL),
+                };
+                SamplerState {
+                    filter,
+                    address_u: address(address_u)?,
+                    address_v: address(address_v)?,
+                }
             },
         };
         let vs = container.shader().map_err(|_| E_FAIL)?;
@@ -3060,6 +3210,10 @@ impl D3d12 {
                 index: arg(args, memory, 1)? as u32,
                 handle: arg(args, memory, 2)?,
             }),
+            "SetGraphicsRootDescriptorTable" => push!(Command::SetGraphicsTable {
+                index: arg(args, memory, 1)? as u32,
+                handle: arg(args, memory, 2)?,
+            }),
             "SetComputeRootConstantBufferView" => push!(Command::SetDirect {
                 kind: 1,
                 index: arg(args, memory, 1)? as u32,
@@ -3334,7 +3488,6 @@ impl D3d12 {
             }
             "SetDescriptorHeaps"
             | "SetGraphicsRoot32BitConstant"
-            | "SetGraphicsRootDescriptorTable"
             | "SetGraphicsRootConstantBufferView"
             | "SetGraphicsRootShaderResourceView"
             | "SetGraphicsRootUnorderedAccessView"

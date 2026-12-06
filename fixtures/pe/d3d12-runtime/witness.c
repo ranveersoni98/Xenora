@@ -795,6 +795,170 @@ int entry(void) {
     CHECK(clip6[0] == 0x00 && clip6[1] == 0x00 && clip6[2] == 0x00); // clipped
     CALL(texreadback, 9, 0ULL, 0ULL);
 
+
+    // ---- Frame seven: pixel-shader texture sampling. A 2x2 RGBA8 texture
+    // (red/green top row, blue/white bottom) uploads through a buffer copy,
+    // binds through SRV and sampler descriptor tables, and a full-screen
+    // triangle carrying uv in the COLOR varying samples it point-filtered.
+    // Quadrant pixels must match the exact texels. ----
+    struct ResourceDesc tin;
+    memset(&tin, 0, sizeof(tin));
+    tin.dimension = 2;
+    tin.width = 2;
+    tin.height = 2;
+    tin.depth = 1;
+    tin.mips = 1;
+    tin.format = 28;
+    tin.sample_count = 1;
+    Obj *tex2x2 = 0;
+    OK(CALL(dev, 27, &default_heap, 0ULL, &tin, 0ULL, 0ULL, &iid_resource, &tex2x2));
+    CHECK(tex2x2 != 0);
+    struct ResourceDesc texup_desc = buf;
+    texup_desc.width = 512;
+    Obj *texup = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &texup_desc, 0x40ULL, 0ULL, &iid_resource, &texup));
+    CHECK(texup != 0);
+    u8 *texels = 0;
+    OK(CALL(texup, 8, 0ULL, 0ULL, &texels));
+    CHECK(texels != 0);
+    u8 texquad[4][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
+    for (u32 i = 0; i < 4; ++i) texels[i] = texquad[0][i];       // row 0 left: red
+    for (u32 i = 0; i < 4; ++i) texels[4 + i] = texquad[1][i];   // row 0 right: green
+    for (u32 i = 0; i < 4; ++i) texels[256 + i] = texquad[2][i]; // row 1 left: blue
+    for (u32 i = 0; i < 4; ++i) texels[260 + i] = texquad[3][i]; // row 1 right: white
+    CALL(texup, 9, 0ULL, 0ULL);
+
+    // SRV and sampler heaps, one descriptor each.
+    struct HeapDesc srvh = {0, 1, 0, 0};
+    Obj *srv_heap = 0;
+    OK(CALL(dev, 14, &srvh, &iid_heap, &srv_heap));
+    CHECK(srv_heap != 0);
+    u64 srv_cpu = CALL(srv_heap, 9, 0ULL);
+    CHECK(srv_cpu != 0);
+    struct HeapDesc smph = {1, 1, 0, 0};
+    Obj *smp_heap = 0;
+    OK(CALL(dev, 14, &smph, &iid_heap, &smp_heap));
+    CHECK(smp_heap != 0);
+    u64 smp_cpu = CALL(smp_heap, 9, 0ULL);
+    CHECK(smp_cpu != 0);
+    CALL(dev, 18, (u64)tex2x2, 0ULL, srv_cpu); // CreateShaderResourceView
+    u32 sampler_desc[13];
+    memset(sampler_desc, 0, sizeof(sampler_desc));
+    sampler_desc[0] = 0; // filter: point
+    sampler_desc[1] = 1; // addressU: wrap
+    sampler_desc[2] = 1; // addressV: wrap
+    CALL(dev, 22, sampler_desc, smp_cpu); // CreateSampler
+
+    // Textured root signature and pipeline state.
+    Obj *troot = 0;
+    OK(CALL(dev, 16, 0ULL, textured_rts0_blob, (u64)sizeof(textured_rts0_blob), &iid_root, &troot));
+    CHECK(troot != 0);
+    struct GraphicsPso tpso;
+    memset(&tpso, 0, sizeof(tpso));
+    tpso.root = troot;
+    tpso.vs = vertex_dxbc;
+    tpso.vs_len = sizeof(vertex_dxbc);
+    tpso.ps = pixel_textured_dxbc;
+    tpso.ps_len = sizeof(pixel_textured_dxbc);
+    tpso.input_elements = elements;
+    tpso.input_count = 2;
+    tpso.topology_type = 3;
+    tpso.num_rts = 1;
+    tpso.rtv_formats[0] = 28;
+    tpso.cull = 1;
+    tpso.rt[0].write_mask = 15;
+    tpso.sample_mask = 0xffffffffu;
+    tpso.sample_count = 1;
+    Obj *tpso_obj = 0;
+    OK(CALL(dev, 10, &tpso, &iid_pso, &tpso_obj));
+    CHECK(tpso_obj != 0);
+
+    // Full-screen triangle: NDC positions carry uv in the color xy such that
+    // u=(ndc_x+1)/2 and v=(ndc_y+1)/2 across the viewport.
+    struct ResourceDesc fsvb_desc = buf;
+    fsvb_desc.width = 96;
+    Obj *fsvb = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &fsvb_desc, 0x40ULL, 0ULL, &iid_resource, &fsvb));
+    CHECK(fsvb != 0);
+    float *vdata2 = 0;
+    OK(CALL(fsvb, 8, 0ULL, 0ULL, &vdata2));
+    CHECK(vdata2 != 0);
+    float fs_pos[3][4] = {
+        {-1.0f, -1.0f, 0.5f, 1.0f},
+        {3.0f, -1.0f, 0.5f, 1.0f},
+        {-1.0f, 3.0f, 0.5f, 1.0f},
+    };
+    float fs_uv[3][2] = {{0.0f, 0.0f}, {2.0f, 0.0f}, {0.0f, 2.0f}};
+    for (u32 v = 0; v < 3; ++v) {
+        for (u32 c = 0; c < 4; ++c) vdata2[v * 8 + c] = fs_pos[v][c];
+        vdata2[v * 8 + 4] = fs_uv[v][0];
+        vdata2[v * 8 + 5] = fs_uv[v][1];
+        vdata2[v * 8 + 6] = 0.0f;
+        vdata2[v * 8 + 7] = 0.0f;
+    }
+    CALL(fsvb, 9, 0ULL, 0ULL);
+
+    Obj *alloc8 = 0, *list8 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc8));
+    OK(CALL(dev, 12, 0ULL, 0ULL, alloc8, 0ULL, &iid_list, &list8));
+    CHECK(alloc8 != 0 && list8 != 0);
+    struct Barrier rt7 = {0, 0, rt, 0, 0x200, 0x4, 0};
+    struct Barrier tex_dest = {0, 0, tex2x2, 0, 0, 0x400, 0}; // COMMON -> COPY_DEST
+    struct Barrier tex_srv = {0, 0, tex2x2, 0, 0x400, 0x80, 0}; // COPY_DEST -> PIXEL_SRV
+    struct Barrier both[2] = {rt7, tex_dest};
+    CALL(list8, 26, 2ULL, both);
+    CALL(list8, 25, (u64)tpso_obj);
+    CALL(list8, 30, (u64)troot);
+    CALL(list8, 46, 1ULL, rts_arr, 0ULL, 0ULL);
+    CALL(list8, 21, 1ULL, vp);
+    CALL(list8, 48, rtv_cpu, clear, 0ULL, 0ULL);
+    // Upload copy: buffer footprint -> texture subresource.
+    struct TexCopyLoc updst;
+    memset(&updst, 0, sizeof(updst));
+    updst.res = tex2x2;
+    updst.type = 1;
+    struct TexCopyLoc upsrc = {texup, 2, 0, 0, 28, 2, 2, 1, 256};
+    CALL(list8, 16, &updst, 0ULL, 0ULL, 0ULL, &upsrc, 0ULL);
+    CALL(list8, 26, 1ULL, &tex_srv);
+    float identity[8] = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    CALL(list8, 36, 0ULL, 8ULL, identity, 0ULL);
+    CALL(list8, 32, 1ULL, srv_cpu); // SetGraphicsRootDescriptorTable: SRV
+    CALL(list8, 32, 2ULL, smp_cpu); // SetGraphicsRootDescriptorTable: sampler
+    u64 fsvbva = CALL(fsvb, 11, 0ULL);
+    CHECK(fsvbva != 0);
+    struct VbView fsvbview = {fsvbva, 96, 32};
+    CALL(list8, 44, 0ULL, 1ULL, &fsvbview);
+    CALL(list8, 20, 4ULL);
+    CALL(list8, 12, 3ULL, 1ULL, 0ULL, 0ULL);
+    struct Barrier rtcopy7 = {0, 0, rt, 0, 0x4, 0x200, 0};
+    CALL(list8, 26, 1ULL, &rtcopy7);
+    CALL(list8, 16, &dstloc, 0ULL, 0ULL, 0ULL, &srcloc, 0ULL);
+    OK(CALL(list8, 9, 0ULL));
+    Obj *lists8[1] = {list8};
+    OK(CALL(queue, 10, 1ULL, lists8));
+    OK(CALL(queue, 14, (u64)fence, 8ULL));
+    u64 event8 = CreateEventW(0, 0, 0, 0);
+    CHECK(event8 != 0);
+    OK(CALL(fence, 9, 8ULL, event8));
+    CHECK(WaitForSingleObject(event8, 5000) == 0);
+    CloseHandle(event8);
+
+    u8 *pixels7 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &pixels7));
+    CHECK(pixels7 != 0);
+    // v=0 sits at the bottom (ndc y=-1): screen-top rows sample high v.
+    // (16,16): u<0.5, v high -> texel (0,1) blue. (48,16): white.
+    // (16,48): u<0.5, v low -> texel (0,0) red.  (48,48): green.
+    u8 *q00 = pixels7 + 16 * 256 + 16 * 4;
+    CHECK(q00[0] == 0 && q00[1] == 0 && q00[2] == 255); // blue
+    u8 *q10 = pixels7 + 16 * 256 + 48 * 4;
+    CHECK(q10[0] == 255 && q10[1] == 255 && q10[2] == 255); // white
+    u8 *q01 = pixels7 + 48 * 256 + 16 * 4;
+    CHECK(q01[0] == 255 && q01[1] == 0 && q01[2] == 0); // red
+    u8 *q11 = pixels7 + 48 * 256 + 48 * 4;
+    CHECK(q11[0] == 0 && q11[1] == 255 && q11[2] == 0); // green
+    CALL(texreadback, 9, 0ULL, 0ULL);
+
     ExitProcess(66);
     return 66;
 }

@@ -111,6 +111,20 @@ texture dimension, extent and format exactly.
   rasterization to columns below 33, so the scale-1.0 triangle covers
   the center pixel while column 40 — inside the triangle but outside
   the scissor — stays clear.
+- A seventh frame proves pixel-shader texture sampling: a 2x2 RGBA8
+  texture (red/green top, blue/white bottom) uploads through a
+  buffer-to-texture `CopyTextureRegion` footprint copy, transitions
+  `COMMON -> COPY_DEST -> PIXEL_SHADER_RESOURCE`, and binds through two
+  descriptor tables — one SRV range in a CBV/SRV/UAV heap, one sampler
+  range in a sampler heap — set by `SetGraphicsRootDescriptorTable`.
+  `CreateSampler` decodes the descriptor (point/linear filtering,
+  wrap/clamp addressing; other modes refuse `E_NOTIMPL`) into sampler
+  heap entries, and the draw validates the `PIXEL_SHADER_RESOURCE`
+  barrier state before sampling. A full-screen triangle carrying uv in
+  the color varying samples the texture point-filtered; all four
+  quadrant pixels match exact texel colors on both CPU engines, and
+  the same draw executes on the native Metal GPU validated against the
+  CPU reference in the gpu-tests harness.
 - A fifth frame proves classic alpha blending: the blend-enabled
   pipeline state admits only the SRC_ALPHA/INV_SRC_ALPHA/ADD
   combination (others are rejected at creation time, negative-tested),

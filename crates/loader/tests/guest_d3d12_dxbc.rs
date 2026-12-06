@@ -69,3 +69,69 @@ fn d3d12_dxbc_dbt() {
         verify(Engine::Dbt, quantum);
     }
 }
+
+#[cfg(feature = "gpu-tests")]
+#[path = "../../cli/src/d3d11_metal_backend.rs"]
+mod d3d11_metal_backend;
+
+/// Native Metal execution: every dispatch and draw of the witness runs
+/// on the GPU through the shared service-agnostic handler, validated
+/// against the CPU reference inside the runtime before committing.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn d3d12_dxbc_native_metal() {
+    use xenora_loader::services::d3d12;
+    use xenora_metal::NativeCompute;
+    let gpu = Arc::new(NativeCompute::new().expect("native Metal device"));
+    eprintln!("D3D12 DXBC witness on {}", gpu.device_name());
+    for engine in [Engine::Interpreter, Engine::Dbt] {
+        for quantum in [1, 64] {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            d3d12::set_backend(&state, d3d11_metal_backend::handler(Arc::clone(&gpu)));
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .set_require_metal_without_backend();
+            verify_with_state(state, engine, quantum);
+        }
+    }
+}
+
+#[cfg(feature = "gpu-tests")]
+fn verify_with_state(state: Arc<ServicesState>, engine: Engine, quantum: usize) {
+    let mut imports = ImportRegistry::new();
+    register_standard_services(&mut imports, Arc::clone(&state));
+    let layout = StartupLayout {
+        image_base: 0x1_4000_0000,
+        stack_top: 0x2_0001_0000,
+        tls_base: 0x3_0000_0000,
+    };
+    let outcome = match engine {
+        Engine::Interpreter => run_synthetic_startup_interpreted_scheduled(
+            GUEST,
+            layout,
+            imports,
+            Arc::clone(&state),
+            8_000_000,
+            quantum,
+            |_| {},
+        ),
+        Engine::Dbt => run_synthetic_startup_scheduled(
+            GUEST,
+            layout,
+            imports,
+            Arc::clone(&state),
+            8_000_000,
+            quantum,
+            |_| {},
+        ),
+    }
+    .expect("start D3D12 guest");
+    assert_eq!(
+        outcome.execution.exit_reason,
+        ExitReason::ProcessExit(66),
+        "witness must reach its final verification (line-numbered exits otherwise)"
+    );
+    assert_eq!(state.exit_status(), Some(66));
+}

@@ -60,6 +60,19 @@ pub struct RasterState {
     pub blend: Option<BlendState>,
     pub write_mask: ColorWriteMask,
     pub sampler: SamplerDesc,
+    /// Stencil test and operations; requires the depth24/stencil8 format.
+    pub stencil: Option<TranslatedStencilConfig>,
+}
+
+/// Stencil comparison/operation state translated onto the native
+/// depth32/stencil8 attachment.
+#[derive(Clone, Copy, Debug)]
+pub struct TranslatedStencilConfig {
+    pub front: TranslatedStencilFace,
+    pub back: TranslatedStencilFace,
+    pub reference: u8,
+    pub read_mask: u8,
+    pub write_mask: u8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -148,16 +161,24 @@ pub fn render_bound_instanced(
         depth_fail: TranslatedStencilOperation::Keep,
         pass: TranslatedStencilOperation::Keep,
     };
-    let stencil = stencil_values
-        .as_deref()
-        .map(|values| TranslatedStencilAttachment {
+    let stencil = stencil_values.as_deref().map(|values| match state.stencil {
+        Some(config) => TranslatedStencilAttachment {
+            load: TranslatedLoad::Load(values),
+            front: config.front,
+            back: config.back,
+            reference: config.reference,
+            read_mask: config.read_mask,
+            write_mask: config.write_mask,
+        },
+        None => TranslatedStencilAttachment {
             load: TranslatedLoad::Load(values),
             front: keep,
             back: keep,
             reference: 0,
             read_mask: u8::MAX,
             write_mask: 0,
-        });
+        },
+    });
     let color = [TranslatedColorAttachment {
         load: TranslatedLoad::Load(inputs.color),
         blend: state.blend,

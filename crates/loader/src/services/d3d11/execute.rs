@@ -403,6 +403,7 @@ fn raster_state(d: &D3d11, b: &Bindings) -> Result<RasterState, u64> {
         depth_write,
         blend,
         sampler: sampler_state(d, b.ps.samplers[0])?,
+        stencil: None,
     })
 }
 

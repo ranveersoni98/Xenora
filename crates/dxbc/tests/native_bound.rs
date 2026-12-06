@@ -132,6 +132,7 @@ fn states() -> (RasterState, metal::RasterState) {
             blend: None,
             write_mask: ColorWriteMask::ALL,
             sampler: SamplerDesc::nearest_clamp(),
+            stencil: None,
         },
     )
 }

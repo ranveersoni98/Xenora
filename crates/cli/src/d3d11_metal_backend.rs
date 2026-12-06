@@ -4,7 +4,7 @@ use std::sync::Arc;
 use xenora_loader::ServicesState;
 use xenora_loader::services::d3d11::{
     self, AddressMode, AlphaBlend, Compare, CullMode, DepthFormat, Execution, ExecutionResult,
-    Filter, RasterResult,
+    Filter, RasterResult, StencilFace, StencilOp,
 };
 use xenora_metal::{
     BlendFactor, BlendOperation, BlendState, ColorWriteMask, DepthCompare, DxbcCullMode,
@@ -22,6 +22,28 @@ fn compare(value: Compare) -> DepthCompare {
         Compare::NotEqual => DepthCompare::NotEqual,
         Compare::GreaterEqual => DepthCompare::GreaterEqual,
         Compare::Always => DepthCompare::Always,
+    }
+}
+
+fn stencil_op(value: StencilOp) -> xenora_metal::TranslatedStencilOperation {
+    match value {
+        StencilOp::Keep => xenora_metal::TranslatedStencilOperation::Keep,
+        StencilOp::Zero => xenora_metal::TranslatedStencilOperation::Zero,
+        StencilOp::Replace => xenora_metal::TranslatedStencilOperation::Replace,
+        StencilOp::IncrementSaturate => xenora_metal::TranslatedStencilOperation::IncrementClamp,
+        StencilOp::DecrementSaturate => xenora_metal::TranslatedStencilOperation::DecrementClamp,
+        StencilOp::Invert => xenora_metal::TranslatedStencilOperation::Invert,
+        StencilOp::IncrementWrap => xenora_metal::TranslatedStencilOperation::IncrementWrap,
+        StencilOp::DecrementWrap => xenora_metal::TranslatedStencilOperation::DecrementWrap,
+    }
+}
+
+fn stencil_face(value: StencilFace) -> xenora_metal::TranslatedStencilFace {
+    xenora_metal::TranslatedStencilFace {
+        compare: compare(value.compare),
+        fail: stencil_op(value.fail),
+        depth_fail: stencil_op(value.depth_fail),
+        pass: stencil_op(value.pass),
     }
 }
 
@@ -129,6 +151,13 @@ pub fn handler(
                     alpha: mask & 8 != 0,
                 },
                 sampler,
+                stencil: state.stencil.map(|st| metal::TranslatedStencilConfig {
+                    front: stencil_face(st.front),
+                    back: stencil_face(st.back),
+                    reference: st.reference,
+                    read_mask: st.read_mask,
+                    write_mask: st.write_mask,
+                }),
             };
             metal::render_bound_instanced(&gpu, source, input, config, instances)
                 .map(|result| {

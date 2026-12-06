@@ -37,7 +37,7 @@ const MAX_PRIVATE_BYTES: usize = 4096;
 
 pub use xenora_dxbc::interp::{
     AddressMode, AlphaBlend, Compare, CullMode, DepthFormat, Filter, RasterInputs, RasterResult,
-    RasterState,
+    RasterState, StencilFace, StencilOp, StencilState,
 };
 
 pub enum Execution<'a> {

@@ -1120,6 +1120,174 @@ int entry(void) {
     CHECK(inst_c[0] == 0x00 && inst_c[1] == 0x00 && inst_c[2] == 0x00);
     CALL(texreadback, 9, 0ULL, 0ULL);
 
+    // ---- Frame ten: stencil test and operations on depth24/stencil8. A
+    // first pipeline writes reference 1 into the stencil byte wherever its
+    // bottom-left triangle covers (ndc x+y<0); a second pipeline testing
+    // EQUAL then passes only inside that region. The inside probe must show
+    // the second color and stencil byte 1 over quantized depth 0.5; the
+    // outside probe keeps the clear color and stencil byte 0. ----
+    struct ResourceDesc sdesc;
+    memset(&sdesc, 0, sizeof(sdesc));
+    sdesc.dimension = 2;
+    sdesc.width = 64;
+    sdesc.height = 64;
+    sdesc.depth = 1;
+    sdesc.mips = 1;
+    sdesc.format = 45; // D24_UNORM_S8_UINT
+    sdesc.sample_count = 1;
+    Obj *stex = 0;
+    OK(CALL(dev, 27, &default_heap, 0ULL, &sdesc, 0ULL, 0ULL, &iid_resource, &stex));
+    CHECK(stex != 0);
+    struct HeapDesc dsvh2 = {3, 1, 0, 0};
+    Obj *dsv_heap2 = 0;
+    OK(CALL(dev, 14, &dsvh2, &iid_heap, &dsv_heap2));
+    CHECK(dsv_heap2 != 0);
+    u64 dsv2_cpu = CALL(dsv_heap2, 9, 0ULL);
+    CHECK(dsv2_cpu != 0);
+    CALL(dev, 21, (u64)stex, 0ULL, dsv2_cpu);
+
+    struct GraphicsPso spso_a = gpso;
+    spso_a.depth_enable = 1;
+    spso_a.depth_write = 1;
+    spso_a.depth_func = 8; // ALWAYS
+    spso_a.dsv_format = 45;
+    spso_a.stencil_enable = 1;
+    spso_a.stencil_read = 0xff;
+    spso_a.stencil_write = 0xff;
+    for (u32 f = 0; f < 4; ++f) {
+        spso_a.front[f] = (u32[]){1, 1, 3, 8}[f]; // KEEP, KEEP, REPLACE, ALWAYS
+        spso_a.back[f] = spso_a.front[f];
+    }
+    Obj *pso_st_a = 0;
+    OK(CALL(dev, 10, &spso_a, &iid_pso, &pso_st_a));
+    CHECK(pso_st_a != 0);
+    struct GraphicsPso spso_b = spso_a;
+    spso_b.front[2] = 1; // pass KEEP: the write already happened
+    spso_b.front[3] = 3; // func EQUAL
+    spso_b.back[2] = 1;
+    spso_b.back[3] = 3;
+    Obj *pso_st_b = 0;
+    OK(CALL(dev, 10, &spso_b, &iid_pso, &pso_st_b));
+    CHECK(pso_st_b != 0);
+
+    struct ResourceDesc st_st_vb3_desc = buf;
+    st_st_vb3_desc.width = 192;
+    Obj *st_vb3 = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &st_st_vb3_desc, 0x40ULL, 0ULL, &iid_resource, &st_vb3));
+    CHECK(st_vb3 != 0);
+    float *stvd3 = 0;
+    OK(CALL(st_vb3, 8, 0ULL, 0ULL, &stvd3));
+    CHECK(stvd3 != 0);
+    float tri_a[3][2] = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}};
+    float tri_b[3][2] = {{-1.0f, -1.0f}, {3.0f, -1.0f}, {-1.0f, 3.0f}};
+    for (u32 v = 0; v < 3; ++v) {
+        stvd3[v * 8 + 0] = tri_a[v][0];
+        stvd3[v * 8 + 1] = tri_a[v][1];
+        stvd3[v * 8 + 2] = 0.5f;
+        stvd3[v * 8 + 3] = 1.0f;
+        stvd3[v * 8 + 4] = 1.0f; // magenta
+        stvd3[v * 8 + 5] = 0.0f;
+        stvd3[v * 8 + 6] = 1.0f;
+        stvd3[v * 8 + 7] = 1.0f;
+        stvd3[24 + v * 8 + 0] = tri_b[v][0];
+        stvd3[24 + v * 8 + 1] = tri_b[v][1];
+        stvd3[24 + v * 8 + 2] = 0.5f;
+        stvd3[24 + v * 8 + 3] = 1.0f;
+        stvd3[24 + v * 8 + 4] = 0.0f; // cyan
+        stvd3[24 + v * 8 + 5] = 1.0f;
+        stvd3[24 + v * 8 + 6] = 1.0f;
+        stvd3[24 + v * 8 + 7] = 1.0f;
+    }
+    CALL(st_vb3, 9, 0ULL, 0ULL);
+
+    // List ten-a: clear depth/stencil and write stencil 1 through REPLACE.
+    Obj *stalloc10 = 0, *stlist10 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &stalloc10));
+    OK(CALL(dev, 12, 0ULL, 0ULL, stalloc10, 0ULL, &iid_list, &stlist10));
+    struct Barrier strt10 = {0, 0, rt, 0, 0x200, 0x4, 0};
+    struct Barrier sb = {0, 0, stex, 0, 0, 0x10, 0};
+    CALL(stlist10, 26, 1ULL, &strt10);
+    CALL(stlist10, 26, 1ULL, &sb);
+    CALL(stlist10, 25, (u64)pso_st_a);
+    CALL(stlist10, 30, (u64)groot);
+    CALL(stlist10, 46, 1ULL, rts_arr, 0ULL, &dsv2_cpu);
+    CALL(stlist10, 21, 1ULL, vp);
+    CALL(stlist10, 48, rtv_cpu, clear, 0ULL, 0ULL);
+    typedef void (*ClearDsvFn10)(u64, u64, u32, float, u32, u32, u64);
+    ClearDsvFn10 cleardsv10;
+    memcpy(&cleardsv10, &stlist10->vtable[47], sizeof(cleardsv10));
+    cleardsv10((u64)stlist10, dsv2_cpu, 1, 1.0f, 0, 0, 0);
+    CALL(stlist10, 24, 1ULL); // OMSetStencilRef(1)
+    CALL(stlist10, 36, 0ULL, 8ULL, identity, 0ULL);
+    struct VbView st_vbview3 = {CALL(st_vb3, 11, 0ULL), 192, 32};
+    CALL(stlist10, 44, 0ULL, 1ULL, &st_vbview3);
+    CALL(stlist10, 20, 4ULL);
+    CALL(stlist10, 12, 3ULL, 1ULL, 0ULL, 0ULL);
+    OK(CALL(stlist10, 9, 0ULL));
+    Obj *stlists10[1] = {stlist10};
+    OK(CALL(queue, 10, 1ULL, stlists10));
+    OK(CALL(queue, 14, (u64)fence, 10ULL));
+    u64 stevent10 = CreateEventW(0, 0, 0, 0);
+    CHECK(stevent10 != 0);
+    OK(CALL(fence, 9, 10ULL, stevent10));
+    CHECK(WaitForSingleObject(stevent10, 5000) == 0);
+    CloseHandle(stevent10);
+
+    // List ten-b: the EQUAL-test pipeline repaints only stencil-1 pixels,
+    // then both surfaces are copied out.
+    Obj *stalloc11 = 0, *stlist11 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &stalloc11));
+    OK(CALL(dev, 12, 0ULL, 0ULL, stalloc11, 0ULL, &iid_list, &stlist11));
+    CALL(stlist11, 25, (u64)pso_st_b);
+    CALL(stlist11, 30, (u64)groot);
+    CALL(stlist11, 46, 1ULL, rts_arr, 0ULL, &dsv2_cpu);
+    CALL(stlist11, 21, 1ULL, vp);
+    CALL(stlist11, 24, 1ULL);
+    CALL(stlist11, 36, 0ULL, 8ULL, identity, 0ULL);
+    CALL(stlist11, 44, 0ULL, 1ULL, &st_vbview3);
+    CALL(stlist11, 20, 4ULL);
+    CALL(stlist11, 12, 3ULL, 1ULL, 3ULL, 0ULL);
+    struct Barrier rt11 = {0, 0, rt, 0, 0x4, 0x200, 0};
+    struct Barrier scopy = {0, 0, stex, 0, 0x10, 0x200, 0};
+    CALL(stlist11, 26, 1ULL, &rt11);
+    CALL(stlist11, 26, 1ULL, &scopy);
+    CALL(stlist11, 16, &dstloc, 0ULL, 0ULL, 0ULL, &srcloc, 0ULL);
+    struct TexCopyLoc sdst = {depthreadback, 2, 0, 0, 45, 64, 64, 1, 256};
+    struct TexCopyLoc ssrc;
+    memset(&ssrc, 0, sizeof(ssrc));
+    ssrc.res = stex;
+    ssrc.type = 1;
+    CALL(stlist11, 16, &sdst, 0ULL, 0ULL, 0ULL, &ssrc, 0ULL);
+    OK(CALL(stlist11, 9, 0ULL));
+    Obj *stlists11[1] = {stlist11};
+    OK(CALL(queue, 10, 1ULL, stlists11));
+    OK(CALL(queue, 14, (u64)fence, 11ULL));
+    u64 stevent11 = CreateEventW(0, 0, 0, 0);
+    CHECK(stevent11 != 0);
+    OK(CALL(fence, 9, 11ULL, stevent11));
+    CHECK(WaitForSingleObject(stevent11, 5000) == 0);
+    CloseHandle(stevent11);
+
+    // Inside the written region (ndc x+y<0): cyan repaint, stencil byte 1,
+    // quantized depth 0.5 = 0x800000. Outside: clear black and the clear
+    // word 0x00ffffff.
+    u8 *stpixels10 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &stpixels10));
+    CHECK(stpixels10 != 0);
+    u8 *inside10 = stpixels10 + 48 * 256 + 16 * 4;
+    CHECK(inside10[0] == 0x00 && inside10[1] == 0xff && inside10[2] == 0xff && inside10[3] == 0xff);
+    u8 *outside10 = stpixels10 + 16 * 256 + 48 * 4;
+    CHECK(outside10[0] == 0x00 && outside10[1] == 0x00 && outside10[2] == 0x00 && outside10[3] == 0xff);
+    CALL(texreadback, 9, 0ULL, 0ULL);
+    u8 *swords = 0;
+    OK(CALL(depthreadback, 8, 0ULL, 0ULL, &swords));
+    CHECK(swords != 0);
+    u32 sw_in = *(u32 *)(swords + 48 * 256 + 16 * 4);
+    u32 sw_out = *(u32 *)(swords + 16 * 256 + 48 * 4);
+    CHECK(sw_in == 0x01800000U);
+    CHECK(sw_out == 0x00ffffffU);
+    CALL(depthreadback, 9, 0ULL, 0ULL);
+
     // ---- Negative: a sampling draw whose texture never left COPY_DEST
     // must fail ExecuteCommandLists — the PIXEL_SHADER_RESOURCE barrier
     // validation is load-bearing, not advisory. ----
@@ -1152,6 +1320,7 @@ int entry(void) {
     OK(CALL(list9, 9, 0ULL));
     Obj *lists9[1] = {list9};
     CHECK(HR(CALL(queue, 10, 1ULL, lists9)) != 0); // must fail: no PIXEL_SRV state
+
 
     ExitProcess(66);
     return 66;

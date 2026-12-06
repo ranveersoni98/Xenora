@@ -184,12 +184,12 @@ errors.
 ## Honest gaps (not implemented in this slice)
 
 - Graphics is a bounded slice: one render target, depth is D32-float
-  only with no stencil operations, indexed draws admit one instance and
+  or depth24/stencil8 with stencil test/operations, indexed draws admit
   R16/R32 index buffers, blending limited to the classic
-  SRC_ALPHA/INV_SRC_ALPHA/ADD combination, one scissor rectangle, no
-  pixel-shader textures
-  or samplers, and `CopyTextureRegion` admits only full-resource
-  copies. No swapchain integration (`IDXGISwapChain3` for D3D12 queues)
-  or present rotation.
-- Sampler heaps and static samplers are accepted but not yet bound.
+  SRC_ALPHA/INV_SRC_ALPHA/ADD combination, one scissor rectangle,
+  pixel-shader textures bounded to tightly packed RGBA8 with point or
+  linear filtering and wrap/clamp addressing, and `CopyTextureRegion`
+  admits only full-resource copies. No swapchain integration
+  (`IDXGISwapChain3` for D3D12 queues) or present rotation.
+- Static samplers are accepted but not yet bound.
 These gaps are tracked in issue #2963 and define the follow-up slices.

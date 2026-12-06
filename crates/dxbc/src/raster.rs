@@ -93,6 +93,54 @@ pub struct BlendState {
     pub alpha: AlphaBlend,
 }
 
+/// Stencil operation applied to the high byte of a depth24/stencil8 word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StencilOp {
+    Keep,
+    Zero,
+    Replace,
+    IncrementSaturate,
+    DecrementSaturate,
+    Invert,
+    IncrementWrap,
+    DecrementWrap,
+}
+
+impl StencilOp {
+    fn apply(self, stored: u8, reference: u8) -> u8 {
+        match self {
+            StencilOp::Keep => stored,
+            StencilOp::Zero => 0,
+            StencilOp::Replace => reference,
+            StencilOp::IncrementSaturate => stored.saturating_add(1),
+            StencilOp::DecrementSaturate => stored.saturating_sub(1),
+            StencilOp::Invert => !stored,
+            StencilOp::IncrementWrap => stored.wrapping_add(1),
+            StencilOp::DecrementWrap => stored.wrapping_sub(1),
+        }
+    }
+}
+
+/// Per-face stencil operations and the comparison against the reference.
+#[derive(Clone, Copy, Debug)]
+pub struct StencilFace {
+    pub fail: StencilOp,
+    pub depth_fail: StencilOp,
+    pub pass: StencilOp,
+    pub compare: Compare,
+}
+
+/// Bounded stencil state: the reference value is uniform per draw and the
+/// read/write masks apply to every operation.
+#[derive(Clone, Copy, Debug)]
+pub struct StencilState {
+    pub reference: u8,
+    pub read_mask: u8,
+    pub write_mask: u8,
+    pub front: StencilFace,
+    pub back: StencilFace,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RasterState {
     /// Top-left x/y, width/height, min/max depth.
@@ -105,6 +153,9 @@ pub struct RasterState {
     pub depth_write: bool,
     pub blend: BlendState,
     pub sampler: SamplerState,
+    /// Stencil testing requires a depth24/stencil8 attachment; absent state
+    /// leaves the stencil byte of every word untouched.
+    pub stencil: Option<StencilState>,
 }
 
 pub struct RasterInputs<'a> {
@@ -331,6 +382,10 @@ fn validate_inputs(inputs: &RasterInputs<'_>, state: &RasterState) -> Result<(),
         || min > max
         || (inputs.depth.is_none() && state.depth_compare.is_some())
         || (state.depth_compare.is_none() && state.depth_write)
+        || (state.stencil.is_some()
+            && inputs
+                .depth
+                .is_none_or(|depth| depth.format != DepthFormat::D24UnormS8))
         || state.blend.write_mask & !15 != 0
         || state.scissor.is_some_and(|[l, t, r, b]| r < l || b < t)
         || inputs.texture.is_some_and(|t| !t.validate())
@@ -517,6 +572,8 @@ pub fn render_bound_instanced(
                         let mut weights = edges.map(|v| v / area);
                         let index = y as usize * width + x as usize;
                         let mut next_depth = None;
+                        let mut depth_failed = false;
+                        let previous_word = result.depth.as_ref().map(|words| words[index]);
                         if let (Some(compare), Some(depth), Some(words)) =
                             (state.depth_compare, inputs.depth, result.depth.as_ref())
                         {
@@ -527,11 +584,48 @@ pub fn render_bound_instanced(
                             let previous = words[index];
                             let next = quantize_depth(depth.format, incoming, previous);
                             if !depth_pass(compare, depth.format, next, previous) {
-                                continue;
-                            }
-                            if state.depth_write {
+                                depth_failed = true;
+                            } else if state.depth_write {
                                 next_depth = Some(next);
                             }
+                        }
+                        // Stencil tests read the high byte of the depth24/
+                        // stencil8 word; the chosen operation writes through
+                        // the write mask even when the pixel is rejected.
+                        let mut stencil_update: Option<u8> = None;
+                        let mut stencil_rejects = false;
+                        if let Some(stencil) = state.stencil {
+                            let stored = (previous_word.unwrap_or(0) >> 24) as u8;
+                            let face = if front { stencil.front } else { stencil.back };
+                            let passes = face.compare.passes(
+                                stencil.reference & stencil.read_mask,
+                                stored & stencil.read_mask,
+                            );
+                            let operation = if !passes {
+                                stencil_rejects = true;
+                                face.fail
+                            } else if depth_failed {
+                                stencil_rejects = true;
+                                face.depth_fail
+                            } else {
+                                face.pass
+                            };
+                            let updated = operation.apply(stored, stencil.reference);
+                            let masked =
+                                (stored & !stencil.write_mask) | (updated & stencil.write_mask);
+                            if masked != stored {
+                                stencil_update = Some(masked);
+                            }
+                        }
+                        if stencil_rejects {
+                            if let (Some(words), Some(byte)) = (&mut result.depth, stencil_update) {
+                                words[index] =
+                                    (words[index] & 0x00ff_ffff) | (u32::from(byte) << 24);
+                            }
+                            continue;
+                        }
+                        if depth_failed {
+                            continue;
                         }
                         if ps.perspective {
                             for i in 0..3 {
@@ -572,8 +666,18 @@ pub fn render_bound_instanced(
                             &mut result.color[index * 4..index * 4 + 4],
                             state.blend,
                         );
-                        if let (Some(words), Some(next)) = (&mut result.depth, next_depth) {
-                            words[index] = next;
+                        if let Some(words) = &mut result.depth {
+                            match (next_depth, stencil_update) {
+                                (Some(next), Some(byte)) => {
+                                    words[index] = (next & 0x00ff_ffff) | (u32::from(byte) << 24)
+                                }
+                                (Some(next), None) => words[index] = next,
+                                (None, Some(byte)) => {
+                                    words[index] =
+                                        (words[index] & 0x00ff_ffff) | (u32::from(byte) << 24)
+                                }
+                                (None, None) => {}
+                            }
                         }
                     }
                 }
@@ -691,6 +795,7 @@ mod tests {
                 address_u: AddressMode::Clamp,
                 address_v: AddressMode::Clamp,
             },
+            stencil: None,
         }
     }
 

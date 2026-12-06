@@ -9,7 +9,7 @@ sources = ["fixtures/pe/d3d12-runtime/witness.c", "fixtures/pe/d3d12-runtime/gen
 retrieved = "2026-12-06"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64 host and original PE32+ x86-64 guest"
 test = "cargo test --locked -p xenora-loader --test guest_d3d12_dxbc --test imports_sync"
-uncertainty = "Original synthetic shaders and witness, one local machine, author-run verification without independent review. Graphics is a bounded slice: one render target, no stencil operations, no per-instance vertex attributes, full-resource texture copies only. No swapchain integration. Windows, Xbox hardware, game execution and maintainer acceptance remain unverified."
+uncertainty = "Original synthetic shaders and witness, one local machine, author-run verification without independent review. Graphics is a bounded slice: one render target, no per-instance vertex attributes, full-resource texture copies only. No swapchain integration. Windows, Xbox hardware, game execution and maintainer acceptance remain unverified."
 
 [[claim]]
 id = "CLAIM-XBOX-GDK-ACCESS"

@@ -75,7 +75,7 @@ pub(crate) const IID_DEVICE: [u8; 16] = [
 const IID_DEBUG: [u8; 16] = [
     0x35, 0x45, 0x44, 0x34, 0x97, 0x82, 0x47, 0x4f, 0xba, 0x63, 0xc5, 0x8a, 0xa5, 0xb1, 0x32, 0x3a,
 ];
-const IID_RESOURCE: [u8; 16] = [
+pub(crate) const IID_RESOURCE: [u8; 16] = [
     0xcd, 0x23, 0x64, 0x69, 0x4c, 0x7c, 0xc1, 0x4e, 0x8c, 0x53, 0xbe, 0xeb, 0x01, 0x48, 0x59, 0x20,
 ];
 const IID_FENCE: [u8; 16] = [
@@ -377,11 +377,15 @@ pub(crate) struct Resource {
     pub gpuva: u64,
     /// Guest memory backing the mapped view, when upload/readback.
     pub mapping: Option<(u64, u64)>,
+    /// Swapchain back buffers keep their canonical pixels in the graphics
+    /// engine; the bytes anchor layout validation only.
+    pub back_buffer: Option<crate::graphics::GraphicsHandle>,
 }
 
 struct Device {
     debug: bool,
     next_gpuva: u64,
+    graphics_device: crate::graphics::GraphicsHandle,
 }
 
 struct Fence {
@@ -504,7 +508,10 @@ enum Command {
 /// placed-footprint tuple (offset, width, height, row pitch).
 type CopyLocation = (u64, bool, (u64, u32, u32, u32));
 
-struct Queue {}
+struct Queue {
+    graphics_queue: crate::graphics::GraphicsHandle,
+    device: u64,
+}
 
 struct DescHeap {
     heap_type: u32,
@@ -595,6 +602,8 @@ pub(crate) struct D3d12 {
     objects: BTreeMap<u64, Object>,
     vtables: BTreeMap<Iface, Vec<u64>>,
     backend: Option<Backend>,
+    /// Graphics back-buffer handle (packed) to the exposed resource object.
+    backbuffer_aliases: BTreeMap<u64, u64>,
 }
 
 impl D3d12 {
@@ -735,7 +744,33 @@ impl D3d12 {
                 );
             }
             "AddRef" => return Ok(self.add_ref(this)),
-            "Release" => return Ok(self.release(memory, this)),
+            "Release" => {
+                // A final release destroys the graphics counterparts the
+                // device and command queue registered at creation.
+                let graphics_handles = self.live(this).and_then(|object| {
+                    if object.refs != 1 {
+                        return None;
+                    }
+                    match &object.kind {
+                        Kind::Queue(queue) => Some((None, Some(queue.graphics_queue))),
+                        Kind::Device(device) => Some((Some(device.graphics_device), None)),
+                        _ => None,
+                    }
+                });
+                let refs = self.release(memory, this);
+                if refs == 0
+                    && let Some((device, queue)) = graphics_handles
+                {
+                    let mut graphics = state.graphics.lock().expect("graphics state");
+                    if let Some(queue) = queue {
+                        let _ = graphics.destroy_command_queue(queue);
+                    }
+                    if let Some(device) = device {
+                        let _ = graphics.destroy_device(device);
+                    }
+                }
+                return Ok(refs);
+            }
             "GetPrivateData"
             | "SetPrivateData"
             | "SetPrivateDataInterface"
@@ -762,7 +797,7 @@ impl D3d12 {
                     .expect("graphics state")
                     .current_backend_id()
                     == crate::graphics::GraphicsBackendId::MetalNative;
-                self.queue_invoke(method, args, memory, this, native)
+                self.queue_invoke(state, method, args, memory, this, native)
             }
             (Iface::Allocator, "Reset") => {
                 let in_use = self
@@ -825,7 +860,24 @@ impl D3d12 {
                 if arg(args, memory, 1)? == 0 {
                     return Err(E_POINTER);
                 }
-                let queue = self.create(memory, Iface::Queue, Kind::Queue(Queue {}))?;
+                let graphics_device = *self.kind(this, |kind| match kind {
+                    Kind::Device(device) => Some(&device.graphics_device),
+                    _ => None,
+                })?;
+                let graphics_queue = state
+                    .graphics
+                    .lock()
+                    .expect("graphics state")
+                    .create_command_queue(graphics_device, crate::graphics::CommandListType::Direct)
+                    .map_err(|_| E_FAIL)?;
+                let queue = self.create(
+                    memory,
+                    Iface::Queue,
+                    Kind::Queue(Queue {
+                        graphics_queue,
+                        device: this,
+                    }),
+                )?;
                 put64(memory, out, queue)?;
                 Ok(S_OK)
             }
@@ -943,6 +995,7 @@ impl D3d12 {
                         state,
                         gpuva,
                         mapping: None,
+                        back_buffer: None,
                     }),
                 )?;
                 put64(memory, out, resource)?;
@@ -1692,6 +1745,7 @@ impl D3d12 {
 
     fn queue_invoke(
         &mut self,
+        state: &Arc<ServicesState>,
         method: &str,
         args: &Win64Args,
         memory: &mut GuestMemory,
@@ -1746,7 +1800,7 @@ impl D3d12 {
                     lists.push(list);
                 }
                 for list in lists {
-                    self.execute_list(list, native)?;
+                    self.execute_list(state, list, native)?;
                     // The allocator is reusable once execution completes.
                     let allocator = self
                         .kind(list, |kind| match kind {
@@ -1771,7 +1825,12 @@ impl D3d12 {
 
     /// Execute one closed command list against resource state, validating
     /// barriers before any mutation takes place.
-    fn execute_list(&mut self, address: u64, native: bool) -> Result<(), u64> {
+    fn execute_list(
+        &mut self,
+        state: &Arc<ServicesState>,
+        address: u64,
+        native: bool,
+    ) -> Result<(), u64> {
         let commands = {
             let list = self
                 .kind(address, |kind| match kind {
@@ -1836,7 +1895,7 @@ impl D3d12 {
                     src_offset,
                     size,
                 } => {
-                    self.copy_bytes(dst, dst_offset, src, src_offset, size)?;
+                    self.copy_bytes(state, dst, dst_offset, src, src_offset, size)?;
                 }
                 Command::CopyResource { dst, src } => {
                     let size = self
@@ -1846,7 +1905,7 @@ impl D3d12 {
                         })?
                         .bytes
                         .len() as u64;
-                    self.copy_bytes(dst, 0, src, 0, size)?;
+                    self.copy_bytes(state, dst, 0, src, 0, size)?;
                 }
                 Command::SetPipeline(p) => pso = Some(p),
                 Command::SetComputeRoot(_root) => {}
@@ -1932,7 +1991,7 @@ impl D3d12 {
                     self.execute_clear_depth(handle, depth, stencil)?;
                 }
                 Command::ClearRenderTarget { handle, color } => {
-                    self.execute_clear_rt(handle, color)?;
+                    self.execute_clear_rt(state, handle, color)?;
                 }
                 Command::IndexBuffer {
                     gpuva,
@@ -1953,6 +2012,7 @@ impl D3d12 {
                     base_vertex,
                 } => {
                     self.execute_draw_indexed(
+                        state,
                         pso.ok_or(E_FAIL)?,
                         indices,
                         instances,
@@ -1977,6 +2037,7 @@ impl D3d12 {
                     start,
                 } => {
                     self.execute_draw(
+                        state,
                         pso.ok_or(E_FAIL)?,
                         vertices,
                         instances,
@@ -2003,6 +2064,7 @@ impl D3d12 {
                     src_footprint,
                 } => {
                     self.execute_copy_texture(
+                        state,
                         dst_resource,
                         dst_buffer,
                         footprint,
@@ -2030,7 +2092,12 @@ impl D3d12 {
             .ok_or(E_INVALIDARG)
     }
 
-    fn execute_clear_rt(&mut self, handle: u64, color: [f32; 4]) -> Result<(), u64> {
+    fn execute_clear_rt(
+        &mut self,
+        state: &Arc<ServicesState>,
+        handle: u64,
+        color: [f32; 4],
+    ) -> Result<(), u64> {
         let (resource, _kind) = self.view_at(handle)?;
         let r = self.kind(resource, |k| match k {
             Kind::Resource(r) => Some(r),
@@ -2043,29 +2110,17 @@ impl D3d12 {
             return Err(E_INVALIDARG);
         }
         let pixel: [u8; 4] = std::array::from_fn(|n| (color[n].clamp(0.0, 1.0) * 255.0) as u8);
-        let swizzled = if r.format == 87 {
-            [pixel[2], pixel[1], pixel[0], pixel[3]]
-        } else {
-            pixel
-        };
         let count = r.width as usize * r.height as usize;
-        let bytes = swizzled.repeat(count);
-        let r = self.kind(resource, |k| match k {
-            Kind::Resource(r) => Some(r),
-            _ => None,
-        })?;
-        if r.bytes.len() != bytes.len() {
-            return Err(E_INVALIDARG);
-        }
-        if let Kind::Resource(r) = &mut self.live_mut(resource).ok_or(E_INVALIDARG)?.kind {
-            r.bytes = bytes;
-        }
+        let format = r.format;
+        let bytes = pixel.repeat(count);
+        self.writeback_color(state, resource, bytes, format)?;
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn execute_draw_indexed(
         &mut self,
+        state: &Arc<ServicesState>,
         pso: u64,
         indices: u32,
         instances: u32,
@@ -2125,6 +2180,7 @@ impl D3d12 {
             map.push(shifted as u32);
         }
         self.execute_draw(
+            state,
             pso,
             indices,
             instances,
@@ -2174,9 +2230,84 @@ impl D3d12 {
         Ok(())
     }
 
+    /// Commit logical RGBA8 color pixels to a render-target resource.
+    /// Surface-backed swapchain buffers keep canonical pixels in the
+    /// graphics engine; ordinary resources swizzle BGRA formats in place.
+    fn writeback_color(
+        &mut self,
+        state: &Arc<ServicesState>,
+        resource: u64,
+        logical_rgba: Vec<u8>,
+        format: u32,
+    ) -> Result<(), u64> {
+        let back_buffered = self
+            .kind(resource, |k| match k {
+                Kind::Resource(r) => Some(r),
+                _ => None,
+            })?
+            .back_buffer
+            .is_some();
+        if back_buffered {
+            return state
+                .graphics
+                .lock()
+                .expect("graphics state")
+                .dxgi_write_surface_frame(resource, &logical_rgba)
+                .map(|_| ())
+                .map_err(|_| E_FAIL);
+        }
+        let mut bytes = logical_rgba;
+        if format == 87 {
+            for pixel in bytes.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        if let Kind::Resource(r) = &mut self.live_mut(resource).ok_or(E_INVALIDARG)?.kind {
+            if r.bytes.len() != bytes.len() {
+                return Err(E_FAIL);
+            }
+            r.bytes = bytes;
+        }
+        Ok(())
+    }
+
+    /// Read a render target's memory-layout bytes: canonical surface pixels
+    /// are swizzled for BGRA formats exactly like the in-place write path.
+    fn read_color(&mut self, state: &Arc<ServicesState>, resource: u64) -> Result<Vec<u8>, u64> {
+        let (back_buffered, format) = {
+            let r = self.kind(resource, |k| match k {
+                Kind::Resource(r) => Some(r),
+                _ => None,
+            })?;
+            (r.back_buffer.is_some(), r.format)
+        };
+        if back_buffered {
+            let mut bytes = state
+                .graphics
+                .lock()
+                .expect("graphics state")
+                .dxgi_read_surface_frame(resource)
+                .map_err(|_| E_FAIL)?;
+            if format == 87 {
+                for pixel in bytes.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+            }
+            return Ok(bytes);
+        }
+        Ok(self
+            .kind(resource, |k| match k {
+                Kind::Resource(r) => Some(r),
+                _ => None,
+            })?
+            .bytes
+            .clone())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_draw(
         &mut self,
+        state: &Arc<ServicesState>,
         pso: u64,
         vertices: u32,
         instances: u32,
@@ -2632,18 +2763,7 @@ impl D3d12 {
                 }
             }
         }
-        let mut bytes = result.color;
-        if format == 87 {
-            for pixel in bytes.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-        }
-        if let Kind::Resource(r) = &mut self.live_mut(rt_resource).ok_or(E_INVALIDARG)?.kind {
-            if r.bytes.len() != bytes.len() {
-                return Err(E_FAIL);
-            }
-            r.bytes = bytes;
-        }
+        self.writeback_color(state, rt_resource, result.color, format)?;
         if let (Some((depth_resource, _)), Some(out_words)) = (depth_state, result.depth) {
             let bytes: Vec<u8> = out_words
                 .iter()
@@ -2663,6 +2783,7 @@ impl D3d12 {
     #[allow(clippy::too_many_arguments)]
     fn execute_copy_texture(
         &mut self,
+        state: &Arc<ServicesState>,
         dst_resource: u64,
         dst_buffer: bool,
         footprint: (u64, u32, u32, u32),
@@ -2714,13 +2835,7 @@ impl D3d12 {
         } else {
             row_pitch as usize
         };
-        let texture_bytes = {
-            let r = self.kind(texture, |k| match k {
-                Kind::Resource(r) => Some(r),
-                _ => None,
-            })?;
-            r.bytes.clone()
-        };
+        let texture_bytes = self.read_color(state, texture)?;
         let total = offset as usize + pitch * th.max(1);
         let buffer_len = {
             let r = self.kind(buffer, |k| match k {
@@ -2764,6 +2879,18 @@ impl D3d12 {
                 texture_out[tex_at..tex_at + row_bytes].copy_from_slice(&buffer_bytes[buf_at..end]);
             }
         }
+        let surface_backed = self
+            .kind(texture, |k| match k {
+                Kind::Resource(r) => Some(r),
+                _ => None,
+            })?
+            .back_buffer
+            .is_some();
+        if surface_backed {
+            // Copying into a swapchain back buffer is outside the bounded
+            // slice; presentation content comes from rendering and clears.
+            return Err(E_NOTIMPL);
+        }
         if let Kind::Resource(r) = &mut self.live_mut(texture).ok_or(E_INVALIDARG)?.kind {
             r.bytes = texture_out;
         }
@@ -2775,6 +2902,7 @@ impl D3d12 {
 
     fn copy_bytes(
         &mut self,
+        state: &Arc<ServicesState>,
         dst: u64,
         dst_offset: u64,
         src: u64,
@@ -2817,10 +2945,26 @@ impl D3d12 {
                 Kind::Resource(r) => Some(r),
                 _ => None,
             })?;
+            let source = if resource.back_buffer.is_some() {
+                self.read_color(state, src)?
+            } else {
+                resource.bytes.clone()
+            };
             let start = src_offset as usize;
             let end = start.checked_add(size as usize).ok_or(E_INVALIDARG)?;
-            resource.bytes.get(start..end).ok_or(E_INVALIDARG)?.to_vec()
+            source.get(start..end).ok_or(E_INVALIDARG)?.to_vec()
         };
+        if self
+            .kind(dst, |kind| match kind {
+                Kind::Resource(r) => Some(r),
+                _ => None,
+            })
+            .map_err(|_| E_INVALIDARG)?
+            .back_buffer
+            .is_some()
+        {
+            return Err(E_NOTIMPL);
+        }
         let dst_resource = match self.live_mut(dst).map(|object| &mut object.kind) {
             Some(Kind::Resource(r)) => r,
             _ => return Err(E_INVALIDARG),
@@ -3506,6 +3650,72 @@ pub(crate) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
 use crate::runtime::ServiceContext;
 
+/// Expose one graphics-engine swapchain back buffer as a live ID3D12Resource
+/// in the D3D12 object table, binding the object address as the surface
+/// alias used by the pixel-flow redirection. Repeated calls for the same
+/// buffer add a reference to the existing object.
+pub(crate) fn back_buffer_resource(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    device: u64,
+    buffer: crate::graphics::GraphicsHandle,
+    width: u32,
+    height: u32,
+    format: u32,
+) -> Result<u64, u64> {
+    let mut d = state.d3d12.lock().expect("D3D12 state");
+    let key = buffer.to_u64();
+    if let Some(&object) = d.backbuffer_aliases.get(&key) {
+        if d.live(object).is_some() {
+            d.add_ref(object);
+            return Ok(object);
+        }
+        d.backbuffer_aliases.remove(&key);
+    }
+    if d.live(device).is_none() {
+        return Err(E_INVALIDARG);
+    }
+    let object = d.create(
+        memory,
+        Iface::Resource,
+        Kind::Resource(Resource {
+            heap_type: 0,
+            dimension_buffer: false,
+            width: u64::from(width),
+            height,
+            format,
+            bytes: vec![0u8; width as usize * height as usize * 4],
+            state: 0,
+            gpuva: 0,
+            mapping: None,
+            back_buffer: Some(buffer),
+        }),
+    )?;
+    state
+        .graphics
+        .lock()
+        .expect("graphics state")
+        .dxgi_bind_surface_alias(object, buffer)
+        .map_err(|_| E_FAIL)?;
+    d.backbuffer_aliases.insert(key, object);
+    Ok(object)
+}
+
+/// Resolve a live D3D12 command queue object to its graphics queue handle
+/// and the owning device object, for cross-service DXGI swapchain creation.
+pub(crate) fn resolve_queue_graphics(
+    state: &ServicesState,
+    object: u64,
+) -> Option<(u64, crate::graphics::GraphicsHandle)> {
+    let d = state.d3d12.lock().expect("D3D12 state");
+    let queue = match &d.live(object)?.kind {
+        Kind::Queue(queue) => queue,
+        _ => return None,
+    };
+    d.live(queue.device)?;
+    Some((queue.device, queue.graphics_queue))
+}
+
 /// Typed `services.txt` handler for `d3d12.dll!D3D12CreateDevice`.
 pub(crate) fn d3d12_create_device(
     context: &mut ServiceContext<'_>,
@@ -3527,6 +3737,13 @@ pub(crate) fn d3d12_create_device(
         if id != IID_DEVICE && id != IID_IUNKNOWN {
             return Err(DXGI_ERROR_NOT_FOUND);
         }
+        let graphics_device = context
+            .state
+            .graphics
+            .lock()
+            .expect("graphics state")
+            .create_device()
+            .map_err(|_| E_FAIL)?;
         let mut d = context.state.d3d12.lock().expect("D3D12 state");
         let created = d.create(
             context.memory,
@@ -3534,6 +3751,7 @@ pub(crate) fn d3d12_create_device(
             Kind::Device(Device {
                 debug: false,
                 next_gpuva: 0x1_0000_0000,
+                graphics_device,
             }),
         )?;
         put64(context.memory, device, created)?;
@@ -3656,6 +3874,10 @@ mod tests {
                     Kind::Device(Device {
                         debug: false,
                         next_gpuva: 0x1_0000_0000,
+                        // The unit-test fixture drives the object model
+                        // without a graphics context; teardown tolerates
+                        // the null handle as an unknown-device error.
+                        graphics_device: crate::graphics::GraphicsHandle::NULL,
                     }),
                 )
                 .expect("device")

@@ -36,7 +36,19 @@ EXPORTS
     D3D12CreateDevice
     D3D12GetDebugInterface
 DEF
-for module in kernel32 d3d12; do
+cat > user32.def <<'DEF'
+LIBRARY user32.dll
+EXPORTS
+    RegisterClassExW
+    CreateWindowExW
+    DefWindowProcW
+DEF
+cat > dxgi.def <<'DEF'
+LIBRARY dxgi.dll
+EXPORTS
+    CreateDXGIFactory2
+DEF
+for module in kernel32 d3d12 user32 dxgi; do
     link /lib "/def:$module.def" /machine:x64 "/out:$module.lib"
 done
 cp "$here/shaders.h" .
@@ -44,5 +56,5 @@ arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
     -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize -mno-stack-arg-probe \
     -I. -c "$here/witness.c" -o witness.obj
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-    /out:witness.exe witness.obj kernel32.lib d3d12.lib
+    /out:witness.exe witness.obj kernel32.lib d3d12.lib user32.lib dxgi.lib
 if "$check"; then cmp witness.exe "$here/witness.exe"; else install -m 0644 witness.exe "$here/witness.exe"; fi

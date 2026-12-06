@@ -10,6 +10,7 @@ use crate::cpu::{CpuState, ExitReason};
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::GuestMemory;
 use crate::root_signature_codec::{Binding, RootSignature};
+use crate::services::d3d11::{Execution, ExecutionResult};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -559,11 +560,24 @@ struct Object {
     refs: u32,
 }
 
+type Backend = Arc<dyn for<'a> Fn(Execution<'a>) -> Result<ExecutionResult, String> + Send + Sync>;
+
+/// Install a native executor. As in the d3d11 runtime, the CPU
+/// interpreter independently computes the expected results and the GPU
+/// output is committed only when both agree.
+pub fn set_backend<F>(state: &ServicesState, backend: F)
+where
+    F: for<'a> Fn(Execution<'a>) -> Result<ExecutionResult, String> + Send + Sync + 'static,
+{
+    state.d3d12.lock().expect("D3D12 state").backend = Some(Arc::new(backend));
+}
+
 #[derive(Default)]
 pub(crate) struct D3d12 {
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
     vtables: BTreeMap<Iface, Vec<u64>>,
+    backend: Option<Backend>,
 }
 
 impl D3d12 {
@@ -724,7 +738,15 @@ impl D3d12 {
             (Iface::Device, _) => self.device_invoke(state, method, args, memory, this),
             (Iface::Resource, _) => self.resource_invoke(method, args, memory, this),
             (Iface::Fence, _) => self.fence_invoke(state, method, args, memory, this),
-            (Iface::Queue, _) => self.queue_invoke(method, args, memory, this),
+            (Iface::Queue, _) => {
+                let native = state
+                    .graphics
+                    .lock()
+                    .expect("graphics state")
+                    .current_backend_id()
+                    == crate::graphics::GraphicsBackendId::MetalNative;
+                self.queue_invoke(method, args, memory, this, native)
+            }
             (Iface::Allocator, "Reset") => {
                 let in_use = self
                     .objects
@@ -1562,6 +1584,7 @@ impl D3d12 {
         args: &Win64Args,
         memory: &mut GuestMemory,
         this: u64,
+        native: bool,
     ) -> Result<u64, u64> {
         match method {
             "Signal" => {
@@ -1611,7 +1634,7 @@ impl D3d12 {
                     lists.push(list);
                 }
                 for list in lists {
-                    self.execute_list(list)?;
+                    self.execute_list(list, native)?;
                     // The allocator is reusable once execution completes.
                     let allocator = self
                         .kind(list, |kind| match kind {
@@ -1636,7 +1659,7 @@ impl D3d12 {
 
     /// Execute one closed command list against resource state, validating
     /// barriers before any mutation takes place.
-    fn execute_list(&mut self, address: u64) -> Result<(), u64> {
+    fn execute_list(&mut self, address: u64, native: bool) -> Result<(), u64> {
         let commands = {
             let list = self
                 .kind(address, |kind| match kind {
@@ -1753,6 +1776,7 @@ impl D3d12 {
                 },
                 Command::Dispatch { x, y, z } => {
                     self.execute_dispatch(
+                        native,
                         pso.ok_or(E_FAIL)?,
                         [x, y, z],
                         &constants,
@@ -1818,6 +1842,7 @@ impl D3d12 {
                         depth_target,
                         index_buffer.ok_or(E_FAIL)?,
                         scissor,
+                        native,
                     )?;
                 }
                 Command::Draw { vertices, start } => {
@@ -1833,6 +1858,7 @@ impl D3d12 {
                         depth_target,
                         None,
                         scissor,
+                        native,
                     )?;
                 }
                 Command::CopyTexture {
@@ -1919,6 +1945,7 @@ impl D3d12 {
         depth_target: u64,
         index_buffer: (u64, u32, u32),
         scissor: Option<[i32; 4]>,
+        native: bool,
     ) -> Result<(), u64> {
         let (gpuva, size, format) = index_buffer;
         let width = match format {
@@ -1973,6 +2000,7 @@ impl D3d12 {
             depth_target,
             Some(map),
             scissor,
+            native,
         )
     }
 
@@ -2013,6 +2041,7 @@ impl D3d12 {
         depth_target: u64,
         index_map: Option<Vec<u32>>,
         scissor: Option<[i32; 4]>,
+        native: bool,
     ) -> Result<(), u64> {
         use xenora_dxbc::interp::{
             AlphaBlend, BlendState, Compare, CullMode, DepthAttachment, DepthFormat, RasterInputs,
@@ -2296,6 +2325,33 @@ impl D3d12 {
             xenora_dxbc::container::Container::parse(&ps_bytes).map_err(|_| E_FAIL)?;
         let ps = ps_container.shader().map_err(|_| E_FAIL)?;
         let result = render_bound(&vs, &ps, &inputs, &raster).map_err(|_| E_FAIL)?;
+        if native && let Some(execute) = self.backend.clone() {
+            let source =
+                xenora_dxbc::msl::graphics_msl_bound(&vs, &ps).map_err(|_| E_INVALIDARG)?;
+            match execute(Execution::Draw {
+                source: &source,
+                inputs: &inputs,
+                state: &raster,
+            }) {
+                Ok(ExecutionResult::Draw(gpu)) if gpu == result => {}
+                Ok(ExecutionResult::Draw(gpu)) => {
+                    let diff = gpu
+                        .color
+                        .iter()
+                        .zip(&result.color)
+                        .position(|(a, b)| a != b);
+                    eprintln!(
+                        "D3D12 Metal raster disagreed with the CPU reference (first color byte {diff:?})"
+                    );
+                    return Err(E_FAIL);
+                }
+                Ok(_) => return Err(E_FAIL),
+                Err(error) => {
+                    eprintln!("D3D12 native Metal execution failed: {error}");
+                    return Err(E_FAIL);
+                }
+            }
+        }
         let mut bytes = result.color;
         if format == 87 {
             for pixel in bytes.as_chunks_mut::<4>().0 {
@@ -2501,6 +2557,7 @@ impl D3d12 {
     #[allow(clippy::too_many_arguments)]
     fn execute_dispatch(
         &mut self,
+        native: bool,
         pso: u64,
         groups: [u32; 3],
         constants: &BTreeMap<u32, Vec<u32>>,
@@ -2640,6 +2697,41 @@ impl D3d12 {
             groups,
         )
         .map_err(|_| E_FAIL)?;
+        // Native Metal execution is validated against the CPU reference
+        // before anything commits: disagreement fails the dispatch rather
+        // than trusting the GPU silently.
+        if native && let Some(execute) = self.backend.clone() {
+            let group = shader.thread_group_size().ok_or(E_INVALIDARG)?;
+            if group[1..] != [1, 1] || group[0] == 0 {
+                return Err(E_NOTIMPL);
+            }
+            let source = xenora_dxbc::msl::compute_msl_bound(
+                &shader,
+                constant_words.len(),
+                srv_words.len(),
+                uav_words.len(),
+                groups,
+            )
+            .map_err(|_| E_INVALIDARG)?;
+            match execute(Execution::Compute {
+                source: &source,
+                constants: &constant_words,
+                structured: &srv_words,
+                initial_uav: &uav_words,
+                group_width: group[0] as usize,
+                groups: groups[0] as usize,
+            }) {
+                Ok(ExecutionResult::Compute(gpu)) if gpu == result => {}
+                Ok(_) => {
+                    eprintln!("D3D12 Metal compute disagreed with the CPU reference");
+                    return Err(E_FAIL);
+                }
+                Err(error) => {
+                    eprintln!("D3D12 native Metal execution failed: {error}");
+                    return Err(E_FAIL);
+                }
+            }
+        }
         if let Some(uav) = uav_resource {
             let mut bytes = Vec::with_capacity(result.len() * 4);
             for word in result {

@@ -48,7 +48,7 @@ mod cxx;
 mod cxx_abi;
 pub mod d2d1;
 pub mod d3d11;
-mod d3d12;
+pub mod d3d12;
 mod d3d12_xs_fixture;
 mod d3d_root_blob;
 mod d3dcompiler;

@@ -32,8 +32,13 @@ fn address(value: AddressMode) -> MetalAddress {
     }
 }
 
-pub fn install(state: &ServicesState, gpu: Arc<NativeCompute>) {
-    d3d11::set_backend(state, move |request| match request {
+/// The service-agnostic translation closure: both the d3d11 and the
+/// d3d12 runtimes validate identical `Execution` requests on the CPU
+/// before committing, so one handler serves both installers.
+pub fn handler(
+    gpu: Arc<NativeCompute>,
+) -> impl for<'a> Fn(Execution<'a>) -> Result<ExecutionResult, String> + Send + Sync {
+    move |request| match request {
         Execution::Compute {
             source,
             constants,
@@ -133,5 +138,11 @@ pub fn install(state: &ServicesState, gpu: Arc<NativeCompute>) {
                 })
                 .map_err(|error| error.to_string())
         }
-    });
+    }
+}
+
+// The d3d12 witness harness includes this module for `handler` alone.
+#[allow(dead_code)]
+pub fn install(state: &ServicesState, gpu: Arc<NativeCompute>) {
+    d3d11::set_backend(state, handler(gpu));
 }

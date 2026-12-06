@@ -1436,6 +1436,95 @@ int entry(void) {
     OK(CALL(queue, 10, 1ULL, nlists)); // ExecuteCommandLists
     CHECK(CALL(chain, 8, 0ULL, 0ULL) != 0); // Present must fail in RENDER_TARGET
 
+    // ---- MRT frame: one triangle writing two render targets through
+    // the dual-output pixel shader. Target zero must observe magenta
+    // (the varying) and target one cyan (the permuted varying), so the
+    // MRT routing is pixel-exact per slot. ----
+    struct HeapDesc mrth = {2, 2, 0, 0};
+    Obj *mrt_heap = 0;
+    OK(CALL(dev, 14, &mrth, &iid_heap, &mrt_heap));
+    CHECK(mrt_heap != 0);
+    u64 mrt_base = CALL(mrt_heap, 9, 0ULL);
+    struct ResourceDesc mrtd = tex;
+    Obj *mrt0 = 0, *mrt1 = 0;
+    OK(CALL(dev, 27, &default_heap, 0ULL, &mrtd, 0ULL, 0ULL, &iid_resource, &mrt0));
+    OK(CALL(dev, 27, &default_heap, 0ULL, &mrtd, 0ULL, 0ULL, &iid_resource, &mrt1));
+    CHECK(mrt0 != 0 && mrt1 != 0);
+    CALL(dev, 20, (u64)mrt0, 0ULL, mrt_base); // RTV slot 0
+    CALL(dev, 20, (u64)mrt1, 0ULL, mrt_base + rtv_stride); // RTV slot 1
+    // MRT pipeline state: same everything, two targets, dual-output ps.
+    struct GraphicsPso mrt_pso = gpso;
+    mrt_pso.ps = pixel_mrt_dxbc;
+    mrt_pso.ps_len = sizeof(pixel_mrt_dxbc);
+    mrt_pso.num_rts = 2;
+    mrt_pso.rtv_formats[0] = 28;
+    mrt_pso.rtv_formats[1] = 28;
+    mrt_pso.rt[1].write_mask = 15;
+    Obj *mrtpso_obj = 0;
+    OK(CALL(dev, 10, &mrt_pso, &iid_pso, &mrtpso_obj));
+    CHECK(mrtpso_obj != 0);
+    Obj *malloc_ = 0, *mlist = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &malloc_));
+    OK(CALL(dev, 12, 0ULL, 0ULL, malloc_, 0ULL, &iid_list, &mlist));
+    CHECK(malloc_ != 0 && mlist != 0);
+    struct Barrier mrt_bars[2] = {
+        {0, 0, mrt0, 0, 0, 0x4, 0},
+        {0, 0, mrt1, 0, 0, 0x4, 0},
+    };
+    CALL(mlist, 26, 2ULL, mrt_bars); // both COMMON -> RENDER_TARGET
+    CALL(mlist, 25, (u64)mrtpso_obj);
+    CALL(mlist, 30, (u64)groot);
+    u64 mrt_handles[2] = {mrt_base, mrt_base + rtv_stride};
+    CALL(mlist, 46, 2ULL, mrt_handles, 0ULL, 0ULL); // OMSetRenderTargets x2
+    CALL(mlist, 21, 1ULL, vp);
+    CALL(mlist, 48, mrt_base, clear, 0ULL, 0ULL); // clear target zero
+    CALL(mlist, 48, mrt_base + rtv_stride, clear, 0ULL, 0ULL); // clear target one
+    CALL(mlist, 36, 0ULL, 8ULL, transform, 0ULL);
+    CALL(mlist, 44, 0ULL, 1ULL, &vbview);
+    CALL(mlist, 20, 4ULL);
+    CALL(mlist, 12, 3ULL, 1ULL, 0ULL, 0ULL); // DrawInstanced(3,1,0,0)
+    struct Barrier mrt_copy[2] = {
+        {0, 0, mrt0, 0, 0x4, 0x200, 0},
+        {0, 0, mrt1, 0, 0x4, 0x200, 0},
+    };
+    CALL(mlist, 26, 2ULL, mrt_copy); // both RENDER_TARGET -> COPY_SOURCE
+    struct TexCopyLoc mdst0 = {texreadback, 2, 0, 0, 28, 64, 64, 1, 256};
+    struct TexCopyLoc msrc0;
+    memset(&msrc0, 0, sizeof(msrc0));
+    msrc0.res = mrt0;
+    msrc0.type = 1;
+    CALL(mlist, 16, &mdst0, 0ULL, 0ULL, 0ULL, &msrc0, 0ULL);
+    struct TexCopyLoc mdst1 = {depthreadback, 2, 0, 0, 28, 64, 64, 1, 256};
+    struct TexCopyLoc msrc1;
+    memset(&msrc1, 0, sizeof(msrc1));
+    msrc1.res = mrt1;
+    msrc1.type = 1;
+    CALL(mlist, 16, &mdst1, 0ULL, 0ULL, 0ULL, &msrc1, 0ULL);
+    OK(CALL(mlist, 9, 0ULL)); // Close
+    Obj *mlists[1] = {mlist};
+    OK(CALL(queue, 10, 1ULL, mlists)); // ExecuteCommandLists
+    OK(CALL(queue, 14, (u64)fence, 90ULL));
+    u64 mevent = CreateEventW(0, 0, 0, 0);
+    CHECK(mevent != 0);
+    OK(CALL(fence, 9, 90ULL, mevent));
+    CHECK(WaitForSingleObject(mevent, 5000) == 0);
+    CloseHandle(mevent);
+    // Verify per-slot routing: magenta in target zero, cyan in target one.
+    u8 *mpix0 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &mpix0));
+    CHECK(mpix0 != 0);
+    u8 *mc0 = mpix0 + 32 * 256 + 32 * 4;
+    CHECK(mc0[0] == 0xff && mc0[1] == 0x00 && mc0[2] == 0xff && mc0[3] == 0xff);
+    if (mc0[2] != 0xff) ExitProcess((u64)(2600 + mc0[2]));
+    if (mc0[3] != 0xff) ExitProcess((u64)(2900 + mc0[3]));
+    CALL(texreadback, 9, 0ULL, 0ULL);
+    u8 *mpix1 = 0;
+    OK(CALL(depthreadback, 8, 0ULL, 0ULL, &mpix1));
+    CHECK(mpix1 != 0);
+    u8 *mc1 = mpix1 + 32 * 256 + 32 * 4;
+    CHECK(mc1[0] == 0x00 && mc1[1] == 0xff && mc1[2] == 0xff && mc1[3] == 0xff);
+    CALL(depthreadback, 9, 0ULL, 0ULL);
+
     // ---- Negatives: bundle legality. A resource barrier and a nested
     // ExecuteBundle are illegal inside a bundle and must fail at record
     // time, exactly as Microsoft Learn documents. ----

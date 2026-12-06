@@ -89,6 +89,21 @@ def pixel_program():
     ]
 
 
+def pixel_mrt_program():
+    # Two render target outputs: the interpolated varying goes to o0
+    # unchanged and channel-permuted to o1, so the two targets must
+    # observe distinct colors from one draw.
+    return [
+        inst("dcl_global_flags"),
+        inst("dcl_input_ps", operand("v", 0, mask="xyzw"), control=2 << 11),
+        inst("dcl_output", operand("o", 0, mask="xyzw")),
+        inst("dcl_output", operand("o", 1, mask="xyzw")),
+        inst("mov", operand("o", 0, mask="xyzw"), operand("v", 0)),
+        inst("mov", operand("o", 1, mask="xyzw"), operand("v", 0, swizzle="yzxw")),
+        inst("ret"),
+    ]
+
+
 def pixel_textured_program():
     # Sample t0 with sampler s0 at the interpolated varying; the COLOR
     # semantic carries uv coordinates in xy for this fixture.
@@ -259,6 +274,20 @@ def pixel_textured_dxbc():
     ])
 
 
+def pixel_mrt_dxbc():
+    ps = pixel_mrt_program()
+    color_in = ("COLOR", 0, 0, 3, 0, 15, 15)
+    target0 = ("SV_Target", 0, 64, 3, 0, 15, 0)
+    target1 = ("SV_Target", 1, 64, 3, 1, 15, 1)
+    return container([
+        ("RDEF", reflection(0xffff0500, [], [])),
+        ("ISGN", signature([color_in])),
+        ("OSGN", signature([target0, target1])),
+        ("SHEX", shader(0, ps)),
+        ("STAT", statistics(ps, 0)),
+    ])
+
+
 def vertex_instanced_program():
     # Transform as in vertex_program, then shift x by half the instance
     # number: the instance ID arrives in v2.x as an integer system value.
@@ -398,6 +427,8 @@ def build() -> str:
         + c_array("textured_rts0_blob", textured_rts0_payload())
         + "\n"
         + c_array("vertex_instanced_dxbc", vertex_instanced_dxbc())
+        + "\n"
+        + c_array("pixel_mrt_dxbc", pixel_mrt_dxbc())
         + "\n"
     )
 

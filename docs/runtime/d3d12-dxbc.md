@@ -165,6 +165,20 @@ texture dimension, extent and format exactly.
   for the copy pipeline, allocator lifecycle and barrier-violation
   diagnostics.
 
+The multiple-render-target frame draws one triangle through a dual-output
+pixel shader into two targets in a single pass and checks both pixel-exactly:
+slot zero observes the varying unchanged (magenta), slot one the permuted
+varying (cyan). Execution validates each active target's barrier state,
+shared extent and exact per-slot format agreement with the contiguous
+`RTVFormats` array; per the documented semantics the pipeline's
+`NumRenderTargets` decides how many outputs are written, extra bound targets
+stay inactive and writes to unbound slots are discarded rather than rejected.
+Mutation testing kills a revert of the descriptor-stride fix through this
+frame: descriptor handles encode the slot index in 32-byte units of handle
+space, so `GetDescriptorHandleIncrementSize` now reports 32 for every heap
+type — previously RTV/DSV reported 8, which aliased every odd slot to index
+zero and wrote both targets' outputs into the slot-zero resource.
+
 ## Native Metal execution
 
 Every dispatch and draw also executes on the native Metal GPU when a
@@ -247,7 +261,8 @@ alias lifetime rules.
 
 ## Honest gaps (not implemented in this slice)
 
-- Graphics is a bounded slice: one render target, depth is D32-float
+- Graphics is a bounded slice: one to four render targets (the
+  multipass witness exercises two), depth is D32-float
   or depth24/stencil8 with stencil test/operations, indexed draws admit
   R16/R32 index buffers, blending limited to the classic
   SRC_ALPHA/INV_SRC_ALPHA/ADD combination, one scissor rectangle,

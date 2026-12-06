@@ -576,6 +576,8 @@ struct Pso {
     ps: Vec<u8>,
     input_elements: Vec<InputElement>,
     num_rts: u32,
+    /// Per-slot render target formats for the first `num_rts` slots.
+    rtv_formats: [u32; 4],
     rtv_format: u32,
     cull_mode: u32,
     front_ccw: bool,
@@ -1157,6 +1159,7 @@ impl D3d12 {
                         ps: Vec::new(),
                         input_elements: Vec::new(),
                         num_rts: 0,
+                        rtv_formats: [0; 4],
                         rtv_format: 0,
                         cull_mode: 0,
                         front_ccw: false,
@@ -1265,13 +1268,25 @@ impl D3d12 {
                     }
                 }
                 let num_rts = memory.read_u32(desc + 576).map_err(|_| E_POINTER)?;
-                if num_rts == 0 || num_rts > 1 {
+                if num_rts == 0 || num_rts > 4 {
                     return Err(E_NOTIMPL);
                 }
-                let rtv_format = memory.read_u32(desc + 580).map_err(|_| E_POINTER)?;
-                if !matches!(rtv_format, 28 | 87) {
-                    return Err(E_NOTIMPL);
+                // RTVFormats[0..8] begins at offset 580; each active slot
+                // must carry one of the admitted formats.
+                let mut rtv_formats = [0u32; 4];
+                for (slot, slot_format) in rtv_formats.iter_mut().enumerate() {
+                    if slot >= num_rts as usize {
+                        break;
+                    }
+                    let format = memory
+                        .read_u32(desc + 580 + slot as u64 * 4)
+                        .map_err(|_| E_POINTER)?;
+                    if !matches!(format, 28 | 87) {
+                        return Err(E_NOTIMPL);
+                    }
+                    *slot_format = format;
                 }
+                let rtv_format = rtv_formats[0];
                 let topology_type = memory.read_u32(desc + 572).map_err(|_| E_POINTER)?;
                 if topology_type != 3 {
                     // Triangle lists only in this bounded slice.
@@ -1350,6 +1365,7 @@ impl D3d12 {
                         input_elements: elements,
                         num_rts,
                         rtv_format,
+                        rtv_formats,
                         cull_mode,
                         front_ccw,
                         write_mask,
@@ -1661,11 +1677,12 @@ impl D3d12 {
     }
 
     fn increment(&self, heap_type: u32) -> u64 {
+        // Descriptor handles encode the slot index in units of 32 bytes of
+        // handle space (see the `(handle & 0xffff) / 32` decodes), so every
+        // heap type must report that same stride: any smaller stride would
+        // make distinct slots alias to index zero.
         match heap_type {
-            HEAP_CBV_SRV_UAV => 32,
-            HEAP_SAMPLER => 16,
-            HEAP_RTV => 8,
-            HEAP_DSV => 8,
+            HEAP_CBV_SRV_UAV | HEAP_SAMPLER | HEAP_RTV | HEAP_DSV => 32,
             _ => 0,
         }
     }
@@ -2853,6 +2870,7 @@ impl D3d12 {
             front_ccw,
             write_mask,
             num_rts,
+            rtv_formats,
             depth_enable,
             depth_write,
             depth_func,
@@ -2881,6 +2899,7 @@ impl D3d12 {
                 pso.front_ccw,
                 pso.write_mask,
                 pso.num_rts,
+                pso.rtv_formats,
                 pso.depth_enable,
                 pso.depth_write,
                 pso.depth_func,
@@ -2962,15 +2981,25 @@ impl D3d12 {
                 }
             }
         }
-        if render_targets.len() != num_rts as usize {
-            return Err(E_INVALIDARG);
-        }
-        let [rt_handle] = render_targets else {
-            return Err(E_INVALIDARG);
-        };
-        let (rt_resource, _) = self.view_at(*rt_handle)?;
-        let (width, height, format) = {
-            let r = self.kind(rt_resource, |k| match k {
+        // Microsoft Learn documents the pipeline render-target count as the
+        // number of outputs written; extra bound targets are inactive and
+        // writes to unbound slots are discarded, never an error.
+        let active_rts = render_targets.len().min(num_rts as usize);
+        // Resolve every render target slot: each must be a view onto a
+        // texture in the documented RENDER_TARGET state whose format
+        // matches the pipeline slot, and all targets share one extent.
+        let mut rt_resources = Vec::with_capacity(render_targets.len());
+        let mut rt_formats = Vec::with_capacity(render_targets.len());
+        let mut width = 0usize;
+        let mut height = 0usize;
+        for (slot, (handle, &slot_rtv_format)) in render_targets
+            .iter()
+            .take(active_rts)
+            .zip(rtv_formats.iter())
+            .enumerate()
+        {
+            let (resource, _) = self.view_at(*handle)?;
+            let r = self.kind(resource, |k| match k {
                 Kind::Resource(r) => Some(r),
                 _ => None,
             })?;
@@ -2980,11 +3009,19 @@ impl D3d12 {
             if r.dimension_buffer || r.width == 0 || r.width > 512 || r.height > 512 {
                 return Err(E_INVALIDARG);
             }
-            if r.format != rtv_format {
+            if r.format != slot_rtv_format {
                 return Err(E_INVALIDARG);
             }
-            (r.width as usize, r.height as usize, r.format)
-        };
+            if slot == 0 {
+                width = r.width as usize;
+                height = r.height as usize;
+            } else if r.width as usize != width || r.height as usize != height {
+                return Err(E_INVALIDARG);
+            }
+            rt_resources.push(resource);
+            rt_formats.push(r.format);
+        }
+        let _ = rtv_format; // slot-zero format now validated per target
         // Gather input-assembler streams: signature register zero is the
         // position stream, register one the auxiliary stream.
         let container = xenora_dxbc::container::Container::parse(&vs_bytes).map_err(|_| E_FAIL)?;
@@ -3083,19 +3120,23 @@ impl D3d12 {
                 }
             }
         }
-        let color = {
-            let r = self.kind(rt_resource, |k| match k {
+        // Stage every render target's current contents; BGRA targets
+        // swizzle into the canonical RGBA ordering the raster expects.
+        let mut color_inputs: Vec<Vec<u8>> = Vec::with_capacity(rt_resources.len());
+        for (&resource, &slot_format) in rt_resources.iter().zip(rt_formats.iter()) {
+            let r = self.kind(resource, |k| match k {
                 Kind::Resource(r) => Some(r),
                 _ => None,
             })?;
             let mut bytes = r.bytes.clone();
-            if format == 87 {
+            if slot_format == 87 {
                 for pixel in bytes.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
                 }
             }
-            bytes
-        };
+            color_inputs.push(bytes);
+        }
+        let color = color_inputs[0].clone();
         let depth_state = if depth_enable {
             if depth_target == 0 {
                 return Err(E_FAIL);
@@ -3268,6 +3309,14 @@ impl D3d12 {
         let ps_container =
             xenora_dxbc::container::Container::parse(&ps_bytes).map_err(|_| E_FAIL)?;
         let ps = ps_container.shader().map_err(|_| E_FAIL)?;
+        // Targets beyond the first ride the documented MRT channels;
+        // independent blend is not yet implemented, so every additional
+        // slot reuses the shared blend state.
+        let additional_colors: Vec<&[u8]> = color_inputs[1..]
+            .iter()
+            .map(|bytes| bytes.as_slice())
+            .collect();
+        let additional_blends: Vec<BlendState> = vec![raster.blend; additional_colors.len()];
         let (mrt_result, _) = render_bound_extended_uavs(
             &vs,
             &ps,
@@ -3276,6 +3325,8 @@ impl D3d12 {
             RasterPassOptions {
                 stencil: stencil_state,
                 ids: system_ids.as_deref(),
+                additional_colors: &additional_colors,
+                additional_blends: &additional_blends,
                 ..Default::default()
             },
             None,
@@ -3306,8 +3357,8 @@ impl D3d12 {
                 wireframe: false,
                 inputs: &inputs,
                 state: &raster,
-                additional_colors: &[],
-                additional_blends: &[],
+                additional_colors: &additional_colors,
+                additional_blends: &additional_blends,
                 stencil: stencil_state,
                 mip_levels: &[],
                 mip_filter: xenora_dxbc::interp::Filter::Point,
@@ -3334,7 +3385,16 @@ impl D3d12 {
                 }
             }
         }
-        self.writeback_color(state, rt_resource, result_color, format)?;
+        for (slot, (&resource, &slot_format)) in
+            rt_resources.iter().zip(rt_formats.iter()).enumerate()
+        {
+            let slot_color = if slot == 0 {
+                result_color.clone()
+            } else {
+                mrt_result.colors.get(slot).cloned().ok_or(E_FAIL)?
+            };
+            self.writeback_color(state, resource, slot_color, slot_format)?;
+        }
         if let (Some((depth_resource, _)), Some(out_words)) = (depth_state, mrt_result.depth) {
             let bytes: Vec<u8> = out_words
                 .iter()
@@ -4001,22 +4061,29 @@ impl D3d12 {
                 push!(Command::Viewports(vec![viewport]))
             }
             "OMSetRenderTargets" => {
+                // Bounded to the array form (RTsSingleHandleToDescriptorRange
+                // false) with one to four render targets plus an optional
+                // depth-stencil handle.
                 let count = arg(args, memory, 1)? as usize;
                 let array = arg(args, memory, 2)?;
-                if count != 1 || array == 0 {
+                if count == 0 || count > 4 || array == 0 {
                     return Err(E_NOTIMPL);
                 }
-                let handle = memory.read_u64(array).map_err(|_| E_POINTER)?;
+                let mut handles = Vec::with_capacity(count);
+                for n in 0..count {
+                    handles.push(
+                        memory
+                            .read_u64(array + n as u64 * 8)
+                            .map_err(|_| E_POINTER)?,
+                    );
+                }
                 let dsv_ptr = arg(args, memory, 4)?;
                 let dsv = if dsv_ptr != 0 {
                     memory.read_u64(dsv_ptr).map_err(|_| E_POINTER)?
                 } else {
                     0
                 };
-                push!(Command::RenderTargets {
-                    handles: vec![handle],
-                    dsv,
-                })
+                push!(Command::RenderTargets { handles, dsv })
             }
             "ClearRenderTargetView" => {
                 let handle = arg(args, memory, 1)?;

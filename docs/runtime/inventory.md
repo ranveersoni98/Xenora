@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 5083 |
+| Canonical services | 5091 |
 | Typed registry services | 1845 |
-| Manual code registrations | 3238 |
+| Manual code registrations | 3246 |
 | Canonical libraries | 109 |
 | Implemented | 546 |
-| Partial | 4455 |
+| Partial | 4463 |
 | Stub | 82 |
 | Data-import services | 24 |
 | Aliases of every kind | 1507 |
@@ -105,7 +105,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_com_objects.dll</code> | <code>xenora-fixture</code> | 25 | 0 | 25 | 0 | 0 | 25 | 0 | 0 |
 | <code>xenora_d2d1_internal.dll</code> | <code>xenora-fixture</code> | 109 | 0 | 109 | 0 | 0 | 109 | 0 | 0 |
 | <code>xenora_d3d11_internal.dll</code> | <code>xenora-fixture</code> | 363 | 0 | 363 | 0 | 0 | 363 | 0 | 0 |
-| <code>xenora_d3d12_internal.dll</code> | <code>xenora-fixture</code> | 190 | 0 | 190 | 0 | 0 | 190 | 0 | 0 |
+| <code>xenora_d3d12_internal.dll</code> | <code>xenora-fixture</code> | 198 | 0 | 198 | 0 | 0 | 198 | 0 | 0 |
 | <code>xenora_d3d12_xs_fixture.dll</code> | <code>xenora-fixture</code> | 10 | 0 | 10 | 0 | 0 | 10 | 0 | 0 |
 | <code>xenora_d3d9_internal.dll</code> | <code>xenora-fixture</code> | 420 | 0 | 420 | 0 | 0 | 420 | 0 | 0 |
 | <code>xenora_d3d_blob.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |

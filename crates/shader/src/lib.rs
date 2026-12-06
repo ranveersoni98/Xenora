@@ -9071,3 +9071,22 @@ mod tests {
         assert_eq!((xor.zero, xor.one), (!0b0110, 0b0110));
     }
 }
+
+
+// PHOENIX_COMPUTE_BATCH_V8: reuse the production bounded decoder. A successful
+// decode proves instruction framing/branch targets, not GPU execution.
+pub fn phoenix_v8_native_decode_census(
+    bytes: &[u8],
+) -> Result<(usize, usize), CompileError> {
+    let decoded = decode_fixture(Architecture::Gfx1030, bytes)?;
+    let branches = decoded.iter().filter(|i| i.branch_target().is_some()).count();
+    Ok((decoded.len(), branches))
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v8_native_decode_census_test() {
+    assert_eq!(phoenix_v8_native_decode_census(&0xbf810000u32.to_le_bytes()).unwrap(), (1,0));
+    assert!(phoenix_v8_native_decode_census(&[]).is_err());
+    assert!(phoenix_v8_native_decode_census(&[0;3]).is_err());
+}

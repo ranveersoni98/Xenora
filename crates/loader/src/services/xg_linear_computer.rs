@@ -161,7 +161,7 @@ pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
     let q = |o: usize| u64::from_le_bytes(d[o..o+8].try_into().unwrap());
     let h = |o: usize| u16::from_le_bytes(d[o..o+2].try_into().unwrap());
     if w(0) != 3 || q(16) != 1 || w(24) != 1 || h(28) != 1 || h(30) != 1
-        || w(32) != 28 || w(36) != 1 || w(40) != 0 || w(48) != 0x300000 {
+        || !matches!(w(32), 28 | 30) || w(36) != 1 || w(40) != 0 || w(48) != 0x300000 {
         return None;
     }
     match (w(44), q(8)) {
@@ -231,7 +231,7 @@ fn parse_with_policy(
     let element = match w(32) {
         2 => 16,
         10 => 8,
-        28 | 29 | 41 | 87 | 91 => 4,
+        28 | 29 | 30 | 41 | 87 | 91 => 4,
         49 | 54 | 56 => 2,
         61 | 65 => 1,
         _ => return Err(UNSUPPORTED),
@@ -392,6 +392,57 @@ impl SurfaceLayout {
         b
     }
 }
+// PHOENIX_GRAPHICS_BATCH_V7: checked, staged copies for the existing standard
+// surface model. These are host-layout operations, not arbitrary Xbox tiling.
+fn phoenix_v7_copy_surface(
+    layout: SurfaceLayout, m: &mut crate::memory::GuestMemory,
+    tiled: u64, linear: u64, plane: u64, subresource: u64,
+    row: u64, depth: u64, into: bool,
+) -> Result<(), u64> {
+    const CAP: u64 = 64 * 1024 * 1024;
+    if plane != 0 || tiled == 0 || linear == 0 || layout.mips == 0 {
+        return Err(INVALID);
+    }
+    let mip = (subresource % u64::from(layout.mips)) as u32;
+    let slice = subresource / u64::from(layout.mips);
+    if slice >= u64::from(layout.layers) { return Err(INVALID); }
+    let (offset, width, height) = layout.mip_layout(mip).ok_or(INVALID)?;
+    let surface = SurfaceComputer::new(width, height, layout.element, layout.swizzle).ok_or(INVALID)?;
+    let row_bytes = width.checked_mul(layout.element).ok_or(INVALID)?;
+    if row < row_bytes { return Err(INVALID); }
+    let linear_len = row.checked_mul(u64::from(height)-1)
+        .and_then(|n| n.checked_add(row_bytes)).ok_or(INVALID)?;
+    if depth != 0 && depth < linear_len { return Err(INVALID); }
+    let tiled_len = surface.size();
+    if tiled_len > CAP || linear_len > CAP { return Err(UNSUPPORTED); }
+    let at = slice.checked_mul(layout.layer_bytes).and_then(|v| v.checked_add(offset))
+        .and_then(|v| tiled.checked_add(v)).ok_or(INVALID)?;
+    if !disjoint(at,tiled_len,linear,linear_len) { return Err(INVALID); }
+    let (tn,ln) = (tiled_len as usize,linear_len as usize);
+    // Snapshot the source and destination before touching guest memory. Padding
+    // stays unchanged, and malformed pointers cannot cause a partial copy.
+    let mut tb=Vec::new(); tb.try_reserve_exact(tn).map_err(|_|OOM)?; tb.resize(tn,0);
+    let mut lb=Vec::new(); lb.try_reserve_exact(ln).map_err(|_|OOM)?; lb.resize(ln,0);
+    m.read_bytes(at,&mut tb).map_err(|_|INVALID)?;
+    m.read_bytes(linear,&mut lb).map_err(|_|INVALID)?;
+    if into { m.validate_access(at,tn,"write").map_err(|_|INVALID)?; }
+    else { m.validate_access(linear,ln,"write").map_err(|_|INVALID)?; }
+    let e=layout.element as usize;
+    for y in 0..u64::from(height) {
+        for x in 0..width {
+            let t=usize::try_from(surface.texel(x,y).ok_or(INVALID)?).map_err(|_|INVALID)?;
+            let l=usize::try_from(y*row+x*layout.element).map_err(|_|INVALID)?;
+            if t.checked_add(e).is_none_or(|v|v>tn) || l.checked_add(e).is_none_or(|v|v>ln) {
+                return Err(INVALID);
+            }
+            if into { tb[t..t+e].copy_from_slice(&lb[l..l+e]); }
+            else { lb[l..l+e].copy_from_slice(&tb[t..t+e]); }
+        }
+    }
+    if into { m.write_bytes(at,&tb).map_err(|_|INVALID)?; }
+    else { m.write_bytes(linear,&lb).map_err(|_|INVALID)?; }
+    Ok(())
+}
 struct Computer {
     refs: u32,
     layout: SurfaceLayout,
@@ -468,9 +519,25 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                     }
                     Ok(offset)
                 }
-                // These slots have insufficient ABI evidence. Do not report
-                // successful copying, tiling, or unknown scalar returns.
-                8..=10 => Ok(UNSUPPORTED),
+                8 | 9 => {
+                    // Win64 XG interface: CopyInto(tiled,plane,subresource,linear,row,depth)
+                    // CopyFrom(linear,plane,subresource,sample,tiled,row,depth).
+                    let (tiled,linear,row,depth) = if slot == 8 {
+                        (a.rdx, a.get(4,m).map_err(fault)?, a.get(5,m).map_err(fault)?, a.get(6,m).map_err(fault)?)
+                    } else {
+                        if a.get(4,m).map_err(fault)? as u32 != 0 { return Ok(UNSUPPORTED); }
+                        (a.get(5,m).map_err(fault)?, a.rdx, a.get(6,m).map_err(fault)?, a.get(7,m).map_err(fault)?)
+                    };
+                    // PHOENIX_COMPUTE_BATCH_V8: pitches are UINT, not pointer-sized.
+                    let row=u64::from(row as u32);
+                    let depth=u64::from(depth as u32);
+                    let result=phoenix_v7_copy_surface(c.layout,m,tiled,linear,a.r8 as u32 as u64,a.r9 as u32 as u64,row,depth,slot==8);
+                    if std::env::var_os("XENORA_XG_TRACE").is_some() {
+                        eprintln!("[PHOENIX-V7-XG-COPY] slot={slot} row={row} depth={depth} result={result:?}");
+                    }
+                    Ok(result.err().unwrap_or(0))
+                }
+                10 => Ok(UNSUPPORTED),
                 _ => Err(LIMIT),
             }
         });
@@ -796,5 +863,29 @@ mod tests {
         assert!(disjoint(10, 10, 20, 8));
         assert!(!disjoint(10, 10, 19, 8));
         assert!(!disjoint(u64::MAX, 1, 0, 1));
+    }
+}
+
+#[cfg(test)]
+mod phoenix_v7_copy_tests {
+    use super::*;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    #[test]
+    fn phoenix_v7_uint_copy_roundtrip() {
+        let mut d=[0u8;56];
+        for (o,v) in [(0,3u32),(16,1),(24,1),(28,0x10001),(32,30),(36,1),(48,0x300000)] {
+            d[o..o+4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(phoenix_v4_surface_mode(&d),Some(0x105));
+        let (layout,_)=parse_with_policy(&d,true).unwrap();
+        let mut m=GuestMemory::new();
+        for base in [0x40000,0x50000,0x60000] {m.map_region(base,4096,MemoryPermissions::READ_WRITE).unwrap();}
+        m.write_bytes(0x50000,&[7,8,9,10]).unwrap();
+        phoenix_v7_copy_surface(layout,&mut m,0x40000,0x50000,0,0,4,4,true).unwrap();
+        phoenix_v7_copy_surface(layout,&mut m,0x40000,0x60000,0,0,4,4,false).unwrap();
+        let mut out=[0u8;4]; m.read_bytes(0x60000,&mut out).unwrap();
+        assert_eq!(out,[7,8,9,10]);
+        assert!(phoenix_v7_copy_surface(layout,&mut m,0x40000,0x50000,0,0,3,4,true).is_err());
+        assert!(phoenix_v7_copy_surface(layout,&mut m,0x40000,0x40000,0,0,4,4,true).is_err());
     }
 }

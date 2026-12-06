@@ -1623,3 +1623,114 @@ pub fn phoenix_v3_extract_numeric_programs(container: &[u8], expected: ShaderSta
     let part=parsed.part(&DXIL_MAGIC).ok_or("missing DXIL")?;
     phoenix_v3_extract_part(part,expected)
 }
+
+
+// PHOENIX_COMPUTE_BATCH_V8: independently authored bounded FSPX reader. The
+// ACCC part can carry this envelope rather than a DXIL/XDAT native record.
+// Preserve threadgroup and register information without inventing a root ABI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoenixV8Fspx {
+    pub code: Vec<u8>,
+    pub threads: [u32;3],
+    pub wave32: bool,
+    pub pgm_rsrc: [u32;2],
+    pub metadata_bytes: usize,
+}
+pub fn phoenix_v8_extract_fspx(part: &[u8]) -> Result<PhoenixV8Fspx, &'static str> {
+    if part.len()>MAX_CONTAINER_BYTES || part.get(..4)!=Some(&b"FSPX"[..]) || v2_u32(part,4)?!=1 {
+        return Err("not supported FSPX v1");
+    }
+    let n=v2_u32(part,8)? as usize;
+    if !(1..=64).contains(&n) {return Err("FSPX entry count");}
+    let header=16+n*16;
+    v2_span(part,0,header)?;
+    let mut spans:Vec<(usize,usize)>=Vec::with_capacity(n);
+    let mut entries=std::collections::BTreeMap::new();
+    for i in 0..n {
+        let at=16+i*16;
+        let k=v2_u32(part,at)?;
+        let o=v2_u32(part,at+4)? as usize;
+        let len=v2_u32(part,at+8)? as usize;
+        if o<header || len==0 {return Err("FSPX invalid entry");}
+        let b=v2_span(part,o,len)?;
+        let end=o.checked_add(len).ok_or("FSPX overflow")?;
+        if spans.iter().any(|&(a,z)|o<z && a<end) {return Err("FSPX overlap");}
+        spans.push((o,end));
+        if entries.insert(k,b).is_some() {return Err("FSPX duplicate entry");}
+    }
+    let regs=*entries.get(&0).ok_or("FSPX registers absent")?;
+    let code=*entries.get(&6).ok_or("FSPX code absent")?;
+    let meta=*entries.get(&7).ok_or("FSPX metadata absent")?;
+    if regs.len()<28 || meta.len()<24 || code.len()>MAX_NATIVE_CODE_BYTES || code.len()%4!=0 {
+        return Err("FSPX invalid code or header size");
+    }
+    if (v2_u32(meta,8)? as usize).checked_mul(4)!=Some(code.len()) {return Err("FSPX code size mismatch");}
+    let w=|o:usize| -> u32 {u16::from_le_bytes([regs[o],regs[o+1]]) as u32};
+    let threads=[w(12),w(14),w(16)];
+    let product=threads.iter().try_fold(1u32,|a,&b|a.checked_mul(b)).ok_or("FSPX group overflow")?;
+    if threads.contains(&0) || product>1024 {return Err("FSPX invalid threadgroup");}
+    Ok(PhoenixV8Fspx{code:code.to_vec(),threads,wave32:w(18)&16!=0,
+        pgm_rsrc:[v2_u32(regs,20)?,v2_u32(regs,24)?],metadata_bytes:meta.len()})
+}
+
+/// Read-only native decode and compute-lowering evidence. Do not expose guest
+/// code or generated source in logs; do not install a pipeline from a probe.
+pub fn phoenix_v8_probe_native(container:&[u8], stage:ShaderStage, lower_compute:bool) {
+    use xenora_shader::{Architecture,phoenix_v8_native_decode_census};
+    // Bound repeated compilation and decode in diagnostic runs.
+    static PROBES:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+    if PROBES.fetch_add(1,std::sync::atomic::Ordering::Relaxed)>=128 {return;}
+    let inspect=|code:&[u8],wave:Option<bool>,kind:&str| {
+        match phoenix_v8_native_decode_census(code) {
+            Ok((insns,branches))=>eprintln!("[PHOENIX-V8-ISA] stage={} kind={kind} bytes={} instructions={insns} branches={branches} wave32={wave:?}",stage.name(),code.len()),
+            Err(e)=>eprintln!("[PHOENIX-V8-ISA] stage={} kind={kind} bytes={} decode_error={e:?}",stage.name(),code.len()),
+        }
+        // Only probe the existing bounded compiler; it does not implement the
+        // console's resource layout or wave64 lowering. Never use this result
+        // for real dispatch. Avoid applying a fixture ABI to unknown wave64.
+        if lower_compute && stage==ShaderStage::Compute && wave==Some(true) {
+            match xenora_shader::compile(Architecture::Gfx1030,code) {
+                Ok(out)=>eprintln!("[PHOENIX-V8-MSL] stage=compute bytes={} output={:?} execution=unverified",out.msl.len(),out.compute_output),
+                Err(e)=>eprintln!("[PHOENIX-V8-MSL] stage=compute rejected={e:?}"),
+            }
+        }
+    };
+    if stage==ShaderStage::Compute {
+        if let Ok(c)=DxbcContainer::parse(container) {
+            if let Some(p)=c.part(b"ACCC") {
+                match phoenix_v8_extract_fspx(p) {
+                    Ok(p)=>{eprintln!("[PHOENIX-V8-FSPX] group={:?} wave32={} rsrc={:x?} metadata_bytes={}",p.threads,p.wave32,p.pgm_rsrc,p.metadata_bytes);inspect(&p.code,Some(p.wave32),"FSPX");},
+                    Err(e)=>eprintln!("[PHOENIX-V8-FSPX] rejected={e}"),
+                }
+                return;
+            }
+        }
+    }
+    match phoenix_v3_extract_numeric_programs(container,stage) {
+        Ok(programs)=>for p in programs {inspect(&p.code,Some(p.record.wave32),"XDAT");},
+        Err(reason)=>match ConsoleShader::parse(container,stage) {
+            Ok(s)=>match s.code(stage) {Some(code)=>inspect(code,None,"authored"),None=>eprintln!("[PHOENIX-V8-ISA] stage={} no native code",stage.name())},
+            Err(e)=>eprintln!("[PHOENIX-V8-ISA] stage={} extraction={reason} authored={e}",stage.name()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod phoenix_v8_fspx_tests {
+    use super::*;
+    fn fixture()->Vec<u8>{
+        let mut p=vec![0u8;120];p[..4].copy_from_slice(b"FSPX");
+        for (o,v) in [(4,1u32),(8,3),(12,120),(16,0),(20,64),(24,28),(32,6),(36,92),(40,4),(48,7),(52,96),(56,24),(76,1|(1<<16)),(80,1|(16<<16)),(92,0xbf810000),(104,1)] {
+            p[o..o+4].copy_from_slice(&v.to_le_bytes());
+        }
+        p
+    }
+    #[test]fn phoenix_v8_fspx_bounds_and_group(){
+        let p=fixture();let f=phoenix_v8_extract_fspx(&p).unwrap();
+        assert_eq!(f.threads,[1,1,1]);assert!(f.wave32);assert_eq!(f.code,0xbf810000u32.to_le_bytes());
+        assert!(phoenix_v8_extract_fspx(&p[..119]).is_err());
+        let mut bad=p.clone();bad[36..40].copy_from_slice(&64u32.to_le_bytes());assert!(phoenix_v8_extract_fspx(&bad).is_err());
+        let mut bad=p.clone();bad[76..80].fill(0);assert!(phoenix_v8_extract_fspx(&bad).is_err());
+        let mut bad=p;bad[104..108].fill(0);assert!(phoenix_v8_extract_fspx(&bad).is_err());
+    }
+}

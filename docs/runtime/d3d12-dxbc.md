@@ -202,6 +202,18 @@ the non-reentrant DXGI service mutex self-deadlocked when the GetBuffer
 dispatch re-acquired it through the bridge — the classification now
 drops the guard before dispatching.
 
+`CreateCommandSignature` and `ExecuteIndirect` now replay indirect
+draws and dispatches. Signatures are bounded to a single argument
+descriptor of type DRAW, DRAW_INDEXED or DISPATCH with validated byte
+stride; replay reads the argument records at execution time — copies
+earlier in the same list are observed, exactly as the hardware contract
+requires — expands them inline into the concrete commands and enforces
+the documented INDIRECT_ARGUMENT state on the argument buffer plus the
+count-buffer clamp and anti-DoS bounds. The witness drives its verified
+triangle draw indirectly through a byte-identical argument record, and
+the negative — a full pipeline whose argument buffer never entered
+INDIRECT_ARGUMENT — is mutation-tested as load-bearing.
+
 `CopyDescriptorsSimple` and a bounded `CopyDescriptors` now perform
 real descriptor copies between same-type heaps — replacing what was a
 silent no-op returning success. Ranges validate heap types and bounds,

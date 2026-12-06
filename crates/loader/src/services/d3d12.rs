@@ -34,6 +34,7 @@ const STATE_PIXEL_SRV: u32 = 0x80;
 const STATE_COPY_DEST: u32 = 0x400;
 const STATE_COPY_SOURCE: u32 = 0x200;
 const STATE_GENERIC_READ: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x200;
+const STATE_INDIRECT_ARGUMENT: u32 = 0x100;
 
 // Heap types.
 const HEAP_DEFAULT: u32 = 1;
@@ -99,6 +100,11 @@ const IID_PSO: [u8; 16] = [
 const IID_HEAP: [u8; 16] = [
     0x1b, 0x81, 0x2f, 0x8e, 0x27, 0x45, 0x47, 0x42, 0x9e, 0x76, 0x3d, 0x4c, 0x8b, 0xbd, 0x1e, 0x8b,
 ];
+// IID_ID3D12CommandSignature from the public Windows SDK d3d12.h:
+// C36A797C-EC80-4F0A-8985-A7B2475082D1.
+const IID_COMMAND_SIG: [u8; 16] = [
+    0x7c, 0x79, 0x6a, 0xc3, 0x80, 0xec, 0x0a, 0x4f, 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Iface {
@@ -112,6 +118,7 @@ enum Iface {
     RootSig,
     Pso,
     Heap,
+    CommandSig,
 }
 
 impl Iface {
@@ -126,6 +133,7 @@ impl Iface {
         Iface::RootSig,
         Iface::Pso,
         Iface::Heap,
+        Iface::CommandSig,
     ];
 
     fn iid(self) -> [u8; 16] {
@@ -140,6 +148,7 @@ impl Iface {
             Iface::RootSig => IID_ROOT_SIG,
             Iface::Pso => IID_PSO,
             Iface::Heap => IID_HEAP,
+            Iface::CommandSig => IID_COMMAND_SIG,
         }
     }
 
@@ -346,6 +355,16 @@ impl Iface {
                 // 8
                 "GetCachedBlob",
             ],
+            Iface::CommandSig => &[
+                "QueryInterface",
+                "AddRef",
+                "Release",
+                "GetPrivateData",
+                "SetPrivateData",
+                "SetPrivateDataInterface",
+                "SetName",
+                "GetDevice",
+            ],
             Iface::Heap => &[
                 "QueryInterface",
                 "AddRef",
@@ -427,6 +446,16 @@ enum Command {
         x: u32,
         y: u32,
         z: u32,
+    },
+    ExecuteIndirect {
+        /// 0 = DRAW, 1 = DRAW_INDEXED, 2 = DISPATCH.
+        arg_type: u32,
+        stride: u32,
+        max_count: u32,
+        arg_va: u64,
+        arg_offset: u64,
+        count_va: u64,
+        count_offset: u64,
     },
     SetPipeline(u64),
     SetComputeRoot(#[allow(dead_code)] u64),
@@ -515,6 +544,11 @@ struct Queue {
     device: u64,
 }
 
+struct CommandSig {
+    arg_type: u32,
+    stride: u32,
+}
+
 struct DescHeap {
     heap_type: u32,
     count: u32,
@@ -578,6 +612,7 @@ enum Kind {
     RootSig(RootSignature),
     Pso(Pso),
     Heap(DescHeap),
+    CommandSig(CommandSig),
 }
 
 struct Object {
@@ -934,6 +969,44 @@ impl D3d12 {
                     })),
                 )?;
                 put64(memory, out, list)?;
+                Ok(S_OK)
+            }
+            "CreateCommandSignature" => {
+                // (desc, rootSignature, riid, out) — bounded to a single
+                // indirect argument descriptor of type DRAW (0),
+                // DRAW_INDEXED (1) or DISPATCH (2). The command signature
+                // object carries only what replay needs: the argument
+                // type and the byte stride between argument records.
+                let desc = arg(args, memory, 1)?;
+                let out = arg(args, memory, 4)?;
+                put64(memory, out, 0)?;
+                if desc == 0 {
+                    return Err(E_POINTER);
+                }
+                let stride = memory.read_u32(desc).map_err(|_| E_POINTER)?;
+                let count = memory.read_u32(desc + 4).map_err(|_| E_POINTER)?;
+                let descs = memory.read_u64(desc + 8).map_err(|_| E_POINTER)?;
+                if count != 1 || descs == 0 {
+                    return Err(E_NOTIMPL);
+                }
+                // D3D12_INDIRECT_ARGUMENT_DESC is 16 bytes: type u32 at 0;
+                // draw/dispatch types carry no union payload.
+                let arg_type = memory.read_u32(descs).map_err(|_| E_POINTER)?;
+                let minimum = match arg_type {
+                    0 => 16, // D3D12_DRAW_ARGUMENTS
+                    1 => 20, // D3D12_DRAW_INDEXED_ARGUMENTS
+                    2 => 12, // D3D12_DISPATCH_ARGUMENTS
+                    _ => return Err(E_NOTIMPL),
+                };
+                if stride % 4 != 0 || stride < minimum || stride > 4096 {
+                    return Err(E_INVALIDARG);
+                }
+                let object = self.create(
+                    memory,
+                    Iface::CommandSig,
+                    Kind::CommandSig(CommandSig { arg_type, stride }),
+                )?;
+                put64(memory, out, object)?;
                 Ok(S_OK)
             }
             "CreateCommittedResource" => {
@@ -2161,7 +2234,11 @@ impl D3d12 {
         let mut scissor: Option<[i32; 4]> = None;
         let mut stencil_reference = 0u8;
         let mut graphics_tables: BTreeMap<u32, u64> = BTreeMap::new();
-        for command in commands {
+        let mut commands = commands;
+        let mut pc = 0usize;
+        while pc < commands.len() {
+            let command = commands[pc].clone();
+            pc += 1;
             match command {
                 Command::Barrier(transitions) => {
                     for (resource, before, after) in transitions {
@@ -2243,6 +2320,114 @@ impl D3d12 {
                         direct_uav.insert(index, gpuva);
                     }
                 },
+                Command::ExecuteIndirect {
+                    arg_type,
+                    stride,
+                    max_count,
+                    arg_va,
+                    arg_offset,
+                    count_va,
+                    count_offset,
+                } => {
+                    // The argument buffer must carry the documented
+                    // INDIRECT_ARGUMENT state: replay without the barrier
+                    // fails, as Microsoft Learn specifies.
+                    let arg_resource = self.resource_by_gpuva(arg_va)?;
+                    let (arg_state, arg_gpuva, arg_len) = {
+                        let r = self.kind(arg_resource, |kind| match kind {
+                            Kind::Resource(r) => Some(r),
+                            _ => None,
+                        })?;
+                        (r.state, r.gpuva, r.bytes.len() as u64)
+                    };
+                    if arg_state != STATE_INDIRECT_ARGUMENT {
+                        return Err(E_FAIL);
+                    }
+                    let count = if count_va != 0 {
+                        let count_resource = self.resource_by_gpuva(count_va)?;
+                        let (count_gpuva, count_len) = {
+                            let r = self.kind(count_resource, |kind| match kind {
+                                Kind::Resource(r) => Some(r),
+                                _ => None,
+                            })?;
+                            (r.gpuva, r.bytes.len() as u64)
+                        };
+                        let at = (count_va - count_gpuva) + count_offset;
+                        if at + 4 > count_len {
+                            return Err(E_INVALIDARG);
+                        }
+                        let r = self.kind(count_resource, |kind| match kind {
+                            Kind::Resource(r) => Some(r),
+                            _ => None,
+                        })?;
+                        let value = u32::from_le_bytes(
+                            r.bytes[at as usize..at as usize + 4]
+                                .try_into()
+                                .map_err(|_| E_FAIL)?,
+                        );
+                        if value > max_count {
+                            return Err(E_INVALIDARG); // documented anti-DoS clamp
+                        }
+                        value
+                    } else {
+                        max_count
+                    };
+                    let base = (arg_va - arg_gpuva) + arg_offset;
+                    let read = |at: u64| -> Result<u32, u64> {
+                        if at + 4 > arg_len {
+                            return Err(E_INVALIDARG);
+                        }
+                        let r = self.kind(arg_resource, |kind| match kind {
+                            Kind::Resource(r) => Some(r),
+                            _ => None,
+                        })?;
+                        Ok(u32::from_le_bytes(
+                            r.bytes[at as usize..at as usize + 4]
+                                .try_into()
+                                .map_err(|_| E_FAIL)?,
+                        ))
+                    };
+                    let mut generated = Vec::new();
+                    for index in 0..count {
+                        let record = base + u64::from(index) * u64::from(stride);
+                        match arg_type {
+                            0 => {
+                                let instances = read(record + 4)?;
+                                let start_instance = read(record + 12)?;
+                                if instances == 0 || start_instance != 0 {
+                                    return Err(E_NOTIMPL);
+                                }
+                                generated.push(Command::Draw {
+                                    vertices: read(record)?,
+                                    instances,
+                                    start: read(record + 8)?,
+                                });
+                            }
+                            1 => {
+                                let instances = read(record + 4)?;
+                                let start_instance = read(record + 16)?;
+                                if instances == 0 || start_instance != 0 {
+                                    return Err(E_NOTIMPL);
+                                }
+                                generated.push(Command::DrawIndexed {
+                                    indices: read(record)?,
+                                    instances,
+                                    start_index: read(record + 8)?,
+                                    base_vertex: read(record + 12)? as i32,
+                                });
+                            }
+                            2 => {
+                                generated.push(Command::Dispatch {
+                                    x: read(record)?,
+                                    y: read(record + 4)?,
+                                    z: read(record + 8)?,
+                                });
+                            }
+                            _ => return Err(E_NOTIMPL),
+                        }
+                    }
+                    commands.splice(pc..pc, generated);
+                }
                 Command::Dispatch { x, y, z } => {
                     self.execute_dispatch(
                         native,
@@ -3902,6 +4087,37 @@ impl D3d12 {
                     instances,
                     start_index,
                     base_vertex,
+                })
+            }
+            "ExecuteIndirect" => {
+                // (signature, maxCount, argBufferVA, argOffset,
+                // countBufferVA, countOffset) — records the indirect
+                // replay; argument bytes are read at execution time so
+                // copies earlier in the same list are observed, exactly
+                // as the hardware contract requires.
+                let signature = arg(args, memory, 1)?;
+                let max_count = arg(args, memory, 2)? as u32;
+                let arg_va = arg(args, memory, 3)?;
+                let arg_offset = arg(args, memory, 4)?;
+                let count_va = arg(args, memory, 5)?;
+                let count_offset = arg(args, memory, 6)?;
+                let (arg_type, stride) = self
+                    .kind(signature, |kind| match kind {
+                        Kind::CommandSig(sig) => Some(sig),
+                        _ => None,
+                    })
+                    .map(|sig| (sig.arg_type, sig.stride))?;
+                if max_count > 1024 {
+                    return Err(E_INVALIDARG); // documented anti-DoS bound
+                }
+                push!(Command::ExecuteIndirect {
+                    arg_type,
+                    stride,
+                    max_count,
+                    arg_va,
+                    arg_offset,
+                    count_va,
+                    count_offset,
                 })
             }
             "SetDescriptorHeaps"

@@ -43,6 +43,7 @@ static const struct Guid iid_fence = {0xa4685904, 0xfecd, 0x4094, {0x8e, 0xc5, 0
 static const struct Guid iid_root = {0xc554917a, 0x539a, 0x4ef0, {0x83, 0x38, 0x84, 0xdb, 0xd7, 0x35, 0x44, 0x22}};
 static const struct Guid iid_pso = {0x765ac71f, 0xb0e9, 0x4953, {0xa8, 0x80, 0x4b, 0xb4, 0x24, 0x22, 0x36, 0x99}};
 static const struct Guid iid_resource = {0x696423cd, 0x7c4c, 0x4ec1, {0x8c, 0x53, 0xbe, 0xeb, 0x01, 0x48, 0x59, 0x20}};
+static const struct Guid iid_sig = {0xc36a797c, 0xec80, 0x4f0a, {0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1}};
 
 // Public structure layouts of d3d12.h.
 struct HeapProps { u32 type, cpupage, mempools, visible; u64 creation_node, node_mask; };
@@ -381,6 +382,31 @@ int entry(void) {
     }
     CALL(vb, 9, 0ULL, 0ULL); // Unmap
 
+    // Indirect argument buffer carrying one D3D12_DRAW_ARGUMENTS record
+    // {3 vertices, 1 instance, 0, 0} — byte-identical to the direct draw
+    // below, so every downstream pixel check proves the indirect replay.
+    struct ResourceDesc args_desc = buf;
+    args_desc.width = 64;
+    Obj *argsbuf = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &args_desc, 0x40ULL, 0ULL, &iid_resource, &argsbuf));
+    CHECK(argsbuf != 0);
+    u32 *argdata = 0;
+    OK(CALL(argsbuf, 8, 0ULL, 0ULL, &argdata));
+    CHECK(argdata != 0);
+    argdata[0] = 3;
+    argdata[1] = 1;
+    argdata[2] = 0;
+    argdata[3] = 0;
+    CALL(argsbuf, 9, 0ULL, 0ULL); // Unmap
+    u64 argsva = CALL(argsbuf, 11, 0ULL); // GetGPUVirtualAddress
+    CHECK(argsva != 0);
+    // Command signature for a bare DRAW: one descriptor, stride 16.
+    u32 argdesc[4] = {0, 0, 0, 0};
+    u64 csd[3] = {16ULL | (1ULL << 32), (u64)&argdesc[0], 0ULL};
+    Obj *sig = 0;
+    OK(CALL(dev, 41, &csd, 0ULL, &iid_sig, &sig));
+    CHECK(sig != 0);
+
     // Fresh allocator and list: barrier to RENDER_TARGET, clear, draw.
     Obj *alloc2 = 0, *list2 = 0;
     OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc2));
@@ -403,7 +429,9 @@ int entry(void) {
     struct VbView vbview = {vbva, 96, 32};
     CALL(list2, 44, 0ULL, 1ULL, &vbview); // IASetVertexBuffers
     CALL(list2, 20, 4ULL); // IASetPrimitiveTopology triangle list
-    CALL(list2, 12, 3ULL, 1ULL, 0ULL, 0ULL); // DrawInstanced(3,1,0,0)
+    struct Barrier indirect_bar = {0, 0, argsbuf, 0, 0x2c3, 0x100, 0}; // GENERIC_READ -> INDIRECT_ARGUMENT
+    CALL(list2, 26, 1ULL, &indirect_bar);
+    CALL(list2, 59, (u64)sig, 1ULL, argsva, 0ULL, 0ULL, 0ULL); // ExecuteIndirect(sig,1,args,0,0,0)
     struct Barrier to_copy = {0, 0, rt, 0, 0x4, 0x200, 0}; // RENDER_TARGET -> COPY_SOURCE
     CALL(list2, 26, 1ULL, &to_copy);
     struct TexCopyLoc dstloc = {texreadback, 2, 0, 0, 28, 64, 64, 1, 256};
@@ -1397,6 +1425,48 @@ int entry(void) {
     Obj *nlists[1] = {nlist};
     OK(CALL(queue, 10, 1ULL, nlists)); // ExecuteCommandLists
     CHECK(CALL(chain, 8, 0ULL, 0ULL) != 0); // Present must fail in RENDER_TARGET
+
+    // ---- Negative: ExecuteIndirect over an argument buffer that never
+    // entered INDIRECT_ARGUMENT state must fail execution. The pipeline
+    // setup is complete, so only the missing state can fail it. ----
+    // A dedicated render target whose state is fully controlled here:
+    // created in COMMON and transitioned inside the negative list, so a
+    // neutered indirect validation would let the whole list succeed.
+    struct ResourceDesc negrt_desc = tex;
+    Obj *negrt = 0;
+    OK(CALL(dev, 27, &default_heap, 0ULL, &negrt_desc, 0ULL, 0ULL, &iid_resource, &negrt));
+    CHECK(negrt != 0);
+    CALL(dev, 20, (u64)negrt, 0ULL, rtv_base + rtv_stride); // CreateRenderTargetView slot 1
+    u64 negrts[1] = {rtv_base + rtv_stride};
+    Obj *negargs = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &args_desc, 0x40ULL, 0ULL, &iid_resource, &negargs));
+    CHECK(negargs != 0);
+    u32 *negdata = 0;
+    OK(CALL(negargs, 8, 0ULL, 0ULL, &negdata));
+    CHECK(negdata != 0);
+    negdata[0] = 3;
+    negdata[1] = 1;
+    negdata[2] = 0;
+    negdata[3] = 0;
+    CALL(negargs, 9, 0ULL, 0ULL);
+    u64 negva = CALL(negargs, 11, 0ULL);
+    CHECK(negva != 0);
+    Obj *ialloc = 0, *ilist = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &ialloc));
+    OK(CALL(dev, 12, 0ULL, 0ULL, ialloc, 0ULL, &iid_list, &ilist));
+    struct Barrier neg_rt_bar = {0, 0, negrt, 0, 0, 0x4, 0}; // COMMON -> RENDER_TARGET
+    CALL(ilist, 26, 1ULL, &neg_rt_bar);
+    CALL(ilist, 25, (u64)gpso_obj); // SetPipelineState
+    CALL(ilist, 30, (u64)groot); // SetGraphicsRootSignature
+    CALL(ilist, 46, 1ULL, negrts, 0ULL, 0ULL); // OMSetRenderTargets
+    CALL(ilist, 21, 1ULL, vp); // RSSetViewports
+    CALL(ilist, 36, 0ULL, 8ULL, transform, 0ULL); // SetGraphicsRoot32BitConstants
+    CALL(ilist, 44, 0ULL, 1ULL, &vbview); // IASetVertexBuffers
+    CALL(ilist, 20, 4ULL); // IASetPrimitiveTopology
+    CALL(ilist, 59, (u64)sig, 1ULL, negva, 0ULL, 0ULL, 0ULL); // ExecuteIndirect — no barrier
+    OK(CALL(ilist, 9, 0ULL)); // Close
+    Obj *ilists[1] = {ilist};
+    CHECK(CALL(queue, 10, 1ULL, ilists) != 0); // ExecuteCommandLists must fail
 
     // ---- Negative: a sampling draw whose texture never left COPY_DEST
     // must fail ExecuteCommandLists — the PIXEL_SHADER_RESOURCE barrier

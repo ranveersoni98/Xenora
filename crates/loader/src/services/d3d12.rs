@@ -522,6 +522,7 @@ struct Pso {
     cull_mode: u32,
     front_ccw: bool,
     write_mask: u8,
+    blend_enable: bool,
     depth_enable: bool,
     depth_write: bool,
     depth_func: u32,
@@ -968,6 +969,7 @@ impl D3d12 {
                         cull_mode: 0,
                         front_ccw: false,
                         write_mask: 0,
+                        blend_enable: false,
                         depth_enable: false,
                         depth_write: false,
                         depth_func: 0,
@@ -1093,6 +1095,25 @@ impl D3d12 {
                 } else if dsv_format != 0 {
                     return Err(E_INVALIDARG);
                 }
+                // D3D12_RENDER_TARGET_BLEND_DESC for RT0 starts at 128:
+                // enable @128, logic-op enable @132, src @136, dest @140,
+                // op @144, alpha triple @148/@152/@156. This slice admits
+                // the classic SRC_ALPHA/INV_SRC_ALPHA/ADD combination.
+                let blend_enable = memory.read_u32(desc + 128).map_err(|_| E_POINTER)? != 0;
+                if blend_enable {
+                    let logic = memory.read_u32(desc + 132).map_err(|_| E_POINTER)?;
+                    let src = memory.read_u32(desc + 136).map_err(|_| E_POINTER)?;
+                    let dst = memory.read_u32(desc + 140).map_err(|_| E_POINTER)?;
+                    let op = memory.read_u32(desc + 144).map_err(|_| E_POINTER)?;
+                    let src_a = memory.read_u32(desc + 148).map_err(|_| E_POINTER)?;
+                    let dst_a = memory.read_u32(desc + 152).map_err(|_| E_POINTER)?;
+                    let op_a = memory.read_u32(desc + 156).map_err(|_| E_POINTER)?;
+                    let classic = src == 5 && dst == 6 && op == 1;
+                    let classic_alpha = src_a == 5 && dst_a == 6 && op_a == 1;
+                    if logic != 0 || !classic || !classic_alpha {
+                        return Err(E_NOTIMPL);
+                    }
+                }
                 let pso = self.create(
                     memory,
                     Iface::Pso,
@@ -1108,6 +1129,7 @@ impl D3d12 {
                         cull_mode,
                         front_ccw,
                         write_mask,
+                        blend_enable,
                         depth_enable,
                         depth_write,
                         depth_func,
@@ -2008,6 +2030,7 @@ impl D3d12 {
             depth_write,
             depth_func,
             dsv_format,
+            blend_enable,
         ) = {
             let pso = self.kind(pso, |kind| match kind {
                 Kind::Pso(p) => Some(p),
@@ -2030,6 +2053,7 @@ impl D3d12 {
                 pso.depth_write,
                 pso.depth_func,
                 pso.dsv_format,
+                pso.blend_enable,
             )
         };
         let signature = self
@@ -2245,9 +2269,13 @@ impl D3d12 {
             depth_compare: if depth_enable { compare } else { None },
             depth_write: depth_enable && depth_write,
             blend: BlendState {
-                enabled: false,
+                enabled: blend_enable,
                 write_mask,
-                alpha: AlphaBlend::OneZero,
+                alpha: if blend_enable {
+                    AlphaBlend::SrcAlphaInvSrcAlpha
+                } else {
+                    AlphaBlend::OneZero
+                },
             },
             sampler: SamplerState {
                 filter: xenora_dxbc::interp::Filter::Point,

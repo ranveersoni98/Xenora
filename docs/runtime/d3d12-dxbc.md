@@ -107,6 +107,11 @@ texture dimension, extent and format exactly.
   covered center, 1.0f at the untouched corner. The pipeline validates
   the DSV format against the depth texture and requires the
   `DEPTH_WRITE` state for both clearing and drawing.
+- A fifth frame proves classic alpha blending: the blend-enabled
+  pipeline state admits only the SRC_ALPHA/INV_SRC_ALPHA/ADD
+  combination (others are rejected at creation time, negative-tested),
+  and a half-alpha white triangle over the black clear produces exact
+  128 grey, which only the correct blend equation yields.
 - A fourth frame proves indexed draws: four corner vertices cover a
   full quad only through the six-entry R32 index buffer bound with
   `IASetIndexBuffer` — a linear readout of the same vertex buffer could
@@ -128,8 +133,9 @@ texture dimension, extent and format exactly.
 
 - Graphics is a bounded slice: one render target, depth is D32-float
   only with no stencil operations, indexed draws admit one instance and
-  R16/R32 index buffers, no scissor, no blending (write mask honoured),
-  no pixel-shader textures
+  R16/R32 index buffers, blending limited to the classic
+  SRC_ALPHA/INV_SRC_ALPHA/ADD combination, no scissor, no pixel-shader
+  textures
   or samplers, and `CopyTextureRegion` admits only full-resource
   copies. No swapchain integration (`IDXGISwapChain3` for D3D12 queues)
   or present rotation.

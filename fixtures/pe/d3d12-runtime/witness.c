@@ -1170,33 +1170,33 @@ int entry(void) {
     OK(CALL(dev, 10, &spso_b, &iid_pso, &pso_st_b));
     CHECK(pso_st_b != 0);
 
-    struct ResourceDesc st_st_vb3_desc = buf;
-    st_st_vb3_desc.width = 192;
+    struct ResourceDesc st_vb_desc = buf;
+    st_vb_desc.width = 192;
     Obj *st_vb3 = 0;
-    OK(CALL(dev, 27, &upload_heap, 0ULL, &st_st_vb3_desc, 0x40ULL, 0ULL, &iid_resource, &st_vb3));
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &st_vb_desc, 0x40ULL, 0ULL, &iid_resource, &st_vb3));
     CHECK(st_vb3 != 0);
-    float *stvd3 = 0;
-    OK(CALL(st_vb3, 8, 0ULL, 0ULL, &stvd3));
-    CHECK(stvd3 != 0);
+    float *st_vd = 0;
+    OK(CALL(st_vb3, 8, 0ULL, 0ULL, &st_vd));
+    CHECK(st_vd != 0);
     float tri_a[3][2] = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}};
     float tri_b[3][2] = {{-1.0f, -1.0f}, {3.0f, -1.0f}, {-1.0f, 3.0f}};
     for (u32 v = 0; v < 3; ++v) {
-        stvd3[v * 8 + 0] = tri_a[v][0];
-        stvd3[v * 8 + 1] = tri_a[v][1];
-        stvd3[v * 8 + 2] = 0.5f;
-        stvd3[v * 8 + 3] = 1.0f;
-        stvd3[v * 8 + 4] = 1.0f; // magenta
-        stvd3[v * 8 + 5] = 0.0f;
-        stvd3[v * 8 + 6] = 1.0f;
-        stvd3[v * 8 + 7] = 1.0f;
-        stvd3[24 + v * 8 + 0] = tri_b[v][0];
-        stvd3[24 + v * 8 + 1] = tri_b[v][1];
-        stvd3[24 + v * 8 + 2] = 0.5f;
-        stvd3[24 + v * 8 + 3] = 1.0f;
-        stvd3[24 + v * 8 + 4] = 0.0f; // cyan
-        stvd3[24 + v * 8 + 5] = 1.0f;
-        stvd3[24 + v * 8 + 6] = 1.0f;
-        stvd3[24 + v * 8 + 7] = 1.0f;
+        st_vd[v * 8 + 0] = tri_a[v][0];
+        st_vd[v * 8 + 1] = tri_a[v][1];
+        st_vd[v * 8 + 2] = 0.5f;
+        st_vd[v * 8 + 3] = 1.0f;
+        st_vd[v * 8 + 4] = 1.0f; // magenta
+        st_vd[v * 8 + 5] = 0.0f;
+        st_vd[v * 8 + 6] = 1.0f;
+        st_vd[v * 8 + 7] = 1.0f;
+        st_vd[24 + v * 8 + 0] = tri_b[v][0];
+        st_vd[24 + v * 8 + 1] = tri_b[v][1];
+        st_vd[24 + v * 8 + 2] = 0.5f;
+        st_vd[24 + v * 8 + 3] = 1.0f;
+        st_vd[24 + v * 8 + 4] = 0.0f; // cyan
+        st_vd[24 + v * 8 + 5] = 1.0f;
+        st_vd[24 + v * 8 + 6] = 1.0f;
+        st_vd[24 + v * 8 + 7] = 1.0f;
     }
     CALL(st_vb3, 9, 0ULL, 0ULL);
 

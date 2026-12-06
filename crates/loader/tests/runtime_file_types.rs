@@ -3735,6 +3735,92 @@ fn wave34_xg_computer_lifetime() {
 }
 
 #[test]
+#[ignore = "experimental XG policy"]
+fn phoenix_xg_experimental_service_integration() {
+    assert_eq!(
+        std::env::var("XENORA_EXPERIMENTAL_XG_FLAGS").as_deref(),
+        Ok("1"),
+        "Run this experimental test explicitly with the opt-in flag"
+    );
+
+    const X: &str = "xg_xs.dll";
+    const P: &str = "xenora_xg_linear_computer.dll";
+
+    let mut g = Guest::new(
+        &[
+            (X, "XGSuggestSwizzleMode"),
+            (X, "XGCreateTextureComputer"),
+            (P, "GetResourceLayout"),
+            (P, "GetSize"),
+            (P, "GetAlignment"),
+            (P, "GetTexelOffset"),
+            (P, "Release"),
+        ],
+        &[],
+    );
+
+    let d = SCRATCH + 0x100;
+    let out = d + 64;
+    let metadata = 0x40000000u64;
+
+    g.memory.map_region(
+        metadata,
+        0x4000,
+        xenora_loader::memory::MemoryPermissions::READ_WRITE,
+    ).unwrap();
+
+    let mut b = [0u8; 56];
+
+    b[0..4].copy_from_slice(&3u32.to_le_bytes());
+    b[16..24].copy_from_slice(&256u64.to_le_bytes());
+    b[24..28].copy_from_slice(&128u32.to_le_bytes());
+    b[28..30].copy_from_slice(&1u16.to_le_bytes());
+    b[30..32].copy_from_slice(&1u16.to_le_bytes());
+    b[32..36].copy_from_slice(&61u32.to_le_bytes());
+    b[36..40].copy_from_slice(&1u32.to_le_bytes());
+    b[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+
+    g.memory.write_bytes(d, &b).unwrap();
+
+    assert_eq!(
+        g.call("XGSuggestSwizzleMode", &[d, 0, d + 44]),
+        0
+    );
+
+    assert_eq!(g.u32_at(d + 44), 0x105);
+    assert_eq!(g.u32_at(d + 48), 0x300000);
+
+    assert_eq!(
+        g.call("XGCreateTextureComputer", &[d, out]),
+        0
+    );
+
+    let c = g.u64_at(out);
+
+    assert_ne!(c, 0);
+    assert_eq!(g.call("GetSize", &[c]), 32768);
+    assert_eq!(g.call("GetAlignment", &[c]), 4096);
+
+    assert_eq!(
+        g.call("GetTexelOffset", &[c,0,0,255,127,0,0,0]),
+        32767
+    );
+
+    assert_eq!(
+        g.call("GetResourceLayout", &[c, metadata]),
+        0
+    );
+
+    assert_eq!(g.u64_at(metadata), 32768);
+    assert_eq!(g.u64_at(metadata + 8), 4096);
+    assert_eq!(g.u32_at(metadata + 0x98), 5);
+
+    assert_eq!(g.call("Release", &[c]), 0);
+
+    println!("[FIRST-LIGHT-XG] service integration passed");
+}
+
+#[test]
 fn wave34_xg_suggest_then_create_and_aliasing_guard() {
     const X: &str = "xg_xs.dll";
     const P: &str = "xenora_xg_linear_computer.dll";

@@ -1718,7 +1718,16 @@ fn new_resource(
     let format = read32(&raw, 32);
     let layout = read32(&raw, 44);
     let flags = read32(&raw, 48);
-    if !matches!(read64(&raw, 8), 0 | 65536)
+
+    let experimental_r8 =
+        if super::xg_linear_computer::experimental_xg_enabled() {
+            super::xg_linear_computer::experimental_r8_mode(&raw)
+        } else {
+            None
+        };
+
+    if (!matches!(read64(&raw, 8), 0 | 65536)
+        && experimental_r8.is_none())
         || depth != 1
         || !(1..=12).contains(&actual_mips)
         || read32(&raw, 36) != 1
@@ -1740,11 +1749,11 @@ fn new_resource(
 
     // Experimental authored layout mapping only. Not a verified Scarlett ABI.
     // Keep this disabled by default; unknown layouts and flags stay rejected.
-    let standard_swizzle = if std::env::var_os("XENORA_EXPERIMENTAL_STANDARD_TILED_TEXTURES")
+    let standard_swizzle = if experimental_r8.is_some() || std::env::var_os("XENORA_EXPERIMENTAL_STANDARD_TILED_TEXTURES")
         .is_some_and(|v| v == "1")
     {
         use xenora_texture::SwizzleMode;
-        match layout {
+        match experimental_r8.unwrap_or(layout) {
             0x101 => Some(SwizzleMode::Micro256BS),
             0x105 => Some(SwizzleMode::Block4KBS),
             0x109 => Some(SwizzleMode::Block64KBS),
@@ -1754,14 +1763,20 @@ fn new_resource(
     let (dimension, bytes, rgba8, tex_format) = match read32(&raw, 0) {
         3 if standard_swizzle.is_some()
             && heap_type == 1
-            && (1..=u64::from(MAX_TEXTURE_DIMENSION)).contains(&width)
-            && (1..=MAX_TEXTURE_DIMENSION).contains(&height)
-            && mips == 1 && depth == 1 && format == 28 && flags == 0 && initial == 0 =>
+            && (1..=u64::from(crate::graphics::MAX_STANDARD_TILED_DIMENSION)).contains(&width)
+            && (1..=crate::graphics::MAX_STANDARD_TILED_DIMENSION).contains(&height)
+            && mips == 1 && depth == 1 && matches!(format, 28 | 61) && (flags == 0 || experimental_r8.is_some()) && initial == 0 =>
         {
-            let Some((bytes, _)) = super::xg_linear_computer::compute_surface_allocation(&raw) else {
+            let Some((bytes, _)) = super::xg_linear_computer::compute_surface_allocation(&raw)
+                .or_else(|| {
+                    experimental_r8.and_then(|_| {
+                        super::xg_linear_computer::
+                            experimental_r8_allocation(&raw)
+                    })
+                }) else {
                 return Ok(UNSUPPORTED);
             };
-            (ResourceDimension::Texture2D, bytes, true, Some(TextureFormat::Rgba8Unorm))
+            (ResourceDimension::Texture2D, bytes, format == 28, TextureFormat::from_dxgi(format))
         }
         1 if width > 0
             && height == 1
@@ -1866,7 +1881,7 @@ fn new_resource(
             return Ok(OUT_OF_MEMORY);
         }
         tiled.resize(bytes, 0);
-        g.create_committed_standard_texture2d(dev, width as u32, height, swizzle, &tiled)
+        g.create_committed_standard_texture2d_format(dev, width as u32, height, tex_format.expect("validated format"), swizzle, &tiled)
     } else if use_tex_mips {
         g.create_committed_texture2d_mips(
             dev,
@@ -2794,6 +2809,82 @@ fn cxliii_create_raw_srv_x(
                 read64(&view_desc, 40),
                 read64(&resource_desc, 16),
             );
+        }
+
+        // Experimental address-backed sampled R8 texture.
+        // Do not interpret Texture2D union members as buffer fields.
+        if read32(&resource_desc, 0) == 3 {
+            if !super::xg_linear_computer::experimental_xg_enabled() {
+                return Err("experimental texture SRV disabled");
+            }
+
+            let mut raw = [0u8; 56];
+            raw[..52].copy_from_slice(&resource_desc);
+
+            let mode =
+                super::xg_linear_computer::experimental_r8_mode(&raw)
+                    .ok_or("unsupported address texture resource")?;
+
+            if mode != 0x105
+                || read32(&view_desc, 0) != 61
+                || read32(&view_desc, 4) != 4
+                || read32(&view_desc, 8) != 5768
+                || read32(&view_desc, 16) != 0
+                || read32(&view_desc, 20) != 1
+                || read32(&view_desc, 24) != 0
+                || read32(&view_desc, 28) != 0
+                || read32(&view_desc, 32) != 0
+                || read32(&view_desc, 36) != 0
+            {
+                return Err("unsupported R8 texture view description");
+            }
+
+            let base = read64(&view_desc, 40);
+
+            let (bytes, alignment) =
+                super::xg_linear_computer::experimental_r8_allocation(&raw)
+                    .ok_or("invalid address texture allocation")?;
+
+            if base == 0
+                || base % alignment != 0
+                || base.checked_add(bytes).is_none()
+            {
+                return Err("invalid address texture backing");
+            }
+
+            if !m.cxxviii_is_physical_span(base, bytes)
+                && m.clxxvii_sparse_backing(base, bytes).is_none()
+            {
+                return Err("no live allocation for address texture");
+            }
+
+            let o = objects.lock().unwrap();
+
+            let device = o.0.get(&a.rcx)
+                .filter(|x| x.kind == Kind::Device)
+                .ok_or("invalid texture SRV device")?
+                .handle;
+
+            let slot =
+                decode_view_heap_slot(&o, state, a.rcx, a.r9)
+                    .ok_or("invalid texture SRV destination")?;
+
+            state.graphics.lock().unwrap()
+                .create_address_r8_srv(
+                    device,
+                    m,
+                    base,
+                    read64(&raw, 16) as u32,
+                    read32(&raw, 24),
+                    CpuDescriptorHandle(a.r9),
+                )
+                .map_err(|_| "borrowed R8 texture SRV rejected")?;
+
+            eprintln!(
+                "[FIRST-LIGHT-SRV] R8 base={base:#x} bytes={bytes} mode={mode:#x} slot={slot:?}"
+            );
+
+            return Ok(());
         }
 
         let width = read64(&resource_desc, 16);
@@ -5613,6 +5704,14 @@ fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
 }
 
 fn resource_desc_size(raw: &[u8; 56]) -> u64 {
+    if super::xg_linear_computer::experimental_xg_enabled() {
+        if let Some((size, alignment)) =
+            super::xg_linear_computer::experimental_r8_allocation(raw)
+        {
+            return size.div_ceil(alignment) * alignment;
+        }
+    }
+
     let layout = read32(raw, 44);
     if matches!(layout, 0x101 | 0x105 | 0x109) {
         if let Some((bytes, align)) =
@@ -5755,6 +5854,29 @@ fn device_get_resource_allocation_info(
             || (dim >= 2 && (height == 0 || depth == 0))
         {
             return Err(FAULT);
+        }
+
+        if num_descs == 1
+            && super::xg_linear_computer::experimental_xg_enabled()
+        {
+            if let Some((bytes, alignment)) =
+                super::xg_linear_computer::experimental_r8_allocation(&raw)
+            {
+                let mut info = [0u8; 16];
+                info[0..8].copy_from_slice(&bytes.to_le_bytes());
+                info[8..16].copy_from_slice(&alignment.to_le_bytes());
+
+                m.write_bytes(out, &info)
+                    .map_err(ExitReason::MemoryFault)?;
+
+                if trace {
+                    eprintln!(
+                        "[XG-EXPERIMENT] allocation size={bytes} alignment={alignment}"
+                    );
+                }
+
+                return Ok(out);
+            }
         }
 
         let size = resource_desc_size(&raw).max(65536);

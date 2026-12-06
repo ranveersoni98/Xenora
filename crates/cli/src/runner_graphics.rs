@@ -278,11 +278,18 @@ fn install_metal_backend(
                 .and_then(|any| any.downcast_ref::<PreparedRenderPipeline>())
             {
                 let uploaded = if let (Some(tex), Some(samp)) = (draw.texture, draw.sampler) {
-                    if tex.format != TextureFormat::Rgba8Unorm {
-                        return Err(GraphicsError::Unsupported(
-                            "non-RGBA8 texture sampling in explicit-ABI Metal pipeline",
-                        ));
-                    }
+                    let expanded;
+                    let upload_bytes = match tex.format {
+                        TextureFormat::Rgba8Unorm => tex.bytes,
+                        TextureFormat::R8Unorm => {
+                            if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            expanded = tex.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect::<Vec<u8>>();
+                            expanded.as_slice()
+                        }
+                        _ => return Err(GraphicsError::Unsupported("explicit-ABI texture format")),
+                    };
                     let address = |mode| match mode {
                         D3D12_TEXTURE_ADDRESS_MODE_CLAMP => Ok(AddressMode::ClampToEdge),
                         D3D12_TEXTURE_ADDRESS_MODE_WRAP => Ok(AddressMode::Wrap),
@@ -303,7 +310,7 @@ fn install_metal_backend(
                         0,
                         tex.width as usize,
                         tex.height as usize,
-                        tex.bytes,
+                        upload_bytes,
                     );
                     let texture = MetalRgba8Texture::upload(abi_gpu.device(), desc, &[level])
                         .map_err(backend_error)?;
@@ -481,9 +488,17 @@ fn render_sampled(
     let width = draw.texture.width as usize;
     let height = draw.texture.height as usize;
     match draw.texture.format {
-        TextureFormat::Rgba8Unorm => {
+        TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm => {
+            let expanded;
+            let bytes = if draw.texture.format == TextureFormat::R8Unorm {
+                if draw.texture.bytes.len() != draw.texture.format.level_size(draw.texture.width, draw.texture.height) {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                expanded = draw.texture.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect::<Vec<u8>>();
+                expanded.as_slice()
+            } else { draw.texture.bytes };
             let desc = Rgba8TextureDesc::new(width, height, 1).map_err(backend_error)?;
-            let level = Rgba8MipLevel::new_packed(0, width, height, draw.texture.bytes);
+            let level = Rgba8MipLevel::new_packed(0, width, height, bytes);
             let texture =
                 MetalRgba8Texture::upload(gpu.device(), desc, &[level]).map_err(backend_error)?;
             gpu.render_rgba8_sampled(

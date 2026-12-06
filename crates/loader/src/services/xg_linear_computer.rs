@@ -109,7 +109,56 @@ fn swizzle_from_guest_layout(dim: u32, layout: u32) -> Result<(xenora_texture::S
     }
 }
 
+pub(super) fn experimental_xg_enabled() -> bool {
+    std::env::var("XENORA_EXPERIMENTAL_XG_FLAGS")
+        .is_ok_and(|v| v == "1")
+}
+
+// Bounded host experiment. Does not define authentic console
+// resource flag semantics.
+pub(super) fn experimental_r8_mode(d: &[u8; 56]) -> Option<u32> {
+    let w = |o: usize| u32::from_le_bytes(
+        d[o..o + 4].try_into().unwrap()
+    );
+    let q = |o: usize| u64::from_le_bytes(
+        d[o..o + 8].try_into().unwrap()
+    );
+    let h = |o: usize| u16::from_le_bytes(
+        d[o..o + 2].try_into().unwrap()
+    );
+
+    if w(0) == 3
+        && matches!(q(8), 0 | 4096 | 65536)
+        && q(16) == 256
+        && w(24) == 128
+        && h(28) == 1
+        && h(30) == 1
+        && w(32) == 61
+        && w(36) == 1
+        && w(40) == 0
+        && matches!(w(44), 0 | 0x105 | 0x109)
+        && w(48) == 0x300000
+    {
+        match (w(44), q(8)) {
+            (0, 0 | 4096) => Some(0x105),
+            (0, 65536) => Some(0x109),
+            (0x105, 0 | 4096) => Some(0x105),
+            (0x109, 0 | 65536) => Some(0x109),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 fn parse(d: &[u8; 56]) -> Result<(SurfaceLayout, u32), u64> {
+    parse_with_policy(d, false)
+}
+
+fn parse_with_policy(
+    d: &[u8; 56],
+    experimental: bool,
+) -> Result<(SurfaceLayout, u32), u64> {
     let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
     let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
@@ -136,8 +185,21 @@ fn parse(d: &[u8; 56]) -> Result<(SurfaceLayout, u32), u64> {
     if u32::from(mips) > 64 - max_dim.leading_zeros() {
         return Err(INVALID);
     }
-    let (swizzle, canonical_layout) = swizzle_from_guest_layout(dim, w(44))?;
-    if w(36) != 1 || w(40) != 0 || (w(48) & !SUPPORTED_RESOURCE_FLAGS) != 0 {
+    let experimental_mode = if experimental {
+        experimental_r8_mode(d)
+    } else {
+        None
+    };
+
+    let (swizzle, canonical_layout) =
+        swizzle_from_guest_layout(
+            dim, experimental_mode.unwrap_or(w(44))
+        )?;
+
+    if w(36) != 1 || w(40) != 0
+        || ((w(48) & !SUPPORTED_RESOURCE_FLAGS) != 0
+            && experimental_mode.is_none())
+    {
         return Err(UNSUPPORTED);
     }
     let element = match w(32) {
@@ -190,6 +252,14 @@ pub(crate) fn compute_surface_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
     parse(d)
         .ok()
         .map(|(layout, _)| (layout.total_bytes, layout.alignment))
+}
+
+pub(super) fn experimental_r8_allocation(
+    d: &[u8; 56],
+) -> Option<(u64, u64)> {
+    experimental_r8_mode(d)?;
+    parse_with_policy(d, true).ok()
+        .map(|(l, _)| (l.total_bytes, l.alignment))
 }
 
 impl SurfaceLayout {
@@ -280,6 +350,18 @@ impl SurfaceLayout {
             (0x60, 1),
         ] {
             w(&mut b, r + o, v);
+        }
+        if self.mips == 1 {
+            let padded_rows = self.layer_bytes / self.pitch;
+
+            w(&mut b, r + 0x28, padded_rows as u32);
+            w(&mut b, r + 0x48, match self.swizzle {
+                xenora_texture::SwizzleMode::Linear => 0,
+                xenora_texture::SwizzleMode::Micro256BS => 1,
+                xenora_texture::SwizzleMode::Block4KBS => 5,
+                xenora_texture::SwizzleMode::Block64KBS => 9,
+                _ => unreachable!("unsupported surface mode"),
+            });
         }
         b
     }
@@ -388,7 +470,9 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                 return Ok(INVALID);
             }
             m.write_u64(a.rdx, 0).map_err(fault)?;
-            let parsed = parse(&d);
+            let parsed = parse_with_policy(
+                &d, experimental_xg_enabled()
+            );
             if std::env::var_os("XENORA_XG_TRACE").is_some() {
                 let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
                 let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
@@ -477,6 +561,76 @@ mod tests {
         assert_eq!(c.texel(65, 1), None);
         assert!(SurfaceComputer::new(0, 2, 4, Linear).is_none());
         assert!(SurfaceComputer::new(u64::MAX, 2, 4, Linear).is_none());
+    }
+
+    #[test]
+    fn phoenix_experimental_xg_flags() {
+        let mut d = [0u8; 56];
+
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[16..24].copy_from_slice(&256u64.to_le_bytes());
+        d[24..28].copy_from_slice(&128u32.to_le_bytes());
+        d[28..30].copy_from_slice(&1u16.to_le_bytes());
+        d[30..32].copy_from_slice(&1u16.to_le_bytes());
+        d[32..36].copy_from_slice(&61u32.to_le_bytes());
+        d[36..40].copy_from_slice(&1u32.to_le_bytes());
+        d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+
+        assert_eq!(parse(&d), Err(UNSUPPORTED));
+        assert_eq!(experimental_r8_mode(&d), Some(0x105));
+
+        let (layout, mode) = parse_with_policy(&d, true).unwrap();
+
+        assert_eq!(mode, 0x105);
+        assert_eq!(layout.total_bytes, 32768);
+        assert_eq!(layout.alignment, 4096);
+
+        assert_eq!(
+            experimental_r8_allocation(&d),
+            Some((32768, 4096))
+        );
+
+        // Requested 4 KiB placement.
+        d[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(
+            experimental_r8_allocation(&d),
+            Some((32768, 4096))
+        );
+
+        // Requested 64 KiB placement.
+        d[8..16].copy_from_slice(&65536u64.to_le_bytes());
+        assert_eq!(
+            experimental_r8_allocation(&d),
+            Some((65536, 65536))
+        );
+
+        d[8..16].fill(0);
+
+        let metadata = layout.layout();
+
+        // First mip starts at 0x18 + 0x38.
+        assert_eq!(
+            u32::from_le_bytes(
+                metadata[0x98..0x9c].try_into().unwrap()
+            ),
+            5
+        );
+
+        d[44..48].copy_from_slice(&mode.to_le_bytes());
+        assert!(parse_with_policy(&d, true).is_ok());
+        assert_eq!(parse(&d), Err(UNSUPPORTED));
+
+        // Neither individual bit nor unrelated masks are admitted.
+        for flags in [0x100000u32, 0x200000, 0x700000] {
+            d[48..52].copy_from_slice(&flags.to_le_bytes());
+            assert_eq!(parse_with_policy(&d, true), Err(UNSUPPORTED));
+        }
+
+        d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+
+        // Reject a different texture format.
+        d[32..36].copy_from_slice(&28u32.to_le_bytes());
+        assert_eq!(parse_with_policy(&d, true), Err(UNSUPPORTED));
     }
 
     #[test]

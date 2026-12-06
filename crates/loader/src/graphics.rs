@@ -308,6 +308,7 @@ pub const MAX_DESCRIPTORS_PER_HEAP: u32 = 64;
 pub(crate) const MAX_COM_DESCRIPTORS_PER_HEAP: u32 = 2_097_152;
 /// Largest width and height of a texture that a shader resource view reads.
 pub const MAX_TEXTURE_DIMENSION: u32 = 64;
+pub const MAX_STANDARD_TILED_DIMENSION: u32 = 256;
 /// Most mip levels a committed 2D texture may have.
 pub const MAX_TEXTURE_MIP_LEVELS: u32 = 8;
 /// `GetDescriptorHandleIncrementSize` for both supported heap types. Guests
@@ -447,6 +448,7 @@ impl GpuDescriptorHandle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureFormat {
     Rgba8Unorm,
+    R8Unorm,
     R32Uint,
     Bc1Unorm,
 }
@@ -457,6 +459,7 @@ impl TextureFormat {
     pub const fn from_dxgi(format: u32) -> Option<Self> {
         match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Some(Self::Rgba8Unorm),
+            61 => Some(Self::R8Unorm),
             DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
             _ => None,
@@ -467,6 +470,7 @@ impl TextureFormat {
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
             Self::Rgba8Unorm | Self::R32Uint => width as usize * height as usize * 4,
+            Self::R8Unorm => width as usize * height as usize,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
     }
@@ -530,7 +534,7 @@ impl SrvDimension {
 /// are not interchangeable with a float sample, even for a null view.
 #[must_use]
 pub const fn float_sample_compatible_format(format: u32) -> bool {
-    matches!(format, 28 | 29 | 40 | 45 | 71 | 87 | 91)
+    matches!(format, 28 | 29 | 40 | 45 | 61 | 71 | 87 | 91)
 }
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` for a single-level 2D texture.
@@ -1768,6 +1772,7 @@ pub struct GraphicsContext {
     provisioned_dxil: Option<ProvisionedDxil>,
     rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
     swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
+    address_r8_resources: Vec<GraphicsHandle>,
     rdna2_compiler: Option<Rdna2PipelineCompiler>,
     rdna2_renderer: Option<Rdna2PipelineRenderer>,
     rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
@@ -1814,6 +1819,7 @@ impl GraphicsContext {
             provisioned_dxil: None,
             rdna2_pipelines: HashMap::new(),
             swizzle_modes: HashMap::new(),
+            address_r8_resources: Vec::new(),
             rdna2_compiler: None,
             rdna2_renderer: None,
             rdna2_abi_compiler: None,
@@ -2771,6 +2777,7 @@ impl GraphicsContext {
         let dxgi_format = texture_format
             .map(|format| match format {
                 TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+                TextureFormat::R8Unorm => 61,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
             })
@@ -3526,7 +3533,8 @@ impl GraphicsContext {
                 last_gpu_completed_ns: 0,
                 dxgi_format: match format {
                     TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
-                    TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
+                    TextureFormat::R8Unorm => 61,
+                TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                     TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
                 },
             },
@@ -4469,6 +4477,7 @@ impl GraphicsContext {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.descriptor_heaps.remove(&heap.id);
+        self.reap_address_r8_resources();
         Ok(())
     }
 
@@ -4950,6 +4959,7 @@ impl GraphicsContext {
         }
         self.resources.remove(&resource);
         self.swizzle_modes.remove(&resource);
+        self.address_r8_resources.retain(|&h| h != resource);
         Ok(())
     }
 
@@ -5937,10 +5947,11 @@ impl GraphicsContext {
                     let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
                     let min_row_bytes = match format {
                         TextureFormat::Rgba8Unorm | TextureFormat::R32Uint => lw as usize * 4,
+                        TextureFormat::R8Unorm => lw as usize,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -5969,7 +5980,7 @@ impl GraphicsContext {
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
                     if let Some(&swizzle) = self.swizzle_modes.get(dst) {
                         if *dst_mip != 0
-                            || format != TextureFormat::Rgba8Unorm
+                            || !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm)
                             || dst_res.desc.mip_levels != 1
                             || dst_res.desc.depth_or_array_size != 1
                             || dst_res.guest_backing_addr.is_some()
@@ -5983,7 +5994,7 @@ impl GraphicsContext {
                             xenora_texture::TiledSurfaceDesc {
                                 width: lw as usize,
                                 height: lh as usize,
-                                element: xenora_texture::ElementLayout::Bpp4,
+                                element: if format == TextureFormat::R8Unorm { xenora_texture::ElementLayout::from_bytes(1).map_err(|_| GraphicsError::InvalidDescriptor)? } else { xenora_texture::ElementLayout::Bpp4 },
                                 swizzle,
                                 pipe_bank_xor: 0,
                             },
@@ -6866,17 +6877,34 @@ impl GraphicsContext {
         swizzle: xenora_texture::SwizzleMode,
         tiled_bytes: &[u8],
     ) -> Result<GraphicsHandle, GraphicsError> {
+        self.create_committed_standard_texture2d_format(device, width, height, TextureFormat::Rgba8Unorm, swizzle, tiled_bytes)
+    }
+
+    pub(crate) fn create_committed_standard_texture2d_format(
+        &mut self,
+        device: GraphicsHandle,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        swizzle: xenora_texture::SwizzleMode,
+        tiled_bytes: &[u8],
+    ) -> Result<GraphicsHandle, GraphicsError> {
         use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
+        let elem = match format {
+            TextureFormat::R8Unorm => 1,
+            TextureFormat::Rgba8Unorm => 4,
+            _ => return Err(GraphicsError::Unsupported("standard texture format")),
+        };
         if !matches!(swizzle, SwizzleMode::Micro256BS | SwizzleMode::Block4KBS | SwizzleMode::Block64KBS)
-            || !(1..=MAX_TEXTURE_DIMENSION).contains(&width)
-            || !(1..=MAX_TEXTURE_DIMENSION).contains(&height)
+            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&width)
+            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&height)
         {
             return Err(GraphicsError::Unsupported("standard texture layout or extent"));
         }
         let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
             width: width as usize,
             height: height as usize,
-            element: ElementLayout::Bpp4,
+            element: ElementLayout::from_bytes(elem).map_err(|_| GraphicsError::InvalidDescriptor)?,
             swizzle,
             pipe_bank_xor: 0,
         }).map_err(|_| GraphicsError::Unsupported("standard texture layout"))?;
@@ -6895,9 +6923,9 @@ impl GraphicsContext {
                 height,
                 depth_or_array_size: 1,
                 mip_levels: 1,
-                format_rgba8: true,
+                format_rgba8: format == TextureFormat::Rgba8Unorm,
             },
-            Some(TextureFormat::Rgba8Unorm),
+            Some(format),
             ResourceStates::COMMON,
             None,
         )?;
@@ -6905,6 +6933,140 @@ impl GraphicsContext {
             .expect("newly created resource").data = backing;
         self.swizzle_modes.insert(resource, swizzle);
         Ok(resource)
+    }
+
+    /// Experimental borrowed-memory standard texture.
+    /// Host backing model only; not a verified Xbox VIDMM contract.
+    fn reap_address_r8_resources(&mut self) {
+        let candidates = self.address_r8_resources.clone();
+
+        for handle in candidates {
+            if self.resource_reference_count(handle) == 0 {
+                let _ = self.destroy_resource(handle);
+            }
+        }
+    }
+
+    pub(crate) fn create_address_r8_srv(
+        &mut self,
+        device: GraphicsHandle,
+        memory: &GuestMemory,
+        base: u64,
+        width: u32,
+        height: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.reap_address_r8_resources();
+
+        let existing = self.address_r8_resources.iter()
+            .copied()
+            .find(|h| {
+                self.resources.get(h).is_some_and(|r| {
+                    r.device == device
+                        && r.guest_backing_addr == Some(base)
+                        && r.desc.width == u64::from(width)
+                        && r.desc.height == height
+                        && r.texture_format == Some(TextureFormat::R8Unorm)
+                })
+            });
+
+        let (handle, created) = match existing {
+            Some(h) => (h, false),
+            None => {
+                if self.address_r8_resources.len() >= 256 {
+                    return Err(GraphicsError::Unsupported(
+                        "address-backed texture capacity"
+                    ));
+                }
+
+                let h = self.create_borrowed_standard_r8(
+                    device, memory, base, width, height
+                )?;
+
+                self.address_r8_resources.push(h);
+                (h, true)
+            }
+        };
+
+        let result = self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Srv {
+                resource: handle,
+                format: TextureFormat::R8Unorm,
+                level: 0,
+            },
+            Some(device),
+        );
+
+        if result.is_err() && created {
+            self.destroy_resource(handle)?;
+        }
+
+        result
+    }
+
+    pub fn create_borrowed_standard_r8(
+        &mut self,
+        device: GraphicsHandle,
+        memory: &GuestMemory,
+        base: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        use xenora_texture::{
+            ElementLayout, SwizzleMode,
+            TiledSurfaceDesc, TiledSurfaceLayout,
+        };
+
+        if base == 0 || base % 4096 != 0
+            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&width)
+            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&height)
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let swizzle = SwizzleMode::Block4KBS;
+        let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
+            width: width as usize,
+            height: height as usize,
+            element: ElementLayout::from_bytes(1)
+                .map_err(|_| GraphicsError::InvalidDescriptor)?,
+            swizzle,
+            pipe_bank_xor: 0,
+        }).map_err(|_| GraphicsError::InvalidDescriptor)?;
+
+        let size = layout.tiled_byte_len();
+        let end = base.checked_add(size as u64)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        memory.validate_access(base, size, "read")?;
+
+        for resource in self.resources.values() {
+            if let Some(other) = resource.guest_backing_addr {
+                let limit = other.checked_add(resource.data.len() as u64)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                if base < limit && other < end {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+            }
+        }
+
+        let mut shadow = Vec::new();
+        shadow.try_reserve_exact(size)
+            .map_err(|_| GraphicsError::InvalidDescriptor)?;
+        shadow.resize(size, 0);
+
+        let handle = self.create_committed_standard_texture2d_format(
+            device, width, height, TextureFormat::R8Unorm,
+            swizzle, &shadow,
+        )?;
+
+        self.resources.get_mut(&handle)
+            .expect("new texture")
+            .guest_backing_addr = Some(base);
+
+        Ok(handle)
     }
 
     /// Common sample readback for ordinary and explicit-ABI render paths.
@@ -6930,13 +7092,13 @@ impl GraphicsContext {
         let full_height = texture.desc.height;
         let (width, height) = TextureFormat::level_extent(full_width, full_height, level);
         if let Some(&swizzle) = self.swizzle_modes.get(&resource) {
-            if level != 0 || texture.desc.mip_levels != 1 || format != TextureFormat::Rgba8Unorm {
+            if level != 0 || texture.desc.mip_levels != 1 || !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm) {
                 return Err(GraphicsError::Unsupported("unverified tiled subresource layout"));
             }
             let layout = xenora_texture::TiledSurfaceLayout::new(xenora_texture::TiledSurfaceDesc {
                 width: width as usize,
                 height: height as usize,
-                element: xenora_texture::ElementLayout::Bpp4,
+                element: xenora_texture::ElementLayout::from_bytes(if format == TextureFormat::R8Unorm { 1 } else { 4 }).map_err(|_| GraphicsError::InvalidDescriptor)?,
                 swizzle,
                 pipe_bank_xor: 0,
             }).map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
@@ -7765,6 +7927,7 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     }
     match texture.format {
         TextureFormat::Rgba8Unorm => Ok(texture.bytes.to_vec()),
+        TextureFormat::R8Unorm => Ok(texture.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect()),
         // The software reference renders RGBA8 only. An integer texel cannot be
         // reinterpreted as colour without inventing a conversion, so sampling a
         // R32_UINT view through this path is an explicit unsupported operation.
@@ -7799,6 +7962,84 @@ mod coverage_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phoenix_standard_backing_borrowed_r8() {
+        let mut g = GraphicsContext::new();
+        let mut memory = GuestMemory::new();
+        let device = g.create_device().unwrap();
+
+        let base = 0x400000u64;
+
+        memory.map_region(
+            base,
+            65536,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        ).unwrap();
+
+        memory.write_bytes(base, &[13]).unwrap();
+        memory.write_bytes(base + 16, &[77]).unwrap();
+        memory.write_bytes(base + 512, &[199]).unwrap();
+
+        let h = g.create_borrowed_standard_r8(
+            device, &memory, base, 256, 128,
+        ).unwrap();
+
+        let (_, _, _, pixels) = g.read_sampled_texture_level(
+            h, &memory, TextureFormat::R8Unorm, 0,
+        ).unwrap();
+
+        assert_eq!(pixels[0], 13);
+        assert_eq!(pixels[256], 77);
+        assert_eq!(pixels[16], 199);
+
+        // Read actual backing changes rather than stale shadow bytes.
+        memory.write_bytes(base + 16, &[241]).unwrap();
+
+        let (_, _, _, pixels) = g.read_sampled_texture_level(
+            h, &memory, TextureFormat::R8Unorm, 0,
+        ).unwrap();
+
+        assert_eq!(pixels[256], 241);
+
+        // Reject an overlapping borrowed view.
+        assert!(g.create_borrowed_standard_r8(
+            device, &memory, base, 256, 128,
+        ).is_err());
+
+        g.destroy_resource(h).unwrap();
+
+        // Destroying the view must not destroy borrowed storage.
+        let mut byte = [0u8; 1];
+        memory.read_bytes(base + 16, &mut byte).unwrap();
+        assert_eq!(byte[0], 241);
+    }
+
+    #[test]
+    fn phoenix_standard_backing_r8() {
+        use xenora_texture::SwizzleMode;
+        let mut g = GraphicsContext::new();
+        let memory = GuestMemory::new();
+        let device = g.create_device().unwrap();
+        let mut tiled = vec![0u8; 65536];
+        // Independently measured GFX10 64KB standard R8 offsets.
+        tiled[0] = 13;
+        tiled[16] = 77;
+        tiled[512] = 199;
+        tiled[49151] = 241;
+        let h = g.create_committed_standard_texture2d_format(device, 256, 128,
+            TextureFormat::R8Unorm, SwizzleMode::Block64KBS, &tiled).unwrap();
+        let (fmt, w, height, linear) = g.read_sampled_texture_level(h, &memory, TextureFormat::R8Unorm, 0).unwrap();
+        assert_eq!((fmt, w, height), (TextureFormat::R8Unorm, 256, 128));
+        assert_eq!(linear.len(), 32768);
+        for (i, value) in [(0,13), (256,77), (16,199), (32767,241)] {
+            assert_eq!(linear[i], value);
+        }
+        let rgba = decode_texture(&TextureView { format: fmt, width: w, height, bytes: &linear }).unwrap();
+        assert_eq!(&rgba[0..4], &[13,0,0,255]);
+        assert_eq!(&rgba[rgba.len()-4..], &[241,0,0,255]);
+        g.destroy_resource(h).unwrap();
+    }
 
     #[test]
     fn phoenix_standard_backing_command_upload() {

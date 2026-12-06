@@ -110,19 +110,33 @@ mod d3d11_metal_backend;
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn d3d12_dxbc_native_metal() {
+    use xenora_loader::graphics::GraphicsError;
+    use xenora_loader::graphics::dxgi::DxgiPresentRequest;
     use xenora_loader::services::d3d12;
-    use xenora_metal::NativeCompute;
+    use xenora_metal::{NativeCompute, presentation::MetalGuestPresenter};
     let gpu = Arc::new(NativeCompute::new().expect("native Metal device"));
     eprintln!("D3D12 DXBC witness on {}", gpu.device_name());
     for engine in [Engine::Interpreter, Engine::Dbt] {
         for quantum in [1, 64] {
             let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
             d3d12::set_backend(&state, d3d11_metal_backend::handler(Arc::clone(&gpu)));
+            let presenter =
+                MetalGuestPresenter::new(Arc::clone(&gpu)).expect("native Metal presenter");
             state
                 .graphics
                 .lock()
                 .unwrap()
-                .set_require_metal_without_backend();
+                .set_dxgi_present_backend(move |request| {
+                    match request {
+                        DxgiPresentRequest::Present(frame) => presenter
+                            .present(frame.swapchain, frame.width, frame.height, &frame.pixels)
+                            .map(Some),
+                        DxgiPresentRequest::Release(chain) => {
+                            presenter.release(chain).map(|()| None)
+                        }
+                    }
+                    .map_err(|error| GraphicsError::BackendError(error.to_string()))
+                });
             verify_with_state(state, engine, quantum);
         }
     }

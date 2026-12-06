@@ -2143,7 +2143,6 @@ pub(super) fn draw(
             instance_count: instances as usize,
             inputs: &inputs,
             state: &raster,
-            instances: 1,
         },
     )? {
         None => expected,

@@ -2548,8 +2548,9 @@ impl D3d12 {
         graphics_tables: &BTreeMap<u32, u64>,
     ) -> Result<(), u64> {
         use xenora_dxbc::interp::{
-            AlphaBlend, BlendState, Compare, CullMode, DepthAttachment, DepthFormat, RasterInputs,
-            RasterState, SamplerState, render_bound_instanced,
+            AlphaBlend, BlendState, Compare, CullMode, DepthAttachment, DepthFormat,
+            GraphicsBufferBindings, GraphicsUavBindings, RasterInputs, RasterPassOptions,
+            RasterState, SamplerState, render_bound_extended_uavs, vertex_uses_system_ids,
         };
         if vertices == 0 {
             return Ok(());
@@ -2846,9 +2847,35 @@ impl D3d12 {
                 .collect(),
             None => Vec::new(),
         };
+        let vs_early = container.shader().map_err(|_| E_FAIL)?;
+        let uses_ids = vertex_uses_system_ids(&vs_early).map_err(|_| E_FAIL)?;
+        // Expand the gathered streams per instance, following the d3d11
+        // runtime: positions repeat per instance and system ids carry
+        // (vertex index, instance) pairs when the shader reads them.
+        let total_vertices = count.checked_mul(instances as usize).ok_or(E_INVALIDARG)?;
+        let mut positions = Vec::with_capacity(total_vertices);
+        let mut auxiliary_expanded = Vec::with_capacity(total_vertices);
+        let mut system_ids = if uses_ids {
+            Some(Vec::with_capacity(total_vertices))
+        } else {
+            None
+        };
+        for instance in 0..instances {
+            positions.extend_from_slice(&streams[0]);
+            auxiliary_expanded.extend_from_slice(&streams[1]);
+            if let Some(metadata) = &mut system_ids {
+                for n in 0..count {
+                    let vertex = match &index_map {
+                        Some(map) => *map.get(n).ok_or(E_INVALIDARG)?,
+                        None => start + n as u32,
+                    };
+                    metadata.push([vertex, instance]);
+                }
+            }
+        }
         let inputs = RasterInputs {
-            vertices: &streams[0],
-            auxiliary: &streams[1],
+            vertices: &positions,
+            auxiliary: &auxiliary_expanded,
             vertex_cbv: &cbv_words,
             extent: [width, height],
             color: &color,
@@ -2879,6 +2906,44 @@ impl D3d12 {
             8 => Some(Compare::Always),
             _ => None,
         };
+        let stencil_state = if stencil_enable {
+            let face = |ops: [u32; 4]| {
+                let op = |value: u32| match value {
+                    1 => xenora_dxbc::interp::StencilOp::Keep,
+                    2 => xenora_dxbc::interp::StencilOp::Zero,
+                    3 => xenora_dxbc::interp::StencilOp::Replace,
+                    4 => xenora_dxbc::interp::StencilOp::IncrementSaturate,
+                    5 => xenora_dxbc::interp::StencilOp::DecrementSaturate,
+                    6 => xenora_dxbc::interp::StencilOp::Invert,
+                    7 => xenora_dxbc::interp::StencilOp::Increment,
+                    _ => xenora_dxbc::interp::StencilOp::Decrement,
+                };
+                xenora_dxbc::interp::StencilFace {
+                    fail: op(ops[0]),
+                    depth_fail: op(ops[1]),
+                    pass: op(ops[2]),
+                    compare: match ops[3] {
+                        1 => Compare::Never,
+                        2 => Compare::Less,
+                        3 => Compare::Equal,
+                        4 => Compare::LessEqual,
+                        5 => Compare::Greater,
+                        6 => Compare::NotEqual,
+                        7 => Compare::GreaterEqual,
+                        _ => Compare::Always,
+                    },
+                }
+            };
+            Some(xenora_dxbc::interp::StencilState {
+                reference: stencil_reference,
+                read_mask: stencil_read_mask,
+                write_mask: stencil_write_mask,
+                front: face(stencil_front),
+                back: face(stencil_back),
+            })
+        } else {
+            None
+        };
         let raster = RasterState {
             viewport,
             scissor,
@@ -2894,44 +2959,6 @@ impl D3d12 {
                 } else {
                     AlphaBlend::OneZero
                 },
-            },
-            stencil: if stencil_enable {
-                let face = |ops: [u32; 4]| {
-                    let op = |value: u32| match value {
-                        1 => xenora_dxbc::interp::StencilOp::Keep,
-                        2 => xenora_dxbc::interp::StencilOp::Zero,
-                        3 => xenora_dxbc::interp::StencilOp::Replace,
-                        4 => xenora_dxbc::interp::StencilOp::IncrementSaturate,
-                        5 => xenora_dxbc::interp::StencilOp::DecrementSaturate,
-                        6 => xenora_dxbc::interp::StencilOp::Invert,
-                        7 => xenora_dxbc::interp::StencilOp::IncrementWrap,
-                        _ => xenora_dxbc::interp::StencilOp::DecrementWrap,
-                    };
-                    xenora_dxbc::interp::StencilFace {
-                        fail: op(ops[0]),
-                        depth_fail: op(ops[1]),
-                        pass: op(ops[2]),
-                        compare: match ops[3] {
-                            1 => Compare::Never,
-                            2 => Compare::Less,
-                            3 => Compare::Equal,
-                            4 => Compare::LessEqual,
-                            5 => Compare::Greater,
-                            6 => Compare::NotEqual,
-                            7 => Compare::GreaterEqual,
-                            _ => Compare::Always,
-                        },
-                    }
-                };
-                Some(xenora_dxbc::interp::StencilState {
-                    reference: stencil_reference,
-                    read_mask: stencil_read_mask,
-                    write_mask: stencil_write_mask,
-                    front: face(stencil_front),
-                    back: face(stencil_back),
-                })
-            } else {
-                None
             },
             sampler: {
                 let (filter, address_u, address_v) = sampler_state.unwrap_or((0, 3, 3));
@@ -2952,31 +2979,67 @@ impl D3d12 {
                 }
             },
         };
-        let vs = container.shader().map_err(|_| E_FAIL)?;
+        let vs = vs_early;
         let ps_container =
             xenora_dxbc::container::Container::parse(&ps_bytes).map_err(|_| E_FAIL)?;
         let ps = ps_container.shader().map_err(|_| E_FAIL)?;
-        let result =
-            render_bound_instanced(&vs, &ps, &inputs, &raster, instances).map_err(|_| E_FAIL)?;
+        let (mrt_result, _) = render_bound_extended_uavs(
+            &vs,
+            &ps,
+            &inputs,
+            &raster,
+            RasterPassOptions {
+                stencil: stencil_state,
+                ids: system_ids.as_deref(),
+                ..Default::default()
+            },
+            None,
+            &GraphicsBufferBindings::default(),
+            &GraphicsUavBindings::default(),
+        )
+        .map_err(|error| {
+            eprintln!("D3D12 raster refused: {error}");
+            E_FAIL
+        })?;
+        let result_color = mrt_result.colors.first().cloned().ok_or(E_FAIL)?;
         if native && let Some(execute) = self.backend.clone() {
-            let source =
-                xenora_dxbc::msl::graphics_msl_bound(&vs, &ps).map_err(|_| E_INVALIDARG)?;
-            match execute(Execution::Draw {
+            let source = xenora_dxbc::msl::graphics_msl_bound_with_stage_uavs(
+                &vs,
+                &ps,
+                (instances > 1).then_some(count),
+                &[Default::default(); 8],
+                &[Default::default(); 8],
+                false,
+                [0; 8],
+                [0; 8],
+                [0; 8],
+            )
+            .map_err(|_| E_INVALIDARG)?;
+            let request = Execution::DrawMrt {
                 source: &source,
+                instance_count: instances as usize,
+                wireframe: false,
                 inputs: &inputs,
                 state: &raster,
-                instances,
-            }) {
-                Ok(ExecutionResult::Draw(gpu)) if gpu == result => {}
-                Ok(ExecutionResult::Draw(gpu)) => {
-                    let diff = gpu
-                        .color
-                        .iter()
-                        .zip(&result.color)
-                        .position(|(a, b)| a != b);
-                    eprintln!(
-                        "D3D12 Metal raster disagreed with the CPU reference (first color byte {diff:?})"
-                    );
+                additional_colors: &[],
+                additional_blends: &[],
+                stencil: stencil_state,
+                mip_levels: &[],
+                mip_filter: xenora_dxbc::interp::Filter::Point,
+                shadow: None,
+                writes_depth: xenora_dxbc::interp::pixel_writes_depth(&ps).map_err(|_| E_FAIL)?,
+                depth_bias: None,
+                system_ids: system_ids.as_deref(),
+            };
+            let agrees = |actual: &xenora_dxbc::interp::MrtRasterResult| {
+                actual.colors == mrt_result.colors
+                    && actual.depth == mrt_result.depth
+                    && actual.visible_fragments == mrt_result.visible_fragments
+            };
+            match execute(request) {
+                Ok(ExecutionResult::DrawMrt(gpu)) if agrees(&gpu) => {}
+                Ok(ExecutionResult::DrawMrt(_)) => {
+                    eprintln!("D3D12 Metal raster disagreed with the CPU reference");
                     return Err(E_FAIL);
                 }
                 Ok(_) => return Err(E_FAIL),
@@ -2986,8 +3049,8 @@ impl D3d12 {
                 }
             }
         }
-        self.writeback_color(state, rt_resource, result.color, format)?;
-        if let (Some((depth_resource, _)), Some(out_words)) = (depth_state, result.depth) {
+        self.writeback_color(state, rt_resource, result_color, format)?;
+        if let (Some((depth_resource, _)), Some(out_words)) = (depth_state, mrt_result.depth) {
             let bytes: Vec<u8> = out_words
                 .iter()
                 .flat_map(|word| word.to_le_bytes())
@@ -3906,6 +3969,8 @@ pub(crate) fn back_buffer_resource(
             dimension_buffer: false,
             width: u64::from(width),
             height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
             format,
             bytes: vec![0u8; width as usize * height as usize * 4],
             state: 0,

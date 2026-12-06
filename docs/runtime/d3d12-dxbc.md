@@ -128,6 +128,10 @@ texture dimension, extent and format exactly.
   A negative frame proves the validation is load-bearing: the same
   draw with the texture left in `COPY_DEST` fails
   `ExecuteCommandLists`.
+  An eighth frame proves linear filtering: uv held constant exactly
+  halfway between two row-zero texels whose channels are 254 and 0, so
+  the bilinear blend must yield exactly 127 per channel — point
+  sampling would produce one pure texel.
 - A fifth frame proves classic alpha blending: the blend-enabled
   pipeline state admits only the SRC_ALPHA/INV_SRC_ALPHA/ADD
   combination (others are rejected at creation time, negative-tested),

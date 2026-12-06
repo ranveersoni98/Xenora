@@ -1719,9 +1719,10 @@ fn new_resource(
     let layout = read32(&raw, 44);
     let flags = read32(&raw, 48);
 
+    // PHOENIX_GRAPHICS_BATCH_V4: shared layout decision for resource creation.
     let experimental_r8 =
         if super::xg_linear_computer::experimental_xg_enabled() {
-            super::xg_linear_computer::experimental_r8_mode(&raw)
+            super::xg_linear_computer::phoenix_v4_surface_mode(&raw)
         } else {
             None
         };
@@ -1771,7 +1772,7 @@ fn new_resource(
                 .or_else(|| {
                     experimental_r8.and_then(|_| {
                         super::xg_linear_computer::
-                            experimental_r8_allocation(&raw)
+                            phoenix_v4_surface_allocation(&raw)
                     })
                 }) else {
                 return Ok(UNSUPPORTED);
@@ -2812,7 +2813,7 @@ fn cxliii_create_raw_srv_x(
             );
         }
 
-        // Experimental address-backed sampled R8 texture.
+        // PHOENIX_GRAPHICS_BATCH_V6: bounded R8/RGBA8 borrowed texture admission.
         // Do not interpret Texture2D union members as buffer fields.
         if read32(&resource_desc, 0) == 3 {
             if !super::xg_linear_computer::experimental_xg_enabled() {
@@ -2823,11 +2824,16 @@ fn cxliii_create_raw_srv_x(
             raw[..52].copy_from_slice(&resource_desc);
 
             let mode =
-                super::xg_linear_computer::experimental_r8_mode(&raw)
+                super::xg_linear_computer::phoenix_v4_surface_mode(&raw)
                     .ok_or("unsupported address texture resource")?;
 
+            let format = match read32(&raw, 32) {
+                61 => TextureFormat::R8Unorm,
+                28 => TextureFormat::Rgba8Unorm,
+                _ => return Err("unsupported address texture format"),
+            };
             if mode != 0x105
-                || read32(&view_desc, 0) != 61
+                || read32(&view_desc, 0) != read32(&raw, 32)
                 || read32(&view_desc, 4) != 4
                 || read32(&view_desc, 8) != 5768
                 || read32(&view_desc, 16) != 0
@@ -2837,13 +2843,13 @@ fn cxliii_create_raw_srv_x(
                 || read32(&view_desc, 32) != 0
                 || read32(&view_desc, 36) != 0
             {
-                return Err("unsupported R8 texture view description");
+                return Err("unsupported sampled texture view description");
             }
 
             let base = read64(&view_desc, 40);
 
             let (bytes, alignment) =
-                super::xg_linear_computer::experimental_r8_allocation(&raw)
+                super::xg_linear_computer::phoenix_v4_surface_allocation(&raw)
                     .ok_or("invalid address texture allocation")?;
 
             if base == 0
@@ -2871,18 +2877,19 @@ fn cxliii_create_raw_srv_x(
                     .ok_or("invalid texture SRV destination")?;
 
             state.graphics.lock().unwrap()
-                .create_address_r8_srv(
+                .create_address_texture_srv(
                     device,
                     m,
                     base,
                     read64(&raw, 16) as u32,
                     read32(&raw, 24),
+                    format,
                     CpuDescriptorHandle(a.r9),
                 )
-                .map_err(|_| "borrowed R8 texture SRV rejected")?;
+                .map_err(|_| "borrowed sampled texture SRV rejected")?;
 
             eprintln!(
-                "[FIRST-LIGHT-SRV] R8 base={base:#x} bytes={bytes} mode={mode:#x} slot={slot:?}"
+                "[PHOENIX-V6-SRV] format={format:?} base={base:#x} bytes={bytes} mode={mode:#x} slot={slot:?}"
             );
 
             return Ok(());
@@ -5712,7 +5719,7 @@ fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
 fn resource_desc_size(raw: &[u8; 56]) -> u64 {
     if super::xg_linear_computer::experimental_xg_enabled() {
         if let Some((size, alignment)) =
-            super::xg_linear_computer::experimental_r8_allocation(raw)
+            super::xg_linear_computer::phoenix_v4_surface_allocation(raw)
         {
             return size.div_ceil(alignment) * alignment;
         }
@@ -5866,7 +5873,7 @@ fn device_get_resource_allocation_info(
             && super::xg_linear_computer::experimental_xg_enabled()
         {
             if let Some((bytes, alignment)) =
-                super::xg_linear_computer::experimental_r8_allocation(&raw)
+                super::xg_linear_computer::phoenix_v4_surface_allocation(&raw)
             {
                 let mut info = [0u8; 16];
                 info[0..8].copy_from_slice(&bytes.to_le_bytes());
@@ -7702,6 +7709,38 @@ pub(super) fn register_objects(
 
     xbox_device.resize(134, unsupported);
     xbox_device[70] = trampoline(registry, "CreateRawSrvX");
+
+    // PHOENIX_GRAPHICS_BATCH_V5: the cache-specific PSO methods are not
+    // ordinary pipeline descriptors. Reject the cache path without trapping,
+    // creating a dummy object, or interpreting opaque serialized GPU data.
+    for (slot, name) in [(57usize, "CreatePrecompiledGraphicsPipelineX"),
+                         (67usize, "CreatePrecompiledComputePipelineX")] {
+        let cache_objects = Arc::clone(&objects);
+        let calls = std::sync::atomic::AtomicU64::new(0);
+        registry.register_with_status(PRIVATE, name, ServiceStatus::Partial,
+            move |a, _, m| {
+                if !cache_objects.lock().map_err(|_| FAULT)?.0.get(&a.rcx)
+                    .is_some_and(|o| o.kind == Kind::Device) {
+                    return Ok(INVALID);
+                }
+                if a.r9 == 0 { return Ok(0x8000_4003); }
+                if m.check_write(a.r9, 8).is_err() { return Ok(0x8000_4003); }
+                m.write_u64(a.r9, 0).map_err(ExitReason::MemoryFault)?;
+                if a.rdx == 0 { return Ok(INVALID); }
+                if !matches!(read_iid(m, a.r8), Ok(Some(iid)) if iid == DXIL_PIPELINE) {
+                    return Ok(NO_INTERFACE);
+                }
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some()
+                    && (n <= 8 || n.is_power_of_two()) {
+                    eprintln!("[PHOENIX-V5-PSO-CACHE] slot={slot} calls={n} hr=0x80004001 out=null");
+                }
+                // E_NOTIMPL: the guest may choose its normal creation path.
+                Ok(0x8000_4001)
+            });
+        xbox_device[slot] = trampoline(registry, name);
+    }
+
 
     // Slot 86: console CreatePipelineState over a pipeline-stream descriptor.
     let mut slot86_pipeline_vt = vec![unsupported; 9];
@@ -11317,10 +11356,24 @@ mod phoenix_iv_tests {
             0
         );
 
+        // V4: the runtime now supplies both IA-only and IA+sampler flags.
+        for flags in [0x1, 0x801] {
+            let mut admitted = root.clone();
+            admitted.flags = flags;
+            let blob = super::super::d3d_root_blob::container(&admitted).unwrap();
+            m.write_bytes(0x10300, &blob).unwrap();
+            m.write_u64(0x8030, 0x10108).unwrap();
+            assert_eq!(call(&r, PRIVATE, "CreateEmptyRootSignature", &mut m,
+                [device, 1, 0x10300, blob.len() as u64]), 0);
+            let object = m.read_u64(0x10108).unwrap();
+            assert_ne!(object, 0);
+            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [object, 0, 0, 0]), 0);
+        }
+
         // A documented flag bit without a runtime observation stays
         // rejected instead of being silently accepted.
         let mut denied = root;
-        denied.flags = crate::graphics::D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        denied.flags = 0x2; // Unobserved DENY_VERTEX_SHADER_ROOT_ACCESS.
         let blob = super::super::d3d_root_blob::container(&denied).unwrap();
         m.write_bytes(0x10300, &blob).unwrap();
         m.write_u64(0x8030, 0x10108).unwrap();
@@ -13711,6 +13764,32 @@ mod phoenix_slot86_tests {
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
             );
+    }
+
+    #[test]
+    fn phoenix_v5_precompiled_cache_returns_failure_without_object() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        for base in [0x8000u64, 0x10000, 0x20000] {
+            m.map_region(base, 0x2000, MemoryPermissions::READ_WRITE).unwrap();
+        }
+        m.write_bytes(0x10000, &DEVICE).unwrap();
+        assert_eq!(call(&registry, DLL, "D3D12CreateDevice", &mut m,
+            [0, 0xb000, 0x10000, 0x10100]), 0);
+        let dev = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        let before = objects.lock().unwrap().0.len();
+        for name in ["CreatePrecompiledGraphicsPipelineX", "CreatePrecompiledComputePipelineX"] {
+            m.write_u64(0x20920, 0xdead_beef).unwrap();
+            assert_eq!(call(&registry, PRIVATE, name, &mut m,
+                [dev, 0x20800, 0x20900, 0x20920]), 0x8000_4001);
+            assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+            assert_eq!(objects.lock().unwrap().0.len(), before);
+            assert_eq!(call(&registry, PRIVATE, name, &mut m,
+                [dev, 0x20800, 0x20900, 0]), 0x8000_4003);
+        }
     }
 
     #[test]

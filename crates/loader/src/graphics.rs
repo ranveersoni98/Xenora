@@ -348,8 +348,8 @@ pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: u32 = 5;
 /// `CBV_SRV_UAV` descriptor heap directly.
 pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
 /// The public `D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`.
-/// No local runtime observation has carried it yet, so it stays outside the
-/// admitted set; the tests reference it as a documented unobserved bit.
+/// PHOENIX_GRAPHICS_BATCH_V4: observed in IA-only and IA+sampler signatures.
+/// Admission preserves the flag; it does not implement direct heap indexing.
 pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT: u32 = 0x1;
 /// The public `D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED`:
 /// shaders in a pipeline created with this signature may index the sampler
@@ -368,7 +368,8 @@ pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 
 /// or documented need appears, so an unobserved signature is never silently
 /// accepted.
 pub(crate) const ADMITTED_ROOT_SIGNATURE_FLAGS: u32 = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+    | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
 /// Largest image the software reference draws for a textured draw.
 pub const MAX_SOFTWARE_TEXTURED_PIXELS: usize = 4096;
@@ -811,7 +812,15 @@ impl RootSignature {
                     let pixel_visible = matches!(parameter_desc.visibility, 0 | 5);
                     for (range, start) in ranges.iter().zip(offsets) {
                         let kind = Self::range_kind(range.kind, !require_textured_pair)?;
+                        // PHOENIX_GRAPHICS_BATCH_V5: DESCRIPTORS_VOLATILE is
+                        // admitted as COM metadata for nonzero register spaces.
+                        // Never derive the executable t0/s0 pair from a flagged
+                        // range; its binding lifetime has not been implemented.
                         if range.flags != 0 {
+                            if !require_textured_pair && model.version == 2
+                                && range.flags == 1 && range.space != 0 {
+                                continue;
+                            }
                             return Err(GraphicsError::Unsupported(
                                 "descriptor range flags in the bounded runtime",
                             ));
@@ -6973,15 +6982,20 @@ impl GraphicsContext {
         }
     }
 
-    pub(crate) fn create_address_r8_srv(
+    // PHOENIX_GRAPHICS_BATCH_V6: same lifetime and backing checks for both sampled formats.
+    pub(crate) fn create_address_texture_srv(
         &mut self,
         device: GraphicsHandle,
         memory: &GuestMemory,
         base: u64,
         width: u32,
         height: u32,
+        format: TextureFormat,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
+        if !matches!(format, TextureFormat::R8Unorm | TextureFormat::Rgba8Unorm) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
         self.reap_address_r8_resources();
 
         let existing = self.address_r8_resources.iter()
@@ -6992,7 +7006,7 @@ impl GraphicsContext {
                         && r.guest_backing_addr == Some(base)
                         && r.desc.width == u64::from(width)
                         && r.desc.height == height
-                        && r.texture_format == Some(TextureFormat::R8Unorm)
+                        && r.texture_format == Some(format)
                 })
             });
 
@@ -7005,8 +7019,8 @@ impl GraphicsContext {
                     ));
                 }
 
-                let h = self.create_borrowed_standard_r8(
-                    device, memory, base, width, height
+                let h = self.create_borrowed_standard_texture(
+                    device, memory, base, width, height, format
                 )?;
 
                 self.address_r8_resources.push(h);
@@ -7019,7 +7033,7 @@ impl GraphicsContext {
             DescriptorHeapType::CbvSrvUav,
             Descriptor::Srv {
                 resource: handle,
-                format: TextureFormat::R8Unorm,
+                format,
                 level: 0,
             },
             Some(device),
@@ -7033,13 +7047,26 @@ impl GraphicsContext {
     }
 
     pub fn create_borrowed_standard_r8(
+        &mut self, device: GraphicsHandle, memory: &GuestMemory,
+        base: u64, width: u32, height: u32,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        self.create_borrowed_standard_texture(device, memory, base, width, height, TextureFormat::R8Unorm)
+    }
+
+    pub(crate) fn create_borrowed_standard_texture(
         &mut self,
         device: GraphicsHandle,
         memory: &GuestMemory,
         base: u64,
         width: u32,
         height: u32,
+        format: TextureFormat,
     ) -> Result<GraphicsHandle, GraphicsError> {
+        let element_bytes = match format {
+            TextureFormat::R8Unorm => 1,
+            TextureFormat::Rgba8Unorm => 4,
+            _ => return Err(GraphicsError::InvalidDescriptor),
+        };
         use xenora_texture::{
             ElementLayout, SwizzleMode,
             TiledSurfaceDesc, TiledSurfaceLayout,
@@ -7056,7 +7083,7 @@ impl GraphicsContext {
         let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
             width: width as usize,
             height: height as usize,
-            element: ElementLayout::from_bytes(1)
+            element: ElementLayout::from_bytes(element_bytes)
                 .map_err(|_| GraphicsError::InvalidDescriptor)?,
             swizzle,
             pipe_bank_xor: 0,
@@ -7084,7 +7111,7 @@ impl GraphicsContext {
         shadow.resize(size, 0);
 
         let handle = self.create_committed_standard_texture2d_format(
-            device, width, height, TextureFormat::R8Unorm,
+            device, width, height, format,
             swizzle, &shadow,
         )?;
 
@@ -9454,6 +9481,35 @@ mod phoenix_cxcvii_root_signature_tests {
     }
 
     #[test]
+    fn phoenix_v5_volatile_space_one_ranges_preserved() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let model = Rts0RootSignature {
+            version: 2, flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            parameters: vec![Rts0Parameter { visibility: 0,
+                binding: Binding::Table(vec![
+                    Rts0Range { kind: 0, count: 1, register: 7, space: 1, flags: 1, offset: u32::MAX },
+                    Rts0Range { kind: 2, count: 1, register: 0, space: 1, flags: 1, offset: u32::MAX },
+                    Rts0Range { kind: 2, count: 1, register: 27, space: 1, flags: 1, offset: u32::MAX },
+                ]) }],
+        };
+        let handle = g.create_com_root_signature_model(device, model.clone()).unwrap();
+        let stored = g.root_signatures.get(&handle).unwrap();
+        assert_eq!(stored.model, model);
+        assert!(stored.srv.is_none() && stored.sampler.is_none());
+        let mut bad = model.clone();
+        if let Binding::Table(ranges) = &mut bad.parameters[0].binding {
+            ranges[0].space = 0;
+        }
+        assert!(g.create_com_root_signature_model(device, bad).is_err());
+        let mut bad = model;
+        if let Binding::Table(ranges) = &mut bad.parameters[0].binding {
+            ranges[0].flags = 2;
+        }
+        assert!(g.create_com_root_signature_model(device, bad).is_err());
+    }
+
+    #[test]
     fn phoenix_cxcvii_observed_mixed_signature_creation() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
@@ -9569,7 +9625,7 @@ mod phoenix_cxcvii_root_signature_tests {
 
         // Public flag bits without a runtime observation stay unadmitted.
         let mut unobserved = observed_mixed_model();
-        unobserved.flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        unobserved.flags = 0x2; // Unobserved DENY_VERTEX_SHADER_ROOT_ACCESS.
         assert!(matches!(
             g.create_com_root_signature_model(device, unobserved),
             Err(GraphicsError::Unsupported("root signature flags")),
@@ -9654,5 +9710,27 @@ mod phoenix_v3_raw_range_tests {
         assert!(!phoenix_v3_raw_range(0x1000, 160, 0x1000, 0));
         assert!(!phoenix_v3_raw_range(u64::MAX - 15, 16, u64::MAX - 15, 1));
         assert!(phoenix_v3_raw_range(0x1000, 4096, 0x1080, 4));
+    }
+}
+
+#[cfg(test)]
+mod phoenix_v6_texture_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    #[test]
+    fn phoenix_v6_rgba_borrowed_texel() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x40000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        let rgba = [17u8, 34, 51, 255];
+        m.write_bytes(0x40000, &rgba).unwrap();
+        let h = g.create_borrowed_standard_texture(device, &m, 0x40000, 1, 1, TextureFormat::Rgba8Unorm).unwrap();
+        let (f, w, ht, pixels) = g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0).unwrap();
+        assert_eq!((f,w,ht), (TextureFormat::Rgba8Unorm,1,1));
+        assert_eq!(pixels.as_slice(), &rgba);
+        m.write_bytes(0x40000, &[9,8,7,6]).unwrap();
+        assert_eq!(g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0).unwrap().3, vec![9,8,7,6]);
+        assert!(g.create_borrowed_standard_texture(device, &m, 0x40000, 1, 1, TextureFormat::Rgba8Unorm).is_err());
     }
 }

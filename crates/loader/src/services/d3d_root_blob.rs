@@ -280,6 +280,19 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                         let count = word(8);
                         let params = ptr(16);
                         eprintln!("[ROOT-V3] error={error:?} version={version:?} count={count:?} samplers={:?} flags={:?}",word(24),word(40));
+                        // PHOENIX_GRAPHICS_BATCH_V6: bounded public-layout sampler witness.
+                        if let (Some(n), Some(base)) = (word(24), ptr(32)) {
+                            if n <= 64 && base != 0 {
+                                for i in 0..n {
+                                    if let Some(at) = base.checked_add(u64::from(i) * 52) {
+                                        let fields: Option<Vec<u32>> = (0..13u64)
+                                            .map(|j| at.checked_add(j * 4).and_then(|p| m.read_u32(p).ok()))
+                                            .collect();
+                                        eprintln!("[ROOT-V6-SAMPLER] index={i} fields={fields:08x?}");
+                                    }
+                                }
+                            }
+                        }
                         if let (Some(n),Some(base)) = (count,params) {
                             for i in 0..n.min(8) {
                                 if let Some(p) = base.checked_add(u64::from(i)*32) {

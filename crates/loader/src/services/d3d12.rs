@@ -468,6 +468,16 @@ enum Command {
         handle: u64,
         depth: f32,
     },
+    IndexBuffer {
+        gpuva: u64,
+        size: u32,
+        format: u32,
+    },
+    DrawIndexed {
+        indices: u32,
+        start_index: u32,
+        base_vertex: i32,
+    },
     Draw {
         vertices: u32,
         start: u32,
@@ -1857,6 +1867,7 @@ impl D3d12 {
         let mut viewport: Option<[f32; 6]> = None;
         let mut render_targets: Vec<u64> = Vec::new();
         let mut depth_target: u64 = 0;
+        let mut index_buffer: Option<(u64, u32, u32)> = None;
         for command in commands {
             match command {
                 Command::Barrier(transitions) => {
@@ -1980,6 +1991,32 @@ impl D3d12 {
                 Command::ClearRenderTarget { handle, color } => {
                     self.execute_clear_rt(handle, color)?;
                 }
+                Command::IndexBuffer {
+                    gpuva,
+                    size,
+                    format,
+                } => {
+                    index_buffer = Some((gpuva, size, format));
+                }
+                Command::DrawIndexed {
+                    indices,
+                    start_index,
+                    base_vertex,
+                } => {
+                    self.execute_draw_indexed(
+                        pso.ok_or(E_FAIL)?,
+                        indices,
+                        start_index,
+                        base_vertex,
+                        &graphics_constants,
+                        &vertex_buffers,
+                        topology,
+                        viewport.ok_or(E_FAIL)?,
+                        &render_targets,
+                        depth_target,
+                        index_buffer.ok_or(E_FAIL)?,
+                    )?;
+                }
                 Command::Draw { vertices, start } => {
                     self.execute_draw(
                         pso.ok_or(E_FAIL)?,
@@ -1991,6 +2028,7 @@ impl D3d12 {
                         viewport.ok_or(E_FAIL)?,
                         &render_targets,
                         depth_target,
+                        None,
                     )?;
                 }
                 Command::CopyTexture {
@@ -2062,6 +2100,76 @@ impl D3d12 {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn execute_draw_indexed(
+        &mut self,
+        pso: u64,
+        indices: u32,
+        start_index: u32,
+        base_vertex: i32,
+        graphics_constants: &BTreeMap<u32, Vec<u32>>,
+        vertex_buffers: &BTreeMap<u32, (u64, u32, u32)>,
+        topology: u32,
+        viewport: [f32; 6],
+        render_targets: &[u64],
+        depth_target: u64,
+        index_buffer: (u64, u32, u32),
+    ) -> Result<(), u64> {
+        let (gpuva, size, format) = index_buffer;
+        let width = match format {
+            42 => 4usize, // R32_UINT
+            57 => 2,      // R16_UINT
+            _ => return Err(E_NOTIMPL),
+        };
+        let resource = self.resource_by_gpuva(gpuva)?;
+        let bytes = {
+            let r = self.kind(resource, |k| match k {
+                Kind::Resource(r) => Some(r),
+                _ => None,
+            })?;
+            // INDEX_BUFFER (0x2) is a bit inside GENERIC_READ on upload
+            // heaps, so test membership rather than equality.
+            if r.state & 0x2 == 0 {
+                return Err(E_FAIL);
+            }
+            let base = (gpuva - r.gpuva) as usize;
+            if size as usize > r.bytes.len().saturating_sub(base) {
+                return Err(E_INVALIDARG);
+            }
+            r.bytes[base..base + size as usize].to_vec()
+        };
+        let end = start_index.checked_add(indices).ok_or(E_INVALIDARG)? as usize * width;
+        if end > bytes.len() {
+            return Err(E_INVALIDARG);
+        }
+        let mut map = Vec::with_capacity(indices as usize);
+        for n in 0..indices as usize {
+            let at = (start_index as usize + n) * width;
+            let raw = if width == 4 {
+                u32::from_le_bytes(bytes[at..at + 4].try_into().map_err(|_| E_INVALIDARG)?)
+            } else {
+                u32::from(bytes[at]) | u32::from(bytes[at + 1]) << 8
+            };
+            let shifted = i64::from(raw) + i64::from(base_vertex);
+            if shifted < 0 || shifted > u32::MAX as i64 {
+                return Err(E_INVALIDARG);
+            }
+            map.push(shifted as u32);
+        }
+        self.execute_draw(
+            pso,
+            indices,
+            0,
+            graphics_constants,
+            vertex_buffers,
+            topology,
+            viewport,
+            render_targets,
+            depth_target,
+            Some(map),
+        )
+    }
+
     fn execute_clear_depth(&mut self, handle: u64, depth: f32) -> Result<(), u64> {
         let (resource, kind) = self.view_at(handle)?;
         if kind != 4 {
@@ -2097,6 +2205,7 @@ impl D3d12 {
         viewport: [f32; 6],
         render_targets: &[u64],
         depth_target: u64,
+        index_map: Option<Vec<u32>>,
     ) -> Result<(), u64> {
         use xenora_dxbc::interp::{
             AlphaBlend, BlendState, Compare, CullMode, DepthAttachment, DepthFormat, RasterInputs,
@@ -2221,7 +2330,10 @@ impl D3d12 {
                 r.bytes[base..base + size as usize].to_vec()
             };
             for (out, n) in stream.iter_mut().zip(0..count) {
-                let vertex = start as usize + n;
+                let vertex = match &index_map {
+                    Some(map) => *map.get(n).ok_or(E_INVALIDARG)? as usize,
+                    None => start as usize + n,
+                };
                 let offset = vertex
                     .checked_mul(stride as usize)
                     .and_then(|v| v.checked_add(element.offset as usize))
@@ -3043,9 +3155,38 @@ impl D3d12 {
                 }
                 push!(Command::ClearDepth { handle, depth })
             }
-            "DrawIndexedInstanced"
-            | "IASetIndexBuffer"
-            | "RSSetScissorRects"
+            "IASetIndexBuffer" => {
+                // (view) — gpuva @0, size u32 @8, format u32 @12.
+                let view = arg(args, memory, 1)?;
+                if view == 0 {
+                    return Err(E_POINTER);
+                }
+                let gpuva = memory.read_u64(view).map_err(|_| E_POINTER)?;
+                let size = memory.read_u32(view + 8).map_err(|_| E_POINTER)?;
+                let format = memory.read_u32(view + 12).map_err(|_| E_POINTER)?;
+                push!(Command::IndexBuffer {
+                    gpuva,
+                    size,
+                    format
+                })
+            }
+            "DrawIndexedInstanced" => {
+                // (count, instances, startIndex, baseVertex, startInstance) —
+                // instances must be 1 in this slice; baseVertex is a signed
+                // 32-bit stack parameter masked to width.
+                let indices = arg(args, memory, 1)? as u32;
+                if arg(args, memory, 2)? as u32 != 1 || arg(args, memory, 5)? as u32 != 0 {
+                    return Err(E_NOTIMPL);
+                }
+                let start_index = arg(args, memory, 3)? as u32;
+                let base_vertex = arg(args, memory, 4)? as u32 as i32;
+                push!(Command::DrawIndexed {
+                    indices,
+                    start_index,
+                    base_vertex,
+                })
+            }
+            "RSSetScissorRects"
             | "SetDescriptorHeaps"
             | "SetGraphicsRoot32BitConstant"
             | "SetGraphicsRootDescriptorTable"

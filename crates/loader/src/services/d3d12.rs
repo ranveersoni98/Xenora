@@ -3999,9 +3999,7 @@ pub(crate) fn backbuffer_live_state(
 ) -> Option<u32> {
     let d = state.d3d12.lock().expect("D3D12 state");
     let object = *d.backbuffer_aliases.get(&buffer.to_u64())?;
-    if d.live(object).is_none() {
-        return None;
-    }
+    d.live(object)?;
     d.kind(object, |kind| match kind {
         Kind::Resource(r) => Some(r),
         _ => None,

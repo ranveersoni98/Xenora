@@ -107,6 +107,13 @@ texture dimension, extent and format exactly.
   covered center, 1.0f at the untouched corner. The pipeline validates
   the DSV format against the depth texture and requires the
   `DEPTH_WRITE` state for both clearing and drawing.
+- A fourth frame proves indexed draws: four corner vertices cover a
+  full quad only through the six-entry R32 index buffer bound with
+  `IASetIndexBuffer` — a linear readout of the same vertex buffer could
+  not form even one triangle — with `INDEX_BUFFER` state membership
+  validated as a bit (upload-heap `GENERIC_READ` includes it) and
+  signed base-vertex shifting. Center, interior edge and exterior
+  corner pixels are verified exactly.
 - The witness caught real defects during development: three argument
   indexing bugs, the transition-barrier struct offsets, the
   root-descriptor aperture mapping, the `sret` hidden-pointer register
@@ -120,8 +127,9 @@ texture dimension, extent and format exactly.
 ## Honest gaps (not implemented in this slice)
 
 - Graphics is a bounded slice: one render target, depth is D32-float
-  only with no stencil operations, no indexed or instanced draws, no
-  scissor, no blending (write mask honoured), no pixel-shader textures
+  only with no stencil operations, indexed draws admit one instance and
+  R16/R32 index buffers, no scissor, no blending (write mask honoured),
+  no pixel-shader textures
   or samplers, and `CopyTextureRegion` admits only full-resource
   copies. No swapchain integration (`IDXGISwapChain3` for D3D12 queues)
   or present rotation.

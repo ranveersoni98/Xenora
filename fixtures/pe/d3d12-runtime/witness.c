@@ -603,6 +603,84 @@ int entry(void) {
     CHECK(dk == 0x3f800000U); // 1.0f
     CALL(depthreadback, 9, 0ULL, 0ULL);
 
+    // ---- Frame four: indexed draw. Four corner vertices cover the full
+    // quad through six indices; a linear readout of the same vertex buffer
+    // could not even form one triangle, so coverage itself proves the
+    // index path. ----
+    struct ResourceDesc vb3_desc = buf;
+    vb3_desc.width = 128;
+    Obj *vb3 = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &vb3_desc, 0x40ULL, 0ULL, &iid_resource, &vb3));
+    CHECK(vb3 != 0);
+    struct ResourceDesc ib_desc = buf;
+    ib_desc.width = 24;
+    Obj *ib = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &ib_desc, 0x40ULL, 0ULL, &iid_resource, &ib));
+    CHECK(ib != 0);
+    float *vd3 = 0;
+    OK(CALL(vb3, 8, 0ULL, 0ULL, &vd3));
+    CHECK(vd3 != 0);
+    float quad[4][2] = {{-0.6f, -0.6f}, {0.6f, -0.6f}, {-0.6f, 0.6f}, {0.6f, 0.6f}};
+    for (u32 v = 0; v < 4; ++v) {
+        vd3[v * 8 + 0] = quad[v][0];
+        vd3[v * 8 + 1] = quad[v][1];
+        vd3[v * 8 + 2] = 0.5f;
+        vd3[v * 8 + 3] = 1.0f;
+        vd3[v * 8 + 4] = 0.0f; // solid cyan-ish blue: b=1
+        vd3[v * 8 + 5] = 0.0f;
+        vd3[v * 8 + 6] = 1.0f;
+        vd3[v * 8 + 7] = 1.0f;
+    }
+    CALL(vb3, 9, 0ULL, 0ULL);
+    u32 *id = 0;
+    OK(CALL(ib, 8, 0ULL, 0ULL, &id));
+    CHECK(id != 0);
+    id[0] = 0; id[1] = 1; id[2] = 2; id[3] = 2; id[4] = 1; id[5] = 3;
+    CALL(ib, 9, 0ULL, 0ULL);
+
+    Obj *alloc5 = 0, *list5 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc5));
+    OK(CALL(dev, 12, 0ULL, 0ULL, alloc5, 0ULL, &iid_list, &list5));
+    CHECK(alloc5 != 0 && list5 != 0);
+    struct Barrier rt4 = {0, 0, rt, 0, 0x200, 0x4, 0};
+    CALL(list5, 26, 1ULL, &rt4);
+    CALL(list5, 25, (u64)gpso_obj);
+    CALL(list5, 30, (u64)groot);
+    CALL(list5, 46, 1ULL, rts_arr, 0ULL, 0ULL);
+    CALL(list5, 21, 1ULL, vp);
+    CALL(list5, 48, rtv_cpu, clear, 0ULL, 0ULL);
+    float transform4[8] = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    CALL(list5, 36, 0ULL, 8ULL, transform4, 0ULL);
+    struct VbView vbview3 = {CALL(vb3, 11, 0ULL), 128, 32};
+    CALL(list5, 44, 0ULL, 1ULL, &vbview3);
+    struct IbView { u64 gpuva; u32 size; u32 format; } ibview = {CALL(ib, 11, 0ULL), 24, 42};
+    CALL(list5, 43, &ibview); // IASetIndexBuffer
+    CALL(list5, 20, 4ULL);
+    CALL(list5, 13, 6ULL, 1ULL, 0ULL, 0ULL, 0ULL); // DrawIndexedInstanced
+    struct Barrier rtcopy4 = {0, 0, rt, 0, 0x4, 0x200, 0};
+    CALL(list5, 26, 1ULL, &rtcopy4);
+    CALL(list5, 16, &dstloc, 0ULL, 0ULL, 0ULL, &srcloc, 0ULL);
+    OK(CALL(list5, 9, 0ULL));
+    Obj *lists5[1] = {list5};
+    OK(CALL(queue, 10, 1ULL, lists5));
+    OK(CALL(queue, 14, (u64)fence, 5ULL));
+    u64 event5 = CreateEventW(0, 0, 0, 0);
+    CHECK(event5 != 0);
+    OK(CALL(fence, 9, 5ULL, event5));
+    CHECK(WaitForSingleObject(event5, 5000) == 0);
+    CloseHandle(event5);
+
+    u8 *pixels4 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &pixels4));
+    CHECK(pixels4 != 0);
+    u8 *center4 = pixels4 + 32 * 256 + 32 * 4;
+    CHECK(center4[0] == 0x00 && center4[1] == 0x00 && center4[2] == 0xff && center4[3] == 0xff);
+    u8 *edge4 = pixels4 + 32 * 256 + 48 * 4; // inside the quad at ndc x=0.5
+    CHECK(edge4[2] == 0xff);
+    u8 *outer4 = pixels4 + 2 * 256 + 2 * 4; // outside the quad
+    CHECK(outer4[0] == 0x00 && outer4[1] == 0x00 && outer4[2] == 0x00);
+    CALL(texreadback, 9, 0ULL, 0ULL);
+
     ExitProcess(66);
     return 66;
 }

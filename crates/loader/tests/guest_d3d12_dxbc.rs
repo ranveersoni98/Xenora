@@ -54,6 +54,36 @@ fn verify(engine: Engine, quantum: usize) {
         "witness must reach its final verification (line-numbered exits otherwise)"
     );
     assert_eq!(state.exit_status(), Some(66));
+
+    // Frame eleven publishes exactly two flip-model presents: buffer zero
+    // cleared to opaque red, buffer one to opaque green. The canonical
+    // RGBA8 pixels must match exactly — presentation through the d3d12
+    // queue, the surface-backed render-target bridge and the clear
+    // writeback are all load-bearing in this comparison.
+    {
+        let graphics = state.graphics.lock().unwrap();
+        assert_eq!(
+            graphics.dxgi_total_presented_frames(),
+            2,
+            "exactly the two witness presents must be recorded"
+        );
+        let frames: Vec<_> = graphics.dxgi_presented_frames().iter().collect();
+        assert_eq!(frames.len(), 2);
+        let expectations: [[u8; 4]; 2] = [[255, 0, 0, 255], [0, 255, 0, 255]];
+        for (index, frame) in frames.iter().enumerate() {
+            assert_eq!((frame.width, frame.height), (64, 64), "present extent");
+            assert_eq!(frame.format, 28, "RGBA8 present format");
+            assert_eq!(frame.sequence, index as u64 + 1, "present sequence");
+            assert_eq!(frame.pixels.len(), 64 * 64 * 4);
+            let expected = expectations[index];
+            for (pixel, bytes) in frame.pixels.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(
+                    *bytes, expected,
+                    "frame {index} pixel {pixel} must be the exact clear color"
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -28,6 +28,10 @@ IMPORT u32 WaitForSingleObject(u64, u32);
 IMPORT void CloseHandle(u64);
 IMPORT u32 D3D12CreateDevice(u64, u32, const void *, Obj **);
 IMPORT u32 D3D12GetDebugInterface(const void *, Obj **);
+IMPORT u16 RegisterClassExW(const void *);
+IMPORT u64 CreateWindowExW(u32, const u16 *, const u16 *, u32, int, int, int, int, u64, u64, u64, void *);
+IMPORT long long DefWindowProcW(u64, u32, u64, long long);
+IMPORT u32 CreateDXGIFactory2(u32, const void *, Obj **);
 
 struct Guid { u32 a; u16 b, c; u8 d[8]; };
 static const struct Guid iid_debug = {0x34444535, 0x8297, 0x4f47, {0xba, 0x63, 0xc5, 0x8a, 0xa5, 0xb1, 0x32, 0x3a}};
@@ -125,6 +129,24 @@ void *memcpy(void *d, const void *s, u64 n) {
     const u8 *q = s;
     while (n--) *p++ = *q++;
     return d;
+}
+
+// Win64 user32 layouts for the swapchain frame: WNDCLASSEXW is eighty
+// bytes; DXGI_SWAP_CHAIN_DESC1 is twelve consecutive DWORDs.
+struct WindowClass {
+    u32 size, style;
+    u64 proc;
+    int class_extra, window_extra;
+    u64 instance, icon, cursor, background;
+    const u16 *menu_name, *class_name;
+    u64 small_icon;
+};
+struct SwapDesc1 { u32 width, height, format, stereo, samples, quality, usage, count, scaling, effect, alpha, flags; };
+_Static_assert(sizeof(struct WindowClass) == 80, "Win64 WNDCLASSEXW layout");
+_Static_assert(sizeof(struct SwapDesc1) == 48, "Win64 DXGI_SWAP_CHAIN_DESC1 layout");
+
+static long long present_window_proc(u64 hwnd, u32 id, u64 wp, long long lp) {
+    return DefWindowProcW(hwnd, id, wp, lp);
 }
 
 int entry(void) {
@@ -1287,6 +1309,60 @@ int entry(void) {
     CHECK(sw_in == 0x01800000U);
     CHECK(sw_out == 0x00ffffffU);
     CALL(depthreadback, 9, 0ULL, 0ULL);
+
+    // ---- frame eleven: a DXGI flip swapchain created against the d3d12
+    // command queue. Both back buffers are cleared through the render
+    // target view bridge and presented in order; the host verifies the
+    // exact published pixels of both frames. ----
+    static const struct Guid iid_factory = {0x1bc6ea02, 0xef36, 0x464f, {0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a}};
+    static const u16 pcls[] = {'X', 'n', 'r', '1', '1', 0};
+    static const u16 ptitle[] = {'p', 'r', 'e', 's', 'e', 'n', 't', 0};
+    struct WindowClass wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.size = 80;
+    wc.proc = (u64)&present_window_proc;
+    wc.class_name = pcls;
+    CHECK(RegisterClassExW(&wc) != 0);
+    u64 hwnd = CreateWindowExW(0, pcls, ptitle, 0, 0, 0, 64, 64, 0, 0, 0, 0);
+    CHECK(hwnd != 0);
+    Obj *factory = 0;
+    OK(CreateDXGIFactory2(0, &iid_factory, &factory));
+    CHECK(factory != 0);
+    // Two flip-model buffers in RGBA8; usage render-target output.
+    struct SwapDesc1 swd = {64, 64, 28, 0, 1, 0, 32, 2, 0, 4, 0, 0};
+    Obj *chain = 0;
+    OK(CALL(factory, 15, queue, hwnd, &swd, 0ULL, 0ULL, &chain)); // CreateSwapChainForHwnd
+    CHECK(chain != 0);
+    // RTV heap reused across both buffers.
+    struct HeapDesc rtvh11 = {2, 2, 0, 0};
+    Obj *rtv_heap11 = 0;
+    OK(CALL(dev, 14, &rtvh11, &iid_heap, &rtv_heap11));
+    CHECK(rtv_heap11 != 0);
+    u64 rtv_base = CALL(rtv_heap11, 9, 0ULL);
+    u64 rtv_stride = CALL(dev, 15, 2ULL); // GetDescriptorHandleIncrementSize RTV
+    CHECK(rtv_stride != 0);
+    static const float frame_colors[2][4] = {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}};
+    for (u32 frame = 0; frame < 2; ++frame) {
+        Obj *bb = 0;
+        OK(CALL(chain, 9, (u64)frame, &iid_resource, &bb)); // GetBuffer
+        CHECK(bb != 0);
+        CALL(dev, 20, (u64)bb, 0ULL, rtv_base + frame * rtv_stride); // CreateRenderTargetView
+        Obj *palloc = 0, *plist = 0;
+        OK(CALL(dev, 9, 0ULL, &iid_allocator, &palloc));
+        OK(CALL(dev, 12, 0ULL, 0ULL, palloc, 0ULL, &iid_list, &plist));
+        struct Barrier to_rt = {0, 0, bb, 0, 0, 0x4, 0}; // COMMON -> RENDER_TARGET
+        CALL(plist, 26, 1ULL, &to_rt);
+        u64 rtvs[1] = {rtv_base + frame * rtv_stride};
+        CALL(plist, 46, 1ULL, rtvs, 0ULL, 0ULL); // OMSetRenderTargets
+        float rgba[4] = {frame_colors[frame][0], frame_colors[frame][1], frame_colors[frame][2], frame_colors[frame][3]};
+        CALL(plist, 48, rtvs[0], rgba, 0ULL, 0ULL); // ClearRenderTargetView
+        struct Barrier to_present = {0, 0, bb, 0, 0x4, 0, 0}; // RENDER_TARGET -> PRESENT(COMMON)
+        CALL(plist, 26, 1ULL, &to_present);
+        OK(CALL(plist, 9, 0ULL)); // Close
+        Obj *plists[1] = {plist};
+        OK(CALL(queue, 10, 1ULL, plists)); // ExecuteCommandLists
+        OK(CALL(chain, 8, 0ULL, 0ULL)); // Present
+    }
 
     // ---- Negative: a sampling draw whose texture never left COPY_DEST
     // must fail ExecuteCommandLists — the PIXEL_SHADER_RESOURCE barrier

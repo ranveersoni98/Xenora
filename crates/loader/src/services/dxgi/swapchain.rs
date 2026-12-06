@@ -206,6 +206,9 @@ pub(super) struct SwapChain {
     pub(super) hwnd: u64,
     queue: GraphicsHandle,
     device11: Option<u64>,
+    /// Owning D3D12 device object when the swapchain was created from a
+    /// D3D12 command queue; GetBuffer then exposes ID3D12Resource objects.
+    device12: Option<u64>,
     desc: Description,
     fullscreen: [u8; 20],
     buffers: Vec<GraphicsHandle>,
@@ -411,16 +414,35 @@ fn create_swapchain_for_hwnd(
         Ok(fullscreen) => fullscreen,
         Err(error) => return error,
     };
-    let queue = device.map_or_else(|| GraphicsHandle::from_u64(args.rdx), |(_, queue, _)| queue);
-    if let Err(error) = state.graphics.lock().unwrap().dxgi_validate_queue(queue) {
-        return graphics_error(error);
-    }
+    // The device parameter is either a D3D11 device resolved by the
+    // caller, a Xenora graphics queue handle from the translated ABI or
+    // a live D3D12 command queue object, resolved cross-service into
+    // its underlying graphics queue.
+    let raw = GraphicsHandle::from_u64(args.rdx);
+    let (queue, device12) = if let Some((_, queue, _)) = device {
+        (queue, None)
+    } else if state
+        .graphics
+        .lock()
+        .unwrap()
+        .dxgi_validate_queue(raw)
+        .is_ok()
+    {
+        (raw, None)
+    } else if let Some((device, graphics_queue)) =
+        crate::services::d3d12::resolve_queue_graphics(state, args.rdx)
+    {
+        (graphics_queue, Some(device))
+    } else {
+        return graphics_error(GraphicsError::InvalidQueueHandle);
+    };
     let address = match d.create(
         memory,
         ObjectKind::SwapChain(SwapChain {
             hwnd: args.r8,
             queue,
             device11: None,
+            device12,
             desc,
             fullscreen,
             buffers: Vec::new(),
@@ -533,6 +555,7 @@ pub(super) fn create_d3d11_swapchain(
             hwnd,
             queue,
             device11: None,
+            device12: None,
             desc,
             fullscreen,
             buffers: Vec::new(),
@@ -567,6 +590,46 @@ pub(super) fn create_d3d11_swapchain(
             d.release(state, address);
             Err(graphics_error(error))
         }
+    }
+}
+
+/// D3D12 back-buffer exposure: physical indexing, resource objects in the
+/// D3D12 service table, canonical pixels in the graphics engine.
+fn get_buffer12(state: &ServicesState, memory: &mut GuestMemory, args: &Win64Args) -> u64 {
+    if !write_output(memory, args.r9, 0) {
+        return E_POINTER;
+    }
+    let Some(iid) = read_guid(memory, args.r8) else {
+        return E_POINTER;
+    };
+    if iid != crate::services::d3d12::IID_RESOURCE && iid != IID_UNKNOWN {
+        return E_NOINTERFACE;
+    }
+    let (device, buffer, width, height, format) = {
+        let d = state.dxgi.lock().expect("DXGI state");
+        let Some(chain) = chain(&d, args.rcx) else {
+            return DXGI_ERROR_INVALID_CALL;
+        };
+        let index = args.rdx as u32 as usize;
+        let (Some(device), Some(&buffer)) = (chain.device12, chain.buffers.get(index)) else {
+            return DXGI_ERROR_INVALID_CALL;
+        };
+        (
+            device,
+            buffer,
+            chain.desc.width,
+            chain.desc.height,
+            chain.desc.format,
+        )
+    };
+    match crate::services::d3d12::back_buffer_resource(
+        state, memory, device, buffer, width, height, format,
+    ) {
+        Ok(address) => {
+            assert!(write_output(memory, args.r9, address));
+            S_OK
+        }
+        Err(error) => error,
     }
 }
 
@@ -677,10 +740,26 @@ fn expose_get_buffer(registry: &mut ImportRegistry, state: &std::sync::Arc<Servi
             let Some(iid) = read_guid(memory, args.r8) else {
                 return Ok(E_POINTER);
             };
+            // The d3d12 bridge acquires the DXGI lock itself; holding the
+            // guard here across that call self-deadlocks the non-reentrant
+            // mutex. Classify first, drop the guard, then dispatch.
+            let is_device12 = {
+                let d = shared.dxgi.lock().expect("DXGI state");
+                chain(&d, args.rcx).map(|chain| chain.device12.is_some())
+            };
+            if is_device12 == Some(true) {
+                // D3D12 GetBuffer returns physical back-buffer
+                // resources; the bridge owns COM identity and
+                // reference counting across calls.
+                return Ok(get_buffer12(&shared, memory, args));
+            }
             let (lease, released) = {
                 let mut d = shared.dxgi.lock().expect("DXGI state");
                 let lease = match chain(&d, args.rcx) {
                     None => Err(DXGI_ERROR_INVALID_CALL),
+                    Some(chain) if chain.device12.is_some() => {
+                        unreachable!("device12 chains returned above")
+                    }
                     Some(chain) if chain.device11.is_some() => {
                         // All published interfaces of the D3D11 texture share
                         // one controlling IUnknown. Until the DXGI surface

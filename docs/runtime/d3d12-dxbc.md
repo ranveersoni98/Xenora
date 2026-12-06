@@ -181,6 +181,27 @@ all four engine/quantum configurations on real hardware with
 and seven draws per run reach the Metal device with zero validation
 errors.
 
+## DXGI swapchain presentation
+
+The eleventh witness frame exercises the present cycle end to end: a
+user32 window, `CreateDXGIFactory2`, and `CreateSwapChainForHwnd` with
+the witness's d3d12 command queue — the DXGI service resolves the d3d12
+queue object to its registered graphics queue cross-service. Both flip
+back buffers are fetched through `GetBuffer` as surface-backed
+`ID3D12Resource` objects whose canonical pixels live in the graphics
+engine: render-target clears (and draws) redirect through the surface
+frame writeback, and copies out of a back buffer read the canonical
+frame in memory layout. `Present` publishes each buffer in sequence,
+and the harness verifies exactly two presented frames with exact
+per-pixel content — opaque red then opaque green across the full 64x64
+extent — on both CPU engines at both scheduler quanta.
+
+The bridge owns COM identity for back-buffer resources across repeated
+`GetBuffer` calls. One root-cause defect surfaced during integration:
+the non-reentrant DXGI service mutex self-deadlocked when the GetBuffer
+dispatch re-acquired it through the bridge — the classification now
+drops the guard before dispatching.
+
 ## Honest gaps (not implemented in this slice)
 
 - Graphics is a bounded slice: one render target, depth is D32-float
@@ -189,7 +210,10 @@ errors.
   SRC_ALPHA/INV_SRC_ALPHA/ADD combination, one scissor rectangle,
   pixel-shader textures bounded to tightly packed RGBA8 with point or
   linear filtering and wrap/clamp addressing, and `CopyTextureRegion`
-  admits only full-resource copies. No swapchain integration
-  (`IDXGISwapChain3` for D3D12 queues) or present rotation.
+  admits only full-resource copies. Swapchain presentation is
+  bounded to flip-model RGBA8/BGRA8 swapchains on d3d12 direct queues
+  with clear/draw content: copies into back buffers are rejected, and
+  `IDXGISwapChain3` composition, resize and fullscreen transitions
+  remain follow-up work.
 - Static samplers are accepted but not yet bound.
 These gaps are tracked in issue #2963 and define the follow-up slices.

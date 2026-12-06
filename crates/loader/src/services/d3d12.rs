@@ -472,6 +472,7 @@ enum Command {
     ClearDepth {
         handle: u64,
         depth: f32,
+        stencil: u8,
     },
     IndexBuffer {
         gpuva: u64,
@@ -479,6 +480,7 @@ enum Command {
         format: u32,
     },
     ScissorRects([i32; 4]),
+    SetStencilRef(u32),
     DrawIndexed {
         indices: u32,
         instances: u32,
@@ -540,6 +542,12 @@ struct Pso {
     depth_write: bool,
     depth_func: u32,
     dsv_format: u32,
+    stencil_enable: bool,
+    stencil_read_mask: u8,
+    stencil_write_mask: u8,
+    /// (fail, depth-fail, pass, func) for front then back faces.
+    stencil_front: [u32; 4],
+    stencil_back: [u32; 4],
 }
 
 /// One decoded input-assembler element of a graphics pipeline.
@@ -1021,6 +1029,11 @@ impl D3d12 {
                         depth_enable: false,
                         depth_write: false,
                         depth_func: 0,
+                        stencil_enable: false,
+                        stencil_read_mask: 0,
+                        stencil_write_mask: 0,
+                        stencil_front: [0; 4],
+                        stencil_back: [0; 4],
                         dsv_format: 0,
                     }),
                 )?;
@@ -1136,12 +1149,39 @@ impl D3d12 {
                 let depth_func = memory.read_u32(desc + 504).map_err(|_| E_POINTER)?;
                 let dsv_format = memory.read_u32(desc + 612).map_err(|_| E_POINTER)?;
                 if depth_enable {
-                    // D32_FLOAT is the admitted depth format in this slice.
-                    if dsv_format != 40 || !(1..=8).contains(&depth_func) {
+                    // D32_FLOAT and D24_UNORM_S8_UINT are the admitted
+                    // depth formats in this slice.
+                    if !matches!(dsv_format, 40 | 45) || !(1..=8).contains(&depth_func) {
                         return Err(E_NOTIMPL);
                     }
                 } else if dsv_format != 0 {
                     return Err(E_INVALIDARG);
+                }
+                let stencil_enable = memory.read_u32(desc + 508).map_err(|_| E_POINTER)? != 0;
+                let stencil_read_mask = memory.read_u8(desc + 512).map_err(|_| E_POINTER)?;
+                let stencil_write_mask = memory.read_u8(desc + 513).map_err(|_| E_POINTER)?;
+                let mut stencil_front = [0u32; 4];
+                let mut stencil_back = [0u32; 4];
+                for (slot, ops) in [(516u64, &mut stencil_front), (532u64, &mut stencil_back)] {
+                    for (i, word) in ops.iter_mut().enumerate() {
+                        *word = memory
+                            .read_u32(desc + slot + 4 * i as u64)
+                            .map_err(|_| E_POINTER)?;
+                    }
+                }
+                if stencil_enable {
+                    // Depth24/stencil8 is the only stencil-carrying format,
+                    // and every operation/function must be in enum range.
+                    if dsv_format != 45 {
+                        return Err(E_NOTIMPL);
+                    }
+                    for ops in [stencil_front, stencil_back] {
+                        if !ops[..3].iter().all(|op| (1..=8).contains(op))
+                            || !(1..=8).contains(&ops[3])
+                        {
+                            return Err(E_NOTIMPL);
+                        }
+                    }
                 }
                 // D3D12_RENDER_TARGET_BLEND_DESC for RT0 starts at 128:
                 // enable @128, logic-op enable @132, src @136, dest @140,
@@ -1182,6 +1222,11 @@ impl D3d12 {
                         depth_write,
                         depth_func,
                         dsv_format,
+                        stencil_enable,
+                        stencil_read_mask,
+                        stencil_write_mask,
+                        stencil_front,
+                        stencil_back,
                     }),
                 )?;
                 put64(memory, out, pso)?;
@@ -1290,7 +1335,7 @@ impl D3d12 {
                         Kind::Resource(r) => Some(r),
                         _ => None,
                     })?;
-                    if r.dimension_buffer || r.format != 40 {
+                    if r.dimension_buffer || !matches!(r.format, 40 | 45) {
                         return Err(E_INVALIDARG);
                     }
                 }
@@ -1982,6 +2027,7 @@ impl D3d12 {
         let mut depth_target: u64 = 0;
         let mut index_buffer: Option<(u64, u32, u32)> = None;
         let mut scissor: Option<[i32; 4]> = None;
+        let mut stencil_reference = 0u8;
         let mut graphics_tables: BTreeMap<u32, u64> = BTreeMap::new();
         for command in commands {
             match command {
@@ -2101,8 +2147,12 @@ impl D3d12 {
                     render_targets = handles;
                     depth_target = dsv;
                 }
-                Command::ClearDepth { handle, depth } => {
-                    self.execute_clear_depth(handle, depth)?;
+                Command::ClearDepth {
+                    handle,
+                    depth,
+                    stencil,
+                } => {
+                    self.execute_clear_depth(handle, depth, stencil)?;
                 }
                 Command::ClearRenderTarget { handle, color } => {
                     self.execute_clear_rt(handle, color)?;
@@ -2115,6 +2165,7 @@ impl D3d12 {
                     index_buffer = Some((gpuva, size, format));
                 }
                 Command::ScissorRects(rect) => scissor = Some(rect),
+                Command::SetStencilRef(reference) => stencil_reference = reference as u8,
                 Command::SetGraphicsTable { index, handle } => {
                     graphics_tables.insert(index, handle);
                 }
@@ -2139,6 +2190,7 @@ impl D3d12 {
                         index_buffer.ok_or(E_FAIL)?,
                         scissor,
                         native,
+                        stencil_reference,
                         &graphics_tables,
                     )?;
                 }
@@ -2161,6 +2213,7 @@ impl D3d12 {
                         None,
                         scissor,
                         native,
+                        stencil_reference,
                         &graphics_tables,
                     )?;
                 }
@@ -2250,6 +2303,7 @@ impl D3d12 {
         index_buffer: (u64, u32, u32),
         scissor: Option<[i32; 4]>,
         native: bool,
+        stencil_reference: u8,
         graphics_tables: &BTreeMap<u32, u64>,
     ) -> Result<(), u64> {
         let (gpuva, size, format) = index_buffer;
@@ -2307,11 +2361,12 @@ impl D3d12 {
             Some(map),
             scissor,
             native,
+            stencil_reference,
             graphics_tables,
         )
     }
 
-    fn execute_clear_depth(&mut self, handle: u64, depth: f32) -> Result<(), u64> {
+    fn execute_clear_depth(&mut self, handle: u64, depth: f32, stencil: u8) -> Result<(), u64> {
         let (resource, kind) = self.view_at(handle)?;
         if kind != 4 {
             return Err(E_INVALIDARG);
@@ -2320,14 +2375,22 @@ impl D3d12 {
             Kind::Resource(r) => Some(r),
             _ => None,
         })?;
-        if r.state != STATE_DEPTH_WRITE || r.dimension_buffer || r.format != 40 {
+        if r.state != STATE_DEPTH_WRITE || r.dimension_buffer || !matches!(r.format, 40 | 45) {
             return Err(E_FAIL);
         }
         let count = r.width as usize * r.height as usize;
         if r.bytes.len() != count * 4 {
             return Err(E_INVALIDARG);
         }
-        let bytes = depth.to_bits().to_le_bytes().repeat(count);
+        let word = if r.format == 45 {
+            // Depth24/stencil8 packs the unorm depth in the low three
+            // bytes and the stencil reference in the high byte.
+            (u32::from(stencil) << 24)
+                | (f64::from(depth).clamp(0.0, 1.0) * f64::from(0x00ff_ffff) + 0.5).floor() as u32
+        } else {
+            depth.to_bits()
+        };
+        let bytes = word.to_le_bytes().repeat(count);
         if let Kind::Resource(r) = &mut self.live_mut(resource).ok_or(E_INVALIDARG)?.kind {
             r.bytes = bytes;
         }
@@ -2350,6 +2413,7 @@ impl D3d12 {
         index_map: Option<Vec<u32>>,
         scissor: Option<[i32; 4]>,
         native: bool,
+        stencil_reference: u8,
         graphics_tables: &BTreeMap<u32, u64>,
     ) -> Result<(), u64> {
         use xenora_dxbc::interp::{
@@ -2377,6 +2441,11 @@ impl D3d12 {
             depth_func,
             dsv_format,
             blend_enable,
+            stencil_enable,
+            stencil_read_mask,
+            stencil_write_mask,
+            stencil_front,
+            stencil_back,
         ) = {
             let pso = self.kind(pso, |kind| match kind {
                 Kind::Pso(p) => Some(p),
@@ -2400,6 +2469,11 @@ impl D3d12 {
                 pso.depth_func,
                 pso.dsv_format,
                 pso.blend_enable,
+                pso.stencil_enable,
+                pso.stencil_read_mask,
+                pso.stencil_write_mask,
+                pso.stencil_front,
+                pso.stencil_back,
             )
         };
         let signature = self
@@ -2621,7 +2695,7 @@ impl D3d12 {
                 return Err(E_FAIL);
             }
             if r.dimension_buffer
-                || r.format != 40
+                || !matches!(r.format, 40 | 45)
                 || r.format != dsv_format
                 || r.width as usize != width
                 || r.height as usize != height
@@ -2648,7 +2722,11 @@ impl D3d12 {
             extent: [width, height],
             color: &color,
             depth: depth_state.as_ref().map(|_| DepthAttachment {
-                format: DepthFormat::D32Float,
+                format: if dsv_format == 45 {
+                    DepthFormat::D24UnormS8
+                } else {
+                    DepthFormat::D32Float
+                },
                 words: &depth_words_ref,
             }),
             texture: texture_input.as_ref(),
@@ -2685,6 +2763,44 @@ impl D3d12 {
                 } else {
                     AlphaBlend::OneZero
                 },
+            },
+            stencil: if stencil_enable {
+                let face = |ops: [u32; 4]| {
+                    let op = |value: u32| match value {
+                        1 => xenora_dxbc::interp::StencilOp::Keep,
+                        2 => xenora_dxbc::interp::StencilOp::Zero,
+                        3 => xenora_dxbc::interp::StencilOp::Replace,
+                        4 => xenora_dxbc::interp::StencilOp::IncrementSaturate,
+                        5 => xenora_dxbc::interp::StencilOp::DecrementSaturate,
+                        6 => xenora_dxbc::interp::StencilOp::Invert,
+                        7 => xenora_dxbc::interp::StencilOp::IncrementWrap,
+                        _ => xenora_dxbc::interp::StencilOp::DecrementWrap,
+                    };
+                    xenora_dxbc::interp::StencilFace {
+                        fail: op(ops[0]),
+                        depth_fail: op(ops[1]),
+                        pass: op(ops[2]),
+                        compare: match ops[3] {
+                            1 => Compare::Never,
+                            2 => Compare::Less,
+                            3 => Compare::Equal,
+                            4 => Compare::LessEqual,
+                            5 => Compare::Greater,
+                            6 => Compare::NotEqual,
+                            7 => Compare::GreaterEqual,
+                            _ => Compare::Always,
+                        },
+                    }
+                };
+                Some(xenora_dxbc::interp::StencilState {
+                    reference: stencil_reference,
+                    read_mask: stencil_read_mask,
+                    write_mask: stencil_write_mask,
+                    front: face(stencil_front),
+                    back: face(stencil_back),
+                })
+            } else {
+                None
             },
             sampler: {
                 let (filter, address_u, address_v) = sampler_state.unwrap_or((0, 3, 3));
@@ -3326,6 +3442,7 @@ impl D3d12 {
                 push!(Command::VertexBuffers { start_slot, views })
             }
             "IASetPrimitiveTopology" => push!(Command::Topology(arg(args, memory, 1)? as u32)),
+            "OMSetStencilRef" => push!(Command::SetStencilRef(arg(args, memory, 1)? as u32)),
             "RSSetScissorRects" => {
                 // (count, rects) — D3D12_RECT is four i32; this slice takes
                 // the first rectangle only.
@@ -3468,7 +3585,11 @@ impl D3d12 {
                 if flags != 1 || arg(args, memory, 5)? as u32 != 0 {
                     return Err(E_NOTIMPL);
                 }
-                push!(Command::ClearDepth { handle, depth })
+                push!(Command::ClearDepth {
+                    handle,
+                    depth,
+                    stencil: arg(args, memory, 3)? as u32 as u8,
+                })
             }
             "IASetIndexBuffer" => {
                 // (view) — gpuva @0, size u32 @8, format u32 @12.

@@ -38,7 +38,8 @@ pub use footprint::{
 };
 
 pub use sampler::{
-    AddressMode, BorderColor, FilterMode, SamplerDesc, SamplerError, TextureMetadata,
+    AddressMode, BorderColor, FilterMode, MAX_SAMPLER_ANISOTROPY, MAX_SAMPLER_LOD_BIAS,
+    MIN_SAMPLER_LOD_BIAS, SamplerDesc, SamplerError, TextureMetadata,
 };
 
 pub use tiled_bc::{

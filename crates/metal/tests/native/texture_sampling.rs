@@ -37,6 +37,15 @@ fn native_gpu_rgba8_sampling_matches_cpu_reference() {
     let sampler =
         MetalSampler::new(gpu.device(), sampler_desc).expect("create native Metal sampler");
 
+    let configured_desc = sampler_desc.with_max_anisotropy(8);
+    let configured = MetalSampler::new(gpu.device(), configured_desc)
+        .expect("create anisotropic native Metal sampler");
+    assert_eq!(configured.desc().max_anisotropy, 8);
+    assert_eq!(configured.desc().lod_bias, 0.0);
+    let biased_error = MetalSampler::new(gpu.device(), sampler_desc.with_lod_bias(0.25))
+        .expect_err("unverified LOD bias must be rejected before fixed sampler binding");
+    assert_eq!(biased_error.operation, "sampler validation");
+
     // 3. Verify binding descriptor
     let bound = BoundSampledTexture::bind(
         texture.clone(),

@@ -42,3 +42,5 @@ __pycache__/
 
 # Native application build output
 /app/.build/
+
+*.bak

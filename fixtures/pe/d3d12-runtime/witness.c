@@ -1343,6 +1343,9 @@ int entry(void) {
     CHECK(rtv_stride != 0);
     static const float frame_colors[2][4] = {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}};
     for (u32 frame = 0; frame < 2; ++frame) {
+        // IDXGISwapChain3::GetCurrentBackBufferIndex must report the
+        // rotating flip index before each frame's buffer is fetched.
+        CHECK(CALL(chain, 36, 0ULL) == (u64)frame);
         Obj *bb = 0;
         OK(CALL(chain, 9, (u64)frame, &iid_resource, &bb)); // GetBuffer
         CHECK(bb != 0);

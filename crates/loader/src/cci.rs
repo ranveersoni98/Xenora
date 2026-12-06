@@ -464,7 +464,11 @@ impl<'a> DxilEnvelope<'a> {
         let shader_model = (version & 0xff) as u8;
 
         let body = &bytes[DXIL_HEADER_BYTES..];
-        let program = if body.len() >= 4 && body[..4] == XDAT_MAGIC {
+        // PHOENIX_STREAM_BATCH_V1: a valid public bitcode range wins over
+        // an opaque prefix. Never reinterpret the prefix as native code.
+        let program = if start > DXIL_HEADER_BYTES && bitcode_size > 4 && bitcode.starts_with(b"BC\xc0\xde") {
+            DxilProgram::Bitcode(bitcode)
+        } else if body.len() >= 4 && body[..4] == XDAT_MAGIC {
             if bitcode_size != 4 || end != bytes.len() || start <= DXIL_HEADER_BYTES {
                 return Err(CciError::Unsupported(
                     "authored XDAT requires a trailing four-byte placeholder",
@@ -1025,6 +1029,17 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
         hexadecimal(xdat_field(8)),
         hexadecimal(xdat_field(12)),
     ));
+    // PHOENIX_STREAM_BATCH_V2: independently inspect the numeric layout.
+    match numeric_xdat(dxil) {
+        Ok(entries) => {
+            for e in &entries { lines.push(format!("numeric XDAT kind={:#x} offset={} bytes={}",e.kind,e.offset,e.size)); }
+            match numeric_native_census(dxil) {
+                Ok(records) => for r in records { lines.push(format!("native census slot={} code_offset={} code_size={} wave32={} roots={} resources={}",r.slot,r.code_offset,r.code_size,r.wave32,r.root_count,r.resource_count)); },
+                Err(error) => lines.push(format!("native census rejected: {error}")),
+            }
+        }
+        Err(error) => lines.push(format!("numeric XDAT rejected: {error}")),
+    }
     let count = xdat_field(4);
     lines.push(format!(
         "xdat authored-layout reading (evidence class U): count={} directory_bytes={}",
@@ -1403,4 +1418,208 @@ mod tests {
             Err(CciError::Unsupported(_))
         ));
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn phoenix_stream_batch_prefixed_bitcode() {
+    // Authored, opaque prefix and a correctly located LLVM magic. This checks
+    // the public envelope only; it does not claim LLVM or native GPU execution.
+    let mut bytes = vec![0u8; 44];
+    bytes[0..4].copy_from_slice(&0x66u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&11u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(b"DXIL");
+    bytes[16..20].copy_from_slice(&28u32.to_le_bytes());
+    bytes[20..24].copy_from_slice(&8u32.to_le_bytes());
+    bytes[24..28].copy_from_slice(b"XDAT");
+    bytes[36..40].copy_from_slice(b"BC\xc0\xde");
+    let envelope = DxilEnvelope::parse(&bytes).unwrap();
+    assert!(matches!(envelope.program, DxilProgram::Bitcode(data) if data.len()==8));
+    bytes[36] = 0;
+    assert!(DxilEnvelope::parse(&bytes).is_err());
+}
+
+// PHOENIX_STREAM_BATCH_V2: independent parser for the reference-observed numeric
+// XDAT directory. This is a census, not an executable shader ABI contract.
+// No native instructions are submitted until bindings/stage I/O are validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumericXdatEntry {
+    pub kind: u32,
+    pub offset: usize,
+    pub size: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRecordCensus {
+    pub slot: &'static str,
+    pub code_offset: usize,
+    pub code_size: usize,
+    pub wave32: bool,
+    pub root_count: u32,
+    pub resource_count: u32,
+}
+fn v2_u32(b: &[u8], at: usize) -> Result<u32, &'static str> {
+    let end = at.checked_add(4).ok_or("integer overflow")?;
+    Ok(u32::from_le_bytes(b.get(at..end).ok_or("truncated u32")?.try_into().map_err(|_| "u32")?))
+}
+fn v2_u64(b: &[u8], at: usize) -> Result<u64, &'static str> {
+    let end = at.checked_add(8).ok_or("integer overflow")?;
+    Ok(u64::from_le_bytes(b.get(at..end).ok_or("truncated u64")?.try_into().map_err(|_| "u64")?))
+}
+fn v2_usize(v:u64)->Result<usize,&'static str> { usize::try_from(v).map_err(|_|"size overflow") }
+fn v2_span(b:&[u8], at:usize, size:usize)->Result<&[u8],&'static str> {
+    b.get(at..at.checked_add(size).ok_or("range overflow")?).ok_or("range outside payload")
+}
+/// The numeric directory uses DXIL-part-relative offsets, unlike authored XDAT.
+pub fn numeric_xdat(part:&[u8])->Result<Vec<NumericXdatEntry>,&'static str> {
+    if part.len()>MAX_CONTAINER_BYTES || part.get(8..12)!=Some(&b"DXIL"[..]) || part.get(24..28)!=Some(&b"XDAT"[..]) {return Err("not a numeric XDAT envelope");}
+    if (v2_u32(part,4)? as usize).checked_mul(4)!=Some(part.len()) {return Err("DXIL size mismatch");}
+    let count=v2_u32(part,28)? as usize;
+    if !(1..=64).contains(&count) {return Err("XDAT entry count");}
+    let table_end=36+count*12;
+    v2_span(part,0,table_end)?;
+    let mut entries:Vec<NumericXdatEntry>=Vec::with_capacity(count);
+    for i in 0..count {
+        let at=36+i*12;
+        let kind=v2_u32(part,at)?;
+        let offset=v2_u32(part,at+4)? as usize;
+        let size=v2_u32(part,at+8)? as usize;
+        if offset<table_end || size==0 {return Err("entry overlaps directory or is empty");}
+        v2_span(part,offset,size)?;
+        if entries.iter().any(|e| offset<e.offset+e.size && e.offset<offset+size) {return Err("overlapping numeric entries");}
+        entries.push(NumericXdatEntry{kind,offset,size});
+    }
+    Ok(entries)
+}
+const V2_NATIVE_MAX:usize=16*1024*1024;
+fn v2_unpack(blob:&[u8])->Result<Vec<u8>,&'static str> {
+    if blob.get(..4)!=Some(&b"XBCH"[..]) || v2_u32(blob,4)?!=3 {return Err("unsupported XBCH version");}
+    let packed=v2_usize(v2_u64(blob,8)?)?;
+    let unpacked=v2_usize(v2_u64(blob,16)?)?;
+    if packed==0 || unpacked==0 || packed>V2_NATIVE_MAX || unpacked>V2_NATIVE_MAX {return Err("XBCH size limit");}
+    let input=v2_span(blob,24,packed)?;
+    crate::zlib::decompress_zlib_exact(input,unpacked,V2_NATIVE_MAX).map_err(|_|"XBCH inflate failed")
+}
+fn v2_fssm(blob:&[u8])->Result<Vec<NativeRecordCensus>,&'static str> {
+    if blob.get(..4)!=Some(&b"FSSM"[..]) || v2_u32(blob,4)?!=0x101 {return Err("unsupported FSSM version");}
+    let size=v2_usize(v2_u64(blob,8)?)?;
+    let payload=v2_span(blob,16,size)?;
+    if v2_u64(payload,0)?!=6 {return Err("unsupported FSSM graphics slot count");}
+    let mut out=Vec::new();
+    for (slot,at) in [("LS",8),("HS",16),("ES",24),("GS",32),("VS",40),("PS",48),("MS",72),("CS",96)] {
+        // Optional later slot locations are not read past the payload.
+        if at+8>payload.len() {continue;}
+        let off=v2_u64(payload,at)?;
+        if off==0 || off==0xdeadbeef_deadbeef {continue;}
+        let off=v2_usize(off)?;
+        let record=v2_span(payload,off,0x54)?;
+        let code_offset=v2_usize(v2_u64(record,0)?)?;
+        let code_size=v2_usize(v2_u64(record,8)?)?;
+        if code_size==0 || code_size%4!=0 || code_offset%4!=0 {return Err("invalid native code range");}
+        v2_span(payload,code_offset,code_size)?;
+        let root_count=v2_u32(record,0x38)?;
+        let resource_count=v2_u32(record,0x3c)?;
+        for (table,count) in [(0x28,root_count),(0x30,resource_count)] {
+            if count>4096 {return Err("resource table count");}
+            if count!=0 {v2_span(payload,v2_usize(v2_u64(record,table)?)?,count as usize*20)?;}
+        }
+        out.push(NativeRecordCensus{slot,code_offset,code_size,wave32:v2_u32(record,0x14)?&32!=0,root_count,resource_count});
+    }
+    Ok(out)
+}
+/// Returns metadata only, not native executable code or executable MSL.
+pub fn numeric_native_census(part:&[u8])->Result<Vec<NativeRecordCensus>,&'static str> {
+    let mut out=Vec::new();
+    let mut total=0usize;
+    for e in numeric_xdat(part)? {
+        if e.kind!=0x0c && e.kind!=0x0d {continue;}
+        let blob=v2_span(part,e.offset,e.size)?;
+        let owned;
+        let raw=if e.kind==0x0d {owned=v2_unpack(blob)?;owned.as_slice()}else{blob};
+        total=total.checked_add(raw.len()).ok_or("native census overflow")?;
+        if total>V2_NATIVE_MAX {return Err("aggregate native census limit");}
+        out.extend(v2_fssm(raw)?);
+    }
+    Ok(out)
+}
+#[cfg(test)]
+mod phoenix_v2_numeric_tests {
+    use super::*;
+    fn put32(b:&mut[u8],at:usize,v:u32){b[at..at+4].copy_from_slice(&v.to_le_bytes());}
+    fn put64(b:&mut[u8],at:usize,v:u64){b[at..at+8].copy_from_slice(&v.to_le_bytes());}
+    fn fixture(compressed:bool)->Vec<u8>{
+        let mut payload=vec![0u8;256];
+        put64(&mut payload,0,6);
+        for at in [8,16,24,32,40,48,72,96] {put64(&mut payload,at,0xdeadbeef_deadbeef);}
+        put64(&mut payload,40,112);
+        put64(&mut payload,112,224);put64(&mut payload,120,4);put32(&mut payload,112+0x14,32);
+        let mut fssm=vec![0u8;16];fssm[..4].copy_from_slice(b"FSSM");put32(&mut fssm,4,0x101);put64(&mut fssm,8,payload.len() as u64);fssm.extend(payload);
+        let blob=if compressed {
+            let packed=crate::zlib::compress_zlib_stored(&fssm);
+            let mut b=vec![0u8;24];b[..4].copy_from_slice(b"XBCH");put32(&mut b,4,3);put64(&mut b,8,packed.len() as u64);put64(&mut b,16,fssm.len() as u64);b.extend(packed);b
+        }else{fssm};
+        let mut part=vec![0u8;48];part[8..12].copy_from_slice(b"DXIL");part[24..28].copy_from_slice(b"XDAT");put32(&mut part,28,1);put32(&mut part,32,12);
+        put32(&mut part,36,if compressed{13}else{12});put32(&mut part,40,48);put32(&mut part,44,blob.len() as u32);part.extend(blob);
+        let len=part.len().next_multiple_of(4);part.resize(len,0);put32(&mut part,4,(len/4) as u32);part
+    }
+    #[test]fn phoenix_v2_numeric_raw_and_packed(){
+        for compressed in [false,true] {
+            let part=fixture(compressed);
+            let records=numeric_native_census(&part).unwrap();assert_eq!(records.len(),1);assert_eq!(records[0].slot,"VS");assert_eq!(records[0].code_size,4);assert!(records[0].wave32);
+        }
+    }
+    #[test]fn phoenix_v3_extracts_owned_code_and_checks_stage(){
+        for compressed in [false,true] {
+            let mut part=fixture(compressed);
+            put32(&mut part,0,0x00010066);
+            let programs=phoenix_v3_extract_part(&part,ShaderStage::Vertex).unwrap();
+            assert_eq!(programs.len(),1);
+            assert_eq!(programs[0].code,vec![0;4]);
+            assert!(phoenix_v3_extract_part(&part,ShaderStage::Pixel).is_err());
+        }
+    }
+    #[test]fn phoenix_v2_numeric_rejects_bad_ranges(){
+        let mut part=fixture(false);put32(&mut part,40,36);assert!(numeric_xdat(&part).is_err());
+        let mut part=fixture(true);put64(&mut part,48+16,u64::MAX);assert!(numeric_native_census(&part).is_err());
+        let mut part=fixture(false);put64(&mut part,48+16+112+8,u64::MAX);assert!(numeric_native_census(&part).is_err());
+    }
+}
+
+// PHOENIX_GRAPHICS_BATCH_V3: owned native code plus verified record bounds.
+// The returned code is not an executable graphics ABI. No shader is submitted here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoenixV3Program {
+    pub record: NativeRecordCensus,
+    pub code: Vec<u8>,
+}
+fn phoenix_v3_extract_part(part: &[u8], expected: ShaderStage) -> Result<Vec<PhoenixV3Program>, &'static str> {
+    let kind = (v2_u32(part,0)? >> 16) as u16;
+    if ShaderStage::from_dxil_kind(kind) != Some(expected) { return Err("native stage mismatch"); }
+    let wanted = match expected {
+        ShaderStage::Vertex => "VS", ShaderStage::Pixel => "PS", ShaderStage::Compute => "CS",
+        _ => return Err("stage extraction unsupported"),
+    };
+    let mut total = 0usize;
+    let mut programs = Vec::new();
+    for entry in numeric_xdat(part)? {
+        if !matches!(entry.kind, 0x0c | 0x0d) { continue; }
+        let blob = v2_span(part,entry.offset,entry.size)?;
+        let owned;
+        let raw = if entry.kind == 0x0d { owned=v2_unpack(blob)?; owned.as_slice() } else { blob };
+        total=total.checked_add(raw.len()).ok_or("aggregate overflow")?;
+        if total>V2_NATIVE_MAX { return Err("aggregate extraction limit"); }
+        let records=v2_fssm(raw)?;
+        let payload=v2_span(raw,16,v2_usize(v2_u64(raw,8)?)?)?;
+        for record in records.into_iter().filter(|r| r.slot==wanted) {
+            let code=v2_span(payload,record.code_offset,record.code_size)?.to_vec();
+            programs.push(PhoenixV3Program{record,code});
+        }
+    }
+    if programs.is_empty() { return Err("requested native hardware stage absent"); }
+    Ok(programs)
+}
+pub fn phoenix_v3_extract_numeric_programs(container: &[u8], expected: ShaderStage) -> Result<Vec<PhoenixV3Program>, &'static str> {
+    let parsed=DxbcContainer::parse(container).map_err(|_|"invalid DXBC")?;
+    let part=parsed.part(&DXIL_MAGIC).ok_or("missing DXIL")?;
+    phoenix_v3_extract_part(part,expected)
 }

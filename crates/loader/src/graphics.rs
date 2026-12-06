@@ -976,6 +976,15 @@ enum Descriptor {
 
     /// Non-owning sparse guest-memory descriptor.
     /// Admission only: shader execution is unsupported.
+    // PHOENIX_GRAPHICS_BATCH_V3: raw non-owning view of live sparse backing.
+    // This descriptor is admission-only until shader binding revalidates it.
+    #[allow(dead_code)]
+    SparseRawSrv {
+        _allocation_base: u64,
+        _allocation_size: u64,
+        _address: u64,
+        _element_count: u32,
+    },
     SparseR16UintSrv {
         _allocation_base: u64,
         _allocation_size: u64,
@@ -4063,6 +4072,23 @@ impl GraphicsContext {
     }
 
 
+
+    pub(crate) fn phoenix_v3_create_sparse_raw_srv(
+        &mut self, device: GraphicsHandle, allocation_base: u64,
+        allocation_size: u64, address: u64, element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        if !phoenix_v3_raw_range(allocation_base, allocation_size, address, element_count) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(dest, DescriptorHeapType::CbvSrvUav,
+            Descriptor::SparseRawSrv { _allocation_base: allocation_base,
+                _allocation_size: allocation_size, _address: address,
+                _element_count: element_count }, Some(device))
+    }
 
     pub(crate) fn clxxvii_create_sparse_r16_srv(
         &mut self,
@@ -9609,5 +9635,24 @@ mod phoenix_cxcvii_root_signature_tests {
             ),
             Err(GraphicsError::InvalidDeviceHandle),
         ));
+    }
+}
+
+fn phoenix_v3_raw_range(base: u64, size: u64, address: u64, count: u32) -> bool {
+    count != 0 && size != 0 && address % 16 == 0 && address >= base
+        && base.checked_add(size).zip(address.checked_add(u64::from(count) * 4))
+            .is_some_and(|(limit, end)| end <= limit)
+}
+#[cfg(test)]
+mod phoenix_v3_raw_range_tests {
+    use super::*;
+    #[test]
+    fn phoenix_v3_raw_range_edges() {
+        assert!(phoenix_v3_raw_range(0x1000, 160, 0x1000, 38));
+        assert!(!phoenix_v3_raw_range(0x1000, 160, 0x1000, 41));
+        assert!(!phoenix_v3_raw_range(0x1000, 160, 0x1014, 1));
+        assert!(!phoenix_v3_raw_range(0x1000, 160, 0x1000, 0));
+        assert!(!phoenix_v3_raw_range(u64::MAX - 15, 16, u64::MAX - 15, 1));
+        assert!(phoenix_v3_raw_range(0x1000, 4096, 0x1080, 4));
     }
 }

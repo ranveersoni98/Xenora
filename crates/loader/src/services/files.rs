@@ -1055,6 +1055,58 @@ fn cxiii_read_exact(
     Ok(())
 }
 
+
+// PHOENIX_STREAM_BATCH_V1: pin an already admitted file's backing independently
+// of the guest handle, and read without disturbing its current file position.
+pub(super) struct PhoenixReadSource {
+    storage: Arc<Mutex<SparsePageStorage>>,
+    stream: Option<std::fs::File>,
+}
+
+impl PhoenixReadSource {
+    pub(super) fn read_at(&self, offset: u64, output: &mut [u8]) -> std::io::Result<()> {
+        let storage = self.storage.lock().expect("synthetic file");
+        let end = offset.checked_add(output.len() as u64)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        if end > storage.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(file) = &self.stream {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                return file.read_exact_at(output, offset);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = file;
+                return Err(std::io::ErrorKind::Unsupported.into());
+            }
+        }
+        if storage.read_at(offset, output) != output.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn phoenix_pin_read_source(state: &ServicesState, handle: u64)
+    -> std::io::Result<PhoenixReadSource>
+{
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return Err(std::io::ErrorKind::NotFound.into());
+    };
+    if file.directory || file.reparse || file.access & READ == 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let storage = objects.files.get(&file.path).cloned()
+        .ok_or(std::io::ErrorKind::NotFound)?;
+    let stream = objects.cxiii_streams.get(&file.path)
+        .map(std::fs::File::try_clone).transpose()?;
+    Ok(PhoenixReadSource { storage, stream })
+}
+
 fn storage_used_bytes(storage: &SparsePageStorage) -> usize {
     usize::try_from(storage.len().min(storage.allocated_bytes() as u64)).unwrap_or(usize::MAX)
 }
@@ -2466,12 +2518,11 @@ impl ServicesState {
     }
 
     /// PHOENIX_CXIII_STREAM: admit one already-opened read-only host archive.
-    /// Only explicit flat RPF basenames are admitted. The guest never chooses
+    /// Only explicit flat basenames are admitted. The guest never chooses
     /// a host path. The sparse entry stores length only, not content.
     pub fn provision_asset_stream(&self, name: &str, file: std::fs::File) -> Result<(), &'static str> {
         if name.is_empty() || name.len() > 128 || name.starts_with('.')
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            || !name.to_ascii_lowercase().ends_with(".rpf") {
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
             return Err("invalid stream archive basename");
         }
         let metadata = file.metadata().map_err(|_| "cannot inspect archive descriptor")?;

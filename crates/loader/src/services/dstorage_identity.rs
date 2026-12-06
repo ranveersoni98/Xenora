@@ -51,6 +51,8 @@ struct CviiFile {
     refs: u32,
     handle: Option<u64>,
     path: Vec<u8>,
+    // PHOENIX_STREAM_BATCH_V2: one backing owner per open file object.
+    pinned: Option<Arc<super::files::PhoenixReadSource>>,
 }
 fn cvii_path(m: &GuestMemory, p: u64) -> Result<Option<Vec<u8>>, ExitReason> {
     if p == 0 { return Ok(None); }
@@ -64,7 +66,7 @@ fn cvii_path(m: &GuestMemory, p: u64) -> Result<Option<Vec<u8>>, ExitReason> {
             // No devices, arbitrary host paths, parent traversal or creation.
             let lower = s.replace('/', "\\").to_ascii_lowercase();
             let key = lower.strip_prefix("c:\\").or_else(|| lower.strip_prefix("g:\\")).unwrap_or(&lower);
-            if key.is_empty() || key.starts_with('.') || !key.ends_with(".rpf") ||
+            if key.is_empty() || key.starts_with('.') ||
                 !key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return Ok(None); }
             return Ok(Some(format!("c:\\{key}").encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()));
         }
@@ -135,6 +137,7 @@ fn cvii_register(registry:&mut ImportRegistry, factory:&Arc<Mutex<Factory>>, sta
     registry.register_with_status(PRIVATE,"FileClose",ServiceStatus::Partial,move |a,_,_|{
         let mut f=shared.lock().expect("storage factory");
         let file=f.files.get_mut(&a.rcx).ok_or(LIMIT)?;
+        file.pinned = None;
         if let Some(h)=file.handle.take(){cvii_close(&service,h);}
         eprintln!("[phoenix-cvii] FileClose object={:#x}",a.rcx);
         Ok(0)
@@ -257,7 +260,7 @@ fn register_impl(registry: &mut ImportRegistry, enabled: bool, state: Arc<super:
     let mut entries = entries.to_vec();
     if enabled {
         let file_entries = cvii_register(registry, &factory, &state);
-        let (status_entries, queue_entries) = phoenix_storage_batch::register(registry, &factory);
+        let (status_entries, queue_entries) = phoenix_storage_batch::register(registry, &factory, &state);
         // Slots 3, 5--7 are deliberately not claimed. Refuse rather than invent
         // queue/file ABI contracts. Slot 8 is the observed size setter.
         for (slot, name) in ["FactorySlot3", "FactorySlot4", "FactorySlot5",
@@ -305,7 +308,7 @@ fn register_impl(registry: &mut ImportRegistry, enabled: bool, state: Arc<super:
                     for (chunk,entry) in bytes[8..].chunks_exact_mut(8).zip(file_entries){chunk.copy_from_slice(&entry.to_le_bytes());}
                     if let Err(e)=m.write_bytes(address,&bytes){cvii_close(&service,h);m.release_heap_allocation(PROCESS_HEAP,address);return Err(ExitReason::MemoryFault(e));}
                     if let Err(e)=m.write_u64(a.r9,address){cvii_close(&service,h);m.release_heap_allocation(PROCESS_HEAP,address);return Err(ExitReason::MemoryFault(e));}
-                    f.files.insert(address,CviiFile{refs:1,handle:Some(h),path});
+                    f.files.insert(address,CviiFile{refs:1,handle:Some(h),path,pinned:None});
                     eprintln!("[phoenix-cvii] OpenFile object={:#x} handle={:#x} refs=1",address,h);
                     Ok(0)
                 });
@@ -700,11 +703,49 @@ mod phoenix_storage_batch {
     const MAX_QUEUE: usize = 8192;
     const MAX_LIVE_QUEUES: usize = 64;
     const MAX_LIVE_STATUS_ARRAYS: usize = 128;
-    const MAX_BYTES: usize = 16 * 1024 * 1024;
-    const MAX_COPY: usize = 1024 * 1024;
+    // Queued descriptors do not hold input/output allocations. Charge only
+    // conservative metadata; per-transfer scratch is separately bounded by MAX_COPY.
+    const PENDING_REQUEST_BYTES: usize = 256;
+    const MAX_BYTES: usize = MAX_QUEUE * PENDING_REQUEST_BYTES;
+    const MAX_COPY: usize = 16 * 1024 * 1024;
 
     struct Status { refs: u32, identity: [u8;16], values: Vec<u64> }
-    enum Command { Copy(queue::Request), Marker(u64, usize) }
+
+    // PHOENIX_STREAM_BATCH_V1: a request owns its file backing until it is
+    // completed/cancelled. The destination is validated again at submission.
+    enum Source {
+        Memory(u64),
+        File(Arc<super::super::files::PhoenixReadSource>, u64),
+    }
+    struct Transfer {
+        source: Source,
+        destination: u64,
+        input: usize,
+        output: usize,
+        zlib: bool,
+        tag: u64,
+    }
+    impl Transfer {
+        fn cost(&self) -> usize { PENDING_REQUEST_BYTES }
+        fn execute(&self, m: &mut GuestMemory) -> Result<(), ()> {
+            m.validate_access(self.destination, self.output, "write").map_err(|_| ())?;
+            let mut input = Vec::new();
+            input.try_reserve_exact(self.input).map_err(|_| ())?;
+            input.resize(self.input, 0);
+            match &self.source {
+                Source::Memory(ptr) => m.read_bytes(*ptr, &mut input).map_err(|_| ())?,
+                Source::File(file, offset) => file.read_at(*offset, &mut input).map_err(|_| ())?,
+            }
+            let bytes = if self.zlib {
+                crate::zlib::decompress_zlib_exact(&input, self.output, MAX_COPY).map_err(|_| ())?
+            } else {
+                input
+            };
+            if bytes.len() != self.output { return Err(()); }
+            m.write_bytes(self.destination, &bytes).map_err(|_| ())
+        }
+    }
+    enum Command { Copy(Transfer), Marker(u64, usize) }
     pub(super) struct Lane {
         refs: u32, identity: [u8;16], capacity: usize, memory_source: bool,
         auto: bool, closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
@@ -839,13 +880,22 @@ mod phoenix_storage_batch {
         let lane=f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
         let cmds=std::mem::take(&mut lane.commands);lane.bytes=0;
         let mut hr=std::mem::take(&mut lane.first_failure);
+        let (mut completed, mut failed, mut cancelled, mut output_bytes) = (0usize, 0usize, 0usize, 0u64);
         for cmd in cmds {
             match cmd {
                 Command::Copy(r)=>{
-                    if !abort && (!range_free(f,r.destination,r.size as u64) || queue::memory_copy(m,&r).is_err()) && hr==0 {hr=FAIL;}
+                    if abort { cancelled += 1; }
+                    else if !range_free(f,r.destination,r.output as u64) || r.execute(m).is_err() {
+                        failed += 1;
+                        if hr == 0 { hr = FAIL; }
+                        if failed <= 4 { eprintln!("[DS-TRANSFER-FAIL] queue={p:#x} output={} input={} zlib={} tag={:#x}",r.output,r.input,r.zlib,r.tag); }
+                    } else { completed += 1; output_bytes += r.output as u64; }
                 }
                 Command::Marker(a,i)=>{marker(f,m,a,i,if abort{ABORT}else{hr})?;hr=0;}
             }
+        }
+        if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() && (completed+failed+cancelled != 0) {
+            eprintln!("[DS-DRAIN] queue={p:#x} completed={completed} failed={failed} cancelled={cancelled} output_bytes={output_bytes} pending_hr={hr:#x}");
         }
         // Preserve failures across submits until a status marker consumes them.
         if !abort { f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.first_failure=hr; }
@@ -866,7 +916,7 @@ mod phoenix_storage_batch {
         *refs=refs.checked_add(1).ok_or(LIMIT)?;
         m.write_u64(a.r8,a.rcx).map_err(ExitReason::MemoryFault)?;Ok(0)
     }
-    pub(super) fn register(reg:&mut ImportRegistry,shared:&Arc<Mutex<Factory>>)->([u64;5],[u64;14]){
+    pub(super) fn register(reg:&mut ImportRegistry,shared:&Arc<Mutex<Factory>>, state:&Arc<super::super::ServicesState>)->([u64;5],[u64;14]){
         let sn=["StatusQI","StatusAddRef","StatusRelease","StatusIsComplete","StatusGetHResult"];
         for (slot,name) in sn.into_iter().enumerate(){
             let shared=Arc::clone(shared);
@@ -885,6 +935,7 @@ mod phoenix_storage_batch {
         let qn=["QueueQI","QueueAddRef","QueueRelease","QueueEnqueueRequest","QueueEnqueueStatus","QueueSignal","QueueSubmit","QueueCancel","QueueClose","QueueErrorEvent","QueueErrorRecord","QueueQuery","QueueSetEvent","QueueQuery1"];
         for (slot,name) in qn.into_iter().enumerate(){
             let shared=Arc::clone(shared);
+            let service=Arc::clone(state);
             reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
                 let mut f=shared.lock().expect("storage factory");
                 let lane=f.storage_batch.queues.get_mut(&a.rcx).ok_or(LIMIT)?;
@@ -899,15 +950,65 @@ mod phoenix_storage_batch {
                 if lane.closed{return Err(LIMIT)}
                 match slot {
                     3=>{
-                        // Win64 public DSTORAGE_REQUEST: only plain virtual-memory copies.
-                        let mut b=[0u8;72];read(m,a.rdx,&mut b)?;
-                        let size=w(&b,48) as usize;
-                        if !lane.memory_source || q(&b,0)!=(1<<22) || size==0 || size>MAX_COPY || w(&b,24) as usize!=size || w(&b,52)!=0 || lane.commands.len()>=lane.capacity || lane.bytes.checked_add(size).is_none_or(|n|n>MAX_BYTES){return Err(LIMIT)}
-                        let r=queue::Request{source:q(&b,32),destination:q(&b,8),size,tag:q(&b,56)};
-                        m.validate_access(r.source,size,"read").map_err(ExitReason::MemoryFault)?;
-                        m.validate_access(r.destination,size,"write").map_err(ExitReason::MemoryFault)?;
-                        if !range_free(&f,r.destination,size as u64){return Err(LIMIT)}
-                        let lane=f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;lane.bytes+=size;lane.commands.push_back(Command::Copy(r));auto(&mut f,m,p)?;Ok(0)
+                        // Only virtual-address destinations and reference-observed
+                        // file/memory source bits; unknown transformations fail closed.
+                        let mut b = [0u8; 72];
+                        read(m, a.rdx, &mut b)?;
+                        let options = q(&b, 0);
+                        let destination = q(&b, 8);
+                        let output = w(&b, 24) as usize;
+                        let source_ptr = q(&b, 32);
+                        let offset = q(&b, 40);
+                        let input = w(&b, 48) as usize;
+                        let tag = q(&b, 56);
+                        let mem = options & (1 << 22) != 0;
+                        let zlib = options & 1 != 0;
+                        let cost = PENDING_REQUEST_BYTES;
+                        if options & !((1u64 << 22) | 1) != 0
+                            || mem != lane.memory_source || q(&b, 16) != 0
+                            || w(&b, 52) != 0 || input == 0 || output == 0
+                            || input > MAX_COPY || output > MAX_COPY
+                            || (!zlib && input != output)
+                            || (mem && offset != 0)
+                            || lane.commands.len() >= lane.capacity
+                            || lane.bytes.checked_add(cost).is_none_or(|n| n > MAX_BYTES)
+                        {
+                            eprintln!("[DS-REQUEST-REJECT] options={options:#x} memory={mem} queue_memory={} input={input} output={output} offset={offset:#x} page_offset={:#x} intermediate={} depth={} budget={}", lane.memory_source, q(&b,16), w(&b,52), lane.commands.len(), lane.bytes);
+                            return Err(LIMIT);
+                        }
+                        let source = if mem {
+                            m.validate_access(source_ptr, input, "read").map_err(ExitReason::MemoryFault)?;
+                            Source::Memory(source_ptr)
+                        } else {
+                            let Some(file) = f.files.get_mut(&source_ptr) else {
+                                eprintln!("[DS-REQUEST-REJECT] not an open file object");
+                                return Err(LIMIT);
+                            };
+                            let Some(handle) = file.handle else { return Err(LIMIT); };
+                            let pinned = if let Some(source) = &file.pinned {
+                                Arc::clone(source)
+                            } else {
+                                let source = match super::super::files::phoenix_pin_read_source(&service, handle) {
+                                    Ok(source) => Arc::new(source),
+                                    Err(error) => { eprintln!("[DS-REQUEST-REJECT] pin: {error}"); return Err(LIMIT); }
+                                };
+                                file.pinned = Some(Arc::clone(&source));
+                                source
+                            };
+                            if offset.checked_add(input as u64).is_none() { return Err(LIMIT); }
+                            Source::File(pinned, offset)
+                        };
+                        m.validate_access(destination, output, "write").map_err(ExitReason::MemoryFault)?;
+                        if !range_free(&f, destination, output as u64) { return Err(LIMIT); }
+                        let request = Transfer { source, destination, input, output, zlib, tag };
+                        let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
+                        lane.bytes += request.cost();
+                        lane.commands.push_back(Command::Copy(request));
+                        if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
+                            eprintln!("[DS-REQUEST] memory={mem} zlib={zlib} offset={offset:#x} input={input} output={output}");
+                        }
+                        auto(&mut f, m, p)?;
+                        Ok(0)
                     }
                     4=>{
                         if lane.commands.len()>=lane.capacity{return Err(LIMIT)}
@@ -917,7 +1018,7 @@ mod phoenix_storage_batch {
                         f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.commands.push_back(Command::Marker(a.rdx,i));auto(&mut f,m,p)?;Ok(0)
                     }
                     6=>{drain(&mut f,m,p,false)?;Ok(0)},
-                    7=>{let mut removed=0;lane.commands.retain(|cmd|match cmd{Command::Copy(r) if r.tag&a.rdx==a.r8=>{removed+=r.size;false},_=>true});lane.bytes-=removed;Ok(0)},
+                    7=>{let mut removed=0;lane.commands.retain(|cmd|match cmd{Command::Copy(r) if r.tag&a.rdx==a.r8=>{removed+=r.cost();false},_=>true});lane.bytes-=removed;Ok(0)},
                     _=>{eprintln!("[DS-BATCH] unsupported queue slot={slot}");Err(LIMIT)}
                 }
             });
@@ -1009,6 +1110,107 @@ mod phoenix_storage_batch_tests {
             invoke(&mut m,PRIVATE,"QueueRelease",handle,0,0,0),
             Ok(0)
         );
+    }
+
+
+    #[test]
+    fn phoenix_v2_large_queue_metadata() {
+        let state = Arc::new(super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let mut reg = ImportRegistry::new();
+        register_impl(&mut reg, true, state);
+        let mut m = GuestMemory::new();
+        let p = m.map_heap_allocation(PROCESS_HEAP, 256 * 1024).unwrap();
+        let run = |m: &mut GuestMemory, dll: &str, name: &str, args: [u64;4]| {
+            let b = reg.binding(dll,name).unwrap();
+            (b.handler)(&Win64Args {rcx:args[0],rdx:args[1],r8:args[2],r9:args[3],rsp:p+0x500},&mut CpuState::new(0,0),m)
+        };
+        m.write_bytes(p,&UNKNOWN).unwrap();
+        assert_eq!(run(&mut m,DLL,"DStorageGetFactory",[p,p+64,0,0]),Ok(0));
+        let f=m.read_u64(p+64).unwrap();
+        let mut desc=[0u8;32];
+        desc[..8].copy_from_slice(&1u64.to_le_bytes());
+        desc[8..10].copy_from_slice(&4159u16.to_le_bytes());
+        desc[24]=1; // explicit submit: never auto-drain to conceal accounting errors
+        m.write_bytes(p+128,&desc).unwrap();
+        assert_eq!(run(&mut m,PRIVATE,"FactorySlot10",[f,p+128,p,p+80]),Ok(0));
+        let queue=m.read_u64(p+80).unwrap();
+        let mut req=[0u8;72];
+        for (at,v) in [(0,1u64<<22),(8,p+0x20000),(32,p+0x10000),(56,7)] {
+            req[at..at+8].copy_from_slice(&v.to_le_bytes());
+        }
+        req[24..28].copy_from_slice(&65536u32.to_le_bytes());
+        req[48..52].copy_from_slice(&65536u32.to_le_bytes());
+        m.write_bytes(p+0x180,&req).unwrap();
+        m.write_u32(p+0x10000,0x12345678).unwrap();
+        for _ in 0..4159 {
+            assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,p+0x180,0,0]),Ok(0));
+        }
+        assert_eq!(m.read_u32(p+0x20000).unwrap(),0);
+        assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,p+0x180,0,0]),Err(LIMIT));
+        assert_eq!(run(&mut m,PRIVATE,"QueueCancel",[queue,u64::MAX,7,0]),Ok(0));
+        assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,p+0x180,0,0]),Ok(0));
+        assert_eq!(run(&mut m,PRIVATE,"QueueSubmit",[queue,0,0,0]),Ok(0));
+        assert_eq!(m.read_u32(p+0x20000).unwrap(),0x12345678);
+        assert_eq!(run(&mut m,PRIVATE,"QueueRelease",[queue,0,0,0]),Ok(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phoenix_stream_batch_file_and_zlib() {
+        let state = Arc::new(super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let mut reg = ImportRegistry::new();
+        register_impl(&mut reg, true, Arc::clone(&state));
+        let mut m = GuestMemory::new();
+        let scratch = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let run = |m: &mut GuestMemory, dll: &str, name: &str, args: [u64;4]| {
+            let b = reg.binding(dll, name).unwrap();
+            (b.handler)(&Win64Args { rcx: args[0], rdx: args[1], r8: args[2], r9: args[3], rsp: scratch+0x500 }, &mut CpuState::new(0,0), m)
+        };
+        let plain = b"asset-stream";
+        let packed = crate::zlib::compress_zlib_stored(plain);
+        let name = format!("phoenix-stream-{}-{:?}.rpf", std::process::id(), std::thread::current().id()).replace(['(', ')'], "");
+        let path = std::env::temp_dir().join(name);
+        let mut bytes = plain.to_vec();
+        bytes.extend_from_slice(&packed);
+        let mut host = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut host, &bytes).unwrap();
+        drop(host);
+        let file = std::fs::File::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        state.provision_asset_stream("fixture.bin", file).unwrap();
+        m.write_bytes(scratch, &UNKNOWN).unwrap();
+        assert_eq!(run(&mut m,DLL,"DStorageGetFactory",[scratch,scratch+0x40,0,0]),Ok(0));
+        let factory = m.read_u64(scratch+0x40).unwrap();
+        let path: Vec<u8> = "fixture.bin".encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
+        m.write_bytes(scratch+0x80,&path).unwrap();
+        assert_eq!(run(&mut m,PRIVATE,"FactorySlot4",[factory,scratch+0x80,scratch,scratch+0x48]),Ok(0));
+        let file = m.read_u64(scratch+0x48).unwrap();
+        let mut desc = [0u8;32];
+        desc[8..10].copy_from_slice(&8u16.to_le_bytes());
+        desc[24] = 1;
+        m.write_bytes(scratch+0x100,&desc).unwrap();
+        assert_eq!(run(&mut m,PRIVATE,"FactorySlot10",[factory,scratch+0x100,scratch,scratch+0x50]),Ok(0));
+        let queue = m.read_u64(scratch+0x50).unwrap();
+        for (idx,(options,offset,len)) in [(0u64,0u64,plain.len()),(1,plain.len() as u64,packed.len())].into_iter().enumerate() {
+            let mut req = [0u8;72];
+            for (at,value) in [(0,options),(8,scratch+0x300+idx as u64*32),(32,file),(40,offset)] {
+                req[at..at+8].copy_from_slice(&value.to_le_bytes());
+            }
+            req[24..28].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+            req[48..52].copy_from_slice(&(len as u32).to_le_bytes());
+            m.write_bytes(scratch+0x180,&req).unwrap();
+            assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,scratch+0x180,0,0]),Ok(0));
+        }
+        // Release the original file object before submission: the admitted
+        // backing must still be available to pending requests.
+        assert_eq!(run(&mut m,PRIVATE,"FileRelease",[file,0,0,0]),Ok(0));
+        assert_eq!(run(&mut m,PRIVATE,"QueueSubmit",[queue,0,0,0]),Ok(0));
+        for at in [scratch+0x300,scratch+0x320] {
+            let mut got = vec![0;plain.len()];
+            m.read_bytes(at,&mut got).unwrap();
+            assert_eq!(got.as_slice(),plain);
+        }
+        assert_eq!(run(&mut m,PRIVATE,"QueueRelease",[queue,0,0,0]),Ok(0));
     }
 
     #[test]

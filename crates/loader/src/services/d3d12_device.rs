@@ -2675,7 +2675,8 @@ fn cxliii_parse_raw_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
         || mapping != 5768
         || stride != 0
         || flags != 1
-        || extension != 0xffff
+        // PHOENIX_GRAPHICS_BATCH_V3: observed raw views use both extension values.
+        || !matches!(extension, 0 | 0xffff)
         || count == 0
         || base == 0
         || base % 16 != 0
@@ -2949,7 +2950,7 @@ fn cxliii_create_raw_srv_x(
                 return None;
             }
 
-            if typed {
+            if typed || read32(&view_desc, 36) == 0 {
                 let capacity = info.width.min(info.bytes as u64);
 
                 let relative = clxxvi_buffer_relative_offset(
@@ -2975,7 +2976,9 @@ fn cxliii_create_raw_srv_x(
         
 let candidate = candidates.next();
 
-        if typed
+        // Address-backed raw views with extension zero use the same bounded
+        // non-owning allocation provenance as the existing R16 path.
+        if (typed || read32(&view_desc, 36) == 0)
             && candidate.is_none()
             && std::env::var_os("XENORA_CLXXVII_ADDRESS_SRV")
                 .is_some_and(|v| v == "1")
@@ -3012,18 +3015,21 @@ let candidate = candidates.next();
                 .ok_or("invalid sparse view device")?
                 .handle;
 
-            state.graphics.lock().unwrap()
-                .clxxvii_create_sparse_r16_srv(
-                    device_handle,
-                    allocation_base,
-                    allocation_size,
-                    address,
-                    count,
-                    CpuDescriptorHandle(a.r9),
-                )
-                .map_err(|_| "sparse R16_UINT descriptor rejected")?;
+            let mut graphics = state.graphics.lock().unwrap();
+            if typed {
+                graphics.clxxvii_create_sparse_r16_srv(
+                    device_handle, allocation_base, allocation_size, address,
+                    count, CpuDescriptorHandle(a.r9),
+                ).map_err(|_| "sparse R16_UINT descriptor rejected")?;
+            } else {
+                graphics.phoenix_v3_create_sparse_raw_srv(
+                    device_handle, allocation_base, allocation_size, address,
+                    count, CpuDescriptorHandle(a.r9),
+                ).map_err(|_| "sparse raw descriptor rejected")?;
+                if trace { eprintln!("[PHOENIX-V3-RAW] sparse address={address:#x} count={count} bytes={bytes} execution=unsupported"); }
+            }
 
-            if trace {
+            if trace && typed {
                 eprintln!(
                     "[CLXXVII] SparseR16UintSrv allocation={allocation_base:#x} allocation_size={allocation_size:#x} address={address:#x} count={count} bytes={bytes} slot={slot:?} execution=unsupported"
                 );
@@ -3104,7 +3110,7 @@ let candidate = candidates.next();
             } else {
                 graphics.create_raw_buffer_shader_resource_view(
                     handle,
-                    offset,
+                    resource_offset,
                     count,
                     CpuDescriptorHandle(a.r9),
                 )
@@ -6358,6 +6364,7 @@ fn slot86_create_pipeline_state(
     }
 
     let mut console = Vec::new();
+    let mut rejected = false;
     for (expected, blob) in &shaders {
         match crate::cci::ConsoleShader::parse(blob, *expected) {
             Ok(parsed) => {
@@ -6389,10 +6396,21 @@ fn slot86_create_pipeline_state(
                         );
                     }
                 }
-                return Ok(UNSUPPORTED);
+                rejected = true;
+                if trace {
+                    match crate::cci::phoenix_v3_extract_numeric_programs(blob, *expected) {
+                        Ok(programs) => for program in programs {
+                            eprintln!("[PHOENIX-V3-NATIVE] stage={} slot={} code_bytes={} wave32={} roots={} resources={} execution=unsupported",
+                                expected.name(), program.record.slot, program.code.len(), program.record.wave32,
+                                program.record.root_count, program.record.resource_count);
+                        },
+                        Err(reason) => eprintln!("[PHOENIX-V3-NATIVE] stage={} rejected: {reason}", expected.name()),
+                    }
+                }
             }
         }
     }
+    if rejected { return Ok(UNSUPPORTED); }
     let (Some(vertex_code), Some(pixel_code)) = (
         console[0].code(crate::cci::ShaderStage::Vertex),
         console[1].code(crate::cci::ShaderStage::Pixel),
@@ -8859,6 +8877,12 @@ mod phoenix_iv_tests {
         raw[40..48].copy_from_slice(&0x100000u64.to_le_bytes());
 
         assert_eq!(cxliii_parse_raw_srv(&raw), Some((0x100000, 0, 256)));
+        raw[36..40].copy_from_slice(&0u32.to_le_bytes());
+        raw[24..28].copy_from_slice(&38u32.to_le_bytes());
+        assert_eq!(cxliii_parse_raw_srv(&raw), Some((0x100000, 0, 38)));
+        raw[36..40].copy_from_slice(&7u32.to_le_bytes());
+        assert!(cxliii_parse_raw_srv(&raw).is_none());
+        raw[36..40].copy_from_slice(&0xffffu32.to_le_bytes());
 
         raw[32..36].copy_from_slice(&0u32.to_le_bytes());
         assert!(cxliii_parse_raw_srv(&raw).is_none());

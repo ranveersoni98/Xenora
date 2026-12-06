@@ -1919,7 +1919,37 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)),
         );
     }
-    for sym in ["XMemMapPhysicalPagesScatter", "XMemTransferMemory"] {
+    {
+        let shared = state.clone();
+
+        registry.register_with_status(
+            "xmem.dll",
+            "XMemMapPhysicalPagesScatter",
+            ServiceStatus::Partial,
+            move |a, c, m| {
+                if std::env::var_os("XENORA_EXPERIMENTAL_SCATTER")
+                    .is_none_or(|v| v != "1")
+                {
+                    return Err(ExitReason::IllegalInstruction(0xFE));
+                }
+
+                eprintln!(
+                    "[XMEM-SCATTER] addresses={:#x} count={} pages={:#x}",
+                    a.rcx, a.rdx, a.r8
+                );
+
+                match m.phoenix_scatter_map(a.rcx, a.rdx, a.r8) {
+                    Ok(()) => Ok(1),
+                    Err(error) => {
+                        eprintln!("[XMEM-SCATTER] rejected error={error}");
+                        shared.fail(c.gs_base, error, 0)
+                    }
+                }
+            },
+        );
+    }
+
+    for sym in ["XMemTransferMemory"] {
         registry.register_with_status(
             "xmem.dll",
             sym,

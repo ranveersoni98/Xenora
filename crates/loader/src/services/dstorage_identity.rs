@@ -158,6 +158,7 @@ struct Factory {
     span: u64,
     staging: Vec<u8>,
     files: std::collections::BTreeMap<u64,CviiFile>,
+    storage_batch: phoenix_storage_batch::State,
 }
 fn iid(memory: &GuestMemory, p: u64) -> Result<[u8; 16], ExitReason> {
     let mut value = [0; 16];
@@ -171,6 +172,7 @@ fn output(memory: &GuestMemory, address: u64, f: &Factory) -> Result<(), ExitRea
     if object != 0 && address < object.saturating_add(f.span) && address.saturating_add(8) > object {
         return Err(LIMIT);
     }
+    if !phoenix_storage_batch::range_free(f, address, 8) { return Err(LIMIT); }
     memory
         .validate_access(address, 8, "write")
         .map_err(ExitReason::MemoryFault)
@@ -255,10 +257,29 @@ fn register_impl(registry: &mut ImportRegistry, enabled: bool, state: Arc<super:
     let mut entries = entries.to_vec();
     if enabled {
         let file_entries = cvii_register(registry, &factory, &state);
+        let (status_entries, queue_entries) = phoenix_storage_batch::register(registry, &factory);
         // Slots 3, 5--7 are deliberately not claimed. Refuse rather than invent
         // queue/file ABI contracts. Slot 8 is the observed size setter.
         for (slot, name) in ["FactorySlot3", "FactorySlot4", "FactorySlot5",
             "FactorySlot6", "FactorySlot7"].into_iter().enumerate() {
+            if slot == 2 {
+                let shared = Arc::clone(&factory);
+                registry.register_with_status(PRIVATE, name, ServiceStatus::Partial,
+                    move |a, _, m| phoenix_storage_batch::create_status(&shared, a, m, &status_entries));
+                entries.push(registry.dynamic_trampolines().expose(registry.service_index(PRIVATE,name).expect("status factory slot")));
+                continue;
+            }
+            if slot == 0 {
+                let shared = Arc::clone(&factory);
+                registry.register_with_status(PRIVATE, name, ServiceStatus::Partial,
+                    move |a, _, m| {
+                        // Keep the previous null-descriptor trap contract.
+                        if a.rdx == 0 { return Err(LIMIT); }
+                        phoenix_storage_batch::create_queue(&shared, a, m, &queue_entries, false)
+                    });
+                entries.push(registry.dynamic_trampolines().expose(registry.service_index(PRIVATE,name).expect("queue factory slot")));
+                continue;
+            }
             if slot == 1 {
                 let shared=Arc::clone(&factory); let service=Arc::clone(&state);
                 registry.register_with_status(PRIVATE,name,ServiceStatus::Partial,move |a,cpu,m|{
@@ -307,12 +328,27 @@ fn register_impl(registry: &mut ImportRegistry, enabled: bool, state: Arc<super:
             move |a, _, _| {
                 let mut f = shared.lock().expect("storage factory");
                 live(&f, a.rcx)?;
-                let answer = if f.files.is_empty() { civ_staging(&mut f, a.rdx as u32) } else { CIV_INVALIDARG };
+                let answer = if f.files.is_empty() && f.storage_batch.queues.is_empty() && a.rdx <= u32::MAX as u64 { civ_staging(&mut f, a.rdx as u32) } else { CIV_INVALIDARG };
                 eprintln!("[civ-dstorage] staging requested={:#x} current={:#x} hr={:#x}", a.rdx as u32, f.staging.len(), answer);
                 Ok(answer)
             });
         entries.push(registry.dynamic_trampolines().expose(
             registry.service_index(PRIVATE, "SetStagingBufferSize").expect("factory staging slot")));
+        for slot in 9..16 {
+            let name = format!("FactorySlot{slot}");
+            let shared = Arc::clone(&factory);
+            let queue_entries = queue_entries;
+            registry.register_with_status(PRIVATE, &name, ServiceStatus::Partial,
+                move |a, _, m| {
+                    if slot == 10 {
+                        return phoenix_storage_batch::create_queue(&shared, a, m, &queue_entries, true);
+                    }
+                    live(&shared.lock().expect("storage factory"), a.rcx)?;
+                    eprintln!("[DS-BATCH] unsupported factory slot={slot}");
+                    Err(LIMIT)
+                });
+            entries.push(registry.dynamic_trampolines().expose(registry.service_index(PRIVATE,&name).expect("extended factory slot")));
+        }
     }
     registry.register_with_status(
         DLL,
@@ -647,5 +683,374 @@ mod phoenix_civ_tests {
             assert_eq!(call(&reg,&mut m,PRIVATE,"StorageRelease",object,0,0),Ok(0));
             assert_eq!(call(&reg,&mut m,PRIVATE,"SetStagingBufferSize",object,0,0),Err(LIMIT));
         }
+    }
+}
+
+
+mod phoenix_storage_batch {
+    use super::*;
+    use crate::imports::Win64Args;
+    use std::collections::{BTreeMap, VecDeque};
+    const PENDING: u64 = 0x8000000a;
+    const ABORT: u64 = 0x80004004;
+    const FAIL: u64 = 0x80004005;
+    const STATUS_SPAN: usize = 48;
+    const QUEUE_SPAN: usize = 120;
+    const MAX_STATUS: usize = 1024;
+    const MAX_QUEUE: usize = 8192;
+    const MAX_LIVE_QUEUES: usize = 64;
+    const MAX_LIVE_STATUS_ARRAYS: usize = 128;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_COPY: usize = 1024 * 1024;
+
+    struct Status { refs: u32, identity: [u8;16], values: Vec<u64> }
+    enum Command { Copy(queue::Request), Marker(u64, usize) }
+    pub(super) struct Lane {
+        refs: u32, identity: [u8;16], capacity: usize, memory_source: bool,
+        auto: bool, closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
+    }
+    #[derive(Default)]
+    pub(super) struct State {
+        statuses: BTreeMap<u64, Status>,
+        pub(super) queues: BTreeMap<u64, Lane>,
+    }
+    fn overlaps(a:u64,n:u64,b:u64,k:u64)->bool {
+        match (a.checked_add(n),b.checked_add(k)) {
+            (Some(ae),Some(be)) => a<be && b<ae,
+            _ => true,
+        }
+    }
+    pub(super) fn range_free(f:&Factory, base:u64, size:u64)->bool {
+        base.checked_add(size).is_some()
+            && (f.address == 0 || !overlaps(base,size,f.address,f.span))
+            && !f.files.keys().any(|&p| overlaps(base,size,p,CVII_FILE_SPAN as u64))
+            && !f.storage_batch.statuses.keys().any(|&p| overlaps(base,size,p,STATUS_SPAN as u64))
+            && !f.storage_batch.queues.keys().any(|&p| overlaps(base,size,p,QUEUE_SPAN as u64))
+    }
+    fn configured_id(var:&str)->Option<[u8;16]> {
+        let s=std::env::var(var).ok()?;
+        if s.len()!=32 || !s.is_ascii() { return None; }
+        let mut b=[0u8;16];
+        for (i,x) in b.iter_mut().enumerate() { *x=u8::from_str_radix(&s[i*2..i*2+2],16).ok()?; }
+        Some(b)
+    }
+    fn admitted(id:[u8;16],var:&str)->bool {
+        id==UNKNOWN || configured_id(var)==Some(id)
+    }
+    fn read(m:&GuestMemory,p:u64,b:&mut[u8])->Result<(),ExitReason>{m.read_bytes(p,b).map_err(ExitReason::MemoryFault)}
+    fn q(b:&[u8],p:usize)->u64 { u64::from_le_bytes(b[p..p+8].try_into().unwrap()) }
+    fn w(b:&[u8],p:usize)->u32 { u32::from_le_bytes(b[p..p+4].try_into().unwrap()) }
+    fn publish(m:&mut GuestMemory,out:u64,entries:&[u64])->Result<Option<u64>,ExitReason>{
+        let span=8+8*entries.len();
+        let p=match m.map_heap_allocation(PROCESS_HEAP,span){Ok(p)=>p,Err(_)=>return Ok(None)};
+        let mut b=vec![0u8;span];
+        b[..8].copy_from_slice(&(p+8).to_le_bytes());
+        for (dst,v) in b[8..].chunks_exact_mut(8).zip(entries){dst.copy_from_slice(&v.to_le_bytes());}
+        let result=m.write_bytes(p,&b).and_then(|_|m.write_u64(out,p));
+        if let Err(e)=result {m.release_heap_allocation(PROCESS_HEAP,p);return Err(ExitReason::MemoryFault(e));}
+        Ok(Some(p))
+    }
+    pub(super) fn create_status(shared:&Arc<Mutex<Factory>>,a:&Win64Args,m:&mut GuestMemory,entries:&[u64;5])->Result<u64,ExitReason>{
+        let mut f=shared.lock().expect("storage factory"); live(&f,a.rcx)?;
+        let out=a.get(4,m).map_err(ExitReason::MemoryFault)?;
+        if out==0{return Ok(E_POINTER)}
+        let requested=if a.r9==0 {None}else{Some(iid(m,a.r9)?)};
+        output(m,out,&f)?;m.write_u64(out,0).map_err(ExitReason::MemoryFault)?;
+        let Some(identity)=requested else{return Ok(E_POINTER)};
+        if !admitted(identity,"XENORA_DS_STATUS_IID_BYTES") {
+            eprintln!("[DS-BATCH] unverified status IID={identity:02x?}");return Ok(E_NOINTERFACE)
+        }
+        if !(1..=MAX_STATUS as u64).contains(&a.rdx){return Ok(CIV_INVALIDARG)}
+        if f.storage_batch.statuses.len() >= MAX_LIVE_STATUS_ARRAYS {
+        eprintln!(
+            "[DS-LIMIT] status arrays={} limit={MAX_LIVE_STATUS_ARRAYS}",
+            f.storage_batch.statuses.len()
+        );
+        return Ok(E_OUTOFMEMORY);
+    }
+        let Some(p)=publish(m,out,entries)? else{return Ok(E_OUTOFMEMORY)};
+        f.storage_batch.statuses.insert(p,Status{refs:1,identity,values:vec![0;a.rdx as usize]});
+        eprintln!("[DS-BATCH] status array={p:#x} capacity={}",a.rdx);Ok(0)
+    }
+    pub(super) fn create_queue(shared:&Arc<Mutex<Factory>>,a:&Win64Args,m:&mut GuestMemory,entries:&[u64;14],extended:bool)->Result<u64,ExitReason>{
+        let mut f=shared.lock().expect("storage factory"); live(&f,a.rcx)?;
+        if a.r9==0{return Ok(E_POINTER)}
+        let requested=if a.r8==0{None}else{Some(iid(m,a.r8)?)};
+        let mut b=[0u8;32];
+        if a.rdx!=0{read(m,a.rdx,&mut b[..if extended{32}else{24}])?;}
+        output(m,a.r9,&f)?;m.write_u64(a.r9,0).map_err(ExitReason::MemoryFault)?;
+        let Some(identity)=requested else{return Ok(E_POINTER)};
+        if a.rdx==0{return Ok(E_POINTER)}
+        if !admitted(identity,"XENORA_DS_QUEUE_IID_BYTES") {
+            eprintln!("[DS-BATCH] unverified queue IID={identity:02x?}");return Ok(E_NOINTERFACE)
+        }
+        let cap=u16::from_le_bytes(b[8..10].try_into().unwrap()) as usize;
+        let priority=b[10] as i8;
+        let options=q(&b,24);
+        eprintln!(
+            "[DS-QUEUE-DESC] source={} capacity={cap} priority={priority} options={options:#x} extended={extended}",
+            q(&b,0)
+        );
+
+        if q(&b,0)>1 {
+            eprintln!("[DS-QUEUE-REJECT] source type");
+            return Ok(CIV_INVALIDARG);
+        }
+
+        if !(1..=MAX_QUEUE).contains(&cap) {
+            eprintln!("[DS-QUEUE-REJECT] capacity={cap} limit={MAX_QUEUE}");
+            return Ok(CIV_INVALIDARG);
+        }
+
+        if !(-1..=2).contains(&priority) {
+            eprintln!("[DS-QUEUE-REJECT] priority={priority}");
+            return Ok(CIV_INVALIDARG);
+        }
+
+        if options & !1 != 0 {
+            eprintln!("[DS-QUEUE-REJECT] options={options:#x}");
+            return Ok(CIV_INVALIDARG);
+        }
+        if f.storage_batch.queues.len() >= MAX_LIVE_QUEUES {
+        eprintln!(
+            "[DS-LIMIT] live queues={} limit={MAX_LIVE_QUEUES}",
+            f.storage_batch.queues.len()
+        );
+        return Ok(E_OUTOFMEMORY);
+    }
+        let Some(p) = publish(m,a.r9,entries)? else {
+        eprintln!("[DS-LIMIT] queue guest heap allocation failed");
+        return Ok(E_OUTOFMEMORY);
+    };
+        f.storage_batch.queues.insert(p,Lane{refs:1,identity,capacity:cap,memory_source:q(&b,0)==1,auto:options==0,closed:false,commands:VecDeque::new(),bytes:0,first_failure:0});
+        eprintln!("[DS-BATCH] queue={p:#x} source={} cap={cap} priority={priority} options={options:#x}",q(&b,0));Ok(0)
+    }
+    fn drop_status(f:&mut Factory,m:&mut GuestMemory,p:u64)->Result<u64,ExitReason>{
+        let st=f.storage_batch.statuses.get_mut(&p).ok_or(LIMIT)?;
+        st.refs=st.refs.checked_sub(1).ok_or(LIMIT)?;let n=st.refs;
+        if n==0 {f.storage_batch.statuses.remove(&p);if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT)}}
+        Ok(n as u64)
+    }
+    fn marker(f:&mut Factory,m:&mut GuestMemory,p:u64,index:usize,hr:u64)->Result<(),ExitReason>{
+        *f.storage_batch.statuses.get_mut(&p).ok_or(LIMIT)?.values.get_mut(index).ok_or(LIMIT)?=hr;
+        drop_status(f,m,p)?;Ok(())
+    }
+    fn drain(f:&mut Factory,m:&mut GuestMemory,p:u64,abort:bool)->Result<(),ExitReason>{
+        let lane=f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
+        let cmds=std::mem::take(&mut lane.commands);lane.bytes=0;
+        let mut hr=std::mem::take(&mut lane.first_failure);
+        for cmd in cmds {
+            match cmd {
+                Command::Copy(r)=>{
+                    if !abort && (!range_free(f,r.destination,r.size as u64) || queue::memory_copy(m,&r).is_err()) && hr==0 {hr=FAIL;}
+                }
+                Command::Marker(a,i)=>{marker(f,m,a,i,if abort{ABORT}else{hr})?;hr=0;}
+            }
+        }
+        // Preserve failures across submits until a status marker consumes them.
+        if !abort { f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.first_failure=hr; }
+        Ok(())
+    }
+    fn auto(f:&mut Factory,m:&mut GuestMemory,p:u64)->Result<(),ExitReason>{
+        let lane=f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
+        if lane.auto && lane.commands.len()>=lane.capacity.div_ceil(2){drain(f,m,p,false)?;}
+        Ok(())
+    }
+    fn query_identity(f:&mut Factory,a:&Win64Args,m:&mut GuestMemory,identity:[u8;16],status:bool)->Result<u64,ExitReason>{
+        if a.r8==0{return Ok(E_POINTER)}
+        let requested=if a.rdx==0{None}else{Some(iid(m,a.rdx)?)};
+        output(m,a.r8,f)?;m.write_u64(a.r8,0).map_err(ExitReason::MemoryFault)?;
+        let Some(id)=requested else{return Ok(E_POINTER)};
+        if id!=UNKNOWN && id!=identity{return Ok(E_NOINTERFACE)}
+        let refs=if status{&mut f.storage_batch.statuses.get_mut(&a.rcx).ok_or(LIMIT)?.refs}else{&mut f.storage_batch.queues.get_mut(&a.rcx).ok_or(LIMIT)?.refs};
+        *refs=refs.checked_add(1).ok_or(LIMIT)?;
+        m.write_u64(a.r8,a.rcx).map_err(ExitReason::MemoryFault)?;Ok(0)
+    }
+    pub(super) fn register(reg:&mut ImportRegistry,shared:&Arc<Mutex<Factory>>)->([u64;5],[u64;14]){
+        let sn=["StatusQI","StatusAddRef","StatusRelease","StatusIsComplete","StatusGetHResult"];
+        for (slot,name) in sn.into_iter().enumerate(){
+            let shared=Arc::clone(shared);
+            reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
+                let mut f=shared.lock().expect("storage factory");
+                let st=f.storage_batch.statuses.get_mut(&a.rcx).ok_or(LIMIT)?;
+                match slot {
+                    0=>{let id=st.identity;query_identity(&mut f,a,m,id,true)},
+                    1=>{st.refs=st.refs.checked_add(1).ok_or(LIMIT)?;Ok(st.refs as u64)},
+                    2=>drop_status(&mut f,m,a.rcx),
+                    3|4=>{let hr=*st.values.get(a.rdx as usize).ok_or(LIMIT)?;Ok(if slot==3{u64::from(hr!=PENDING)}else{hr})},
+                    _=>Err(LIMIT)
+                }
+            });
+        }
+        let qn=["QueueQI","QueueAddRef","QueueRelease","QueueEnqueueRequest","QueueEnqueueStatus","QueueSignal","QueueSubmit","QueueCancel","QueueClose","QueueErrorEvent","QueueErrorRecord","QueueQuery","QueueSetEvent","QueueQuery1"];
+        for (slot,name) in qn.into_iter().enumerate(){
+            let shared=Arc::clone(shared);
+            reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
+                let mut f=shared.lock().expect("storage factory");
+                let lane=f.storage_batch.queues.get_mut(&a.rcx).ok_or(LIMIT)?;
+                let p=a.rcx;
+                match slot {
+                    0=>{let id=lane.identity;return query_identity(&mut f,a,m,id,false)},
+                    1=>{lane.refs=lane.refs.checked_add(1).ok_or(LIMIT)?;return Ok(lane.refs as u64)},
+                    2=>{lane.refs=lane.refs.checked_sub(1).ok_or(LIMIT)?;let n=lane.refs;if n==0{drain(&mut f,m,p,true)?;f.storage_batch.queues.remove(&p);if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT)}}return Ok(n as u64)},
+                    8=>{lane.closed=true;drain(&mut f,m,p,true)?;return Ok(0)},
+                    _=>{}
+                }
+                if lane.closed{return Err(LIMIT)}
+                match slot {
+                    3=>{
+                        // Win64 public DSTORAGE_REQUEST: only plain virtual-memory copies.
+                        let mut b=[0u8;72];read(m,a.rdx,&mut b)?;
+                        let size=w(&b,48) as usize;
+                        if !lane.memory_source || q(&b,0)!=(1<<22) || size==0 || size>MAX_COPY || w(&b,24) as usize!=size || w(&b,52)!=0 || lane.commands.len()>=lane.capacity || lane.bytes.checked_add(size).is_none_or(|n|n>MAX_BYTES){return Err(LIMIT)}
+                        let r=queue::Request{source:q(&b,32),destination:q(&b,8),size,tag:q(&b,56)};
+                        m.validate_access(r.source,size,"read").map_err(ExitReason::MemoryFault)?;
+                        m.validate_access(r.destination,size,"write").map_err(ExitReason::MemoryFault)?;
+                        if !range_free(&f,r.destination,size as u64){return Err(LIMIT)}
+                        let lane=f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;lane.bytes+=size;lane.commands.push_back(Command::Copy(r));auto(&mut f,m,p)?;Ok(0)
+                    }
+                    4=>{
+                        if lane.commands.len()>=lane.capacity{return Err(LIMIT)}
+                        let i=a.r8 as usize;let st=f.storage_batch.statuses.get_mut(&a.rdx).ok_or(LIMIT)?;
+                        let entry=st.values.get_mut(i).ok_or(LIMIT)?;if *entry==PENDING{return Err(LIMIT)}
+                        st.refs=st.refs.checked_add(1).ok_or(LIMIT)?;*entry=PENDING;
+                        f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.commands.push_back(Command::Marker(a.rdx,i));auto(&mut f,m,p)?;Ok(0)
+                    }
+                    6=>{drain(&mut f,m,p,false)?;Ok(0)},
+                    7=>{let mut removed=0;lane.commands.retain(|cmd|match cmd{Command::Copy(r) if r.tag&a.rdx==a.r8=>{removed+=r.size;false},_=>true});lane.bytes-=removed;Ok(0)},
+                    _=>{eprintln!("[DS-BATCH] unsupported queue slot={slot}");Err(LIMIT)}
+                }
+            });
+        }
+        let expose=|name:&str|reg.dynamic_trampolines().expose(reg.service_index(PRIVATE,name).expect("storage method"));
+        (sn.map(expose),qn.map(expose))
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_storage_batch_tests {
+    use super::*;
+    use crate::{cpu::CpuState, imports::Win64Args};
+    #[test]
+    fn phoenix_storage_batch_many_queues() {
+        let mut reg = ImportRegistry::new();
+        register_impl(
+            &mut reg, true,
+            Arc::new(super::super::ServicesState::new(
+                Arc::new(super::super::MockClock::new(0))
+            ))
+        );
+
+        let mut m = GuestMemory::new();
+        let p = m.map_heap_allocation(PROCESS_HEAP,4096).unwrap();
+
+        let invoke = |m: &mut GuestMemory,
+                      dll: &str, name: &str,
+                      rcx: u64, rdx: u64, r8: u64, r9: u64| {
+            let b = reg.binding(dll,name).unwrap();
+            (b.handler)(
+                &Win64Args {
+                    rcx,rdx,r8,r9,rsp:p+0x300
+                },
+                &mut CpuState::new(0,0),m
+            )
+        };
+
+        m.write_bytes(p,&UNKNOWN).unwrap();
+
+        assert_eq!(
+            invoke(&mut m,DLL,"DStorageGetFactory",p,p+64,0,0),
+            Ok(0)
+        );
+
+        let f = m.read_u64(p+64).unwrap();
+
+        let mut desc = [0u8;32];
+        desc[0..8].copy_from_slice(&1u64.to_le_bytes());
+        desc[8..10].copy_from_slice(&8192u16.to_le_bytes());
+        desc[24..32].copy_from_slice(&1u64.to_le_bytes());
+
+        m.write_bytes(p+128,&desc).unwrap();
+
+        let mut queues = Vec::new();
+
+        for _ in 0..64 {
+            assert_eq!(
+                invoke(&mut m,PRIVATE,"FactorySlot10",f,p+128,p,p+80),
+                Ok(0)
+            );
+            let handle = m.read_u64(p+80).unwrap();
+            assert_ne!(handle,0);
+            assert!(!queues.contains(&handle));
+            queues.push(handle);
+        }
+
+        assert_eq!(
+            invoke(&mut m,PRIVATE,"FactorySlot10",f,p+128,p,p+80),
+            Ok(E_OUTOFMEMORY)
+        );
+
+        for handle in queues {
+            assert_eq!(
+                invoke(&mut m,PRIVATE,"QueueRelease",handle,0,0,0),
+                Ok(0)
+            );
+        }
+
+        assert_eq!(
+            invoke(&mut m,PRIVATE,"FactorySlot10",f,p+128,p,p+80),
+            Ok(0)
+        );
+
+        let handle = m.read_u64(p+80).unwrap();
+
+        assert_eq!(
+            invoke(&mut m,PRIVATE,"QueueRelease",handle,0,0,0),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn phoenix_storage_batch_copy_and_status() {
+        let mut reg=ImportRegistry::new();
+        register_impl(&mut reg,true,Arc::new(super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0)))));
+        let mut m=GuestMemory::new();let p=m.map_heap_allocation(PROCESS_HEAP,4096).unwrap();
+        let invoke=|m:&mut GuestMemory,dll:&str,name:&str,rcx:u64,rdx:u64,r8:u64,r9:u64|{
+            let b=reg.binding(dll,name).unwrap();(b.handler)(&Win64Args{rcx,rdx,r8,r9,rsp:p+0x300},&mut CpuState::new(0,0),m)
+        };
+        m.write_bytes(p,&UNKNOWN).unwrap();
+        assert_eq!(invoke(&mut m,DLL,"DStorageGetFactory",p,p+0x40,0,0),Ok(0));let f=m.read_u64(p+0x40).unwrap();
+        m.write_u64(p+0x300+40,p+0x48).unwrap();
+        assert_eq!(invoke(&mut m,PRIVATE,"FactorySlot5",f,1,0,p),Ok(0));let a=m.read_u64(p+0x48).unwrap();
+        let mut desc=[0u8;32];desc[..8].copy_from_slice(&1u64.to_le_bytes());desc[8..10].copy_from_slice(&4u16.to_le_bytes());desc[24..].copy_from_slice(&1u64.to_le_bytes());m.write_bytes(p+0x80,&desc).unwrap();
+        assert_eq!(invoke(&mut m,PRIVATE,"FactorySlot10",f,p+0x80,p,p+0x50),Ok(0));let q=m.read_u64(p+0x50).unwrap();
+        m.write_bytes(p+0x200,b"test").unwrap();let mut req=[0u8;72];
+        for (at,v) in [(0,1u64<<22),(8,p+0x210),(32,p+0x200)] {req[at..at+8].copy_from_slice(&v.to_le_bytes());}
+        req[24..28].copy_from_slice(&4u32.to_le_bytes());req[48..52].copy_from_slice(&4u32.to_le_bytes());m.write_bytes(p+0x100,&req).unwrap();
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueRequest",q,p+0x100,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueStatus",q,a,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusIsComplete",a,0,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(0x8000000a));
+        assert_eq!(m.read_u32(p+0x210).unwrap(),0);
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueSubmit",q,0,0,0),Ok(0));
+        assert_eq!(m.read_u32(p+0x210).unwrap(),u32::from_le_bytes(*b"test"));
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusIsComplete",a,0,0,0),Ok(1));
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(0));
+        // A canceled copy must not write bytes or poison the next marker.
+        m.write_u64(p+0x100+56,9).unwrap();
+        m.write_u32(p+0x210,0).unwrap();
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueRequest",q,p+0x100,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueCancel",q,u64::MAX,9,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueStatus",q,a,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueSubmit",q,0,0,0),Ok(0));
+        assert_eq!(m.read_u32(p+0x210).unwrap(),0);
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(0));
+        // Closing with a pending marker publishes cancellation, not success.
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueStatus",q,a,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueClose",q,0,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(0x80004004));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueRelease",q,0,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusRelease",a,0,0,0),Ok(0));
     }
 }

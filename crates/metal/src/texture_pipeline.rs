@@ -352,6 +352,43 @@ impl MetalRgba8Texture {
         check_completed(&command)
     }
 
+    /// Generate every level below level zero with Metal's blit mipmap generation.
+    ///
+    /// This synchronous fixture operation waits for completion. It validates the
+    /// texture shape and queue device before encoding; it does not define which
+    /// filtered texel values Metal must produce for arbitrary input.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a single-level texture, a queue on another device,
+    /// or command encoder, submission or completion failure.
+    pub fn generate_mipmaps(
+        &self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+    ) -> Result<(), MetalError> {
+        if self.desc.mips < 2 {
+            return Err(MetalError::new(
+                "mipmap generation",
+                "texture must contain at least two mip levels",
+            ));
+        }
+        let device = self.texture.device();
+        Self::check_staging_device(&device, queue)?;
+        autoreleasepool(|_| {
+            let command = queue.commandBuffer().ok_or_else(|| {
+                MetalError::new("commandBuffer", "command buffer creation failed")
+            })?;
+            let blit = command.blitCommandEncoder().ok_or_else(|| {
+                MetalError::new("blitCommandEncoder", "blit encoder creation failed")
+            })?;
+            blit.generateMipmapsForTexture(&self.texture);
+            blit.endEncoding();
+            command.commit();
+            command.waitUntilCompleted();
+            check_completed(&command)
+        })
+    }
+
     /// Copy one mip level back into tightly packed RGBA8 bytes through a blit.
     ///
     /// Works for Shared and Private textures and shares no code with the upload

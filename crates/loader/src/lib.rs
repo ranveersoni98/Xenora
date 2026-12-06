@@ -5,7 +5,9 @@
 //! Provides PE32+ parsing, isolated guest virtual memory, bounded x86-64 CPU
 //! execution bootstrap, and read-only binary triage.
 
+pub mod pipeline_stream;
 pub mod arm64;
+pub mod cci;
 pub(crate) mod bvh_reference;
 pub mod com_wire;
 pub mod com_rpc;
@@ -18,6 +20,7 @@ pub mod dbt_cache;
 pub(crate) mod exceptions;
 pub mod export_table;
 pub mod graphics;
+pub mod graphics_pipeline;
 pub mod import_table;
 pub mod imports;
 pub mod jit;

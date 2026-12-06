@@ -24,7 +24,7 @@ pub use compute::{
     ConstantBufferBinding, DepthCompare, DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState,
     GraphicsColorFormat, GraphicsColorTarget, GraphicsPass, GraphicsPassDraw, GraphicsPassOutput,
     GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalError,
-    MetalRenderFence, NativeCompute, RunProfile, Submission, SubmissionGate,
+    MetalBufferStream, MetalRenderFence, NativeCompute, RunProfile, Submission, SubmissionGate,
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

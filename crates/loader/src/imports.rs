@@ -1416,8 +1416,35 @@ impl ImportRegistry {
             .copied()
             .or_else(|| self.dynamic_trampolines.get(rip))
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
-        if std::env::var_os("XENORA_SERVICE_TRACE").is_some() {
-            let descriptor = &self.handlers[service_idx];
+        let descriptor = &self.handlers[service_idx];
+
+        let cxciii_trace =
+            std::env::var_os("XENORA_CXCIII_GRAPHICS_TRACE")
+                .is_some()
+            && (
+                descriptor.module.contains("d3d12")
+                || descriptor.module.contains("dxgi")
+                || descriptor.module.contains("D3D12")
+                || descriptor.module.contains("DXGI")
+                || descriptor.module.contains("xmem")
+            );
+
+        if std::env::var_os("XENORA_SERVICE_TRACE").is_some()
+            || cxciii_trace
+        {
+            if cxciii_trace {
+                eprintln!(
+                    "[CXCIII] module={} symbol={:?} caller={:x?} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} context={:x?}",
+                    descriptor.module,
+                    descriptor.symbol,
+                    memory.read_u64(cpu.get(Register::Rsp)).ok(),
+                    cpu.get(Register::Rcx),
+                    cpu.get(Register::Rdx),
+                    cpu.get(Register::R8),
+                    cpu.get(Register::R9),
+                    memory.read_u64(0x1575d59c0).ok(),
+                );
+            }
             eprintln!(
                 "[service-enter] module={} symbol={:?} status={:?}",
                 descriptor.module, descriptor.symbol, descriptor.status,
@@ -1437,6 +1464,17 @@ impl ImportRegistry {
                 );
             }
             let result = self.dispatch_service(service_idx, cpu, memory);
+
+            if cxciii_trace {
+                eprintln!(
+                    "[CXCIII-return] module={} symbol={:?} result={result:?} rax={:#x} context={:x?}",
+                    descriptor.module,
+                    descriptor.symbol,
+                    cpu.get(Register::Rax),
+                    memory.read_u64(0x1575d59c0).ok(),
+                );
+            }
+
             if phoenix_lv_trace {
                 let returned = phoenix_lv_caller == Some(cpu.rip)
                     && phoenix_lv_rsp.checked_add(8) == Some(cpu.get(Register::Rsp));

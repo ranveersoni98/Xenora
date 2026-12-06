@@ -32,15 +32,323 @@ impl Stage {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Float4Input {
     Position,
     Color,
 }
 
-#[derive(Clone, Copy)]
+/// A 32-bit vertex attribute component format supported by the explicit
+/// graphics ABI. Every accepted format is one or more 32-bit words, so a
+/// component always occupies exactly one VGPR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexFormat {
+    Float32,
+    Float32x2,
+    Float32x3,
+    Float32x4,
+    Uint32,
+    Uint32x2,
+    Uint32x3,
+    Uint32x4,
+}
+
+impl VertexFormat {
+    /// Number of 32-bit components the format fills.
+    pub const fn components(self) -> u8 {
+        match self {
+            Self::Float32 | Self::Uint32 => 1,
+            Self::Float32x2 | Self::Uint32x2 => 2,
+            Self::Float32x3 | Self::Uint32x3 => 3,
+            Self::Float32x4 | Self::Uint32x4 => 4,
+        }
+    }
+
+    /// Size of the format in bytes.
+    pub const fn byte_width(self) -> u32 {
+        4 * self.components() as u32
+    }
+}
+
+/// How often a vertex buffer advances for a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRate {
+    PerVertex,
+    PerInstance,
+}
+
+/// One bound vertex buffer in the explicit graphics ABI.
+///
+/// `slot` is the Metal vertex buffer index. The caller supplies the buffer
+/// bytes for that slot at draw time; the translator does not assume a console
+/// register assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexBuffer {
+    pub slot: u8,
+    pub stride: u32,
+    pub step_rate: InputRate,
+}
+
+/// One vertex attribute copied into consecutive vertex VGPRs at entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexAttribute {
+    /// First destination VGPR.
+    pub vgpr: u8,
+    /// Vertex buffer slot that holds the attribute.
+    pub buffer: u8,
+    /// Byte offset inside one vertex record.
+    pub offset: u32,
+    pub format: VertexFormat,
+}
+
+/// A 32-bit scalar register initialized from a bound constant buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScalarConstant {
+    pub sgpr: u8,
+    /// Metal buffer slot of the constant buffer.
+    pub slot: u8,
+    /// Word index inside the constant buffer.
+    pub word: u32,
+}
+
+/// A four-SGPR buffer descriptor used by `s_buffer_load_*`.
+///
+/// The translator does not interpret the descriptor's hardware fields. The
+/// caller names the SGPR quad and the constant buffer that supplies the
+/// addressed words, so an authored fixture or a validated console pipeline can
+/// state the contract explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScalarBuffer {
+    pub sgpr: u8,
+    pub slot: u8,
+}
+
+/// A constant buffer bound to a Metal buffer slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConstantBuffer {
+    pub slot: u8,
+    /// Declared size in bytes. Must be a nonzero multiple of four.
+    pub size: u32,
+}
+
+/// Maps an image resource and sampler register pair to Metal texture and
+/// sampler slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureBinding {
+    pub resource: u8,
+    pub sampler: u8,
+    pub texture: u8,
+    pub sampler_index: u8,
+}
+
+/// Explicit, validated graphics stage ABI metadata.
+///
+/// The ABI states every input the translated shaders may read: vertex buffers,
+/// initial SGPRs, scalar buffer descriptors and sampled textures. Empty
+/// metadata initializes nothing, so a shader that reads an unlisted input is
+/// rejected instead of being given an invented console register assignment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsAbi {
+    pub vertex_buffers: Vec<VertexBuffer>,
+    pub vertex_attributes: Vec<VertexAttribute>,
+    pub constant_buffers: Vec<ConstantBuffer>,
+    pub scalar_constants: Vec<ScalarConstant>,
+    pub scalar_buffers: Vec<ScalarBuffer>,
+    pub texture_bindings: Vec<TextureBinding>,
+}
+
+impl GraphicsAbi {
+    /// The historical synthetic ABI: VGPR0-3 read one clip-space float4 from
+    /// vertex buffer 0, VGPR4-7 read one float4 from buffer 1, and
+    /// `image_sample_*` reads resource `s[0:7]` through sampler `s[8:11]`.
+    pub fn synthetic() -> Self {
+        Self {
+            vertex_buffers: vec![
+                VertexBuffer {
+                    slot: 0,
+                    stride: 16,
+                    step_rate: InputRate::PerVertex,
+                },
+                VertexBuffer {
+                    slot: 1,
+                    stride: 16,
+                    step_rate: InputRate::PerVertex,
+                },
+            ],
+            vertex_attributes: vec![
+                VertexAttribute {
+                    vgpr: 0,
+                    buffer: 0,
+                    offset: 0,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    vgpr: 4,
+                    buffer: 1,
+                    offset: 0,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+            constant_buffers: Vec::new(),
+            scalar_constants: Vec::new(),
+            scalar_buffers: Vec::new(),
+            texture_bindings: vec![TextureBinding {
+                resource: 0,
+                sampler: 8,
+                texture: 0,
+                sampler_index: 0,
+            }],
+        }
+    }
+
+    fn is_synthetic(&self) -> bool {
+        self == &Self::synthetic()
+    }
+}
+
+pub fn validate_graphics_abi(abi: &GraphicsAbi) -> Result<(), CompileError> {
+    let fail = |reason| Err(CompileError::GraphicsAbi { reason });
+
+    let mut slots = [false; 32];
+    for buffer in &abi.constant_buffers {
+        if usize::from(buffer.slot) >= slots.len() {
+            return fail("constant buffer slot exceeds 31");
+        }
+        if slots[usize::from(buffer.slot)] {
+            return fail("graphics ABI binding slots are not unique");
+        }
+        slots[usize::from(buffer.slot)] = true;
+        if buffer.size == 0 || !buffer.size.is_multiple_of(4) {
+            return fail("constant buffer size must be a nonzero multiple of four");
+        }
+    }
+    for buffer in &abi.vertex_buffers {
+        if usize::from(buffer.slot) >= slots.len() {
+            return fail("vertex buffer slot exceeds 31");
+        }
+        if slots[usize::from(buffer.slot)] {
+            return fail("graphics ABI binding slots are not unique");
+        }
+        slots[usize::from(buffer.slot)] = true;
+        if buffer.stride == 0 || !buffer.stride.is_multiple_of(4) {
+            return fail("vertex buffer stride must be a nonzero multiple of four");
+        }
+    }
+
+    let mut filled = [false; 256];
+    for attribute in &abi.vertex_attributes {
+        let Some(buffer) = abi
+            .vertex_buffers
+            .iter()
+            .find(|buffer| buffer.slot == attribute.buffer)
+        else {
+            return fail("vertex attribute names an undeclared vertex buffer");
+        };
+        if !attribute.offset.is_multiple_of(4) {
+            return fail("vertex attribute offset must be a multiple of four");
+        }
+        let end = attribute
+            .offset
+            .checked_add(attribute.format.byte_width())
+            .ok_or(CompileError::GraphicsAbi {
+                reason: "vertex attribute range overflows",
+            })?;
+        if end > buffer.stride {
+            return fail("vertex attribute reads past the declared stride");
+        }
+        for component in 0..attribute.format.components() {
+            let register = usize::from(attribute.vgpr) + usize::from(component);
+            if register >= filled.len() {
+                return fail("vertex attribute writes past v255");
+            }
+            if filled[register] {
+                return fail("vertex attribute VGPR ranges overlap");
+            }
+            filled[register] = true;
+        }
+    }
+
+    let mut scalars = [false; 256];
+    for constant in &abi.scalar_constants {
+        let Some(buffer) = abi
+            .constant_buffers
+            .iter()
+            .find(|buffer| buffer.slot == constant.slot)
+        else {
+            return fail("scalar constant names an undeclared constant buffer");
+        };
+        let end = constant
+            .word
+            .checked_mul(4)
+            .and_then(|start| start.checked_add(4))
+            .ok_or(CompileError::GraphicsAbi {
+                reason: "scalar constant word overflows",
+            })?;
+        if end > buffer.size {
+            return fail("scalar constant reads past the declared constant buffer");
+        }
+        if scalars[usize::from(constant.sgpr)] {
+            return fail("scalar register is initialized more than once");
+        }
+        scalars[usize::from(constant.sgpr)] = true;
+    }
+    for buffer in &abi.scalar_buffers {
+        let Some(constant) = abi
+            .constant_buffers
+            .iter()
+            .find(|constant| constant.slot == buffer.slot)
+        else {
+            return fail("scalar buffer names an undeclared constant buffer");
+        };
+        if constant.size == 0 {
+            return fail("scalar buffer constant buffer is empty");
+        }
+        if u16::from(buffer.sgpr) + 4 > 256 {
+            return fail("scalar buffer descriptor exceeds s255");
+        }
+        for register in usize::from(buffer.sgpr)..usize::from(buffer.sgpr) + 4 {
+            if scalars[register] {
+                return fail("scalar buffer descriptor overlaps an initialized scalar");
+            }
+        }
+    }
+
+    for (index, binding) in abi.texture_bindings.iter().enumerate() {
+        if binding.texture > 31 || binding.sampler_index > 31 {
+            return fail("texture or sampler slot exceeds 31");
+        }
+        if abi.texture_bindings[..index]
+            .iter()
+            .any(|other| other.resource == binding.resource && other.sampler == binding.sampler)
+        {
+            return fail("texture binding pair is mapped more than once");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     VertexInput(Float4Input, u8),
+    /// A vertex attribute fetched from an explicit ABI vertex buffer.
+    VertexAttribute {
+        buffer: u8,
+        stride: u32,
+        offset: u32,
+        format: VertexFormat,
+        component: u8,
+        step_rate: InputRate,
+    },
+    /// A scalar register initialized from a constant buffer.
+    UniformConstant {
+        slot: u8,
+        word: u32,
+    },
+    /// A completed `s_buffer_load_*` word from an explicit scalar buffer.
+    BufferLoad {
+        slot: u8,
+        word: u32,
+    },
     Constant(u32),
     Interpolate(u8, u8),
     Binary(Binary, Value, Value),
@@ -135,9 +443,28 @@ pub fn compile_graphics(
     vertex: &[u8],
     pixel: &[u8],
 ) -> Result<CompiledShader, CompileError> {
+    compile_graphics_with_abi(architecture, vertex, pixel, &GraphicsAbi::synthetic())
+}
+
+/// Compiles a linked gfx1030 pipeline against explicit, validated ABI
+/// metadata. The synthetic ABI used by [`compile_graphics`] is exactly
+/// [`GraphicsAbi::synthetic`].
+///
+/// The ABI must name every input the stages read. The translator refuses
+/// vertex VGPRs that no attribute initializes, SGPRs that no constant or
+/// buffer binding initializes, and image samples whose resource/sampler pair
+/// is not mapped to a Metal texture and sampler.
+pub fn compile_graphics_with_abi(
+    architecture: Architecture,
+    vertex: &[u8],
+    pixel: &[u8],
+    abi: &GraphicsAbi,
+) -> Result<CompiledShader, CompileError> {
+    validate_graphics_abi(abi)?;
+    let synthetic = abi.is_synthetic();
     let compile_stage = |stage: Stage, bytes: &[u8]| {
         let result = decode_fixture(architecture, bytes).and_then(|decoded| {
-            let lifted = lift(stage, &decoded, bytes.len())?;
+            let lifted = lift(stage, &decoded, bytes.len(), abi, synthetic)?;
             Ok((decoded, lifted))
         });
         result.map_err(|error| CompileError::GraphicsStage {
@@ -280,10 +607,41 @@ pub fn compile_graphics(
             );
         }
     }
-    let _ = write!(
-        msl,
-        "}};\n\nvertex VertexOutput {VERTEX_ENTRY_POINT}(\n    uint vertex_id [[vertex_id]],\n    device const float4* positions [[buffer(0)]],\n    device const float4* colors [[buffer(1)]]) {{\n"
-    );
+    let _ = write!(msl, "}};\n\n");
+    if synthetic {
+        let _ = write!(
+            msl,
+            "vertex VertexOutput {VERTEX_ENTRY_POINT}(\n    uint vertex_id [[vertex_id]],\n    device const float4* positions [[buffer(0)]],\n    device const float4* colors [[buffer(1)]]) {{\n"
+        );
+    } else {
+        let mut params = vec![
+            "uint vertex_id [[vertex_id]]".to_string(),
+            "uint instance_id [[instance_id]]".to_string(),
+        ];
+        for buffer in &abi.vertex_buffers {
+            if abi
+                .vertex_attributes
+                .iter()
+                .any(|attribute| attribute.buffer == buffer.slot)
+            {
+                params.push(format!(
+                    "device const uint* vertex_buffer{slot} [[buffer({slot})]]",
+                    slot = buffer.slot
+                ));
+            }
+        }
+        for buffer in &abi.constant_buffers {
+            params.push(format!(
+                "constant uint* scalar_buffer{slot} [[buffer({slot})]]",
+                slot = buffer.slot
+            ));
+        }
+        let _ = writeln!(
+            msl,
+            "vertex VertexOutput {VERTEX_ENTRY_POINT}(\n    {}\n) {{",
+            params.join(",\n    ")
+        );
+    }
     emit_values(&vertex, &mut ir, &mut msl);
     msl.push_str("    VertexOutput output;\n");
     emit_export(position, "pos0", "output.position", &mut ir, &mut msl);
@@ -306,9 +664,34 @@ pub fn compile_graphics(
     if interpolates {
         params.push("VertexOutput input [[stage_in]]".to_string());
     }
-    if has_sampling {
-        params.push("texture2d<float, access::sample> tex0 [[texture(0)]]".to_string());
-        params.push("sampler samp0 [[sampler(0)]]".to_string());
+    if synthetic {
+        if has_sampling {
+            params.push("texture2d<float, access::sample> tex0 [[texture(0)]]".to_string());
+            params.push("sampler samp0 [[sampler(0)]]".to_string());
+        }
+    } else {
+        if has_sampling {
+            let mut declared = Vec::new();
+            for binding in &abi.texture_bindings {
+                if !declared.contains(&(binding.texture, binding.sampler_index)) {
+                    declared.push((binding.texture, binding.sampler_index));
+                    params.push(format!(
+                        "texture2d<float, access::sample> tex{texture} [[texture({texture})]]",
+                        texture = binding.texture
+                    ));
+                    params.push(format!(
+                        "sampler samp{sampler} [[sampler({sampler})]]",
+                        sampler = binding.sampler_index
+                    ));
+                }
+            }
+        }
+        for buffer in &abi.constant_buffers {
+            params.push(format!(
+                "constant uint* scalar_buffer{slot} [[buffer({slot})]]",
+                slot = buffer.slot
+            ));
+        }
     }
     let param_str = params.join(",\n    ");
     let param_decl = if params.is_empty() {
@@ -527,20 +910,68 @@ fn lift(
     stage: Stage,
     decoded: &[DecodedInstruction],
     length: usize,
+    abi: &GraphicsAbi,
+    synthetic: bool,
 ) -> Result<StageIr, CompileError> {
     let mut ir = StageIr::default();
     let mut registers = [None; 256];
     if stage == Stage::Vertex {
-        let (positions, remaining) = registers.split_at_mut(4);
-        for (slots, input) in [
-            (positions, Float4Input::Position),
-            (&mut remaining[..4], Float4Input::Color),
-        ] {
-            for (component, register) in slots.iter_mut().enumerate() {
-                *register = Some(ir.push(None, Op::VertexInput(input, component as u8)));
+        if synthetic {
+            let (positions, remaining) = registers.split_at_mut(4);
+            for (slots, input) in [
+                (positions, Float4Input::Position),
+                (&mut remaining[..4], Float4Input::Color),
+            ] {
+                for (component, register) in slots.iter_mut().enumerate() {
+                    *register = Some(ir.push(None, Op::VertexInput(input, component as u8)));
+                }
+            }
+        } else {
+            for attribute in &abi.vertex_attributes {
+                for component in 0..attribute.format.components() {
+                    let register = usize::from(attribute.vgpr) + usize::from(component);
+                    if register >= registers.len() {
+                        return Err(CompileError::GraphicsAbi {
+                            reason: "vertex attribute writes past v255",
+                        });
+                    }
+                    if registers[register].is_some() {
+                        return Err(CompileError::GraphicsAbi {
+                            reason: "vertex attribute VGPR ranges overlap",
+                        });
+                    }
+                    registers[register] = Some(ir.push(
+                        None,
+                        Op::VertexAttribute {
+                            buffer: attribute.buffer,
+                            stride: abi
+                                .vertex_buffers
+                                .iter()
+                                .find(|buffer| buffer.slot == attribute.buffer)
+                                .expect("validated vertex buffer")
+                                .stride,
+                            offset: attribute.offset,
+                            format: attribute.format,
+                            component,
+                            step_rate: abi
+                                .vertex_buffers
+                                .iter()
+                                .find(|buffer| buffer.slot == attribute.buffer)
+                                .expect("validated vertex buffer")
+                                .step_rate,
+                        },
+                    ));
+                }
             }
         }
     }
+
+    let mut scalar_values: [Option<(u8, u32)>; 256] = [None; 256];
+    let mut scalar_from_buffer = [false; 256];
+    for constant in &abi.scalar_constants {
+        scalar_values[usize::from(constant.sgpr)] = Some((constant.slot, constant.word));
+    }
+    let mut scalar_pending = [false; 256];
 
     let mut instructions = decoded.iter();
     let mut exporting = false;
@@ -786,6 +1217,57 @@ fn lift(
                 );
                 registers[usize::from(dst)] = Some(value);
             }
+            Instruction::ScalarBufferLoad {
+                dst,
+                resource,
+                offset,
+                soffset,
+                dwords,
+            } if !exporting => {
+                let binding = abi
+                    .scalar_buffers
+                    .iter()
+                    .find(|binding| binding.sgpr == resource)
+                    .ok_or_else(|| {
+                        error("scalar buffer load uses an SGPR quad that the graphics ABI does not bind")
+                    })?;
+                let buffer = abi
+                    .constant_buffers
+                    .iter()
+                    .find(|buffer| buffer.slot == binding.slot)
+                    .ok_or(CompileError::GraphicsAbi {
+                        reason: "scalar buffer names an undeclared constant buffer",
+                    })?;
+                if soffset.is_some() {
+                    return Err(error(
+                        "graphics scalar buffer load with a register offset is unsupported",
+                    ));
+                }
+                let first = offset / 4;
+                let end = first
+                    .checked_add(u32::from(dwords))
+                    .ok_or_else(|| error("scalar buffer load offset overflows"))?;
+                if end.saturating_mul(4) > buffer.size {
+                    return Err(error(
+                        "scalar buffer load exceeds the declared constant buffer",
+                    ));
+                }
+                if u16::from(dst) + u16::from(dwords) > 256 {
+                    return Err(error("scalar buffer load destination exceeds s255"));
+                }
+                for index in 0..usize::from(dwords) {
+                    let word = first + index as u32;
+                    let register = usize::from(dst) + index;
+                    scalar_values[register] = Some((buffer.slot, word));
+                    scalar_from_buffer[register] = true;
+                    scalar_pending[register] = true;
+                }
+            }
+            Instruction::WaitScalarLoad if !exporting => {
+                for pending in &mut scalar_pending {
+                    *pending = false;
+                }
+            }
             Instruction::MoveB32 { dst, src } if !exporting => {
                 if stage == Stage::Pixel && dst < 2 {
                     return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
@@ -798,8 +1280,23 @@ fn lift(
                     VectorSource::Immediate(_) => {
                         return Err(error("graphics move requires finite FP32 bits"));
                     }
-                    VectorSource::Scalar(_) => {
-                        return Err(error("graphics move from an SGPR is unsupported"));
+                    VectorSource::Scalar(register) => {
+                        let register = usize::from(register);
+                        if scalar_pending[register] {
+                            return Err(error(
+                                "scalar load result is read before s_waitcnt lgkmcnt(0)",
+                            ));
+                        }
+                        let Some((slot, word)) = scalar_values[register] else {
+                            return Err(error(
+                                "source SGPR is not initialized by the graphics ABI",
+                            ));
+                        };
+                        if scalar_from_buffer[register] {
+                            ir.push(Some(offset), Op::BufferLoad { slot, word })
+                        } else {
+                            ir.push(Some(offset), Op::UniformConstant { slot, word })
+                        }
                     }
                     VectorSource::Dpp(_) => {
                         return Err(error("DPP-modified source is unsupported in MSL"));
@@ -924,14 +1421,24 @@ fn lift(
                 sampler,
                 dmask,
             } if stage == Stage::Pixel && dst >= 2 && !exporting => {
-                // In synthetic binding ABI:
-                // resource s[0:7] maps to texture(0)
-                // sampler s[8:11] maps to sampler(0)
-                if (resource, sampler) != (0, 8) {
-                    return Err(error(
-                        "sampling outside synthetic resource binding ABI s[0:7] and s[8:11]",
-                    ));
-                }
+                // The ABI maps the resource and sampler register pair to the
+                // Metal texture and sampler slots. The synthetic ABI keeps the
+                // historical s[0:7]/s[8:11] -> texture 0/sampler 0 mapping.
+                let binding = abi
+                    .texture_bindings
+                    .iter()
+                    .find(|binding| binding.resource == resource && binding.sampler == sampler)
+                    .ok_or_else(|| {
+                        if synthetic {
+                            error(
+                                "sampling outside synthetic resource binding ABI s[0:7] and s[8:11]",
+                            )
+                        } else {
+                            error("sampling register pair is not mapped by the graphics ABI")
+                        }
+                    })?;
+                let texture_index = binding.texture;
+                let sampler_index = binding.sampler_index;
                 let coord_end = coord
                     .checked_add(1)
                     .ok_or_else(|| error("image sample coordinate pair exceeds v255"))?;
@@ -957,8 +1464,8 @@ fn lift(
                         lod,
                         u,
                         v,
-                        texture_index: 0,
-                        sampler_index: 0,
+                        texture_index,
+                        sampler_index,
                     },
                 );
                 let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
@@ -1001,6 +1508,9 @@ fn lift(
                 exporting = true;
             }
             Instruction::EndProgram => {
+                if scalar_pending.iter().any(|pending| *pending) {
+                    return Err(error("program terminates with an outstanding scalar load"));
+                }
                 if let Some(next) = instructions.next() {
                     return Err(CompileError::Verify {
                         offset: next.offset,
@@ -1044,6 +1554,36 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                     format!("{buffer}[vertex_id][{component}]"),
                 )
             }
+            Op::VertexAttribute {
+                buffer,
+                stride,
+                offset,
+                format,
+                component,
+                step_rate,
+            } => {
+                let index = match step_rate {
+                    InputRate::PerVertex => "vertex_id",
+                    InputRate::PerInstance => "instance_id",
+                };
+                let stride_words = stride / 4;
+                let word = offset / 4 + u32::from(component);
+                let load = format!(
+                    "vertex_buffer{buffer}[{index} * {stride_words}u + {word}u]"
+                );
+                (
+                    format!("load.vertex.{format:?} {load}"),
+                    format!("as_type<float>({load})"),
+                )
+            }
+            Op::UniformConstant { slot, word } => (
+                format!("load.uniform scalar_buffer{slot}[{word}]"),
+                format!("as_type<float>(scalar_buffer{slot}[{word}])"),
+            ),
+            Op::BufferLoad { slot, word } => (
+                format!("s_buffer_load scalar_buffer{slot}[{word}]"),
+                format!("as_type<float>(scalar_buffer{slot}[{word}])"),
+            ),
             Op::Constant(bits) => (
                 format!("const.f32 0x{bits:08x}"),
                 format!("as_type<float>(0x{bits:08x}u)"),
@@ -1246,6 +1786,14 @@ fn emit_export(export: &Export, target: &str, field: &str, ir: &mut String, msl:
 mod tests {
     use super::*;
     use xenora_decoder::VectorAluOp;
+
+    fn lift(
+        stage: Stage,
+        decoded: &[DecodedInstruction],
+        length: usize,
+    ) -> Result<StageIr, CompileError> {
+        super::lift(stage, decoded, length, &GraphicsAbi::synthetic(), true)
+    }
 
     const SAMPLE_OFFSET: usize = 8;
 
@@ -1642,6 +2190,252 @@ mod tests {
                     if *actual == component
             ));
         }
+    }
+
+    fn abi_with_attributes() -> GraphicsAbi {
+        GraphicsAbi {
+            vertex_buffers: vec![VertexBuffer {
+                slot: 0,
+                stride: 20,
+                step_rate: InputRate::PerVertex,
+            }],
+            vertex_attributes: vec![
+                VertexAttribute {
+                    vgpr: 0,
+                    buffer: 0,
+                    offset: 0,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    vgpr: 4,
+                    buffer: 0,
+                    offset: 16,
+                    format: VertexFormat::Float32,
+                },
+            ],
+            ..GraphicsAbi::default()
+        }
+    }
+
+    #[test]
+    fn explicit_vertex_attributes_lower_to_indexed_buffer_loads() {
+        let abi = abi_with_attributes();
+        let instructions = [
+            instruction(
+                0,
+                Instruction::Export {
+                    target: ExportTarget::Position0,
+                    sources: [0, 1, 2, 3],
+                },
+            ),
+            instruction(4, Instruction::EndProgram),
+        ];
+        let ir = super::lift(Stage::Vertex, &instructions, 8, &abi, false)
+            .expect("lift explicit vertex attributes");
+        assert_eq!(ir.values.len(), 5);
+        assert_eq!(
+            ir.values[0].1,
+            Op::VertexAttribute {
+                buffer: 0,
+                stride: 20,
+                offset: 0,
+                format: VertexFormat::Float32x4,
+                component: 0,
+                step_rate: InputRate::PerVertex,
+            }
+        );
+        assert_eq!(
+            ir.values[4].1,
+            Op::VertexAttribute {
+                buffer: 0,
+                stride: 20,
+                offset: 16,
+                format: VertexFormat::Float32,
+                component: 0,
+                step_rate: InputRate::PerVertex,
+            }
+        );
+        let (mut ir_text, mut msl) = (String::new(), String::new());
+        super::emit_values(&ir, &mut ir_text, &mut msl);
+        assert!(msl.contains("vertex_buffer0[vertex_id * 5u + 4u]"), "{msl}");
+        assert!(ir_text.contains("load.vertex.Float32x4"), "{ir_text}");
+    }
+
+    #[test]
+    fn instance_rate_attributes_use_the_instance_id() {
+        let mut abi = abi_with_attributes();
+        abi.vertex_buffers[0].step_rate = InputRate::PerInstance;
+        let instructions = [
+            instruction(
+                0,
+                Instruction::Export {
+                    target: ExportTarget::Position0,
+                    sources: [0, 1, 2, 3],
+                },
+            ),
+            instruction(4, Instruction::EndProgram),
+        ];
+        let ir = super::lift(Stage::Vertex, &instructions, 8, &abi, false).unwrap();
+        let (mut ir_text, mut msl) = (String::new(), String::new());
+        super::emit_values(&ir, &mut ir_text, &mut msl);
+        assert!(msl.contains("vertex_buffer0[instance_id * 5u + 0u]"), "{msl}");
+    }
+
+    #[test]
+    fn initialized_scalar_constant_moves_succeed() {
+        let abi = GraphicsAbi {
+            constant_buffers: vec![ConstantBuffer { slot: 3, size: 16 }],
+            scalar_constants: vec![ScalarConstant {
+                sgpr: 0,
+                slot: 3,
+                word: 2,
+            }],
+            ..GraphicsAbi::default()
+        };
+        let instructions = [
+            instruction(
+                0,
+                Instruction::MoveB32 {
+                    dst: 0,
+                    src: VectorSource::Scalar(0),
+                },
+            ),
+            instruction(
+                4,
+                Instruction::Export {
+                    target: ExportTarget::Position0,
+                    sources: [0, 0, 0, 0],
+                },
+            ),
+            instruction(8, Instruction::EndProgram),
+        ];
+        let ir = super::lift(Stage::Vertex, &instructions, 12, &abi, false).unwrap();
+        assert_eq!(ir.values[0].1, Op::UniformConstant { slot: 3, word: 2 });
+    }
+
+    #[test]
+    fn scalar_buffer_loads_require_waitcnt_and_stay_in_bounds() {
+        let abi = GraphicsAbi {
+            constant_buffers: vec![ConstantBuffer { slot: 2, size: 16 }],
+            scalar_buffers: vec![ScalarBuffer {
+                sgpr: 8,
+                slot: 2,
+            }],
+            ..GraphicsAbi::default()
+        };
+        let load = instruction(
+            0,
+            Instruction::ScalarBufferLoad {
+                dst: 0,
+                resource: 8,
+                offset: 4,
+                soffset: None,
+                dwords: 1,
+            },
+        );
+        let read = instruction(
+            4,
+            Instruction::MoveB32 {
+                dst: 0,
+                src: VectorSource::Scalar(0),
+            },
+        );
+        let wait = instruction(8, Instruction::WaitScalarLoad);
+        let export = instruction(
+            12,
+            Instruction::Export {
+                target: ExportTarget::Position0,
+                sources: [0, 0, 0, 0],
+            },
+        );
+        let end = instruction(16, Instruction::EndProgram);
+        assert!(matches!(
+            super::lift(
+                Stage::Vertex,
+                &[load, read, export, end],
+                20,
+                &abi,
+                false
+            ),
+            Err(CompileError::Verify { offset: 4, reason })
+                if reason == "scalar load result is read before s_waitcnt lgkmcnt(0)"
+        ));
+        let ir = super::lift(
+            Stage::Vertex,
+            &[load, wait, read, export, end],
+            20,
+            &abi,
+            false,
+        )
+        .expect("lift scalar buffer load after waitcnt");
+        assert_eq!(ir.values[0].1, Op::BufferLoad { slot: 2, word: 1 });
+
+        let out_of_bounds = instruction(
+            0,
+            Instruction::ScalarBufferLoad {
+                dst: 0,
+                resource: 8,
+                offset: 16,
+                soffset: None,
+                dwords: 1,
+            },
+        );
+        assert!(matches!(
+            super::lift(
+                Stage::Vertex,
+                &[out_of_bounds, wait, read, export, end],
+                20,
+                &abi,
+                false
+            ),
+            Err(CompileError::Verify { reason, .. })
+                if reason == "scalar buffer load exceeds the declared constant buffer"
+        ));
+    }
+
+    #[test]
+    fn graphics_abi_validation_rejects_ambiguous_metadata() {
+        let valid = abi_with_attributes();
+        assert!(validate_graphics_abi(&valid).is_ok());
+
+        let mut overlapping = valid.clone();
+        overlapping.vertex_attributes[1].vgpr = 3;
+        assert!(matches!(
+            validate_graphics_abi(&overlapping),
+            Err(CompileError::GraphicsAbi { reason })
+                if reason == "vertex attribute VGPR ranges overlap"
+        ));
+
+        let mut undeclared = valid.clone();
+        undeclared.vertex_attributes[0].buffer = 5;
+        assert!(matches!(
+            validate_graphics_abi(&undeclared),
+            Err(CompileError::GraphicsAbi { reason })
+                if reason == "vertex attribute names an undeclared vertex buffer"
+        ));
+
+        let mut past_stride = valid.clone();
+        past_stride.vertex_attributes[1].offset = 17;
+        assert!(matches!(
+            validate_graphics_abi(&past_stride),
+            Err(CompileError::GraphicsAbi { reason })
+                if reason == "vertex attribute offset must be a multiple of four"
+        ));
+        past_stride.vertex_attributes[1].offset = 16;
+        past_stride.vertex_buffers[0].stride = 16;
+        assert!(matches!(
+            validate_graphics_abi(&past_stride),
+            Err(CompileError::GraphicsAbi { reason })
+                if reason == "vertex attribute reads past the declared stride"
+        ));
+
+        let mut duplicate_slot = valid.clone();
+        duplicate_slot.constant_buffers = vec![ConstantBuffer { slot: 0, size: 4 }];
+        assert!(matches!(
+            validate_graphics_abi(&duplicate_slot),
+            Err(CompileError::GraphicsAbi { reason })
+                if reason == "graphics ABI binding slots are not unique"
+        ));
     }
 
     #[test]

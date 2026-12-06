@@ -36,7 +36,7 @@ fn phoenix_xciii_range() -> Option<(u64, u64, u64)> {
         let lo = parse(fields.next()?)?;
         let hi = parse(fields.next()?)?;
         let fault = parse(fields.next()?)?;
-        (fields.next().is_none() && lo <= fault && fault < hi && hi - lo <= 0x10000)
+        (fields.next().is_none() && lo < hi && hi - lo <= 0x10000)
             .then_some((lo, hi, fault))
     })
 }
@@ -128,6 +128,20 @@ fn phoenix_xciii_record(cpu: &CpuState, memory: &GuestMemory) {
             words.push(format!("[{label}]={word:#x}"));
         }
     }
+
+    if std::env::var_os("XENORA_CXCII_GLOBAL_TRACE").is_some() {
+        for (label, address) in [
+            ("pool", 0x1571bfcc8u64),
+            ("queue", 0x1571bfce8u64),
+            ("context", 0x1575d59c0u64),
+        ] {
+            words.push(format!(
+                "[CXCII-{label}]={:x?}",
+                memory.read_u64(address).ok(),
+            ));
+        }
+    }
+
     PHOENIX_XCIII_RING.with(|ring| {
         let mut ring = ring.borrow_mut();
         if ring.len() == 192 { ring.pop_front(); }

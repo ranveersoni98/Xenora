@@ -719,6 +719,7 @@ struct RuntimeTlsSlot {
 pub struct GuestMemory {
     regions: Vec<MappedRegion>,
     cxiv_physical_pages: std::collections::BTreeMap<u64, SparsePageStorage>,
+    clxxxiv_physical_flags: std::collections::BTreeMap<u64, u64>,
     cxiv_next_physical: u64,
     /// Exact requested size of each live heap allocation, keyed by owning
     /// heap and base. Heap commits are page granular (see
@@ -5613,7 +5614,14 @@ impl GuestMemory {
         array: u64,
     ) -> Result<u64, u32> {
         const MAX_PAGES: usize = 16 * 1024 * 1024 * 1024usize / 65536;
-        if flags != 0x280 {
+        let extended = std::env::var_os(
+            "XENORA_CLXXXIV_PHYSICAL_FLAGS"
+        ).is_some_and(|v| v == "1");
+
+        if !clxxxiv_physical_flags_supported(
+            flags,
+            extended,
+        ) {
             return Err(50);
         }
         if count_ptr == 0 || array == 0 || count_ptr % 8 != 0 || array % 8 != 0 {
@@ -5652,7 +5660,10 @@ impl GuestMemory {
         for i in 0..count {
             let mut page = SparsePageStorage::default();
             page.set_len(65536);
-            self.cxiv_physical_pages.insert(first + i * 16, page);
+            let token = first + i * 16;
+
+            self.cxiv_physical_pages.insert(token, page);
+            self.clxxxiv_physical_flags.insert(token, flags);
         }
         self.cxiv_next_physical = next;
         Ok(count)
@@ -5679,6 +5690,7 @@ impl GuestMemory {
         }
         for token in tokens {
             self.cxiv_physical_pages.remove(&token);
+            self.clxxxiv_physical_flags.remove(&token);
         }
         Ok(())
     }
@@ -5826,5 +5838,155 @@ mod phoenix_clxxvii_tests {
             m.clxxvii_sparse_backing(0x10000, 64),
             None
         );
+    }
+}
+
+
+// CLXXXIV: bounded experimental physical allocation attributes.
+//
+// Flags remain distinct metadata. Native cache policy and GPU
+// coherency semantics have not yet been established.
+fn clxxxiv_physical_flags_supported(
+    flags: u64,
+    extended: bool,
+) -> bool {
+    flags == 0x280 || (extended && flags == 0x380)
+}
+
+#[cfg(test)]
+mod phoenix_clxxxiv_tests {
+    use super::*;
+
+    #[test]
+    fn phoenix_clxxxiv_flag_validation() {
+        assert!(clxxxiv_physical_flags_supported(
+            0x280, false
+        ));
+
+        assert!(clxxxiv_physical_flags_supported(
+            0x280, true
+        ));
+
+        assert!(clxxxiv_physical_flags_supported(
+            0x380, true
+        ));
+
+        assert!(!clxxxiv_physical_flags_supported(
+            0x380, false
+        ));
+
+        for flags in [0, 0x180, 0x381, 0x480, u64::MAX] {
+            assert!(!clxxxiv_physical_flags_supported(
+                flags, true
+            ));
+        }
+    }
+
+    #[test]
+    fn phoenix_clxxxiv_metadata_lifetime() {
+        let mut m = GuestMemory::new();
+
+        m.map_region(
+            0x100000,
+            4096,
+            MemoryPermissions::READ_WRITE,
+        ).unwrap();
+
+        let count = 0x100000;
+        let array = 0x100100;
+
+        m.write_u64(count, 2).unwrap();
+
+        assert_eq!(
+            m.cxiv_allocate_pages(0x280, count, array),
+            Ok(2)
+        );
+
+        let first = m.read_u64(array).unwrap();
+        let second = m.read_u64(array + 8).unwrap();
+
+        assert_eq!(
+            m.clxxxiv_physical_flags.get(&first),
+            Some(&0x280)
+        );
+
+        assert_eq!(
+            m.clxxxiv_physical_flags.get(&second),
+            Some(&0x280)
+        );
+
+        assert_eq!(
+            m.cxiv_physical_pages[&first].allocated_bytes(),
+            0
+        );
+
+        assert_eq!(
+            m.cxiv_free_pages(2, array),
+            Ok(())
+        );
+
+        assert!(m.clxxxiv_physical_flags.is_empty());
+        assert!(m.cxiv_physical_pages.is_empty());
+    }
+
+    #[test]
+    fn phoenix_clxxxiv_extended_allocation() {
+        let enabled = std::env::var_os(
+            "XENORA_CLXXXIV_PHYSICAL_FLAGS"
+        ).is_some_and(|v| v == "1");
+
+        let mut m = GuestMemory::new();
+
+        m.map_region(
+            0x100000,
+            4096,
+            MemoryPermissions::READ_WRITE,
+        ).unwrap();
+
+        let count = 0x100000;
+        let array = 0x100100;
+
+        m.write_u64(count, 4).unwrap();
+
+        let result = m.cxiv_allocate_pages(
+            0x380, count, array
+        );
+
+        if !enabled {
+            assert_eq!(result, Err(50));
+            assert!(m.cxiv_physical_pages.is_empty());
+            return;
+        }
+
+        assert_eq!(result, Ok(4));
+
+        for i in 0..4 {
+            let token = m.read_u64(
+                array + i * 8
+            ).unwrap();
+
+            assert_eq!(
+                m.clxxxiv_physical_flags.get(&token),
+                Some(&0x380)
+            );
+
+            assert_eq!(
+                m.cxiv_physical_pages[&token].len(),
+                65536
+            );
+
+            assert_eq!(
+                m.cxiv_physical_pages[&token]
+                    .allocated_bytes(),
+                0
+            );
+        }
+
+        assert_eq!(
+            m.cxiv_free_pages(4, array),
+            Ok(())
+        );
+
+        assert!(m.clxxxiv_physical_flags.is_empty());
     }
 }

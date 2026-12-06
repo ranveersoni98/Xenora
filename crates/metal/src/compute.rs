@@ -39,7 +39,7 @@ pub use graphics_pass::{
 pub use render::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
-    IndexedPass, MetalRenderFence,
+    IndexedPass, MetalBufferStream, MetalRenderFence,
 };
 
 const MAX_THREADS_PER_GROUP: usize = 64;

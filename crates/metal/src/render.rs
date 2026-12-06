@@ -9,7 +9,7 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_metal::{
     MTLAutoreleasedRenderPipelineReflection, MTLBinding, MTLBindingType, MTLBlendFactor,
-    MTLBlendOperation, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandEncoder,
+    MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLCompareFunction, MTLDepthStencilDescriptor, MTLDepthStencilState,
     MTLDevice, MTLFunction, MTLIndexType, MTLLoadAction, MTLOrigin, MTLPipelineOption,
     MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
@@ -26,7 +26,27 @@ use super::{
 };
 
 const MAX_PIXELS: usize = 4096;
+/// Largest triangle-list vertex count a single geometry draw may submit.
+const MAX_GEOMETRY_VERTICES: u32 = 65_535;
+/// Largest Metal buffer index a geometry draw may bind.
+const MAX_GEOMETRY_SLOT: u8 = 30;
 const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
+
+/// One vertex or constant buffer bound by its Metal buffer index.
+///
+/// The caller names the bytes for each slot explicitly. The renderer does not
+/// interpret the bytes; the translated shader's declared ABI does.
+#[derive(Clone, Copy, Debug)]
+pub struct MetalBufferStream<'a> {
+    pub slot: u8,
+    pub bytes: &'a [u8],
+}
+
+struct GeometryStreams<'a> {
+    vertex: &'a [MetalBufferStream<'a>],
+    constants: &'a [MetalBufferStream<'a>],
+    vertex_count: u32,
+}
 
 /// A GPU timeline on the render device. Signal commands use the render
 /// context's queue; queue waits use a separate Metal command queue.
@@ -267,7 +287,7 @@ impl NativeCompute {
         clear: [u8; 4],
     ) -> Result<(Vec<u8>, Option<f64>), MetalError> {
         self.render_rgba8_internal(
-            source, entries, vertices, colors, extent, clear, None, None, 1,
+            source, entries, vertices, colors, extent, clear, None, None, 1, None,
         )
         .map(|(mut pixels, gpu_time)| (pixels.remove(0), gpu_time))
     }
@@ -305,6 +325,7 @@ impl NativeCompute {
             sampled.map(|(texture, sampler)| (texture.raw(), sampler)),
             None,
             1,
+            None,
         )
         .map(|(mut pixels, _)| pixels.remove(0))
     }
@@ -340,6 +361,7 @@ impl NativeCompute {
             Some((binding.texture, sampler)),
             Some(&binding.residency),
             1,
+            None,
         )
         .map(|(mut pixels, _)| pixels.remove(0))
     }
@@ -378,6 +400,7 @@ impl NativeCompute {
             Some((&bc1, sampler)),
             None,
             1,
+            None,
         )
         .map(|(mut pixels, _)| pixels.remove(0))
     }
@@ -412,8 +435,76 @@ impl NativeCompute {
             None,
             None,
             target_count,
+            None,
         )
         .map(|(pixels, _)| pixels)
+    }
+
+    /// Draw a triangle list with the caller's explicit buffer bindings into a
+    /// cleared RGBA8Unorm target.
+    ///
+    /// Vertex buffers are bound at their named vertex buffer indices and
+    /// constant buffers at their named indices in both the vertex and fragment
+    /// stages. Every bound stream must be a non-empty multiple of four bytes,
+    /// every slot must be unique across both sets and at most 30, and the
+    /// vertex count must be a nonzero multiple of three. The shader's used
+    /// bindings are checked against these slots before encoding, so a shader
+    /// that reads an unbound buffer is rejected instead of being given
+    /// undefined data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid binding, count or extent, or for Metal
+    /// compilation, setup or completion failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_geometry_rgba8(
+        &self,
+        source: &str,
+        entries: [&str; 2],
+        vertex_buffers: &[MetalBufferStream<'_>],
+        constant_buffers: &[MetalBufferStream<'_>],
+        vertex_count: u32,
+        [width, height]: [usize; 2],
+        clear: [u8; 4],
+        sampled: Option<(
+            &crate::texture_pipeline::MetalRgba8Texture,
+            &crate::sampler::MetalSampler,
+        )>,
+    ) -> Result<Vec<u8>, MetalError> {
+        validate_geometry_streams(vertex_buffers, constant_buffers)?;
+        if vertex_count == 0 || vertex_count > MAX_GEOMETRY_VERTICES || vertex_count % 3 != 0 {
+            return Err(MetalError::new(
+                "geometry draw",
+                "expected a nonzero triangle-list vertex count",
+            ));
+        }
+        let streams = GeometryStreams {
+            vertex: vertex_buffers,
+            constants: constant_buffers,
+            vertex_count,
+        };
+        self.render_rgba8_internal(
+            source,
+            entries,
+            &[[0.0; 4]; 3],
+            &[[0.0; 4]; 3],
+            [width, height],
+            clear,
+            sampled.map(|(texture, sampler)| (texture.raw(), sampler)),
+            None,
+            1,
+            Some(&streams),
+        )
+        .map(|(mut pixels, _)| pixels.remove(0))
+    }
+
+    /// Upload one caller buffer as a shared Metal buffer of whole words.
+    fn new_stream_buffer(&self, bytes: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, MetalError> {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .collect();
+        self.new_buffer(&words)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -431,6 +522,7 @@ impl NativeCompute {
         )>,
         residency: Option<&ProtocolObject<dyn MTLResidencySet>>,
         target_count: usize,
+        geometry: Option<&GeometryStreams<'_>>,
     ) -> Result<(Vec<Vec<u8>>, Option<f64>), MetalError> {
         let pixels = width
             .checked_mul(height)
@@ -443,11 +535,12 @@ impl NativeCompute {
             ));
         }
         validate_source(source, &entries)?;
-        if vertices
-            .iter()
-            .chain(colors)
-            .flatten()
-            .any(|value| !value.is_finite())
+        if geometry.is_none()
+            && vertices
+                .iter()
+                .chain(colors)
+                .flatten()
+                .any(|value| !value.is_finite())
         {
             return Err(MetalError::new(
                 "render input",
@@ -492,7 +585,15 @@ impl NativeCompute {
                     "pipeline reflection was unavailable",
                 )
             })?;
-            validate_sampled_render_bindings(&reflection, sampled.is_some())?;
+            match geometry {
+                Some(streams) => validate_geometry_render_bindings(
+                    &reflection,
+                    streams.vertex,
+                    streams.constants,
+                    sampled.is_some(),
+                )?,
+                None => validate_sampled_render_bindings(&reflection, sampled.is_some())?,
+            }
             verify_render_validation(&pipeline)?;
 
             // SAFETY: The nonzero dimensions are bounded by MAX_PIXELS, and
@@ -535,13 +636,27 @@ impl NativeCompute {
                 attachment.setStoreAction(MTLStoreAction::Store);
             }
 
-            let positions = self.new_buffer(
-                vertices
-                    .map(|vertex| vertex.map(f32::to_bits))
-                    .as_flattened(),
-            )?;
-            let colors =
-                self.new_buffer(colors.map(|color| color.map(f32::to_bits)).as_flattened())?;
+            let mut fixed_buffers = None;
+            if geometry.is_none() {
+                let positions = self.new_buffer(
+                    vertices
+                        .map(|vertex| vertex.map(f32::to_bits))
+                        .as_flattened(),
+                )?;
+                let colors = self
+                    .new_buffer(colors.map(|color| color.map(f32::to_bits)).as_flattened())?;
+                fixed_buffers = Some((positions, colors));
+            }
+            let mut geometry_vertex = Vec::new();
+            let mut geometry_constants = Vec::new();
+            if let Some(streams) = geometry {
+                for stream in streams.vertex {
+                    geometry_vertex.push((stream.slot, self.new_stream_buffer(stream.bytes)?));
+                }
+                for stream in streams.constants {
+                    geometry_constants.push((stream.slot, self.new_stream_buffer(stream.bytes)?));
+                }
+            }
             let command = self.queue.commandBuffer().ok_or_else(|| {
                 MetalError::new("commandBuffer", "render command buffer creation failed")
             })?;
@@ -571,17 +686,34 @@ impl NativeCompute {
                 znear: 0.0,
                 zfar: 1.0,
             });
-            // SAFETY: Both buffers come from this device and each holds three
-            // float4s. The trusted vertex entry may read only these records.
-            // The render target format matches that of the pipeline.
+            // SAFETY: Every buffer is allocated by this device, and the caller
+            // validated that each bound stream is a non-empty multiple of four
+            // bytes. A fixed draw always supplies three float4 records, and a
+            // geometry draw binds only the slots the caller named.
             unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&positions), 0, 0);
-                encoder.setVertexBuffer_offset_atIndex(Some(&colors), 0, 1);
+                if let Some((positions, colors)) = &fixed_buffers {
+                    encoder.setVertexBuffer_offset_atIndex(Some(positions), 0, 0);
+                    encoder.setVertexBuffer_offset_atIndex(Some(colors), 0, 1);
+                }
+                for (slot, buffer) in &geometry_vertex {
+                    encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, usize::from(*slot));
+                }
+                for (slot, buffer) in &geometry_constants {
+                    encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, usize::from(*slot));
+                    encoder.setFragmentBuffer_offset_atIndex(Some(buffer), 0, usize::from(*slot));
+                }
                 if let Some((tex, samp)) = sampled {
                     encoder.setFragmentTexture_atIndex(Some(tex), 0);
                     encoder.setFragmentSamplerState_atIndex(Some(samp.raw()), 0);
                 }
-                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+                let vertex_count = geometry
+                    .map(|streams| streams.vertex_count)
+                    .unwrap_or(3);
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::Triangle,
+                    0,
+                    usize::try_from(vertex_count).unwrap_or(3),
+                );
             }
             encoder.endEncoding();
             complete_command(&command)?;
@@ -616,6 +748,97 @@ impl NativeCompute {
             Ok((output, gpu_time))
         })
     }
+}
+
+/// Validate the caller's explicit buffer sets before any GPU work.
+///
+/// An empty stream cannot satisfy a declared constant buffer and is rejected
+/// rather than bound as a zero-length allocation. Slot collisions are rejected
+/// because the vertex stage shares one buffer index space between vertex and
+/// constant buffers.
+fn validate_geometry_streams(
+    vertex: &[MetalBufferStream<'_>],
+    constants: &[MetalBufferStream<'_>],
+) -> Result<(), MetalError> {
+    let mut slots = Vec::new();
+    for stream in vertex.iter().chain(constants) {
+        if stream.slot > MAX_GEOMETRY_SLOT {
+            return Err(MetalError::new(
+                "geometry binding",
+                format!("buffer slot {} exceeds the supported range", stream.slot),
+            ));
+        }
+        if stream.bytes.is_empty() || stream.bytes.len() % 4 != 0 {
+            return Err(MetalError::new(
+                "geometry binding",
+                format!(
+                    "buffer slot {} holds {} bytes; expected a nonzero multiple of four",
+                    stream.slot,
+                    stream.bytes.len()
+                ),
+            ));
+        }
+        if slots.contains(&stream.slot) {
+            return Err(MetalError::new(
+                "geometry binding",
+                format!("buffer slot {} is bound twice", stream.slot),
+            ));
+        }
+        slots.push(stream.slot);
+    }
+    Ok(())
+}
+
+/// Validate an explicit-ABI draw against the pipeline reflection.
+///
+/// Every used vertex binding must be a buffer the caller bound in either the
+/// vertex or constant set. Every used fragment binding must be a constant
+/// buffer, or the single sampled texture/sampler pair when it was supplied.
+fn validate_geometry_render_bindings(
+    reflection: &MTLAutoreleasedRenderPipelineReflection,
+    vertex: &[MetalBufferStream<'_>],
+    constants: &[MetalBufferStream<'_>],
+    sampled: bool,
+) -> Result<(), MetalError> {
+    let bound = |bindings: &[MetalBufferStream<'_>], index| {
+        bindings.iter().any(|stream| usize::from(stream.slot) == index)
+    };
+    let vertex_bindings = reflection.vertexBindings();
+    for index in 0..vertex_bindings.count() {
+        let binding = vertex_bindings.objectAtIndex(index);
+        if !binding.isUsed() {
+            continue;
+        }
+        let slot = binding.index();
+        if binding.r#type() != MTLBindingType::Buffer
+            || !(bound(vertex, slot) || bound(constants, slot))
+        {
+            return Err(MetalError::new(
+                "validate render reflection",
+                format!("vertex buffer {slot} is not bound by the caller"),
+            ));
+        }
+    }
+    let fragment_bindings = reflection.fragmentBindings();
+    for index in 0..fragment_bindings.count() {
+        let binding = fragment_bindings.objectAtIndex(index);
+        if !binding.isUsed() {
+            continue;
+        }
+        let slot = binding.index();
+        let supported = match binding.r#type() {
+            MTLBindingType::Buffer => bound(constants, slot),
+            MTLBindingType::Texture | MTLBindingType::Sampler => sampled && slot == 0,
+            _ => false,
+        };
+        if !supported {
+            return Err(MetalError::new(
+                "validate render reflection",
+                format!("fragment binding {slot} is not bound by the caller"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validate the fixed binding contract of the bounded textured render

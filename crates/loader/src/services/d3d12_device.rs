@@ -180,6 +180,7 @@ const DXIL_PIPELINE: [u8; 16] = [
 ];
 pub(super) struct Object {
     clxxix_signature: Option<[u32; 3]>,
+    clxxxvi_page_pools: ClxxxviPagePools,
     clxxi_query_heap: Option<[u32; 3]>,
     pub(super) kind: Kind,
     pub(super) references: u32,
@@ -276,6 +277,7 @@ pub(super) fn allocate(
             cxxviii_placed_desc: None,
             clxxi_query_heap: None,
             clxxix_signature: None,
+            clxxxvi_page_pools: ClxxxviPagePools::default(),
             clxvi_backing: None,
             dxgi: None,
         },
@@ -1667,6 +1669,29 @@ fn new_resource(
     if a.rdx == 0 || a.r9 == 0 {
         return Ok(INVALID);
     }
+
+    if std::env::var_os("XENORA_CXCIV_GRAPHICS_CONTRACT").is_some() {
+        let mut heap = [0u8; 20];
+        let mut desc = [0u8; 56];
+
+        if m.read_bytes(a.rdx, &mut heap).is_ok()
+            && m.read_bytes(a.r9, &mut desc).is_ok()
+        {
+            eprintln!(
+                "[CXCIV-resource] heap={heap:02x?} desc={desc:02x?} heap_flags={:#x} initial={initial:#x} clear={clear:#x} dimension={} width={} height={} depth={} mips={} format={} layout={} flags={:#x}",
+                a.r8,
+                read32(&desc, 0),
+                read64(&desc, 16),
+                read32(&desc, 24),
+                read16(&desc, 28),
+                read16(&desc, 30),
+                read32(&desc, 32),
+                read32(&desc, 44),
+                read32(&desc, 48),
+            );
+        }
+    }
+
     if a.r8 as u32 != 0 || clear != 0 {
         return Ok(UNSUPPORTED);
     }
@@ -1677,7 +1702,7 @@ fn new_resource(
     m.read_bytes(a.r9, &mut raw)
         .map_err(ExitReason::MemoryFault)?;
     let heap_type = read32(&heap, 0);
-    if !matches!(heap_type, 1 | 2)
+    if !matches!(heap_type, 1 | 2 | 3)
         || read32(&heap, 4) != 0
         || read32(&heap, 8) != 0
         || read32(&heap, 12) > 1
@@ -1701,6 +1726,18 @@ fn new_resource(
     {
         return Ok(UNSUPPORTED);
     }
+    // READBACK heaps require a buffer in COPY_DEST state.
+    if heap_type == 3
+        && (read32(&raw, 0) != 1
+            || initial != 0x400
+            || flags != 0
+            || mips != 1
+            || width == 0
+            || width > 16 * 1024 * 1024)
+    {
+        return Ok(UNSUPPORTED);
+    }
+
     let (dimension, bytes, rgba8, tex_format) = match read32(&raw, 0) {
         1 if width > 0
             && height == 1
@@ -1779,7 +1816,7 @@ fn new_resource(
     {
         return Ok(OUT_OF_MEMORY);
     }
-    let backing = if heap_type == 2 {
+    let backing = if matches!(heap_type, 2 | 3) {
         let Ok(at) = m.map_heap_allocation(PROCESS_HEAP, bytes) else {
             return Ok(OUT_OF_MEMORY);
         };
@@ -3316,22 +3353,83 @@ fn rtv_method(
                     return Ok(());
                 }
 
-                let (resource, offset) = resolve_upload_buffer(&o, a.rcx, va, size as usize)
-                    .ok_or("CBV GPU address unresolved")?;
-
-                state
-                    .graphics
-                    .lock()
-                    .unwrap()
-                    .create_constant_buffer_view(
-                        resource,
-                        &ConstantBufferViewDesc {
-                            offset_bytes: offset as u64,
-                            size_bytes: size,
+                let console_128 = size == 128
+                    && std::env::var_os("XENORA_EXPERIMENTAL_CONSOLE_CBV128")
+                        .is_some_and(|value| value == "1");
+                let valid_shape = if console_128 {
+                    va.is_multiple_of(128)
+                } else {
+                    va.is_multiple_of(256) && size != 0
+                        && size.is_multiple_of(256) && size <= 65536
+                };
+                if !valid_shape {
+                    return Err("CBV address or size violates the 256-byte D3D12 contract");
+                }
+                let device = o.0.get(&a.rcx).ok_or("CBV device missing")?.handle;
+                let mapped = state.graphics.lock().unwrap()
+                    .translate_gpu_address(device, va, u64::from(size)).ok();
+                let (resource, offset, created) = if let Some(mapped) = mapped {
+                    if resolve_upload_buffer(&o, a.rcx, va, size as usize).is_none()
+                        && m.clxxvii_sparse_backing(va, u64::from(size)).is_none()
+                    {
+                        return Err("CBV mapped guest backing is no longer live");
+                    }
+                    (mapped.0, mapped.1, false)
+                } else if let Some(upload) = resolve_upload_buffer(&o, a.rcx, va, size as usize) {
+                    (upload.0, upload.1, false)
+                } else {
+                    // Register only a live, readable committed XMem span. The
+                    // resource borrows guest memory; read_resource validates
+                    // that backing again when a submitted draw consumes it.
+                    m.clxxvii_sparse_backing(va, u64::from(size))
+                        .ok_or("CBV GPU address is not a live mapped guest range")?;
+                    let mut graphics = state.graphics.lock().unwrap();
+                    let resource = graphics.create_committed_resource(
+                        device,
+                        ResourceDesc {
+                            dimension: ResourceDimension::Buffer,
+                            width: u64::from(size),
+                            height: 1,
+                            depth_or_array_size: 1,
+                            mip_levels: 1,
+                            format_rgba8: false,
                         },
-                        CpuDescriptorHandle(a.r8),
-                    )
-                    .map_err(|_| "CBV resource or range rejected")?;
+                        ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                        Some(va),
+                    ).map_err(|_| "CBV guest buffer registration failed")?;
+                    if let Err(_) = graphics.reserve_gpu_address(device, va, u64::from(size)) {
+                        let _ = graphics.destroy_resource(resource);
+                        return Err("CBV GPU address reservation conflicts");
+                    }
+                    if graphics.map_gpu_address(device, va, u64::from(size), resource, 0).is_err() {
+                        let _ = graphics.release_gpu_address(device, va);
+                        let _ = graphics.destroy_resource(resource);
+                        return Err("CBV guest buffer mapping failed");
+                    }
+                    (resource, 0, true)
+                };
+
+                let mut graphics = state.graphics.lock().unwrap();
+                let desc = ConstantBufferViewDesc {
+                    offset_bytes: offset as u64,
+                    size_bytes: size,
+                };
+                let result = if console_128 {
+                    graphics.create_console_constant_buffer_view_128(
+                        resource, &desc, CpuDescriptorHandle(a.r8))
+                } else {
+                    graphics.create_constant_buffer_view(
+                        resource,
+                        &desc, CpuDescriptorHandle(a.r8))
+                };
+                if result.is_err() {
+                    if created {
+                        let _ = graphics.unmap_gpu_address(device, va);
+                        let _ = graphics.release_gpu_address(device, va);
+                        let _ = graphics.destroy_resource(resource);
+                    }
+                    return Err("CBV resource or range rejected");
+                }
 
                 Ok(())
             })();
@@ -4261,7 +4359,23 @@ fn new_empty_root(
     } else {
         return Ok(UNSUPPORTED);
     };
-    if model.flags != 0 {
+
+    if std::env::var_os("XENORA_CXCIV_GRAPHICS_CONTRACT").is_some() {
+        eprintln!(
+            "[CXCIV-root] node={:#x} bytes={} model={model:?}",
+            a.rdx, a.r9
+        );
+    }
+
+    // CXCVII: admit the documented SM 6.6 direct heap-indexing flags the
+    // observed signature carries. The codec's structural validation already
+    // bounded the field to 0x0fff; this policy rejects the bits nothing
+    // public or observed names. Admission covers object creation only:
+    // direct heap indexing from executing shaders is unsupported.
+    if model.flags & !crate::graphics::ADMITTED_ROOT_SIGNATURE_FLAGS != 0 {
+        if std::env::var_os("XENORA_CXCIV_GRAPHICS_CONTRACT").is_some() {
+            eprintln!("[CXCIV-root-reject] flags={:#x}", model.flags);
+        }
         return Ok(UNSUPPORTED);
     }
     let mut o = objects.lock().unwrap();
@@ -4288,8 +4402,15 @@ fn new_empty_root(
         return Ok(0);
     }
     let mut g = state.graphics.lock().unwrap();
-    let Ok(h) = g.create_com_root_signature_model(dev_handle, model) else {
-        return Ok(UNSUPPORTED);
+
+    let h = match g.create_com_root_signature_model(dev_handle, model) {
+        Ok(h) => h,
+        Err(error) => {
+            if std::env::var_os("XENORA_CXCIV_GRAPHICS_CONTRACT").is_some() {
+                eprintln!("[CXCIV-root-reject] {error:?}");
+            }
+            return Ok(UNSUPPORTED);
+        }
     };
     match allocate(m, &mut o, Kind::RootSignature, h, Some(a.rcx), vt) {
         Ok(Some(ptr)) => {
@@ -4306,6 +4427,255 @@ fn new_empty_root(
     }
 }
 /// Name a shader container by its public magic where one is known.
+
+// CXCVIII: bounded DirectX container directory parser.
+// Format reference: LLVM DirectX/DXContainer documentation.
+// Structural validation only; not cryptographic validation.
+
+fn cxcviii_dxcontainer_parts(
+    bytes: &[u8],
+) -> Option<Vec<([u8; 4], usize, usize)>> {
+    fn word(bytes: &[u8], at: usize) -> Option<usize> {
+        let end = at.checked_add(4)?;
+        let raw: [u8; 4] =
+            bytes.get(at..end)?.try_into().ok()?;
+        Some(u32::from_le_bytes(raw) as usize)
+    }
+
+    if bytes.len() < 32
+        || bytes.len() > 1024 * 1024
+        || !bytes.starts_with(b"DXBC")
+    {
+        return None;
+    }
+
+    let total = word(bytes, 24)?;
+    let count = word(bytes, 28)?;
+
+    if total != bytes.len() || count == 0 || count > 128 {
+        return None;
+    }
+
+    let directory_end = 32usize.checked_add(count.checked_mul(4)?)?;
+
+    if directory_end > total {
+        return None;
+    }
+
+    let mut parts = Vec::with_capacity(count);
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(count);
+
+    for i in 0..count {
+        let offset = word(bytes, 32 + i * 4)?;
+
+        if offset < directory_end {
+            return None;
+        }
+
+        let payload = offset.checked_add(8)?;
+        let tag: [u8; 4] =
+            bytes.get(offset..offset + 4)?.try_into().ok()?;
+
+        let size = word(bytes, offset + 4)?;
+        let end = payload.checked_add(size)?;
+
+        if end > total
+            || spans.iter().any(|&(a, b)| offset < b && a < end)
+        {
+            return None;
+        }
+
+        spans.push((offset, end));
+        parts.push((tag, payload, size));
+    }
+
+    Some(parts)
+}
+
+#[cfg(test)]
+mod phoenix_cxcviii_tests {
+    use super::*;
+
+    fn fixture() -> Vec<u8> {
+        let mut b = vec![0u8; 48];
+        b[..4].copy_from_slice(b"DXBC");
+        b[20..24].copy_from_slice(&1u32.to_le_bytes());
+        b[24..28].copy_from_slice(&48u32.to_le_bytes());
+        b[28..32].copy_from_slice(&1u32.to_le_bytes());
+        b[32..36].copy_from_slice(&36u32.to_le_bytes());
+        b[36..40].copy_from_slice(b"SHDR");
+        b[40..44].copy_from_slice(&4u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn phoenix_cxcviii_valid_directory() {
+        assert_eq!(
+            cxcviii_dxcontainer_parts(&fixture()),
+            Some(vec![(*b"SHDR", 44, 4)])
+        );
+    }
+
+    #[test]
+    fn phoenix_cxcviii_truncated_payload() {
+        let mut b = fixture();
+        b[40..44].copy_from_slice(&100u32.to_le_bytes());
+        assert!(cxcviii_dxcontainer_parts(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcviii_invalid_directory() {
+        let mut b = fixture();
+        b[32..36].copy_from_slice(&16u32.to_le_bytes());
+        assert!(cxcviii_dxcontainer_parts(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcviii_overlapping_parts() {
+        let mut b = fixture();
+        b.resize(64, 0);
+        b[24..28].copy_from_slice(&64u32.to_le_bytes());
+        b[28..32].copy_from_slice(&2u32.to_le_bytes());
+        b[32..36].copy_from_slice(&40u32.to_le_bytes());
+        b[36..40].copy_from_slice(&40u32.to_le_bytes());
+        b[40..44].copy_from_slice(b"SHDR");
+        b[44..48].copy_from_slice(&4u32.to_le_bytes());
+        assert!(cxcviii_dxcontainer_parts(&b).is_none());
+    }
+}
+
+
+// CXCIX: public DXIL program envelope.
+// Validates bounds and stage, not LLVM instruction semantics.
+
+#[derive(Debug, PartialEq, Eq)]
+struct CxcixDxilProgram {
+    shader_kind: u16,
+    shader_model: u8,
+    dxil_version: u32,
+    bitcode_offset: usize,
+    bitcode_size: usize,
+}
+
+fn cxcix_parse_dxil_program(
+    bytes: &[u8],
+) -> Option<CxcixDxilProgram> {
+    fn word(b: &[u8], at: usize) -> Option<u32> {
+        let raw: [u8; 4] =
+            b.get(at..at.checked_add(4)?)?.try_into().ok()?;
+
+        Some(u32::from_le_bytes(raw))
+    }
+
+    if bytes.len() < 24 || bytes.len() > 1048576 {
+        return None;
+    }
+
+    let version = word(bytes, 0)?;
+    let program_size =
+        (word(bytes, 4)? as usize).checked_mul(4)?;
+
+    if program_size != bytes.len()
+        || bytes.get(8..12)? != b"DXIL"
+    {
+        return None;
+    }
+
+    let dxil_version = word(bytes, 12)?;
+
+    // Bitcode offset is relative to the BitcodeHeader at +8.
+    let relative_offset = word(bytes, 16)? as usize;
+    let bitcode_size = word(bytes, 20)? as usize;
+
+    if relative_offset < 16 || bitcode_size < 4 {
+        return None;
+    }
+
+    let start = 8usize.checked_add(relative_offset)?;
+    let end = start.checked_add(bitcode_size)?;
+
+    let bitcode = bytes.get(start..end)?;
+
+    if !bitcode.starts_with(b"BC\xc0\xde") {
+        return None;
+    }
+
+    Some(CxcixDxilProgram {
+        shader_kind: (version >> 16) as u16,
+        shader_model: (version & 0xff) as u8,
+        dxil_version,
+        bitcode_offset: start,
+        bitcode_size,
+    })
+}
+
+#[cfg(test)]
+mod phoenix_cxcix_tests {
+    use super::*;
+
+    // Authored program envelope, not an executable shader.
+    fn fixture() -> Vec<u8> {
+        let mut b = vec![0u8; 32];
+
+        for (at, value) in [
+            (0, 0x00010060u32),
+            (4, 8),
+            (12, 0x100),
+            (16, 16),
+            (20, 8),
+        ] {
+            b[at..at+4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        b[8..12].copy_from_slice(b"DXIL");
+        b[24..28].copy_from_slice(b"BC\xc0\xde");
+
+        b
+    }
+
+    #[test]
+    fn phoenix_cxcix_valid_envelope() {
+        let p = cxcix_parse_dxil_program(&fixture()).unwrap();
+
+        assert_eq!(p.shader_kind, 1);
+        assert_eq!(p.shader_model, 0x60);
+        assert_eq!(p.bitcode_offset, 24);
+        assert_eq!(p.bitcode_size, 8);
+    }
+
+    #[test]
+    fn phoenix_cxcix_invalid_offset() {
+        let mut b = fixture();
+        b[16..20].copy_from_slice(&0u32.to_le_bytes());
+
+        assert!(cxcix_parse_dxil_program(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcix_invalid_size() {
+        let mut b = fixture();
+        b[20..24].copy_from_slice(&100u32.to_le_bytes());
+
+        assert!(cxcix_parse_dxil_program(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcix_invalid_bitcode_magic() {
+        let mut b = fixture();
+        b[24] = 0;
+
+        assert!(cxcix_parse_dxil_program(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcix_truncated_program() {
+        let mut b = fixture();
+        b.truncate(28);
+
+        assert!(cxcix_parse_dxil_program(&b).is_none());
+    }
+}
+
 fn shader_container_kind(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"XR2S") {
         "XR2S"
@@ -5640,6 +6010,7 @@ pub(super) fn create_xbox_device_object(
             cxxviii_placed_desc: None,
             clxxi_query_heap: None,
             clxxix_signature: None,
+            clxxxvi_page_pools: ClxxxviPagePools::default(),
             clxvi_backing: None,
             dxgi: None,
         },
@@ -5651,6 +6022,316 @@ pub(super) fn create_xbox_device_object(
         return Err(ExitReason::MemoryFault(err));
     }
     Ok(0)
+}
+
+/// Slot 86: the console `CreatePipelineState` variant that takes a
+/// `{SIZE_T Size; const void *pPipelineStateSubobjectStream;}` descriptor.
+///
+/// The stream is parsed structurally, its VS and PS containers are ingested by
+/// the bounded console-shader frontend, and the fixed-function state plus input
+/// layout are validated before any graphics object is created. A pipeline
+/// handle is returned only after a native program was translated into an
+/// executable Metal pipeline. A container that carries no native program, or a
+/// state the bounded backend cannot execute, is rejected with a trace line that
+/// names the rejected input instead of allocating a dummy pipeline.
+fn slot86_create_pipeline_state(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    vt: &[u64],
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let trace = std::env::var_os("XENORA_SLOT86_TRACE").is_some();
+    if a.r9 != 0 {
+        m.check_write(a.r9, 8).map_err(ExitReason::MemoryFault)?;
+        m.write_u64(a.r9, 0).map_err(ExitReason::MemoryFault)?;
+    } else {
+        // The pipeline handle has nowhere to go; refuse before compiling.
+        if trace { eprintln!("[SLOT86] descriptor validation rejected: null output pointer"); }
+        return Ok(INVALID);
+    }
+    if read_iid(m, a.r8)? != Some(DXIL_PIPELINE) {
+        if trace { eprintln!("[SLOT86] IID rejection: requested interface is not the pipeline-state IID"); }
+        return Ok(NO_INTERFACE);
+    }
+    if a.rdx == 0 {
+        if trace { eprintln!("[SLOT86] descriptor validation rejected: null stream descriptor"); }
+        return Ok(INVALID);
+    }
+    let size = m.read_u64(a.rdx).map_err(ExitReason::MemoryFault)? as usize;
+    let stream_at = m
+        .read_u64(a.rdx.checked_add(8).ok_or(FAULT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if !(16..=crate::pipeline_stream::MAX_PIPELINE_STREAM_BYTES).contains(&size)
+        || !size.is_multiple_of(8)
+        || stream_at == 0
+        || !m.can_read(stream_at, size)
+    {
+        if trace {
+            eprintln!(
+                "[SLOT86] descriptor validation rejected: size={size} stream={stream_at:#x} (size, alignment, pointer or readability)"
+            );
+        }
+        return Ok(INVALID);
+    }
+    if a.r9 != 0 {
+        let out_end = a.r9.checked_add(8).ok_or(FAULT)?;
+        let stream_end = stream_at.checked_add(size as u64).ok_or(FAULT)?;
+        if a.r9 < stream_end && stream_at < out_end {
+            if trace {
+                eprintln!("[SLOT86] descriptor validation rejected: output pointer overlaps pipeline stream");
+            }
+            return Ok(INVALID);
+        }
+    }
+    let mut raw = vec![0u8; size];
+    m.read_bytes(stream_at, &mut raw)
+        .map_err(ExitReason::MemoryFault)?;
+    let parsed = match crate::pipeline_stream::PipelineStream::parse(&raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            if trace {
+                eprintln!("[SLOT86] pipeline stream rejected: {error}");
+            }
+            return Ok(INVALID);
+        }
+    };
+
+    let mut shaders = Vec::new();
+    for (slot, expected) in [
+        (
+            crate::pipeline_stream::ShaderStageSlot::Vertex,
+            crate::cci::ShaderStage::Vertex,
+        ),
+        (
+            crate::pipeline_stream::ShaderStageSlot::Pixel,
+            crate::cci::ShaderStage::Pixel,
+        ),
+    ] {
+        let Some(bytecode) = parsed.shader(slot) else {
+            if trace {
+                eprintln!("[SLOT86] pipeline stream has no {} shader", expected.name());
+            }
+            return Ok(INVALID);
+        };
+        if bytecode.pointer == 0 || !(16..=1024 * 1024).contains(&bytecode.length) {
+            if trace {
+                eprintln!(
+                    "[SLOT86] {} shader descriptor pointer={:#x} length={} is out of range",
+                    expected.name(),
+                    bytecode.pointer,
+                    bytecode.length
+                );
+            }
+            return Ok(INVALID);
+        }
+        let mut blob = vec![0u8; bytecode.length as usize];
+        m.read_bytes(bytecode.pointer, &mut blob)
+            .map_err(ExitReason::MemoryFault)?;
+        shaders.push((expected, blob));
+    }
+
+    let mut console = Vec::new();
+    for (expected, blob) in &shaders {
+        match crate::cci::ConsoleShader::parse(blob, *expected) {
+            Ok(parsed) => {
+                if trace {
+                    eprintln!(
+                        "[SLOT86] ingested {} container model={} tags={:?} native={}",
+                        expected.name(),
+                        parsed.shader_model,
+                        parsed.entry_tags,
+                        parsed.native.len()
+                    );
+                }
+                console.push(parsed);
+            }
+            Err(error) => {
+                if trace {
+                    eprintln!(
+                        "[SLOT86] {} container rejected ({} bytes): {error}",
+                        expected.name(),
+                        blob.len()
+                    );
+                    // Structure only: sizes, offsets, counts and printable
+                    // four-character tags. No program bytes.
+                    for line in crate::cci::structure_lines(blob) {
+                        eprintln!(
+                            "[SLOT86]   {} container structure: {line}",
+                            expected.name()
+                        );
+                    }
+                }
+                return Ok(UNSUPPORTED);
+            }
+        }
+    }
+    let (Some(vertex_code), Some(pixel_code)) = (
+        console[0].code(crate::cci::ShaderStage::Vertex),
+        console[1].code(crate::cci::ShaderStage::Pixel),
+    ) else {
+        if trace {
+            eprintln!(
+                "[SLOT86] container has no native RDNA2 program: vs_tags={:?} ps_tags={:?}",
+                console[0].entry_tags, console[1].entry_tags
+            );
+        }
+        return Ok(UNSUPPORTED);
+    };
+
+    let mut elements = Vec::new();
+    match parsed.input_layout() {
+        Ok(layout) => {
+            if layout.count > 0 {
+                let mut bytes = vec![0u8; layout.count as usize * 32];
+                m.read_bytes(layout.pointer, &mut bytes)
+                    .map_err(ExitReason::MemoryFault)?;
+                for element in bytes.chunks_exact(32) {
+                    let array: [u8; 32] = element.try_into().map_err(|_| FAULT)?;
+                    match crate::graphics_pipeline::InputElement::parse(&array) {
+                        Ok(element) => elements.push(element),
+                        Err(error) => {
+                            if trace {
+                                eprintln!("[SLOT86] input element rejected: {error}");
+                            }
+                            return Ok(INVALID);
+                        }
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            if trace {
+                eprintln!("[SLOT86] input layout rejected: {error}");
+            }
+            return Ok(INVALID);
+        }
+    }
+    let mut user_sgprs = None;
+    for shader in &console {
+        if let Some(metadata) = shader.metadata {
+            if metadata.architecture != 0x0000_1030 {
+                if trace {
+                    eprintln!(
+                        "[SLOT86] native program names architecture {:#x}, not gfx1030",
+                        metadata.architecture
+                    );
+                }
+                return Ok(UNSUPPORTED);
+            }
+            if user_sgprs.is_some_and(|count| count != metadata.user_sgpr_count) {
+                if trace {
+                    eprintln!("[SLOT86] stages disagree on the user SGPR count");
+                }
+                return Ok(INVALID);
+            }
+            user_sgprs = Some(metadata.user_sgpr_count);
+        }
+    }
+    let spec = match crate::graphics_pipeline::PipelineSpec::derive(
+        &parsed,
+        crate::cci::ShaderStage::Vertex,
+        user_sgprs.unwrap_or(0),
+        &elements,
+    ) {
+        Ok(spec) => spec,
+        Err(error) => {
+            if trace {
+                eprintln!("[SLOT86] pipeline state rejected: {error}");
+            }
+            return Ok(UNSUPPORTED);
+        }
+    };
+    match parsed.root_signature() {
+        None | Some(0) => {}
+        Some(pointer) => {
+            let owned = objects.lock().map_err(|_| FAULT)?.0.get(&pointer).is_some_and(
+                |object| {
+                    matches!(object.kind, Kind::RootSignature | Kind::EmptyRoot)
+                        && object.parent == Some(a.rcx)
+                },
+            );
+            if !owned {
+                if trace {
+                    eprintln!(
+                        "[SLOT86] root signature {pointer:#x} is not a live object of this device"
+                    );
+                }
+                return Ok(INVALID);
+            }
+        }
+    }
+
+    let mut o = objects.lock().map_err(|_| FAULT)?;
+    let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
+        if trace { eprintln!("[SLOT86] device validation rejected: invalid device object"); }
+        return Ok(INVALID);
+    };
+    if d.references == u32::MAX {
+        if trace { eprintln!("[SLOT86] pipeline ownership rejected: device reference count exhausted"); }
+        return Ok(OUT_OF_MEMORY);
+    }
+    let dev_handle = d.handle;
+    let pipeline_handle = {
+        let mut g = state.graphics.lock().map_err(|_| FAULT)?;
+        match g.create_rdna2_pipeline_from_native(
+            dev_handle,
+            vertex_code,
+            pixel_code,
+            &spec.abi,
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if trace {
+                    let phase = match &error {
+                        GraphicsError::BackendError(message) if message.starts_with("graphics ABI:") => "unsupported ABI",
+                        GraphicsError::BackendError(message) if message.starts_with("RDNA2 ABI compile:") => "shader compilation",
+                        GraphicsError::BackendError(_) => "native pipeline preparation or backend",
+                        GraphicsError::Unsupported(_) => "unsupported pipeline backend",
+                        _ => "pipeline creation",
+                    };
+                    eprintln!("[SLOT86] {phase} rejected: {error}");
+                }
+                return Ok(UNSUPPORTED);
+            }
+        }
+    };
+    if trace {
+        eprintln!(
+            "[SLOT86] created pipeline handle={} vs={} ps={} rt={} abi_vb={}",
+            pipeline_handle.to_u64(),
+            vertex_code.len(),
+            pixel_code.len(),
+            spec.render_targets.count,
+            spec.abi.vertex_buffers.len()
+        );
+    }
+    match allocate(
+        m,
+        &mut o,
+        Kind::Rdna2Pipeline,
+        pipeline_handle,
+        Some(a.rcx),
+        vt,
+    ) {
+        Ok(Some(pointer)) => {
+            m.write_u64(a.r9, pointer)
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        result => {
+            if trace { eprintln!("[SLOT86] pipeline object allocation rejected: {result:?}"); }
+            let _ = state
+                .graphics
+                .lock()
+                .map_err(|_| FAULT)?
+                .destroy_rdna2_pipeline(pipeline_handle);
+            match result {
+                Err(error) => Err(error),
+                _ => Ok(OUT_OF_MEMORY),
+            }
+        }
+    }
 }
 
 fn register_dxil_services(
@@ -6262,6 +6943,173 @@ pub(super) fn register_objects(
 
                         let iid = read_iid(memory, args.r9).ok();
 
+                        if std::env::var_os("XENORA_CXCVI_PIPELINE_TRACE")
+                            .is_some()
+                        {
+                            let size = memory.read_u64(args.rdx).ok();
+                            let stream = args.rdx.checked_add(8)
+                                .and_then(|p| memory.read_u64(p).ok());
+
+                            eprintln!(
+                                "[CXCVI] candidate size={size:#x?} stream={stream:#x?} iid={:02x?} out={:#x} writable={}",
+                                read_iid(memory, args.r8).ok(),
+                                args.r9,
+                                memory.check_write(args.r9, 8).is_ok(),
+                            );
+
+                            if let (Some(n), Some(ptr)) = (size, stream) {
+                                if n > 0 && n <= 4096 && ptr != 0 {
+                                    eprintln!(
+                                        "[CXCVI] stream readable={}",
+                                        memory.can_read(ptr, n as usize),
+                                    );
+
+
+                                    // CXCVII: inspect bounded shader headers.
+                                    if n == 688
+                                        && memory.read_u32(ptr).ok() == Some(0)
+                                        && memory.read_u32(ptr + 16).ok() == Some(1)
+                                        && memory.read_u32(ptr + 40).ok() == Some(2)
+                                    {
+                                        for (stage, po, so) in [
+                                            ("VS", 0x18u64, 0x20u64),
+                                            ("PS", 0x30u64, 0x38u64),
+                                        ] {
+                                            let address = memory.read_u64(ptr + po).ok();
+                                            let length = memory.read_u64(ptr + so).ok();
+
+                                            if let (Some(address), Some(length)) =
+                                                (address, length)
+                                            {
+                                                if (16..=1048576).contains(&length)
+                                                    && memory.can_read(address, length as usize)
+                                                {
+
+                                                    let mut blob =
+                                                        vec![0u8; length as usize];
+
+                                                    if memory.read_bytes(address, &mut blob).is_ok() {
+                                                        match cxcviii_dxcontainer_parts(&blob) {
+                                                            Some(parts) => {
+                                                                eprintln!(
+                                                                    "[CXCVIII] stage={stage} container_valid=true parts={}",
+                                                                    parts.len(),
+                                                                );
+
+                                                                for (tag, offset, size) in parts {
+
+    if tag == *b"DXIL" {
+
+    let payload = &blob[offset..offset + size];
+
+    let words: Vec<u32> = payload
+        .chunks_exact(4)
+        .take(8)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+
+    eprintln!(
+        "[CC-header] stage={stage} size={size} words={words:08x?}"
+    );
+
+    for (name, magic) in [
+        ("LLVM-bitcode", b"BC\xc0\xde"),
+        ("DXIL", b"DXIL"),
+        ("DXBC", b"DXBC"),
+    ] {
+        let offsets: Vec<usize> = payload
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == magic).then_some(i))
+            .collect();
+
+        eprintln!(
+            "[CC-magic] stage={stage} type={name} offsets={offsets:x?}"
+        );
+    }
+
+    if words.len() >= 6 {
+        eprintln!(
+            "[CC-validation] stage={stage} program_version={:#x} declared_bytes={} magic={:#x} dxil_version={:#x} relative_offset={} bitcode_size={}",
+            words[0],
+            u64::from(words[1]) * 4,
+            words[2],
+            words[3],
+            words[4],
+            words[5],
+        );
+    }
+
+        let program =
+            cxcix_parse_dxil_program(
+                &blob[offset..offset + size]
+            );
+
+        match program {
+            Some(program) => {
+                let expected_kind = if stage == "VS" { 1 } else { 0 };
+
+                eprintln!(
+                    "[CXCIX-DXIL] stage={stage} model={}.{} kind={} version={:#x} bitcode_bytes={} stage_match={}",
+                    program.shader_model >> 4,
+                    program.shader_model & 15,
+                    program.shader_kind,
+                    program.dxil_version,
+                    program.bitcode_size,
+                    program.shader_kind == expected_kind,
+                );
+            }
+            None => {
+                eprintln!(
+                    "[CXCIX-DXIL] stage={stage} standard_program=false size={size}"
+                );
+            }
+        }
+    }
+
+                                                                    eprintln!(
+                                                                        "[CXCVIII-part] stage={stage} tag={} offset={offset:#x} size={size}",
+                                                                        String::from_utf8_lossy(&tag),
+                                                                    );
+                                                                }
+                                                            }
+                                                            None => {
+                                                                eprintln!(
+                                                                    "[CXCVIII] stage={stage} container_valid=false"
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+
+                                                    let mut header = [0u8; 16];
+
+                                                    if memory.read_bytes(address, &mut header).is_ok() {
+                                                        eprintln!(
+                                                            "[CXCVII-shader] stage={stage} address={address:#x} bytes={length} format={} header={header:02x?}",
+                                                            shader_container_kind(&header),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    for offset in (0..n).step_by(8) {
+                                        if offset + 8 <= n {
+                                            let word = ptr.checked_add(offset)
+                                                .and_then(|p| memory.read_u64(p).ok());
+
+                                            eprintln!(
+                                                "[CXCVI-stream] offset={offset:#06x} word={word:#018x?}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+
+
                         eprintln!(
                             "[CLXXVIII] Unsupported this={:#x} caller={caller:#x?} rdx={:#x} r8={:#x} r9={:#x} iid={iid:02x?} arg5={:#x?}",
                             args.rcx,
@@ -6585,6 +7433,113 @@ pub(super) fn register_objects(
     xbox_device.resize(134, unsupported);
     xbox_device[70] = trampoline(registry, "CreateRawSrvX");
 
+    // Slot 86: console CreatePipelineState over a pipeline-stream descriptor.
+    let mut slot86_pipeline_vt = vec![unsupported; 9];
+    slot86_pipeline_vt[..3].copy_from_slice(&base);
+    slot86_pipeline_vt[6] = set_name;
+    slot86_pipeline_vt[7] = get_device;
+    let slot86_state = Arc::clone(&state);
+    let slot86_objects = Arc::clone(&objects);
+    registry.register_with_status(
+        PRIVATE,
+        "CreatePipelineStateX",
+        ServiceStatus::Partial,
+        move |a, _, m| {
+            slot86_create_pipeline_state(&slot86_state, &slot86_objects, &slot86_pipeline_vt, a, m)
+        },
+    );
+    xbox_device[86] = trampoline(registry, "CreatePipelineStateX");
+
+    // CLXXXVI: console RegisterPagePool.
+    let clxxxvi_objects = Arc::clone(&objects);
+
+    registry.register_with_status(
+        PRIVATE,
+        "RegisterPagePool",
+        ServiceStatus::Partial,
+        move |a, _, m| {
+            if !std::env::var_os(
+                "XENORA_CLXXXVI_PAGE_POOL"
+            ).is_some_and(|v| v == "1") {
+                return Err(FAULT);
+            }
+
+            let mut o = clxxxvi_objects
+                .lock()
+                .map_err(|_| FAULT)?;
+
+            let Some(device) = o.0.get(&a.rcx) else {
+                return Ok(INVALID);
+            };
+
+            if device.kind != Kind::Device {
+                return Ok(INVALID);
+            }
+
+            let out_end = match a.r9.checked_add(8) {
+                Some(end) => end,
+                None => return Ok(INVALID),
+            };
+
+            // Protect all live COM object storage.
+            for &ptr in o.0.keys() {
+                let size = m.heap_allocation_size(
+                    PROCESS_HEAP,
+                    ptr,
+                ).ok_or(FAULT)?;
+
+                let end = ptr.checked_add(
+                    size as u64
+                ).ok_or(FAULT)?;
+
+                if a.r9 < end && ptr < out_end {
+                    return Ok(INVALID);
+                }
+            }
+
+            let dev = o.0.get_mut(&a.rcx)
+                .ok_or(FAULT)?;
+
+            match dev.clxxxvi_page_pools
+                .clxxxvi_register_page_pool(
+                    m,
+                    a.rdx,
+                    a.r8 as u32,
+                    a.r9,
+                )
+            {
+                Ok(handle) => {
+                    eprintln!(
+                        "[CLXXXVI] RegisterPagePool device={:#x} base={:#x} pages={} bytes={} handle={handle:#x} out={:#x} execution=unsupported",
+                        a.rcx,
+                        a.rdx,
+                        a.r8 as u32,
+                        u64::from(a.r8 as u32) * 65536,
+                        a.r9,
+                    );
+
+                    Ok(0)
+                }
+
+                Err(hr) => {
+                    eprintln!(
+                        "[CLXXXVI] RegisterPagePool rejected base={:#x} pages={} out={:#x} hr={hr:#x}",
+                        a.rdx,
+                        a.r8 as u32,
+                        a.r9,
+                    );
+
+                    Ok(hr)
+                }
+            }
+        },
+    );
+
+    xbox_device[74] =
+        trampoline(registry, "RegisterPagePool");
+
+
+
     // CLXXXII: console sampler ABI diagnostics.
     let clxxxii_state = Arc::clone(&state);
     let clxxxii_objects = Arc::clone(&objects);
@@ -6727,8 +7682,19 @@ pub(super) fn register_objects(
                     }
 
                     Err(error) => {
+                        let reason = clxxxii_state
+                            .graphics
+                            .lock()
+                            .unwrap()
+                            .clxxxiii_console_sampler_rejection(
+                                &descriptor,
+                                a.r9,
+                                arg5,
+                                CpuDescriptorHandle(a.r8),
+                            );
+
                         eprintln!(
-                            "[CLXXXIII] sampler rejected error={error:?} words={descriptor:08x?}"
+                            "[CLXXXIII] sampler rejected error={error:?} reason={reason:?} words={descriptor:08x?}"
                         );
 
                         return Err(FAULT);
@@ -9959,6 +10925,213 @@ mod phoenix_iv_tests {
         (objects, state, registry, memory)
     }
 
+
+    #[test]
+    fn phoenix_cxcv_root_srv_creation() {
+        use crate::root_signature_codec::{
+            Binding, Parameter, RootSignature,
+        };
+
+        let (_, _, r, mut m) = setup_with_state();
+
+        assert_eq!(
+            call(&r, DLL, "D3D12CreateDevice", &mut m,
+                [0, 0xb000, 0x10000, 0x10100]),
+            0
+        );
+
+        let device = m.read_u64(0x10100).unwrap();
+
+        let root = RootSignature {
+            version: 2,
+            flags: 0,
+            parameters: vec![Parameter {
+                visibility: 0,
+                binding: Binding::Descriptor {
+                    kind: 3,
+                    register: 0,
+                    space: 3,
+                    flags: 0,
+                },
+            }],
+        };
+
+        let blob =
+            super::super::d3d_root_blob::container(&root).unwrap();
+
+        m.write_bytes(0x10300, &blob).unwrap();
+        m.write_bytes(0x10400, &EMPTY_ROOT).unwrap();
+        m.write_u64(0x8028, 0x10400).unwrap();
+        m.write_u64(0x8030, 0x10108).unwrap();
+
+        assert_eq!(
+            call(&r, PRIVATE, "CreateEmptyRootSignature", &mut m,
+                [device, 1, 0x10300, blob.len() as u64]),
+            0
+        );
+
+        let object = m.read_u64(0x10108).unwrap();
+        assert_ne!(object, 0);
+
+        assert_eq!(
+            call(&r, PRIVATE, "Release", &mut m,
+                [object, 0, 0, 0]),
+            0
+        );
+    }
+
+    #[test]
+    fn phoenix_cxcvii_mixed_root_signature_creation() {
+        use crate::root_signature_codec::{
+            Binding, Parameter, RootSignature,
+        };
+
+        let (_, _, r, mut m) = setup_with_state();
+
+        assert_eq!(
+            call(&r, DLL, "D3D12CreateDevice", &mut m,
+                [0, 0xb000, 0x10000, 0x10100]),
+            0
+        );
+        let device = m.read_u64(0x10100).unwrap();
+
+        // The mixed signature the runtime observed: a root SRV descriptor
+        // at t0 space 3, two root constants at b500 space 0, and both
+        // documented SM 6.6 direct heap-indexing flags enabled.
+        let root = RootSignature {
+            version: 2,
+            flags: crate::graphics::ADMITTED_ROOT_SIGNATURE_FLAGS,
+            parameters: vec![
+                Parameter {
+                    visibility: 0,
+                    binding: Binding::Descriptor {
+                        kind: 3,
+                        register: 0,
+                        space: 3,
+                        flags: 0,
+                    },
+                },
+                Parameter {
+                    visibility: 0,
+                    binding: Binding::Constants {
+                        register: 500,
+                        space: 0,
+                        count: 2,
+                    },
+                },
+            ],
+        };
+
+        let blob = super::super::d3d_root_blob::container(&root).unwrap();
+        m.write_bytes(0x10300, &blob).unwrap();
+        m.write_bytes(0x10400, &EMPTY_ROOT).unwrap();
+        m.write_u64(0x8028, 0x10400).unwrap();
+        m.write_u64(0x8030, 0x10108).unwrap();
+
+        assert_eq!(
+            call(&r, PRIVATE, "CreateEmptyRootSignature", &mut m,
+                [device, 1, 0x10300, blob.len() as u64]),
+            0
+        );
+        let object = m.read_u64(0x10108).unwrap();
+        assert_ne!(object, 0);
+        assert_eq!(
+            call(&r, PRIVATE, "Release", &mut m,
+                [object, 0, 0, 0]),
+            0
+        );
+
+        // A documented flag bit without a runtime observation stays
+        // rejected instead of being silently accepted.
+        let mut denied = root;
+        denied.flags = crate::graphics::D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        let blob = super::super::d3d_root_blob::container(&denied).unwrap();
+        m.write_bytes(0x10300, &blob).unwrap();
+        m.write_u64(0x8030, 0x10108).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateEmptyRootSignature", &mut m,
+                [device, 1, 0x10300, blob.len() as u64]),
+            UNSUPPORTED
+        );
+    }
+
+    #[test]
+    fn phoenix_cxcv_readback_creation_mapping_release() {
+        let (objects, _, r, mut m) = setup_with_state();
+
+        assert_eq!(
+            call(&r, DLL, "D3D12CreateDevice", &mut m,
+                [0, 0xb000, 0x10000, 0x10100]),
+            0
+        );
+
+        let device = m.read_u64(0x10100).unwrap();
+
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 3).unwrap();
+        m.write_u32(0x1040c, 1).unwrap();
+        m.write_u32(0x10410, 1).unwrap();
+
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&1u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&19680u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&1u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[44..48].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+
+        m.write_u64(0x8030, 0).unwrap();
+        m.write_u64(0x8038, 0x100e0).unwrap();
+        m.write_u64(0x8040, 0x10108).unwrap();
+
+        // READBACK in COMMON state must fail.
+        m.write_u64(0x8028, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommittedResource", &mut m,
+                [device, 0x10400, 0, 0x10300]),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x10108).unwrap(), 0);
+
+        // READBACK in COPY_DEST state must succeed.
+        m.write_u64(0x8028, 0x400).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommittedResource", &mut m,
+                [device, 0x10400, 0, 0x10300]),
+            0
+        );
+
+        let object = m.read_u64(0x10108).unwrap();
+        assert_ne!(object, 0);
+
+        assert_eq!(
+            call(&r, PRIVATE, "ResourceMap", &mut m,
+                [object, 0, 0, 0x10110]),
+            0
+        );
+
+        let backing = m.read_u64(0x10110).unwrap();
+        assert_ne!(backing, 0);
+
+        let mut bytes = vec![0xff; 19680];
+        m.read_bytes(backing, &mut bytes).unwrap();
+        assert!(bytes.iter().all(|b| *b == 0));
+
+        call(&r, PRIVATE, "ResourceUnmap", &mut m,
+            [object, 0, 0, 0]);
+
+        assert_eq!(
+            call(&r, PRIVATE, "Release", &mut m,
+                [object, 0, 0, 0]),
+            0
+        );
+
+        assert!(!objects.lock().unwrap().0.contains_key(&object));
+        assert!(m.read_u8(backing).is_err());
+    }
+
     #[test]
     fn phoenix_batch1_queue_wait_signal_and_event_completion() {
         let (objects, state, r, mut m) = setup_with_state();
@@ -10287,6 +11460,91 @@ mod phoenix_iv_tests {
             &mut cpu,
             memory,
         )
+    }
+
+    #[test]
+    fn phoenix_cbv_registers_only_live_guest_backed_gpu_ranges() {
+        let (objects, state, registry, mut memory) = setup_with_state();
+        assert_eq!(call(&registry, DLL, "D3D12CreateDevice", &mut memory,
+            [0, 0xb000, 0x10000, 0x10100]), 0);
+        let device = memory.read_u64(0x10100).unwrap();
+        memory.write_u32(0x10300, 0).unwrap();
+        memory.write_u32(0x10304, 2).unwrap();
+        memory.write_u32(0x10308, 0).unwrap();
+        memory.write_u32(0x1030c, 0).unwrap();
+        assert_eq!(call_slot(&registry, &mut memory, device, 14,
+            &[0x10300, 0x100f0, 0x10120]).unwrap(), 0);
+        let heap = memory.read_u64(0x10120).unwrap();
+        call_slot(&registry, &mut memory, heap, 9, &[0x10400]).unwrap();
+        let destination = memory.read_u64(0x10400).unwrap();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        let allocation = memory.wave49_commit_gpu_va(2 * 1024 * 1024).unwrap();
+        let va = allocation + 0x100;
+        memory.write_u64(0x10420, va).unwrap();
+        memory.write_u32(0x10428, 256).unwrap();
+        memory.write_u32(0x1042c, 0).unwrap();
+        let args = Win64Args { rcx: device, rdx: 0x10420, r8: destination,
+            r9: 0, rsp: 0x8000 };
+        assert_eq!(rtv_method("CreateCbv", &state, &objects, &args, &mut memory).unwrap(), 0);
+        let device_handle = objects.lock().unwrap().0[&device].handle;
+        let (resource, offset) = state.graphics.lock().unwrap()
+            .translate_gpu_address(device_handle, va, 256).unwrap();
+        assert_eq!(offset, 0);
+        assert!(state.graphics.lock().unwrap().resource_reference_count(resource) >= 1);
+        let repeat = Win64Args { r8: destination + 32, ..args };
+        assert_eq!(rtv_method("CreateCbv", &state, &objects, &repeat, &mut memory).unwrap(), 0);
+        assert_eq!(state.graphics.lock().unwrap()
+            .translate_gpu_address(device_handle, va, 256).unwrap().0, resource);
+        memory.write_u64(0x10420, va + 128).unwrap();
+        assert!(rtv_method("CreateCbv", &state, &objects, &args, &mut memory).is_err());
+        memory.write_u64(0x10420, allocation + 2 * 1024 * 1024).unwrap();
+        assert!(rtv_method("CreateCbv", &state, &objects, &args, &mut memory).is_err());
+        assert!(memory.wave49_release_gpu_va(allocation));
+        memory.write_u64(0x10420, va).unwrap();
+        assert!(rtv_method("CreateCbv", &state, &objects, &args, &mut memory).is_err());
+    }
+
+    #[test]
+    fn phoenix_experimental_console_cbv_keeps_128_byte_range() {
+        let (objects, state, registry, mut memory) = setup_with_state();
+        assert_eq!(call(&registry, DLL, "D3D12CreateDevice", &mut memory,
+            [0, 0xb000, 0x10000, 0x10100]), 0);
+        let device = memory.read_u64(0x10100).unwrap();
+        memory.write_u32(0x10300, 0).unwrap();
+        memory.write_u32(0x10304, 2).unwrap();
+        memory.write_u32(0x10308, 0).unwrap();
+        memory.write_u32(0x1030c, 0).unwrap();
+        assert_eq!(call_slot(&registry, &mut memory, device, 14,
+            &[0x10300, 0x100f0, 0x10120]).unwrap(), 0);
+        let heap = memory.read_u64(0x10120).unwrap();
+        call_slot(&registry, &mut memory, heap, 9, &[0x10400]).unwrap();
+        let destination = memory.read_u64(0x10400).unwrap();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        let allocation = memory.wave49_commit_gpu_va(2 * 1024 * 1024).unwrap();
+        let va = allocation + 0x100;
+        memory.write_u64(0x10420, va).unwrap();
+        memory.write_u32(0x10428, 128).unwrap();
+        memory.write_u32(0x1042c, 0).unwrap();
+        let args = Win64Args { rcx: device, rdx: 0x10420, r8: destination,
+            r9: 0, rsp: 0x8000 };
+        assert!(rtv_method("CreateCbv", &state, &objects, &args, &mut memory).is_err());
+        unsafe { std::env::set_var("XENORA_EXPERIMENTAL_CONSOLE_CBV128", "1"); }
+        let result = rtv_method("CreateCbv", &state, &objects, &args, &mut memory);
+        assert_eq!(result.unwrap(), 0);
+        let device_handle = objects.lock().unwrap().0[&device].handle;
+        let (resource, offset) = state.graphics.lock().unwrap()
+            .translate_gpu_address(device_handle, va, 128).unwrap();
+        assert_eq!(offset, 0);
+        assert!(state.graphics.lock().unwrap().resource_reference_count(resource) >= 2);
+        let other_device = state.graphics.lock().unwrap().create_device().unwrap();
+        assert!(state.graphics.lock().unwrap()
+            .translate_gpu_address(other_device, va, 128).is_err());
+        memory.write_u64(0x10420, allocation + 2 * 1024 * 1024).unwrap();
+        assert!(rtv_method("CreateCbv", &state, &objects, &args, &mut memory).is_err());
+        memory.write_u64(0x10420, va).unwrap();
+        assert!(memory.wave49_release_gpu_va(allocation));
+        assert!(rtv_method("CreateCbv", &state, &objects, &args, &mut memory).is_err());
+        unsafe { std::env::remove_var("XENORA_EXPERIMENTAL_CONSOLE_CBV128"); }
     }
 
     #[test]
@@ -11810,5 +13068,537 @@ mod phoenix_clxxxi_tests {
                 Ok(())
             );
         }
+    }
+}
+
+
+#[derive(Default)]
+struct ClxxxviPagePools {
+    next_handle: u64,
+    pools: BTreeMap<u64, (u64, u64)>,
+}
+
+impl ClxxxviPagePools {
+    fn clxxxvi_register_page_pool(
+        &mut self,
+        memory: &mut GuestMemory,
+        base: u64,
+        pages: u32,
+        out: u64,
+    ) -> Result<u64, u64> {
+        const PAGE: u64 = 65536;
+        const MAX_POOLS: usize = 128;
+
+        if base == 0
+            || base % PAGE != 0
+            || pages == 0
+            || pages > 262144
+            || out == 0
+            || out % 8 != 0
+        {
+            return Err(INVALID);
+        }
+
+        let size = u64::from(pages)
+            .checked_mul(PAGE)
+            .ok_or(INVALID)?;
+
+        let end = base.checked_add(size)
+            .ok_or(INVALID)?;
+
+        let out_end = out.checked_add(8)
+            .ok_or(INVALID)?;
+
+        // Never overwrite pool backing with its output handle.
+        if out < end && base < out_end {
+            return Err(INVALID);
+        }
+
+        // Require actual mapped physical backing.
+        // Ordinary heap allocations are insufficient.
+        if !memory.cxxviii_is_physical_span(
+            base,
+            size,
+        ) {
+            return Err(INVALID);
+        }
+
+        if memory.check_write(out, 8).is_err() {
+            return Err(INVALID);
+        }
+
+        // Duplicate and overlapping pool registration
+        // semantics remain unsupported.
+        if self.pools.values().any(
+            |&(lo, hi)| base < hi && lo < end
+        ) {
+            return Err(INVALID);
+        }
+
+        if self.pools.len() >= MAX_POOLS {
+            return Err(OUT_OF_MEMORY);
+        }
+
+        let handle = self.next_handle
+            .checked_add(1)
+            .ok_or(OUT_OF_MEMORY)?;
+
+        // Publish only after all validation succeeds.
+        memory.write_u64(out, handle)
+            .map_err(|_| INVALID)?;
+
+        self.pools.insert(handle, (base, end));
+        self.next_handle = handle;
+
+        Ok(handle)
+    }
+}
+
+#[cfg(test)]
+mod phoenix_clxxxvi_tests {
+    use super::*;
+
+    fn setup() -> (GuestMemory, u64) {
+        let mut m = GuestMemory::new();
+
+        m.wave48_configure_gpu_va(4).unwrap();
+
+        m.map_region(
+            0x100000,
+            4096,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        ).unwrap();
+
+        m.write_u64(0x100000, 2).unwrap();
+
+        assert_eq!(
+            m.cxiv_allocate_pages(
+                0x280,
+                0x100000,
+                0x100008,
+            ),
+            Ok(2)
+        );
+
+        let base = m.cxxvi_reserve_placeholder(
+            131072
+        ).unwrap();
+
+        m.cxxvi_replace_placeholder(
+            base,
+            131072,
+            0x2004,
+        ).unwrap();
+
+        m.cxxvii_map_physical_pages(
+            base,
+            2,
+            0x100008,
+        ).unwrap();
+
+        (m, base)
+    }
+
+    #[test]
+    fn phoenix_clxxxvi_register() {
+        let (mut m, base) = setup();
+        let mut pools = ClxxxviPagePools::default();
+
+        let handle = pools.clxxxvi_register_page_pool(
+            &mut m,
+            base,
+            2,
+            0x100100,
+        ).unwrap();
+
+        assert_ne!(handle, 0);
+
+        assert_eq!(
+            m.read_u64(0x100100),
+            Ok(handle)
+        );
+
+        assert_eq!(
+            pools.pools.get(&handle),
+            Some(&(base, base + 131072))
+        );
+    }
+
+    #[test]
+    fn phoenix_clxxxvi_invalid_requests() {
+        let (mut m, base) = setup();
+        let mut pools = ClxxxviPagePools::default();
+
+        m.write_u64(
+            0x100100,
+            0xfeedface,
+        ).unwrap();
+
+        for (address, pages, out) in [
+            (0, 2, 0x100100),
+            (base + 1, 2, 0x100100),
+            (base, 0, 0x100100),
+            (base, 3, 0x100100),
+            (base, 2, 0),
+            (base, 2, 0x100101),
+            (base, 2, base),
+            (0x100000, 1, 0x100100),
+        ] {
+            assert!(
+                pools.clxxxvi_register_page_pool(
+                    &mut m,
+                    address,
+                    pages,
+                    out,
+                ).is_err()
+            );
+        }
+
+        assert!(pools.pools.is_empty());
+        assert_eq!(pools.next_handle, 0);
+
+        assert_eq!(
+            m.read_u64(0x100100),
+            Ok(0xfeedface)
+        );
+    }
+
+    #[test]
+    fn phoenix_clxxxvi_unique_handles() {
+        let (mut m, base) = setup();
+        let mut pools = ClxxxviPagePools::default();
+
+        let first = pools.clxxxvi_register_page_pool(
+            &mut m,
+            base,
+            1,
+            0x100100,
+        ).unwrap();
+
+        let second = pools.clxxxvi_register_page_pool(
+            &mut m,
+            base + 65536,
+            1,
+            0x100108,
+        ).unwrap();
+
+        assert_ne!(first, second);
+
+        assert!(
+            pools.clxxxvi_register_page_pool(
+                &mut m,
+                base,
+                2,
+                0x100110,
+            ).is_err()
+        );
+
+        assert_eq!(pools.pools.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod phoenix_slot86_tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::graphics::CompiledRdna2Pipeline;
+    use crate::memory::MemoryPermissions;
+    use xenora_shader::{Architecture, CompileError, GraphicsAbi};
+
+    const VERTEX_CODE: &[u8] = include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin");
+    const PIXEL_CODE: &[u8] = include_bytes!("../../../../fixtures/rdna2/x9-varying-ps.bin");
+
+    fn call(
+        registry: &ImportRegistry,
+        module: &str,
+        name: &str,
+        memory: &mut GuestMemory,
+        args: [u64; 4],
+    ) -> u64 {
+        let binding = registry.binding(module, name).unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        (binding.handler)(
+            &Win64Args {
+                rcx: args[0],
+                rdx: args[1],
+                r8: args[2],
+                r9: args[3],
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            memory,
+        )
+        .unwrap()
+    }
+
+    /// Two `D3D12_INPUT_ELEMENT_DESC` records: position then colour, both
+    /// `R32G32B32A32_FLOAT` in vertex buffer 0.
+    fn input_elements() -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (index, offset) in [(0usize, 0u32), (1, 16)] {
+            let at = index * 32;
+            out[at + 12..at + 16].copy_from_slice(&2u32.to_le_bytes());
+            out[at + 16..at + 20].copy_from_slice(&0u32.to_le_bytes());
+            out[at + 20..at + 24].copy_from_slice(&offset.to_le_bytes());
+        }
+        out
+    }
+
+    /// Offsets of the shader records in the authored stream.
+    ///
+    /// Record 0 is the root signature: the type word is at 0 and its
+    /// eight-byte payload at 8. Record 1 is the vertex stage: type at 16 and
+    /// payload at 24. Record 2 is the pixel stage: type at 40 and payload at
+    /// 48.
+    const PIXEL_SHADER_TYPE: usize = 40;
+
+    fn pipeline_stream(
+        vertex: (u64, u64),
+        pixel: (u64, u64),
+        input_pointer: u64,
+        input_count: u32,
+    ) -> Vec<u8> {
+        crate::pipeline_stream::PipelineStreamBuilder::new()
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::RootSignature,
+                &crate::pipeline_stream::root_signature_payload(0),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::VertexShader,
+                &crate::pipeline_stream::shader_payload(vertex.0, vertex.1),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::PixelShader,
+                &crate::pipeline_stream::shader_payload(pixel.0, pixel.1),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::Blend,
+                &crate::pipeline_stream::blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::SampleMask,
+                &u32::MAX.to_le_bytes(),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::Rasterizer,
+                &crate::pipeline_stream::rasterizer_payload(3, 1, true),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::SampleDesc,
+                &crate::pipeline_stream::sample_desc_payload(1, 0),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::InputLayout,
+                &crate::pipeline_stream::input_layout_payload(input_pointer, input_count),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::PrimitiveTopology,
+                &3u32.to_le_bytes(),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::RenderTargetFormats,
+                &crate::pipeline_stream::render_target_formats_payload(&[28]),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::DepthStencilFormat,
+                &0u32.to_le_bytes(),
+            )
+            .build()
+    }
+
+    fn write_blob(memory: &mut GuestMemory, at: u64, bytes: &[u8]) -> u64 {
+        memory.write_bytes(at, bytes).unwrap();
+        at + bytes.len() as u64
+    }
+
+    fn install_backend(state: &ServicesState) {
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                |vs, ps, abi: &GraphicsAbi| {
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
+    }
+
+    #[test]
+    fn slot86_creates_only_executable_pipelines() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        for base in [0x8000u64, 0x10000, 0x20000] {
+            m.map_region(base, 0x2000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        m.write_bytes(0x10000, &DEVICE).unwrap();
+        m.write_bytes(0x10020, &QUEUE).unwrap();
+        assert_eq!(
+            call(&mut registry, DLL, "D3D12CreateDevice", &mut m, [0, 0xb000, 0x10000, 0x10100]),
+            0
+        );
+        let device = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        m.write_bytes(0x20400, &input_elements()).unwrap();
+
+        // A vertex and a pixel container that carry a native RDNA2 program.
+        let vs = crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps = crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        write_blob(&mut m, 0x20000, &vs);
+        write_blob(&mut m, ps_at, &ps);
+        let containers = ((0x20000, vs.len() as u64), (ps_at, ps.len() as u64));
+
+        // Case 1: no explicit-ABI compiler. The containers are valid but the
+        // runtime cannot build an executable pipeline, so nothing is created.
+        let stream = pipeline_stream(containers.0, containers.1, 0x20400, 2);
+        m.write_bytes(0x21000, &stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        m.write_u64(0x20808, 0x21000).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        let before = objects.lock().unwrap().0.len();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+
+        // Case 2: containers without a native program. The DXIL directory is
+        // structurally valid but carries only metadata, so no pipeline exists.
+        let metadata = |stage| {
+            let xdat = crate::cci::build_xdat(&[(
+                crate::cci::FSSM_MAGIC,
+                crate::cci::build_fssm(stage, 0, 0),
+            )]);
+            crate::cci::ContainerBuilder::new()
+                .part(*b"DXIL", crate::cci::build_dxil_part(stage, 6, &xdat))
+                .build()
+        };
+        let vs_metadata = metadata(crate::cci::ShaderStage::Vertex);
+        let ps_metadata = metadata(crate::cci::ShaderStage::Pixel);
+        let vs_at = 0x21800;
+        let ps_metadata_at = vs_at + vs_metadata.len() as u64;
+        m.write_bytes(vs_at, &vs_metadata).unwrap();
+        m.write_bytes(ps_metadata_at, &ps_metadata).unwrap();
+        let stream = pipeline_stream(
+            (vs_at, vs_metadata.len() as u64),
+            (ps_metadata_at, ps_metadata.len() as u64),
+            0x20400,
+            2,
+        );
+        m.write_bytes(0x21000, &stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+
+        // Case 3: a stream that repeats a subobject is rejected before any
+        // shader is read.
+        let mut duplicate = pipeline_stream(containers.0, containers.1, 0x20400, 2);
+        duplicate[PIXEL_SHADER_TYPE] = 1;
+        m.write_bytes(0x21000, &duplicate).unwrap();
+        m.write_u64(0x20800, duplicate.len() as u64).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            INVALID
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+
+        // Case 4: a wrong IID is not an interface.
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x100c0, 0x20920]
+            ),
+            NO_INTERFACE
+        );
+
+        // Case 5: a null pipeline-state output cannot receive the handle, so
+        // creation is refused before the shaders are read.
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0]
+            ),
+            INVALID
+        );
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+
+        // Case 6: with the real translator attached the same stream creates an
+        // executable pipeline and a COM object that refers to it.
+        install_backend(&state);
+        let stream = pipeline_stream(containers.0, containers.1, 0x20400, 2);
+        m.write_bytes(0x21000, &stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            0
+        );
+        let pointer = m.read_u64(0x20920).unwrap();
+        assert_ne!(pointer, 0);
+        let (kind, handle) = {
+            let objects = objects.lock().unwrap();
+            let object = objects.0.get(&pointer).expect("the pipeline object");
+            (object.kind, object.handle)
+        };
+        assert_eq!(kind, Kind::Rdna2Pipeline);
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .destroy_rdna2_pipeline(handle)
+            .expect("the pipeline was executable");
     }
 }

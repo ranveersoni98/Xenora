@@ -639,12 +639,12 @@ fn graphics_msl_profile(vertex: &Shader, pixel: &Shader, bound: bool) -> Result<
             "struct DxbcVertex {{ float4 position [[position]]; float4 varying [[{interpolation}]]; }};\n"
         ),
     );
-    source.push_str("vertex DxbcVertex dxbc_vertex(uint id [[vertex_id]], device const float4* positions [[buffer(0)]], device const float4* auxiliary [[buffer(1)]]");
+    source.push_str("vertex DxbcVertex dxbc_vertex(uint id [[vertex_id]], uint instance [[instance_id]], device const float4* positions [[buffer(0)]], device const float4* auxiliary [[buffer(1)]]");
     if bound {
         source.push_str(", device const uint* cb [[buffer(2)]]");
     }
     source.push_str(
-        ") {\n  uint4 v[2] = { as_type<uint4>(positions[id]), as_type<uint4>(auxiliary[id]) };\n",
+        ") {\n  uint4 v[3] = { as_type<uint4>(positions[id]), as_type<uint4>(auxiliary[id]), uint4(instance, 0u, 0u, 0u) };\n",
     );
     if !bound {
         source.push_str("  device const uint* cb = (device const uint*)auxiliary;\n");

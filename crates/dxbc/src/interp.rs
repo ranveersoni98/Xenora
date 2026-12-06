@@ -113,7 +113,7 @@ pub(crate) struct Layout {
     pub texture: bool,
     pub sampler: bool,
     pub perspective: bool,
-    inputs: [u8; 2],
+    inputs: [u8; 3],
     outputs: [u8; 2],
     thread_inputs: u64,
     pub jump: Vec<usize>,
@@ -159,7 +159,7 @@ fn validate_operand(
         0 if operand.indices.len() == 1 && register.is_some_and(|r| r < layout.temps) => {}
         1 if stage != ShaderStage::Compute
             && operand.indices.len() == 1
-            && register.is_some_and(|r| r < if stage == ShaderStage::Vertex { 2 } else { 1 }) => {}
+            && register.is_some_and(|r| r < if stage == ShaderStage::Vertex { 3 } else { 1 }) => {}
         2 if stage != ShaderStage::Compute
             && operand.indices.len() == 1
             && register.is_some_and(|r| r < if stage == ShaderStage::Vertex { 2 } else { 1 }) => {}
@@ -282,7 +282,7 @@ pub(crate) fn validate_with_profile(
         texture: false,
         sampler: false,
         perspective: true,
-        inputs: [0; 2],
+        inputs: [0; 3],
         outputs: [0; 2],
         thread_inputs: 0,
         jump: vec![0; shader.instructions.len()],
@@ -387,6 +387,14 @@ pub(crate) fn validate_with_profile(
                     layout.perspective = perspective;
                 }
                 95 if shader.stage == ShaderStage::Vertex => {
+                    declare_register(ins, &mut layout.inputs, 1)?
+                }
+                97 if shader.stage == ShaderStage::Vertex
+                    && operand.and_then(|op| literal_index(op, 0)) == Some(2)
+                    && ins.data.as_slice() == [8] =>
+                {
+                    // SV_InstanceID lives in v2 in this execution profile:
+                    // v0/v1 carry the vertex attributes.
                     declare_register(ins, &mut layout.inputs, 1)?
                 }
                 95 if shader.stage == ShaderStage::Compute => {
@@ -651,7 +659,7 @@ fn modified(value: u32, modifier: OperandModifier, integer: bool) -> u32 {
 #[derive(Debug)]
 struct Invocation {
     temps: Vec<Word4>,
-    input: [Word4; 2],
+    input: [Word4; 3],
     output: [Word4; 2],
     initialized_temps: Vec<u8>,
     initialized_output: [u8; 2],
@@ -665,7 +673,7 @@ struct Invocation {
 }
 
 impl Invocation {
-    fn new(layout: &Layout, tid: usize, input: [Word4; 2]) -> Self {
+    fn new(layout: &Layout, tid: usize, input: [Word4; 3]) -> Self {
         Self {
             temps: vec![[0; 4]; layout.temps],
             input,
@@ -1295,7 +1303,7 @@ fn execute_compute_dispatch(
     for base in (0..lane_count).step_by(layout.group) {
         let mut tgsm = Shared::new(layout.tgsm);
         let mut lanes: Vec<_> = (base..base + layout.group)
-            .map(|id| Invocation::new(layout, id, [[0; 4]; 2]))
+            .map(|id| Invocation::new(layout, id, [[0; 4]; 3]))
             .collect();
         loop {
             let mut stopped = None;
@@ -1397,6 +1405,7 @@ pub fn render_triangle(
             [
                 vertices[i].map(f32::to_bits),
                 auxiliary[i].map(f32::to_bits),
+                [0; 4],
             ],
         );
         run_until_stop(
@@ -1473,7 +1482,7 @@ pub fn render_triangle(
                     .sum::<f32>()
                     .to_bits()
             });
-            let mut lane = Invocation::new(&ps, 0, [values, [0; 4]]);
+            let mut lane = Invocation::new(&ps, 0, [values, [0; 4], [0; 4]]);
             run_until_stop(
                 &mut lane,
                 pixel,

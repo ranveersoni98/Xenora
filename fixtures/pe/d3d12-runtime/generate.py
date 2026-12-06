@@ -16,29 +16,40 @@ HERE = Path(__file__).resolve().parent
 MASK = 0xffffffff
 
 OP = {
-    "mad": 50, "mov": 54, "ret": 62, "sample": 69,
+    "add": 0, "mad": 50, "mov": 54, "mul": 56, "ret": 62, "sample": 69,
+    "utof": 86,
     "dcl_resource": 88, "dcl_constant_buffer": 89, "dcl_sampler": 90,
-    "dcl_input": 95, "dcl_input_ps": 98, "dcl_temps": 104,
+    "dcl_input": 95, "dcl_input_siv": 97, "dcl_input_ps": 98, "dcl_temps": 104,
     "dcl_output": 101, "dcl_output_siv": 103, "dcl_global_flags": 106,
 }
-KIND = {"r": 0, "v": 1, "o": 2, "s": 6, "t": 7, "cb": 8}
+KIND = {"r": 0, "v": 1, "o": 2, "imm": 4, "s": 6, "t": 7, "cb": 8}
 
 
 def words(*values):
     return struct.pack("<" + "I" * len(values), *values)
 
 
-def operand(kind, *indexes, mask=None, swizzle="xyzw", none=False):
+def operand(kind, *indexes, mask=None, swizzle="xyzw", scalar=None, none=False):
     token = (KIND[kind] << 12) | (len(indexes) << 20)
     if not none:
         token |= 2  # four components
         if mask is not None:
             token |= sum(1 << (4 + "xyzw".index(c)) for c in mask)
+        elif scalar is not None:
+            token |= 8 | ("xyzw".index(scalar) << 4)
         else:
             token |= 4 | sum(
                 "xyzw".index(c) << (4 + 2 * i) for i, c in enumerate(swizzle)
             )
     return [token, *indexes]
+
+
+def f32(value):
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def imm_float(value):
+    return [1 | KIND["imm"] << 12, f32(value)]
 
 
 def inst(name, *operands, control=0):
@@ -248,6 +259,46 @@ def pixel_textured_dxbc():
     ])
 
 
+def vertex_instanced_program():
+    # Transform as in vertex_program, then shift x by half the instance
+    # number: the instance ID arrives in v2.x as an integer system value.
+    cb0, cb1 = operand("cb", 0, 0), operand("cb", 0, 1)
+    return [
+        inst("dcl_global_flags"),
+        inst("dcl_constant_buffer", operand("cb", 0, 2, mask="xyzw")),
+        inst("dcl_input", operand("v", 0, mask="xyzw")),
+        inst("dcl_input", operand("v", 1, mask="xyzw")),
+        inst("dcl_input_siv", operand("v", 2, mask="x"), [8]),
+        inst("dcl_output_siv", operand("o", 0, mask="xyzw"), [1]),
+        inst("dcl_output", operand("o", 1, mask="xyzw")),
+        inst("dcl_temps", [1]),
+        inst("mad", operand("o", 0, mask="xyzw"), operand("v", 0), cb1, cb0),
+        inst("utof", operand("r", 0, mask="x"), operand("v", 2, scalar="x")),
+        inst("mul", operand("r", 0, mask="x"), operand("r", 0, scalar="x"), imm_float(0.5)),
+        inst("add", operand("o", 0, mask="x"), operand("o", 0, scalar="x"), operand("r", 0, scalar="x")),
+        inst("mov", operand("o", 1, mask="xyzw"), operand("v", 1)),
+        inst("ret"),
+    ]
+
+
+def vertex_instanced_dxbc():
+    vs = vertex_instanced_program()
+    cb = [("Transform", 32, [("Scale", 0, 16, 1, 3, 4), ("Offset", 16, 16, 1, 3, 4)])]
+    resources = [("Transform", 0, 0, 0, 0, 0, 1, 0)]
+    position = ("POSITION", 0, 0, 3, 0, 15, 15)
+    color_in = ("COLOR", 0, 0, 3, 1, 15, 15)
+    instance = ("SV_InstanceID", 0, 8, 1, 2, 1, 1)
+    sv_position = ("SV_Position", 0, 1, 3, 0, 15, 0)
+    color_out = ("COLOR", 0, 0, 3, 1, 15, 0)
+    return container([
+        ("RDEF", reflection(0xfffe0500, cb, resources)),
+        ("ISGN", signature([position, color_in, instance])),
+        ("OSGN", signature([sv_position, color_out])),
+        ("SHEX", shader(1, vs)),
+        ("STAT", statistics(vs, 1)),
+    ])
+
+
 def textured_rts0_payload() -> bytes:
     # Version 1, three parameters: eight 32-bit constants at b0, a descriptor
     # table with one SRV range (t0) and a descriptor table with one sampler
@@ -345,6 +396,8 @@ def build() -> str:
         + c_array("pixel_textured_dxbc", pixel_textured_dxbc())
         + "\n"
         + c_array("textured_rts0_blob", textured_rts0_payload())
+        + "\n"
+        + c_array("vertex_instanced_dxbc", vertex_instanced_dxbc())
         + "\n"
     )
 

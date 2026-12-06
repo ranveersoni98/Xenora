@@ -369,6 +369,22 @@ pub fn render_bound(
     inputs: &RasterInputs<'_>,
     state: &RasterState,
 ) -> Result<RasterResult, DxbcError> {
+    render_bound_instanced(vertex, pixel, inputs, state, 1)
+}
+
+/// Rasterize `instances` copies of the vertex stream, feeding each vertex
+/// invocation its zero-based instance number in the v2 input register —
+/// the slot `dcl_input_siv` with the instance-ID system value declares.
+pub fn render_bound_instanced(
+    vertex: &Shader,
+    pixel: &Shader,
+    inputs: &RasterInputs<'_>,
+    state: &RasterState,
+    instances: u32,
+) -> Result<RasterResult, DxbcError> {
+    if instances == 0 {
+        return Err(DxbcError::new(0, "zero-instance draw"));
+    }
     if vertex.stage != ShaderStage::Vertex || pixel.stage != ShaderStage::Pixel {
         return Err(DxbcError::new(0, "expected vertex and pixel shader"));
     }
@@ -382,176 +398,183 @@ pub fn render_bound(
         ));
     }
     let mut steps = 0;
-    let mut transformed = Vec::with_capacity(inputs.vertices.len());
-    for (i, (position, auxiliary)) in inputs.vertices.iter().zip(inputs.auxiliary).enumerate() {
-        let mut lane = Invocation::new(
-            &vs,
-            i,
-            [position.map(f32::to_bits), auxiliary.map(f32::to_bits)],
-        );
-        run_until_stop(
-            &mut lane,
-            vertex,
-            &vs,
-            inputs.vertex_cbv,
-            &mut [],
-            &mut Shared::default(),
-            None,
-        )?;
-        steps += lane.steps;
-        if lane.initialized_output != [15; 2] {
-            return Err(DxbcError::new(0, "vertex output not fully initialized"));
-        }
-        let vertex = Vertex {
-            position: lane.output[0].map(|v| f64::from(f32::from_bits(v))),
-            varying: lane.output[1].map(|v| f64::from(f32::from_bits(v))),
-        };
-        if vertex
-            .position
-            .iter()
-            .chain(&vertex.varying)
-            .any(|v| !v.is_finite())
-            || vertex.position[3] <= 0.0
-        {
-            return Err(DxbcError::new(
-                0,
-                "raster vertices require finite positive w",
-            ));
-        }
-        transformed.push(vertex);
-    }
     let mut result = RasterResult {
         color: inputs.color.to_vec(),
         depth: inputs.depth.map(|d| d.words.to_vec()),
     };
     let [width, height] = inputs.extent;
     let rect = state.scissor.unwrap_or([0, 0, width as i32, height as i32]);
-    for triangle in transformed.as_chunks::<3>().0 {
-        let polygon = clip_triangle(*triangle, ps.perspective);
-        if polygon.len() < 3 {
-            continue;
+    for instance in 0..instances {
+        let mut transformed = Vec::with_capacity(inputs.vertices.len());
+        for (i, (position, auxiliary)) in inputs.vertices.iter().zip(inputs.auxiliary).enumerate() {
+            let mut lane = Invocation::new(
+                &vs,
+                i,
+                [
+                    position.map(f32::to_bits),
+                    auxiliary.map(f32::to_bits),
+                    [instance, 0, 0, 0],
+                ],
+            );
+            run_until_stop(
+                &mut lane,
+                vertex,
+                &vs,
+                inputs.vertex_cbv,
+                &mut [],
+                &mut Shared::default(),
+                None,
+            )?;
+            steps += lane.steps;
+            if lane.initialized_output != [15; 2] {
+                return Err(DxbcError::new(0, "vertex output not fully initialized"));
+            }
+            let vertex = Vertex {
+                position: lane.output[0].map(|v| f64::from(f32::from_bits(v))),
+                varying: lane.output[1].map(|v| f64::from(f32::from_bits(v))),
+            };
+            if vertex
+                .position
+                .iter()
+                .chain(&vertex.varying)
+                .any(|v| !v.is_finite())
+                || vertex.position[3] <= 0.0
+            {
+                return Err(DxbcError::new(
+                    0,
+                    "raster vertices require finite positive w",
+                ));
+            }
+            transformed.push(vertex);
         }
-        let screen: Vec<_> = polygon
-            .into_iter()
-            .map(|v| ScreenVertex::new(v, state.viewport))
-            .collect();
-        for i in 1..screen.len() - 1 {
-            let triangle = [screen[0], screen[i], screen[i + 1]];
-            let screen = triangle.map(|v| v.xy);
-            let area = edge(screen[0], screen[1], screen[2]);
-            if area == 0.0 {
+        for triangle in transformed.as_chunks::<3>().0 {
+            let polygon = clip_triangle(*triangle, ps.perspective);
+            if polygon.len() < 3 {
                 continue;
             }
-            // Screen y increases downwards, so negative signed area means visual counterclockwise.
-            let front = (area < 0.0) == state.front_counter_clockwise;
-            if matches!(
-                (state.cull, front),
-                (CullMode::Front, true) | (CullMode::Back, false)
-            ) {
-                continue;
-            }
-            let sign = area.signum();
-            let lower = |axis| {
-                screen
-                    .iter()
-                    .map(|p| p[axis])
-                    .fold(f64::INFINITY, f64::min)
-                    .floor() as i32
-            };
-            let upper = |axis| {
-                screen
-                    .iter()
-                    .map(|p| p[axis])
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    .ceil() as i32
-            };
-            let x0 = lower(0).max(0).max(rect[0]).min(width as i32);
-            let y0 = lower(1).max(0).max(rect[1]).min(height as i32);
-            let x1 = upper(0).max(0).min(rect[2]).min(width as i32);
-            let y1 = upper(1).max(0).min(rect[3]).min(height as i32);
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    steps += 1; // Count coverage work, including failed depth and edge tests.
-                    if steps > MAX_TOTAL_STEPS {
-                        return Err(DxbcError::new(0, "render instruction budget exhausted"));
-                    }
-                    let p = [f64::from(x) + 0.5, f64::from(y) + 0.5];
-                    let edges: [f64; 3] =
-                        std::array::from_fn(|i| edge(screen[(i + 1) % 3], screen[(i + 2) % 3], p));
-                    let inside = (0..3).all(|i| {
-                        let a = screen[(i + 1) % 3];
-                        let b = screen[(i + 2) % 3];
-                        edges[i] * sign > 0.0
-                            || (edges[i] == 0.0
-                                && if sign > 0.0 {
-                                    inclusive(a, b)
-                                } else {
-                                    inclusive(b, a)
-                                })
-                    });
-                    if !inside {
-                        continue;
-                    }
-                    let mut weights = edges.map(|v| v / area);
-                    let index = y as usize * width + x as usize;
-                    let mut next_depth = None;
-                    if let (Some(compare), Some(depth), Some(words)) =
-                        (state.depth_compare, inputs.depth, result.depth.as_ref())
-                    {
-                        let incoming = (0..3)
-                            .map(|i| weights[i] * triangle[i].depth)
-                            .sum::<f64>()
-                            .clamp(f64::from(state.viewport[4]), f64::from(state.viewport[5]));
-                        let previous = words[index];
-                        let next = quantize_depth(depth.format, incoming, previous);
-                        if !depth_pass(compare, depth.format, next, previous) {
+            let screen: Vec<_> = polygon
+                .into_iter()
+                .map(|v| ScreenVertex::new(v, state.viewport))
+                .collect();
+            for i in 1..screen.len() - 1 {
+                let triangle = [screen[0], screen[i], screen[i + 1]];
+                let screen = triangle.map(|v| v.xy);
+                let area = edge(screen[0], screen[1], screen[2]);
+                if area == 0.0 {
+                    continue;
+                }
+                // Screen y increases downwards, so negative signed area means visual counterclockwise.
+                let front = (area < 0.0) == state.front_counter_clockwise;
+                if matches!(
+                    (state.cull, front),
+                    (CullMode::Front, true) | (CullMode::Back, false)
+                ) {
+                    continue;
+                }
+                let sign = area.signum();
+                let lower = |axis| {
+                    screen
+                        .iter()
+                        .map(|p| p[axis])
+                        .fold(f64::INFINITY, f64::min)
+                        .floor() as i32
+                };
+                let upper = |axis| {
+                    screen
+                        .iter()
+                        .map(|p| p[axis])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .ceil() as i32
+                };
+                let x0 = lower(0).max(0).max(rect[0]).min(width as i32);
+                let y0 = lower(1).max(0).max(rect[1]).min(height as i32);
+                let x1 = upper(0).max(0).min(rect[2]).min(width as i32);
+                let y1 = upper(1).max(0).min(rect[3]).min(height as i32);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        steps += 1; // Count coverage work, including failed depth and edge tests.
+                        if steps > MAX_TOTAL_STEPS {
+                            return Err(DxbcError::new(0, "render instruction budget exhausted"));
+                        }
+                        let p = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+                        let edges: [f64; 3] = std::array::from_fn(|i| {
+                            edge(screen[(i + 1) % 3], screen[(i + 2) % 3], p)
+                        });
+                        let inside = (0..3).all(|i| {
+                            let a = screen[(i + 1) % 3];
+                            let b = screen[(i + 2) % 3];
+                            edges[i] * sign > 0.0
+                                || (edges[i] == 0.0
+                                    && if sign > 0.0 {
+                                        inclusive(a, b)
+                                    } else {
+                                        inclusive(b, a)
+                                    })
+                        });
+                        if !inside {
                             continue;
                         }
-                        if state.depth_write {
-                            next_depth = Some(next);
+                        let mut weights = edges.map(|v| v / area);
+                        let index = y as usize * width + x as usize;
+                        let mut next_depth = None;
+                        if let (Some(compare), Some(depth), Some(words)) =
+                            (state.depth_compare, inputs.depth, result.depth.as_ref())
+                        {
+                            let incoming = (0..3)
+                                .map(|i| weights[i] * triangle[i].depth)
+                                .sum::<f64>()
+                                .clamp(f64::from(state.viewport[4]), f64::from(state.viewport[5]));
+                            let previous = words[index];
+                            let next = quantize_depth(depth.format, incoming, previous);
+                            if !depth_pass(compare, depth.format, next, previous) {
+                                continue;
+                            }
+                            if state.depth_write {
+                                next_depth = Some(next);
+                            }
                         }
-                    }
-                    if ps.perspective {
-                        for i in 0..3 {
-                            weights[i] *= triangle[i].reciprocal_w;
+                        if ps.perspective {
+                            for i in 0..3 {
+                                weights[i] *= triangle[i].reciprocal_w;
+                            }
+                            let sum = weights.iter().sum::<f64>();
+                            weights = weights.map(|v| v / sum);
                         }
-                        let sum = weights.iter().sum::<f64>();
-                        weights = weights.map(|v| v / sum);
-                    }
-                    let varying = std::array::from_fn(|c| {
-                        ((0..3)
-                            .map(|i| weights[i] * triangle[i].varying[c])
-                            .sum::<f64>() as f32)
-                            .to_bits()
-                    });
-                    let mut lane = Invocation::new(&ps, 0, [varying, [0; 4]]);
-                    lane.sampler = Some(state.sampler);
-                    run_until_stop(
-                        &mut lane,
-                        pixel,
-                        &ps,
-                        &[],
-                        &mut [],
-                        &mut Shared::default(),
-                        inputs.texture,
-                    )?;
-                    steps += lane.steps;
-                    if steps > MAX_TOTAL_STEPS {
-                        return Err(DxbcError::new(0, "render instruction budget exhausted"));
-                    }
-                    if lane.discarded {
-                        continue;
-                    }
-                    if lane.initialized_output[0] != 15 {
-                        return Err(DxbcError::new(0, "pixel output not fully initialized"));
-                    }
-                    color_write(
-                        lane.output[0].map(f32::from_bits),
-                        &mut result.color[index * 4..index * 4 + 4],
-                        state.blend,
-                    );
-                    if let (Some(words), Some(next)) = (&mut result.depth, next_depth) {
-                        words[index] = next;
+                        let varying = std::array::from_fn(|c| {
+                            ((0..3)
+                                .map(|i| weights[i] * triangle[i].varying[c])
+                                .sum::<f64>() as f32)
+                                .to_bits()
+                        });
+                        let mut lane = Invocation::new(&ps, 0, [varying, [0; 4], [0; 4]]);
+                        lane.sampler = Some(state.sampler);
+                        run_until_stop(
+                            &mut lane,
+                            pixel,
+                            &ps,
+                            &[],
+                            &mut [],
+                            &mut Shared::default(),
+                            inputs.texture,
+                        )?;
+                        steps += lane.steps;
+                        if steps > MAX_TOTAL_STEPS {
+                            return Err(DxbcError::new(0, "render instruction budget exhausted"));
+                        }
+                        if lane.discarded {
+                            continue;
+                        }
+                        if lane.initialized_output[0] != 15 {
+                            return Err(DxbcError::new(0, "pixel output not fully initialized"));
+                        }
+                        color_write(
+                            lane.output[0].map(f32::from_bits),
+                            &mut result.color[index * 4..index * 4 + 4],
+                            state.blend,
+                        );
+                        if let (Some(words), Some(next)) = (&mut result.depth, next_depth) {
+                            words[index] = next;
+                        }
                     }
                 }
             }

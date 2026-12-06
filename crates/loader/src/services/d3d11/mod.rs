@@ -53,6 +53,7 @@ pub enum Execution<'a> {
         source: &'a str,
         inputs: &'a RasterInputs<'a>,
         state: &'a RasterState,
+        instances: u32,
     },
 }
 

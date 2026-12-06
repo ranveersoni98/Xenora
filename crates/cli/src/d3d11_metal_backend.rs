@@ -61,6 +61,7 @@ pub fn handler(
             source,
             inputs,
             state,
+            instances,
         } => {
             let filter = match state.sampler.filter {
                 Filter::Point => FilterMode::Nearest,
@@ -129,7 +130,7 @@ pub fn handler(
                 },
                 sampler,
             };
-            metal::render_bound(&gpu, source, input, config)
+            metal::render_bound_instanced(&gpu, source, input, config, instances)
                 .map(|result| {
                     ExecutionResult::Draw(RasterResult {
                         color: result.color,

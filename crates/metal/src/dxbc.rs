@@ -81,6 +81,18 @@ pub fn render_bound(
     inputs: RasterInputs<'_>,
     state: RasterState,
 ) -> Result<RasterOutput, MetalError> {
+    render_bound_instanced(gpu, source, inputs, state, 1)
+}
+
+/// Instanced form of [`render_bound`]: the generated vertex stage reads the
+/// zero-based instance number through Metal's `[[instance_id]]` input.
+pub fn render_bound_instanced(
+    gpu: &NativeCompute,
+    source: &str,
+    inputs: RasterInputs<'_>,
+    state: RasterState,
+    instances: u32,
+) -> Result<RasterOutput, MetalError> {
     let invalid = |detail| MetalError::new("DXBC raster", detail);
     let [width, height] = inputs.extent;
     if !(1..=512).contains(&width) || !(1..=512).contains(&height) {
@@ -205,7 +217,7 @@ pub fn render_bound(
         start_index: 0,
         index_count: indices.len(),
         base_vertex: 0,
-        instance_count: 1,
+        instance_count: instances as usize,
         start_instance_location: 0,
         instances: None,
         sampled_textures: &[],

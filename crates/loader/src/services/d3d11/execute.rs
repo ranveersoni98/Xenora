@@ -688,6 +688,7 @@ pub(super) fn draw(
             source: &source,
             inputs: &inputs,
             state: &raster,
+            instances: 1,
         },
     )? {
         None => expected,

@@ -23,6 +23,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use xenora_shader::GraphicsAbi;
+
 const MAX_FENCES: usize = 16;
 const MAX_QUEUE_WAITS: usize = 8;
 const MAX_FENCE_WAIT: Duration = Duration::from_secs(1);
@@ -339,6 +341,33 @@ pub const D3D12_TEXTURE_ADDRESS_MODE_BORDER: u32 = 4;
 /// its absolute value selects and coordinates past the far edge clamp to the
 /// last texel.
 pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: u32 = 5;
+
+/// The public `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`:
+/// shaders in a pipeline created with this signature may index the
+/// `CBV_SRV_UAV` descriptor heap directly.
+pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
+/// The public `D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`.
+/// No local runtime observation has carried it yet, so it stays outside the
+/// admitted set; the tests reference it as a documented unobserved bit.
+pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT: u32 = 0x1;
+/// The public `D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED`:
+/// shaders in a pipeline created with this signature may index the sampler
+/// descriptor heap directly.
+pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 0x800;
+
+/// The root signature flag bits COM creation admits.
+///
+/// Both are the documented desktop SM 6.6 direct heap-indexing flags from
+/// the Windows SDK `d3d12.h`; the locally observed signature carries
+/// `0xc00`, which enables both. Admitting the flags only covers root
+/// signature object creation: executable direct heap indexing from translated
+/// shaders is a separate, currently unsupported, execution capability and
+/// must never be reported as working because these flags validate. The
+/// remaining public flag bits are admitted only after a runtime observation
+/// or documented need appears, so an unobserved signature is never silently
+/// accepted.
+pub(crate) const ADMITTED_ROOT_SIGNATURE_FLAGS: u32 = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
 
 /// Largest image the software reference draws for a textured draw.
 pub const MAX_SOFTWARE_TEXTURED_PIXELS: usize = 4096;
@@ -766,7 +795,7 @@ impl RootSignature {
         model
             .validate()
             .map_err(|_| GraphicsError::Unsupported("invalid root signature layout"))?;
-        if model.flags != 0 {
+        if model.flags & !ADMITTED_ROOT_SIGNATURE_FLAGS != 0 {
             return Err(GraphicsError::Unsupported("root signature flags"));
         }
         let mut srv = None;
@@ -819,10 +848,27 @@ impl RootSignature {
                         return Err(GraphicsError::Unsupported("invalid root constant count"));
                     }
                 }
-                Binding::Descriptor { .. } => {
-                    return Err(GraphicsError::Unsupported(
-                        "root constants or root descriptors",
-                    ));
+                Binding::Descriptor {
+                    kind,
+                    register,
+                    space,
+                    flags,
+                } => {
+                    // CXCV/CXCVII: root CBV, SRV and UAV descriptors are
+                    // admitted as bounded metadata. `RootSignature::validate`
+                    // already bounds the kind (CBV 2, SRV 3, UAV 4), the
+                    // version-2-only descriptor flags with at most one set
+                    // bit, the visibility and the 64-dword root cost, so no
+                    // dense host storage is derived from a register number.
+                    // Creation stays separate from pipeline execution:
+                    // consuming a root descriptor during a draw remains
+                    // unsupported until the draw path resolves it.
+                    if require_textured_pair {
+                        return Err(GraphicsError::Unsupported(
+                            "root constants or root descriptors",
+                        ));
+                    }
+                    let _ = (kind, register, space, flags);
                 }
             }
         }
@@ -1175,10 +1221,44 @@ pub type Rdna2PipelineCompiler =
 pub type Rdna2PipelineRenderer =
     Arc<dyn Fn(&Rdna2Draw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
 
+/// A vertex or constant buffer stream for an explicit-ABI draw.
+///
+/// `slot` is the Metal buffer index the shader's ABI declares. The bytes are
+/// supplied by the caller; the runtime does not invent a console register
+/// assignment for them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbiBufferStream {
+    pub slot: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// One explicit-ABI triangle-list draw.
+pub struct AbiGeometryDraw<'a> {
+    pub msl: &'a str,
+    pub abi: &'a GraphicsAbi,
+    pub vertex_buffers: &'a [AbiBufferStream],
+    pub constant_buffers: &'a [AbiBufferStream],
+    pub vertex_count: u32,
+    pub viewport: (usize, usize),
+    pub clear_color: [u8; 4],
+}
+
+/// Compiler for guest native code with explicit ABI metadata.
+pub type Rdna2AbiPipelineCompiler = Arc<
+    dyn Fn(&[u8], &[u8], &GraphicsAbi) -> Result<CompiledRdna2Pipeline, GraphicsError>
+        + Send
+        + Sync,
+>;
+/// Renderer for an explicit-ABI triangle-list draw.
+pub type Rdna2GeometryRenderer =
+    Arc<dyn Fn(&AbiGeometryDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+
 #[derive(Clone, Debug)]
 struct Rdna2PipelineEntry {
     device: GraphicsHandle,
     compiled: Option<CompiledRdna2Pipeline>,
+    /// Present only for a pipeline created with explicit ABI metadata.
+    abi: Option<GraphicsAbi>,
 }
 
 /// Primitive Draw Command recorded in a Command List.
@@ -1260,6 +1340,14 @@ pub enum GraphicsCommand {
         start_index_location: u32,
         base_vertex_location: i32,
         start_instance_location: u32,
+    },
+    /// Draw a triangle list through a pipeline created with explicit ABI
+    /// metadata. The caller supplies the exact buffer streams the ABI names.
+    DrawAbiGeometry {
+        pipeline: GraphicsHandle,
+        vertex_buffers: Vec<AbiBufferStream>,
+        constant_buffers: Vec<AbiBufferStream>,
+        vertex_count: u32,
     },
     /// `SetDescriptorHeaps`: at most one heap of each type.
     SetDescriptorHeaps {
@@ -1654,6 +1742,8 @@ pub struct GraphicsContext {
     rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
     rdna2_compiler: Option<Rdna2PipelineCompiler>,
     rdna2_renderer: Option<Rdna2PipelineRenderer>,
+    rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
+    rdna2_geometry_renderer: Option<Rdna2GeometryRenderer>,
     next_id: u32,
     devices: HashMap<GraphicsHandle, bool>,
     queues: HashMap<GraphicsHandle, GraphicsCommandQueue>,
@@ -1697,6 +1787,8 @@ impl GraphicsContext {
             rdna2_pipelines: HashMap::new(),
             rdna2_compiler: None,
             rdna2_renderer: None,
+            rdna2_abi_compiler: None,
+            rdna2_geometry_renderer: None,
             next_id: 1,
             devices: HashMap::new(),
             queues: HashMap::new(),
@@ -1769,6 +1861,8 @@ impl GraphicsContext {
         self.provisioned_dxil = None;
         self.rdna2_compiler = None;
         self.rdna2_renderer = None;
+        self.rdna2_abi_compiler = None;
+        self.rdna2_geometry_renderer = None;
         self.backend = None;
         self.textured_backend = None;
         self.backend_id = GraphicsBackendId::MetalNative;
@@ -1782,6 +1876,26 @@ impl GraphicsContext {
     {
         self.rdna2_compiler = Some(Arc::new(compiler));
         self.rdna2_renderer = Some(Arc::new(renderer));
+        self.backend_id = GraphicsBackendId::MetalNative;
+    }
+
+    /// Install a backend that compiles and draws with explicit ABI metadata.
+    ///
+    /// The compiler receives the guest native code and the exact ABI the
+    /// pipeline was created with. The renderer receives the caller's buffer
+    /// streams. A pipeline created with
+    /// [`Self::create_rdna2_pipeline_from_native`] is executable only when both
+    /// callbacks are attached.
+    pub fn set_rdna2_abi_pipeline_backend<C, R>(&mut self, compiler: C, renderer: R)
+    where
+        C: Fn(&[u8], &[u8], &GraphicsAbi) -> Result<CompiledRdna2Pipeline, GraphicsError>
+            + Send
+            + Sync
+            + 'static,
+        R: Fn(&AbiGeometryDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync + 'static,
+    {
+        self.rdna2_abi_compiler = Some(Arc::new(compiler));
+        self.rdna2_geometry_renderer = Some(Arc::new(renderer));
         self.backend_id = GraphicsBackendId::MetalNative;
     }
 
@@ -1807,7 +1921,53 @@ impl GraphicsContext {
         };
         let handle = self.allocate_handle();
         self.rdna2_pipelines
-            .insert(handle, Rdna2PipelineEntry { device, compiled });
+            .insert(handle, Rdna2PipelineEntry { device, compiled, abi: None });
+        Ok(handle)
+    }
+
+    /// Create a pipeline from guest-native RDNA2 code and an explicit ABI.
+    ///
+    /// The compiler must translate the code for the given ABI; there is no
+    /// synthetic fallback. When no ABI compiler is attached the creation fails
+    /// and nothing is allocated, so a caller cannot observe a pipeline handle
+    /// that has no executable pipeline behind it.
+    pub fn create_rdna2_pipeline_from_native(
+        &mut self,
+        device: GraphicsHandle,
+        vertex_code: &[u8],
+        pixel_code: &[u8],
+        abi: &GraphicsAbi,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        if vertex_code.is_empty()
+            || pixel_code.is_empty()
+            || !vertex_code.len().is_multiple_of(4)
+            || !pixel_code.len().is_multiple_of(4)
+        {
+            return Err(GraphicsError::Unsupported(
+                "native shader code is empty or not four-byte aligned",
+            ));
+        }
+        xenora_shader::validate_graphics_abi(abi)
+            .map_err(|error| GraphicsError::BackendError(format!("graphics ABI: {error}")))?;
+        let compiler = self
+            .rdna2_abi_compiler
+            .clone()
+            .ok_or(GraphicsError::Unsupported(
+                "no explicit-ABI RDNA2 pipeline compiler is configured",
+            ))?;
+        let compiled = compiler(vertex_code, pixel_code, abi)?;
+        let handle = self.allocate_handle();
+        self.rdna2_pipelines.insert(
+            handle,
+            Rdna2PipelineEntry {
+                device,
+                compiled: Some(compiled),
+                abi: Some(abi.clone()),
+            },
+        );
         Ok(handle)
     }
 
@@ -1857,6 +2017,111 @@ impl GraphicsContext {
         }
         cl.commands
             .push(GraphicsCommand::SetRdna2Pipeline { pipeline });
+        Ok(())
+    }
+
+    /// Record an explicit-ABI triangle-list draw.
+    ///
+    /// The pipeline must have been created with
+    /// [`Self::create_rdna2_pipeline_from_native`] and belong to the list's
+    /// device. Every vertex buffer and constant buffer the ABI declares must be
+    /// supplied exactly once, and every stream must cover the bytes the ABI
+    /// requires for the vertex count. Nothing is recorded when a check fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_abi_geometry(
+        &mut self,
+        list: GraphicsHandle,
+        pipeline: GraphicsHandle,
+        vertex_buffers: Vec<AbiBufferStream>,
+        constant_buffers: Vec<AbiBufferStream>,
+        vertex_count: u32,
+    ) -> Result<(), GraphicsError> {
+        let entry = self
+            .rdna2_pipelines
+            .get(&pipeline)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let abi = entry
+            .abi
+            .as_ref()
+            .ok_or(GraphicsError::Unsupported("pipeline has no explicit ABI"))?;
+        if entry.compiled.is_none() {
+            return Err(GraphicsError::Unsupported(
+                "pipeline has no compiled program",
+            ));
+        }
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
+        if entry.device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "pipeline belongs to another device",
+            ));
+        }
+        if vertex_count == 0 || vertex_count > 65_535 || vertex_count % 3 != 0 {
+            return Err(GraphicsError::Unsupported(
+                "explicit-ABI draw expects a nonzero triangle-list vertex count",
+            ));
+        }
+        for buffer in &abi.vertex_buffers {
+            let stream = vertex_buffers
+                .iter()
+                .find(|stream| stream.slot == buffer.slot)
+                .ok_or(GraphicsError::Unsupported(
+                    "a declared vertex buffer stream is not bound",
+                ))?;
+            if stream.bytes.len() % 4 != 0 {
+                return Err(GraphicsError::Unsupported(
+                    "vertex buffer stream is not word aligned",
+                ));
+            }
+            let instances = match buffer.step_rate {
+                xenora_shader::InputRate::PerVertex => vertex_count,
+                xenora_shader::InputRate::PerInstance => 1,
+            };
+            let needed = u64::from(buffer.stride) * u64::from(instances);
+            if stream.bytes.len() as u64 != needed {
+                return Err(GraphicsError::Unsupported(
+                    "vertex buffer stream does not match the ABI stride and count",
+                ));
+            }
+        }
+        if vertex_buffers.len() != abi.vertex_buffers.len() {
+            return Err(GraphicsError::Unsupported(
+                "explicit-ABI draw bound an undeclared vertex buffer",
+            ));
+        }
+        for buffer in &abi.constant_buffers {
+            let stream = constant_buffers
+                .iter()
+                .find(|stream| stream.slot == buffer.slot)
+                .ok_or(GraphicsError::Unsupported(
+                    "a declared constant buffer stream is not bound",
+                ))?;
+            if stream.bytes.len() != buffer.size as usize {
+                return Err(GraphicsError::Unsupported(
+                    "constant buffer stream does not match the ABI size",
+                ));
+            }
+        }
+        if constant_buffers.len() != abi.constant_buffers.len() {
+            return Err(GraphicsError::Unsupported(
+                "explicit-ABI draw bound an undeclared constant buffer",
+            ));
+        }
+        let cl = self.recording_list(list)?;
+        if cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported(
+                "explicit-ABI draw requires a direct list",
+            ));
+        }
+        cl.commands.push(GraphicsCommand::DrawAbiGeometry {
+            pipeline,
+            vertex_buffers,
+            constant_buffers,
+            vertex_count,
+        });
         Ok(())
     }
 
@@ -3872,6 +4137,27 @@ impl GraphicsContext {
         desc: &ConstantBufferViewDesc,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
+        self.create_constant_buffer_view_with_contract(resource, desc, dest, false)
+    }
+
+    /// Experimental authored console contract. The logical view remains 128
+    /// bytes; any native upload padding must be zero-filled by the backend.
+    pub(crate) fn create_console_constant_buffer_view_128(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ConstantBufferViewDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.create_constant_buffer_view_with_contract(resource, desc, dest, true)
+    }
+
+    fn create_constant_buffer_view_with_contract(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ConstantBufferViewDesc,
+        dest: CpuDescriptorHandle,
+        console_128: bool,
+    ) -> Result<(), GraphicsError> {
         let res = self
             .resources
             .get(&resource)
@@ -3879,11 +4165,13 @@ impl GraphicsContext {
         if res.desc.dimension != ResourceDimension::Buffer {
             return Err(GraphicsError::Unsupported("CBV of non-buffer resource"));
         }
-        if desc.size_bytes == 0
-            || !desc.size_bytes.is_multiple_of(256)
-            || desc.size_bytes > 65536
-            || !desc.offset_bytes.is_multiple_of(256)
-        {
+        let valid_shape = if console_128 {
+            desc.size_bytes == 128 && desc.offset_bytes.is_multiple_of(128)
+        } else {
+            desc.size_bytes != 0 && desc.size_bytes.is_multiple_of(256)
+                && desc.size_bytes <= 65536 && desc.offset_bytes.is_multiple_of(256)
+        };
+        if !valid_shape {
             return Err(GraphicsError::InvalidDescriptor);
         }
         let end = desc
@@ -3979,10 +4267,18 @@ impl GraphicsContext {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
 
+        // Argument 5 admission is bounded by the destination heap capacity;
+        // see `clxxxiii_validate_console_sampler` for the observed contract.
+        let (dest_heap, _) = self
+            .decode_cpu_descriptor_handle(dest.0)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let dest_slot_count = self.descriptor_heap(dest_heap)?.slots.len();
+
         clxxxiii_validate_console_sampler(
             &words,
             arg4,
             arg5,
+            dest_slot_count,
         )?;
 
         // Existing write_descriptor enforces:
@@ -4002,6 +4298,25 @@ impl GraphicsContext {
             },
             Some(device),
         )
+    }
+
+    /// The concise reason a console sampler admission is refused by the
+    /// observed contract, or `None` when that contract admits it. Device and
+    /// destination faults keep their existing `GraphicsError` reporting.
+    pub(crate) fn clxxxiii_console_sampler_rejection(
+        &self,
+        words: &[u32; 21],
+        arg4: u64,
+        arg5: u64,
+        dest: CpuDescriptorHandle,
+    ) -> Option<String> {
+        let capacity = self
+            .decode_cpu_descriptor_handle(dest.0)
+            .and_then(|(heap, _)| self.descriptor_heap(heap).ok())
+            .map_or(0, |heap| heap.slots.len());
+        clxxxiii_check_console_sampler(words, arg4, arg5, capacity)
+            .err()
+            .map(|rejection| rejection.reason())
     }
 
     pub fn create_sampler(
@@ -4170,6 +4485,15 @@ impl GraphicsContext {
             .root_signatures
             .get(&root_signature)
             .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if signature.model.parameters.iter().any(|p|
+            matches!(&p.binding, Binding::Descriptor { .. })
+        ) {
+            return Err(GraphicsError::Unsupported(
+                "CXCV root descriptor execution not implemented",
+            ));
+        }
+
         let list_device = self
             .command_lists
             .get(&list)
@@ -5157,6 +5481,7 @@ impl GraphicsContext {
             None => None,
         };
         let rdna2_backend = self.rdna2_renderer.clone();
+        let rdna2_geometry_backend = self.rdna2_geometry_renderer.clone();
         let rdna2_pipelines_snapshot = self.rdna2_pipelines.clone();
         self.preflight_command_submission(queue, list)?;
 
@@ -5564,6 +5889,49 @@ impl GraphicsContext {
                     offset,
                     format,
                 } => index_buffer = Some((*resource, *offset, *format)),
+                GraphicsCommand::DrawAbiGeometry {
+                    pipeline,
+                    vertex_buffers,
+                    constant_buffers,
+                    vertex_count,
+                } => {
+                    let entry = rdna2_pipelines_snapshot
+                        .get(pipeline)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let abi = entry.abi.as_ref().ok_or(GraphicsError::Unsupported(
+                        "pipeline has no explicit ABI",
+                    ))?;
+                    let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
+                        "pipeline has no compiled program",
+                    ))?;
+                    let renderer = rdna2_geometry_backend.as_ref().ok_or_else(|| {
+                        GraphicsError::BackendError(
+                            "no explicit-ABI geometry renderer is configured".to_string(),
+                        )
+                    })?;
+                    // A backend draw clears its whole image. Composing it
+                    // over an earlier frame would overwrite pixels the new
+                    // draw does not cover with the clear colour, so a second
+                    // explicit-ABI draw in one frame is rejected until the
+                    // runtime can recover a coverage mask from the guest
+                    // geometry.
+                    if !pending_clear && rendered_output.is_some() {
+                        return Err(GraphicsError::Unsupported(
+                            "explicit-ABI draw composition over an earlier draw",
+                        ));
+                    }
+                    let pixels = renderer(&AbiGeometryDraw {
+                        msl: &compiled.msl,
+                        abi,
+                        vertex_buffers,
+                        constant_buffers,
+                        vertex_count: *vertex_count,
+                        viewport,
+                        clear_color,
+                    })?;
+                    let coverage = vec![true; viewport.0 * viewport.1];
+                    commit_draw!(pixels, coverage);
+                }
                 GraphicsCommand::SetDescriptorHeaps { heaps } => {
                     let (mut srv_heap, mut sampler_heap) = (None, None);
                     for &heap in heaps {
@@ -7575,10 +7943,16 @@ mod phoenix_batch4_presentation_tests {
 }
 
 
-// CLXXXIII: observed console sampler descriptor prefix.
+// CLXXXIII: observed console sampler descriptor prefixes.
 //
-// The full console ABI and field meanings remain unverified.
-// Do not reinterpret this as a desktop D3D12_SAMPLER_DESC.
+// Two distinct observations exist across Phoenix compatibility runs (slot 0
+// and slot 1 of sampler heap 603; see `artifacts/phoenix-cci-cbv128.log`).
+// They differ only in words 1..=4, which hold small enumeration-like
+// values; every other word is identical in both observations. Field
+// meanings remain unverified, so admission is the per-word value set
+// derived from the observed union. Do not reinterpret this as a desktop
+// `D3D12_SAMPLER_DESC`, and keep installed descriptors metadata-only with
+// execution explicitly unsupported.
 const CLXXXIII_OBSERVED_SAMPLER: [u32; 21] = [
     0x00000000,
     0x00000001,
@@ -7603,24 +7977,118 @@ const CLXXXIII_OBSERVED_SAMPLER: [u32; 21] = [
     0x00000000,
 ];
 
+const CLXXXIII_OBSERVED_SAMPLER_SLOT_1: [u32; 21] = [
+    0x00000000,
+    0x00000002,
+    0x00000002,
+    0x00000001,
+    0x00000001,
+    0x00000000,
+    0x00000001,
+    0x00000001,
+    0x00000001,
+    0x00000000,
+    0x41400000,
+    0x00000000,
+    0x00000000,
+    0x00000001,
+    0x00000000,
+    0x00000000,
+    0x00000001,
+    0x00000000,
+    0x00000000,
+    0x00000000,
+    0x00000000,
+];
+
+/// Whether one console sampler word is inside the value set the runtime
+/// observations support. Word 10 matches `f32 12.0`; its meaning is
+/// unverified and no interpretation is asserted.
+fn clxxxiii_sampler_word_admitted(index: usize, word: u32) -> bool {
+    match index {
+        // Enumeration-like words observed with the values 1 and 2.
+        1..=4 => matches!(word, 1 | 2),
+        // Words observed as one.
+        6..=8 | 13 | 16 => word == 1,
+        10 => word == 0x4140_0000,
+        // Every other observed word is zero.
+        _ => word == 0,
+    }
+}
+
+/// Why a console sampler admission is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsoleSamplerRejection {
+    /// Argument 4 differs from the single observed value.
+    Argument4(u64),
+    /// Argument 5 is zero or above the destination heap capacity.
+    Argument5 { value: u64, capacity: usize },
+    /// A descriptor word is outside the value set observed for it.
+    Word { index: usize, value: u32 },
+}
+
+impl ConsoleSamplerRejection {
+    /// Concise diagnostic text. It names argument and word positions only;
+    /// the field meanings are unverified and nothing is interpreted.
+    pub(crate) fn reason(&self) -> String {
+        match *self {
+            Self::Argument4(value) => {
+                format!("argument 4 {value:#x} is outside the observed value 1")
+            }
+            Self::Argument5 { value, capacity } => {
+                format!("argument 5 {value:#x} is outside 1..={capacity}")
+            }
+            Self::Word { index, value } => {
+                format!("descriptor word {index} ({value:#010x}) is outside its observed value set")
+            }
+        }
+    }
+}
+
+fn clxxxiii_check_console_sampler(
+    words: &[u32; 21],
+    arg4: u64,
+    arg5: u64,
+    dest_slot_count: usize,
+) -> Result<(), ConsoleSamplerRejection> {
+    // Both observations pass argument 4 as one.
+    if arg4 != 1 {
+        return Err(ConsoleSamplerRejection::Argument4(arg4));
+    }
+
+    // The observations pass argument 5 as one and two for destination slots
+    // zero and one. The relation to the slot is unverified, so admission is
+    // bounded by the destination heap capacity instead of asserting slot
+    // semantics.
+    if arg5 == 0 || arg5 as usize > dest_slot_count {
+        return Err(ConsoleSamplerRejection::Argument5 {
+            value: arg5,
+            capacity: dest_slot_count,
+        });
+    }
+
+    for (index, &word) in words.iter().enumerate() {
+        if !clxxxiii_sampler_word_admitted(index, word) {
+            return Err(ConsoleSamplerRejection::Word { index, value: word });
+        }
+    }
+
+    Ok(())
+}
+
 fn clxxxiii_validate_console_sampler(
     words: &[u32; 21],
     arg4: u64,
     arg5: u64,
+    dest_slot_count: usize,
 ) -> Result<(), GraphicsError> {
-    if arg4 != 1 || arg5 != 1 {
-        return Err(GraphicsError::Unsupported(
-            "unverified console sampler arguments"
-        ));
-    }
-
-    if words != &CLXXXIII_OBSERVED_SAMPLER {
-        return Err(GraphicsError::Unsupported(
-            "unverified console sampler descriptor"
-        ));
-    }
-
-    Ok(())
+    clxxxiii_check_console_sampler(words, arg4, arg5, dest_slot_count).map_err(|rejection| {
+        let reason = match rejection {
+            ConsoleSamplerRejection::Word { .. } => "unverified console sampler descriptor",
+            _ => "unverified console sampler arguments",
+        };
+        GraphicsError::Unsupported(reason)
+    })
 }
 
 
@@ -7629,49 +8097,539 @@ fn clxxxiii_validate_console_sampler(
 mod phoenix_clxxxiii_tests {
     use super::*;
 
+    /// The two runtime observations with the arguments and destination
+    /// slots they were observed with.
+    fn observed_samplers() -> [([u32; 21], u64, u64, u32); 2] {
+        [
+            (CLXXXIII_OBSERVED_SAMPLER, 1, 1, 0),
+            (CLXXXIII_OBSERVED_SAMPLER_SLOT_1, 1, 2, 1),
+        ]
+    }
+
+    fn sampler_heap_dest(heap: GraphicsHandle, slot: u32) -> CpuDescriptorHandle {
+        CpuDescriptorHandle(
+            (u64::from(heap.id) << 32)
+                + u64::from(slot) * u64::from(DESCRIPTOR_HANDLE_INCREMENT),
+        )
+    }
+
     #[test]
-    fn phoenix_clxxxiii_observed_sampler() {
-        assert!(
-            clxxxiii_validate_console_sampler(
-                &CLXXXIII_OBSERVED_SAMPLER,
-                1,
-                1,
-            ).is_ok()
-        );
+    fn phoenix_clxxxiii_observed_samplers_admitted() {
+        for (words, arg4, arg5, _) in observed_samplers() {
+            assert!(
+                clxxxiii_validate_console_sampler(&words, arg4, arg5, 4)
+                    .is_ok()
+            );
+        }
+
+        // No slot semantics are asserted, so each observed descriptor stays
+        // admitted with either observed argument-5 value inside capacity.
+        for (words, _, _, _) in observed_samplers() {
+            assert!(clxxxiii_validate_console_sampler(&words, 1, 1, 4).is_ok());
+            assert!(clxxxiii_validate_console_sampler(&words, 1, 2, 4).is_ok());
+        }
     }
 
     #[test]
     fn phoenix_clxxxiii_reject_unknown_arguments() {
-        for (arg4, arg5) in [
-            (0, 1),
-            (1, 0),
-            (2, 1),
-            (1, 2),
-            (u64::MAX, 1),
-        ] {
+        let (words, _, _, _) = observed_samplers()[0];
+
+        // Argument 4 is observed as one only.
+        for arg4 in [0u64, 2, u64::MAX] {
             assert!(
-                clxxxiii_validate_console_sampler(
-                    &CLXXXIII_OBSERVED_SAMPLER,
-                    arg4,
-                    arg5,
-                ).is_err()
+                clxxxiii_validate_console_sampler(&words, arg4, 1, 4).is_err()
+            );
+        }
+
+        // Argument 5 must stay nonzero and inside the destination heap
+        // capacity.
+        for arg5 in [0u64, 5, u64::MAX] {
+            assert!(
+                clxxxiii_validate_console_sampler(&words, 1, arg5, 4).is_err()
             );
         }
     }
 
     #[test]
     fn phoenix_clxxxiii_reject_unknown_descriptor() {
-        for index in 0..21 {
-            let mut words = CLXXXIII_OBSERVED_SAMPLER;
-            words[index] ^= 1;
+        for (words, _, _, _) in observed_samplers() {
+            for index in 0..words.len() {
+                // The first value outside each observed word group.
+                let mut mutated = words;
+                mutated[index] = match index {
+                    1..=4 => 3,
+                    6..=8 | 13 | 16 => 2,
+                    10 => 0x4140_0001,
+                    _ => 1,
+                };
 
-            assert!(
-                clxxxiii_validate_console_sampler(
-                    &words,
-                    1,
-                    1,
-                ).is_err()
-            );
+                assert!(
+                    clxxxiii_validate_console_sampler(&mutated, 1, 1, 4)
+                        .is_err(),
+                    "word {index} outside its admitted set was accepted",
+                );
+            }
         }
+
+        // A change that stays inside an admitted set is exactly the other
+        // observation and remains admitted.
+        let mut swapped = CLXXXIII_OBSERVED_SAMPLER;
+        swapped[1] = 2;
+        swapped[2] = 2;
+        swapped[3] = 1;
+        swapped[4] = 1;
+        assert_eq!(swapped, CLXXXIII_OBSERVED_SAMPLER_SLOT_1);
+        assert!(clxxxiii_validate_console_sampler(&swapped, 1, 2, 4).is_ok());
+    }
+
+    #[test]
+    fn phoenix_clxxxiii_console_sampler_install_copy_and_rewrite() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g
+            .create_descriptor_heap(device, 1, 4, true)
+            .unwrap();
+
+        // Both observed samplers install into consecutive slots.
+        g.clxxxiii_create_console_sampler(
+            device,
+            CLXXXIII_OBSERVED_SAMPLER,
+            1,
+            1,
+            sampler_heap_dest(heap, 0),
+        )
+        .unwrap();
+        g.clxxxiii_create_console_sampler(
+            device,
+            CLXXXIII_OBSERVED_SAMPLER_SLOT_1,
+            1,
+            2,
+            sampler_heap_dest(heap, 1),
+        )
+        .unwrap();
+
+        let slots = &g.descriptor_heaps.get(&heap.id).unwrap().slots;
+        assert!(matches!(
+            slots.get(0),
+            Some(Descriptor::ConsoleSampler { .. })
+        ));
+        assert!(matches!(
+            slots.get(1),
+            Some(Descriptor::ConsoleSampler { .. })
+        ));
+        assert!(slots.get(2).is_none());
+
+        // Copying preserves the console sampler metadata.
+        g.copy_descriptors_simple(heap, 3, 0, 1).unwrap();
+        let slots = &g.descriptor_heaps.get(&heap.id).unwrap().slots;
+        match (slots.get(0), slots.get(3)) {
+            (
+                Some(Descriptor::ConsoleSampler {
+                    _words: words0,
+                    _arg4: arg4_0,
+                    _arg5: arg5_0,
+                }),
+                Some(Descriptor::ConsoleSampler {
+                    _words: words3,
+                    _arg4: arg4_3,
+                    _arg5: arg5_3,
+                }),
+            ) => {
+                assert_eq!(words0, words3);
+                assert_eq!((arg4_0, arg5_0), (arg4_3, arg5_3));
+            }
+            _ => panic!("copied slot is not the console sampler"),
+        }
+
+        // Rewriting a slot replaces its metadata without disturbing others.
+        g.clxxxiii_create_console_sampler(
+            device,
+            CLXXXIII_OBSERVED_SAMPLER_SLOT_1,
+            1,
+            2,
+            sampler_heap_dest(heap, 0),
+        )
+        .unwrap();
+        let slots = &g.descriptor_heaps.get(&heap.id).unwrap().slots;
+        match slots.get(0) {
+            Some(Descriptor::ConsoleSampler { _arg5, .. }) => {
+                assert_eq!(_arg5, 2)
+            }
+            _ => panic!("rewritten slot lost its console sampler"),
+        }
+        assert!(matches!(
+            slots.get(1),
+            Some(Descriptor::ConsoleSampler { .. })
+        ));
+    }
+
+    #[test]
+    fn phoenix_clxxxiii_console_sampler_rejects_bad_destinations() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let other = g.create_device().unwrap();
+        let heap = g.create_descriptor_heap(device, 1, 2, true).unwrap();
+        let cbv_heap = g.create_descriptor_heap(device, 0, 2, true).unwrap();
+        let other_heap = g.create_descriptor_heap(other, 1, 2, true).unwrap();
+
+        // Wrong heap type.
+        assert!(matches!(
+            g.clxxxiii_create_console_sampler(
+                device,
+                CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                1,
+                sampler_heap_dest(cbv_heap, 0),
+            ),
+            Err(GraphicsError::InvalidDescriptor),
+        ));
+
+        // Argument 5 above the destination heap capacity.
+        assert!(matches!(
+            g.clxxxiii_create_console_sampler(
+                device,
+                CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                3,
+                sampler_heap_dest(heap, 0),
+            ),
+            Err(GraphicsError::Unsupported(
+                "unverified console sampler arguments"
+            )),
+        ));
+
+        // Destination slot beyond the heap capacity.
+        assert!(matches!(
+            g.clxxxiii_create_console_sampler(
+                device,
+                CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                1,
+                sampler_heap_dest(heap, 2),
+            ),
+            Err(GraphicsError::InvalidDescriptor),
+        ));
+
+        // Misaligned destination handle.
+        assert!(matches!(
+            g.clxxxiii_create_console_sampler(
+                device,
+                CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                1,
+                CpuDescriptorHandle(
+                    u64::from(heap.id) << 32 | 5,
+                ),
+            ),
+            Err(GraphicsError::InvalidDescriptor),
+        ));
+
+        // Destination heap owned by another device.
+        assert!(matches!(
+            g.clxxxiii_create_console_sampler(
+                device,
+                CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                1,
+                sampler_heap_dest(other_heap, 0),
+            ),
+            Err(GraphicsError::Unsupported(
+                "descriptor heap and viewed resource belong to different devices"
+            )),
+        ));
+
+        // Unknown device.
+        assert!(matches!(
+            g.clxxxiii_create_console_sampler(
+                GraphicsHandle { id: u32::MAX, generation: 0 },
+                CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                1,
+                sampler_heap_dest(heap, 0),
+            ),
+            Err(GraphicsError::InvalidDeviceHandle),
+        ));
+
+        // Unknown destination heap.
+        assert!(matches!(
+            g.clxxxiii_create_console_sampler(
+                device,
+                CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                1,
+                sampler_heap_dest(GraphicsHandle { id: u32::MAX, generation: 0 }, 0),
+            ),
+            Err(GraphicsError::InvalidDescriptor),
+        ));
+    }
+
+    #[test]
+    fn phoenix_clxxxiii_rejection_reasons_are_precise() {
+        let mut words = CLXXXIII_OBSERVED_SAMPLER;
+        words[13] = 2;
+        assert_eq!(
+            clxxxiii_check_console_sampler(&words, 1, 1, 4),
+            Err(ConsoleSamplerRejection::Word {
+                index: 13,
+                value: 2,
+            })
+        );
+        assert_eq!(
+            clxxxiii_check_console_sampler(&CLXXXIII_OBSERVED_SAMPLER, 2, 1, 4),
+            Err(ConsoleSamplerRejection::Argument4(2))
+        );
+        assert_eq!(
+            clxxxiii_check_console_sampler(&CLXXXIII_OBSERVED_SAMPLER, 1, 5, 4),
+            Err(ConsoleSamplerRejection::Argument5 {
+                value: 5,
+                capacity: 4,
+            })
+        );
+        assert_eq!(
+            clxxxiii_check_console_sampler(&CLXXXIII_OBSERVED_SAMPLER, 1, 1, 4),
+            Ok(())
+        );
+
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g.create_descriptor_heap(device, 1, 4,true).unwrap();
+        assert_eq!(
+            g.clxxxiii_console_sampler_rejection(
+                &CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                5,
+                sampler_heap_dest(heap, 0),
+            )
+            .as_deref(),
+            Some("argument 5 0x5 is outside 1..=4")
+        );
+        assert_eq!(
+            g.clxxxiii_console_sampler_rejection(
+                &CLXXXIII_OBSERVED_SAMPLER_SLOT_1,
+                1,
+                2,
+                sampler_heap_dest(heap, 1),
+            ),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod phoenix_cxcvii_root_signature_tests {
+    use super::*;
+
+    /// The root signature the runtime observed after the 128-byte CBV:
+    /// a root SRV descriptor at t0 space 3 and two root constants at b500
+    /// space 0, with both SM 6.6 direct heap-indexing flags enabled.
+    fn observed_mixed_model() -> Rts0RootSignature {
+        Rts0RootSignature {
+            version: 2,
+            flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            parameters: vec![
+                Rts0Parameter {
+                    visibility: 0,
+                    binding: Binding::Descriptor {
+                        kind: 3,
+                        register: 0,
+                        space: 3,
+                        flags: 0,
+                    },
+                },
+                Rts0Parameter {
+                    visibility: 0,
+                    binding: Binding::Constants {
+                        register: 500,
+                        space: 0,
+                        count: 2,
+                    },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn phoenix_cxcvii_observed_mixed_signature_creation() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+
+        let handle = g
+            .create_com_root_signature_model(device, observed_mixed_model())
+            .unwrap();
+        let stored = g.root_signatures.get(&handle).unwrap();
+        assert_eq!(stored.model, observed_mixed_model());
+
+        // The observed signature resolves no pixel texture pair.
+        assert!(stored.srv.is_none() && stored.sampler.is_none());
+
+        // The high root-constant register stays a register identity, not a
+        // host allocation: the stored model keeps it verbatim.
+        match &stored.model.parameters[1].binding {
+            Binding::Constants {
+                register,
+                space,
+                count,
+            } => assert_eq!((*register, *space, *count), (500, 0, 2)),
+            _ => panic!("parameter 1 changed binding kind"),
+        }
+    }
+
+    #[test]
+    fn phoenix_cxcvii_root_descriptor_and_constant_combinations() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+
+        // Root CBV and UAV descriptors in nonzero spaces with shader
+        // visibility, plus another root constant parameter.
+        let model = Rts0RootSignature {
+            version: 2,
+            flags: 0,
+            parameters: vec![
+                Rts0Parameter {
+                    visibility: 1,
+                    binding: Binding::Descriptor {
+                        kind: 2,
+                        register: 3,
+                        space: 5,
+                        flags: 0,
+                    },
+                },
+                Rts0Parameter {
+                    visibility: 5,
+                    binding: Binding::Descriptor {
+                        kind: 4,
+                        register: 7,
+                        space: 2,
+                        flags: 0,
+                    },
+                },
+                Rts0Parameter {
+                    visibility: 0,
+                    binding: Binding::Constants {
+                        register: 500,
+                        space: 0,
+                        count: 4,
+                    },
+                },
+            ],
+        };
+        let handle = g
+            .create_com_root_signature_model(device, model)
+            .unwrap();
+        assert!(g.root_signatures.contains_key(&handle));
+
+        // Version 2 admits a single descriptor flag bit inside the codec's
+        // bounded descriptor-flag set.
+        let flagged = Rts0RootSignature {
+            version: 2,
+            flags: 0,
+            parameters: vec![Rts0Parameter {
+                visibility: 0,
+                binding: Binding::Descriptor {
+                    kind: 3,
+                    register: 0,
+                    space: 0,
+                    flags: 2,
+                },
+            }],
+        };
+        assert!(
+            g.create_com_root_signature_model(device, flagged)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn phoenix_cxcvii_observed_signature_serialization_round_trip() {
+        let model = observed_mixed_model();
+        let payload = model.encode_rts0().unwrap();
+        assert_eq!(
+            Rts0RootSignature::decode_rts0(&payload),
+            Ok(model)
+        );
+    }
+
+    #[test]
+    fn phoenix_cxcvii_invalid_combinations_rejected() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+
+        // A flag bit outside the codec's structural bound.
+        let mut bad = observed_mixed_model();
+        bad.flags = 0x1000;
+        assert!(matches!(
+            g.create_com_root_signature_model(device, bad),
+            Err(GraphicsError::Unsupported("invalid root signature layout")),
+        ));
+
+        // Public flag bits without a runtime observation stay unadmitted.
+        let mut unobserved = observed_mixed_model();
+        unobserved.flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        assert!(matches!(
+            g.create_com_root_signature_model(device, unobserved),
+            Err(GraphicsError::Unsupported("root signature flags")),
+        ));
+
+        // Unknown root descriptor kind.
+        let mut kind5 = observed_mixed_model();
+        if let Binding::Descriptor { kind, .. } = &mut kind5.parameters[0].binding {
+            *kind = 5;
+        }
+        assert!(matches!(
+            g.create_com_root_signature_model(device, kind5),
+            Err(GraphicsError::Unsupported("invalid root signature layout")),
+        ));
+
+        // Two descriptor flag bits.
+        let mut two_bits = observed_mixed_model();
+        two_bits.parameters[0].binding = Binding::Descriptor {
+            kind: 3,
+            register: 0,
+            space: 3,
+            flags: 0x3,
+        };
+        assert!(matches!(
+            g.create_com_root_signature_model(device, two_bits),
+            Err(GraphicsError::Unsupported("invalid root signature layout")),
+        ));
+
+        // Version 1 with descriptor flags.
+        let mut v1flags = observed_mixed_model();
+        v1flags.version = 1;
+        v1flags.parameters[0].binding = Binding::Descriptor {
+            kind: 3,
+            register: 0,
+            space: 3,
+            flags: 0x2,
+        };
+        assert!(matches!(
+            g.create_com_root_signature_model(device, v1flags),
+            Err(GraphicsError::Unsupported("invalid root signature layout")),
+        ));
+
+        // Zero root-constant count.
+        let mut zero_count = observed_mixed_model();
+        zero_count.parameters[1].binding = Binding::Constants {
+            register: 500,
+            space: 0,
+            count: 0,
+        };
+        assert!(matches!(
+            g.create_com_root_signature_model(device, zero_count),
+            Err(GraphicsError::Unsupported("invalid root signature layout")),
+        ));
+
+        // Unknown device.
+        assert!(matches!(
+            g.create_com_root_signature_model(
+                GraphicsHandle {
+                    id: u32::MAX,
+                    generation: 0
+                },
+                observed_mixed_model(),
+            ),
+            Err(GraphicsError::InvalidDeviceHandle),
+        ));
     }
 }

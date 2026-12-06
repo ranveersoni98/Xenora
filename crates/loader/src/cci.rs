@@ -1,0 +1,1245 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded ingestion of console shader containers.
+//!
+//! The public DirectX container formats are documented (DXBC parts, the DXIL
+//! program envelope and LLVM bitcode). The Xbox-specific `XDAT` directory,
+//! `XBCH` record and `FSSM` metadata structures are **not** publicly
+//! specified. This module implements one explicit, authored interpretation of
+//! those three records so that Xenora's own fixtures can exercise the full
+//! container -> native program -> RDNA2 -> Metal path. Every structure is
+//! bounds checked, alignment checked and rejected when malformed.
+//!
+//! This is not a claim that the authored layout matches Xbox hardware or a
+//! shipping title. A container that does not match the authored records is
+//! rejected with a precise diagnostic instead of being guessed at.
+
+use std::borrow::Cow;
+use std::fmt;
+
+/// Largest container the frontend accepts.
+pub const MAX_CONTAINER_BYTES: usize = 1 << 20;
+/// Largest number of DXBC parts accepted.
+pub const MAX_CONTAINER_PARTS: usize = 128;
+/// Largest number of XDAT directory entries accepted.
+pub const MAX_XDAT_ENTRIES: usize = 32;
+/// Largest native program code section accepted.
+pub const MAX_NATIVE_CODE_BYTES: usize = 1 << 20;
+
+pub const DXBC_MAGIC: [u8; 4] = *b"DXBC";
+pub const DXIL_MAGIC: [u8; 4] = *b"DXIL";
+pub const XDAT_MAGIC: [u8; 4] = *b"XDAT";
+pub const XBCH_MAGIC: [u8; 4] = *b"XBCH";
+pub const FSSM_MAGIC: [u8; 4] = *b"FSSM";
+pub const NATIVE_ENTRY_MAGIC: [u8; 4] = *b"NATV";
+pub const XR2S_MAGIC: [u8; 4] = *b"XR2S";
+
+const XDAT_ENTRY_BYTES: usize = 12;
+const XBCH_HEADER_BYTES: usize = 16;
+const FSSM_HEADER_BYTES: usize = 28;
+const XR2S_HEADER_BYTES: usize = 16;
+const DXIL_HEADER_BYTES: usize = 24;
+const DXBC_HEADER_BYTES: usize = 32;
+
+/// `XBCH` record flags. Only a stored record is implemented; a compressed
+/// record is rejected with [`CciError::UnknownCompression`].
+pub const XBCH_FLAG_STORED: u16 = 1;
+
+/// A shader stage named by a DXIL program version or an authored `FSSM`
+/// record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShaderStage {
+    Pixel,
+    Vertex,
+    Geometry,
+    Hull,
+    Domain,
+    Compute,
+    Mesh,
+    Amplification,
+}
+
+impl ShaderStage {
+    /// DXIL program kind (the high half of the program version word).
+    pub const fn dxil_kind(self) -> u16 {
+        match self {
+            Self::Pixel => 0,
+            Self::Vertex => 1,
+            Self::Geometry => 2,
+            Self::Hull => 3,
+            Self::Domain => 4,
+            Self::Compute => 5,
+            Self::Mesh => 6,
+            Self::Amplification => 7,
+        }
+    }
+
+    /// Authored `XR2S` / `FSSM` stage code.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Vertex => 0,
+            Self::Pixel => 1,
+            Self::Geometry => 2,
+            Self::Hull => 3,
+            Self::Domain => 4,
+            Self::Compute => 5,
+            Self::Mesh => 6,
+            Self::Amplification => 7,
+        }
+    }
+
+    pub const fn from_dxil_kind(kind: u16) -> Option<Self> {
+        Some(match kind {
+            0 => Self::Pixel,
+            1 => Self::Vertex,
+            2 => Self::Geometry,
+            3 => Self::Hull,
+            4 => Self::Domain,
+            5 => Self::Compute,
+            6 => Self::Mesh,
+            7 => Self::Amplification,
+            _ => return None,
+        })
+    }
+
+    pub const fn from_code(code: u32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Vertex,
+            1 => Self::Pixel,
+            2 => Self::Geometry,
+            3 => Self::Hull,
+            4 => Self::Domain,
+            5 => Self::Compute,
+            6 => Self::Mesh,
+            7 => Self::Amplification,
+            _ => return None,
+        })
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pixel => "pixel",
+            Self::Vertex => "vertex",
+            Self::Geometry => "geometry",
+            Self::Hull => "hull",
+            Self::Domain => "domain",
+            Self::Compute => "compute",
+            Self::Mesh => "mesh",
+            Self::Amplification => "amplification",
+        }
+    }
+}
+
+/// A rejected container, record or native program.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CciError {
+    /// The blob exceeds [`MAX_CONTAINER_BYTES`].
+    TooLarge,
+    /// A field points outside the blob or past a declared bound.
+    Truncated(&'static str),
+    /// A required magic is missing.
+    BadMagic(&'static str),
+    /// A size or offset violates its alignment rule.
+    Misaligned(&'static str),
+    /// An addition or multiplication overflowed.
+    Overflow(&'static str),
+    /// A directory is empty, duplicated or out of order.
+    BadDirectory(&'static str),
+    /// An entry offset points back inside its own directory instead of past it.
+    InsideDirectory(&'static str),
+    /// Two parts or entries overlap.
+    Overlap(&'static str),
+    /// A shader record declared a different stage than the caller expected.
+    StageMismatch {
+        expected: ShaderStage,
+        actual: ShaderStage,
+    },
+    /// A compression scheme other than the stored form is not implemented.
+    UnknownCompression(u16),
+    /// The container is structurally valid but names a record this frontend
+    /// does not implement.
+    Unsupported(&'static str),
+    /// The `XDAT` body does not follow Xenora's own authored directory
+    /// layout. The shipping console layout is not publicly documented, so
+    /// this classifies the mismatch with the authored interpretation; it is
+    /// not a claim that the container itself is malformed.
+    AuthoredXdat(Box<CciError>),
+}
+
+impl fmt::Display for CciError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => write!(formatter, "container exceeds the size bound"),
+            Self::Truncated(what) => write!(formatter, "container is truncated in {what}"),
+            Self::BadMagic(what) => write!(formatter, "{what} magic is missing"),
+            Self::Misaligned(what) => write!(formatter, "{what} violates alignment"),
+            Self::Overflow(what) => write!(formatter, "{what} overflows"),
+            Self::BadDirectory(what) => write!(formatter, "{what} directory is malformed"),
+            Self::InsideDirectory(what) => {
+                write!(formatter, "{what} points inside its own directory")
+            }
+            Self::Overlap(what) => write!(formatter, "{what} ranges overlap"),
+            Self::StageMismatch { expected, actual } => write!(
+                formatter,
+                "shader stage {} does not match expected {}",
+                actual.name(),
+                expected.name()
+            ),
+            Self::UnknownCompression(flags) => {
+                write!(formatter, "unsupported XBCH compression flags {flags:#06x}")
+            }
+            Self::Unsupported(what) => write!(formatter, "{what}"),
+            Self::AuthoredXdat(error) => write!(
+                formatter,
+                "the XDAT body does not match the authored XDAT directory layout ({error})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CciError {}
+
+fn word(bytes: &[u8], at: usize) -> Result<u32, CciError> {
+    let end = at.checked_add(4).ok_or(CciError::Overflow("word offset"))?;
+    let raw: [u8; 4] = bytes
+        .get(at..end)
+        .ok_or(CciError::Truncated("container field"))?
+        .try_into()
+        .map_err(|_| CciError::Truncated("container field"))?;
+    Ok(u32::from_le_bytes(raw))
+}
+
+fn tag(bytes: &[u8], at: usize) -> Result<[u8; 4], CciError> {
+    let end = at.checked_add(4).ok_or(CciError::Overflow("tag offset"))?;
+    bytes
+        .get(at..end)
+        .ok_or(CciError::Truncated("container tag"))?
+        .try_into()
+        .map_err(|_| CciError::Truncated("container tag"))
+}
+
+/// One DXBC part: its four-byte tag and the payload after the eight-byte
+/// `tag`/`size` header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DxbcPart<'a> {
+    pub tag: [u8; 4],
+    pub payload: &'a [u8],
+}
+
+/// A validated public DXBC container.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DxbcContainer<'a> {
+    pub checksum: [u8; 16],
+    pub parts: Vec<DxbcPart<'a>>,
+}
+
+impl<'a> DxbcContainer<'a> {
+    /// Parse a public DXBC container.
+    ///
+    /// `total size` at +24 must equal the blob length, the part count at +28
+    /// must be nonzero and bounded, every directory offset must fall past the
+    /// directory and every payload must fall inside the blob without overlap.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, CciError> {
+        if bytes.len() > MAX_CONTAINER_BYTES {
+            return Err(CciError::TooLarge);
+        }
+        if bytes.len() < DXBC_HEADER_BYTES {
+            return Err(CciError::Truncated("DXBC header"));
+        }
+        if tag(bytes, 0)? != DXBC_MAGIC {
+            return Err(CciError::BadMagic("DXBC"));
+        }
+        let checksum: [u8; 16] = bytes[4..20]
+            .try_into()
+            .map_err(|_| CciError::Truncated("DXBC checksum"))?;
+        let total = word(bytes, 24)? as usize;
+        let count = word(bytes, 28)? as usize;
+        if total != bytes.len() {
+            return Err(CciError::Truncated("DXBC total size"));
+        }
+        if count == 0 || count > MAX_CONTAINER_PARTS {
+            return Err(CciError::BadDirectory("DXBC part"));
+        }
+        let directory_end = DXBC_HEADER_BYTES
+            .checked_add(count.checked_mul(4).ok_or(CciError::Overflow(
+                "DXBC directory",
+            ))?)
+            .ok_or(CciError::Overflow("DXBC directory"))?;
+        if directory_end > total {
+            return Err(CciError::Truncated("DXBC directory"));
+        }
+
+        let mut parts = Vec::with_capacity(count);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = word(bytes, DXBC_HEADER_BYTES + index * 4)? as usize;
+            if offset < directory_end {
+                return Err(CciError::BadDirectory("DXBC part offset"));
+            }
+            let part_tag = tag(bytes, offset)?;
+            let size = word(
+                bytes,
+                offset
+                    .checked_add(4)
+                    .ok_or(CciError::Overflow("DXBC part"))?,
+            )? as usize;
+            let payload = offset
+                .checked_add(8)
+                .ok_or(CciError::Overflow("DXBC part"))?;
+            let end = payload
+                .checked_add(size)
+                .ok_or(CciError::Overflow("DXBC part"))?;
+            if end > total {
+                return Err(CciError::Truncated("DXBC part payload"));
+            }
+            if spans.iter().any(|&(start, stop)| offset < stop && start < end) {
+                return Err(CciError::Overlap("DXBC part"));
+            }
+            spans.push((offset, end));
+            parts.push(DxbcPart {
+                tag: part_tag,
+                payload: &bytes[payload..end],
+            });
+        }
+        Ok(Self { checksum, parts })
+    }
+
+    pub fn part(&self, wanted: &[u8; 4]) -> Option<&'a [u8]> {
+        self.parts
+            .iter()
+            .find(|part| &part.tag == wanted)
+            .map(|part| part.payload)
+    }
+}
+
+/// One resolved XDAT directory entry. `payload` already points at the entry's
+/// bytes inside the enclosing container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct XdatEntry<'a> {
+    pub tag: [u8; 4],
+    pub payload: &'a [u8],
+}
+
+/// The authored `XDAT` directory.
+///
+/// Layout: `XDAT`, `u32 entry_count`, then `entry_count` records of
+/// `{tag: [u8;4], offset: u32, size: u32}`. Offsets are relative to the start
+/// of the `XDAT` magic. Entries must not overlap and must stay inside the
+/// directory blob.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct XdatDirectory<'a> {
+    pub entries: Vec<XdatEntry<'a>>,
+}
+
+impl<'a> XdatDirectory<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, CciError> {
+        if bytes.len() < 8 {
+            return Err(CciError::Truncated("XDAT header"));
+        }
+        if tag(bytes, 0)? != XDAT_MAGIC {
+            return Err(CciError::BadMagic("XDAT"));
+        }
+        let count = word(bytes, 4)? as usize;
+        if count == 0 || count > MAX_XDAT_ENTRIES {
+            return Err(CciError::BadDirectory("XDAT entry"));
+        }
+        let directory_end = 8usize
+            .checked_add(
+                count
+                    .checked_mul(XDAT_ENTRY_BYTES)
+                    .ok_or(CciError::Overflow("XDAT directory"))?,
+            )
+            .ok_or(CciError::Overflow("XDAT directory"))?;
+        if directory_end > bytes.len() {
+            return Err(CciError::Truncated("XDAT directory"));
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(count);
+        for index in 0..count {
+            let at = 8 + index * XDAT_ENTRY_BYTES;
+            let entry_tag = tag(bytes, at)?;
+            let offset = word(bytes, at + 4)? as usize;
+            let size = word(bytes, at + 8)? as usize;
+            // Two distinct faults: an offset that points back into the
+            // directory, and one that breaks the authored four-byte record
+            // alignment. They are reported separately so a trace names the
+            // condition that actually fired.
+            if offset < directory_end {
+                return Err(CciError::InsideDirectory("XDAT entry offset"));
+            }
+            if !offset.is_multiple_of(4) {
+                return Err(CciError::Misaligned("XDAT entry offset"));
+            }
+            let end = offset
+                .checked_add(size)
+                .ok_or(CciError::Overflow("XDAT entry"))?;
+            if end > bytes.len() {
+                return Err(CciError::Truncated("XDAT entry payload"));
+            }
+            if spans.iter().any(|&(start, stop)| offset < stop && start < end) {
+                return Err(CciError::Overlap("XDAT entry"));
+            }
+            spans.push((offset, end));
+            entries.push(XdatEntry {
+                tag: entry_tag,
+                payload: &bytes[offset..end],
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn entry(&self, wanted: &[u8; 4]) -> Option<&XdatEntry<'a>> {
+        self.entries.iter().find(|entry| &entry.tag == wanted)
+    }
+}
+
+/// The two bodies a DXIL program envelope can carry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DxilProgram<'a> {
+    /// A standard LLVM bitcode module.
+    Bitcode(&'a [u8]),
+    /// The authored console `XDAT` directory instead of bitcode.
+    Xdat(XdatDirectory<'a>),
+}
+
+/// A validated DXIL program envelope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DxilEnvelope<'a> {
+    pub stage: ShaderStage,
+    pub shader_model: u8,
+    pub dxil_version: u32,
+    pub program: DxilProgram<'a>,
+}
+
+impl<'a> DxilEnvelope<'a> {
+    /// Parse the DXIL part of a container.
+    ///
+    /// The public header is `version`, `size_in_dwords`, `DXIL`,
+    /// `dxil_version`, `bitcode_offset_dwords` (relative to +8) and
+    /// `bitcode_size`. When the body at +24 begins with `XDAT` the console
+    /// directory replaces the bitcode and the declared bitcode region must be
+    /// the four-byte placeholder the console container carries. Otherwise the
+    /// declared region must begin with the LLVM bitcode magic.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, CciError> {
+        if bytes.len() > MAX_CONTAINER_BYTES {
+            return Err(CciError::TooLarge);
+        }
+        if bytes.len() < DXIL_HEADER_BYTES {
+            return Err(CciError::Truncated("DXIL header"));
+        }
+        let version = word(bytes, 0)?;
+        let declared = (word(bytes, 4)? as usize)
+            .checked_mul(4)
+            .ok_or(CciError::Overflow("DXIL size"))?;
+        if declared != bytes.len() {
+            return Err(CciError::Truncated("DXIL total size"));
+        }
+        if tag(bytes, 8)? != DXIL_MAGIC {
+            return Err(CciError::BadMagic("DXIL"));
+        }
+        let dxil_version = word(bytes, 12)?;
+        let relative_offset = word(bytes, 16)? as usize;
+        let bitcode_size = word(bytes, 20)? as usize;
+        if relative_offset < 16 || !relative_offset.is_multiple_of(4) {
+            return Err(CciError::Misaligned("DXIL bitcode offset"));
+        }
+        if bitcode_size == 0 {
+            return Err(CciError::Truncated("DXIL bitcode region"));
+        }
+        let start = 8usize
+            .checked_add(relative_offset)
+            .ok_or(CciError::Overflow("DXIL bitcode offset"))?;
+        let end = start
+            .checked_add(bitcode_size)
+            .ok_or(CciError::Overflow("DXIL bitcode size"))?;
+        let bitcode = bytes
+            .get(start..end)
+            .ok_or(CciError::Truncated("DXIL bitcode region"))?;
+
+        let kind = (version >> 16) as u16;
+        let stage = ShaderStage::from_dxil_kind(kind)
+            .ok_or(CciError::Unsupported("DXIL shader kind"))?;
+        let shader_model = (version & 0xff) as u8;
+
+        let body = &bytes[DXIL_HEADER_BYTES..];
+        let program = if body.len() >= 4 && body[..4] == XDAT_MAGIC {
+            if bitcode_size != 4 || end != bytes.len() || start <= DXIL_HEADER_BYTES {
+                return Err(CciError::Unsupported(
+                    "authored XDAT requires a trailing four-byte placeholder",
+                ));
+            }
+            // Every fault from here on belongs to Xenora's authored layout,
+            // which the public DXBC and DXIL headers above do not define.
+            DxilProgram::Xdat(XdatDirectory::parse(&bytes[DXIL_HEADER_BYTES..start])
+                .map_err(|error| CciError::AuthoredXdat(Box::new(error)))?)
+        } else {
+            if !bitcode.starts_with(b"BC\xc0\xde") {
+                return Err(CciError::BadMagic("LLVM bitcode"));
+            }
+            DxilProgram::Bitcode(bitcode)
+        };
+
+        Ok(Self {
+            stage,
+            shader_model,
+            dxil_version,
+            program,
+        })
+    }
+}
+
+/// A validated authored `XBCH` record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct XbchRecord<'a> {
+    pub version: u16,
+    pub flags: u16,
+    pub data: Cow<'a, [u8]>,
+}
+
+impl<'a> XbchRecord<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, CciError> {
+        if bytes.len() < XBCH_HEADER_BYTES {
+            return Err(CciError::Truncated("XBCH header"));
+        }
+        if tag(bytes, 0)? != XBCH_MAGIC {
+            return Err(CciError::BadMagic("XBCH"));
+        }
+        let version = u16::from_le_bytes(
+            bytes[4..6]
+                .try_into()
+                .map_err(|_| CciError::Truncated("XBCH version"))?,
+        );
+        if version != 1 {
+            return Err(CciError::Unsupported("XBCH version"));
+        }
+        let flags = u16::from_le_bytes(
+            bytes[6..8]
+                .try_into()
+                .map_err(|_| CciError::Truncated("XBCH flags"))?,
+        );
+        let raw_size = word(bytes, 8)? as usize;
+        let stored_size = word(bytes, 12)? as usize;
+        let payload = bytes
+            .get(XBCH_HEADER_BYTES..)
+            .ok_or(CciError::Truncated("XBCH payload"))?;
+        if stored_size != payload.len() {
+            return Err(CciError::Truncated("XBCH stored size"));
+        }
+        if raw_size > MAX_NATIVE_CODE_BYTES {
+            return Err(CciError::TooLarge);
+        }
+        if flags != XBCH_FLAG_STORED {
+            return Err(CciError::UnknownCompression(flags));
+        }
+        if raw_size != stored_size {
+            return Err(CciError::Truncated("XBCH expanded size"));
+        }
+        Ok(Self {
+            version,
+            flags,
+            data: Cow::Borrowed(payload),
+        })
+    }
+}
+
+/// The authored `FSSM` shader metadata record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FssmMetadata {
+    pub version: u16,
+    pub stage: ShaderStage,
+    /// Architecture identifier. `0x0000_1030` means gfx1030.
+    pub architecture: u32,
+    /// User SGPRs the native program expects to be initialized.
+    pub user_sgpr_count: u32,
+    /// The program reads `vertex_id`.
+    pub vertex_id: bool,
+    /// The program reads `instance_id`.
+    pub instance_id: bool,
+}
+
+impl FssmMetadata {
+    pub fn parse(bytes: &[u8]) -> Result<Self, CciError> {
+        if bytes.len() < FSSM_HEADER_BYTES {
+            return Err(CciError::Truncated("FSSM header"));
+        }
+        if tag(bytes, 0)? != FSSM_MAGIC {
+            return Err(CciError::BadMagic("FSSM"));
+        }
+        let version = u16::from_le_bytes(
+            bytes[4..6]
+                .try_into()
+                .map_err(|_| CciError::Truncated("FSSM version"))?,
+        );
+        if version != 1 {
+            return Err(CciError::Unsupported("FSSM version"));
+        }
+        let stage_code = u16::from_le_bytes(
+            bytes[6..8]
+                .try_into()
+                .map_err(|_| CciError::Truncated("FSSM stage"))?,
+        );
+        let stage = ShaderStage::from_code(u32::from(stage_code))
+            .ok_or(CciError::Unsupported("FSSM stage"))?;
+        let size = word(bytes, 8)? as usize;
+        if size != bytes.len() || size < FSSM_HEADER_BYTES {
+            return Err(CciError::Truncated("FSSM size"));
+        }
+        let architecture = word(bytes, 12)?;
+        let user_sgpr_count = word(bytes, 16)?;
+        let flags = word(bytes, 20)?;
+        if flags & !0b11 != 0 {
+            return Err(CciError::Unsupported("FSSM flag"));
+        }
+        if word(bytes, 24)? != 0 {
+            return Err(CciError::Unsupported("FSSM reserved field"));
+        }
+        Ok(Self {
+            version,
+            stage,
+            architecture,
+            user_sgpr_count,
+            vertex_id: flags & 1 != 0,
+            instance_id: flags & 2 != 0,
+        })
+    }
+}
+
+/// A native RDNA2 program extracted from the authored container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeProgram<'a> {
+    pub stage: ShaderStage,
+    /// gfx1030 instruction bytes, four-byte aligned.
+    pub code: &'a [u8],
+}
+
+/// Parse an authored `XR2S` native program container.
+pub fn parse_xr2s(bytes: &[u8], expected: ShaderStage) -> Result<NativeProgram<'_>, CciError> {
+    if bytes.len() < XR2S_HEADER_BYTES {
+        return Err(CciError::Truncated("XR2S header"));
+    }
+    if tag(bytes, 0)? != XR2S_MAGIC {
+        return Err(CciError::BadMagic("XR2S"));
+    }
+    let version = word(bytes, 4)?;
+    if version != 1 {
+        return Err(CciError::Unsupported("XR2S version"));
+    }
+    let stage_code = word(bytes, 8)?;
+    let stage = ShaderStage::from_code(stage_code)
+        .ok_or(CciError::Unsupported("XR2S stage"))?;
+    if stage != expected {
+        return Err(CciError::StageMismatch {
+            expected,
+            actual: stage,
+        });
+    }
+    let code_len = word(bytes, 12)? as usize;
+    if code_len == 0
+        || !code_len.is_multiple_of(4)
+        || code_len > MAX_NATIVE_CODE_BYTES
+    {
+        return Err(CciError::Misaligned("XR2S code length"));
+    }
+    if bytes.len() != XR2S_HEADER_BYTES + code_len {
+        return Err(CciError::Truncated("XR2S code"));
+    }
+    Ok(NativeProgram {
+        stage,
+        code: &bytes[XR2S_HEADER_BYTES..],
+    })
+}
+
+/// A fully ingested console shader.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConsoleShader<'a> {
+    pub stage: ShaderStage,
+    pub shader_model: u8,
+    pub dxil_version: u32,
+    pub metadata: Option<FssmMetadata>,
+    pub native: Vec<NativeProgram<'a>>,
+    /// Tags of every XDAT entry, including ones this frontend does not read.
+    pub entry_tags: Vec<[u8; 4]>,
+}
+
+impl<'a> ConsoleShader<'a> {
+    /// Ingest a DXBC container and extract every authored record.
+    ///
+    /// A standard bitcode program is returned with an empty `native` list; the
+    /// caller decides whether its own translation path can consume it.
+    pub fn parse(
+        bytes: &'a [u8],
+        expected: ShaderStage,
+    ) -> Result<Self, CciError> {
+        let container = DxbcContainer::parse(bytes)?;
+        let dxil = container
+            .part(&DXIL_MAGIC)
+            .ok_or(CciError::Unsupported("container has no DXIL part"))?;
+        let envelope = DxilEnvelope::parse(dxil)?;
+        if envelope.stage != expected {
+            return Err(CciError::StageMismatch {
+                expected,
+                actual: envelope.stage,
+            });
+        }
+        let mut metadata = None;
+        let mut native = Vec::new();
+        let mut entry_tags = Vec::new();
+        if let DxilProgram::Xdat(directory) = &envelope.program {
+            for entry in &directory.entries {
+                entry_tags.push(entry.tag);
+                match &entry.tag {
+                    b"NATV" => {
+                        if !native.is_empty() {
+                            return Err(CciError::BadDirectory("duplicate NATV entry"));
+                        }
+                        let record = XbchRecord::parse(entry.payload)?;
+                        match record.data {
+                            Cow::Borrowed(data) => {
+                                native.push(parse_xr2s(data, expected)?);
+                            }
+                            Cow::Owned(_) => {
+                                return Err(CciError::Unsupported(
+                                    "expanded XBCH records are not implemented",
+                                ));
+                            }
+                        }
+                    }
+                    b"FSSM" => {
+                        if metadata.is_some() {
+                            return Err(CciError::BadDirectory("duplicate FSSM entry"));
+                        }
+                        let parsed = FssmMetadata::parse(entry.payload)?;
+                        if parsed.stage != expected {
+                            return Err(CciError::StageMismatch {
+                                expected,
+                                actual: parsed.stage,
+                            });
+                        }
+                        metadata = Some(parsed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self {
+            stage: envelope.stage,
+            shader_model: envelope.shader_model,
+            dxil_version: envelope.dxil_version,
+            metadata,
+            native,
+            entry_tags,
+        })
+    }
+
+    pub fn code(&self, stage: ShaderStage) -> Option<&'a [u8]> {
+        self.native
+            .iter()
+            .find(|program| program.stage == stage)
+            .map(|program| program.code)
+    }
+}
+
+/// Authored container builder used by fixtures and tests.
+///
+/// This is deliberately small: it only emits structures this module accepts.
+#[derive(Clone, Debug, Default)]
+pub struct ContainerBuilder {
+    parts: Vec<([u8; 4], Vec<u8>)>,
+}
+
+impl ContainerBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn part(mut self, tag: [u8; 4], payload: Vec<u8>) -> Self {
+        self.parts.push((tag, payload));
+        self
+    }
+
+    /// Emit the DXBC container.
+    pub fn build(self) -> Vec<u8> {
+        let count = self.parts.len();
+        let directory_end = DXBC_HEADER_BYTES + count * 4;
+        let mut offsets = Vec::with_capacity(count);
+        let mut cursor = directory_end;
+        for (_, payload) in &self.parts {
+            offsets.push(cursor);
+            cursor += 8 + payload.len();
+        }
+        let mut out = vec![0u8; cursor];
+        out[..4].copy_from_slice(&DXBC_MAGIC);
+        out[20..24].copy_from_slice(&1u32.to_le_bytes());
+        out[24..28].copy_from_slice(&(cursor as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&(count as u32).to_le_bytes());
+        for (index, ((tag_bytes, payload), offset)) in
+            self.parts.iter().zip(offsets).enumerate()
+        {
+            out[32 + index * 4..36 + index * 4]
+                .copy_from_slice(&(offset as u32).to_le_bytes());
+            out[offset..offset + 4].copy_from_slice(tag_bytes);
+            out[offset + 4..offset + 8]
+                .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            out[offset + 8..offset + 8 + payload.len()].copy_from_slice(payload);
+        }
+        out
+    }
+}
+
+/// Build an authored DXIL part carrying the given stage and XDAT payload.
+pub fn build_dxil_part(stage: ShaderStage, model: u8, xdat: &[u8]) -> Vec<u8> {
+    // Header (24 bytes), XDAT directory, then the four-byte placeholder the
+    // declared bitcode region points at.
+    let body_len = DXIL_HEADER_BYTES + xdat.len() + 4;
+    let mut out = vec![0u8; body_len];
+    let version = (u32::from(stage.dxil_kind()) << 16) | u32::from(model);
+    out[0..4].copy_from_slice(&version.to_le_bytes());
+    out[4..8].copy_from_slice(&((body_len / 4) as u32).to_le_bytes());
+    out[8..12].copy_from_slice(&DXIL_MAGIC);
+    out[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+    let placeholder_offset = DXIL_HEADER_BYTES + xdat.len() - 8;
+    out[16..20].copy_from_slice(&(placeholder_offset as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&4u32.to_le_bytes());
+    out[DXIL_HEADER_BYTES..DXIL_HEADER_BYTES + xdat.len()].copy_from_slice(xdat);
+    out
+}
+
+/// Build an authored XDAT directory from `(tag, payload)` entries.
+pub fn build_xdat(entries: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    assert!(!entries.is_empty() && entries.len() <= MAX_XDAT_ENTRIES);
+    let directory_end = 8 + entries.len() * XDAT_ENTRY_BYTES;
+    let mut cursor = directory_end;
+    let mut offsets = Vec::with_capacity(entries.len());
+    for (_, payload) in entries {
+        offsets.push(cursor);
+        cursor += payload.len();
+    }
+    let mut out = vec![0u8; cursor];
+    out[..4].copy_from_slice(&XDAT_MAGIC);
+    out[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (index, ((entry_tag, payload), offset)) in
+        entries.iter().zip(offsets).enumerate()
+    {
+        let at = 8 + index * XDAT_ENTRY_BYTES;
+        out[at..at + 4].copy_from_slice(entry_tag);
+        out[at + 4..at + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+        out[at + 8..at + 12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        out[offset..offset + payload.len()].copy_from_slice(payload);
+    }
+    out
+}
+
+/// Build an authored stored `XBCH` record.
+pub fn build_xbch(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; XBCH_HEADER_BYTES + data.len()];
+    out[..4].copy_from_slice(&XBCH_MAGIC);
+    out[4..6].copy_from_slice(&1u16.to_le_bytes());
+    out[6..8].copy_from_slice(&XBCH_FLAG_STORED.to_le_bytes());
+    out[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    out[XBCH_HEADER_BYTES..].copy_from_slice(data);
+    out
+}
+
+/// Build the authored `FSSM` metadata record.
+pub fn build_fssm(stage: ShaderStage, user_sgprs: u32, flags: u32) -> Vec<u8> {
+    let mut out = vec![0u8; FSSM_HEADER_BYTES];
+    out[..4].copy_from_slice(&FSSM_MAGIC);
+    out[4..6].copy_from_slice(&1u16.to_le_bytes());
+    out[6..8].copy_from_slice(&(stage.code() as u16).to_le_bytes());
+    out[8..12].copy_from_slice(&(FSSM_HEADER_BYTES as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&0x0000_1030u32.to_le_bytes());
+    out[16..20].copy_from_slice(&user_sgprs.to_le_bytes());
+    out[20..24].copy_from_slice(&flags.to_le_bytes());
+    out
+}
+
+/// Build an authored `XR2S` native program container.
+pub fn build_xr2s(stage: ShaderStage, code: &[u8]) -> Vec<u8> {
+    assert!(code.len().is_multiple_of(4));
+    let mut out = vec![0u8; XR2S_HEADER_BYTES + code.len()];
+    out[..4].copy_from_slice(&XR2S_MAGIC);
+    out[4..8].copy_from_slice(&1u32.to_le_bytes());
+    out[8..12].copy_from_slice(&stage.code().to_le_bytes());
+    out[12..16].copy_from_slice(&(code.len() as u32).to_le_bytes());
+    out[XR2S_HEADER_BYTES..].copy_from_slice(code);
+    out
+}
+
+/// Assemble a complete authored console shader container for one stage.
+pub fn build_console_shader(
+    stage: ShaderStage,
+    model: u8,
+    code: &[u8],
+    user_sgprs: u32,
+    flags: u32,
+) -> Vec<u8> {
+    let xdat = build_xdat(&[
+        (NATIVE_ENTRY_MAGIC, build_xbch(&build_xr2s(stage, code))),
+        (FSSM_MAGIC, build_fssm(stage, user_sgprs, flags)),
+    ]);
+    ContainerBuilder::new()
+        .part(*b"SFI0", vec![0u8; 8])
+        .part(
+            *b"ISG1",
+            vec![0u8; 8],
+        )
+        .part(*b"DXIL", build_dxil_part(stage, model, &xdat))
+        .build()
+}
+
+/// Largest number of `XDAT` directory entries a structure trace reads.
+const MAX_TRACED_XDAT_ENTRIES: usize = 8;
+
+/// Render a four-character tag for a diagnostic. A tag is printed only when
+/// every byte is printable ASCII; anything else is reported as `non-ascii`,
+/// so a trace line can never carry program bytes sitting where a tag was
+/// expected.
+fn fourcc(tag: &[u8; 4]) -> String {
+    if tag.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
+        format!("'{}'", std::str::from_utf8(tag).unwrap_or("non-ascii"))
+    } else {
+        "non-ascii".to_string()
+    }
+}
+
+fn decimal(value: Option<u32>) -> String {
+    value.map_or_else(|| "none".to_string(), |value| value.to_string())
+}
+
+fn hexadecimal(value: Option<u32>) -> String {
+    value.map_or_else(|| "none".to_string(), |value| format!("{value:#x}"))
+}
+
+/// A structure-only description of a shader container for diagnostics.
+///
+/// Each line reports sizes, offsets, counts and four-character tags. The
+/// `xdat` lines read the body with Xenora's own authored directory layout and
+/// say so, because the shipping console layout is not publicly documented. No
+/// program bytes are ever included, so the lines can be traced from a
+/// compatibility run without logging shader content.
+pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
+    let mut lines = vec![format!("bytes={}", bytes.len())];
+    let container = match DxbcContainer::parse(bytes) {
+        Ok(container) => container,
+        Err(error) => {
+            lines.push(format!("dxbc: rejected: {error}"));
+            return lines;
+        }
+    };
+    let parts = container
+        .parts
+        .iter()
+        .map(|part| format!("{}({})", fourcc(&part.tag), part.payload.len()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    lines.push(format!(
+        "dxbc parts={}: {parts}",
+        container.parts.len()
+    ));
+
+    let Some(dxil) = container.part(&DXIL_MAGIC) else {
+        return lines;
+    };
+    // The public DXIL part header: program version, size in dwords, `DXIL`,
+    // DXIL version, bitcode offset in dwords relative to +8, bitcode size.
+    let field = |at: usize| word(dxil, at).ok();
+    let program_version = field(0);
+    let kind = program_version
+        .and_then(|version| ShaderStage::from_dxil_kind((version >> 16) as u16))
+        .map_or_else(|| "unknown".to_string(), |stage| stage.name().to_string());
+    lines.push(format!(
+        "dxil part_bytes={} program_version={} kind={kind} model={} dxil_version={} bitcode_offset_dwords={} bitcode_size={}",
+        dxil.len(),
+        hexadecimal(program_version),
+        decimal(program_version.map(|version| version & 0xff)),
+        hexadecimal(field(12)),
+        decimal(field(16)),
+        decimal(field(20)),
+    ));
+
+    let Some(body) = dxil.get(DXIL_HEADER_BYTES..) else {
+        return lines;
+    };
+    let body_tag = body.get(..4).and_then(|raw| raw.try_into().ok());
+    lines.push(format!(
+        "dxil body_bytes={} body_tag={}",
+        body.len(),
+        body_tag.map_or_else(|| "none".to_string(), |tag| fourcc(&tag))
+    ));
+    if body_tag != Some(XDAT_MAGIC) {
+        return lines;
+    }
+    let xdat_field = |at: usize| word(body, at).ok();
+    let count = xdat_field(4);
+    lines.push(format!(
+        "xdat authored-layout reading: count={} directory_bytes={}",
+        decimal(count),
+        count.map_or_else(
+            || "none".to_string(),
+            |count| 8usize.saturating_add(count as usize * XDAT_ENTRY_BYTES).to_string()
+        ),
+    ));
+    for index in 0..count.map_or(0, |count| (count as usize).min(MAX_TRACED_XDAT_ENTRIES)) {
+        let at = 8 + index * XDAT_ENTRY_BYTES;
+        let entry_tag = body.get(at..at + 4).and_then(|raw| raw.try_into().ok());
+        lines.push(format!(
+            "xdat entry[{index}] tag={} offset={} size={}",
+            entry_tag.map_or_else(|| "none".to_string(), |tag| fourcc(&tag)),
+            decimal(xdat_field(at + 4)),
+            decimal(xdat_field(at + 8)),
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CODE: &[u8] = &[0x00, 0x00, 0x81, 0xbf];
+
+    fn shader(stage: ShaderStage) -> Vec<u8> {
+        build_console_shader(stage, 6, CODE, 2, 0b11)
+    }
+
+    #[test]
+    fn ingests_authored_container_and_extracts_every_record() {
+        let bytes = shader(ShaderStage::Vertex);
+        let shader = ConsoleShader::parse(&bytes, ShaderStage::Vertex).unwrap();
+        assert_eq!(shader.stage, ShaderStage::Vertex);
+        assert_eq!(shader.shader_model, 6);
+        assert_eq!(shader.dxil_version, 0x106);
+        let metadata = shader.metadata.unwrap();
+        assert_eq!(metadata.architecture, 0x1030);
+        assert_eq!(metadata.user_sgpr_count, 2);
+        assert!(metadata.vertex_id && metadata.instance_id);
+        assert_eq!(shader.code(ShaderStage::Vertex), Some(CODE));
+        assert_eq!(
+            shader.entry_tags,
+            vec![NATIVE_ENTRY_MAGIC, FSSM_MAGIC]
+        );
+    }
+
+    #[test]
+    fn rejects_a_container_with_the_wrong_stage() {
+        let bytes = shader(ShaderStage::Vertex);
+        assert_eq!(
+            ConsoleShader::parse(&bytes, ShaderStage::Pixel).unwrap_err(),
+            CciError::StageMismatch {
+                expected: ShaderStage::Pixel,
+                actual: ShaderStage::Vertex,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_dxbc_directory() {
+        let mut bytes = shader(ShaderStage::Vertex);
+        bytes[28..32].copy_from_slice(&200u32.to_le_bytes());
+        assert!(matches!(
+            DxbcContainer::parse(&bytes),
+            Err(CciError::BadDirectory("DXBC part"))
+        ));
+        let mut bytes = shader(ShaderStage::Vertex);
+        bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            DxbcContainer::parse(&bytes),
+            Err(CciError::Truncated("DXBC total size"))
+        ));
+    }
+
+    #[test]
+    fn rejects_overlapping_xdat_entries() {
+        let mut xdat = build_xdat(&[
+            (NATIVE_ENTRY_MAGIC, vec![0u8; 16]),
+            (FSSM_MAGIC, vec![0u8; 16]),
+        ]);
+        // Make the second entry start inside the first.
+        let first = u32::from_le_bytes(xdat[12..16].try_into().unwrap());
+        xdat[24..28].copy_from_slice(&first.to_le_bytes());
+        assert!(matches!(
+            XdatDirectory::parse(&xdat),
+            Err(CciError::Overlap("XDAT entry"))
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_compression_and_bad_sizes() {
+        let mut record = build_xbch(CODE);
+        record[6..8].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            XbchRecord::parse(&record).unwrap_err(),
+            CciError::UnknownCompression(0)
+        );
+        let mut record = build_xbch(CODE);
+        record[12..16].copy_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(
+            XbchRecord::parse(&record),
+            Err(CciError::Truncated("XBCH stored size"))
+        ));
+    }
+
+    #[test]
+    fn rejects_bitcode_without_the_llvm_magic() {
+        let body = vec![0u8; 32];
+        let mut part = vec![0u8; 24];
+        part[0..4].copy_from_slice(&0x0001_0066u32.to_le_bytes());
+        part[8..12].copy_from_slice(&DXIL_MAGIC);
+        part[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+        part[16..20].copy_from_slice(&16u32.to_le_bytes());
+        part[20..24].copy_from_slice(&4u32.to_le_bytes());
+        part.extend_from_slice(&body);
+        let words = (part.len() / 4) as u32;
+        part[4..8].copy_from_slice(&words.to_le_bytes());
+        assert_eq!(
+            DxilEnvelope::parse(&part).unwrap_err(),
+            CciError::BadMagic("LLVM bitcode")
+        );
+    }
+
+    #[test]
+    fn accepts_a_standard_bitcode_envelope() {
+        let mut part = vec![0u8; 24];
+        part[0..4].copy_from_slice(&0x0000_0066u32.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+        part[8..12].copy_from_slice(&DXIL_MAGIC);
+        part[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+        part[16..20].copy_from_slice(&16u32.to_le_bytes());
+        part[20..24].copy_from_slice(&8u32.to_le_bytes());
+        part.extend_from_slice(&[0u8; 8]);
+        part[24..28].copy_from_slice(b"BC\xc0\xde");
+        let envelope = DxilEnvelope::parse(&part).unwrap();
+        assert_eq!(envelope.stage, ShaderStage::Pixel);
+        assert!(matches!(envelope.program, DxilProgram::Bitcode(_)));
+    }
+
+    #[test]
+    fn rejects_malformed_fssm_and_xr2s() {
+        let mut fssm = build_fssm(ShaderStage::Vertex, 1, 0);
+        fssm[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            FssmMetadata::parse(&fssm).unwrap_err(),
+            CciError::Unsupported("FSSM reserved field")
+        );
+        let mut program = build_xr2s(ShaderStage::Vertex, CODE);
+        program[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_xr2s(&program, ShaderStage::Vertex).unwrap_err(),
+            CciError::StageMismatch {
+                expected: ShaderStage::Vertex,
+                actual: ShaderStage::Pixel,
+            }
+        );
+        let program = build_xr2s(ShaderStage::Vertex, CODE);
+        assert!(matches!(
+            parse_xr2s(&program, ShaderStage::Vertex),
+            Ok(native) if native.code == CODE
+        ));
+    }
+
+    #[test]
+    fn authored_xdat_requires_a_trailing_four_byte_placeholder() {
+        let xdat = build_xdat(&[(FSSM_MAGIC, build_fssm(ShaderStage::Vertex, 0, 0))]);
+        let mut part = build_dxil_part(ShaderStage::Vertex, 6, &xdat);
+        part[20..24].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            DxilEnvelope::parse(&part).unwrap_err(),
+            CciError::Truncated("DXIL bitcode region")
+        );
+
+        let mut part = build_dxil_part(ShaderStage::Vertex, 6, &xdat);
+        part[16..20].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            DxilEnvelope::parse(&part).unwrap_err(),
+            CciError::Unsupported("authored XDAT requires a trailing four-byte placeholder")
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_authored_executable_entries() {
+        let program = build_xbch(&build_xr2s(ShaderStage::Vertex, CODE));
+        let xdat = build_xdat(&[
+            (NATIVE_ENTRY_MAGIC, program.clone()),
+            (NATIVE_ENTRY_MAGIC, program),
+        ]);
+        let bytes = ContainerBuilder::new()
+            .part(DXIL_MAGIC, build_dxil_part(ShaderStage::Vertex, 6, &xdat))
+            .build();
+        assert_eq!(
+            ConsoleShader::parse(&bytes, ShaderStage::Vertex).unwrap_err(),
+            CciError::BadDirectory("duplicate NATV entry")
+        );
+    }
+
+    #[test]
+    fn xdat_rejections_name_the_condition_that_fired() {
+        // One entry: the directory ends at 8 + 12 = 20 and the payload
+        // starts there.
+        let xdat = build_xdat(&[(FSSM_MAGIC, build_fssm(ShaderStage::Vertex, 0, 0))]);
+        assert!(XdatDirectory::parse(&xdat).is_ok());
+
+        // An offset of 12 points back inside the directory.
+        let mut inside = xdat.clone();
+        inside[12..16].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            XdatDirectory::parse(&inside),
+            Err(CciError::InsideDirectory("XDAT entry offset"))
+        );
+
+        // An offset of 21 is past the directory but not four-byte aligned.
+        let mut misaligned = xdat;
+        misaligned[12..16].copy_from_slice(&21u32.to_le_bytes());
+        assert_eq!(
+            XdatDirectory::parse(&misaligned),
+            Err(CciError::Misaligned("XDAT entry offset"))
+        );
+    }
+
+    #[test]
+    fn authored_layout_faults_are_labelled_as_authored() {
+        let mut xdat = build_xdat(&[(FSSM_MAGIC, build_fssm(ShaderStage::Vertex, 0, 0))]);
+        xdat[12..16].copy_from_slice(&12u32.to_le_bytes());
+        let bytes = ContainerBuilder::new()
+            .part(DXIL_MAGIC, build_dxil_part(ShaderStage::Vertex, 6, &xdat))
+            .build();
+        assert_eq!(
+            ConsoleShader::parse(&bytes, ShaderStage::Vertex).unwrap_err(),
+            CciError::AuthoredXdat(Box::new(CciError::InsideDirectory(
+                "XDAT entry offset"
+            )))
+        );
+        // The text names the authored interpretation instead of blaming the
+        // container for a layout the public headers do not define.
+        let text = ConsoleShader::parse(&bytes, ShaderStage::Vertex)
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("authored XDAT directory layout"), "{text}");
+    }
+
+    #[test]
+    fn structure_lines_report_structure_only() {
+        let lines = structure_lines(&shader(ShaderStage::Vertex)).join("\n");
+        assert!(lines.contains("'SFI0'(8)"), "{lines}");
+        assert!(lines.contains("'ISG1'(8)"), "{lines}");
+        assert!(lines.contains("kind=vertex model=6"), "{lines}");
+        assert!(lines.contains("body_tag='XDAT'"), "{lines}");
+        assert!(lines.contains("xdat authored-layout reading: count=2"), "{lines}");
+        assert!(lines.contains("entry[0] tag='NATV'"), "{lines}");
+        assert!(lines.contains("entry[1] tag='FSSM'"), "{lines}");
+
+        // A tag that is not printable ASCII is never rendered as text, and
+        // the program bytes are never part of the description.
+        let secret = [0x5a, 0xa5, 0x0f, 0xf0, 0x11, 0x22, 0x33, 0x44];
+        let bytes = ContainerBuilder::new()
+            .part([0xff, 0xc0, 0xde, 0x00], secret.to_vec())
+            .build();
+        let lines = structure_lines(&bytes).join("\n");
+        assert!(lines.contains("non-ascii(8)"), "{lines}");
+        assert!(!lines.contains(&format!("{:02x}", secret[0])), "{lines}");
+
+        // A blob that is not a DXBC container is reported as such.
+        let lines = structure_lines(&[0u8; 40]).join("\n");
+        assert!(lines.contains("dxbc: rejected: DXBC magic is missing"), "{lines}");
+    }
+}

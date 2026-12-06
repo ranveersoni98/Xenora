@@ -1973,6 +1973,31 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 );
                 return Ok(result);
             }
+
+            // CLXXXV: attributed physical-memory reservation.
+            if let Some(result) = phoenix_clxxxv_reserve(
+                m,
+                a.rcx,
+                a.rdx,
+                a.r8,
+                a.r9,
+                fifth,
+                std::env::var_os(
+                    "XENORA_CLXXXV_PHYSICAL_RESERVE"
+                ).is_some_and(|v| v == "1"),
+            ) {
+                let (logical, resident) =
+                    m.wave50_xmem_usage();
+
+                eprintln!(
+                    "[CLXXXV] physical reserve size={:#x} base={result:#x} attributes={:#x} protection={fifth:#x} logical={logical} resident={resident}",
+                    a.rdx,
+                    a.r9,
+                );
+
+                return Ok(result);
+            }
+
             match (a.r8 as u32, a.r9 as u32, fifth) {
                 (0x20402000, 0x21, 4) | (0x20402000, 3, 0x801) => {
                     Ok(m.wave48_reserve_gpu_va(0, a.rdx).unwrap_or(0))
@@ -12968,5 +12993,275 @@ mod phoenix_cxxv_tests {
         assert!(m.wave48_release_gpu_va(p));
         assert!(m.wave48_release_gpu_va(q));
         assert_eq!(m.wave50_xmem_usage(), before);
+    }
+}
+
+
+// CLXXXV: experimental attributed reservation.
+//
+// Reserve guest virtual addresses only. Physical pages
+// are installed separately by XMemMapPhysicalPages.
+//
+// The native console cache semantics remain unverified.
+
+const CLXXXV_RESERVATION_SIZE: u64 = 0x185c00000;
+
+fn phoenix_clxxxv_reserve(
+    memory: &mut GuestMemory,
+    address: u64,
+    size: u64,
+    kind: u64,
+    attributes: u64,
+    protection: u32,
+    enabled: bool,
+) -> Option<u64> {
+    if !enabled
+        || (address, size, kind, attributes, protection)
+            != (
+                0,
+                CLXXXV_RESERVATION_SIZE,
+                0x20402000,
+                0x23,
+                0x2004,
+            )
+    {
+        return None;
+    }
+
+    let base = match memory.cxxvi_reserve_placeholder(size) {
+        Ok(base) => base,
+
+        Err(error) => {
+            eprintln!(
+                "[CLXXXV] reservation failed size={size:#x} error={error:?}"
+            );
+
+            return Some(0);
+        }
+    };
+
+    match memory.cxxvi_replace_placeholder(
+        base,
+        size,
+        protection,
+    ) {
+        Ok(result) => Some(result),
+
+        Err(error) => {
+            let rolled_back =
+                memory.wave48_release_gpu_va(base);
+
+            eprintln!(
+                "[CLXXXV] attribute installation failed base={base:#x} error={error:?} rollback={rolled_back}"
+            );
+
+            Some(0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod phoenix_clxxxv_tests {
+    use super::*;
+
+    fn reserve(
+        memory: &mut GuestMemory,
+        enabled: bool,
+    ) -> Option<u64> {
+        phoenix_clxxxv_reserve(
+            memory,
+            0,
+            CLXXXV_RESERVATION_SIZE,
+            0x20402000,
+            0x23,
+            0x2004,
+            enabled,
+        )
+    }
+
+    #[test]
+    fn phoenix_clxxxv_exact_contract() {
+        let mut m = GuestMemory::new();
+
+        // No configured aperture: fail without mutation.
+        assert_eq!(reserve(&mut m, true), Some(0));
+
+        m.wave48_configure_gpu_va(4).unwrap();
+
+        assert_eq!(reserve(&mut m, false), None);
+
+        for (kind, attr, protect) in [
+            (0x20402001, 0x23, 0x2004),
+            (0x20402000, 0x24, 0x2004),
+            (0x20402000, 0x23, 4),
+        ] {
+            assert_eq!(
+                phoenix_clxxxv_reserve(
+                    &mut m,
+                    0,
+                    CLXXXV_RESERVATION_SIZE,
+                    kind,
+                    attr,
+                    protect,
+                    true,
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn phoenix_clxxxv_sparse_reservation() {
+        let mut m = GuestMemory::new();
+
+        m.wave48_configure_gpu_va(4).unwrap();
+
+        let before = m.wave50_xmem_usage();
+        let base = reserve(&mut m, true).unwrap();
+
+        assert_ne!(base, 0);
+        assert_eq!(base % 65536, 0);
+
+        // Reservation alone must not expose accessible bytes.
+        assert!(!m.can_read(base, 1));
+        assert!(!m.can_write(base, 1));
+
+        assert!(!m.can_read(
+            base + CLXXXV_RESERVATION_SIZE - 1,
+            1,
+        ));
+
+        // No logical commit or resident backing yet.
+        assert_eq!(m.wave50_xmem_usage(), before);
+
+        // Prevent overlapping allocations.
+        assert!(
+            m.wave48_reserve_gpu_va(
+                base,
+                65536,
+            ).is_err()
+        );
+
+        assert!(m.wave48_release_gpu_va(base));
+        assert_eq!(m.wave50_xmem_usage(), before);
+    }
+
+    #[test]
+    fn phoenix_clxxxv_full_physical_mapping() {
+        let mut m = GuestMemory::new();
+
+        m.wave48_configure_gpu_va(4).unwrap();
+
+        m.map_region(
+            0x100000,
+            0x100000,
+            MemoryPermissions::READ_WRITE,
+        ).unwrap();
+
+        let count_ptr = 0x100000;
+        let array = 0x100008;
+
+        let pages = CLXXXV_RESERVATION_SIZE / 65536;
+
+        assert_eq!(pages, 99776);
+
+        m.write_u64(count_ptr, pages).unwrap();
+
+        // Exercise the actual extended allocation when enabled,
+        // otherwise verify the shared physical backing mechanism.
+        let flags =
+            if std::env::var_os(
+                "XENORA_CLXXXIV_PHYSICAL_FLAGS"
+            ).is_some_and(|v| v == "1") {
+                0x380
+            } else {
+                0x280
+            };
+
+        assert_eq!(
+            m.cxiv_allocate_pages(
+                flags,
+                count_ptr,
+                array,
+            ),
+            Ok(pages)
+        );
+
+        let before = m.wave50_xmem_usage();
+        let base = reserve(&mut m, true).unwrap();
+
+        assert_ne!(base, 0);
+
+        // Reject duplicate page tokens before mapping.
+        let first = m.read_u64(array).unwrap();
+        let second = m.read_u64(array + 8).unwrap();
+
+        m.write_u64(array + 8, first).unwrap();
+
+        assert!(
+            m.cxxvii_map_physical_pages(
+                base,
+                pages,
+                array,
+            ).is_err()
+        );
+
+        assert_eq!(m.wave50_xmem_usage(), before);
+
+        m.write_u64(array + 8, second).unwrap();
+
+        // Install the complete physical mapping.
+        assert_eq!(
+            m.cxxvii_map_physical_pages(
+                base,
+                pages,
+                array,
+            ),
+            Ok(base)
+        );
+
+        let last = base + CLXXXV_RESERVATION_SIZE - 1;
+
+        assert_eq!(m.read_u8(base), Ok(0));
+        assert_eq!(m.read_u8(last), Ok(0));
+
+        let mapped = m.wave50_xmem_usage();
+
+        assert_eq!(
+            mapped.0,
+            before.0 + CLXXXV_RESERVATION_SIZE
+        );
+
+        // No dense allocation.
+        assert_eq!(mapped.1, before.1);
+
+        m.write_u8(base, 0x5a).unwrap();
+        m.write_u8(last, 0xa5).unwrap();
+
+        assert_eq!(m.read_u8(base), Ok(0x5a));
+        assert_eq!(m.read_u8(last), Ok(0xa5));
+
+        assert!(
+            m.cxxviii_is_physical_span(
+                base,
+                CLXXXV_RESERVATION_SIZE,
+            )
+        );
+
+        // Reject duplicate mapping and freeing mapped pages.
+        assert!(
+            m.cxxvii_map_physical_pages(
+                base,
+                pages,
+                array,
+            ).is_err()
+        );
+
+        assert!(
+            m.cxiv_free_pages(
+                pages,
+                array,
+            ).is_err()
+        );
     }
 }

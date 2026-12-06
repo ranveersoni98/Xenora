@@ -33649,6 +33649,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CreateCommandListX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateCommandQueue"
     },
     {
@@ -33669,7 +33679,27 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CreateCommandSignature"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateCommittedResource"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateCommittedResource3X"
     },
     {
       "data_import": false,
@@ -33719,6 +33749,46 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CreatePipelineStateX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreatePlacedResourceX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateQueryHeap"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateRawSrvX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateRtv"
     },
     {
@@ -33740,6 +33810,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSampler"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateSamplerX"
     },
     {
       "data_import": false,
@@ -33869,6 +33949,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "HeapCpuStartAbi"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "HeapGetDesc"
     },
     {
@@ -33880,6 +33970,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapGpuStart"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HeapGpuStartAbi"
     },
     {
       "data_import": false,
@@ -34109,6 +34209,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ListXFlushGpuCacheRange"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListXFlushShaderCacheRange"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ObjectSetName"
     },
     {
@@ -34180,6 +34300,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "QueueWait"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegisterPagePool"
     },
     {
       "data_import": false,
@@ -37715,6 +37845,76 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
+      "library": "xenora_phoenix_codecvt_char.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AlwaysNoConv"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_codecvt_char.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Encoding"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_codecvt_char.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "In"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_codecvt_char.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Length"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_codecvt_char.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "MaxLength"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_codecvt_char.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Out"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_codecvt_char.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Unshift"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
       "library": "xenora_phoenix_facet.dll",
       "source": "manual",
       "status": "partial",
@@ -37740,6 +37940,126 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "Incref"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IsRange"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IsScalar"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LowerRange"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LowerScalar"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NarrowRange"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NarrowScalar"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ScanIs"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ScanNot"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UpperRange"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UpperScalar"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WidenRange"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_wide_ctype.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WidenScalar"
     },
     {
       "data_import": false,
@@ -39435,15 +39755,15 @@
   "summary": {
     "aliases": 1341,
     "api_set_aliases": 1051,
-    "canonical_services": 2482,
+    "canonical_services": 2514,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 436,
     "implicit_status_services": 19,
-    "libraries": 120,
-    "manual_services": 1326,
+    "libraries": 122,
+    "manual_services": 1358,
     "ordinal_aliases": 47,
-    "partial": 1968,
+    "partial": 2000,
     "structural_consistency_findings": 150,
     "stub": 78,
     "typed_registry_entries": 1156,

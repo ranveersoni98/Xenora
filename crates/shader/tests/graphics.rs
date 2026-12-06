@@ -275,6 +275,81 @@ fn refuses_unsupported_interpolation_and_graphics_resources() {
     assert!(matches!(error, CompileError::Verify { offset: 0, .. }));
 }
 
+#[test]
+fn compiles_explicit_vertex_abi_and_maps_textures() {
+    use xenora_shader::{
+        ConstantBuffer, GraphicsAbi, InputRate, ScalarConstant, TextureBinding, VertexAttribute,
+        VertexBuffer, VertexFormat, compile_graphics_with_abi,
+    };
+    // Two float4 attributes from one 32-byte vertex record, plus a scalar
+    // constant from a bound constant buffer. The pixel stage samples the
+    // resource/sampler pair the ABI maps to texture 2 / sampler 3.
+    let abi = GraphicsAbi {
+        vertex_buffers: vec![VertexBuffer {
+            slot: 0,
+            stride: 32,
+            step_rate: InputRate::PerVertex,
+        }],
+        vertex_attributes: vec![
+            VertexAttribute {
+                vgpr: 0,
+                buffer: 0,
+                offset: 0,
+                format: VertexFormat::Float32x4,
+            },
+            VertexAttribute {
+                vgpr: 4,
+                buffer: 0,
+                offset: 16,
+                format: VertexFormat::Float32x4,
+            },
+        ],
+        constant_buffers: vec![ConstantBuffer { slot: 4, size: 64 }],
+        scalar_constants: vec![ScalarConstant {
+            sgpr: 0,
+            slot: 4,
+            word: 1,
+        }],
+        scalar_buffers: Vec::new(),
+        texture_bindings: vec![TextureBinding {
+            resource: 0,
+            sampler: 8,
+            texture: 2,
+            sampler_index: 3,
+        }],
+    };
+    let compiled = compile_graphics_with_abi(
+        Gfx1030,
+        VARYING_VS,
+        include_bytes!("../../../fixtures/rdna2/x9-varying-ps.bin"),
+        &abi,
+    )
+    .expect("compile the varying fixture against an explicit ABI");
+    assert!(
+        compiled
+            .msl
+            .contains("device const uint* vertex_buffer0 [[buffer(0)]]"),
+        "{}",
+        compiled.msl
+    );
+    assert!(compiled.msl.contains("uint vertex_id [[vertex_id]]"));
+    assert!(compiled.msl.contains("uint instance_id [[instance_id]]"));
+    assert!(!compiled.msl.contains("positions [[buffer(0)]]"));
+    assert!(
+        compiled
+            .msl
+            .contains("constant uint* scalar_buffer4 [[buffer(4)]]")
+    );
+
+    // The synthetic ABI keeps the historical vertex-buffer signature.
+    let synthetic = compile_graphics(Gfx1030, VARYING_VS, VARYING_PS).unwrap();
+    assert!(
+        synthetic
+            .msl
+            .contains("device const float4* positions [[buffer(0)]]")
+    );
+}
+
 fn assert_stage_error(error: &CompileError, stage: &str, offset: usize, message: &str) {
     let CompileError::GraphicsStage {
         stage: actual_stage,

@@ -2504,6 +2504,43 @@ more than eight varyings, MRT4-7, compressed exports, stencil/sample-mask export
 other export targets and non-centered/non-perspective interpolation remain
 unsupported.
 
+### Explicit graphics ABI
+
+`xenora_shader::GraphicsAbi` names every input the translated stages may read:
+vertex buffers with a slot, stride and input rate; vertex attributes with a
+VGPR, buffer, byte offset and `VertexFormat`; constant buffers; scalar
+constants; scalar buffers; and texture bindings. `compile_graphics_with_abi`
+lowers a `GraphicsAbi` into MSL and `validate_graphics_abi` rejects duplicate
+or out-of-range slots before lowering. The synthetic `compile_graphics` entry
+point is unchanged and does not use this metadata.
+
+The emitted vertex entry point takes `vertex_id`, `instance_id`, one
+`device const uint* vertex_buffer<slot> [[buffer(slot)]]` for each vertex
+buffer that has attributes, and one
+`constant uint* scalar_buffer<slot> [[buffer(slot)]]` for each constant
+buffer. The fragment entry point takes `VertexOutput input [[stage_in]]`, an
+optional `tex<index> [[texture(index)]]` and `samp<index> [[sampler(index)]]`
+pair for each declared texture binding, and the same constant buffers. Vertex
+buffers fill consecutive VGPRs in attribute declaration order. Constant-buffer
+contents and scalar constants come only from the caller; Xenora does not infer
+Xbox root-constant, descriptor or register assignments.
+
+`NativeCompute::render_geometry_rgba8` compiles this MSL, creates a render
+pipeline with binding reflection, checks every used vertex and fragment binding
+against the supplied streams, uploads the streams to shared Metal buffers,
+binds vertex buffers in the vertex stage and constant buffers in both stages,
+and records a triangle-list draw. Streams must be non-empty multiples of four
+bytes, slots must be unique and at most 30, and the vertex count must be a
+non-zero multiple of three up to 65,535. The result is tightly packed RGBA8
+readback from the cleared target.
+
+The loader's `GraphicsContext::create_rdna2_pipeline_from_native` creates a
+pipeline only when an explicit-ABI compiler and translator are installed, and
+`record_abi_geometry` requires exactly the declared vertex and constant
+streams with sizes matching the ABI's stride and element count. A second
+explicit-ABI draw in one frame is refused because the backend draw clears its
+whole image and has no coverage mask to compose with an earlier draw.
+
 ## Graphics draw and blend contracts
 
 `NativeCompute::render_indexed` issues one real `drawIndexedPrimitives` call
@@ -2713,6 +2750,28 @@ The standard layout is the documented desktop contract.
 COM heaps admit at most 2,097,152 descriptors, with sparse storage for large
 empty heaps; the public `xenora_graphics.dll`
 heap and root-table limits remain 64.
+
+The same COM device path uses vtable slot 86 for the console
+`CreatePipelineState` variant. `RCX` is the device, `RDX` points to a
+`{SIZE_T Size; const void *pPipelineStateSubobjectStream;}` descriptor, `R8`
+names the requested pipeline interface and `R9` receives the created object.
+Xenora validates the IID, the descriptor size (a multiple of eight, at most
+64 KiB), the stream's readable range and its non-overlap with the output
+pointer before reading it. The public D3D12 subobject records are parsed and
+duplicate or unknown records are rejected. The vertex and pixel bytecode
+containers are ingested by the bounded console frontend, the input layout and
+fixed-function state are validated, and the explicit graphics ABI is derived
+from the declared inputs and user SGPRs. A pipeline object and its handle are
+allocated only after the translator produced an executable pipeline; a
+container without a native program, an unsupported architecture/state or a
+missing translator returns an explicit unsupported result and leaves no
+object. A null output pointer is refused. `XENORA_SLOT86_TRACE=1` reports each
+descriptor, stream, container and creation decision.
+
+The console `XDAT`, `XBCH` and `FSSM` records are Xenora's own authored
+interpretation, not verified Xbox structures. See
+[console shader containers and the Slot 86 pipeline](runtime/console-pipeline.md)
+for their bounds, the explicit-ABI path and the current limits.
 
 Null descriptor support is typed, and descriptor creation is a separate
 capability from shader execution. A null SRV records its declared

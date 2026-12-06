@@ -6,7 +6,11 @@ use std::collections::HashMap;
 use std::fmt::{self, Write};
 
 mod graphics;
-pub use graphics::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
+pub use graphics::{
+    ConstantBuffer, GraphicsAbi, InputRate, PIXEL_ENTRY_POINT, ScalarBuffer, ScalarConstant,
+    TextureBinding, VERTEX_ENTRY_POINT, VertexAttribute, VertexBuffer, VertexFormat,
+    compile_graphics, compile_graphics_with_abi, validate_graphics_abi,
+};
 
 pub use xenora_decoder::Architecture;
 use xenora_decoder::{
@@ -86,6 +90,10 @@ pub enum CompileError {
     GraphicsLink {
         reason: &'static str,
     },
+    /// The explicit graphics ABI metadata is malformed or ambiguous.
+    GraphicsAbi {
+        reason: &'static str,
+    },
     Verify {
         offset: usize,
         reason: &'static str,
@@ -109,6 +117,7 @@ impl fmt::Display for CompileError {
             Self::Decode(error) => error.fmt(formatter),
             Self::GraphicsStage { stage, error } => write!(formatter, "{stage} shader: {error}"),
             Self::GraphicsLink { reason } => write!(formatter, "graphics linking: {reason}"),
+            Self::GraphicsAbi { reason } => write!(formatter, "graphics ABI: {reason}"),
             Self::Verify { offset, reason } => {
                 write!(
                     formatter,
@@ -137,7 +146,7 @@ impl std::error::Error for CompileError {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Value(usize);
 
 impl fmt::Display for Value {
@@ -1326,7 +1335,7 @@ fn compare_expression(op: VectorCompareOp, left: &str, right: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Binary {
     /// A registry VOP2 integer or binary32 operation (or a VOP3 integer
     /// encoding), lowered by its typed template.

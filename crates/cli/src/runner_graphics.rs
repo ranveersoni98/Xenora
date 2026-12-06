@@ -10,18 +10,23 @@ use crate::frame_profile::MetalRenderProfile;
 
 use xenora_loader::ServicesState;
 use xenora_loader::graphics::{
-    CompiledRdna2Pipeline, D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
-    D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation, GraphicsBackendId, GraphicsError, NativeFence,
-    Rdna2Draw, SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
+    AbiGeometryDraw, CompiledRdna2Pipeline, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
+    GraphicsBackendId, GraphicsError, NativeFence, Rdna2Draw, SamplerDesc as GuestSamplerDesc,
+    TextureFormat, TexturedDraw,
 };
 use xenora_metal::frame::MetalFrameBackend;
 use xenora_metal::sampler::MetalSampler;
 use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
 use xenora_metal::{
-    MetalPresenter, NativeCompute, PresentationResolution, PresentationStats, UpscaleFilter,
+    MetalBufferStream, MetalPresenter, NativeCompute, PresentationResolution, PresentationStats,
+    UpscaleFilter,
 };
-use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
+use xenora_shader::{
+    Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics,
+    compile_graphics_with_abi,
+};
 use xenora_texture::{AddressMode, Bc1Upload, Bc1UploadDesc, BorderColor, SamplerDesc};
 
 #[derive(Clone, Copy)]
@@ -225,6 +230,52 @@ fn install_metal_backend(
                     .map_err(backend_error)
                 }
             })
+        },
+    );
+
+    // Explicit-ABI guest pipelines: the compiler receives the pipeline's
+    // declared ABI, and the renderer binds exactly the streams the caller
+    // supplies.
+    let abi_gpu = Arc::clone(&gpu);
+    graphics.set_rdna2_abi_pipeline_backend(
+        |vs, ps, abi| {
+            let compiled = compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
+                .map_err(|err| GraphicsError::BackendError(format!("RDNA2 ABI compile: {err}")))?;
+            Ok(CompiledRdna2Pipeline {
+                uses_textures: compiled.msl.contains("texture2d<float>"),
+                msl: compiled.msl,
+            })
+        },
+        move |draw: &AbiGeometryDraw<'_>| {
+            let vertex: Vec<MetalBufferStream<'_>> = draw
+                .vertex_buffers
+                .iter()
+                .map(|stream| MetalBufferStream {
+                    slot: stream.slot,
+                    bytes: &stream.bytes,
+                })
+                .collect();
+            let constants: Vec<MetalBufferStream<'_>> = draw
+                .constant_buffers
+                .iter()
+                .map(|stream| MetalBufferStream {
+                    slot: stream.slot,
+                    bytes: &stream.bytes,
+                })
+                .collect();
+            let entries = [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT];
+            abi_gpu
+                .render_geometry_rgba8(
+                    draw.msl,
+                    entries,
+                    &vertex,
+                    &constants,
+                    draw.vertex_count,
+                    [draw.viewport.0, draw.viewport.1],
+                    draw.clear_color,
+                    None,
+                )
+                .map_err(backend_error)
         },
     );
     struct HeadlessPresenter(MetalPresenter);

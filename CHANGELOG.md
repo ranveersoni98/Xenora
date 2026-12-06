@@ -6,6 +6,9 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Correct public DXIL mesh/amplification shader-kind numbers without changing authored XR2S/FSSM stage codes. Align authored XDAT record starts and DXIL trailing placeholders while preserving exact compressed payload sizes. The shipping console directory is still unsupported. Public reference: Microsoft DirectXShaderCompiler `include/dxc/DXIL/DxilConstants.h` (`ShaderKind`).
+- Share the bounded explicit-linear texture computer validator with XG layout suggestion. Explicit linear 2D requests now round-trip through the authored service subset; automatic 2D selection, unknown resource flags and tiled hardware layouts remain unsupported. Extend authored service and container regression coverage; no commercial compatibility claim.
+
 - Operation Phoenix First Light recovery (P0-A through P0-H):
   - `DeviceGetResourceAllocationInfo` (`crates/loader/src/services/d3d12_device.rs`): align buffer allocation sizes to 64 KiB, account for `DepthOrArraySize` in 2D-array and 3D texture sizing, validate nonzero texture height/depth, and add `R8_UNORM` and mip-aware byte-per-texel fallback sizing with regression tests.
   - `cci` (`crates/loader/src/cci.rs`): audit DXIL envelope offset arithmetic against the documented byte-offset contract, replace misleading `bitcode_offset_dwords` diagnostics/comments with `bitcode_offset_bytes`, and decode packed `major.minor` shader model versions (e.g., `6.6` for `0x10066`).

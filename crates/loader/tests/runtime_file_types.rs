@@ -3646,8 +3646,12 @@ fn wave32_native_xg_linear_and_aliasing() {
     assert_eq!(g.call("XGSuggestSwizzleMode", &[p, 0, p + 44]), 0);
     assert_eq!(g.memory.read_u32(p + 44).unwrap(), 0x100);
     g.memory.write_u32(p, 3).unwrap();
-    assert_eq!(g.call("XGSuggestSwizzleMode", &[p, 0, p + 44]), 0x80004001);
+    assert_eq!(g.call("XGSuggestSwizzleMode", &[p, 0, p + 44]), 0);
     assert_eq!(g.memory.read_u32(p + 44).unwrap(), 0x100);
+    // A 2D resource with unspecified layout still cannot be selected.
+    g.memory.write_u32(p + 44, 0).unwrap();
+    assert_eq!(g.call("XGSuggestSwizzleMode", &[p, 0, p + 44]), 0x80004001);
+    assert_eq!(g.memory.read_u32(p + 44).unwrap(), 0);
     assert_eq!(g.call("XGSuggestSwizzleMode", &[0, 0, p + 44]), 0x80004003);
 }
 
@@ -3781,6 +3785,25 @@ fn wave34_xg_suggest_then_create_and_aliasing_guard() {
     assert_eq!(g.call("GetResourceLayout", &[computer, layout_buf]), 0);
     assert_eq!(g.u64_at(layout_buf), 512);
     assert_eq!(g.call("Release", &[computer]), 0);
+
+    // Independently authored explicit-linear 2D: no Scarlett flag assumption.
+    b[..4].copy_from_slice(&3u32.to_le_bytes());
+    b[16..24].copy_from_slice(&64u64.to_le_bytes());
+    b[24..28].copy_from_slice(&4u32.to_le_bytes());
+    b[28..30].copy_from_slice(&2u16.to_le_bytes());
+    b[44..48].copy_from_slice(&1u32.to_le_bytes());
+    g.memory.write_bytes(d, &b).unwrap();
+    assert_eq!(g.call("XGSuggestSwizzleMode", &[d, 0, d + 44]), 0);
+    assert_eq!(g.memory.read_u32(d + 44).unwrap(), 0x100);
+    assert_eq!(g.call("XGCreateTextureComputer", &[d, out]), 0);
+    let computer = g.u64_at(out);
+    assert_ne!(computer, 0);
+    // R8: 256-byte row pitch, 4+2 rows per layer, two layers.
+    assert_eq!(g.call("GetSize", &[computer]), 3072);
+    assert_eq!(g.call("GetMipOffset", &[computer, 0, 1]), 1024);
+    assert_eq!(g.call("GetTexelOffset", &[computer, 0, 1, 5, 1, 1, 0, 0]), 2821);
+    assert_eq!(g.call("Release", &[computer]), 0);
+    b[28..30].copy_from_slice(&1u16.to_le_bytes());
 
     // Observed 2D UNKNOWN + res_flags=0x300000 remains E_NOTIMPL without altering aliased Layout.
     b[..4].copy_from_slice(&3u32.to_le_bytes());

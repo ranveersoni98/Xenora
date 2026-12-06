@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Small independently authored subset of the XG layout suggestion interface.
-//! This is not a tiled-address calculator. Only plain, single-sample 1D
-//! resources have an unambiguous linear layout in this implementation.
+//! Only the authored linear subset is supported: automatic selection for
+//! plain 1D, and explicit linear 2D. Unknown 2D tiling remains unsupported.
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::GuestMemory;
 
@@ -21,35 +21,20 @@ fn u64_at(b: &[u8; DESC_BYTES], offset: usize) -> u64 {
     u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
 }
 fn suggest(b: &[u8; DESC_BYTES], flags: u32) -> Result<u32, u64> {
-    if flags != 0 || u32_at(b, 0) != 2 {
+    if flags != 0 {
         return Err(UNSUPPORTED);
     }
-    let width = u64_at(b, 16);
-    let layers = u16_at(b, 28);
-    let mips = u16_at(b, 30);
-    if width == 0
-        || width > 16384
-        || u32_at(b, 24) != 1
-        || layers == 0
-        || layers > 2048
-        || mips == 0
-        || u32::from(mips) > 64 - width.leading_zeros()
-    {
-        return Err(INVALID);
+    let dim = u32_at(b, 0);
+    let layout = u32_at(b, 44);
+    match (dim, layout) {
+        (2, 0 | 1 | LINEAR_X) | (3, 1 | LINEAR_X) => (),
+        _ => return Err(UNSUPPORTED),
     }
-    // Deliberately restrict this to independently supported single-plane,
-    // uncompressed formats and ordinary non-render-target resources.
-    if !matches!(
-        u32_at(b, 32),
-        2 | 10 | 28 | 29 | 41 | 49 | 54 | 56 | 61 | 65 | 87 | 91
-    ) || !matches!(u64_at(b, 8), 0 | 65536)
-        || u32_at(b, 36) != 1
-        || u32_at(b, 40) != 0
-        || !matches!(u32_at(b, 44), 0 | 1 | LINEAR_X)
-        || u32_at(b, 48) != 0
-    {
-        return Err(UNSUPPORTED);
-    }
+    // An explicit linear request needs no guessed hardware swizzle. Use the
+    // same admission as the texture computer, without modifying caller data.
+    let mut explicit = *b;
+    explicit[44..48].copy_from_slice(&LINEAR_X.to_le_bytes());
+    super::xg_linear_computer::validate_explicit_linear(&explicit)?;
     Ok(LINEAR_X)
 }
 fn call(m: &mut GuestMemory, desc: u64, flags: u32, out: u64) -> u64 {
@@ -143,6 +128,22 @@ mod tests {
         // Unknown Xbox resource flags (0x300000) remain explicitly unsupported.
         d[0] = 2;
         d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+        assert_eq!(suggest(&d, 0), Err(UNSUPPORTED));
+    }
+    #[test]
+    fn wave32_explicit_linear_2d_uses_computer_admission() {
+        let mut d = descriptor();
+        d[..4].copy_from_slice(&3u32.to_le_bytes());
+        d[24..28].copy_from_slice(&128u32.to_le_bytes());
+        d[32..36].copy_from_slice(&61u32.to_le_bytes());
+        d[44..48].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(suggest(&d, 0), Ok(LINEAR_X));
+        d[44..48].copy_from_slice(&LINEAR_X.to_le_bytes());
+        assert_eq!(suggest(&d, 0), Ok(LINEAR_X));
+        d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+        assert_eq!(suggest(&d, 0), Err(UNSUPPORTED));
+        d[48..52].fill(0);
+        d[44..48].fill(0);
         assert_eq!(suggest(&d, 0), Err(UNSUPPORTED));
     }
     #[test]

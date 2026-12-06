@@ -960,6 +960,103 @@ int entry(void) {
     CALL(texreadback, 9, 0ULL, 0ULL);
 
 
+    // ---- Frame eight: linear filtering. A second 2x2 texture carries
+    // (254,0,0) and (0,254,0) in row zero; the uv is the constant (0.5,
+    // 0.25) at every vertex, so the sample sits exactly halfway between
+    // the two row-zero texel centers horizontally and exactly on the row
+    // center vertically. Linear filtering must yield exactly (127,127,0)
+    // — point filtering would yield one pure texel instead. ----
+    Obj *texlin = 0;
+    OK(CALL(dev, 27, &default_heap, 0ULL, &tin, 0ULL, 0ULL, &iid_resource, &texlin));
+    CHECK(texlin != 0);
+    Obj *texup2 = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &texup_desc, 0x40ULL, 0ULL, &iid_resource, &texup2));
+    CHECK(texup2 != 0);
+    u8 *texels2 = 0;
+    OK(CALL(texup2, 8, 0ULL, 0ULL, &texels2));
+    CHECK(texels2 != 0);
+    u8 rowlin[8] = {254, 0, 0, 255, 0, 254, 0, 255};
+    for (u32 i = 0; i < 8; ++i) texels2[i] = rowlin[i];
+    CALL(texup2, 9, 0ULL, 0ULL);
+    Obj *srv_heap3 = 0;
+    OK(CALL(dev, 14, &srvh, &iid_heap, &srv_heap3));
+    CHECK(srv_heap3 != 0);
+    u64 srv_cpu3 = CALL(srv_heap3, 9, 0ULL);
+    CALL(dev, 18, (u64)texlin, 0ULL, srv_cpu3);
+    Obj *smp_heap2 = 0;
+    OK(CALL(dev, 14, &smph, &iid_heap, &smp_heap2));
+    CHECK(smp_heap2 != 0);
+    u64 smp_cpu2 = CALL(smp_heap2, 9, 0ULL);
+    u32 sampler_lin[13];
+    memset(sampler_lin, 0, sizeof(sampler_lin));
+    sampler_lin[0] = 0x15; // filter: min/mag/mip linear
+    sampler_lin[1] = 1;
+    sampler_lin[2] = 1;
+    CALL(dev, 22, sampler_lin, smp_cpu2);
+    // Constant-uv vertex buffer: every corner carries uv (0.5, 0.25).
+    Obj *lvb = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &fsvb_desc, 0x40ULL, 0ULL, &iid_resource, &lvb));
+    CHECK(lvb != 0);
+    float *lvdata = 0;
+    OK(CALL(lvb, 8, 0ULL, 0ULL, &lvdata));
+    CHECK(lvdata != 0);
+    for (u32 v = 0; v < 3; ++v) {
+        for (u32 c = 0; c < 4; ++c) lvdata[v * 8 + c] = fs_pos[v][c];
+        lvdata[v * 8 + 4] = 0.5f;
+        lvdata[v * 8 + 5] = 0.25f;
+        lvdata[v * 8 + 6] = 0.0f;
+        lvdata[v * 8 + 7] = 0.0f;
+    }
+    CALL(lvb, 9, 0ULL, 0ULL);
+    u64 lvbva = CALL(lvb, 11, 0ULL);
+    struct VbView lvbview = {lvbva, 96, 32};
+    Obj *alloc10 = 0, *list10 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc10));
+    OK(CALL(dev, 12, 0ULL, 0ULL, alloc10, 0ULL, &iid_list, &list10));
+    struct Barrier rt9 = {0, 0, rt, 0, 0x200, 0x4, 0};
+    struct Barrier texl_dest = {0, 0, texlin, 0, 0, 0x400, 0};
+    struct Barrier pair10[2] = {rt9, texl_dest};
+    CALL(list10, 26, 2ULL, pair10);
+    CALL(list10, 25, (u64)tpso_obj);
+    CALL(list10, 30, (u64)troot);
+    CALL(list10, 46, 1ULL, rts_arr, 0ULL, 0ULL);
+    CALL(list10, 21, 1ULL, vp);
+    CALL(list10, 48, rtv_cpu, clear, 0ULL, 0ULL);
+    struct TexCopyLoc updst2;
+    memset(&updst2, 0, sizeof(updst2));
+    updst2.res = texlin;
+    updst2.type = 1;
+    struct TexCopyLoc upsrc2 = {texup2, 2, 0, 0, 28, 2, 2, 1, 256};
+    CALL(list10, 16, &updst2, 0ULL, 0ULL, 0ULL, &upsrc2, 0ULL);
+    struct Barrier texl_srv = {0, 0, texlin, 0, 0x400, 0x80, 0};
+    CALL(list10, 26, 1ULL, &texl_srv);
+    CALL(list10, 36, 0ULL, 8ULL, identity, 0ULL);
+    CALL(list10, 32, 1ULL, srv_cpu3);
+    CALL(list10, 32, 2ULL, smp_cpu2);
+    CALL(list10, 44, 0ULL, 1ULL, &lvbview);
+    CALL(list10, 20, 4ULL);
+    CALL(list10, 12, 3ULL, 1ULL, 0ULL, 0ULL);
+    struct Barrier rtcopy8 = {0, 0, rt, 0, 0x4, 0x200, 0};
+    CALL(list10, 26, 1ULL, &rtcopy8);
+    CALL(list10, 16, &dstloc, 0ULL, 0ULL, 0ULL, &srcloc, 0ULL);
+    OK(CALL(list10, 9, 0ULL));
+    Obj *lists10[1] = {list10};
+    OK(CALL(queue, 10, 1ULL, lists10));
+    OK(CALL(queue, 14, (u64)fence, 9ULL));
+    u64 event9 = CreateEventW(0, 0, 0, 0);
+    CHECK(event9 != 0);
+    OK(CALL(fence, 9, 9ULL, event9));
+    CHECK(WaitForSingleObject(event9, 5000) == 0);
+    CloseHandle(event9);
+    u8 *pixels8 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &pixels8));
+    CHECK(pixels8 != 0);
+    u8 *lin0 = pixels8 + 32 * 256 + 32 * 4;
+    CHECK(lin0[0] == 127 && lin0[1] == 127 && lin0[2] == 0 && lin0[3] == 255);
+    u8 *lin1 = pixels8 + 20 * 256 + 40 * 4;
+    CHECK(lin1[0] == 127 && lin1[1] == 127 && lin1[2] == 0 && lin1[3] == 255);
+    CALL(texreadback, 9, 0ULL, 0ULL);
+
     // ---- Negative: a sampling draw whose texture never left COPY_DEST
     // must fail ExecuteCommandLists — the PIXEL_SHADER_RESOURCE barrier
     // validation is load-bearing, not advisory. ----

@@ -151,6 +151,32 @@ pub(super) fn experimental_r8_mode(d: &[u8; 56]) -> Option<u32> {
     }
 }
 
+// PHOENIX_GRAPHICS_BATCH_V4: share the same bounded layout decision across
+// suggestion, texture-computer creation and resource allocation. The new
+// case is a candidate host layout for the observed single-texel RGBA8
+// descriptor, not a claim of authentic Xbox flag/swizzle semantics.
+pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
+    if let Some(mode) = experimental_r8_mode(d) { return Some(mode); }
+    let w = |o: usize| u32::from_le_bytes(d[o..o+4].try_into().unwrap());
+    let q = |o: usize| u64::from_le_bytes(d[o..o+8].try_into().unwrap());
+    let h = |o: usize| u16::from_le_bytes(d[o..o+2].try_into().unwrap());
+    if w(0) != 3 || q(16) != 1 || w(24) != 1 || h(28) != 1 || h(30) != 1
+        || w(32) != 28 || w(36) != 1 || w(40) != 0 || w(48) != 0x300000 {
+        return None;
+    }
+    match (w(44), q(8)) {
+        // Default follows the existing standard 4 KiB sampled-texture policy.
+        (0 | 0x105, 0 | 4096) => Some(0x105),
+        (0 | 0x109, 65536) | (0x109, 0) => Some(0x109),
+        _ => None,
+    }
+}
+
+pub(super) fn phoenix_v4_surface_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
+    phoenix_v4_surface_mode(d)?;
+    parse_with_policy(d, true).ok().map(|(l, _)| (l.total_bytes, l.alignment))
+}
+
 fn parse(d: &[u8; 56]) -> Result<(SurfaceLayout, u32), u64> {
     parse_with_policy(d, false)
 }
@@ -186,7 +212,7 @@ fn parse_with_policy(
         return Err(INVALID);
     }
     let experimental_mode = if experimental {
-        experimental_r8_mode(d)
+        phoenix_v4_surface_mode(d)
     } else {
         None
     };
@@ -631,6 +657,47 @@ mod tests {
         // Reject a different texture format.
         d[32..36].copy_from_slice(&28u32.to_le_bytes());
         assert_eq!(parse_with_policy(&d, true), Err(UNSUPPORTED));
+    }
+
+    #[test]
+    fn phoenix_v4_rgba8_layout() {
+        let mut d = [0u8; 56];
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[16..24].copy_from_slice(&1u64.to_le_bytes());
+        d[24..28].copy_from_slice(&1u32.to_le_bytes());
+        d[28..30].copy_from_slice(&1u16.to_le_bytes());
+        d[30..32].copy_from_slice(&1u16.to_le_bytes());
+        d[32..36].copy_from_slice(&28u32.to_le_bytes());
+        d[36..40].copy_from_slice(&1u32.to_le_bytes());
+        d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+        assert_eq!(parse(&d), Err(UNSUPPORTED));
+        assert_eq!(experimental_r8_mode(&d), None);
+        assert_eq!(phoenix_v4_surface_mode(&d), Some(0x105));
+        let (l, mode) = parse_with_policy(&d, true).unwrap();
+        assert_eq!(mode, 0x105);
+        assert_eq!(l.element, 4);
+        assert_eq!(l.total_bytes, 4096);
+        assert_eq!(l.alignment, 4096);
+        assert_eq!(l.texel(0, 0, 0, 0, 0, 0), Some(0));
+        assert_eq!(l.texel(0, 0, 1, 0, 0, 0), None);
+        assert_eq!(phoenix_v4_surface_allocation(&d), Some((4096, 4096)));
+        d[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_allocation(&d), Some((4096, 4096)));
+        d[44..48].copy_from_slice(&0x105u32.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_allocation(&d), Some((4096, 4096)));
+        d[8..16].copy_from_slice(&65536u64.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_mode(&d), None);
+        d[44..48].fill(0);
+        assert_eq!(phoenix_v4_surface_allocation(&d), Some((65536, 65536)));
+        d[8..16].fill(0);
+        for flags in [0x100000u32, 0x200000, 0x700000] {
+            d[48..52].copy_from_slice(&flags.to_le_bytes());
+            assert!(phoenix_v4_surface_mode(&d).is_none());
+            assert!(parse_with_policy(&d, true).is_err());
+        }
+        d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+        d[16..24].copy_from_slice(&2u64.to_le_bytes());
+        assert!(parse_with_policy(&d, true).is_err());
     }
 
     #[test]

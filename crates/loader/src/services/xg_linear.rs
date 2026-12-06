@@ -102,7 +102,8 @@ fn call(m: &mut GuestMemory, desc: u64, flags: u32, out: u64) -> u64 {
     let result = if flags == 0
         && super::xg_linear_computer::experimental_xg_enabled()
     {
-        match super::xg_linear_computer::experimental_r8_mode(&bytes) {
+        // PHOENIX_GRAPHICS_BATCH_V4
+        match super::xg_linear_computer::phoenix_v4_surface_mode(&bytes) {
             Some(mode) => Ok(mode),
             None => suggest_with_policy(
         &bytes,

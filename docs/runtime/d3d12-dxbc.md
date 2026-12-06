@@ -125,6 +125,9 @@ texture dimension, extent and format exactly.
   quadrant pixels match exact texel colors on both CPU engines, and
   the same draw executes on the native Metal GPU validated against the
   CPU reference in the gpu-tests harness.
+  A negative frame proves the validation is load-bearing: the same
+  draw with the texture left in `COPY_DEST` fails
+  `ExecuteCommandLists`.
 - A fifth frame proves classic alpha blending: the blend-enabled
   pipeline state admits only the SRC_ALPHA/INV_SRC_ALPHA/ADD
   combination (others are rejected at creation time, negative-tested),

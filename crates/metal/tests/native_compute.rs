@@ -28,6 +28,8 @@ mod render_fence;
 mod submission;
 #[path = "native/texture.rs"]
 mod texture;
+#[path = "native/texture_array.rs"]
+mod texture_array;
 #[path = "native/texture_bc_alpha.rs"]
 mod texture_bc_alpha;
 #[path = "native/texture_bc_channel.rs"]

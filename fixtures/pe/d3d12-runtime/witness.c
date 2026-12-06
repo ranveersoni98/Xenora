@@ -1322,6 +1322,17 @@ int entry(void) {
     CHECK(HR(CALL(queue, 10, 1ULL, lists9)) != 0); // must fail: no PIXEL_SRV state
 
 
+
+    // ---- Negative: stencil state is only admitted on depth24/stencil8,
+    // and out-of-range operations must fail pipeline creation. ----
+    struct GraphicsPso spso_badfmt = spso_a;
+    spso_badfmt.dsv_format = 40; // D32 carries no stencil byte
+    Obj *pso_bad_st = 0;
+    CHECK(HR(CALL(dev, 10, &spso_badfmt, &iid_pso, &pso_bad_st)) != 0);
+    struct GraphicsPso spso_badop = spso_a;
+    spso_badop.front[2] = 9; // no such stencil operation
+    CHECK(HR(CALL(dev, 10, &spso_badop, &iid_pso, &pso_bad_st)) != 0);
+
     ExitProcess(66);
     return 66;
 }

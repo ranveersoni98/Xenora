@@ -305,6 +305,11 @@ exact revision and known limitations.
 - Promote the twenty implemented VOP3P integer forms from local readback to `fixture verified`. `fixtures/rdna2/vop3p-integer.s` folds the fourteen packed 16-bit forms (wrapping add/subtract, low-half multiply, signed and unsigned min/max, the per-half four-bit shifts and both MAD forms) and `vop3p-dot.s` folds the six dot products (signed and unsigned 16-, 8- and 4-bit lanes plus the accumulator). A new headless acceptance case replays the documented per-half and per-element semantics, reproduces both images on the production reference, and reproduces them on a native Metal device with API and shader validation enabled. `docs/shaders/semantic-coverage.md` adds 20 Metal-verified and reference-verified forms (VOP3P 0 to 20); the Metal case is wired into `scripts/test-gpu.sh` (#2574).
 
 
+- An offline planner and readback analyser for five RDNA2 horizontal image forms,
+  with 56 discriminating cases and synthetic regression tests. Includes a linked
+  summary of the larger graphics/shader fork contribution. No production shader
+  support or AMD execution evidence is added.
+
 - Add Wave32 Local Data Share reads and writes of two separately addressed
   64-bit words. Both offset scales and equal-offset behavior passed synthetic
   tests against the CPU references and native Metal readback on an Apple M1

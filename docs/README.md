@@ -24,6 +24,9 @@ retired prototype's fixture and coverage record is in
 
 ## RDNA 2 decoding and shader translation
 
+- [Horizontal image experiments](testing/horizontal-image-experiments.md) — Offline exact-byte plans and readback classification for five unresolved forms.
+- [Fork graphics and shader checkpoint](research/fork-graphics-shaders-2026-12-01.md) — Contribution summary, evidence boundaries and proposed integration order; these are fork results, not upstream coverage.
+
 - [Instruction coverage](shaders/instruction-coverage.md) — Desktop gfx1030 instruction forms, operand limits, and CPU and GPU results.
 - [Semantic coverage](shaders/semantic-coverage.md) — Generated per-family counts of identified, declared, decoded, lowered and verified gfx1030 forms.
 - [gfx1030 semantic campaign](coordination/rdna2-campaign.md) — P0 family backlog, ownership, and verification checkpoints.

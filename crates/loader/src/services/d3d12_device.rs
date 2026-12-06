@@ -2827,9 +2827,11 @@ fn cxliii_create_raw_srv_x(
                 super::xg_linear_computer::phoenix_v4_surface_mode(&raw)
                     .ok_or("unsupported address texture resource")?;
 
+            // PHOENIX_GRAPHICS_BATCH_V7: UINT view identity is not normalized sampling.
             let format = match read32(&raw, 32) {
-                61 => TextureFormat::R8Unorm,
-                28 => TextureFormat::Rgba8Unorm,
+                61 => Some(TextureFormat::R8Unorm),
+                28 => Some(TextureFormat::Rgba8Unorm),
+                30 => None, // distinct UINT descriptor below; never normalize
                 _ => return Err("unsupported address texture format"),
             };
             if mode != 0x105
@@ -2876,6 +2878,15 @@ fn cxliii_create_raw_srv_x(
                 decode_view_heap_slot(&o, state, a.rcx, a.r9)
                     .ok_or("invalid texture SRV destination")?;
 
+            if format.is_none() {
+                state.graphics.lock().unwrap().phoenix_v7_create_uint_texture_srv(
+                    device, m, base, bytes, read64(&raw,16) as u32,
+                    read32(&raw,24), CpuDescriptorHandle(a.r9),
+                ).map_err(|_| "UINT texture view rejected")?;
+                eprintln!("[PHOENIX-V7-UINT-SRV] base={base:#x} bytes={bytes} slot={slot:?} execution=unsupported");
+                return Ok(());
+            }
+            let format = format.ok_or("missing texture format")?;
             state.graphics.lock().unwrap()
                 .create_address_texture_srv(
                     device,
@@ -4521,7 +4532,7 @@ fn new_empty_root(
         return Ok(OUT_OF_MEMORY);
     }
     let dev_handle = d.handle;
-    if model.parameters.is_empty() {
+    if model.parameters.is_empty() && model.static_samplers.is_empty() {
         let Some(ptr) = allocate(
             m,
             &mut o,
@@ -6273,6 +6284,53 @@ pub(super) fn create_xbox_device_object(
 /// executable Metal pipeline. A container that carries no native program, or a
 /// state the bounded backend cannot execute, is rejected with a trace line that
 /// names the rejected input instead of allocating a dummy pipeline.
+
+// PHOENIX_COMPUTE_BATCH_V8: slot 62 is the six-argument extended compute
+// creator, not the four-argument graphics stream method. Parse only the
+// common compute descriptor prefix and never allocate an unusable PSO.
+fn phoenix_v8_compute_pso(
+    objects: &Mutex<Objects>, a: &Win64Args, m: &mut GuestMemory, extended: bool,
+) -> Result<u64, ExitReason> {
+    const POINTER:u64=0x8000_4003;
+    const NOTIMPL:u64=0x8000_4001;
+    let (iid,out,extensions,extension_ptr)=if extended {
+        let Ok(iid)=a.get(4,m) else {return Ok(POINTER);};
+        let Ok(out)=a.get(5,m) else {return Ok(POINTER);};
+        (iid,out,a.r8 as u32,a.r9)
+    } else {(a.r8,a.r9,0,0)};
+    if !objects.lock().map_err(|_|FAULT)?.0.get(&a.rcx).is_some_and(|o|o.kind==Kind::Device) {return Ok(INVALID);}
+    if out==0 || m.check_write(out,8).is_err() {return Ok(POINTER);}
+    let disjoint=|p:u64,n:u64,q:u64,k:u64|match(p.checked_add(n),q.checked_add(k)){(Some(x),Some(y))=>x<=q || y<=p,_=>false};
+    if !disjoint(out,8,a.rcx,8) || (a.rdx!=0 && !disjoint(out,8,a.rdx,24)) || (iid!=0 && !disjoint(out,8,iid,16)) {
+        return Ok(INVALID);
+    }
+    // Snapshot prefix/IID before clearing output; also reject overlap with
+    // shader input bytes (never modify the caller's shader container).
+    let mut desc=[0u8;24];
+    let desc_ok=a.rdx!=0 && m.read_bytes(a.rdx,&mut desc).is_ok();
+    let read=|i:usize|u64::from_le_bytes(desc[i..i+8].try_into().unwrap());
+    let (root,code,size)=(read(0),read(8),read(16));
+    if desc_ok && size!=0 && (!disjoint(out,8,code,size) || (root!=0 && !disjoint(out,8,root,8))) {return Ok(INVALID);}
+    let iid_ok=matches!(read_iid(m,iid),Ok(Some(v)) if v==DXIL_PIPELINE);
+    m.write_u64(out,0).map_err(ExitReason::MemoryFault)?;
+    if !iid_ok {return Ok(NO_INTERFACE);}
+    if !desc_ok || code==0 || size==0 || size>crate::cci::MAX_CONTAINER_BYTES as u64 {return Ok(INVALID);}
+    if root!=0 && !objects.lock().map_err(|_|FAULT)?.0.get(&root).is_some_and(|o|
+        matches!(o.kind,Kind::RootSignature|Kind::EmptyRoot) && o.parent==Some(a.rcx)) {return Ok(INVALID);}
+    if extensions>64 || (extensions!=0 && extension_ptr==0) {return Ok(INVALID);}
+    let mut bytes=vec![0u8;size as usize];
+    if m.read_bytes(code,&mut bytes).is_err() {return Ok(INVALID);}
+    if crate::cci::DxbcContainer::parse(&bytes).is_err() {return Ok(INVALID);}
+    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        eprintln!("[PHOENIX-V8-COMPUTE] slot={} root={root:#x} code_bytes={size} extensions={extensions} out=null hr=0x80004001",if extended{62}else{11});
+        for l in crate::cci::structure_lines(&bytes) {eprintln!("[PHOENIX-V8-COMPUTE] {l}");}
+        crate::cci::phoenix_v8_probe_native(&bytes,crate::cci::ShaderStage::Compute, true);
+    }
+    // Correct failure contract until compute ABI, kernel resources and
+    // command-list Dispatch are implemented together. No phantom handles.
+    Ok(NOTIMPL)
+}
+
 fn slot86_create_pipeline_state(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -6405,6 +6463,7 @@ fn slot86_create_pipeline_state(
                 }
                 rejected = true;
                 if trace {
+                    crate::cci::phoenix_v8_probe_native(blob,*expected,false);
                     match crate::cci::phoenix_v3_extract_numeric_programs(blob, *expected) {
                         Ok(programs) => for program in programs {
                             eprintln!("[PHOENIX-V3-NATIVE] stage={} slot={} code_bytes={} wave32={} roots={} resources={} execution=unsupported",
@@ -7672,6 +7731,12 @@ pub(super) fn register_objects(
     device[24] = trampoline(registry, "CopyDescriptorsSimple");
     device[10] = trampoline(registry, "CreateDxilGraphicsPipeline");
     device[16] = trampoline(registry, "CreateEmptyRootSignature");
+    for (extended,name) in [(false,"CreateComputePipelineState"),(true,"CreateComputePipelineStateX")] {
+        let compute_objects=Arc::clone(&objects);
+        registry.register_with_status(PRIVATE,name,ServiceStatus::Partial,
+            move |a,_,m|phoenix_v8_compute_pso(&compute_objects,a,m,extended));
+    }
+    device[11]=trampoline(registry,"CreateComputePipelineState");
 
     let cxliii_st = Arc::clone(&state);
     let cxliii_objects = Arc::clone(&objects);
@@ -7709,6 +7774,7 @@ pub(super) fn register_objects(
 
     xbox_device.resize(134, unsupported);
     xbox_device[70] = trampoline(registry, "CreateRawSrvX");
+    xbox_device[62] = trampoline(registry, "CreateComputePipelineStateX");
 
     // PHOENIX_GRAPHICS_BATCH_V5: the cache-specific PSO methods are not
     // ordinary pipeline descriptors. Reject the cache path without trapping,
@@ -11002,7 +11068,7 @@ mod phoenix_iv_tests {
         let list = m.read_u64(0x10118).unwrap();
         let root =
             super::super::d3d_root_blob::container(&crate::root_signature_codec::RootSignature {
-                version: 1,
+                static_samplers: vec![], version: 1,
                 flags: 0,
                 parameters: vec![],
             })
@@ -11258,7 +11324,7 @@ mod phoenix_iv_tests {
         let device = m.read_u64(0x10100).unwrap();
 
         let root = RootSignature {
-            version: 2,
+            static_samplers: vec![], version: 2,
             flags: 0,
             parameters: vec![Parameter {
                 visibility: 0,
@@ -11314,7 +11380,7 @@ mod phoenix_iv_tests {
         // at t0 space 3, two root constants at b500 space 0, and both
         // documented SM 6.6 direct heap-indexing flags enabled.
         let root = RootSignature {
-            version: 2,
+            static_samplers: vec![], version: 2,
             flags: crate::graphics::ADMITTED_ROOT_SIGNATURE_FLAGS,
             parameters: vec![
                 Parameter {
@@ -12118,7 +12184,7 @@ mod phoenix_iv_tests {
         // Build root signature with CBV/UAV table (param 0) + 4x 32-bit root constants (param 1).
         use crate::root_signature_codec::{Binding, Parameter, Range, RootSignature};
         let rs_blob = super::super::d3d_root_blob::container(&RootSignature {
-            version: 1,
+            static_samplers: vec![], version: 1,
             flags: 0,
             parameters: vec![
                 Parameter {
@@ -12421,7 +12487,7 @@ mod phoenix_iv_tests {
 
         use crate::root_signature_codec::{Binding, Parameter, Range, RootSignature};
         let rs_blob = super::super::d3d_root_blob::container(&RootSignature {
-            version: 1,
+            static_samplers: vec![], version: 1,
             flags: 0,
             parameters: vec![
                 Parameter {
@@ -13764,6 +13830,33 @@ mod phoenix_slot86_tests {
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
             );
+    }
+
+
+    #[test]
+    fn phoenix_v8_compute_extended_abi_clears_output() {
+        let state=Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let mut registry=ImportRegistry::new();let objects=register_objects(&mut registry,&state);
+        let mut m=GuestMemory::new();
+        for base in [0x8000u64,0x10000,0x20000] {m.map_region(base,0x2000,MemoryPermissions::READ_WRITE).unwrap();}
+        m.write_bytes(0x10000,&DEVICE).unwrap();
+        assert_eq!(call(&registry,DLL,"D3D12CreateDevice",&mut m,[0,0xb000,0x10000,0x10100]),0);
+        let dev=m.read_u64(0x10100).unwrap();
+        let cs=crate::cci::ContainerBuilder::new().part(*b"TEST",vec![1,2,3,4]).build();
+        m.write_bytes(0x20800,&cs).unwrap();
+        m.write_u64(0x20700,0).unwrap();m.write_u64(0x20708,0x20800).unwrap();m.write_u64(0x20710,cs.len() as u64).unwrap();
+        m.write_bytes(0x20900,&DXIL_PIPELINE).unwrap();
+        m.write_u64(0x8028,0x20900).unwrap();m.write_u64(0x8030,0x20920).unwrap();
+        let before=objects.lock().unwrap().0.len();
+        m.write_u64(0x20920,0xdeadbeef).unwrap();
+        assert_eq!(call(&registry,PRIVATE,"CreateComputePipelineStateX",&mut m,[dev,0x20700,0,0]),0x80004001);
+        assert_eq!(m.read_u64(0x20920).unwrap(),0);
+        m.write_u64(0x20920,0xdeadbeef).unwrap();
+        assert_eq!(call(&registry,PRIVATE,"CreateComputePipelineState",&mut m,[dev,0x20700,0x20900,0x20920]),0x80004001);
+        assert_eq!(m.read_u64(0x20920).unwrap(),0);
+        m.write_u64(0x8030,0x20800).unwrap();
+        assert_eq!(call(&registry,PRIVATE,"CreateComputePipelineStateX",&mut m,[dev,0x20700,0,0]),INVALID);
+        assert_eq!(objects.lock().unwrap().0.len(),before);
     }
 
     #[test]

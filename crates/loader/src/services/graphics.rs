@@ -2303,7 +2303,7 @@ mod tests {
             }]),
         };
         RootSignature {
-            version: 1,
+            static_samplers: vec![], version: 1,
             flags: 0,
             parameters: vec![table(0), table(3)],
         }
@@ -2359,7 +2359,7 @@ mod tests {
 
         use crate::root_signature_codec::{Binding, Parameter, RootSignature};
         let constants = RootSignature {
-            version: 1,
+            static_samplers: vec![], version: 1,
             flags: 0,
             parameters: vec![Parameter {
                 visibility: 0,
@@ -2424,7 +2424,7 @@ mod tests {
         // binding sits in the second, appended range of a multi-range table,
         // and visibility ALL makes the sampler visible to the pixel stage.
         let generalized = RootSignature {
-            version: 1,
+            static_samplers: vec![], version: 1,
             flags: 0,
             parameters: vec![
                 Parameter {
@@ -2451,7 +2451,7 @@ mod tests {
         // descriptors crosses that boundary and must not allocate a handle.
         let before = live_objects(&state);
         let overflowing = RootSignature {
-            version: 1,
+            static_samplers: vec![], version: 1,
             flags: 0,
             parameters: vec![
                 Parameter {

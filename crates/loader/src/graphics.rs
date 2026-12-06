@@ -803,6 +803,14 @@ impl RootSignature {
         if model.flags & !ADMITTED_ROOT_SIGNATURE_FLAGS != 0 {
             return Err(GraphicsError::Unsupported("root signature flags"));
         }
+        if !model.static_samplers.is_empty() {
+            if require_textured_pair {
+                return Err(GraphicsError::Unsupported("static sampler execution"));
+            }
+            // Codec validates structure; do not infer an executable binding
+            // from the legacy t0/s0 authored path for static-sampler signatures.
+            return Ok(Self { device, model, srv: None, sampler: None });
+        }
         let mut srv = None;
         let mut sampler = None;
         for (parameter, parameter_desc) in model.parameters.iter().enumerate() {
@@ -942,7 +950,7 @@ impl RootSignature {
         Self::from_model(
             device,
             Rts0RootSignature {
-                version: 1,
+                static_samplers: vec![], version: 1,
                 flags: 0,
                 parameters,
             },
@@ -994,6 +1002,10 @@ enum Descriptor {
         _address: u64,
         _element_count: u32,
     },
+    // PHOENIX_GRAPHICS_BATCH_V7: preserve UINT texture identity without
+    // falsely treating integer channels as normalized floating-point samples.
+    #[allow(dead_code)]
+    SparseRgba8UintTextureSrv { _address:u64, _bytes:u64, _width:u32, _height:u32 },
     SparseR16UintSrv {
         _allocation_base: u64,
         _allocation_size: u64,
@@ -4099,6 +4111,22 @@ impl GraphicsContext {
                 _element_count: element_count }, Some(device))
     }
 
+    pub(crate) fn phoenix_v7_create_uint_texture_srv(
+        &mut self, device: GraphicsHandle, memory: &GuestMemory,
+        address:u64, bytes:u64, width:u32, height:u32, dest:CpuDescriptorHandle,
+    ) -> Result<(),GraphicsError> {
+        if !self.devices.contains_key(&device) { return Err(GraphicsError::InvalidDeviceHandle); }
+        // Candidate host layout only: one 4 KiB tile, exact observed UINT shape.
+        if address == 0 || address % 4096 != 0 || bytes != 4096 || width != 1 || height != 1
+            || address.checked_add(bytes).is_none() { return Err(GraphicsError::InvalidDescriptor); }
+        if !memory.cxxviii_is_physical_span(address,bytes) && memory.clxxvii_sparse_backing(address,bytes).is_none() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        memory.validate_access(address,bytes as usize,"read")?;
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,
+            Descriptor::SparseRgba8UintTextureSrv { _address:address, _bytes:bytes, _width:width, _height:height },Some(device))
+    }
+
     pub(crate) fn clxxvii_create_sparse_r16_srv(
         &mut self,
         device: GraphicsHandle,
@@ -6123,6 +6151,9 @@ impl GraphicsContext {
                         .get(root_signature)
                         .ok_or(GraphicsError::InvalidDescriptor)?
                         .clone();
+                    if !layout.model.static_samplers.is_empty() {
+                        return Err(GraphicsError::Unsupported("static sampler execution"));
+                    }
                     if layout.device != cmd_list.device {
                         return Err(GraphicsError::Unsupported(
                             "root signature belongs to another device",
@@ -9455,7 +9486,7 @@ mod phoenix_cxcvii_root_signature_tests {
     /// space 0, with both SM 6.6 direct heap-indexing flags enabled.
     fn observed_mixed_model() -> Rts0RootSignature {
         Rts0RootSignature {
-            version: 2,
+            static_samplers: vec![], version: 2,
             flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                 | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
             parameters: vec![
@@ -9485,7 +9516,7 @@ mod phoenix_cxcvii_root_signature_tests {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let model = Rts0RootSignature {
-            version: 2, flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            static_samplers: vec![], version: 2, flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
             parameters: vec![Rts0Parameter { visibility: 0,
                 binding: Binding::Table(vec![
                     Rts0Range { kind: 0, count: 1, register: 7, space: 1, flags: 1, offset: u32::MAX },
@@ -9543,7 +9574,7 @@ mod phoenix_cxcvii_root_signature_tests {
         // Root CBV and UAV descriptors in nonzero spaces with shader
         // visibility, plus another root constant parameter.
         let model = Rts0RootSignature {
-            version: 2,
+            static_samplers: vec![], version: 2,
             flags: 0,
             parameters: vec![
                 Rts0Parameter {
@@ -9582,7 +9613,7 @@ mod phoenix_cxcvii_root_signature_tests {
         // Version 2 admits a single descriptor flag bit inside the codec's
         // bounded descriptor-flag set.
         let flagged = Rts0RootSignature {
-            version: 2,
+            static_samplers: vec![], version: 2,
             flags: 0,
             parameters: vec![Rts0Parameter {
                 visibility: 0,

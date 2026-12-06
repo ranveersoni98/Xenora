@@ -48,6 +48,8 @@ pub struct RootSignature {
     pub version: u32,
     pub flags: u32,
     pub parameters: Vec<Parameter>,
+    // PHOENIX_GRAPHICS_BATCH_V7: preserve every public v1.0/v1.1 sampler word.
+    pub static_samplers: Vec<[u32; 13]>,
 }
 const MAX_RANGES: usize = 128;
 const MAX_PAYLOAD: usize = 64 * 1024;
@@ -90,7 +92,7 @@ fn header(version: u32, count: usize, samplers: u32) -> Result<(), RootError> {
     if count > 64 {
         return Err(RootError::Cost);
     }
-    if samplers != 0 {
+    if samplers > 64 {
         return Err(RootError::Unsupported);
     }
     Ok(())
@@ -98,7 +100,31 @@ fn header(version: u32, count: usize, samplers: u32) -> Result<(), RootError> {
 impl RootSignature {
     /// Structural validation for the supported bounded subset. Not the complete D3D12 validator.
     pub fn validate(&self) -> Result<u32, RootError> {
-        header(self.version, self.parameters.len(), 0)?;
+        header(self.version, self.parameters.len(),
+            u32::try_from(self.static_samplers.len()).map_err(|_| RootError::Bounds)?)?;
+        for (i, sampler) in self.static_samplers.iter().enumerate() {
+            let filter = sampler[0];
+            // D3D12 basic/anisotropic filters and reduction variants.
+            let base_filter = filter & 0x7f;
+            if filter & !0x1ff != 0
+                || !matches!(base_filter, 0 | 1 | 4 | 5 | 16 | 17 | 20 | 21 | 0x55)
+                || !sampler[1..4].iter().all(|v| (1..=5).contains(v))
+                || !f32::from_bits(sampler[4]).is_finite()
+                || !(1..=16).contains(&sampler[5])
+                || !(1..=8).contains(&sampler[6])
+                || sampler[7] > 2 || sampler[12] > 7
+                || f32::from_bits(sampler[8]).is_nan()
+                || f32::from_bits(sampler[9]).is_nan()
+                || f32::from_bits(sampler[8]) > f32::from_bits(sampler[9]) {
+                return Err(RootError::Invalid);
+            }
+            // Same s-register/space may only be reused by disjoint visibility.
+            if self.static_samplers[..i].iter().any(|prev|
+                prev[10] == sampler[10] && prev[11] == sampler[11]
+                    && (prev[12] == 0 || sampler[12] == 0 || prev[12] == sampler[12])) {
+                return Err(RootError::Invalid);
+            }
+        }
         if self.flags & !0x0fff != 0 {
             return Err(RootError::Unsupported);
         }
@@ -229,11 +255,18 @@ impl RootSignature {
                 binding,
             });
         }
-        let root = Self {
-            version,
-            flags,
-            parameters,
-        };
+        let sampler_ptr = u64g(m, desc, 32)?;
+        if samplers != 0 && sampler_ptr == 0 { return Err(RootError::Memory); }
+        let mut static_samplers = Vec::with_capacity(samplers as usize);
+        for i in 0..u64::from(samplers) {
+            let start = at(sampler_ptr, i * 52)?;
+            let mut record = [0u32; 13];
+            for (j, v) in record.iter_mut().enumerate() {
+                *v = u32g(m, start, j as u64 * 4)?;
+            }
+            static_samplers.push(record);
+        }
+        let root = Self { version, flags, parameters, static_samplers };
         root.validate()?;
         Ok(root)
     }
@@ -242,7 +275,7 @@ impl RootSignature {
         self.validate()?;
         let n = self.parameters.len();
         let mut b = Vec::new();
-        words(&mut b, &[self.version, n as u32, 24, 0, 0, self.flags]);
+        words(&mut b, &[self.version, n as u32, 24, self.static_samplers.len() as u32, 0, self.flags]);
         b.resize(24 + 12 * n, 0);
         for (i, p) in self.parameters.iter().enumerate() {
             let h = 24 + i * 12;
@@ -284,11 +317,10 @@ impl RootSignature {
                 }
             }
         }
-        if b.len() > MAX_PAYLOAD {
-            return Err(RootError::Bounds);
-        }
-        let end = b.len() as u32;
-        set(&mut b, 16, end);
+        let sampler_offset = b.len() as u32;
+        for sampler in &self.static_samplers { words(&mut b, sampler); }
+        if b.len() > MAX_PAYLOAD { return Err(RootError::Bounds); }
+        set(&mut b, 16, sampler_offset);
         Ok(b)
     }
     /// Parse a bounded standalone RTS0 payload. Reject overlapping spans and unsupported features.
@@ -298,7 +330,8 @@ impl RootSignature {
         }
         let version = word(b, 0)?;
         let n = word(b, 4)? as usize;
-        header(version, n, word(b, 12)?)?;
+        let sampler_count = word(b, 12)?;
+        header(version, n, sampler_count)?;
         let first = if n == 0 { 24 } else { offset(b, 8, 24)? };
         let end = first + 12 * n;
         if end > b.len() {
@@ -359,6 +392,18 @@ impl RootSignature {
                 binding,
             });
         }
+        let mut static_samplers = Vec::with_capacity(sampler_count as usize);
+        if sampler_count > 0 {
+            let start = offset(b, 16, 24)?;
+            claim(&mut spans, b, start, sampler_count as usize * 52)?;
+            for i in 0..sampler_count as usize {
+                let mut record = [0u32; 13];
+                for (j, v) in record.iter_mut().enumerate() {
+                    *v = word(b, start + i * 52 + j * 4)?;
+                }
+                static_samplers.push(record);
+            }
+        }
         spans.sort_unstable();
         let mut cursor = 0usize;
         for (start, end) in spans {
@@ -374,6 +419,7 @@ impl RootSignature {
             version,
             flags: word(b, 20)?,
             parameters,
+            static_samplers,
         };
         root.validate()?;
         Ok(root)
@@ -397,7 +443,7 @@ mod tests {
     use super::*;
     fn example(version: u32) -> RootSignature {
         RootSignature {
-            version,
+            static_samplers: vec![], version,
             flags: 1,
             parameters: vec![
                 Parameter {
@@ -444,7 +490,7 @@ mod tests {
     #[test]
     fn wave18_v1_known_words() {
         let r = RootSignature {
-            version: 1,
+            static_samplers: vec![], version: 1,
             flags: 0,
             parameters: vec![Parameter {
                 visibility: 5,
@@ -471,7 +517,7 @@ mod tests {
     #[test]
     fn wave18_empty() {
         let r = RootSignature {
-            version: 1,
+            static_samplers: vec![], version: 1,
             flags: 0,
             parameters: vec![],
         };
@@ -507,10 +553,26 @@ mod tests {
         assert!(RootSignature::decode_rts0(&b).is_err());
     }
     #[test]
-    fn wave18_samplers_unsupported() {
+    fn wave18_samplers_truncated() {
         let mut b = example(1).encode_rts0().unwrap();
         set(&mut b, 12, 1);
-        assert_eq!(RootSignature::decode_rts0(&b), Err(RootError::Unsupported));
+        assert!(RootSignature::decode_rts0(&b).is_err());
+    }
+    #[test]
+    fn phoenix_v7_static_sampler_roundtrip() {
+        for version in [1, 2] {
+            let mut r = example(version);
+            r.static_samplers = (0..22).map(|reg|
+                [0x15,1,3,3,0,1,1,0,0,12.0f32.to_bits(),reg,1,0]).collect();
+            let b = r.encode_rts0().unwrap();
+            assert_eq!(word(&b,12).unwrap(),22);
+            assert_eq!(RootSignature::decode_rts0(&b), Ok(r.clone()));
+            assert!(RootSignature::decode_rts0(&b[..b.len()-1]).is_err());
+            let mut overlapping = b.clone(); set(&mut overlapping,16,24);
+            assert!(RootSignature::decode_rts0(&overlapping).is_err());
+            r.static_samplers.push(r.static_samplers[0]);
+            assert_eq!(r.validate(), Err(RootError::Invalid));
+        }
     }
     #[test]
     fn wave18_mixed_ranges() {

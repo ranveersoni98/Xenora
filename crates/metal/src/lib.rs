@@ -19,6 +19,8 @@ pub mod texture_detile;
 
 pub mod texture_pipeline;
 
+pub mod texture_depth;
+
 pub use compute::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask,
     ConstantBufferBinding, DepthCompare, DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState,
@@ -50,6 +52,10 @@ pub use texture_detile::{
 pub use texture_pipeline::{
     BindingSlot, BoundSampledTexture, MetalRgba8Texture, Rgba8MipLevel,
     Rgba8TextureDesc as MetalRgba8TextureDesc,
+};
+
+pub use texture_depth::{
+    DepthCompareProbe, MAX_DEPTH_COMPARE_PROBES, MAX_DEPTH32_DIMENSION, MetalDepth32Texture,
 };
 
 pub mod timeline;

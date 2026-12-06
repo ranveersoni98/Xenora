@@ -8,10 +8,12 @@
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLDevice, MTLSamplerAddressMode, MTLSamplerBorderColor, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
+    MTLCompareFunction, MTLDevice, MTLSamplerAddressMode, MTLSamplerBorderColor,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
 };
-use xenora_texture::{AddressMode, BorderColor, FilterMode, SamplerDesc, SamplerError};
+use xenora_texture::{
+    AddressMode, BorderColor, FilterMode, SamplerCompareFunction, SamplerDesc, SamplerError,
+};
 
 use crate::MetalError;
 
@@ -69,6 +71,17 @@ impl MetalSampler {
                 BorderColor::OpaqueBlack => MTLSamplerBorderColor::OpaqueBlack,
                 BorderColor::OpaqueWhite => MTLSamplerBorderColor::OpaqueWhite,
             };
+            let compare = match desc.compare {
+                None => MTLCompareFunction::Never,
+                Some(SamplerCompareFunction::Never) => MTLCompareFunction::Never,
+                Some(SamplerCompareFunction::Less) => MTLCompareFunction::Less,
+                Some(SamplerCompareFunction::Equal) => MTLCompareFunction::Equal,
+                Some(SamplerCompareFunction::LessEqual) => MTLCompareFunction::LessEqual,
+                Some(SamplerCompareFunction::Greater) => MTLCompareFunction::Greater,
+                Some(SamplerCompareFunction::NotEqual) => MTLCompareFunction::NotEqual,
+                Some(SamplerCompareFunction::GreaterEqual) => MTLCompareFunction::GreaterEqual,
+                Some(SamplerCompareFunction::Always) => MTLCompareFunction::Always,
+            };
 
             descriptor.setMinFilter(min_filter);
             descriptor.setMagFilter(mag_filter);
@@ -77,6 +90,7 @@ impl MetalSampler {
             descriptor.setTAddressMode(t_address);
             descriptor.setRAddressMode(MTLSamplerAddressMode::ClampToEdge);
             descriptor.setBorderColor(border_color);
+            descriptor.setCompareFunction(compare);
 
             // Normalized coordinates: normalized UV sampling in [0.0, 1.0].
             descriptor.setNormalizedCoordinates(true);

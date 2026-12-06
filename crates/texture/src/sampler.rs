@@ -49,6 +49,40 @@ pub enum BorderColor {
     OpaqueWhite,
 }
 
+/// Comparison function used by depth comparison sampling.
+///
+/// The documented operation compares the probe's reference value against the
+/// depth texel, as specified by Apple's Metal Shading Language Specification:
+/// for example `Less` passes when `reference < texel`. The
+/// comparison is evaluated for every fetched texel before any filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamplerCompareFunction {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+impl SamplerCompareFunction {
+    /// Evaluate the comparison of `reference` against `texel`.
+    pub fn passes(self, reference: f32, texel: f32) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Less => reference < texel,
+            Self::Equal => reference == texel,
+            Self::LessEqual => reference <= texel,
+            Self::Greater => reference > texel,
+            Self::NotEqual => reference != texel,
+            Self::GreaterEqual => reference >= texel,
+            Self::Always => true,
+        }
+    }
+}
+
 /// Errors returned when constructing or validating a sampler descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplerError {
@@ -64,6 +98,8 @@ pub enum SamplerError {
     InvalidTextureDimensions,
     /// Texture mip count is zero.
     InvalidTextureMipCount,
+    /// A comparison probe coordinate, reference or depth value is invalid.
+    InvalidCompareValue,
 }
 
 impl fmt::Display for SamplerError {
@@ -75,6 +111,9 @@ impl fmt::Display for SamplerError {
             Self::MipOutOfBounds => write!(f, "selected mip or lod exceeds texture mip count"),
             Self::InvalidTextureDimensions => write!(f, "invalid texture dimensions"),
             Self::InvalidTextureMipCount => write!(f, "texture mip count must be at least 1"),
+            Self::InvalidCompareValue => {
+                write!(f, "comparison values must be finite depth-scale values")
+            }
         }
     }
 }
@@ -129,6 +168,9 @@ pub struct SamplerDesc {
     /// The colour read outside the texture when an address mode reads the
     /// border.
     pub border_color: BorderColor,
+    /// Optional depth comparison function. `None` is ordinary colour/depth
+    /// sampling and is the backward-compatible default.
+    pub compare: Option<SamplerCompareFunction>,
 }
 
 impl Default for SamplerDesc {
@@ -150,6 +192,7 @@ impl SamplerDesc {
             max_lod: f32::MAX,
             explicit_mip: None,
             border_color: BorderColor::TransparentBlack,
+            compare: None,
         }
     }
 
@@ -163,6 +206,12 @@ impl SamplerDesc {
     pub const fn with_lod_range(mut self, min_lod: f32, max_lod: f32) -> Self {
         self.min_lod = min_lod;
         self.max_lod = max_lod;
+        self
+    }
+
+    /// Builder for setting a depth comparison function.
+    pub const fn with_compare(mut self, compare: SamplerCompareFunction) -> Self {
+        self.compare = Some(compare);
         self
     }
 

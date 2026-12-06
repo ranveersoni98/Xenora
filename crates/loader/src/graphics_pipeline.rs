@@ -20,8 +20,8 @@
 use std::fmt;
 
 use xenora_shader::{
-    ConstantBuffer, GraphicsAbi, InputRate, ScalarConstant, VertexAttribute, VertexBuffer,
-    VertexFormat,
+    ConstantBuffer, GraphicsAbi, InputRate, ScalarConstant, TextureBinding, VertexAttribute,
+    VertexBuffer, VertexFormat,
 };
 
 use crate::cci::ShaderStage;
@@ -154,6 +154,18 @@ impl PipelineSpec {
         stage: ShaderStage,
         user_sgprs: u32,
         elements: &[InputElement],
+    ) -> Result<Self, AbiError> {
+        Self::derive_with_textures(stream, stage, user_sgprs, elements, Vec::new())
+    }
+
+    /// Validate fixed-function state and derive the explicit shader ABI with
+    /// declared texture/sampler bindings.
+    pub fn derive_with_textures(
+        stream: &PipelineStream<'_>,
+        stage: ShaderStage,
+        user_sgprs: u32,
+        elements: &[InputElement],
+        texture_bindings: Vec<TextureBinding>,
     ) -> Result<Self, AbiError> {
         let topology = stream
             .primitive_topology()
@@ -290,7 +302,7 @@ impl PipelineSpec {
             constant_buffers,
             scalar_constants,
             scalar_buffers: Vec::new(),
-            texture_bindings: Vec::new(),
+            texture_bindings,
         };
 
         // The derived shader stages are validated by the compiler for the

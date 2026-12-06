@@ -20,8 +20,8 @@ use xenora_metal::frame::MetalFrameBackend;
 use xenora_metal::sampler::MetalSampler;
 use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
 use xenora_metal::{
-    MetalBufferStream, MetalPresenter, NativeCompute, PresentationResolution, PresentationStats,
-    UpscaleFilter,
+    MetalBufferStream, MetalPresenter, NativeCompute, PreparedPipelineDesc, PreparedRenderPipeline,
+    PresentationResolution, PresentationStats, UpscaleFilter,
 };
 use xenora_shader::{
     Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics,
@@ -186,6 +186,7 @@ fn install_metal_backend(
             Ok(CompiledRdna2Pipeline {
                 uses_textures: compiled.msl.contains("texture2d<float>"),
                 msl: compiled.msl,
+                prepared: None,
             })
         },
         move |draw: &Rdna2Draw<'_>| {
@@ -234,16 +235,25 @@ fn install_metal_backend(
     );
 
     // Explicit-ABI guest pipelines: the compiler receives the pipeline's
-    // declared ABI, and the renderer binds exactly the streams the caller
-    // supplies.
+    // declared ABI, prepares the native Metal pipeline state, and the renderer
+    // binds exactly the streams the caller supplies.
+    let abi_compile_gpu = Arc::clone(&gpu);
     let abi_gpu = Arc::clone(&gpu);
     graphics.set_rdna2_abi_pipeline_backend(
-        |vs, ps, abi| {
+        move |vs, ps, abi| {
             let compiled = compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
                 .map_err(|err| GraphicsError::BackendError(format!("RDNA2 ABI compile: {err}")))?;
+            let prepared = abi_compile_gpu
+                .prepare_render_pipeline(&PreparedPipelineDesc::single_rgba8(
+                    compiled.msl.clone(),
+                    VERTEX_ENTRY_POINT,
+                    PIXEL_ENTRY_POINT,
+                ))
+                .map_err(backend_error)?;
             Ok(CompiledRdna2Pipeline {
                 uses_textures: compiled.msl.contains("texture2d<float>"),
                 msl: compiled.msl,
+                prepared: Some(Arc::clone(&prepared) as Arc<dyn std::any::Any + Send + Sync>),
             })
         },
         move |draw: &AbiGeometryDraw<'_>| {
@@ -263,6 +273,25 @@ fn install_metal_backend(
                     bytes: &stream.bytes,
                 })
                 .collect();
+            if let Some(prepared) = draw
+                .prepared
+                .and_then(|any| any.downcast_ref::<PreparedRenderPipeline>())
+            {
+                return abi_gpu
+                    .render_with_prepared_pipeline(
+                        prepared,
+                        &vertex,
+                        &constants,
+                        None,
+                        draw.vertex_count,
+                        draw.instance_count,
+                        [draw.viewport.0, draw.viewport.1],
+                        draw.clear_color,
+                        draw.initial_pixels,
+                        None,
+                    )
+                    .map_err(backend_error);
+            }
             let entries = [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT];
             abi_gpu
                 .render_geometry_rgba8(

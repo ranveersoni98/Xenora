@@ -263,14 +263,22 @@ impl PipelineSpec {
             if user_sgprs > 256 {
                 return Err(AbiError::OutOfRange("user SGPR count"));
             }
+            let cb_slot = vertex_buffers
+                .iter()
+                .map(|b| b.slot)
+                .max()
+                .map_or(0, |m| m.saturating_add(1));
+            if usize::from(cb_slot) > 30 {
+                return Err(AbiError::OutOfRange("constant buffer slot"));
+            }
             constant_buffers.push(ConstantBuffer {
-                slot: 0,
+                slot: cb_slot,
                 size: user_sgprs * 4,
             });
             for sgpr in 0..user_sgprs {
                 scalar_constants.push(ScalarConstant {
                     sgpr: sgpr as u8,
-                    slot: 0,
+                    slot: cb_slot,
                     word: sgpr,
                 });
             }
@@ -374,8 +382,10 @@ mod tests {
                 (4, 16, VertexFormat::Float32x4),
             ]
         );
+        assert_eq!(spec.abi.constant_buffers[0].slot, 1);
         assert_eq!(spec.abi.constant_buffers[0].size, 8);
         assert_eq!(spec.abi.scalar_constants.len(), 2);
+        xenora_shader::validate_graphics_abi(&spec.abi).expect("derived ABI must be valid");
         assert_eq!(spec.render_targets.active(), &[28]);
     }
 

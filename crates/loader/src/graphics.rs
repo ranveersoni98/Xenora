@@ -985,8 +985,8 @@ enum Descriptor {
     },
     Cbv {
         resource: GraphicsHandle,
-        _offset: u64,
-        _size: u32,
+        offset: u64,
+        size: u32,
     },
     /// An unbound constant-buffer view has no resource lifetime dependency.
     NullCbv,
@@ -1103,6 +1103,8 @@ struct TableBindings {
     /// mistaken for the contents the table was recorded against.
     table_revisions: [Option<u64>; 64],
     root_constants: BTreeMap<usize, Vec<u32>>,
+    root_cbvs: BTreeMap<usize, u64>,
+    root_srvs: BTreeMap<usize, u64>,
 }
 
 impl Default for TableBindings {
@@ -1114,6 +1116,8 @@ impl Default for TableBindings {
             tables: [None; 64],
             table_revisions: [None; 64],
             root_constants: BTreeMap::new(),
+            root_cbvs: BTreeMap::new(),
+            root_srvs: BTreeMap::new(),
         }
     }
 }
@@ -1122,6 +1126,13 @@ impl TableBindings {
     fn clear_tables(&mut self) {
         self.tables = [None; 64];
         self.table_revisions = [None; 64];
+    }
+
+    fn clear_root_bindings(&mut self) {
+        self.clear_tables();
+        self.root_constants.clear();
+        self.root_cbvs.clear();
+        self.root_srvs.clear();
     }
 
     fn root_constant_tint(&self) -> Option<[u8; 4]> {
@@ -1214,6 +1225,7 @@ pub struct Rdna2Draw<'a> {
 pub struct CompiledRdna2Pipeline {
     pub msl: String,
     pub uses_textures: bool,
+    pub prepared: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 pub type Rdna2PipelineCompiler =
@@ -1236,11 +1248,14 @@ pub struct AbiBufferStream {
 pub struct AbiGeometryDraw<'a> {
     pub msl: &'a str,
     pub abi: &'a GraphicsAbi,
+    pub prepared: Option<&'a Arc<dyn std::any::Any + Send + Sync>>,
     pub vertex_buffers: &'a [AbiBufferStream],
     pub constant_buffers: &'a [AbiBufferStream],
     pub vertex_count: u32,
+    pub instance_count: u32,
     pub viewport: (usize, usize),
     pub clear_color: [u8; 4],
+    pub initial_pixels: Option<&'a [u8]>,
 }
 
 /// Compiler for guest native code with explicit ABI metadata.
@@ -1367,6 +1382,16 @@ pub enum GraphicsCommand {
         root_parameter_index: u32,
         dest_offset: u32,
         values: Vec<u32>,
+    },
+    /// `SetGraphicsRootConstantBufferView`.
+    SetGraphicsRootConstantBufferView {
+        root_parameter_index: u32,
+        buffer_location: u64,
+    },
+    /// `SetGraphicsRootShaderResourceView`.
+    SetGraphicsRootShaderResourceView {
+        root_parameter_index: u32,
+        buffer_location: u64,
     },
     /// Upload one mip level from a staging upload buffer into a Texture2D.
     CopyBufferToTextureMip {
@@ -2857,11 +2882,33 @@ impl GraphicsContext {
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
-        let (resource, offset) = self.gpu_addresses.translate(device, address, len)?;
-        if !self.resources.contains_key(&resource) {
-            return Err(GraphicsError::InvalidResourceHandle);
+        match self.gpu_addresses.translate(device, address, len) {
+            Ok((resource, offset)) => {
+                if !self.resources.contains_key(&resource) {
+                    return Err(GraphicsError::InvalidResourceHandle);
+                }
+                Ok((resource, offset))
+            }
+            Err(GraphicsError::GpuAddressNotMapped) => {
+                let end = address
+                    .checked_add(len)
+                    .ok_or(GraphicsError::InvalidGpuAddress)?;
+                for res in self.resources.values() {
+                    if res.device == device
+                        && let Some(base) = res.guest_backing_addr
+                        && let Some(limit) = base.checked_add(res.data.len() as u64)
+                        && base <= address
+                        && end <= limit
+                    {
+                        let offset = usize::try_from(address - base)
+                            .map_err(|_| GraphicsError::InvalidGpuAddress)?;
+                        return Ok((res.handle, offset));
+                    }
+                }
+                Err(GraphicsError::GpuAddressNotMapped)
+            }
+            Err(err) => Err(err),
         }
-        Ok((resource, offset))
     }
 
     /// Record resource barrier in command list.
@@ -4187,8 +4234,8 @@ impl GraphicsContext {
             DescriptorHeapType::CbvSrvUav,
             Descriptor::Cbv {
                 resource,
-                _offset: desc.offset_bytes,
-                _size: desc.size_bytes,
+                offset: desc.offset_bytes,
+                size: desc.size_bytes,
             },
             Some(device),
         )
@@ -4486,14 +4533,6 @@ impl GraphicsContext {
             .get(&root_signature)
             .ok_or(GraphicsError::InvalidDescriptor)?;
 
-        if signature.model.parameters.iter().any(|p|
-            matches!(&p.binding, Binding::Descriptor { .. })
-        ) {
-            return Err(GraphicsError::Unsupported(
-                "CXCV root descriptor execution not implemented",
-            ));
-        }
-
         let list_device = self
             .command_lists
             .get(&list)
@@ -4507,6 +4546,38 @@ impl GraphicsContext {
         self.recording_list(list)?
             .commands
             .push(GraphicsCommand::SetGraphicsRootSignature { root_signature });
+        Ok(())
+    }
+
+    /// Record `SetGraphicsRootConstantBufferView`.
+    pub fn cmd_set_graphics_root_constant_buffer_view(
+        &mut self,
+        list: GraphicsHandle,
+        root_parameter_index: u32,
+        buffer_location: u64,
+    ) -> Result<(), GraphicsError> {
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetGraphicsRootConstantBufferView {
+                root_parameter_index,
+                buffer_location,
+            });
+        Ok(())
+    }
+
+    /// Record `SetGraphicsRootShaderResourceView`.
+    pub fn cmd_set_graphics_root_shader_resource_view(
+        &mut self,
+        list: GraphicsHandle,
+        root_parameter_index: u32,
+        buffer_location: u64,
+    ) -> Result<(), GraphicsError> {
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetGraphicsRootShaderResourceView {
+                root_parameter_index,
+                buffer_location,
+            });
         Ok(())
     }
 
@@ -5909,26 +5980,27 @@ impl GraphicsContext {
                             "no explicit-ABI geometry renderer is configured".to_string(),
                         )
                     })?;
-                    // A backend draw clears its whole image. Composing it
-                    // over an earlier frame would overwrite pixels the new
-                    // draw does not cover with the clear colour, so a second
-                    // explicit-ABI draw in one frame is rejected until the
-                    // runtime can recover a coverage mask from the guest
-                    // geometry.
-                    if !pending_clear && rendered_output.is_some() {
-                        return Err(GraphicsError::Unsupported(
-                            "explicit-ABI draw composition over an earlier draw",
-                        ));
-                    }
+                    let initial_pixels = if !pending_clear {
+                        rendered_output
+                            .as_ref()
+                            .filter(|(v, _)| *v == viewport)
+                            .map(|(_, frame)| frame.as_slice())
+                    } else {
+                        None
+                    };
                     let pixels = renderer(&AbiGeometryDraw {
                         msl: &compiled.msl,
                         abi,
+                        prepared: compiled.prepared.as_ref(),
                         vertex_buffers,
                         constant_buffers,
                         vertex_count: *vertex_count,
+                        instance_count: 1,
                         viewport,
                         clear_color,
+                        initial_pixels,
                     })?;
+                    draw_count += 1;
                     let coverage = vec![true; viewport.0 * viewport.1];
                     commit_draw!(pixels, coverage);
                 }
@@ -5964,8 +6036,7 @@ impl GraphicsContext {
                     if bindings.root_signature.as_ref().map(|(handle, _)| handle)
                         != Some(root_signature)
                     {
-                        bindings.clear_tables();
-                        bindings.root_constants.clear();
+                        bindings.clear_root_bindings();
                     }
                     bindings.root_signature = Some((*root_signature, layout));
                 }
@@ -6043,6 +6114,46 @@ impl GraphicsContext {
                     let start = *dest_offset as usize;
                     slot[start..start + values.len()].copy_from_slice(values);
                 }
+                GraphicsCommand::SetGraphicsRootConstantBufferView {
+                    root_parameter_index,
+                    buffer_location,
+                } => {
+                    let (_, layout) = bindings
+                        .root_signature
+                        .as_ref()
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let parameter = layout
+                        .model
+                        .parameters
+                        .get(*root_parameter_index as usize)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let Binding::Descriptor { kind: 2, .. } = parameter.binding else {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    };
+                    bindings
+                        .root_cbvs
+                        .insert(*root_parameter_index as usize, *buffer_location);
+                }
+                GraphicsCommand::SetGraphicsRootShaderResourceView {
+                    root_parameter_index,
+                    buffer_location,
+                } => {
+                    let (_, layout) = bindings
+                        .root_signature
+                        .as_ref()
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let parameter = layout
+                        .model
+                        .parameters
+                        .get(*root_parameter_index as usize)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let Binding::Descriptor { kind: 3, .. } = parameter.binding else {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    };
+                    bindings
+                        .root_srvs
+                        .insert(*root_parameter_index as usize, *buffer_location);
+                }
                 GraphicsCommand::DrawIndexedInstanced {
                     index_count_per_instance,
                     instance_count,
@@ -6058,6 +6169,112 @@ impl GraphicsContext {
                     // and a trailing partial triangle is discarded. Fewer
                     // than three indices, or no instance, draws nothing.
                     if *index_count_per_instance < 3 || *instance_count == 0 {
+                        continue;
+                    }
+                    if let Some(entry) = active_rdna2_pipeline
+                        .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                        .filter(|e| e.abi.is_some())
+                    {
+                        let abi = entry.abi.as_ref().unwrap();
+                        let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
+                            "pipeline has no compiled program",
+                        ))?;
+                        let renderer = rdna2_geometry_backend.as_ref().ok_or_else(|| {
+                            GraphicsError::BackendError(
+                                "no explicit-ABI geometry renderer is configured".to_string(),
+                            )
+                        })?;
+                        if abi.vertex_buffers.len() != 1 || abi.vertex_buffers[0].slot != 0 {
+                            return Err(GraphicsError::Unsupported(
+                                "ordinary indexed draw requires single slot-0 vertex buffer ABI",
+                            ));
+                        }
+                        let vb_stride = abi.vertex_buffers[0].stride as usize;
+                        if vertex_stride < vb_stride {
+                            return Err(GraphicsError::InvalidDescriptor);
+                        }
+                        let (index_handle, index_offset, format) =
+                            index_buffer.ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let index_resource = self
+                            .resources
+                            .get(&index_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let vertex_handle =
+                            vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let vertex_res = self
+                            .resources
+                            .get(&vertex_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let device = cmd_list.device;
+                        if target_handle == Some(vertex_handle)
+                            || target_handle == Some(index_handle)
+                        {
+                            return Err(GraphicsError::InvalidDescriptor);
+                        }
+                        if index_resource.device != device
+                            || vertex_res.device != device
+                            || self.queues[&queue].device != device
+                        {
+                            return Err(GraphicsError::Unsupported(
+                                "indexed input belongs to another device",
+                            ));
+                        }
+                        let triangle_count = *index_count_per_instance / 3;
+                        let draw_vertices = triangle_count * 3;
+                        let mut gathered =
+                            Vec::with_capacity(draw_vertices as usize * vertex_stride);
+                        let mut one_vertex = vec![0u8; vertex_stride];
+                        for triangle in 0..triangle_count {
+                            let first = start_index_location
+                                .checked_add(triangle * 3)
+                                .ok_or(GraphicsError::IndexOutOfRange)?;
+                            let indices = Self::resolve_triangle_indices(
+                                memory,
+                                (index_resource, index_offset, format),
+                                (first, *base_vertex_location),
+                            )?;
+                            for idx in indices {
+                                let v_off = idx
+                                    .checked_mul(vertex_stride)
+                                    .and_then(|b| b.checked_add(vertex_offset))
+                                    .ok_or(GraphicsError::IndexOutOfRange)?;
+                                Self::read_resource(vertex_res, memory, v_off, &mut one_vertex)?;
+                                gathered.extend_from_slice(&one_vertex);
+                            }
+                        }
+                        let constant_buffers = self.resolve_explicit_abi_constants(
+                            memory,
+                            &bindings,
+                            device,
+                            &abi.constant_buffers,
+                        )?;
+                        let vertex_buffers = [AbiBufferStream {
+                            slot: 0,
+                            bytes: gathered,
+                        }];
+                        let initial_pixels = if !pending_clear {
+                            rendered_output
+                                .as_ref()
+                                .filter(|(v, _)| *v == viewport)
+                                .map(|(_, frame)| frame.as_slice())
+                        } else {
+                            None
+                        };
+                        let pixels = renderer(&AbiGeometryDraw {
+                            msl: &compiled.msl,
+                            abi,
+                            prepared: compiled.prepared.as_ref(),
+                            vertex_buffers: &vertex_buffers,
+                            constant_buffers: &constant_buffers,
+                            vertex_count: draw_vertices,
+                            instance_count: *instance_count,
+                            viewport,
+                            clear_color,
+                            initial_pixels,
+                        })?;
+                        draw_count += 1;
+                        let coverage = vec![true; viewport.0 * viewport.1];
+                        commit_draw!(pixels, coverage);
                         continue;
                     }
                     let (index_handle, index_offset, format) =
@@ -6311,6 +6528,90 @@ impl GraphicsContext {
                     if *vertex_count_per_instance < 3 || *instance_count == 0 {
                         continue;
                     }
+                    if let Some(entry) = active_rdna2_pipeline
+                        .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                        .filter(|e| e.abi.is_some())
+                    {
+                        let abi = entry.abi.as_ref().unwrap();
+                        let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
+                            "pipeline has no compiled program",
+                        ))?;
+                        let renderer = rdna2_geometry_backend.as_ref().ok_or_else(|| {
+                            GraphicsError::BackendError(
+                                "no explicit-ABI geometry renderer is configured".to_string(),
+                            )
+                        })?;
+                        if abi.vertex_buffers.len() != 1 || abi.vertex_buffers[0].slot != 0 {
+                            return Err(GraphicsError::Unsupported(
+                                "ordinary draw requires single slot-0 vertex buffer ABI",
+                            ));
+                        }
+                        let vb_stride = abi.vertex_buffers[0].stride as usize;
+                        if vertex_stride < vb_stride {
+                            return Err(GraphicsError::InvalidDescriptor);
+                        }
+                        let v_res_handle =
+                            vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                        if target_handle == Some(v_res_handle) {
+                            return Err(GraphicsError::InvalidDescriptor);
+                        }
+                        let v_res = self
+                            .resources
+                            .get(&v_res_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let device = cmd_list.device;
+                        if v_res.device != device || self.queues[&queue].device != device {
+                            return Err(GraphicsError::Unsupported(
+                                "vertex buffer belongs to another device",
+                            ));
+                        }
+                        let triangle_count = *vertex_count_per_instance / 3;
+                        let draw_vertices = triangle_count * 3;
+                        let start_off = usize::try_from(*start_vertex_location)
+                            .ok()
+                            .and_then(|idx| idx.checked_mul(vertex_stride))
+                            .and_then(|b| b.checked_add(vertex_offset))
+                            .ok_or(GraphicsError::IndexOutOfRange)?;
+                        let byte_len = (draw_vertices as usize)
+                            .checked_mul(vertex_stride)
+                            .ok_or(GraphicsError::IndexOutOfRange)?;
+                        let mut vertex_bytes = vec![0u8; byte_len];
+                        Self::read_resource(v_res, memory, start_off, &mut vertex_bytes)?;
+                        let constant_buffers = self.resolve_explicit_abi_constants(
+                            memory,
+                            &bindings,
+                            device,
+                            &abi.constant_buffers,
+                        )?;
+                        let vertex_buffers = [AbiBufferStream {
+                            slot: 0,
+                            bytes: vertex_bytes,
+                        }];
+                        let initial_pixels = if !pending_clear {
+                            rendered_output
+                                .as_ref()
+                                .filter(|(v, _)| *v == viewport)
+                                .map(|(_, frame)| frame.as_slice())
+                        } else {
+                            None
+                        };
+                        let pixels = renderer(&AbiGeometryDraw {
+                            msl: &compiled.msl,
+                            abi,
+                            prepared: compiled.prepared.as_ref(),
+                            vertex_buffers: &vertex_buffers,
+                            constant_buffers: &constant_buffers,
+                            vertex_count: draw_vertices,
+                            instance_count: *instance_count,
+                            viewport,
+                            clear_color,
+                            initial_pixels,
+                        })?;
+                        draw_count += 1;
+                        let coverage = vec![true; viewport.0 * viewport.1];
+                        commit_draw!(pixels, coverage);
+                        continue;
+                    }
                     // The bounded flat pipeline has no per-instance inputs or
                     // instance-dependent shader behavior. Its opaque writes
                     // compose identically for every positive count, so render
@@ -6486,6 +6787,113 @@ impl GraphicsContext {
             height,
             draw_count,
         })
+    }
+
+    /// Resolve constant-buffer streams declared by an explicit-ABI pipeline
+    /// from bound root constants, root CBVs, or descriptor-table CBVs.
+    fn resolve_explicit_abi_constants(
+        &self,
+        memory: &GuestMemory,
+        bindings: &TableBindings,
+        device: GraphicsHandle,
+        declared: &[xenora_shader::ConstantBuffer],
+    ) -> Result<Vec<AbiBufferStream>, GraphicsError> {
+        if declared.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (_, layout) = bindings
+            .root_signature
+            .as_ref()
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let mut streams = Vec::with_capacity(declared.len());
+        for cb in declared {
+            let need = cb.size as usize;
+            let mut resolved = None;
+
+            // 1. Root 32-bit constants.
+            for (param_idx, param) in layout.model.parameters.iter().enumerate() {
+                if matches!(param.binding, Binding::Constants { .. })
+                    && let Some(vals) = bindings.root_constants.get(&param_idx)
+                {
+                    let mut bytes = vec![0u8; need];
+                    for (i, word) in vals.iter().enumerate() {
+                        let off = i * 4;
+                        if off + 4 <= need {
+                            bytes[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                    resolved = Some(bytes);
+                    break;
+                }
+            }
+
+            // 2. Root CBV descriptor (`SetGraphicsRootConstantBufferView`).
+            if resolved.is_none() {
+                for (param_idx, param) in layout.model.parameters.iter().enumerate() {
+                    if matches!(param.binding, Binding::Descriptor { kind: 2, .. })
+                        && let Some(&va) = bindings.root_cbvs.get(&param_idx)
+                    {
+                        let (res_handle, offset) =
+                            self.translate_gpu_address(device, va, u64::from(cb.size))?;
+                        let res = self
+                            .resources
+                            .get(&res_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let mut bytes = vec![0u8; need];
+                        Self::read_resource(res, memory, offset as usize, &mut bytes)?;
+                        resolved = Some(bytes);
+                        break;
+                    }
+                }
+            }
+
+            // 3. Descriptor table CBV (including 128-byte experimental CBVs).
+            if resolved.is_none()
+                && let Some(heap_id) = bindings.srv_heap
+                && let Some(heap) = self.descriptor_heaps.get(&heap_id)
+            {
+                for (param_idx, param) in layout.model.parameters.iter().enumerate() {
+                    let Binding::Table(ranges) = &param.binding else {
+                        continue;
+                    };
+                    if ranges.iter().all(|r| r.kind != 2) {
+                        continue;
+                    }
+                    let Some(base) = bindings.tables[param_idx] else {
+                        continue;
+                    };
+                    if bindings.table_revisions[param_idx] != Some(heap.revision) {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
+                    let Some((_, base_index)) = Self::decode_descriptor_handle(base.0, true) else {
+                        continue;
+                    };
+                    if let Some(Descriptor::Cbv {
+                        resource,
+                        offset,
+                        size: cbv_size,
+                    }) = heap.slots.get(base_index)
+                    {
+                        let res = self
+                            .resources
+                            .get(&resource)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let read_len = (cbv_size as usize).min(need);
+                        let mut bytes = vec![0u8; need];
+                        Self::read_resource(res, memory, offset as usize, &mut bytes[..read_len])?;
+                        resolved = Some(bytes);
+                        break;
+                    }
+                }
+            }
+
+            let bytes = resolved.ok_or(GraphicsError::InvalidDescriptor)?;
+            streams.push(AbiBufferStream {
+                slot: cb.slot,
+                bytes,
+            });
+        }
+        Ok(streams)
     }
 
     /// Copy the intersection of two packed RGBA images from their top left.
@@ -7472,8 +7880,8 @@ mod tests {
                 DescriptorHeapType::CbvSrvUav,
                 Descriptor::Cbv {
                     resource: GraphicsHandle::NULL,
-                    _offset: 0,
-                    _size: 256,
+                    offset: 0,
+                    size: 256,
                 },
                 None,
             )
@@ -7497,8 +7905,8 @@ mod tests {
                     DescriptorHeapType::CbvSrvUav,
                     Descriptor::Cbv {
                         resource: GraphicsHandle::NULL,
-                        _offset: 0,
-                        _size: 256
+                        offset: 0,
+                        size: 256
                     },
                     None
                 )

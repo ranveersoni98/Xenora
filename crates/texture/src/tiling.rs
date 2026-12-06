@@ -10,6 +10,74 @@
 
 use crate::{BcFormat, TextureError};
 
+/// Runtime `D3D12_TEXTURE_LAYOUT` / Xbox `XG_SWIZZLE_MODE` encoding, kept
+/// distinct from internal AMD [`SwizzleMode`] and DDS platform markers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeTextureLayout {
+    /// `D3D12_TEXTURE_LAYOUT_UNKNOWN` (`0`).
+    Unknown,
+    /// `D3D12_TEXTURE_LAYOUT_ROW_MAJOR` (`1`).
+    RowMajor,
+    /// Runtime swizzle layout carrying the public `0x100` prefix (`0x100` = linear).
+    RuntimeSwizzle(u32),
+}
+
+impl RuntimeTextureLayout {
+    pub const RUNTIME_SWIZZLE_PREFIX: u32 = 0x100;
+
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Unknown,
+            1 => Self::RowMajor,
+            other => Self::RuntimeSwizzle(other),
+        }
+    }
+
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        match self {
+            Self::Unknown => 0,
+            Self::RowMajor => 1,
+            Self::RuntimeSwizzle(v) => v,
+        }
+    }
+
+    /// Returns `true` only when the layout is explicitly linear (`RowMajor` or `0x100`).
+    #[must_use]
+    pub const fn is_explicit_linear(self) -> bool {
+        matches!(self, Self::RowMajor | Self::RuntimeSwizzle(Self::RUNTIME_SWIZZLE_PREFIX))
+    }
+}
+
+/// Public DDS platform marker, separate from runtime texture layout flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DdsPlatformMarker {
+    XboxOne,
+    Scarlett,
+}
+
+impl DdsPlatformMarker {
+    #[must_use]
+    pub const fn fourcc(self) -> [u8; 4] {
+        match self {
+            Self::XboxOne => *b"XBOX",
+            Self::Scarlett => *b"XBSX",
+        }
+    }
+}
+
+/// Texture usage/bind flags separate from layout and swizzle encodings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureUsageFlags(pub u32);
+
+impl TextureUsageFlags {
+    pub const SHADER_RESOURCE: Self = Self(0x8);
+    pub const RENDER_TARGET: Self = Self(0x20);
+    pub const DEPTH_STENCIL: Self = Self(0x40);
+    pub const UNORDERED_ACCESS: Self = Self(0x80);
+}
+
 /// Bounded RDNA 2 2D surface swizzle mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwizzleMode {
@@ -568,6 +636,24 @@ mod tests {
         assert_eq!(
             upload_bc7.subresource(0, 0).expect("subresource").bytes,
             &bc7_blocks
+        );
+    }
+
+    #[test]
+    fn runtime_layout_dds_marker_and_usage_flags_stay_distinct() {
+        assert_eq!(RuntimeTextureLayout::from_raw(0), RuntimeTextureLayout::Unknown);
+        assert_eq!(RuntimeTextureLayout::from_raw(1), RuntimeTextureLayout::RowMajor);
+        assert!(RuntimeTextureLayout::RowMajor.is_explicit_linear());
+        assert!(RuntimeTextureLayout::from_raw(0x100).is_explicit_linear());
+        assert!(!RuntimeTextureLayout::Unknown.is_explicit_linear());
+        assert!(!RuntimeTextureLayout::from_raw(0x105).is_explicit_linear());
+        assert_ne!(
+            u32::from_le_bytes(DdsPlatformMarker::Scarlett.fourcc()),
+            RuntimeTextureLayout::RUNTIME_SWIZZLE_PREFIX
+        );
+        assert_ne!(
+            TextureUsageFlags::SHADER_RESOURCE.0,
+            RuntimeTextureLayout::RUNTIME_SWIZZLE_PREFIX
         );
     }
 }

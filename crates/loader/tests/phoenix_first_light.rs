@@ -166,6 +166,7 @@ where
                 Ok(CompiledRdna2Pipeline {
                     uses_textures: compiled.msl.contains("texture2d<float>"),
                     msl: compiled.msl,
+                    prepared: None,
                 })
             },
             move |draw: &Rdna2Draw<'_>| {

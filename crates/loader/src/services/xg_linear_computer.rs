@@ -29,23 +29,45 @@ const SLOTS: [&str; 12] = [
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Linear {
+    dim: u32,
     width: u64,
+    height: u32,
+    layers: u16,
+    mips: u16,
     element: u64,
     pitch: u64,
+    layer_bytes: u64,
+    total_bytes: u64,
 }
+
 fn parse(d: &[u8; 56]) -> Result<Linear, u64> {
     let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
     let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
+    let dim = w(0);
     let width = q(16);
-    if width == 0 || width > 16384 {
+    let height = w(24);
+    let layers = h(28);
+    let mips = h(30);
+    if !matches!(dim, 2 | 3) {
+        return Err(UNSUPPORTED);
+    }
+    if width == 0
+        || width > 16384
+        || height == 0
+        || (dim == 2 && height != 1)
+        || (dim == 3 && height > 16384)
+        || layers == 0
+        || layers > 2048
+        || mips == 0
+    {
         return Err(INVALID);
     }
-    if w(0) != 2
-        || w(24) != 1
-        || h(28) != 1
-        || h(30) != 1
-        || !matches!(q(8), 0 | 65536)
+    let max_dim = width.max(u64::from(height));
+    if u32::from(mips) > 64 - max_dim.leading_zeros() {
+        return Err(INVALID);
+    }
+    if !matches!(q(8), 0 | 65536)
         || w(36) != 1
         || w(40) != 0
         || !matches!(w(44), 1 | 0x100)
@@ -62,22 +84,89 @@ fn parse(d: &[u8; 56]) -> Result<Linear, u64> {
         _ => return Err(UNSUPPORTED),
     };
     let pitch = (width * element + 255) & !255;
+    let mut layer_bytes = 0u64;
+    for mip in 0..mips {
+        let mw = (width >> mip).max(1);
+        let mh = if dim == 3 {
+            u64::from((height >> mip).max(1))
+        } else {
+            1
+        };
+        let row_pitch = (mw * element + 255) & !255;
+        let level_bytes = row_pitch.checked_mul(mh).ok_or(INVALID)?;
+        layer_bytes = layer_bytes.checked_add(level_bytes).ok_or(INVALID)?;
+    }
+    let total_bytes = layer_bytes.checked_mul(u64::from(layers)).ok_or(INVALID)?;
     Ok(Linear {
+        dim,
         width,
+        height,
+        layers,
+        mips,
         element,
         pitch,
+        layer_bytes,
+        total_bytes,
     })
 }
+
 impl Linear {
-    fn texel(self, plane: u32, mip: u32, x: u64, y: u64, slice: u64, sample: u64) -> Option<u64> {
-        if plane != 0 || mip != 0 || x >= self.width || y != 0 || slice != 0 || sample != 0 {
-            None
-        } else {
-            Some(x * self.element)
+    fn mip_layout(self, mip: u32) -> Option<(u64, u64, u32, u64)> {
+        if mip >= u32::from(self.mips) {
+            return None;
         }
+        let mut offset = 0u64;
+        for level in 0..mip {
+            let lw = (self.width >> level).max(1);
+            let lh = if self.dim == 3 {
+                u64::from((self.height >> level).max(1))
+            } else {
+                1
+            };
+            let row_pitch = (lw * self.element + 255) & !255;
+            offset = offset.checked_add(row_pitch * lh)?;
+        }
+        let mw = (self.width >> mip).max(1);
+        let mh = if self.dim == 3 {
+            (self.height >> mip).max(1)
+        } else {
+            1
+        };
+        let row_pitch = (mw * self.element + 255) & !255;
+        Some((offset, mw, mh, row_pitch))
     }
-    // Serialize only the one-plane, one-level linear layout. This layout is
-    // based on the reported public XCL interface, not a certified SDK ABI.
+
+    fn mip_offset(self, plane: u32, mip: u32) -> Option<u64> {
+        if plane != 0 {
+            return None;
+        }
+        self.mip_layout(mip).map(|(offset, _, _, _)| offset)
+    }
+
+    fn texel(self, plane: u32, mip: u32, x: u64, y: u64, slice: u64, sample: u64) -> Option<u64> {
+        if plane != 0 || slice >= u64::from(self.layers) || sample != 0 {
+            return None;
+        }
+        let (mip_off, mw, mh, row_pitch) = self.mip_layout(mip)?;
+        if x >= mw || y >= u64::from(mh) {
+            return None;
+        }
+        let element = xenora_texture::ElementLayout::from_bytes(self.element as usize).ok()?;
+        let surface = xenora_texture::TiledSurfaceLayout::new(xenora_texture::TiledSurfaceDesc {
+            width: (row_pitch / self.element) as usize,
+            height: mh as usize,
+            element,
+            swizzle: xenora_texture::SwizzleMode::Linear,
+            pipe_bank_xor: 0,
+        })
+        .ok()?;
+        let in_mip = surface.element_offset(x as usize, y as usize).ok()? as u64;
+        let slice_off = slice.checked_mul(self.layer_bytes)?;
+        slice_off.checked_add(mip_off)?.checked_add(in_mip)
+    }
+
+    // Serialize the bounded linear layout. This layout is based on the reported
+    // public XCL interface, not a certified SDK ABI.
     fn layout(self) -> Vec<u8> {
         let mut b = vec![0; 0x1b40];
         fn q(b: &mut [u8], o: usize, n: u64) {
@@ -86,34 +175,34 @@ impl Linear {
         fn w(b: &mut [u8], o: usize, n: u32) {
             b[o..o + 4].copy_from_slice(&n.to_le_bytes());
         }
-        q(&mut b, 0, self.pitch);
+        q(&mut b, 0, self.total_bytes);
         q(&mut b, 8, 256);
         w(&mut b, 16, 1);
-        w(&mut b, 20, 1);
-        w(&mut b, 0x1b38, 2);
+        w(&mut b, 20, u32::from(self.mips));
+        w(&mut b, 0x1b38, self.dim);
         let p = 0x18;
         w(&mut b, p, 1);
-        q(&mut b, p + 8, self.pitch);
-        q(&mut b, p + 0x10, self.pitch);
+        q(&mut b, p + 8, self.total_bytes);
+        q(&mut b, p + 0x10, self.total_bytes);
         q(&mut b, p + 0x20, 256);
         w(&mut b, p + 0x28, self.element as u32);
         w(&mut b, p + 0x2c, 1);
         let r = p + 0x38;
         let padded = (self.pitch / self.element) as u32;
-        q(&mut b, r, self.pitch);
-        q(&mut b, r + 0x10, self.pitch);
+        q(&mut b, r, self.total_bytes);
+        q(&mut b, r + 0x10, self.layer_bytes);
         for (o, v) in [
             (0x18, padded),
             (0x1c, self.pitch as u32),
             (0x20, 256),
             (0x24, padded),
-            (0x28, 1),
+            (0x28, self.height),
             (0x2c, 1),
             (0x30, self.width as u32),
-            (0x34, 1),
+            (0x34, self.height),
             (0x38, self.width as u32),
-            (0x3c, 1),
-            (0x40, 1),
+            (0x3c, self.height),
+            (0x40, u32::from(self.layers)),
             (0x44, 1),
             (0x60, 1),
         ] {
@@ -178,15 +267,9 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                     m.write_bytes(a.rdx, &b).map_err(fault)?;
                     Ok(0)
                 }
-                3 => Ok(c.layout.pitch),
+                3 => Ok(c.layout.total_bytes),
                 4 => Ok(256),
-                5 => {
-                    if a.rdx as u32 != 0 || a.r8 as u32 != 0 {
-                        Err(LIMIT)
-                    } else {
-                        Ok(0)
-                    }
-                }
+                5 => c.layout.mip_offset(a.rdx as u32, a.r8 as u32).ok_or(LIMIT),
                 6 => {
                     let y = a.get(4, m).map_err(fault)?;
                     let slice = a.get(5, m).map_err(fault)?;
@@ -232,7 +315,18 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                 return Ok(INVALID);
             }
             m.write_u64(a.rdx, 0).map_err(fault)?;
-            let layout = match parse(&d) {
+            let parsed = parse(&d);
+            if std::env::var_os("XENORA_XG_TRACE").is_some() {
+                let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+                let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+                let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
+                eprintln!(
+                    "[XG] XGCreateTextureComputer dim={} align={} w={} h={} layers={} mips={} fmt={} samples={} layout={:#x} flags={:#x} result={:x?}",
+                    w(0), q(8), q(16), w(24), h(28), h(30), w(32), w(36), w(44), w(48),
+                    parsed.as_ref().map(|l| l.total_bytes)
+                );
+            }
+            let layout = match parsed {
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
@@ -282,9 +376,15 @@ mod tests {
         assert_eq!(
             parse(&desc()),
             Ok(Linear {
+                dim: 2,
                 width: 65,
+                height: 1,
+                layers: 1,
+                mips: 1,
                 element: 4,
-                pitch: 512
+                pitch: 512,
+                layer_bytes: 512,
+                total_bytes: 512,
             })
         );
     }
@@ -295,9 +395,22 @@ mod tests {
         assert_eq!(parse(&d), Err(UNSUPPORTED));
     }
     #[test]
-    fn wave34_reject_multi() {
+    fn wave34_linear_2d_multi_mip_and_unknown_layout_rejected() {
         let mut d = desc();
-        d[30..32].copy_from_slice(&2u16.to_le_bytes());
+        d[..4].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+        d[16..24].copy_from_slice(&64u64.to_le_bytes()); // width = 64
+        d[24..28].copy_from_slice(&4u32.to_le_bytes()); // height = 4
+        d[30..32].copy_from_slice(&2u16.to_le_bytes()); // mips = 2
+        let parsed = parse(&d).unwrap();
+        // mip 0: 64*4 = 256 pitch * 4 rows = 1024
+        // mip 1: 32*4 = 128 -> aligned 256 pitch * 2 rows = 512
+        assert_eq!(parsed.total_bytes, 1536);
+        assert_eq!(parsed.mip_offset(0, 0), Some(0));
+        assert_eq!(parsed.mip_offset(0, 1), Some(1024));
+        assert_eq!(parsed.texel(0, 1, 1, 1, 0, 0), Some(1024 + 256 + 4));
+
+        // Layout == 0 (UNKNOWN) on TEXTURE2D remains unsupported.
+        d[44..48].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(parse(&d), Err(UNSUPPORTED));
     }
     #[test]

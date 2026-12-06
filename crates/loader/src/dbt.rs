@@ -15,7 +15,7 @@ use crate::dbt_cache::{
     PersistentTranslationCache,
 };
 use crate::jit::{JitBlock, JitBranchSite, JitError, JitMemory};
-use crate::memory::{GuestMemory, MemoryPermissions};
+use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
 use crate::x86_exec;
 use crate::x86_table::{FORMS, Op, lane_binary_rule};
@@ -170,6 +170,26 @@ fn phoenix_xciii_dump(cpu: &CpuState) {
 }
 
 
+
+fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memory: &GuestMemory) {
+    let all_faults = std::env::var_os("XENORA_FAULT_TRACE").is_some();
+    let null_fault = std::env::var_os("XENORA_NULL_FAULT_TRACE").is_some()
+        && matches!(reason, ExitReason::MemoryFault(MemoryError::UnmappedAddress(0)));
+    if !all_faults && !null_fault {
+        return;
+    }
+    let decoded = decode(cpu.rip, |address| memory.fetch_instruction_byte(address));
+    eprintln!(
+        "[guest-fault] phase={phase} reason={reason:?} rip={:#x} insn={decoded:?}",
+        cpu.rip
+    );
+    eprintln!("{}", guest_fault_context(cpu, memory));
+    let ring = crate::imports::dump_service_provenance();
+    eprintln!("[service-provenance] count={}", ring.len());
+    for (idx, entry) in ring.iter().enumerate() {
+        eprintln!("[service-provenance] [{idx}] {entry}");
+    }
+}
 
 /// A bounded, read-only fault snapshot. Failed stack reads are explicit and
 /// guest instruction bytes are never copied into diagnostics.
@@ -1303,13 +1323,7 @@ impl DbtEngine {
                 Err(reason) => {
                     // A fetch or decode fault of a guest instruction may be
                     // caught by the guest's own exception handlers.
-                    if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
-                        eprintln!(
-                            "[guest-fault] phase=decode reason={reason:?} rip={:#x}",
-                            cpu.rip
-                        );
-                        eprintln!("{}", guest_fault_context(cpu, memory));
-                    }
+                    emit_fault_diagnostics("decode", &reason, cpu, memory);
                     phoenix_xciii_dump(cpu);
                     let dispatched = crate::exceptions::dispatch_fault(reason, true, cpu, memory);
                     self.advance_epoch();
@@ -1397,13 +1411,7 @@ impl DbtEngine {
                 phoenix_xciii_dump(cpu);
                 // A guest instruction's fault may be caught by the guest's
                 // own exception handlers; RIP is at that instruction.
-                if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
-                    eprintln!(
-                        "[guest-fault] phase=execute reason={exit:?} rip={:#x}",
-                        cpu.rip
-                    );
-                    eprintln!("{}", guest_fault_context(cpu, memory));
-                }
+                emit_fault_diagnostics("execute", &exit, cpu, memory);
                 let exit = match crate::exceptions::dispatch_fault(exit, false, cpu, memory) {
                     Ok(()) => continue,
                     Err(stop) => stop,

@@ -61,6 +61,7 @@ pub mod x86_simd;
 pub mod x86_strings;
 #[rustfmt::skip]
 pub mod x86_table;
+pub mod zlib;
 
 pub use arm64::Arm64Assembler;
 pub use compat_report::{

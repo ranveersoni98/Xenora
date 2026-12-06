@@ -46,8 +46,8 @@ pub use tiled_bc::{
 };
 
 pub use tiling::{
-    ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout, detile_to_linear,
-    tile_from_linear,
+    DdsPlatformMarker, ElementLayout, RuntimeTextureLayout, SwizzleMode, TextureUsageFlags,
+    TiledSurfaceDesc, TiledSurfaceLayout, detile_to_linear, tile_from_linear,
 };
 
 pub use upload::{

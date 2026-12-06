@@ -65,7 +65,26 @@ fn call(m: &mut GuestMemory, desc: u64, flags: u32, out: u64) -> u64 {
     }
     // A caller may use its own descriptor Layout member as the output. Read
     // all input first and never modify output on failure.
-    match suggest(&bytes, flags) {
+    let trace = std::env::var_os("XENORA_XG_TRACE").is_some();
+    let result = suggest(&bytes, flags);
+    if trace {
+        eprintln!(
+            "[XG] XGSuggestSwizzleMode dim={} align={} w={} h={} layers={} mips={} fmt={} samples={} layout={:#x} res_flags={:#x} call_flags={:#x} result={:x?}",
+            u32_at(&bytes, 0),
+            u64_at(&bytes, 8),
+            u64_at(&bytes, 16),
+            u32_at(&bytes, 24),
+            u16_at(&bytes, 28),
+            u16_at(&bytes, 30),
+            u32_at(&bytes, 32),
+            u32_at(&bytes, 36),
+            u32_at(&bytes, 44),
+            u32_at(&bytes, 48),
+            flags,
+            result
+        );
+    }
+    match result {
         Ok(mode) => {
             if m.write_u32(out, mode).is_ok() {
                 0
@@ -120,6 +139,11 @@ mod tests {
         d[0] = 3;
         assert_eq!(suggest(&d, 0), Err(UNSUPPORTED));
         assert_eq!(suggest(&descriptor(), 1), Err(UNSUPPORTED));
+
+        // Unknown Xbox resource flags (0x300000) remain explicitly unsupported.
+        d[0] = 2;
+        d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+        assert_eq!(suggest(&d, 0), Err(UNSUPPORTED));
     }
     #[test]
     fn wave32_reject_bc_and_multisampling() {

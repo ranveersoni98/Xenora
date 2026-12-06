@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of_val;
 use std::ptr::{NonNull, copy_nonoverlapping};
 use std::sync::{
-    Mutex, MutexGuard, PoisonError,
+    Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Instant;
@@ -39,7 +39,8 @@ pub use graphics_pass::{
 pub use render::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
-    IndexedPass, MetalBufferStream, MetalRenderFence,
+    IndexedPass, MetalBufferStream, MetalRenderFence, PreparedBlendAttachment, PreparedDepthFormat,
+    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat,
 };
 
 const MAX_THREADS_PER_GROUP: usize = 64;
@@ -339,6 +340,8 @@ pub struct NativeCompute {
     buffer_pool: Mutex<BufferPool>,
     // Least recently used first. In-flight submissions retain their own reference.
     compute_pipelines: Mutex<VecDeque<CachedPipeline>>,
+    // Prepared native render pipelines keyed by shader + attachment + blend + sample state.
+    render_pipelines: Mutex<HashMap<render::PreparedPipelineKey, Arc<PreparedRenderPipeline>>>,
     // Optional persistent MTLBinaryArchive cache synchronized after compute_pipelines.
     binary_archive: Mutex<Option<crate::archive::PipelineBinaryArchive>>,
     // Number of buffer barriers encoded by the most recent successful batch.
@@ -612,6 +615,7 @@ impl NativeCompute {
                 submissions: Mutex::default(),
                 buffer_pool: Mutex::default(),
                 compute_pipelines: Mutex::default(),
+                render_pipelines: Mutex::default(),
                 binary_archive: Mutex::default(),
                 batch_barriers: AtomicUsize::new(0),
             })

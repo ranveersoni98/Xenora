@@ -36,7 +36,9 @@ use xenora_loader::pipeline_stream::{
     input_layout_payload, rasterizer_payload, render_target_formats_payload,
     root_signature_payload, sample_desc_payload, shader_payload,
 };
-use xenora_metal::{MetalBufferStream, NativeCompute};
+use xenora_metal::{
+    MetalBufferStream, NativeCompute, PreparedPipelineDesc, PreparedRenderPipeline,
+};
 use xenora_shader::{
     Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics_with_abi,
 };
@@ -131,13 +133,22 @@ fn backend(
     graphics: &mut GraphicsContext,
     gpu: Arc<NativeCompute>,
 ) {
+    let compile_gpu = Arc::clone(&gpu);
     graphics.set_rdna2_abi_pipeline_backend(
-        |vs, ps, abi| {
+        move |vs, ps, abi| {
             let compiled = compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
+                .map_err(|error| GraphicsError::BackendError(error.to_string()))?;
+            let prepared = compile_gpu
+                .prepare_render_pipeline(&PreparedPipelineDesc::single_rgba8(
+                    compiled.msl.clone(),
+                    VERTEX_ENTRY_POINT,
+                    PIXEL_ENTRY_POINT,
+                ))
                 .map_err(|error| GraphicsError::BackendError(error.to_string()))?;
             Ok(CompiledRdna2Pipeline {
                 uses_textures: false,
                 msl: compiled.msl,
+                prepared: Some(Arc::clone(&prepared) as Arc<dyn std::any::Any + Send + Sync>),
             })
         },
         move |draw: &AbiGeometryDraw<'_>| {
@@ -157,14 +168,20 @@ fn backend(
                     bytes: &stream.bytes,
                 })
                 .collect();
-            gpu.render_geometry_rgba8(
-                draw.msl,
-                [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
+            let prepared = draw
+                .prepared
+                .and_then(|any| any.downcast_ref::<PreparedRenderPipeline>())
+                .expect("Slot86/native pipeline must carry a prepared Metal PSO");
+            gpu.render_with_prepared_pipeline(
+                prepared,
                 &vertex,
                 &constants,
+                None,
                 draw.vertex_count,
+                draw.instance_count,
                 [draw.viewport.0, draw.viewport.1],
                 draw.clear_color,
+                draw.initial_pixels,
                 None,
             )
             .map_err(|error| GraphicsError::BackendError(error.to_string()))

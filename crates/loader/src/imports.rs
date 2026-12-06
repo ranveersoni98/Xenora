@@ -17,6 +17,46 @@ use std::sync::{Arc, Mutex, RwLock};
 /// Base virtual address range reserved for synthetic guest import dispatch trampolines.
 pub const IMPORT_TRAMPOLINE_BASE_VA: u64 = 0x0000_0007_F000_0000;
 pub const IMPORT_TRAMPOLINE_STRIDE: u64 = 16;
+const SERVICE_PROVENANCE_CAP: usize = 32;
+
+fn service_provenance_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_NULL_FAULT_TRACE").is_some()
+            || std::env::var_os("XENORA_FAULT_TRACE").is_some()
+    })
+}
+
+std::thread_local! {
+    static SERVICE_PROVENANCE_RING: std::cell::RefCell<std::collections::VecDeque<String>> =
+        std::cell::RefCell::new(std::collections::VecDeque::new());
+}
+
+fn record_service_provenance(
+    module: &str,
+    symbol: &str,
+    ret_addr: u64,
+    args: &Win64Args,
+    rax: u64,
+) {
+    if !service_provenance_enabled() {
+        return;
+    }
+    SERVICE_PROVENANCE_RING.with(|ring| {
+        let mut ring = ring.borrow_mut();
+        if ring.len() == SERVICE_PROVENANCE_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(format!(
+            "module={module} symbol={symbol} ret={ret_addr:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} rax={rax:#x}",
+            args.rcx, args.rdx, args.r8, args.r9
+        ));
+    });
+}
+
+pub(crate) fn dump_service_provenance() -> Vec<String> {
+    SERVICE_PROVENANCE_RING.with(|ring| ring.borrow().iter().cloned().collect())
+}
 
 /// Typed error resulting from import resolution or service dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1556,6 +1596,13 @@ impl ImportRegistry {
                 .map_err(ExitReason::MemoryFault)?;
             match start(&args, cpu.gs_base, memory, slot + TASK_SCRATCH)? {
                 CallbackStart::Return(value) => {
+                    record_service_provenance(
+                        &descriptor.module,
+                        &descriptor.symbol,
+                        ret_addr,
+                        &args,
+                        value,
+                    );
                     cpu.set(Register::Rax, value);
                     cpu.set(Register::Rsp, after);
                     cpu.rip = ret_addr;
@@ -1579,6 +1626,13 @@ impl ImportRegistry {
         if Nonvolatile::of(cpu) != preserved {
             return Err(ExitReason::ServiceAbiViolation);
         }
+        record_service_provenance(
+            &descriptor.module,
+            &descriptor.symbol,
+            ret_addr,
+            &args,
+            value,
+        );
 
         cpu.set(Register::Rax, value);
         cpu.set(Register::Rsp, after);

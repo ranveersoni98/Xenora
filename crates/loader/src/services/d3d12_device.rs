@@ -5264,6 +5264,24 @@ fn list_batch3_method(
                 .map_err(|_| FAULT)?;
             Ok(0)
         }
+        "ListSetRootCbv" => {
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_set_graphics_root_constant_buffer_view(list_handle, a.rdx as u32, a.r8)
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "ListSetRootSrv" => {
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_set_graphics_root_shader_resource_view(list_handle, a.rdx as u32, a.r8)
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
         "ListSetIndexBuffer" => {
             if a.rdx == 0 {
                 return Err(FAULT);
@@ -5546,23 +5564,64 @@ fn device_check_feature_support(
     }
 }
 
+fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
+    match fmt {
+        // R8_TYPELESS..=R8_SINT, A8_UNORM
+        60..=65 => 1,
+        // R16_TYPELESS..=R16_SINT, R8G8_TYPELESS..=R8G8_SINT, B5G6R5_UNORM, B5G5R5A1_UNORM
+        53..=59 | 48..=52 | 85 | 86 => 2,
+        // R32G32B32A32_TYPELESS..=R32G32B32A32_SINT
+        1..=4 => 16,
+        // R32G32B32_TYPELESS..=R32G32B32_SINT
+        5..=8 => 12,
+        // R16G16B16A16_*, R32G32_*
+        9..=18 => 8,
+        // Default 4 bytes per texel (RGBA8, R32, D24S8, etc.)
+        _ => 4,
+    }
+}
+
 fn resource_desc_size(raw: &[u8; 56]) -> u64 {
     let dim = read32(raw, 0);
     let width = read64(raw, 16);
     let height = u64::from(read32(raw, 24).max(1));
-    let mips = u64::from(read16(raw, 30).max(1));
+    let depth = u64::from(read16(raw, 28).max(1));
+    let mips = u32::from(read16(raw, 30).max(1));
     let fmt = read32(raw, 32);
     if dim == 1 {
-        width.div_ceil(256) * 256
+        width.div_ceil(65536).saturating_mul(65536)
     } else if let Some(tf) = TextureFormat::from_dxgi(fmt) {
-        let bytes = tf.level_offset(
-            width.min(u64::from(u32::MAX)) as u32,
-            height as u32,
-            mips as u32,
-        ) as u64;
-        bytes.div_ceil(65536) * 65536
+        let mut bytes = 0u64;
+        for level in 0..mips {
+            let (lw, lh) = TextureFormat::level_extent(
+                width.min(u64::from(u32::MAX)) as u32,
+                height.min(u64::from(u32::MAX)) as u32,
+                level,
+            );
+            let ld = if dim == 4 { (depth >> level).max(1) } else { 1 };
+            bytes = bytes.saturating_add((tf.level_size(lw, lh) as u64).saturating_mul(ld));
+        }
+        if dim != 4 {
+            bytes = bytes.saturating_mul(depth);
+        }
+        bytes.div_ceil(65536).saturating_mul(65536)
     } else {
-        (width.saturating_mul(height).saturating_mul(4)).div_ceil(65536) * 65536
+        let bpp = dxgi_bytes_per_texel(fmt);
+        let mut bytes = 0u64;
+        for level in 0..mips {
+            let lw = (width >> level).max(1);
+            let lh = if dim >= 3 { (height >> level).max(1) } else { 1 };
+            let ld = if dim == 4 { (depth >> level).max(1) } else { 1 };
+            bytes = bytes.saturating_add(
+                lw.saturating_mul(lh)
+                    .saturating_mul(ld)
+                    .saturating_mul(bpp),
+            );
+        }
+        if dim != 4 {
+            bytes = bytes.saturating_mul(depth);
+        }
+        bytes.div_ceil(65536).saturating_mul(65536)
     }
 }
 
@@ -5649,7 +5708,12 @@ fn device_get_resource_allocation_info(
 
         // Retain existing supported sizing logic.
         // Exact Xbox texture tiling remains a separate contract.
-        if !matches!(dim, 1..=4) || width == 0 || width > (1u64 << 40) || mips > 32 {
+        if !matches!(dim, 1..=4)
+            || width == 0
+            || width > (1u64 << 40)
+            || mips > 32
+            || (dim >= 2 && (height == 0 || depth == 0))
+        {
             return Err(FAULT);
         }
 
@@ -6137,9 +6201,10 @@ fn slot86_create_pipeline_state(
             Ok(parsed) => {
                 if trace {
                     eprintln!(
-                        "[SLOT86] ingested {} container model={} tags={:?} native={}",
+                        "[SLOT86] ingested {} container model={}.{} tags={:?} native={}",
                         expected.name(),
-                        parsed.shader_model,
+                        parsed.shader_model_major(),
+                        parsed.shader_model_minor(),
                         parsed.entry_tags,
                         parsed.native.len()
                     );
@@ -6363,6 +6428,8 @@ fn register_dxil_services(
         "ListSetRootTable",
         "ListSetRootConstant",
         "ListSetRootConstants",
+        "ListSetRootCbv",
+        "ListSetRootSrv",
         "ListSetIndexBuffer",
         "ListDrawIndexed",
     ] {
@@ -7280,6 +7347,8 @@ pub(super) fn register_objects(
     list[32] = trampoline(registry, "ListSetRootTable");
     list[34] = trampoline(registry, "ListSetRootConstant");
     list[36] = trampoline(registry, "ListSetRootConstants");
+    list[38] = trampoline(registry, "ListSetRootCbv");
+    list[40] = trampoline(registry, "ListSetRootSrv");
     list[43] = trampoline(registry, "ListSetIndexBuffer");
     list[46] = trampoline(registry, "ListDxilTarget");
     list[47] = trampoline(registry, "ListClearDsv");
@@ -13430,6 +13499,7 @@ mod phoenix_slot86_tests {
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
                         msl: compiled.msl,
+                        prepared: None,
                     })
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
@@ -13600,5 +13670,33 @@ mod phoenix_slot86_tests {
             .unwrap()
             .destroy_rdna2_pipeline(handle)
             .expect("the pipeline was executable");
+    }
+}
+
+#[cfg(test)]
+mod phoenix_allocation_info_tests {
+    use super::*;
+
+    #[test]
+    fn allocation_info_sizes_r8_arrays_3d_and_buffers_cleanly() {
+        let mut r8 = [0u8; 56];
+        r8[0..4].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+        r8[16..24].copy_from_slice(&256u64.to_le_bytes());
+        r8[24..28].copy_from_slice(&128u32.to_le_bytes());
+        r8[28..30].copy_from_slice(&1u16.to_le_bytes());
+        r8[30..32].copy_from_slice(&1u16.to_le_bytes());
+        r8[32..36].copy_from_slice(&61u32.to_le_bytes()); // R8_UNORM
+        // 256 * 128 * 1 = 32768 -> 64 KiB aligned.
+        assert_eq!(resource_desc_size(&r8), 65536);
+
+        // 4 array slices -> 4 * 32768 = 131072.
+        r8[28..30].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(resource_desc_size(&r8), 131072);
+
+        // Buffer > 64 KiB aligns to 64 KiB.
+        let mut buf = [0u8; 56];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&70000u64.to_le_bytes());
+        assert_eq!(resource_desc_size(&buf), 131072);
     }
 }

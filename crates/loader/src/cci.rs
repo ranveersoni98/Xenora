@@ -41,9 +41,10 @@ const XR2S_HEADER_BYTES: usize = 16;
 const DXIL_HEADER_BYTES: usize = 24;
 const DXBC_HEADER_BYTES: usize = 32;
 
-/// `XBCH` record flags. Only a stored record is implemented; a compressed
-/// record is rejected with [`CciError::UnknownCompression`].
+/// `XBCH` record flags: `1` = stored (uncompressed), `2` = RFC 1950 zlib compressed.
+/// Other flags are rejected with [`CciError::UnknownCompression`].
 pub const XBCH_FLAG_STORED: u16 = 1;
+pub const XBCH_FLAG_ZLIB: u16 = 2;
 
 /// A shader stage named by a DXIL program version or an authored `FSSM`
 /// record.
@@ -415,7 +416,7 @@ impl<'a> DxilEnvelope<'a> {
     /// Parse the DXIL part of a container.
     ///
     /// The public header is `version`, `size_in_dwords`, `DXIL`,
-    /// `dxil_version`, `bitcode_offset_dwords` (relative to +8) and
+    /// `dxil_version`, `bitcode_offset_bytes` (relative to +8) and
     /// `bitcode_size`. When the body at +24 begins with `XDAT` the console
     /// directory replaces the bitcode and the declared bitcode region must be
     /// the four-byte placeholder the console container carries. Otherwise the
@@ -486,6 +487,14 @@ impl<'a> DxilEnvelope<'a> {
             program,
         })
     }
+
+    pub const fn shader_model_major(&self) -> u8 {
+        self.shader_model >> 4
+    }
+
+    pub const fn shader_model_minor(&self) -> u8 {
+        self.shader_model & 0x0f
+    }
 }
 
 /// A validated authored `XBCH` record.
@@ -528,17 +537,35 @@ impl<'a> XbchRecord<'a> {
         if raw_size > MAX_NATIVE_CODE_BYTES {
             return Err(CciError::TooLarge);
         }
-        if flags != XBCH_FLAG_STORED {
-            return Err(CciError::UnknownCompression(flags));
+        match flags {
+            XBCH_FLAG_STORED => {
+                if raw_size != stored_size {
+                    return Err(CciError::Truncated("XBCH expanded size"));
+                }
+                Ok(Self {
+                    version,
+                    flags,
+                    data: Cow::Borrowed(payload),
+                })
+            }
+            XBCH_FLAG_ZLIB => {
+                let decompressed =
+                    crate::zlib::decompress_zlib_exact(payload, raw_size, MAX_NATIVE_CODE_BYTES)
+                        .map_err(|err| match err {
+                            crate::zlib::ZlibError::OutputExceedsLimit => CciError::TooLarge,
+                            crate::zlib::ZlibError::Truncated => {
+                                CciError::Truncated("XBCH zlib stream")
+                            }
+                            _ => CciError::Unsupported("invalid XBCH zlib stream"),
+                        })?;
+                Ok(Self {
+                    version,
+                    flags,
+                    data: Cow::Owned(decompressed),
+                })
+            }
+            _ => Err(CciError::UnknownCompression(flags)),
         }
-        if raw_size != stored_size {
-            return Err(CciError::Truncated("XBCH expanded size"));
-        }
-        Ok(Self {
-            version,
-            flags,
-            data: Cow::Borrowed(payload),
-        })
     }
 }
 
@@ -605,11 +632,11 @@ impl FssmMetadata {
 }
 
 /// A native RDNA2 program extracted from the authored container.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeProgram<'a> {
     pub stage: ShaderStage,
     /// gfx1030 instruction bytes, four-byte aligned.
-    pub code: &'a [u8],
+    pub code: Cow<'a, [u8]>,
 }
 
 /// Parse an authored `XR2S` native program container.
@@ -645,7 +672,7 @@ pub fn parse_xr2s(bytes: &[u8], expected: ShaderStage) -> Result<NativeProgram<'
     }
     Ok(NativeProgram {
         stage,
-        code: &bytes[XR2S_HEADER_BYTES..],
+        code: Cow::Borrowed(&bytes[XR2S_HEADER_BYTES..]),
     })
 }
 
@@ -697,10 +724,12 @@ impl<'a> ConsoleShader<'a> {
                             Cow::Borrowed(data) => {
                                 native.push(parse_xr2s(data, expected)?);
                             }
-                            Cow::Owned(_) => {
-                                return Err(CciError::Unsupported(
-                                    "expanded XBCH records are not implemented",
-                                ));
+                            Cow::Owned(data) => {
+                                let parsed = parse_xr2s(&data, expected)?;
+                                native.push(NativeProgram {
+                                    stage: parsed.stage,
+                                    code: Cow::Owned(parsed.code.into_owned()),
+                                });
                             }
                         }
                     }
@@ -731,11 +760,19 @@ impl<'a> ConsoleShader<'a> {
         })
     }
 
-    pub fn code(&self, stage: ShaderStage) -> Option<&'a [u8]> {
+    pub fn code(&self, stage: ShaderStage) -> Option<&[u8]> {
         self.native
             .iter()
             .find(|program| program.stage == stage)
-            .map(|program| program.code)
+            .map(|program| program.code.as_ref())
+    }
+
+    pub const fn shader_model_major(&self) -> u8 {
+        self.shader_model >> 4
+    }
+
+    pub const fn shader_model_minor(&self) -> u8 {
+        self.shader_model & 0x0f
     }
 }
 
@@ -942,17 +979,20 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
         return lines;
     };
     // The public DXIL part header: program version, size in dwords, `DXIL`,
-    // DXIL version, bitcode offset in dwords relative to +8, bitcode size.
+    // DXIL version, bitcode offset in bytes relative to +8, bitcode size.
     let field = |at: usize| word(dxil, at).ok();
     let program_version = field(0);
     let kind = program_version
         .and_then(|version| ShaderStage::from_dxil_kind((version >> 16) as u16))
         .map_or_else(|| "unknown".to_string(), |stage| stage.name().to_string());
+    let model = program_version.map_or_else(
+        || "none".to_string(),
+        |version| format!("{}.{}", (version >> 4) & 0xf, version & 0xf),
+    );
     lines.push(format!(
-        "dxil part_bytes={} program_version={} kind={kind} model={} dxil_version={} bitcode_offset_dwords={} bitcode_size={}",
+        "dxil part_bytes={} program_version={} kind={kind} model={model} dxil_version={} bitcode_offset_bytes={} bitcode_size={}",
         dxil.len(),
         hexadecimal(program_version),
-        decimal(program_version.map(|version| version & 0xff)),
         hexadecimal(field(12)),
         decimal(field(16)),
         decimal(field(20)),
@@ -971,9 +1011,15 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
         return lines;
     }
     let xdat_field = |at: usize| word(body, at).ok();
+    lines.push(format!(
+        "xdat header_words: w1={} w2={} w3={}",
+        hexadecimal(xdat_field(4)),
+        hexadecimal(xdat_field(8)),
+        hexadecimal(xdat_field(12)),
+    ));
     let count = xdat_field(4);
     lines.push(format!(
-        "xdat authored-layout reading: count={} directory_bytes={}",
+        "xdat authored-layout reading (evidence class U): count={} directory_bytes={}",
         decimal(count),
         count.map_or_else(
             || "none".to_string(),
@@ -1000,7 +1046,7 @@ mod tests {
     const CODE: &[u8] = &[0x00, 0x00, 0x81, 0xbf];
 
     fn shader(stage: ShaderStage) -> Vec<u8> {
-        build_console_shader(stage, 6, CODE, 2, 0b11)
+        build_console_shader(stage, 0x66, CODE, 2, 0b11)
     }
 
     #[test]
@@ -1008,7 +1054,9 @@ mod tests {
         let bytes = shader(ShaderStage::Vertex);
         let shader = ConsoleShader::parse(&bytes, ShaderStage::Vertex).unwrap();
         assert_eq!(shader.stage, ShaderStage::Vertex);
-        assert_eq!(shader.shader_model, 6);
+        assert_eq!(shader.shader_model, 0x66);
+        assert_eq!(shader.shader_model_major(), 6);
+        assert_eq!(shader.shader_model_minor(), 6);
         assert_eq!(shader.dxil_version, 0x106);
         let metadata = shader.metadata.unwrap();
         assert_eq!(metadata.architecture, 0x1030);
@@ -1222,9 +1270,15 @@ mod tests {
         let lines = structure_lines(&shader(ShaderStage::Vertex)).join("\n");
         assert!(lines.contains("'SFI0'(8)"), "{lines}");
         assert!(lines.contains("'ISG1'(8)"), "{lines}");
-        assert!(lines.contains("kind=vertex model=6"), "{lines}");
+        assert!(lines.contains("kind=vertex model=6.6"), "{lines}");
+        assert!(lines.contains("bitcode_offset_bytes="), "{lines}");
+        assert!(!lines.contains("bitcode_offset_dwords="), "{lines}");
         assert!(lines.contains("body_tag='XDAT'"), "{lines}");
-        assert!(lines.contains("xdat authored-layout reading: count=2"), "{lines}");
+        assert!(lines.contains("xdat header_words:"), "{lines}");
+        assert!(
+            lines.contains("xdat authored-layout reading (evidence class U): count=2"),
+            "{lines}"
+        );
         assert!(lines.contains("entry[0] tag='NATV'"), "{lines}");
         assert!(lines.contains("entry[1] tag='FSSM'"), "{lines}");
 
@@ -1241,5 +1295,56 @@ mod tests {
         // A blob that is not a DXBC container is reported as such.
         let lines = structure_lines(&[0u8; 40]).join("\n");
         assert!(lines.contains("dxbc: rejected: DXBC magic is missing"), "{lines}");
+    }
+
+    #[test]
+    fn zlib_xbch_record_decompresses_and_validates_errors() {
+        let xr2s = build_xr2s(ShaderStage::Vertex, CODE);
+        let compressed = crate::zlib::compress_zlib_stored(&xr2s);
+        let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+        xbch[..4].copy_from_slice(&XBCH_MAGIC);
+        xbch[4..6].copy_from_slice(&1u16.to_le_bytes());
+        xbch[6..8].copy_from_slice(&XBCH_FLAG_ZLIB.to_le_bytes());
+        xbch[8..12].copy_from_slice(&(xr2s.len() as u32).to_le_bytes());
+        xbch[12..16].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+        let mut xdat = build_xdat(&[
+            (FSSM_MAGIC, build_fssm(ShaderStage::Vertex, 0, 0)),
+            (NATIVE_ENTRY_MAGIC, xbch.clone()),
+        ]);
+        while !xdat.len().is_multiple_of(4) {
+            xdat.push(0);
+        }
+        let container = ContainerBuilder::new()
+            .part(*b"DXIL", build_dxil_part(ShaderStage::Vertex, 0x66, &xdat))
+            .build();
+        let parsed = ConsoleShader::parse(&container, ShaderStage::Vertex).unwrap();
+        assert_eq!(parsed.code(ShaderStage::Vertex), Some(CODE));
+
+        // Corrupt Adler-32 checksum -> rejected.
+        let mut bad_crc = xbch.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xff;
+        assert!(matches!(
+            XbchRecord::parse(&bad_crc),
+            Err(CciError::Unsupported(_))
+        ));
+
+        // Truncated zlib stream -> rejected.
+        let mut truncated = xbch[..xbch.len() - 3].to_vec();
+        truncated[12..16].copy_from_slice(&((compressed.len() - 3) as u32).to_le_bytes());
+        assert!(matches!(
+            XbchRecord::parse(&truncated),
+            Err(CciError::Truncated(_))
+        ));
+
+        // Declared raw_size mismatch -> rejected.
+        let mut bad_raw = xbch;
+        bad_raw[8..12].copy_from_slice(&((xr2s.len() + 4) as u32).to_le_bytes());
+        assert!(matches!(
+            XbchRecord::parse(&bad_raw),
+            Err(CciError::Unsupported(_))
+        ));
     }
 }

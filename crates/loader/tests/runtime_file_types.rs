@@ -3731,6 +3731,72 @@ fn wave34_xg_computer_lifetime() {
 }
 
 #[test]
+fn wave34_xg_suggest_then_create_and_aliasing_guard() {
+    const X: &str = "xg_xs.dll";
+    const P: &str = "xenora_xg_linear_computer.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (X, "XGSuggestSwizzleMode"),
+        (X, "XGCreateTextureComputer"),
+        (P, "GetResourceLayout"),
+        (P, "GetSize"),
+        (P, "GetAlignment"),
+        (P, "GetMipOffset"),
+        (P, "GetTexelOffset"),
+        (P, "Release"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let d = SCRATCH + 0x100;
+    let out = d + 64;
+    let layout_buf = 0x4000_0000u64;
+    g.memory
+        .map_region(
+            layout_buf,
+            0x4000,
+            xenora_loader::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
+    let mut b = [0u8; 56];
+    b[..4].copy_from_slice(&2u32.to_le_bytes()); // TEXTURE1D
+    b[16..24].copy_from_slice(&128u64.to_le_bytes()); // width = 128
+    b[24..28].copy_from_slice(&1u32.to_le_bytes());
+    b[28..30].copy_from_slice(&1u16.to_le_bytes());
+    b[30..32].copy_from_slice(&2u16.to_le_bytes()); // mips = 2
+    b[32..36].copy_from_slice(&61u32.to_le_bytes()); // R8_UNORM (1 bpp)
+    b[36..40].copy_from_slice(&1u32.to_le_bytes());
+    g.memory.write_bytes(d, &b).unwrap();
+
+    // Automatic selection into &desc.Layout (aliased output) succeeds for 1D.
+    assert_eq!(g.call("XGSuggestSwizzleMode", &[d, 0, d + 44]), 0);
+    assert_eq!(g.memory.read_u32(d + 44).unwrap(), 0x100);
+
+    // Feed suggested descriptor into XGCreateTextureComputer and query layout.
+    assert_eq!(g.call("XGCreateTextureComputer", &[d, out]), 0);
+    let computer = g.u64_at(out);
+    assert_ne!(computer, 0);
+    // mip 0: 128 * 1 -> aligned 256; mip 1: 64 * 1 -> aligned 256 => total 512.
+    assert_eq!(g.call("GetSize", &[computer]), 512);
+    assert_eq!(g.call("GetAlignment", &[computer]), 256);
+    assert_eq!(g.call("GetMipOffset", &[computer, 0, 1]), 256);
+    assert_eq!(g.call("GetTexelOffset", &[computer, 0, 1, 5, 0, 0, 0, 0]), 261);
+    assert_eq!(g.call("GetResourceLayout", &[computer, layout_buf]), 0);
+    assert_eq!(g.u64_at(layout_buf), 512);
+    assert_eq!(g.call("Release", &[computer]), 0);
+
+    // Observed 2D UNKNOWN + res_flags=0x300000 remains E_NOTIMPL without altering aliased Layout.
+    b[..4].copy_from_slice(&3u32.to_le_bytes());
+    b[16..24].copy_from_slice(&256u64.to_le_bytes());
+    b[24..28].copy_from_slice(&128u32.to_le_bytes());
+    b[30..32].copy_from_slice(&1u16.to_le_bytes());
+    b[44..48].copy_from_slice(&0u32.to_le_bytes());
+    b[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+    g.memory.write_bytes(d, &b).unwrap();
+    assert_eq!(g.call("XGSuggestSwizzleMode", &[d, 0, d + 44]), 0x80004001);
+    assert_eq!(g.memory.read_u32(d + 44).unwrap(), 0);
+    assert_eq!(g.call("XGCreateTextureComputer", &[d, out]), 0x80004001);
+    assert_eq!(g.u64_at(out), 0);
+}
+
+#[test]
 fn wave34_console_root_blob_common_subset() {
     const S: &str = "D3D12SerializeVersionedRootSignature";
     const P: &str = "xenora_d3d_blob.dll";

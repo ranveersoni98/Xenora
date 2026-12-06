@@ -681,6 +681,77 @@ int entry(void) {
     CHECK(outer4[0] == 0x00 && outer4[1] == 0x00 && outer4[2] == 0x00);
     CALL(texreadback, 9, 0ULL, 0ULL);
 
+    // ---- Frame five: classic alpha blending. A half-alpha white
+    // triangle over the black clear blends to exact 128 grey, which only
+    // the SRC_ALPHA/INV_SRC_ALPHA mix produces. ----
+    struct GraphicsPso gpso_b = gpso;
+    gpso_b.rt[0].blend_enable = 1;
+    gpso_b.rt[0].src = 5;  // SRC_ALPHA
+    gpso_b.rt[0].dest = 6;  // INV_SRC_ALPHA
+    gpso_b.rt[0].op = 1;   // ADD
+    gpso_b.rt[0].src_a = 5;
+    gpso_b.rt[0].dest_a = 6;
+    gpso_b.rt[0].op_a = 1;
+    Obj *gpso_blend = 0;
+    OK(CALL(dev, 10, &gpso_b, &iid_pso, &gpso_blend));
+    CHECK(gpso_blend != 0);
+    // A non-classic combination must be rejected at creation time.
+    struct GraphicsPso gpso_bad = gpso_b;
+    gpso_bad.rt[0].src = 3; // SRC_COLOR is outside this slice
+    Obj *gpso_rej = (Obj *)1;
+    CHECK(CALL(dev, 10, &gpso_bad, &iid_pso, &gpso_rej) != 0);
+
+    float *vd4 = 0;
+    OK(CALL(vb2, 8, 0ULL, 0ULL, &vd4));
+    CHECK(vd4 != 0);
+    for (u32 v = 0; v < 3; ++v) {
+        vd4[v * 8 + 0] = xy[v][0];
+        vd4[v * 8 + 1] = xy[v][1];
+        vd4[v * 8 + 2] = 0.5f;
+        vd4[v * 8 + 3] = 1.0f;
+        vd4[v * 8 + 4] = 1.0f; // white at half alpha
+        vd4[v * 8 + 5] = 1.0f;
+        vd4[v * 8 + 6] = 1.0f;
+        vd4[v * 8 + 7] = 0.5f;
+    }
+    CALL(vb2, 9, 0ULL, 0ULL);
+
+    Obj *alloc6 = 0, *list6 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc6));
+    OK(CALL(dev, 12, 0ULL, 0ULL, alloc6, 0ULL, &iid_list, &list6));
+    CHECK(alloc6 != 0 && list6 != 0);
+    struct Barrier rt5 = {0, 0, rt, 0, 0x200, 0x4, 0};
+    CALL(list6, 26, 1ULL, &rt5);
+    CALL(list6, 25, (u64)gpso_blend);
+    CALL(list6, 30, (u64)groot);
+    CALL(list6, 46, 1ULL, rts_arr, 0ULL, 0ULL);
+    CALL(list6, 21, 1ULL, vp);
+    CALL(list6, 48, rtv_cpu, clear, 0ULL, 0ULL);
+    CALL(list6, 36, 0ULL, 8ULL, transform4, 0ULL);
+    struct VbView vbview4 = {CALL(vb2, 11, 0ULL), 192, 32};
+    CALL(list6, 44, 0ULL, 1ULL, &vbview4);
+    CALL(list6, 20, 4ULL);
+    CALL(list6, 12, 3ULL, 1ULL, 0ULL, 0ULL);
+    struct Barrier rtcopy5 = {0, 0, rt, 0, 0x4, 0x200, 0};
+    CALL(list6, 26, 1ULL, &rtcopy5);
+    CALL(list6, 16, &dstloc, 0ULL, 0ULL, 0ULL, &srcloc, 0ULL);
+    OK(CALL(list6, 9, 0ULL));
+    Obj *lists6[1] = {list6};
+    OK(CALL(queue, 10, 1ULL, lists6));
+    OK(CALL(queue, 14, (u64)fence, 6ULL));
+    u64 event6 = CreateEventW(0, 0, 0, 0);
+    CHECK(event6 != 0);
+    OK(CALL(fence, 9, 6ULL, event6));
+    CHECK(WaitForSingleObject(event6, 5000) == 0);
+    CloseHandle(event6);
+
+    u8 *pixels5 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &pixels5));
+    CHECK(pixels5 != 0);
+    u8 *center5 = pixels5 + 32 * 256 + 32 * 4;
+    CHECK(center5[0] == 128 && center5[1] == 128 && center5[2] == 128);
+    CALL(texreadback, 9, 0ULL, 0ULL);
+
     ExitProcess(66);
     return 66;
 }

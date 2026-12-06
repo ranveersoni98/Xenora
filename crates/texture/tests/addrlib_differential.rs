@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Independently authored differential test suite comparing `xenora-texture`
-//! tiling and layout calculations against public AMD GFX10 AddrLib coordinate
-//! bit equations (`SW_LINEAR`, `SW_256B_S`, `SW_4KB_S`, `SW_64KB_S`, `SW_64KB_Z`
-//! with `pipe_bank_xor == 0`).
+//! Software-model geometry and round-trip checks. Measured AMD standard-tile
+//! offsets are tested separately in addrlib_measured_standard.rs.
 
 use xenora_texture::{
     BcCopyAlignment, BcFormat, BcTextureDesc, BcTextureLayout, ElementLayout, SwizzleMode,
@@ -123,11 +121,13 @@ fn differential_gfx10_addrlib_surfaces_and_texel_offsets() {
                 (w / 2, h / 2),
                 ((w / 3).min(w - 1), (h / 3).min(h - 1)),
             ] {
-                assert_eq!(
-                    layout.element_offset(x, y).unwrap(),
-                    gfx10_ref_offset(mode, w, h, bpp, x, y),
-                    "{label} {mode:?} ({x},{y})"
-                );
+                if matches!(mode, SwizzleMode::Linear | SwizzleMode::Block64KBZ) {
+                    assert_eq!(
+                        layout.element_offset(x, y).unwrap(),
+                        gfx10_ref_offset(mode, w, h, bpp, x, y),
+                        "{label} {mode:?} ({x},{y})"
+                    );
+                }
             }
 
             // Full tile -> detile byte roundtrip.

@@ -278,7 +278,7 @@ impl TiledSurfaceLayout {
         let local_y = y & (self.tile_height - 1);
         let in_tile_elem = match self.desc.swizzle {
             SwizzleMode::Micro256BS | SwizzleMode::Block4KBS | SwizzleMode::Block64KBS => {
-                morton_interleave(local_x, self.x_bits, local_y, self.y_bits, true)
+                standard_tile_index(self.desc.swizzle, self.desc.element, local_x, local_y)
             }
             SwizzleMode::Block64KBZ => {
                 morton_interleave(local_x, self.x_bits, local_y, self.y_bits, false)
@@ -353,6 +353,38 @@ pub fn detile_to_linear(tiled: &[u8], desc: TiledSurfaceDesc) -> Result<Vec<u8>,
 /// Validates `desc` and packs `linear` into the tiled representation.
 pub fn tile_from_linear(linear: &[u8], desc: TiledSurfaceDesc) -> Result<Vec<u8>, TextureError> {
     TiledSurfaceLayout::new(desc)?.tile_from_linear(linear)
+}
+
+// Standard GFX10 tile permutations measured using public AMD AddrLib.
+// Reference: Mesa aef7195d4f0eb45087c1d3c2baa596595efe6d96; FAMILY_NV, revision 0x28, GB_ADDR_CONFIG 0x444,
+// pipe_bank_xor=0, single mip/slice/sample. Not an Xbox layout mapping.
+fn standard_tile_index(swizzle: SwizzleMode, element: ElementLayout, x: usize, y: usize) -> usize {
+    let (xb, yb): (&[usize], &[usize]) = match (swizzle, element.bytes()) {
+        (SwizzleMode::Micro256BS, 1) => (&[1, 2, 4, 8], &[16, 32, 64, 128]),
+        (SwizzleMode::Micro256BS, 2) => (&[1, 2, 4, 64], &[8, 16, 32]),
+        (SwizzleMode::Micro256BS, 4) => (&[1, 2, 32], &[4, 8, 16]),
+        (SwizzleMode::Micro256BS, 8) => (&[1, 8, 16], &[2, 4]),
+        (SwizzleMode::Micro256BS, 16) => (&[4, 8], &[1, 2]),
+        (SwizzleMode::Block4KBS, 1) => (&[1, 2, 4, 8, 512, 2048], &[16, 32, 64, 128, 256, 1024]),
+        (SwizzleMode::Block4KBS, 2) => (&[1, 2, 4, 64, 256, 1024], &[8, 16, 32, 128, 512]),
+        (SwizzleMode::Block4KBS, 4) => (&[1, 2, 32, 128, 512], &[4, 8, 16, 64, 256]),
+        (SwizzleMode::Block4KBS, 8) => (&[1, 8, 16, 64, 256], &[2, 4, 32, 128]),
+        (SwizzleMode::Block4KBS, 16) => (&[4, 8, 32, 128], &[1, 2, 16, 64]),
+        (SwizzleMode::Block64KBS, 1) => (&[1, 2, 4, 8, 512, 2048, 8192, 32768], &[16, 32, 64, 128, 256, 1024, 4096, 16384]),
+        (SwizzleMode::Block64KBS, 2) => (&[1, 2, 4, 64, 256, 1024, 4096, 16384], &[8, 16, 32, 128, 512, 2048, 8192]),
+        (SwizzleMode::Block64KBS, 4) => (&[1, 2, 32, 128, 512, 2048, 8192], &[4, 8, 16, 64, 256, 1024, 4096]),
+        (SwizzleMode::Block64KBS, 8) => (&[1, 8, 16, 64, 256, 1024, 4096], &[2, 4, 32, 128, 512, 2048]),
+        (SwizzleMode::Block64KBS, 16) => (&[4, 8, 32, 128, 512, 2048], &[1, 2, 16, 64, 256, 1024]),
+        _ => unreachable!("standard tile mode and supported element size"),
+    };
+    let mut index = 0;
+    for (i, &mask) in xb.iter().enumerate() {
+        if (x >> i) & 1 != 0 { index |= mask; }
+    }
+    for (i, &mask) in yb.iter().enumerate() {
+        if (y >> i) & 1 != 0 { index |= mask; }
+    }
+    index
 }
 
 fn morton_interleave(
@@ -509,9 +541,9 @@ mod tests {
         })
         .expect("64KB Z layout");
 
-        // Standard (x-first) places (1, 0) at element index 1; Z-order (y-first) places (0, 1) at element index 1.
+        // Standard offsets are measured; the existing software-modeled Z layout remains separate.
         assert_eq!(s_layout.element_offset(1, 0), Ok(4));
-        assert_eq!(s_layout.element_offset(0, 1), Ok(8));
+        assert_eq!(s_layout.element_offset(0, 1), Ok(16));
         assert_eq!(z_layout.element_offset(0, 1), Ok(4));
         assert_eq!(z_layout.element_offset(1, 0), Ok(8));
     }

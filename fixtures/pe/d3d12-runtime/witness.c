@@ -752,6 +752,49 @@ int entry(void) {
     CHECK(center5[0] == 128 && center5[1] == 128 && center5[2] == 128);
     CALL(texreadback, 9, 0ULL, 0ULL);
 
+    // ---- Frame six: scissor clipping. The scale-1.0 magenta triangle is
+    // drawn with the scissor limited to columns below 33: the center pixel
+    // (32.5 inside) is drawn while pixel column 40, inside the triangle
+    // but outside the scissor, stays clear. ----
+    Obj *alloc7 = 0, *list7 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc7));
+    OK(CALL(dev, 12, 0ULL, 0ULL, alloc7, 0ULL, &iid_list, &list7));
+    CHECK(alloc7 != 0 && list7 != 0);
+    struct Barrier rt6 = {0, 0, rt, 0, 0x200, 0x4, 0};
+    CALL(list7, 26, 1ULL, &rt6);
+    CALL(list7, 25, (u64)gpso_obj);
+    CALL(list7, 30, (u64)groot);
+    CALL(list7, 46, 1ULL, rts_arr, 0ULL, 0ULL);
+    CALL(list7, 21, 1ULL, vp);
+    int scis[4] = {0, 0, 33, 64};
+    CALL(list7, 22, 1ULL, scis); // RSSetScissorRects
+    CALL(list7, 48, rtv_cpu, clear, 0ULL, 0ULL);
+    CALL(list7, 36, 0ULL, 8ULL, transform4, 0ULL);
+    CALL(list7, 44, 0ULL, 1ULL, &vbview);
+    CALL(list7, 20, 4ULL);
+    CALL(list7, 12, 3ULL, 1ULL, 0ULL, 0ULL);
+    struct Barrier rtcopy6 = {0, 0, rt, 0, 0x4, 0x200, 0};
+    CALL(list7, 26, 1ULL, &rtcopy6);
+    CALL(list7, 16, &dstloc, 0ULL, 0ULL, 0ULL, &srcloc, 0ULL);
+    OK(CALL(list7, 9, 0ULL));
+    Obj *lists7[1] = {list7};
+    OK(CALL(queue, 10, 1ULL, lists7));
+    OK(CALL(queue, 14, (u64)fence, 7ULL));
+    u64 event7 = CreateEventW(0, 0, 0, 0);
+    CHECK(event7 != 0);
+    OK(CALL(fence, 9, 7ULL, event7));
+    CHECK(WaitForSingleObject(event7, 5000) == 0);
+    CloseHandle(event7);
+
+    u8 *pixels6 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &pixels6));
+    CHECK(pixels6 != 0);
+    u8 *center6 = pixels6 + 32 * 256 + 32 * 4;
+    CHECK(center6[0] == 0xff && center6[2] == 0xff); // inside scissor: magenta
+    u8 *clip6 = pixels6 + 32 * 256 + 40 * 4;
+    CHECK(clip6[0] == 0x00 && clip6[1] == 0x00 && clip6[2] == 0x00); // clipped
+    CALL(texreadback, 9, 0ULL, 0ULL);
+
     ExitProcess(66);
     return 66;
 }

@@ -473,6 +473,7 @@ enum Command {
         size: u32,
         format: u32,
     },
+    ScissorRects([i32; 4]),
     DrawIndexed {
         indices: u32,
         start_index: u32,
@@ -1890,6 +1891,7 @@ impl D3d12 {
         let mut render_targets: Vec<u64> = Vec::new();
         let mut depth_target: u64 = 0;
         let mut index_buffer: Option<(u64, u32, u32)> = None;
+        let mut scissor: Option<[i32; 4]> = None;
         for command in commands {
             match command {
                 Command::Barrier(transitions) => {
@@ -2020,6 +2022,7 @@ impl D3d12 {
                 } => {
                     index_buffer = Some((gpuva, size, format));
                 }
+                Command::ScissorRects(rect) => scissor = Some(rect),
                 Command::DrawIndexed {
                     indices,
                     start_index,
@@ -2037,6 +2040,7 @@ impl D3d12 {
                         &render_targets,
                         depth_target,
                         index_buffer.ok_or(E_FAIL)?,
+                        scissor,
                     )?;
                 }
                 Command::Draw { vertices, start } => {
@@ -2051,6 +2055,7 @@ impl D3d12 {
                         &render_targets,
                         depth_target,
                         None,
+                        scissor,
                     )?;
                 }
                 Command::CopyTexture {
@@ -2136,6 +2141,7 @@ impl D3d12 {
         render_targets: &[u64],
         depth_target: u64,
         index_buffer: (u64, u32, u32),
+        scissor: Option<[i32; 4]>,
     ) -> Result<(), u64> {
         let (gpuva, size, format) = index_buffer;
         let width = match format {
@@ -2189,6 +2195,7 @@ impl D3d12 {
             render_targets,
             depth_target,
             Some(map),
+            scissor,
         )
     }
 
@@ -2228,6 +2235,7 @@ impl D3d12 {
         render_targets: &[u64],
         depth_target: u64,
         index_map: Option<Vec<u32>>,
+        scissor: Option<[i32; 4]>,
     ) -> Result<(), u64> {
         use xenora_dxbc::interp::{
             AlphaBlend, BlendState, Compare, CullMode, DepthAttachment, DepthFormat, RasterInputs,
@@ -2486,7 +2494,7 @@ impl D3d12 {
         };
         let raster = RasterState {
             viewport,
-            scissor: None,
+            scissor,
             cull,
             front_counter_clockwise: front_ccw,
             depth_compare: if depth_enable { compare } else { None },
@@ -3058,6 +3066,24 @@ impl D3d12 {
                 push!(Command::VertexBuffers { start_slot, views })
             }
             "IASetPrimitiveTopology" => push!(Command::Topology(arg(args, memory, 1)? as u32)),
+            "RSSetScissorRects" => {
+                // (count, rects) — D3D12_RECT is four i32; this slice takes
+                // the first rectangle only.
+                if arg(args, memory, 1)? as u32 != 1 {
+                    return Err(E_NOTIMPL);
+                }
+                let ptr = arg(args, memory, 2)?;
+                if ptr == 0 {
+                    return Err(E_POINTER);
+                }
+                let mut rect = [0i32; 4];
+                for (n, slot) in rect.iter_mut().enumerate() {
+                    *slot = memory
+                        .read_u32(ptr + (n * 4) as u64)
+                        .map_err(|_| E_POINTER)? as i32;
+                }
+                push!(Command::ScissorRects(rect))
+            }
             "RSSetViewports" => {
                 let count = arg(args, memory, 1)? as usize;
                 let array = arg(args, memory, 2)?;
@@ -3214,8 +3240,7 @@ impl D3d12 {
                     base_vertex,
                 })
             }
-            "RSSetScissorRects"
-            | "SetDescriptorHeaps"
+            "SetDescriptorHeaps"
             | "SetGraphicsRoot32BitConstant"
             | "SetGraphicsRootDescriptorTable"
             | "SetGraphicsRootConstantBufferView"

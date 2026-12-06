@@ -277,6 +277,40 @@ fn install_metal_backend(
                 .prepared
                 .and_then(|any| any.downcast_ref::<PreparedRenderPipeline>())
             {
+                let uploaded = if let (Some(tex), Some(samp)) = (draw.texture, draw.sampler) {
+                    if tex.format != TextureFormat::Rgba8Unorm {
+                        return Err(GraphicsError::Unsupported(
+                            "non-RGBA8 texture sampling in explicit-ABI Metal pipeline",
+                        ));
+                    }
+                    let address = |mode| match mode {
+                        D3D12_TEXTURE_ADDRESS_MODE_CLAMP => Ok(AddressMode::ClampToEdge),
+                        D3D12_TEXTURE_ADDRESS_MODE_WRAP => Ok(AddressMode::Wrap),
+                        D3D12_TEXTURE_ADDRESS_MODE_MIRROR => Ok(AddressMode::Mirror),
+                        D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => Ok(AddressMode::MirrorOnce),
+                        D3D12_TEXTURE_ADDRESS_MODE_BORDER => Ok(AddressMode::ClampToBorder),
+                        _ => Err(GraphicsError::Unsupported("sampler address mode")),
+                    };
+                    let mut sampler_desc = SamplerDesc::nearest_clamp();
+                    sampler_desc.address_u = address(samp.address_u)?;
+                    sampler_desc.address_v = address(samp.address_v)?;
+                    sampler_desc.border_color = border_color(&samp)?;
+                    let sampler =
+                        MetalSampler::new(abi_gpu.device(), sampler_desc).map_err(backend_error)?;
+                    let desc = Rgba8TextureDesc::new(tex.width as usize, tex.height as usize, 1)
+                        .map_err(backend_error)?;
+                    let level = Rgba8MipLevel::new_packed(
+                        0,
+                        tex.width as usize,
+                        tex.height as usize,
+                        tex.bytes,
+                    );
+                    let texture = MetalRgba8Texture::upload(abi_gpu.device(), desc, &[level])
+                        .map_err(backend_error)?;
+                    Some((texture, sampler))
+                } else {
+                    None
+                };
                 return abi_gpu
                     .render_with_prepared_pipeline(
                         prepared,
@@ -288,7 +322,7 @@ fn install_metal_backend(
                         [draw.viewport.0, draw.viewport.1],
                         draw.clear_color,
                         draw.initial_pixels,
-                        None,
+                        uploaded.as_ref().map(|(t, s)| (t, s)),
                     )
                     .map_err(backend_error);
             }

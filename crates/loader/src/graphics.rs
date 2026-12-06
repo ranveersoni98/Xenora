@@ -1256,6 +1256,8 @@ pub struct AbiGeometryDraw<'a> {
     pub viewport: (usize, usize),
     pub clear_color: [u8; 4],
     pub initial_pixels: Option<&'a [u8]>,
+    pub texture: Option<TextureView<'a>>,
+    pub sampler: Option<SamplerDesc>,
 }
 
 /// Compiler for guest native code with explicit ABI metadata.
@@ -1765,6 +1767,7 @@ struct ProvisionedDxil {
 pub struct GraphicsContext {
     provisioned_dxil: Option<ProvisionedDxil>,
     rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
+    swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
     rdna2_compiler: Option<Rdna2PipelineCompiler>,
     rdna2_renderer: Option<Rdna2PipelineRenderer>,
     rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
@@ -1810,6 +1813,7 @@ impl GraphicsContext {
         Self {
             provisioned_dxil: None,
             rdna2_pipelines: HashMap::new(),
+            swizzle_modes: HashMap::new(),
             rdna2_compiler: None,
             rdna2_renderer: None,
             rdna2_abi_compiler: None,
@@ -2980,6 +2984,9 @@ impl GraphicsContext {
         color_target: Option<GraphicsHandle>,
         clear_color: [u8; 4],
     ) -> Result<(), GraphicsError> {
+        if color_target.is_some_and(|target| self.swizzle_modes.contains_key(&target)) {
+            return Err(GraphicsError::Unsupported("tiled render target"));
+        }
         let cmd_list = self
             .command_lists
             .get_mut(&list)
@@ -3026,6 +3033,9 @@ impl GraphicsContext {
         target: GraphicsHandle,
         color: [u8; 4],
     ) -> Result<(), GraphicsError> {
+        if self.swizzle_modes.contains_key(&target) {
+            return Err(GraphicsError::Unsupported("tiled render target clear"));
+        }
         let cmd_list = self
             .command_lists
             .get_mut(&list)
@@ -3241,6 +3251,9 @@ impl GraphicsContext {
         dst: GraphicsHandle,
         src: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
+        if self.swizzle_modes.contains_key(&dst) || self.swizzle_modes.contains_key(&src) {
+            return Err(GraphicsError::Unsupported("tiled full-resource copy"));
+        }
         let cmd_list = self
             .command_lists
             .get_mut(&list)
@@ -4936,6 +4949,7 @@ impl GraphicsContext {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.resources.remove(&resource);
+        self.swizzle_modes.remove(&resource);
         Ok(())
     }
 
@@ -5953,7 +5967,36 @@ impl GraphicsContext {
                         .resources
                         .get_mut(dst)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    dst_res.data[dst_off..dst_end].copy_from_slice(&staged);
+                    if let Some(&swizzle) = self.swizzle_modes.get(dst) {
+                        if *dst_mip != 0
+                            || format != TextureFormat::Rgba8Unorm
+                            || dst_res.desc.mip_levels != 1
+                            || dst_res.desc.depth_or_array_size != 1
+                            || dst_res.guest_backing_addr.is_some()
+                        {
+                            return Err(GraphicsError::Unsupported(
+                                "tiled upload subresource",
+                            ));
+                        }
+                        let tiled = xenora_texture::tile_from_linear(
+                            &staged,
+                            xenora_texture::TiledSurfaceDesc {
+                                width: lw as usize,
+                                height: lh as usize,
+                                element: xenora_texture::ElementLayout::Bpp4,
+                                swizzle,
+                                pipe_bank_xor: 0,
+                            },
+                        ).map_err(|_| GraphicsError::Unsupported(
+                            "tiled texture upload",
+                        ))?;
+                        if tiled.len() != dst_res.data.len() {
+                            return Err(GraphicsError::CopyOutOfRange);
+                        }
+                        dst_res.data.copy_from_slice(&tiled);
+                    } else {
+                        dst_res.data[dst_off..dst_end].copy_from_slice(&staged);
+                    }
                 }
                 GraphicsCommand::SetIndexBuffer {
                     resource,
@@ -5988,6 +6031,7 @@ impl GraphicsContext {
                     } else {
                         None
                     };
+                    let sampled = self.resolve_explicit_abi_sampled(memory, &bindings, abi)?;
                     let pixels = renderer(&AbiGeometryDraw {
                         msl: &compiled.msl,
                         abi,
@@ -5999,6 +6043,13 @@ impl GraphicsContext {
                         viewport,
                         clear_color,
                         initial_pixels,
+                        texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
+                            format: *fmt,
+                            width: *w,
+                            height: *h,
+                            bytes,
+                        }),
+                        sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                     })?;
                     draw_count += 1;
                     let coverage = vec![true; viewport.0 * viewport.1];
@@ -6260,6 +6311,7 @@ impl GraphicsContext {
                         } else {
                             None
                         };
+                        let sampled = self.resolve_explicit_abi_sampled(memory, &bindings, abi)?;
                         let pixels = renderer(&AbiGeometryDraw {
                             msl: &compiled.msl,
                             abi,
@@ -6271,6 +6323,13 @@ impl GraphicsContext {
                             viewport,
                             clear_color,
                             initial_pixels,
+                            texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
+                                format: *fmt,
+                                width: *w,
+                                height: *h,
+                                bytes,
+                            }),
+                            sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                         })?;
                         draw_count += 1;
                         let coverage = vec![true; viewport.0 * viewport.1];
@@ -6595,6 +6654,7 @@ impl GraphicsContext {
                         } else {
                             None
                         };
+                        let sampled = self.resolve_explicit_abi_sampled(memory, &bindings, abi)?;
                         let pixels = renderer(&AbiGeometryDraw {
                             msl: &compiled.msl,
                             abi,
@@ -6606,6 +6666,13 @@ impl GraphicsContext {
                             viewport,
                             clear_color,
                             initial_pixels,
+                            texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
+                                format: *fmt,
+                                width: *w,
+                                height: *h,
+                                bytes,
+                            }),
+                            sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                         })?;
                         draw_count += 1;
                         let coverage = vec![true; viewport.0 * viewport.1];
@@ -6787,6 +6854,187 @@ impl GraphicsContext {
             height,
             draw_count,
         })
+    }
+
+    /// Explicit host-selected standard GFX10 tiled RGBA8 backing.
+    /// Only one mip and one slice. No Scarlett enum or resource flag is inferred.
+    pub fn create_committed_standard_texture2d(
+        &mut self,
+        device: GraphicsHandle,
+        width: u32,
+        height: u32,
+        swizzle: xenora_texture::SwizzleMode,
+        tiled_bytes: &[u8],
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
+        if !matches!(swizzle, SwizzleMode::Micro256BS | SwizzleMode::Block4KBS | SwizzleMode::Block64KBS)
+            || !(1..=MAX_TEXTURE_DIMENSION).contains(&width)
+            || !(1..=MAX_TEXTURE_DIMENSION).contains(&height)
+        {
+            return Err(GraphicsError::Unsupported("standard texture layout or extent"));
+        }
+        let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
+            width: width as usize,
+            height: height as usize,
+            element: ElementLayout::Bpp4,
+            swizzle,
+            pipe_bank_xor: 0,
+        }).map_err(|_| GraphicsError::Unsupported("standard texture layout"))?;
+        if tiled_bytes.len() != layout.tiled_byte_len() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let mut backing = Vec::new();
+        backing.try_reserve_exact(tiled_bytes.len())
+            .map_err(|_| GraphicsError::Unsupported("standard texture backing allocation"))?;
+        backing.extend_from_slice(tiled_bytes);
+        let resource = self.create_committed_resource_with_texture_format(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width: u64::from(width),
+                height,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: true,
+            },
+            Some(TextureFormat::Rgba8Unorm),
+            ResourceStates::COMMON,
+            None,
+        )?;
+        self.resources.get_mut(&resource)
+            .expect("newly created resource").data = backing;
+        self.swizzle_modes.insert(resource, swizzle);
+        Ok(resource)
+    }
+
+    /// Common sample readback for ordinary and explicit-ABI render paths.
+    fn read_sampled_texture_level(
+        &self,
+        resource: GraphicsHandle,
+        memory: &GuestMemory,
+        format: TextureFormat,
+        level: u32,
+    ) -> Result<(TextureFormat, u32, u32, Vec<u8>), GraphicsError> {
+        let texture = self.resources.get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if texture.desc.dimension != ResourceDimension::Texture2D
+            || texture.desc.depth_or_array_size != 1
+            || texture.texture_format != Some(format)
+            || level >= u32::from(texture.desc.mip_levels)
+            || level >= 32
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let full_width = u32::try_from(texture.desc.width)
+            .map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let full_height = texture.desc.height;
+        let (width, height) = TextureFormat::level_extent(full_width, full_height, level);
+        if let Some(&swizzle) = self.swizzle_modes.get(&resource) {
+            if level != 0 || texture.desc.mip_levels != 1 || format != TextureFormat::Rgba8Unorm {
+                return Err(GraphicsError::Unsupported("unverified tiled subresource layout"));
+            }
+            let layout = xenora_texture::TiledSurfaceLayout::new(xenora_texture::TiledSurfaceDesc {
+                width: width as usize,
+                height: height as usize,
+                element: xenora_texture::ElementLayout::Bpp4,
+                swizzle,
+                pipe_bank_xor: 0,
+            }).map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
+            if texture.data.len() != layout.tiled_byte_len() {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let mut tiled = Vec::new();
+            tiled.try_reserve_exact(layout.tiled_byte_len())
+                .map_err(|_| GraphicsError::Unsupported("tiled sample allocation"))?;
+            tiled.resize(layout.tiled_byte_len(), 0);
+            Self::read_resource(texture, memory, 0, &mut tiled)?;
+            let linear = layout.detile_to_linear(&tiled)
+                .map_err(|_| GraphicsError::Unsupported("detile texture"))?;
+            return Ok((format, width, height, linear));
+        }
+        let size = format.level_size(width, height);
+        let offset = format.level_offset(full_width, full_height, level);
+        if offset.checked_add(size).is_none_or(|end| end > texture.data.len()) {
+            return Err(GraphicsError::IndexOutOfRange);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size)
+            .map_err(|_| GraphicsError::Unsupported("sample allocation"))?;
+        bytes.resize(size, 0);
+        Self::read_resource(texture, memory, offset, &mut bytes)?;
+        Ok((format, width, height, bytes))
+    }
+
+    /// Whether a root signature declares both an SRV and a sampler table.
+    pub(crate) fn root_signature_has_srv_and_sampler(&self, root_sig: GraphicsHandle) -> bool {
+        self.root_signatures
+            .get(&root_sig)
+            .is_some_and(|layout| layout.srv.is_some() && layout.sampler.is_some())
+    }
+
+    /// Resolve a sampled 2D texture and sampler when an explicit-ABI pipeline
+    /// declares `texture_bindings`, detiling tiled resources when recorded.
+    fn resolve_explicit_abi_sampled(
+        &self,
+        memory: &GuestMemory,
+        bindings: &TableBindings,
+        abi: &GraphicsAbi,
+    ) -> Result<Option<(TextureFormat, u32, u32, Vec<u8>, SamplerDesc)>, GraphicsError> {
+        if abi.texture_bindings.is_empty() {
+            return Ok(None);
+        }
+        if abi.texture_bindings.len() != 1
+            || abi.texture_bindings[0].texture != 0
+            || abi.texture_bindings[0].sampler_index != 0
+        {
+            return Err(GraphicsError::Unsupported("explicit ABI texture/sampler slot subset"));
+        }
+        let (_, root_signature) = bindings
+            .root_signature
+            .as_ref()
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let srv_req = root_signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
+        let sampler_req = root_signature
+            .sampler
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
+        let sampler = self.resolve_table(bindings, sampler_req, bindings.sampler_heap)?;
+        let Descriptor::Sampler(mut sampler) = sampler else {
+            return Err(GraphicsError::InvalidDescriptor);
+        };
+        let (format, width, height, bytes) = match srv {
+            Descriptor::NullSrv { dimension, format } => {
+                if !dimension.supports_texture2d_sample()
+                    || !float_sample_compatible_format(format)
+                {
+                    return Err(GraphicsError::Unsupported(
+                        "null SRV is incompatible with the 2D float sample pipeline",
+                    ));
+                }
+                sampler.border_color = [0.0; 4];
+                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4])
+            }
+            Descriptor::Srv {
+                resource,
+                format,
+                level,
+            } => {
+                let texture = self
+                    .resources
+                    .get(&resource)
+                    .ok_or(GraphicsError::InvalidResourceHandle)?;
+                let state = texture.state.0;
+                if state != ResourceStates::COMMON.0
+                    && (state & ResourceStates::PIXEL_SHADER_RESOURCE.0 == 0
+                        || state & !READ_STATES != 0)
+                {
+                    return Err(GraphicsError::ResourceLifetimeViolation);
+                }
+                self.read_sampled_texture_level(resource, memory, format, level)?
+            }
+            _ => return Err(GraphicsError::InvalidDescriptor),
+        };
+        Ok(Some((format, width, height, bytes, sampler)))
     }
 
     /// Resolve constant-buffer streams declared by an explicit-ABI pipeline
@@ -7126,12 +7374,7 @@ impl GraphicsContext {
                 {
                     return Err(GraphicsError::ResourceLifetimeViolation);
                 }
-                let (full_width, full_height) = (texture.desc.width as u32, texture.desc.height);
-                let (width, height) = TextureFormat::level_extent(full_width, full_height, level);
-                let mut bytes = vec![0; format.level_size(width, height)];
-                let offset = format.level_offset(full_width, full_height, level);
-                Self::read_resource(texture, memory, offset, &mut bytes)?;
-                (format, width, height, bytes)
+                self.read_sampled_texture_level(resource, memory, format, level)?
             }
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
@@ -7556,6 +7799,92 @@ mod coverage_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phoenix_standard_backing_command_upload() {
+        use xenora_texture::SwizzleMode;
+        let mut g = GraphicsContext::new();
+        let memory = GuestMemory::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let alloc = g.create_command_allocator(device, CommandListType::Direct).unwrap();
+        let list = g.create_command_list(device, alloc, CommandListType::Direct).unwrap();
+        let dst = g.create_committed_standard_texture2d(
+            device, 5, 3, SwizzleMode::Block64KBS, &vec![0; 65536],
+        ).unwrap();
+        let src = g.create_committed_resource(device, ResourceDesc {
+            dimension: ResourceDimension::Buffer,
+            width: 768, height: 1, depth_or_array_size: 1,
+            mip_levels: 1, format_rgba8: false,
+        }, ResourceStates::COPY_SOURCE, None).unwrap();
+        let mut expected = Vec::new();
+        {
+            let bytes = &mut g.resources.get_mut(&src).unwrap().data;
+            bytes.fill(0xcc);
+            for y in 0usize..3 {
+                for x in 0usize..5 {
+                    let pixel = [x as u8, y as u8, (x + 5*y) as u8, 255];
+                    bytes[y*256+x*4..y*256+x*4+4].copy_from_slice(&pixel);
+                    expected.extend_from_slice(&pixel);
+                }
+            }
+        }
+        // Tiled render-target writes are not implemented. Reject them rather
+        // than allowing the old linear framebuffer path to corrupt storage.
+        assert!(g.cmd_set_render_targets(list, Some(dst), [0; 4]).is_err());
+        assert!(g.cmd_clear_render_target(list, dst, [0; 4]).is_err());
+        g.cmd_resource_barrier(list, dst, ResourceStates::COMMON, ResourceStates::COPY_DEST).unwrap();
+        g.cmd_copy_buffer_to_texture_mip(list, dst, 0, src, 0, 256).unwrap();
+        g.cmd_resource_barrier(list, dst, ResourceStates::COPY_DEST, ResourceStates::PIXEL_SHADER_RESOURCE).unwrap();
+        g.close_command_list(list).unwrap();
+        let outcome = g.execute_command_list(queue, list, &memory).unwrap();
+        assert_eq!(outcome.draw_count, 0);
+        let (_, w, h, actual) = g.read_sampled_texture_level(dst, &memory, TextureFormat::Rgba8Unorm, 0).unwrap();
+        assert_eq!((w, h), (5, 3));
+        assert_eq!(actual, expected);
+        // Independent measured byte addresses, including crossing the x=4 boundary.
+        let mut expected_tiled = vec![0u8; 65536];
+        for y in 0usize..3 {
+            for x in 0usize..5 {
+                let off = (x & 3)*4 + (x >> 2)*128 + y*16;
+                let linear = (y*5+x)*4;
+                expected_tiled[off..off+4].copy_from_slice(&expected[linear..linear+4]);
+            }
+        }
+        assert_eq!(g.resources[&dst].data, expected_tiled);
+    }
+
+    #[test]
+    fn phoenix_standard_backing_sample_readback_and_lifetime() {
+        use xenora_texture::SwizzleMode;
+        let mut g = GraphicsContext::new();
+        let memory = GuestMemory::new();
+        let device = g.create_device().unwrap();
+        let mut tiled = vec![0u8; 65536];
+        let mut expected = Vec::new();
+        // Independent measured GFX10 RGBA8 standard tile bit positions.
+        for y in 0usize..3 {
+            for x in 0usize..5 {
+                let off = (x & 3) * 4 + (x >> 2) * 128 + y * 16;
+                let pixel = [x as u8, y as u8, (x + y * 5) as u8, 255];
+                tiled[off..off+4].copy_from_slice(&pixel);
+                expected.extend_from_slice(&pixel);
+            }
+        }
+        assert!(g.create_committed_standard_texture2d(device, 5, 3, SwizzleMode::Block64KBS, &tiled[..65535]).is_err());
+        let h = g.create_committed_standard_texture2d(device, 5, 3, SwizzleMode::Block64KBS, &tiled).unwrap();
+        assert_eq!(g.resources[&h].data.len(), 65536);
+        let (format, w, hgt, actual) = g.read_sampled_texture_level(
+            h, &memory, TextureFormat::Rgba8Unorm, 0
+        ).unwrap();
+        assert_eq!((format, w, hgt), (TextureFormat::Rgba8Unorm, 5, 3));
+        assert_eq!(actual, expected);
+        assert!(g.read_sampled_texture_level(h, &memory, TextureFormat::Rgba8Unorm, 1).is_err());
+        assert!(g.create_committed_standard_texture2d(device, 5, 3, SwizzleMode::Block64KBZ, &tiled).is_err());
+        g.destroy_resource(h).unwrap();
+        assert!(!g.swizzle_modes.contains_key(&h));
+        assert!(g.read_sampled_texture_level(h, &memory, TextureFormat::Rgba8Unorm, 0).is_err());
+    }
 
     #[test]
     fn phoenix_cxxxix_large_texture_records_format_and_tight_mip_bytes() {

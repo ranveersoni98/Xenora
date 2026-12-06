@@ -3805,6 +3805,36 @@ fn wave34_xg_suggest_then_create_and_aliasing_guard() {
     assert_eq!(g.call("Release", &[computer]), 0);
     b[28..30].copy_from_slice(&1u16.to_le_bytes());
 
+    // Explicit experimental standard layouts.
+    b[..4].copy_from_slice(&3u32.to_le_bytes());
+    b[16..24].copy_from_slice(&256u64.to_le_bytes());
+    b[24..28].copy_from_slice(&128u32.to_le_bytes());
+    b[28..30].copy_from_slice(&1u16.to_le_bytes());
+    b[30..32].copy_from_slice(&1u16.to_le_bytes());
+
+    for (mode, size, align, x16, last) in [
+        (0x101u32, 32768, 256, 256, 32767),
+        (0x105u32, 32768, 4096, 512, 32767),
+        (0x109u32, 65536, 65536, 512, 49151),
+    ] {
+        b[44..48].copy_from_slice(&mode.to_le_bytes());
+        b[48..52].copy_from_slice(&0u32.to_le_bytes());
+        g.memory.write_bytes(d, &b).unwrap();
+
+        assert_eq!(g.call("XGSuggestSwizzleMode", &[d, 0, d+44]), 0);
+        assert_eq!(g.memory.read_u32(d+44).unwrap(), mode);
+        assert_eq!(g.call("XGCreateTextureComputer", &[d, out]), 0);
+
+        let c = g.u64_at(out);
+        assert_ne!(c, 0);
+        assert_eq!(g.call("GetSize", &[c]), size);
+        assert_eq!(g.call("GetAlignment", &[c]), align);
+        assert_eq!(g.call("GetTexelOffset", &[c,0,0,0,1,0,0,0]), 16);
+        assert_eq!(g.call("GetTexelOffset", &[c,0,0,16,0,0,0,0]), x16);
+        assert_eq!(g.call("GetTexelOffset", &[c,0,0,255,127,0,0,0]), last);
+        assert_eq!(g.call("Release", &[c]), 0);
+    }
+
     // Observed 2D UNKNOWN + res_flags=0x300000 remains E_NOTIMPL without altering aliased Layout.
     b[..4].copy_from_slice(&3u32.to_le_bytes());
     b[16..24].copy_from_slice(&256u64.to_le_bytes());

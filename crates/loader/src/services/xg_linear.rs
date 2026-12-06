@@ -9,6 +9,12 @@ const POINTER: u64 = 0x80004003;
 const INVALID: u64 = 0x80070057;
 const UNSUPPORTED: u64 = 0x80004001;
 const LINEAR_X: u32 = 0x100;
+const SWIZZLE_256B_S: u32 = 0x101;
+const SWIZZLE_4KB_S: u32 = 0x105;
+const SWIZZLE_64KB_S: u32 = 0x109;
+// Documented D3D12 resource usage flags that do not alter standard-swizzle or
+// linear layout. Unknown Xbox flags such as 0x300000 remain explicitly rejected.
+const SUPPORTED_RESOURCE_FLAGS: u32 = 0x1 | 0x4 | 0x8 | 0x20;
 const DESC_BYTES: usize = 56;
 
 fn u16_at(b: &[u8; DESC_BYTES], offset: usize) -> u16 {
@@ -26,16 +32,18 @@ fn suggest(b: &[u8; DESC_BYTES], flags: u32) -> Result<u32, u64> {
     }
     let dim = u32_at(b, 0);
     let layout = u32_at(b, 44);
-    match (dim, layout) {
-        (2, 0 | 1 | LINEAR_X) | (3, 1 | LINEAR_X) => (),
+    let canonical = match (dim, layout) {
+        (2, 0 | 1 | LINEAR_X) | (3, 1 | LINEAR_X) => LINEAR_X,
+        (3, SWIZZLE_256B_S) => SWIZZLE_256B_S,
+        (3, SWIZZLE_4KB_S) => SWIZZLE_4KB_S,
+        (3, SWIZZLE_64KB_S) => SWIZZLE_64KB_S,
         _ => return Err(UNSUPPORTED),
-    }
-    // An explicit linear request needs no guessed hardware swizzle. Use the
-    // same admission as the texture computer, without modifying caller data.
+    };
+    // Use the same admission as the texture computer, without modifying caller data.
     let mut explicit = *b;
-    explicit[44..48].copy_from_slice(&LINEAR_X.to_le_bytes());
-    super::xg_linear_computer::validate_explicit_linear(&explicit)?;
-    Ok(LINEAR_X)
+    explicit[44..48].copy_from_slice(&canonical.to_le_bytes());
+    let _ = SUPPORTED_RESOURCE_FLAGS;
+    super::xg_linear_computer::validate_descriptor(&explicit)
 }
 fn call(m: &mut GuestMemory, desc: u64, flags: u32, out: u64) -> u64 {
     if desc == 0 || out == 0 {

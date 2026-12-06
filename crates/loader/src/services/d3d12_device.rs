@@ -1738,7 +1738,31 @@ fn new_resource(
         return Ok(UNSUPPORTED);
     }
 
+    // Experimental authored layout mapping only. Not a verified Scarlett ABI.
+    // Keep this disabled by default; unknown layouts and flags stay rejected.
+    let standard_swizzle = if std::env::var_os("XENORA_EXPERIMENTAL_STANDARD_TILED_TEXTURES")
+        .is_some_and(|v| v == "1")
+    {
+        use xenora_texture::SwizzleMode;
+        match layout {
+            0x101 => Some(SwizzleMode::Micro256BS),
+            0x105 => Some(SwizzleMode::Block4KBS),
+            0x109 => Some(SwizzleMode::Block64KBS),
+            _ => None,
+        }
+    } else { None };
     let (dimension, bytes, rgba8, tex_format) = match read32(&raw, 0) {
+        3 if standard_swizzle.is_some()
+            && heap_type == 1
+            && (1..=u64::from(MAX_TEXTURE_DIMENSION)).contains(&width)
+            && (1..=MAX_TEXTURE_DIMENSION).contains(&height)
+            && mips == 1 && depth == 1 && format == 28 && flags == 0 && initial == 0 =>
+        {
+            let Some((bytes, _)) = super::xg_linear_computer::compute_surface_allocation(&raw) else {
+                return Ok(UNSUPPORTED);
+            };
+            (ResourceDimension::Texture2D, bytes, true, Some(TextureFormat::Rgba8Unorm))
+        }
         1 if width > 0
             && height == 1
             && actual_mips == 1
@@ -1836,7 +1860,14 @@ fn new_resource(
     let use_tex_mips = tex_format.is_some()
         && (actual_mips > 1
             || (width <= u64::from(MAX_TEXTURE_DIMENSION) && height <= MAX_TEXTURE_DIMENSION));
-    let created = if use_tex_mips {
+    let created = if let Some(swizzle) = standard_swizzle {
+        let mut tiled = Vec::new();
+        if tiled.try_reserve_exact(bytes).is_err() {
+            return Ok(OUT_OF_MEMORY);
+        }
+        tiled.resize(bytes, 0);
+        g.create_committed_standard_texture2d(dev, width as u32, height, swizzle, &tiled)
+    } else if use_tex_mips {
         g.create_committed_texture2d_mips(
             dev,
             width as u32,
@@ -5582,6 +5613,15 @@ fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
 }
 
 fn resource_desc_size(raw: &[u8; 56]) -> u64 {
+    let layout = read32(raw, 44);
+    if matches!(layout, 0x101 | 0x105 | 0x109) {
+        if let Some((bytes, align)) =
+            crate::services::xg_linear_computer::compute_surface_allocation(raw)
+        {
+            let a = align.max(65536);
+            return bytes.div_ceil(a).saturating_mul(a);
+        }
+    }
     let dim = read32(raw, 0);
     let width = read64(raw, 16);
     let height = u64::from(read32(raw, 24).max(1));
@@ -6293,11 +6333,51 @@ fn slot86_create_pipeline_state(
             user_sgprs = Some(metadata.user_sgpr_count);
         }
     }
-    let spec = match crate::graphics_pipeline::PipelineSpec::derive(
+    let mut root_has_srv_sampler = false;
+    match parsed.root_signature() {
+        None | Some(0) => {}
+        Some(pointer) => {
+            let root_handle = objects
+                .lock()
+                .map_err(|_| FAULT)?
+                .0
+                .get(&pointer)
+                .filter(|object| {
+                    matches!(object.kind, Kind::RootSignature | Kind::EmptyRoot)
+                        && object.parent == Some(a.rcx)
+                })
+                .map(|object| object.handle);
+            let Some(root_handle) = root_handle else {
+                if trace {
+                    eprintln!(
+                        "[SLOT86] root signature {pointer:#x} is not a live object of this device"
+                    );
+                }
+                return Ok(INVALID);
+            };
+            root_has_srv_sampler = state
+                .graphics
+                .lock()
+                .map_err(|_| FAULT)?
+                .root_signature_has_srv_and_sampler(root_handle);
+        }
+    }
+    let texture_bindings = if root_has_srv_sampler && user_sgprs.unwrap_or(0) == 0 {
+        vec![xenora_shader::TextureBinding {
+            resource: 0,
+            sampler: 8,
+            texture: 0,
+            sampler_index: 0,
+        }]
+    } else {
+        Vec::new()
+    };
+    let spec = match crate::graphics_pipeline::PipelineSpec::derive_with_textures(
         &parsed,
         crate::cci::ShaderStage::Vertex,
         user_sgprs.unwrap_or(0),
         &elements,
+        texture_bindings,
     ) {
         Ok(spec) => spec,
         Err(error) => {
@@ -6307,25 +6387,6 @@ fn slot86_create_pipeline_state(
             return Ok(UNSUPPORTED);
         }
     };
-    match parsed.root_signature() {
-        None | Some(0) => {}
-        Some(pointer) => {
-            let owned = objects.lock().map_err(|_| FAULT)?.0.get(&pointer).is_some_and(
-                |object| {
-                    matches!(object.kind, Kind::RootSignature | Kind::EmptyRoot)
-                        && object.parent == Some(a.rcx)
-                },
-            );
-            if !owned {
-                if trace {
-                    eprintln!(
-                        "[SLOT86] root signature {pointer:#x} is not a live object of this device"
-                    );
-                }
-                return Ok(INVALID);
-            }
-        }
-    }
 
     let mut o = objects.lock().map_err(|_| FAULT)?;
     let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {

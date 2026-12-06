@@ -959,6 +959,40 @@ int entry(void) {
     CHECK(q11[0] == 0 && q11[1] == 255 && q11[2] == 0); // green
     CALL(texreadback, 9, 0ULL, 0ULL);
 
+
+    // ---- Negative: a sampling draw whose texture never left COPY_DEST
+    // must fail ExecuteCommandLists — the PIXEL_SHADER_RESOURCE barrier
+    // validation is load-bearing, not advisory. ----
+    Obj *texbad = 0;
+    OK(CALL(dev, 27, &default_heap, 0ULL, &tin, 0ULL, 0ULL, &iid_resource, &texbad));
+    CHECK(texbad != 0);
+    struct HeapDesc srvh2 = {0, 1, 0, 0};
+    Obj *srv_heap2 = 0;
+    OK(CALL(dev, 14, &srvh2, &iid_heap, &srv_heap2));
+    CHECK(srv_heap2 != 0);
+    u64 srv_cpu2 = CALL(srv_heap2, 9, 0ULL);
+    CALL(dev, 18, (u64)texbad, 0ULL, srv_cpu2);
+    Obj *alloc9 = 0, *list9 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc9));
+    OK(CALL(dev, 12, 0ULL, 0ULL, alloc9, 0ULL, &iid_list, &list9));
+    struct Barrier rt8 = {0, 0, rt, 0, 0x200, 0x4, 0};
+    struct Barrier texbad_dest = {0, 0, texbad, 0, 0, 0x400, 0}; // COPY_DEST, never to SRV
+    struct Barrier pair9[2] = {rt8, texbad_dest};
+    CALL(list9, 26, 2ULL, pair9);
+    CALL(list9, 25, (u64)tpso_obj);
+    CALL(list9, 30, (u64)troot);
+    CALL(list9, 46, 1ULL, rts_arr, 0ULL, 0ULL);
+    CALL(list9, 21, 1ULL, vp);
+    CALL(list9, 36, 0ULL, 8ULL, identity, 0ULL);
+    CALL(list9, 32, 1ULL, srv_cpu2);
+    CALL(list9, 32, 2ULL, smp_cpu);
+    CALL(list9, 44, 0ULL, 1ULL, &fsvbview);
+    CALL(list9, 20, 4ULL);
+    CALL(list9, 12, 3ULL, 1ULL, 0ULL, 0ULL);
+    OK(CALL(list9, 9, 0ULL));
+    Obj *lists9[1] = {list9};
+    CHECK(HR(CALL(queue, 10, 1ULL, lists9)) != 0); // must fail: no PIXEL_SRV state
+
     ExitProcess(66);
     return 66;
 }

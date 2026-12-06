@@ -26,6 +26,7 @@ const MAX_OBJECTS: usize = 4096;
 // Resource states of the public documentation.
 pub(crate) const STATE_COMMON: u32 = 0;
 const STATE_RENDER_TARGET: u32 = 0x4;
+const STATE_DEPTH_WRITE: u32 = 0x10;
 const STATE_UNORDERED_ACCESS: u32 = 0x8;
 const STATE_NON_PIXEL_SRV: u32 = 0x40;
 const STATE_PIXEL_SRV: u32 = 0x80;
@@ -457,10 +458,15 @@ enum Command {
     Viewports(Vec<[f32; 6]>),
     RenderTargets {
         handles: Vec<u64>,
+        dsv: u64,
     },
     ClearRenderTarget {
         handle: u64,
         color: [f32; 4],
+    },
+    ClearDepth {
+        handle: u64,
+        depth: f32,
     },
     Draw {
         vertices: u32,
@@ -508,6 +514,10 @@ struct Pso {
     cull_mode: u32,
     front_ccw: bool,
     write_mask: u8,
+    depth_enable: bool,
+    depth_write: bool,
+    depth_func: u32,
+    dsv_format: u32,
 }
 
 /// One decoded input-assembler element of a graphics pipeline.
@@ -670,6 +680,7 @@ impl D3d12 {
         method: &str,
         args: &Win64Args,
         memory: &mut GuestMemory,
+        cpu: &CpuState,
     ) -> Result<u64, u64> {
         let this = arg(args, memory, 0)?;
         // Universal IUnknown methods.
@@ -723,7 +734,7 @@ impl D3d12 {
                 }
                 Ok(S_OK)
             }
-            (Iface::CommandList, _) => self.cmdlist_invoke(method, args, memory, this),
+            (Iface::CommandList, _) => self.cmdlist_invoke(method, args, memory, this, cpu),
             (Iface::Heap, _) => self.heap_invoke(method, args, memory, this),
             (Iface::Pso, "GetCachedBlob") => Err(E_NOTIMPL),
             _ => Err(E_NOTIMPL),
@@ -963,6 +974,10 @@ impl D3d12 {
                         cull_mode: 0,
                         front_ccw: false,
                         write_mask: 0,
+                        depth_enable: false,
+                        depth_write: false,
+                        depth_func: 0,
+                        dsv_format: 0,
                     }),
                 )?;
                 put64(memory, out, pso)?;
@@ -1072,9 +1087,17 @@ impl D3d12 {
                 let cull_mode = memory.read_u32(desc + 456).map_err(|_| E_POINTER)?;
                 let front_ccw = memory.read_u32(desc + 460).map_err(|_| E_POINTER)? != 0;
                 let write_mask = memory.read_u8(desc + 164).map_err(|_| E_POINTER)?;
-                if memory.read_u32(desc + 496).map_err(|_| E_POINTER)? != 0 {
-                    // DepthEnable: depth rasterization is outside this slice.
-                    return Err(E_NOTIMPL);
+                let depth_enable = memory.read_u32(desc + 496).map_err(|_| E_POINTER)? != 0;
+                let depth_write = memory.read_u32(desc + 500).map_err(|_| E_POINTER)? != 0;
+                let depth_func = memory.read_u32(desc + 504).map_err(|_| E_POINTER)?;
+                let dsv_format = memory.read_u32(desc + 612).map_err(|_| E_POINTER)?;
+                if depth_enable {
+                    // D32_FLOAT is the admitted depth format in this slice.
+                    if dsv_format != 40 || !(1..=8).contains(&depth_func) {
+                        return Err(E_NOTIMPL);
+                    }
+                } else if dsv_format != 0 {
+                    return Err(E_INVALIDARG);
                 }
                 let pso = self.create(
                     memory,
@@ -1091,6 +1114,10 @@ impl D3d12 {
                         cull_mode,
                         front_ccw,
                         write_mask,
+                        depth_enable,
+                        depth_write,
+                        depth_func,
+                        dsv_format,
                     }),
                 )?;
                 put64(memory, out, pso)?;
@@ -1182,10 +1209,31 @@ impl D3d12 {
                     _ => Err(E_INVALIDARG),
                 }
             }
-            "CreateDepthStencilView"
-            | "CreateSampler"
-            | "CopyDescriptors"
-            | "CopyDescriptorsSimple" => Ok(S_OK),
+            "CreateDepthStencilView" => {
+                // (resource, desc, destHandle) — D32_FLOAT textures only in
+                // this slice; a null desc admits the documented default view.
+                let resource = arg(args, memory, 1)?;
+                let dest = arg(args, memory, 3)?;
+                {
+                    let r = self.kind(resource, |k| match k {
+                        Kind::Resource(r) => Some(r),
+                        _ => None,
+                    })?;
+                    if r.dimension_buffer || r.format != 40 {
+                        return Err(E_INVALIDARG);
+                    }
+                }
+                let heap_address = dest & !0xffff;
+                let index = ((dest & 0xffff) / 32) as u32;
+                match self.live_mut(heap_address).map(|object| &mut object.kind) {
+                    Some(Kind::Heap(heap)) if heap.heap_type == HEAP_DSV && index < heap.count => {
+                        heap.entries.insert(index, View { resource, kind: 4 });
+                        Ok(S_OK)
+                    }
+                    _ => Err(E_INVALIDARG),
+                }
+            }
+            "CreateSampler" | "CopyDescriptors" | "CopyDescriptorsSimple" => Ok(S_OK),
             "GetCopyableFootprints" => {
                 // (desc, first, count, base, layouts*, rows*, rowSize*, total*)
                 let desc = arg(args, memory, 1)?;
@@ -1808,6 +1856,7 @@ impl D3d12 {
         let mut topology: u32 = 0;
         let mut viewport: Option<[f32; 6]> = None;
         let mut render_targets: Vec<u64> = Vec::new();
+        let mut depth_target: u64 = 0;
         for command in commands {
             match command {
                 Command::Barrier(transitions) => {
@@ -1921,7 +1970,13 @@ impl D3d12 {
                 }
                 Command::Topology(value) => topology = value,
                 Command::Viewports(values) => viewport = values.first().copied(),
-                Command::RenderTargets { handles } => render_targets = handles,
+                Command::RenderTargets { handles, dsv } => {
+                    render_targets = handles;
+                    depth_target = dsv;
+                }
+                Command::ClearDepth { handle, depth } => {
+                    self.execute_clear_depth(handle, depth)?;
+                }
                 Command::ClearRenderTarget { handle, color } => {
                     self.execute_clear_rt(handle, color)?;
                 }
@@ -1935,6 +1990,7 @@ impl D3d12 {
                         topology,
                         viewport.ok_or(E_FAIL)?,
                         &render_targets,
+                        depth_target,
                     )?;
                 }
                 Command::CopyTexture {
@@ -2006,6 +2062,29 @@ impl D3d12 {
         Ok(())
     }
 
+    fn execute_clear_depth(&mut self, handle: u64, depth: f32) -> Result<(), u64> {
+        let (resource, kind) = self.view_at(handle)?;
+        if kind != 4 {
+            return Err(E_INVALIDARG);
+        }
+        let r = self.kind(resource, |k| match k {
+            Kind::Resource(r) => Some(r),
+            _ => None,
+        })?;
+        if r.state != STATE_DEPTH_WRITE || r.dimension_buffer || r.format != 40 {
+            return Err(E_FAIL);
+        }
+        let count = r.width as usize * r.height as usize;
+        if r.bytes.len() != count * 4 {
+            return Err(E_INVALIDARG);
+        }
+        let bytes = depth.to_bits().to_le_bytes().repeat(count);
+        if let Kind::Resource(r) = &mut self.live_mut(resource).ok_or(E_INVALIDARG)?.kind {
+            r.bytes = bytes;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_draw(
         &mut self,
@@ -2017,9 +2096,11 @@ impl D3d12 {
         topology: u32,
         viewport: [f32; 6],
         render_targets: &[u64],
+        depth_target: u64,
     ) -> Result<(), u64> {
         use xenora_dxbc::interp::{
-            AlphaBlend, BlendState, CullMode, RasterInputs, RasterState, SamplerState, render_bound,
+            AlphaBlend, BlendState, Compare, CullMode, DepthAttachment, DepthFormat, RasterInputs,
+            RasterState, SamplerState, render_bound,
         };
         if vertices == 0 {
             return Ok(());
@@ -2037,6 +2118,10 @@ impl D3d12 {
             front_ccw,
             write_mask,
             num_rts,
+            depth_enable,
+            depth_write,
+            depth_func,
+            dsv_format,
         ) = {
             let pso = self.kind(pso, |kind| match kind {
                 Kind::Pso(p) => Some(p),
@@ -2055,6 +2140,10 @@ impl D3d12 {
                 pso.front_ccw,
                 pso.write_mask,
                 pso.num_rts,
+                pso.depth_enable,
+                pso.depth_write,
+                pso.depth_func,
+                pso.dsv_format,
             )
         };
         let signature = self
@@ -2194,13 +2283,52 @@ impl D3d12 {
             }
             bytes
         };
+        let depth_state = if depth_enable {
+            if depth_target == 0 {
+                return Err(E_FAIL);
+            }
+            let (depth_resource, kind) = self.view_at(depth_target)?;
+            if kind != 4 {
+                return Err(E_INVALIDARG);
+            }
+            let r = self.kind(depth_resource, |k| match k {
+                Kind::Resource(r) => Some(r),
+                _ => None,
+            })?;
+            if r.state != STATE_DEPTH_WRITE {
+                return Err(E_FAIL);
+            }
+            if r.dimension_buffer
+                || r.format != 40
+                || r.format != dsv_format
+                || r.width as usize != width
+                || r.height as usize != height
+            {
+                return Err(E_INVALIDARG);
+            }
+            Some((depth_resource, r.bytes.clone()))
+        } else {
+            None
+        };
+        let depth_words_ref: Vec<u32> = match &depth_state {
+            Some((_, bytes)) => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect(),
+            None => Vec::new(),
+        };
         let inputs = RasterInputs {
             vertices: &streams[0],
             auxiliary: &streams[1],
             vertex_cbv: &cbv_words,
             extent: [width, height],
             color: &color,
-            depth: None,
+            depth: depth_state.as_ref().map(|_| DepthAttachment {
+                format: DepthFormat::D32Float,
+                words: &depth_words_ref,
+            }),
             texture: None,
         };
         let cull = match cull_mode {
@@ -2209,13 +2337,24 @@ impl D3d12 {
             3 => CullMode::Back,
             _ => return Err(E_INVALIDARG),
         };
+        let compare = match depth_func {
+            1 => Some(Compare::Never),
+            2 => Some(Compare::Less),
+            3 => Some(Compare::Equal),
+            4 => Some(Compare::LessEqual),
+            5 => Some(Compare::Greater),
+            6 => Some(Compare::NotEqual),
+            7 => Some(Compare::GreaterEqual),
+            8 => Some(Compare::Always),
+            _ => None,
+        };
         let raster = RasterState {
             viewport,
             scissor: None,
             cull,
             front_counter_clockwise: front_ccw,
-            depth_compare: None,
-            depth_write: false,
+            depth_compare: if depth_enable { compare } else { None },
+            depth_write: depth_enable && depth_write,
             blend: BlendState {
                 enabled: false,
                 write_mask,
@@ -2243,6 +2382,19 @@ impl D3d12 {
                 return Err(E_FAIL);
             }
             r.bytes = bytes;
+        }
+        if let (Some((depth_resource, _)), Some(out_words)) = (depth_state, result.depth) {
+            let bytes: Vec<u8> = out_words
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            if let Kind::Resource(r) = &mut self.live_mut(depth_resource).ok_or(E_INVALIDARG)?.kind
+            {
+                if r.bytes.len() != bytes.len() {
+                    return Err(E_FAIL);
+                }
+                r.bytes = bytes;
+            }
         }
         Ok(())
     }
@@ -2583,6 +2735,7 @@ impl D3d12 {
         args: &Win64Args,
         memory: &mut GuestMemory,
         this: u64,
+        cpu: &CpuState,
     ) -> Result<u64, u64> {
         // Everything except Close/Reset/GetType requires recording state.
         let open_check = || -> Result<(), u64> {
@@ -2784,14 +2937,19 @@ impl D3d12 {
             "OMSetRenderTargets" => {
                 let count = arg(args, memory, 1)? as usize;
                 let array = arg(args, memory, 2)?;
-                // RTsSingleHandle (arg 3) and the DSV pointer (arg 4) are
-                // outside this slice; a null depth pointer is required.
-                if count != 1 || array == 0 || arg(args, memory, 4)? != 0 {
+                if count != 1 || array == 0 {
                     return Err(E_NOTIMPL);
                 }
                 let handle = memory.read_u64(array).map_err(|_| E_POINTER)?;
+                let dsv_ptr = arg(args, memory, 4)?;
+                let dsv = if dsv_ptr != 0 {
+                    memory.read_u64(dsv_ptr).map_err(|_| E_POINTER)?
+                } else {
+                    0
+                };
                 push!(Command::RenderTargets {
                     handles: vec![handle],
+                    dsv,
                 })
             }
             "ClearRenderTargetView" => {
@@ -2829,9 +2987,11 @@ impl D3d12 {
                 if dst == 0 || src == 0 {
                     return Err(E_POINTER);
                 }
-                if arg(args, memory, 2)? != 0
-                    || arg(args, memory, 3)? != 0
-                    || arg(args, memory, 4)? != 0
+                // x/y/z are 32-bit parameters: narrow stores leave garbage
+                // in the upper slot halves, so mask each to its width.
+                if arg(args, memory, 2)? as u32 != 0
+                    || arg(args, memory, 3)? as u32 != 0
+                    || arg(args, memory, 4)? as u32 != 0
                     || arg(args, memory, 6)? != 0
                 {
                     return Err(E_NOTIMPL);
@@ -2869,8 +3029,21 @@ impl D3d12 {
                     src_footprint,
                 })
             }
-            "ClearDepthStencilView"
-            | "DrawIndexedInstanced"
+            "ClearDepthStencilView" => {
+                // (handle, flags, depth, stencil, numRects, rects) — flags 1
+                // clears depth; rects are outside this slice.
+                let handle = arg(args, memory, 1)?;
+                let flags = arg(args, memory, 2)? as u32;
+                // Win64 passes the position-3 float in XMM3, not R9.
+                let depth = f32::from_bits(cpu.xmm[3] as u32);
+                // numRects is a 32-bit parameter: narrow stack stores leave
+                // garbage in the upper half of the slot, so mask the width.
+                if flags != 1 || arg(args, memory, 5)? as u32 != 0 {
+                    return Err(E_NOTIMPL);
+                }
+                push!(Command::ClearDepth { handle, depth })
+            }
+            "DrawIndexedInstanced"
             | "IASetIndexBuffer"
             | "RSSetScissorRects"
             | "SetDescriptorHeaps"
@@ -2940,7 +3113,7 @@ fn register_method(
                 .d3d12
                 .lock()
                 .expect("D3D12 state")
-                .invoke(&shared, interface, method, args, memory);
+                .invoke(&shared, interface, method, args, memory, _cpu);
             match result {
                 Ok(value) => Ok(value),
                 Err(error)
@@ -3041,6 +3214,7 @@ pub(crate) fn d3d12_get_debug_interface(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::CpuState;
     use crate::imports::Win64Args;
     use crate::memory::MemoryPermissions;
 
@@ -3106,8 +3280,14 @@ mod tests {
                 }
             }
             let state = Arc::clone(&self.state);
-            self.d3d12
-                .invoke(&state, interface, method, &args, &mut self.memory)
+            self.d3d12.invoke(
+                &state,
+                interface,
+                method,
+                &args,
+                &mut self.memory,
+                &CpuState::default(),
+            )
         }
 
         fn create_device(&mut self) -> u64 {

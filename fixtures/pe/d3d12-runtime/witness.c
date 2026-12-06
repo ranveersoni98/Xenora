@@ -331,6 +331,9 @@ int entry(void) {
     Obj *texreadback = 0;
     OK(CALL(dev, 27, &readback_heap, 0ULL, &bigbuf, 0x400ULL, 0ULL, &iid_resource, &texreadback));
     CHECK(texreadback != 0);
+    Obj *depthreadback = 0;
+    OK(CALL(dev, 27, &readback_heap, 0ULL, &bigbuf, 0x400ULL, 0ULL, &iid_resource, &depthreadback));
+    CHECK(depthreadback != 0);
 
     // Interleaved vertex buffer on the upload heap: position float4 plus
     // constant magenta color float4 per vertex, stride 32.
@@ -464,6 +467,141 @@ int entry(void) {
     u8 *center2 = pixels2 + 32 * 256 + 32 * 4;
     CHECK(center2[0] == 0xff && center2[1] == 0x00 && center2[2] == 0xff && center2[3] == 0xff);
     CALL(texreadback, 9, 0ULL, 0ULL);
+
+    // ---- Frame three: depth occlusion. A near green triangle at z=0.3 is
+    // drawn first, then a far red triangle at z=0.7 covering the same
+    // center. Painter order alone would leave red; correct LESS depth
+    // testing keeps green. ----
+    struct ResourceDesc ddesc;
+    memset(&ddesc, 0, sizeof(ddesc));
+    ddesc.dimension = 2;
+    ddesc.width = 64;
+    ddesc.height = 64;
+    ddesc.depth = 1;
+    ddesc.mips = 1;
+    ddesc.format = 40; // D32_FLOAT
+    ddesc.sample_count = 1;
+    Obj *depthtex = 0;
+    OK(CALL(dev, 27, &default_heap, 0ULL, &ddesc, 0ULL, 0ULL, &iid_resource, &depthtex));
+    CHECK(depthtex != 0);
+    struct HeapDesc dsvh = {3, 1, 0, 0}; // DSV heap
+    Obj *dsv_heap = 0;
+    OK(CALL(dev, 14, &dsvh, &iid_heap, &dsv_heap));
+    CHECK(dsv_heap != 0);
+    u64 dsv_cpu = CALL(dsv_heap, 9, 0ULL);
+    CHECK(dsv_cpu != 0);
+    CALL(dev, 21, (u64)depthtex, 0ULL, dsv_cpu); // CreateDepthStencilView
+
+    // Depth-enabled pipeline state, same shaders.
+    struct GraphicsPso gpso_d = gpso;
+    gpso_d.depth_enable = 1;
+    gpso_d.depth_write = 1;
+    gpso_d.depth_func = 2; // LESS
+    gpso_d.dsv_format = 40;
+    Obj *gpso_depth = 0;
+    OK(CALL(dev, 10, &gpso_d, &iid_pso, &gpso_depth));
+    CHECK(gpso_depth != 0);
+
+    // Six vertices: near green z=0.3 then far red z=0.7, same coverage.
+    struct ResourceDesc vb2_desc = buf;
+    vb2_desc.width = 192;
+    Obj *vb2 = 0;
+    OK(CALL(dev, 27, &upload_heap, 0ULL, &vb2_desc, 0x40ULL, 0ULL, &iid_resource, &vb2));
+    CHECK(vb2 != 0);
+    float *vd2 = 0;
+    OK(CALL(vb2, 8, 0ULL, 0ULL, &vd2));
+    CHECK(vd2 != 0);
+    float xy[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
+    for (u32 v = 0; v < 3; ++v) {
+        // near triangle: z=0.3, color green
+        vd2[v * 8 + 0] = xy[v][0];
+        vd2[v * 8 + 1] = xy[v][1];
+        vd2[v * 8 + 2] = 0.3f;
+        vd2[v * 8 + 3] = 1.0f;
+        vd2[v * 8 + 4] = 0.0f;
+        vd2[v * 8 + 5] = 1.0f;
+        vd2[v * 8 + 6] = 0.0f;
+        vd2[v * 8 + 7] = 1.0f;
+        // far triangle: z=0.7, color red
+        vd2[24 + v * 8 + 0] = xy[v][0];
+        vd2[24 + v * 8 + 1] = xy[v][1];
+        vd2[24 + v * 8 + 2] = 0.7f;
+        vd2[24 + v * 8 + 3] = 1.0f;
+        vd2[24 + v * 8 + 4] = 1.0f;
+        vd2[24 + v * 8 + 5] = 0.0f;
+        vd2[24 + v * 8 + 6] = 0.0f;
+        vd2[24 + v * 8 + 7] = 1.0f;
+    }
+    CALL(vb2, 9, 0ULL, 0ULL); // Unmap
+
+    Obj *alloc4 = 0, *list4 = 0;
+    OK(CALL(dev, 9, 0ULL, &iid_allocator, &alloc4));
+    OK(CALL(dev, 12, 0ULL, 0ULL, alloc4, 0ULL, &iid_list, &list4));
+    CHECK(alloc4 != 0 && list4 != 0);
+    struct Barrier rt3 = {0, 0, rt, 0, 0x200, 0x4, 0}; // COPY_SOURCE -> RENDER_TARGET
+    struct Barrier db = {0, 0, depthtex, 0, 0, 0x10, 0}; // COMMON -> DEPTH_WRITE
+    CALL(list4, 26, 1ULL, &rt3);
+    CALL(list4, 26, 1ULL, &db);
+    CALL(list4, 25, (u64)gpso_depth);
+    CALL(list4, 30, (u64)groot);
+    CALL(list4, 46, 1ULL, rts_arr, 0ULL, &dsv_cpu); // OMSetRenderTargets with DSV
+    CALL(list4, 21, 1ULL, vp);
+    CALL(list4, 48, rtv_cpu, clear, 0ULL, 0ULL);
+    // ClearDepthStencilView passes depth by value in XMM3 — the call needs
+    // the real prototype, not the variadic u64 shim.
+    typedef void (*ClearDsvFn)(u64, u64, u32, float, u32, u32, u64);
+    ClearDsvFn cleardsv;
+    memcpy(&cleardsv, &list4->vtable[47], sizeof(cleardsv));
+    cleardsv((u64)list4, dsv_cpu, 1, 1.0f, 0, 0, 0);
+    float transform3[8] = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    CALL(list4, 36, 0ULL, 8ULL, transform3, 0ULL);
+    struct VbView vbview2 = {CALL(vb2, 11, 0ULL), 192, 32};
+    CALL(list4, 44, 0ULL, 1ULL, &vbview2);
+    CALL(list4, 20, 4ULL);
+    CALL(list4, 12, 3ULL, 1ULL, 0ULL, 0ULL); // near green first
+    CALL(list4, 12, 3ULL, 1ULL, 3ULL, 0ULL); // far red second
+    struct Barrier rtcopy3 = {0, 0, rt, 0, 0x4, 0x200, 0};
+    struct Barrier depthcopy = rtcopy3;
+    depthcopy.resource = depthtex;
+    depthcopy.before = 0x10;
+    CALL(list4, 26, 1ULL, &rtcopy3);
+    CALL(list4, 26, 1ULL, &depthcopy);
+    CALL(list4, 16, &dstloc, 0ULL, 0ULL, 0ULL, &srcloc, 0ULL); // color copy
+    // depth copy into a second readback buffer through a matching footprint
+    struct TexCopyLoc ddst = {depthreadback, 2, 0, 0, 40, 64, 64, 1, 256};
+    struct TexCopyLoc dsrc;
+    memset(&dsrc, 0, sizeof(dsrc));
+    dsrc.res = depthtex;
+    dsrc.type = 1;
+    CALL(list4, 16, &ddst, 0ULL, 0ULL, 0ULL, &dsrc, 0ULL);
+    OK(CALL(list4, 9, 0ULL));
+    Obj *lists4[1] = {list4};
+    OK(CALL(queue, 10, 1ULL, lists4));
+    OK(CALL(queue, 14, (u64)fence, 4ULL));
+    u64 event4 = CreateEventW(0, 0, 0, 0);
+    CHECK(event4 != 0);
+    OK(CALL(fence, 9, 4ULL, event4));
+    CHECK(WaitForSingleObject(event4, 5000) == 0);
+    CloseHandle(event4);
+
+    u8 *pixels3 = 0;
+    OK(CALL(texreadback, 8, 0ULL, 0ULL, &pixels3));
+    CHECK(pixels3 != 0);
+    // Depth-correct result: the center is GREEN even though red drew later.
+    u8 *center3 = pixels3 + 32 * 256 + 32 * 4;
+    CHECK(center3[0] == 0x00 && center3[1] == 0xff && center3[2] == 0x00 && center3[3] == 0xff);
+    CALL(texreadback, 9, 0ULL, 0ULL);
+
+    // The depth readback proves the write path: the center holds the near
+    // triangle's 0.3f and the uncovered corner keeps the 1.0f clear.
+    u8 *depths = 0;
+    OK(CALL(depthreadback, 8, 0ULL, 0ULL, &depths));
+    CHECK(depths != 0);
+    u32 dc = *(u32 *)(depths + 32 * 256 + 32 * 4);
+    u32 dk = *(u32 *)(depths + 4 * 256 + 4 * 4);
+    CHECK(dc == 0x3e99999aU); // 0.3f
+    CHECK(dk == 0x3f800000U); // 1.0f
+    CALL(depthreadback, 9, 0ULL, 0ULL);
 
     ExitProcess(66);
     return 66;

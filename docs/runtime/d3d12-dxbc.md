@@ -97,20 +97,34 @@ texture dimension, extent and format exactly.
   its own execute/fence/readback cycle, verifying per-frame constant
   animation. The witness passes on the x86-64 interpreter and the ARM64
   DBT at quanta 1 and 64 (two harness tests, green).
+- A third frame proves D32 depth rasterization: a depth texture with a
+  DSV-heap view, a depth-enabled pipeline state (LESS compare, writes
+  on), a `COMMON -> DEPTH_WRITE` barrier, `ClearDepthStencilView` with
+  the 1.0f clear passed by value in XMM3 per the Win64 ABI, then a near
+  green triangle (z=0.3) drawn before a far red one (z=0.7) covering
+  the same pixels. The center stays green (painter order alone would
+  leave red), and the depth readback is pixel-exact: 0.3f at the
+  covered center, 1.0f at the untouched corner. The pipeline validates
+  the DSV format against the depth texture and requires the
+  `DEPTH_WRITE` state for both clearing and drawing.
 - The witness caught real defects during development: three argument
-  indexing bugs, the transition-barrier struct offsets and the
-  root-descriptor aperture mapping, each fixed at the root.
+  indexing bugs, the transition-barrier struct offsets, the
+  root-descriptor aperture mapping, the `sret` hidden-pointer register
+  order and the 32-bit width masking of narrow stack parameters
+  (clang's narrow stores leave garbage in the upper slot halves), each
+  fixed at the root.
 - Four host-side integration tests drive the same dispatch end to end
   for the copy pipeline, allocator lifecycle and barrier-violation
   diagnostics.
 
 ## Honest gaps (not implemented in this slice)
 
-- Graphics is a bounded slice: one render target, no depth/stencil
-  rasterization, no indexed or instanced draws, no scissor, no blending
-  (write mask honoured), no pixel-shader textures or samplers, and
-  `CopyTextureRegion` admits only full-resource copies. No swapchain
-  integration (`IDXGISwapChain3` for D3D12 queues) or present rotation.
+- Graphics is a bounded slice: one render target, depth is D32-float
+  only with no stencil operations, no indexed or instanced draws, no
+  scissor, no blending (write mask honoured), no pixel-shader textures
+  or samplers, and `CopyTextureRegion` admits only full-resource
+  copies. No swapchain integration (`IDXGISwapChain3` for D3D12 queues)
+  or present rotation.
 - No Metal execution path: dispatches and draws run on the CPU reference
   interpreter only.
 - Sampler heaps and static samplers are accepted but not yet bound.

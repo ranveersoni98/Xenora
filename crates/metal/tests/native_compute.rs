@@ -945,3 +945,207 @@ fn compute_pipeline_reuse_benchmark() {
         );
     }
 }
+
+
+// PHOENIX_FIRST_LIGHT_V11: native hardware validation; no fixture result is
+// counted as guest execution. Tests fail if Metal does not compile/execute.
+#[test]
+fn phoenix_v11_native_wave64_exchange() {
+    use xenora_shader::native_wave64::{exchange_witness_msl,exchange_witness_reference};
+    let input:Vec<u32>=(0..128u32).map(|i|i.wrapping_mul(0x9e3779b9)^0xa5a50001).collect();
+    let expected=exchange_witness_reference(&input).unwrap();
+    let out=context().run_words_with_group_width(&exchange_witness_msl(),"phoenix_wave64",&input,64).expect("native Wave64 exchange dispatch");
+    assert_eq!(out.output,expected);
+}
+#[test]
+fn phoenix_v11_native_rdna2_alu_dispatch() {
+    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
+    // v_lshl_add_u32 v2,v0,3,s3; s_endpgm. Mixed vector, immediate,
+    // scalar source fields match the newly admitted native integer family.
+    let code:Vec<u8>=[0xd7460002u32,(3u32<<18)|(131u32<<9)|256u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:2,scalar_words:vec![(3,7)]};
+    let msl=compile_alu_bytes(&code,&abi).unwrap();
+    let input:Vec<u32>=(0..128u32).map(|i|i^0xdeadbeef).collect();
+    let expected:Vec<u32>=input.iter().map(|v|v.wrapping_shl(3).wrapping_add(7)).collect();
+    let p=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("native decoded mixed ALU dispatch");
+    assert_eq!(p.output,expected);
+}
+
+// PHOENIX_FIRST_LIGHT_V12: actual native hardware readback for raw SMEM.
+#[test]
+fn phoenix_v12_scalar_pointer_metal_dispatch(){
+    use xenora_shader::native_wave64::{AluAbi,ScalarRegion,compile_alu_bytes_bound};
+    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:1,scalar_words:vec![(4,0x1000),(5,0)]};
+    let words=[0xf4080202u32,0xfa000040,0xbf8cc07f,0x7e020208,0xbf810000];
+    let code:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+    // v_mov_b32 v1,s8 is encoded separately and decoded, not synthesized.
+    let region=ScalarRegion{guest_base:0x1000,input_word:0,words:32};
+    let msl=compile_alu_bytes_bound(&code,&abi,&[region],128).unwrap();
+    let input:Vec<u32>=(0..128).map(|i|i^0x12345678).collect();
+    let out=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("native scalar pointer dispatch");
+    assert_eq!(out.output,vec![input[16];128]);
+}
+
+// PHOENIX_FIRST_LIGHT_V13: decode and execute binary32 inline 0.5.
+#[test]
+fn phoenix_v13_native_inline_float_dispatch(){
+    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
+    let code:Vec<u8>=[0x060000f0u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:0,scalar_words:vec![]};
+    let msl=compile_alu_bytes(&code,&abi).unwrap();
+    let input:Vec<u32>=(0..128).map(|i|(i as f32*0.25).to_bits()).collect();
+    let expected:Vec<u32>=input.iter().map(|x|(f32::from_bits(*x)+0.5).to_bits()).collect();
+    let out=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("native inline FP32 dispatch");
+    assert_eq!(out.output,expected);
+}
+
+// Explicit structured mask and LDS witness. All 64 threads reach barriers;
+// inactive lanes do not publish vector writes. Not guest shader execution.
+#[test]
+fn phoenix_v13_native_masked_lds_dispatch(){
+    use xenora_shader::native_wave64::Mask64;
+    use xenora_shader::wave64_execution::Execution;
+    let input:Vec<u32>=(0..128).map(|i|i^0x87654321).collect();
+    let mut expected=Vec::new();
+    for group in input.chunks_exact(64){
+        let values:[u32;64]=group.try_into().unwrap();
+        let addresses=std::array::from_fn(|i|i as u32*4);
+        let peer=std::array::from_fn(|i|(i as u32^32)*4);
+        let mut w=Execution::new(256).unwrap();
+        w.lds_write(&addresses,&values).unwrap();
+        let mut result=values;
+        w.enter_if(Mask64(0x55555555_aaaaaaaa)).unwrap();
+        let loaded=w.lds_read(&peer,&values).unwrap();
+        w.write_masked(&mut result,&loaded);
+        w.enter_else().unwrap();
+        let inverted=std::array::from_fn(|i|!values[i]);
+        w.write_masked(&mut result,&inverted);
+        w.end_if().unwrap();expected.extend_from_slice(&result);
+    }
+    let msl=r#"#include <metal_stdlib>
+using namespace metal;
+kernel void phoenix_mask_lds(device const uint* in [[buffer(0)]],device uint* out [[buffer(1)]],uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint scratch[64]; uint v=in[gid]; scratch[lane]=v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint mask=lane<32u?0xaaaaaaaau:0x55555555u;
+    bool enabled=((mask>>(lane&31u))&1u)!=0u;
+    uint result=enabled?scratch[lane^32u]:~v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);out[gid]=result;
+}"#;
+    let out=context().run_words_with_group_width(msl,"phoenix_mask_lds",&input,64).expect("native masked LDS dispatch");
+    assert_eq!(out.output,expected);
+}
+
+// PHOENIX_FIRST_LIGHT_V14: execute decoded native log and partial wait on Metal.
+#[test]
+fn phoenix_v14_native_log_dispatch(){
+    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
+    let abi=AluAbi{input_vgpr:3,lane_vgpr:None,output_vgpr:3,scalar_words:vec![]};
+    let code:Vec<u8>=[0x7e064f03u32,0xbf8c3f71,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let input:Vec<u32>=(0..128).map(|i|2.0f32.powi((i%16)-8).to_bits()).collect();
+    let output=context().run_words_with_group_width(&compile_alu_bytes(&code,&abi).unwrap(),"phoenix_native_alu",&input,64).expect("native log dispatch");
+    for (&a,&b) in output.output.iter().zip(&input){assert!((f32::from_bits(a)-f32::from_bits(b).log2()).abs()<0.0001);}
+}
+
+#[test]
+fn phoenix_v15_native_fmac_exp_dispatch(){
+    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
+    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:0,scalar_words:vec![]};
+    // v_fmac_f32 v0, 0.25, v0; v_exp_f32 v0,v0; s_endpgm
+    let code:Vec<u8>=[0x560000ffu32,0x3e800000,0x7e004b00,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let input:Vec<u32>=(0..128).map(|i|((i%16)as f32/16.0).to_bits()).collect();
+    let msl=compile_alu_bytes(&code,&abi).unwrap();
+    let output=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("V15 native fmac/exp");
+    for (&a,&b) in output.output.iter().zip(&input){let x=f32::from_bits(b);assert!((f32::from_bits(a)-x.mul_add(0.25,x).exp2()).abs()<0.0001);}
+}
+
+#[test]
+fn phoenix_v15_msaa_native_attachments(){
+    let gpu=context();
+    let color=gpu.phoenix_v15_msaa_attachment(1,1,4,false).expect("native 4x color");
+    let depth=gpu.phoenix_v15_msaa_attachment(1,1,4,true).expect("native 4x depth stencil");
+    drop((color,depth));
+    assert!(gpu.phoenix_v15_msaa_attachment(0,1,4,false).is_err());
+    assert!(gpu.phoenix_v15_msaa_attachment(1,1,3,true).is_err());
+}
+
+// PHOENIX_FIRST_LIGHT_V15
+
+#[test]
+fn phoenix_v16_cross_half_readlane_and_exec(){
+    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
+    let abi=AluAbi{input_vgpr:8,lane_vgpr:Some(4),output_vgpr:8,scalar_words:vec![]};
+    // s0=v8[lane63]; EXEC&=(v4==0); v8=s0 (preserve inactive lanes).
+    let code:Vec<u8>=[0xd7600000u32,0x00017f08,0x7da40880,0x7e100200,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let input:Vec<u32>=(0..128).map(|i|i^0x13579).collect();let mut expected=input.clone();expected[0]=input[63];expected[64]=input[127];
+    let msl=compile_alu_bytes(&code,&abi).unwrap();let output=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("V16 cross-half dispatch");assert_eq!(output.output,expected);
+}
+#[test]
+fn phoenix_v16_native_heap_alias(){
+    let gpu=context();let a=gpu.phoenix_v16_place_msaa(1,1,4,false,0x400000,None).expect("native color placement");
+    let b=gpu.phoenix_v16_place_msaa(1,1,4,true,0x400000,Some(&a)).expect("native depth alias");assert!(a.aliases(&b));
+    assert!(gpu.phoenix_v16_place_msaa(1,1,4,true,0x800000,Some(&a)).is_err());drop(a);drop(b);
+}
+
+// PHOENIX_FIRST_LIGHT_V16
+
+#[test]
+fn phoenix_v17_native_scalar_add_and_vcc_halves(){
+    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
+    let abi=AluAbi{input_vgpr:8,lane_vgpr:None,output_vgpr:8,scalar_words:vec![(0,1.25f32.to_bits()),(1,2.5f32.to_bits()),(106,0x80000001),(107,1)]};
+    let input=vec![0u32;128];let gpu=context();
+    let add:Vec<u8>=[0xd5030008u32,0x200,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let msl=compile_alu_bytes(&add,&abi).unwrap();let out=gpu.run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).unwrap();assert_eq!(out.output,vec![3.75f32.to_bits();128]);
+    let mask:Vec<u8>=[0xd5010008u32,0x01a90280,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let msl=compile_alu_bytes(&mask,&abi).unwrap();let out=gpu.run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).unwrap();let expected:Vec<u32>=(0..128).map(|i|u32::from(matches!(i%64,0|31|32))).collect();assert_eq!(out.output,expected);
+    let cmp:Vec<u8>=[0x7d841080u32,0xd5010008,0x01a90280,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let input:Vec<u32>=(0..128).map(|i|if matches!(i%64,2|33|63){0}else{1}).collect();
+    let mut cmp_abi=abi.clone();cmp_abi.scalar_words.clear();let msl=compile_alu_bytes(&cmp,&cmp_abi).unwrap();
+    let out=gpu.run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).unwrap();let expected:Vec<u32>=input.iter().map(|&x|u32::from(x==0)).collect();assert_eq!(out.output,expected);
+}
+
+// PHOENIX_FIRST_LIGHT_V17
+
+#[test]
+fn phoenix_v18_native_attachment_clear(){
+    let gpu=context();let c=gpu.phoenix_v16_place_msaa(8,8,4,false,0x400000,None).unwrap();let d=gpu.phoenix_v16_place_msaa(8,8,4,true,0x400000,None).unwrap();
+    gpu.phoenix_v18_clear_msaa(&c,Some([17,45,200,255]),None,None).unwrap();gpu.phoenix_v18_clear_msaa(&d,None,Some(0.5),Some(3)).unwrap();
+    let alias=gpu.phoenix_v16_place_msaa(8,8,4,false,0x400000,Some(&c)).unwrap();assert!(gpu.phoenix_v18_clear_msaa(&c,Some([0;4]),None,None).is_err());drop(alias);
+}
+#[test]
+fn phoenix_v18_resource_pipeline_and_dispatch(){
+    use xenora_shader::native_v15::{KernelAbi,Buffer,StorageImage,compile_wave64};
+    use xenora_metal::texture_pipeline::{MetalRgba8Texture,Rgba8MipLevel,Rgba8TextureDesc};
+    let gpu=context();let abi=KernelAbi{buffers:vec![Buffer{sgpr:0,slot:1,bytes:64}],images:vec![StorageImage{sgpr:8,slot:0,array:false}],initial:vec![(0,0),(2,0)],thread_id:Some(1),..Default::default()};
+    let code:Vec<u8>=[0xe0381000u32,0x80000400,0xf0201f0a,0x00020401,2,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let msl=compile_wave64(&code,&abi).unwrap();assert!(gpu.max_group_width(&msl,"phoenix_native_resources_v15").unwrap()>=64);
+    let initial=vec![0u8;64*4];let desc=Rgba8TextureDesc::new(64,1,1).unwrap();let texture=MetalRgba8Texture::upload(gpu.device(),desc,&[Rgba8MipLevel::new_packed(0,64,1,&initial)]).unwrap();
+    let mut words=vec![0u32;16];words[..4].copy_from_slice(&[1.0f32.to_bits(),0.0f32.to_bits(),1.0f32.to_bits(),1.0f32.to_bits()]);
+    assert_eq!(gpu.phoenix_v18_dispatch_resource_wave64(&msl,&words,&texture).unwrap(),vec![0;64]);assert_eq!(texture.read_back(gpu.device(),gpu.queue(),0).unwrap(),[255u8,0,255,255].repeat(64));
+}
+
+// PHOENIX_FIRST_LIGHT_V18
+
+#[test]
+fn phoenix_v21_native_cube_and_array_sampling(){
+    let gpu=context();
+    for (dim,n) in [(5,2usize),(5,13),(9,6),(10,12)]{
+        let pixels:Vec<[u8;4]>=(0..n).map(|i|[i as u8+1,0x42,0x88,0xff]).collect();let expected:Vec<u32>=pixels.iter().copied().map(u32::from_le_bytes).collect();
+        assert_eq!(gpu.phoenix_v21_sample_singletons(dim,&pixels).unwrap(),expected);
+    }
+    assert!(gpu.phoenix_v21_sample_singletons(9,&[[0;4];2]).is_err());
+}
+
+// PHOENIX_FIRST_LIGHT_V21
+
+#[test]
+fn phoenix_v29_native_swizzle_readback(){
+    // DS_SWIZZLE, bit-mode XOR 1; two complete Wave64 groups.
+    let msl=xenora_shader::native_wave64::phoenix_v29_swizzle_witness().unwrap();
+    let input:Vec<u32>=(0..128).map(|i|i*17+3).collect();
+    let result=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("V29 native swizzle");
+    let expected:Vec<u32>=(0..128).map(|i|input[i^1]).collect();
+    assert_eq!(result.output,expected);
+}
+
+// PHOENIX_FIRST_LIGHT_V29

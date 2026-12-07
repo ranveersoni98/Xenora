@@ -1110,6 +1110,295 @@ fn phoenix_v29_reset_x(state:&ServicesState,objects:&Mutex<Objects>,a:&Win64Args
     Ok(0)
 }
 
+// V30: bounded console ABI for the legacy command-list synchronization slots.
+// PHOENIX_FIRST_LIGHT_V33B: the newer console ABI differs from desktop
+// and from legacy extension slots. Reuse only implementations whose
+// argument and recording contracts are already supported. All other slots trap.
+fn phoenix_v33b_console_base(list:&[u64],vt:&mut [u64],unsupported:u64){
+    // Clear the desktop-specific mappings that would misinterpret the
+    // console query/root/heap/view calls. Leave common slots 0..27 intact.
+    vt[28..55].fill(unsupported);
+    for (old,new) in [(28usize,32usize),(30,34),(32,36),(34,38),(36,40),
+        (38,42),(40,44),(43,47),(44,48),(46,50),(47,51),(48,52)] {
+        vt[new]=list[old];
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33b_console_layout(){
+    let desktop:Vec<u64>=(0..60).collect();let mut console=vec![999;160];
+    console[..60].copy_from_slice(&desktop);
+    phoenix_v33b_console_base(&desktop,&mut console,999);
+    for (slot,expected) in [(9,9),(25,25),(28,999),(30,999),(32,28),(34,30),(36,32),(38,34),(40,36),(42,38),(44,40),(47,43),(48,44),(50,46),(51,47),(52,48)] {assert_eq!(console[slot],expected);}
+}
+
+fn phoenix_v30_memory_method(name: &str, state: &ServicesState, objects: &Mutex<Objects>,
+    a: &Win64Args, m: &GuestMemory) -> Result<u64, ExitReason> {
+    let o = objects.lock().map_err(|_| FAULT)?;
+    let list = o.0.get(&a.rcx).filter(|x| x.kind == Kind::List && x.cxx_list_desc.is_some()).ok_or(FAULT)?;
+    let mut g = state.graphics.lock().map_err(|_| FAULT)?;
+    let result = match name {
+        "ListWait32BitValueX" | "ListWait64BitValueX" => {
+            let is32 = name == "ListWait32BitValueX";
+            let stack4 = a.get(4,m).map_err(ExitReason::MemoryFault)?;
+            let flags = if is32 { a.get(5,m).map_err(ExitReason::MemoryFault)? as u32 } else { stack4 as u32 };
+            let mask = if is32 { u64::from(stack4 as u32) } else { u64::MAX };
+            let value = if is32 { u64::from(a.r9 as u32) } else { a.r9 };
+            let op = a.r8 as u32;
+            eprintln!("[PHOENIX-V30-WAIT-ABI] list={:#x} address={:#x} op={op} value={value:#x} mask={mask:#x} flags={flags:#x} stack4={stack4:#x}",a.rcx,a.rdx);
+            // Two external implementations disagree on unknown codes. In the
+            // observed zero/zero/zero case only, an explicit opt-in permits
+            // testing the hypothesis that comparison zero denotes ALWAYS.
+            // All other unknown codes remain hard failures.
+            // PHOENIX_FIRST_LIGHT_V31: V30's live trace has nonzero stack flags.
+            // Probe only the captured zero comparison/reference/mask shape.
+            // This does not prove comparison zero is ALWAYS. Never enable by default.
+            let flags = if op == 0 && value == 0 && is32 && mask == 0
+                && stack4 == 0x100000000 && flags == 0x041e4340
+                && std::env::var_os("XENORA_PHOENIX_V31_ZERO_WAIT_PROBE").is_some_and(|v| v == "1") {
+                eprintln!("[PHOENIX-V31-ABI-PROBE] treating captured stack flags as unused; experimental");
+                0
+            } else { flags };
+            let op = if op == 0 && value == 0 && is32 && mask == 0 && flags == 0
+                && std::env::var_os("XENORA_PHOENIX_V30_ZERO_ALWAYS").is_some_and(|v| v == "1") {
+                eprintln!("[PHOENIX-V30-EXPERIMENT] comparison zero interpreted as ALWAYS; unverified ABI");
+                8
+            } else { op };
+            // PHOENIX_FIRST_LIGHT_V32: separately opt in to a bounded Wait64 ABI hypothesis.
+            // V31 captured flags=1, op=0, reference=0. Never substitute ALWAYS:
+            // a full-width equality must still be observed at queue execution.
+            let (op,flags)=if !is32 && op==0 && value==0 && flags==1 && mask==u64::MAX
+                && std::env::var_os("XENORA_PHOENIX_V32_WAIT64_EQ_ZERO").is_some_and(|v|v=="1") {
+                eprintln!("[PHOENIX-V32-WAIT64-PROBE] comparison=EQUAL reference=0 flags=1 (experimental; queue wait enforced)");
+                (3,0)
+            }else{(op,flags)};
+            // PHOENIX_V35_ORDERED_WAIT: flag 1 remains an explicit software
+            // ordering hypothesis. Preserve op/value/mask; never force a pass.
+            // PHOENIX_V36_WAIT_FLAGS: the newer console Wait64 ABI carries
+            // flags=1 on the one legitimately observed wait (comparison=7
+            // GREATER_EQUAL, reference=1, full-width mask). The flag bit's
+            // meaning is unverified (evidence class U); it is tolerated on
+            // Wait64 only, never applied as a mask, and never overrides the
+            // comparison. The wait predicate stays fully enforced at queue
+            // execution through the cooperative scheduler, so an unsatisfied
+            // wait suspends its list exactly as before. No opt-in is required:
+            // admitting the observed call shape changes no recorded
+            // comparison, value or mask. Wait32 keeps the flags==0 rule and
+            // every other flag combination fails closed.
+            if !phoenix_v36_wait_flags(is32,op,flags) { return Err(FAULT); }
+            if flags != 0 { eprintln!("[PHOENIX-V36-WAIT-FLAGS] flags={flags:#x} comparison={op} reference={value:#x}; unverified flag tolerated on Wait64, predicate enforced"); }
+            g.phoenix_v30_record_wait(list.handle,m,a.rdx,if is32 {4} else {8},op,value,mask)
+        }
+        "ListWrite32BottomX" | "ListWrite64BottomX" | "ListWrite32TopX" | "ListWrite64TopX" => {
+            let bottom = matches!(name,"ListWrite32BottomX" | "ListWrite64BottomX");
+            let is32 = matches!(name,"ListWrite32BottomX" | "ListWrite32TopX");
+            let flags = if bottom { a.get(4,m).map_err(ExitReason::MemoryFault)? as u32 } else { a.r9 as u32 };
+            let flush = if bottom { a.r9 as u32 } else {0};
+            eprintln!("[PHOENIX-V30-WRITE-ABI] name={name} address={:#x} flush={flush:#x} flags={flags:#x}",a.rdx);
+            // The newer slot 72 call shape requests a GPU timestamp, not a wait.
+            // Use the established virtual calibration domain only on explicit opt-in.
+            if bottom && !is32 && flags==1 && flush==0 && a.r8==0
+                && std::env::var_os("XENORA_PHOENIX_V33B_NEW_LIST").is_some_and(|v|v=="1")
+                && std::env::var_os("XENORA_PHOENIX_V33B_VIRTUAL_CLOCK").is_some_and(|v|v=="1") {
+                g.phoenix_v33b_record_timestamp(list.handle,m,a.rdx).map_err(|e|{eprintln!("[PHOENIX-V33B-TIMESTAMP-REJECT] {e:?}");FAULT})?;
+                eprintln!("[PHOENIX-V33B-TIMESTAMP] recorded virtual 100MHz timestamp, address={:#x}",a.rdx);
+                return Ok(0);
+            }
+            // Unknown cache and timing modes still fail closed.
+            if flags != 0 || flush != 0 { return Err(FAULT); }
+            g.phoenix_v30_record_write(list.handle,m,a.rdx,if is32 {4} else {8},if is32 {u64::from(a.r8 as u32)} else {a.r8})
+        }
+        _ => return Err(FAULT),
+    };
+    result.map_err(|err| { eprintln!("[PHOENIX-V30-MEMORY-REJECT] {name}: {err:?}"); FAULT })?;
+    Ok(0)
+}
+
+// V36.1: extend only the selected console queue layout. Preserve every
+// existing slot until its separate ABI is established.
+fn phoenix_v36_1_queue_table(queue: &mut Vec<u64>, unsupported: u64, execute_x: u64) {
+    queue.resize(44, unsupported);
+    queue[35] = execute_x;
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v36_1_queue_slot35_layout() {
+    let mut queue: Vec<u64> = (1..=20).collect();
+    let previous = queue.clone();
+    phoenix_v36_1_queue_table(&mut queue, 999, 12345);
+    assert_eq!(&queue[..20], previous.as_slice());
+    assert_eq!(queue.len(), 44);
+    assert_eq!(queue[35], 12345);
+    assert_eq!(queue[34], 999);
+    assert_eq!(queue[36], 999);
+}
+
+
+// Slot 146 is a console ordering operation. The observed 1/1 record is
+// not a desktop barrier. Admit only its observed shape under explicit opt-in;
+// the full address-specific cache semantics are not established.
+fn phoenix_v36_2_barrier_address(raw:&[u8;32], enabled:bool)->Result<Option<u64>,ExitReason>{
+    if read32(raw,0)==2 && raw[4..].iter().all(|b|*b==0){return Ok(None);}
+    if enabled && read32(raw,0)==1 && read32(raw,4)==1 && raw[16..].iter().all(|b|*b==0){
+        let p=read64(raw,8);
+        if p!=0 && p&7==0 && p.checked_add(8).is_some(){return Ok(Some(p));}
+    }
+    Err(FAULT)
+}
+fn phoenix_v36_2_barrier146(state:&ServicesState,objects:&Mutex<Objects>,
+    a:&Win64Args,m:&GuestMemory,enabled:bool)->Result<u64,ExitReason>{
+    let count=a.rdx as u32 as usize;
+    if count==0 || count>64 || a.r8==0 || !m.can_read(a.r8,count*32){return Err(FAULT);}
+    for i in 0..count {
+        let at=a.r8.checked_add((i*32) as u64).ok_or(FAULT)?;
+        let mut raw=[0u8;32];
+        m.read_bytes(at,&mut raw).map_err(ExitReason::MemoryFault)?;
+        eprintln!("[PHOENIX-V36.2-BARRIER146] record={i} bytes={raw:02x?}");
+        if let Some(p)=phoenix_v36_2_barrier_address(&raw,enabled)? {
+            if !m.can_read(p,8){eprintln!("[PHOENIX-V36.2-BARRIER146] unmapped address={p:#x}");return Err(FAULT);}
+        }
+    }
+    // Validate all records before changing the command list. Adjacent global
+    // ordering barriers coalesce; do not invent resource state transitions.
+    let o=objects.lock().map_err(|_|FAULT)?;
+    let list=o.0.get(&a.rcx).filter(|v|v.kind==Kind::List).ok_or(FAULT)?;
+    let scoped=if enabled && count==1 && std::env::var_os("XENORA_PHOENIX_V36_4_DISPLAY_CLEAR").is_some_and(|v|v=="1") {
+        let mut raw=[0u8;32];
+        m.read_bytes(a.r8,&mut raw).map_err(ExitReason::MemoryFault)?;
+        let device=list_device(&o,a.rcx).ok_or(FAULT)?;
+        if phoenix_v36_2_barrier_address(&raw,true)?.is_some() {
+            o.0.get(&a.r9).filter(|r|r.kind==Kind::Resource && r.clxvi_backing.is_some()
+                && r.resource.as_ref().is_some_and(|i|i.device_ptr==device && i.flags==0x00300005
+                    && i.dimension==ResourceDimension::Texture2D && i.format==28 && i.mip_levels==1))
+                .map(|r|r.handle)
+        } else {None}
+    } else {None};
+    state.graphics.lock().map_err(|_|FAULT)?.cmd_uav_barrier(list.handle,scoped)
+        .map_err(|e|{eprintln!("[PHOENIX-V36.2-BARRIER146] record failed: {e:?}");FAULT})?;
+    if let Some(h)=scoped {eprintln!("[PHOENIX-V36.4-DISPLAY-BARRIER] resource={h:?}; candidate association from observed call, experimental");}
+    eprintln!("[PHOENIX-V36.2-BARRIER146] recorded global UAV ordering count={count}; experimental console semantics");
+    Ok(0)
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v36_2_barrier_shapes(){
+    let mut b=[0u8;32];b[0]=1;b[4]=1;
+    b[8..16].copy_from_slice(&0x10080u64.to_le_bytes());
+    assert!(phoenix_v36_2_barrier_address(&b,false).is_err());
+    assert_eq!(phoenix_v36_2_barrier_address(&b,true).unwrap(),Some(0x10080));
+    b[16]=1;assert!(phoenix_v36_2_barrier_address(&b,true).is_err());
+    b[16]=0;b[8]=1;assert!(phoenix_v36_2_barrier_address(&b,true).is_err());
+    b=[0u8;32];b[0]=2;assert_eq!(phoenix_v36_2_barrier_address(&b,false).unwrap(),None);
+}
+
+// V36.3: observed frame-associated submission, one list, nonzero token.
+// Exact console flag semantics are unverified; ordered software submission
+// is an opt-in compatibility hypothesis, not a full frame-pacing contract.
+fn phoenix_v36_3_execute_flags(flags:u32,count:u64,token:u64,enabled:bool)->bool {
+    flags==0 || (enabled && flags==3 && count==1 && token!=0)
+}
+fn phoenix_v36_3_execute_x(state:&ServicesState,objects:&Mutex<Objects>,
+    a:&Win64Args,m:&mut GuestMemory,flags:u32,enabled:bool)->Result<u64,ExitReason>{
+    if !phoenix_v36_3_execute_flags(flags,a.rdx,a.r9,enabled){
+        eprintln!("[PHOENIX-V36.3-EXECUTE-REJECT] count={} token={:#x} flags={flags:#x}",a.rdx,a.r9);
+        return Err(FAULT);
+    }
+    if flags==3 {
+        // Only the observed DIRECT queue shape is admitted. Never force a
+        // fence, bypass a pending wait, or fabricate completion.
+        let o=objects.lock().map_err(|_|FAULT)?;
+        let q=o.0.get(&a.rcx).filter(|q|q.kind==Kind::Queue).ok_or(FAULT)?;
+        let desc=q.cxviii_queue_desc.as_ref().ok_or(FAULT)?;
+        if read32(desc,0)!=0 {return Err(FAULT);}
+        eprintln!("[PHOENIX-V36.3-EXECUTE] token={:#x} flags=3; ordered submission, flag semantics experimental",a.r9);
+    }
+    let result=command_method("QueueExecute",state,objects,a,m);
+    eprintln!("[PHOENIX-V36.3-EXECUTE] scheduler result={result:?}");
+    result
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v36_3_flag_admission(){
+    assert!(phoenix_v36_3_execute_flags(0,2,0,false));
+    assert!(phoenix_v36_3_execute_flags(3,1,1,true));
+    for flags in [1,2,4,7,u32::MAX] {assert!(!phoenix_v36_3_execute_flags(flags,1,1,true));}
+    assert!(!phoenix_v36_3_execute_flags(3,1,1,false));
+    assert!(!phoenix_v36_3_execute_flags(3,1,0,true));
+    assert!(!phoenix_v36_3_execute_flags(3,2,1,true));
+}
+
+
+// Newer queue layout: Signal/Wait at 16/17, frequency/calibration 18/19.
+// Do not reinterpret marker arguments as fence pointers. Keep old layout
+// when the separate experimental layout flag is not enabled.
+fn phoenix_v36_4_queue_sync(queue:&mut [u64],unsupported:u64){
+    assert!(queue.len()>=44);
+    queue[16]=queue[14];queue[17]=queue[15];
+    queue[14]=unsupported;queue[15]=unsupported;
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v36_4_queue_sync_slots(){
+    let mut q:Vec<u64>=(0..44).collect();
+    phoenix_v36_4_queue_sync(&mut q,999);
+    assert_eq!((q[14],q[15],q[16],q[17]),(999,999,14,15));
+    assert_eq!((q[10],q[18],q[19],q[35]),(10,18,19,35));
+}
+
+// V36.5: XCL and ReVIctory agree on the one-plane prefix and
+// accept an opaque present-parameters pointer. No verified option layout
+// exists here. The opt-in only admits a readable, aligned pointer and
+// presents the entire actual surface; no crop/HDR/flip flag semantics claimed.
+fn phoenix_v36_5_present_prefix(m:&GuestMemory,planes:u64,desc:u64,options:u64,enabled:bool)
+    ->Result<(u64,u64),ExitReason>{
+    if planes!=1 || desc==0 || desc%8!=0 || !m.can_read(desc,24) {
+        eprintln!("[PHOENIX-V36.5-PRESENT-REJECT] invalid plane count/address count={planes} desc={desc:#x}");
+        return Err(FAULT);
+    }
+    if options!=0 {
+        if !enabled || options%4!=0 || !m.can_read(options,4) {
+            eprintln!("[PHOENIX-V36.5-PRESENT-REJECT] invalid or disabled parameter block {options:#x}");
+            return Err(FAULT);
+        }
+        // Read at most eight independently validated words for diagnostics;
+        // do not assume the unknown struct has a fixed size or follow pointers.
+        let words:Vec<_>=(0..8u64).map(|i|options.checked_add(i*4).and_then(|p|m.read_u32(p).ok())).collect();
+        eprintln!("[PHOENIX-V36.5-PRESENT-OPTIONS] address={options:#x} words={words:08x?}; experimental opaque options, full-surface output");
+    }
+    let mut raw=[0u8;24];
+    m.read_bytes(desc,&mut raw).map_err(ExitReason::MemoryFault)?;
+    let token=read64(&raw,0);let count=read32(&raw,8);let resources=read64(&raw,16);
+    eprintln!("[PHOENIX-V36.5-PLANE] token={token:#x} resources={count} array={resources:#x}");
+    if token==0 || count!=1 || resources==0 || resources%8!=0 || !m.can_read(resources,8) {
+        eprintln!("[PHOENIX-V36.5-PRESENT-REJECT] unsupported plane prefix");return Err(FAULT);
+    }
+    let ptr=m.read_u64(resources).map_err(ExitReason::MemoryFault)?;
+    if ptr==0 || ptr%8!=0 {return Err(FAULT);}
+    Ok((token,ptr))
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v36_5_present_prefix_validation(){
+    let mut m=GuestMemory::new();
+    m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    m.write_u64(0x10000,7).unwrap();m.write_u32(0x10008,1).unwrap();
+    m.write_u64(0x10010,0x10100).unwrap();m.write_u64(0x10100,0x20000).unwrap();
+    m.write_u32(0x10200,3).unwrap();
+    assert_eq!(phoenix_v36_5_present_prefix(&m,1,0x10000,0,false).unwrap(),(7,0x20000));
+    assert!(phoenix_v36_5_present_prefix(&m,1,0x10000,0x10200,false).is_err());
+    assert_eq!(phoenix_v36_5_present_prefix(&m,1,0x10000,0x10200,true).unwrap(),(7,0x20000));
+    assert!(phoenix_v36_5_present_prefix(&m,1,0x10000,0x10201,true).is_err());
+    assert!(phoenix_v36_5_present_prefix(&m,1,0x10000,0x30000,true).is_err());
+    assert!(phoenix_v36_5_present_prefix(&m,2,0x10000,0,true).is_err());
+    assert!(phoenix_v36_5_present_prefix(&m,1,u64::MAX,0,true).is_err());
+    m.write_u32(0x10008,2).unwrap();
+    assert!(phoenix_v36_5_present_prefix(&m,1,0x10000,0,true).is_err());
+    m.write_u32(0x10008,1).unwrap();m.write_u64(0x10100,0).unwrap();
+    assert!(phoenix_v36_5_present_prefix(&m,1,0x10000,0,true).is_err());
+}
+
 fn command_method(
     name: &str,
     state: &ServicesState,
@@ -1208,7 +1497,7 @@ fn command_method(
                     ready_events.append(&mut ready);
                 }
                 if trace {
-                    eprintln!("[graphics-submit] completed lists={count}");
+                    eprintln!("[graphics-submit] lists={count} pending={}",g.phoenix_v33_pending(obj.handle));
                 }
                 Ok(0)
             }
@@ -1233,6 +1522,7 @@ fn command_method(
                 }
                 match g.queue_signal(obj.handle, f.handle, a.r8) {
                     Ok(()) => {
+                        g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
                         if let Ok(mut ready) = g.poll_ready_fence_events() {
                             ready_events.append(&mut ready);
                         }
@@ -1242,6 +1532,7 @@ fn command_method(
                 }
             }
             ("FenceCompleted", Kind::Fence) => {
+                g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
                 let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                 if let Ok(mut ready) = g.poll_ready_fence_events() {
                     ready_events.append(&mut ready);
@@ -1250,6 +1541,7 @@ fn command_method(
             }
             ("FenceSignal", Kind::Fence) => match g.fence_signal(obj.handle, a.rdx) {
                 Ok(()) => {
+                    g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
                     if let Ok(mut ready) = g.poll_ready_fence_events() {
                         ready_events.append(&mut ready);
                     }
@@ -1282,6 +1574,38 @@ pub(super) fn read16(data: &[u8], offset: usize) -> u16 {
 // into borrowed guest pages are not implemented by this admission path.
 const CXXVIII_MAX_PLACED: usize = 192 * 1024 * 1024;
 const CXXVIII_MAX_PLACED_TOTAL: usize = 256 * 1024 * 1024;
+
+// V36.8: native resource metadata, not an assertion about console swizzle.
+fn phoenix_v368_placed_shape(raw:&[u8;64],cv:&[u8;20],layout:u64)->Option<(u64,bool)> {
+    let fmt=read32(raw,32);let flags=read32(raw,48);
+    let depth=matches!(fmt,19|20);
+    if read32(raw,0)!=3||read64(raw,8)!=0||read16(raw,28)!=1||read16(raw,30)!=1||read32(raw,36)!=1||read32(raw,40)!=0||read32(raw,44)!=0||layout!=6||raw[56..].iter().any(|&b|b!=0){return None;}
+    if !(1..=4096).contains(&read64(raw,16))||!(1..=4096).contains(&read32(raw,24)){return None;}
+    if depth {
+        if flags!=2||read32(cv,0)!=20{return None;}
+        let z=f32::from_bits(read32(cv,4));if !z.is_finite()||!(0.0..=1.0).contains(&z){return None;}
+    }else{
+        if !matches!(fmt,65|87)||flags!=0x00300001||read32(cv,0)!=fmt{return None;}
+        if (1..=4).any(|i|!f32::from_bits(read32(cv,4*i)).is_finite()){return None;}
+    }
+    let base:&[u8;56]=raw[..56].try_into().ok()?;
+    let (size,align)=phoenix_v11_shape(base)?;
+    if align!=65536||size==0||size>128*1024*1024{return None;}
+    Some((size,depth))
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v36_8_placed_shape(){
+    let mut r=[0u8;64];let mut cv=[0u8;20];
+    for (o,v) in [(0,3u32),(16,3840),(24,2160),(28,0x10001),(32,65),(36,1),(48,0x00300001)]{r[o..o+4].copy_from_slice(&v.to_le_bytes());}
+    cv[..4].copy_from_slice(&65u32.to_le_bytes());
+    assert_eq!(phoenix_v368_placed_shape(&r,&cv,6),Some((8323072,false)));
+    assert!(phoenix_v368_placed_shape(&r,&cv,3).is_none());
+    cv[..4].copy_from_slice(&28u32.to_le_bytes());assert!(phoenix_v368_placed_shape(&r,&cv,6).is_none());
+    cv[..4].copy_from_slice(&20u32.to_le_bytes());r[32..36].copy_from_slice(&19u32.to_le_bytes());r[48..52].copy_from_slice(&2u32.to_le_bytes());
+    assert!(phoenix_v368_placed_shape(&r,&cv,6).is_some_and(|(_,z)|z));
+}
+
 fn cxxviii_create_placed_resource_x(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -1380,6 +1704,32 @@ fn cxxviii_create_placed_resource_x(
         }
         return Ok(UNSUPPORTED);
     }
+
+    // V36.8: retain a real native one-sample texture, with independent host
+    // layout. The optimized clear is validated metadata, not a GPU clear.
+    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&read32(&raw,0)==3&&read32(&raw,36)==1&&matches!(read32(&raw,32),19|20|65|87)&&clear!=0 {
+        let mut cv=[0u8;20];m.read_bytes(clear,&mut cv).map_err(ExitReason::MemoryFault)?;
+        let Some((size,depth))=phoenix_v368_placed_shape(&raw,&cv,a.r9)else{
+            eprintln!("[PHOENIX-V36.8-PLACED-REJECT] desc={raw:02x?} clear={cv:02x?} layout={:#x}",a.r9);return Ok(UNSUPPORTED);};
+        if a.rdx%65536!=0||overlaps(a.rdx,size)||(!m.cxxviii_is_physical_span(a.rdx,size)&&m.clxxvii_sparse_backing(a.rdx,size).is_none()){return Ok(INVALID);}
+        let Some(dev)=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device&&d.references<u32::MAX)else{return Ok(INVALID);};
+        let dev=dev.handle;let vt=o.2.clone();if vt.len()<12{return Err(FAULT);}
+        let format=read32(&raw,32);let height=read32(&raw,24);
+        let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,depth,clear:cv};
+        let mut g=state.graphics.lock().unwrap();
+        let h=match g.create_phoenix_v16_msaa(dev,desc){Ok(h)=>h,Err(e)=>{eprintln!("[PHOENIX-V36.8-PLACED-REJECT] native={e:?}");return Ok(UNSUPPORTED);}};
+        raw[4..8].fill(0);raw[52..56].fill(0);
+        match allocate(m,&mut o,Kind::Resource,h,Some(a.rcx),&vt){
+            Ok(Some(ptr))=>{
+                let obj=o.0.get_mut(&ptr).ok_or(FAULT)?;obj.cxxviii_placed_desc=Some(raw);
+                obj.resource=Some(ResourceInfo{bytes:size as usize,upload:None,dimension:ResourceDimension::Texture2D,width,height,mip_levels:1,format,initial_state:0xc0,flags,device_ptr:a.rcx,maps:0});
+                if let Err(e)=m.write_u64(out,ptr){g.destroy_resource(h).map_err(|_|FAULT)?;o.0.remove(&ptr);o.0.get_mut(&a.rcx).ok_or(FAULT)?.references-=1;m.release_heap_allocation(PROCESS_HEAP,ptr);return Err(ExitReason::MemoryFault(e));}
+                eprintln!("[PHOENIX-V36.8-PLACED] object={ptr:#x} dxgi={format} bytes={size} samples=1 native=true; optimized clear retained as metadata");return Ok(0);
+            }
+            other=>{g.destroy_resource(h).map_err(|_|FAULT)?;return match other{Err(e)=>Err(e),_=>Ok(OUT_OF_MEMORY)};}
+        }
+    }
+
     let rejection = if clear != 0 {
         Some("clear-value")
     } else if a.r9 as u32 != u32::MAX {
@@ -1822,6 +2172,9 @@ fn new_resource(
     let format = read32(&raw, 32);
     let layout = read32(&raw, 44);
     let flags = read32(&raw, 48);
+    let v366_rt=std::env::var_os("XENORA_PHOENIX_V36_6_FORMATS").is_some_and(|v|v=="1") &&
+        heap_type==1 && read32(&raw,0)==3 && actual_mips==1 && flags&1!=0 && format!=28 &&
+        crate::graphics_pipeline::phoenix_v36_6_color_bpp(format).is_some();
 
     // PHOENIX_GRAPHICS_BATCH_V4: shared layout decision for resource creation.
     let experimental_r8 =
@@ -1901,7 +2254,7 @@ fn new_resource(
         3 if heap_type == 1
             && (1..=4096).contains(&width)
             && (1..=4096).contains(&height)
-            && matches!(format, 28 | 29 | 42 | 71 | 87 | 91 | 40 | 45)
+            && (matches!(format, 28 | 29 | 42 | 71 | 87 | 91 | 40 | 45) || v366_rt)
             && layout == 0
             && flags & !7 == 0
             && matches!(
@@ -1924,8 +2277,8 @@ fn new_resource(
             } else {
                 (
                     ResourceDimension::Texture2D,
-                    width * u64::from(height) * 4,
-                    matches!(format, 28 | 29 | 87 | 91),
+                    width * u64::from(height) * if v366_rt{crate::graphics_pipeline::phoenix_v36_6_color_bpp(format).unwrap() as u64}else{4},
+                    !v366_rt && matches!(format, 28 | 29 | 87 | 91),
                     None,
                 )
             }
@@ -2015,6 +2368,12 @@ fn new_resource(
             return Ok(UNSUPPORTED);
         }
     };
+    if v366_rt {
+        if standard_swizzle.is_some() || g.phoenix_v36_6_set_attachment_format(h,format).is_err(){
+            g.destroy_resource(h).map_err(|_|FAULT)?;return Ok(UNSUPPORTED);
+        }
+        eprintln!("[PHOENIX-V36.6-RESOURCE] dxgi={format} extent={width}x{height} bytes={bytes}");
+    }
     match allocate(m, &mut o, Kind::Resource, h, Some(a.rcx), vt) {
         Ok(Some(ptr)) => {
             o.0.get_mut(&ptr).unwrap().resource = Some(ResourceInfo {
@@ -3856,6 +4215,20 @@ fn rtv_method(
                     } else {
                         srv_dimension_from_d3d12(dimension).ok_or("unsupported SRV dimension")?
                     };
+                    // V36.9: the native A8 resource owns an R8 storage texture.
+                    // A typed view preserves A8 semantics; no RGBA8 alias or
+                    // fabricated pixels are installed by descriptor creation.
+                    if std::env::var_os("XENORA_PHOENIX_V36_9_A8").is_some_and(|v|v=="1")&&matches!(format,65|87)&&a.rdx!=0 {
+                        fields.copy_from_slice(&parsed[..4]);
+                        if view_dimension!=SrvDimension::Texture2D||dimension!=4||mapping!=5768||fields!=[0,1,0,0]{return Err("unsupported A8 SRV shape");}
+                        let res=o.0.get(&a.rdx).ok_or("unknown A8 resource")?;
+                        let info=res.resource.as_ref().ok_or("missing A8 resource metadata")?;
+                        let raw=res.cxxviii_placed_desc.as_ref().ok_or("missing A8 placed descriptor")?;
+                        if info.device_ptr!=a.rcx||info.dimension!=ResourceDimension::Texture2D||info.format!=format||info.mip_levels!=1||read32(raw,36)!=1||read16(raw,28)!=1||info.flags&8!=0{return Err("incompatible A8 resource");}
+                        state.graphics.lock().unwrap().phoenix_v370_create_color_srv(res.handle,format,CpuDescriptorHandle(a.r9)).map_err(|_|"A8 SRV destination or native resource rejected")?;
+                        eprintln!("[PHOENIX-V37.0-COLOR-SRV] resource={:#x} dest={:#x} format={format} mip=0 levels=1",a.rdx,a.r9);
+                        return Ok(());
+                    }
                     if a.rdx!=0 && view_dimension==SrvDimension::Texture2DMs {
                         // The MSAA view union has one unused word, not a mip range.
                         // The view is an explicit descriptor on a retained native
@@ -4436,6 +4809,13 @@ fn rtv_method(
             {
                 return Err(FAULT);
             }
+            if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&matches!(info.format,65|87)&&res.cxxviii_placed_desc.as_ref().is_some_and(|r|read32(r,36)==1) {
+                if a.r8!=0 {let mut v=[0u8;12];m.read_bytes(a.r8,&mut v).map_err(ExitReason::MemoryFault)?;
+                    if read32(&v,0)!=info.format||read32(&v,4)!=4||v[8..].iter().any(|&b|b!=0){return Err(FAULT);}}
+                let h=res.handle;let dev=o.0.get(&a.rcx).filter(|x|x.kind==Kind::Device).ok_or(FAULT)?.handle;
+                state.graphics.lock().unwrap().phoenix_v368_validate_single_attachment(dev,h,false,info.format).map_err(|_|FAULT)?;
+                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i]=Some((a.rdx,h));return Ok(0);
+            }
             // V18: MSAA views retain the existing native placement identity.
             if let Some(raw)=res.cxxviii_placed_desc.as_ref().filter(|r|read32(*r,36)>1) {
                 let depth=false;let format=if depth{20}else{28};let dimension=if depth{5}else{6};
@@ -4503,6 +4883,13 @@ fn rtv_method(
             {
                 return Err(FAULT);
             }
+            if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&matches!(info.format,19|20)&&res.cxxviii_placed_desc.as_ref().is_some_and(|r|read32(r,36)==1) {
+                if a.r8!=0 {let mut v=[0u8;16];m.read_bytes(a.r8,&mut v).map_err(ExitReason::MemoryFault)?;
+                    if read32(&v,0)!=20||read32(&v,4)!=3||v[8..].iter().any(|&b|b!=0){return Err(FAULT);}}
+                let h=res.handle;let dev=o.0.get(&a.rcx).filter(|x|x.kind==Kind::Device).ok_or(FAULT)?.handle;
+                state.graphics.lock().unwrap().phoenix_v368_validate_single_attachment(dev,h,true,20).map_err(|_|FAULT)?;
+                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i]=Some((a.rdx,h));return Ok(0);
+            }
             // V18: MSAA views retain the existing native placement identity.
             if let Some(raw)=res.cxxviii_placed_desc.as_ref().filter(|r|read32(*r,36)>1) {
                 let depth=true;let format=if depth{20}else{28};let dimension=if depth{5}else{6};
@@ -4568,7 +4955,7 @@ fn rtv_method(
             if res.handle != handle || info.device_ptr != device {
                 return Err(FAULT);
             }
-            if res.cxxviii_placed_desc.as_ref().is_some_and(|r|read32(r,36)>1){
+            if res.cxxviii_placed_desc.as_ref().is_some_and(|r|read32(r,36)>1 || (std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&matches!(info.format,19|20)&&read32(r,36)==1)){
                 let list=o.0.get(&a.rcx).filter(|x|x.kind==Kind::List).ok_or(FAULT)?;
                 let stencil=a.get(4,m).map_err(ExitReason::MemoryFault)? as u8;
                 state.graphics.lock().unwrap().phoenix_v18_cmd_clear_depth(list.handle,handle,clear_flags,depth,stencil).map_err(|_|FAULT)?;
@@ -4602,6 +4989,28 @@ fn rtv_method(
             let mut raw = [0u8; 16];
             m.read_bytes(a.r8, &mut raw)
                 .map_err(ExitReason::MemoryFault)?;
+            if std::env::var_os("XENORA_PHOENIX_V36_9_A8").is_some_and(|v|v=="1")&&info.format==65&&res.cxxviii_placed_desc.as_ref().is_some_and(|r|read32(r,36)==1){
+                if heap.rtv.as_ref().is_none_or(|r|r.heap_type!=2)||info.flags&1==0{return Err(FAULT);}
+                let color:[f32;4]=std::array::from_fn(|i|f32::from_bits(read32(&raw,i*4)));
+                if color.iter().any(|f|!f.is_finite()){return Err(FAULT);}
+                let alpha=(color[3].clamp(0.,1.)*255.).round() as u8;
+                state.graphics.lock().unwrap().phoenix_v369_record_alpha_clear(list.handle,handle,alpha).map_err(|e|{eprintln!("[PHOENIX-V36.9-A8-CLEAR-REJECT] {e:?}");FAULT})?;
+                return Ok(0);
+            }
+            if std::env::var_os("XENORA_PHOENIX_V36_9_A8").is_some_and(|v|v=="1")&&info.format==87&&res.cxxviii_placed_desc.as_ref().is_some_and(|r|read32(r,36)==1){
+                if heap.rtv.as_ref().is_none_or(|r|r.heap_type!=2)||info.flags&1==0{return Err(FAULT);}
+                let color:[f32;4]=std::array::from_fn(|i|f32::from_bits(read32(&raw,i*4)));
+                if color.iter().any(|f|!f.is_finite()){return Err(FAULT);}
+                let rgba=color.map(|v|(v.clamp(0.,1.)*255.).round()as u8);
+                state.graphics.lock().unwrap().phoenix_v370_record_bgra_clear(list.handle,handle,rgba).map_err(|e|{eprintln!("[PHOENIX-V37.0-BGRA-CLEAR-REJECT] {e:?}");FAULT})?;
+                return Ok(0);
+            }
+            if info.format!=28 && info.flags&1!=0 && std::env::var_os("XENORA_PHOENIX_V36_6_FORMATS").is_some_and(|v|v=="1") && crate::graphics_pipeline::phoenix_v36_6_color_bpp(info.format).is_some(){
+                let color=std::array::from_fn(|i|f32::from_bits(read32(&raw,i*4)));
+                state.graphics.lock().unwrap().phoenix_v36_6_record_color_clear(list.handle,handle,color)
+                    .map_err(|e|{eprintln!("[PHOENIX-V36.6-CLEAR-REJECT] {e:?}");FAULT})?;
+                return Ok(0);
+            }
             let mut color = [0u8; 4];
             for (i, x) in color.iter_mut().enumerate() {
                 let f = f32::from_bits(read32(&raw, i * 4));
@@ -5426,6 +5835,7 @@ fn dxil_method(
                 return Err(FAULT);
             }
             let mut target_handle = None;
+            let mut depth_handle = None;
             if num_rtv == 1 {
                 if a.r8 == 0 {
                     return Err(FAULT);
@@ -5466,6 +5876,7 @@ fn dxil_method(
                     if res.handle != handle || info.device_ptr != device {
                         return Err(FAULT);
                     }
+                    depth_handle=Some(handle);
                 }
             }
             let mut g = state.graphics.lock().unwrap();
@@ -5478,8 +5889,9 @@ fn dxil_method(
                 )
                 .map_err(|_| FAULT)?;
             } else {
-                g.cmd_set_render_targets(list_handle, target_handle, [0, 0, 0, 255])
-                    .map_err(|_| FAULT)?;
+                if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1"){
+                    g.phoenix_v368_set_targets(list_handle,target_handle,depth_handle).map_err(|e|{eprintln!("[PHOENIX-V36.8-OM-REJECT] {e:?}");FAULT})?;
+                }else{g.cmd_set_render_targets(list_handle, target_handle, [0, 0, 0, 255]).map_err(|_| FAULT)?;}
             }
             Ok(0)
         }
@@ -6248,6 +6660,42 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
     }
     Some((size.checked_add(a-1)? & !(a-1),a))
 }
+// PHOENIX-V36.7: only the observed ordinary single-sample A8 RT
+// extension shape. The final word's meaning is not established. This
+// admits allocation metadata, not a resource or a native texture.
+fn phoenix_v367_a8_allocation(desc:&[u8;72], enabled:bool)->Option<(u64,u64)> {
+    let raw:&[u8;56]=desc[..56].try_into().ok()?;
+    if !enabled || read32(raw,0)!=3 || !matches!(read32(raw,32),65|87) || read32(raw,36)!=1
+        || read32(raw,40)!=0 || read32(raw,44)!=0 || read32(raw,48)!=0x00300001
+        || read16(raw,28)!=1 || read16(raw,30)!=1 || read64(raw,8)!=0
+        || desc[56..64].iter().any(|&b|b!=0) || read32(desc,64)!=1 {
+        return None;
+    }
+    phoenix_v11_shape(raw)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v36_7_observed_a8_allocation() {
+    let mut d=[0u8;72];
+    for (o,v) in [(0,3u32),(16,3840),(24,2160),(28,0x10001),(32,65),(36,1),(48,0x00300001),(64,1)] {
+        d[o..o+4].copy_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(phoenix_v367_a8_allocation(&d,true),Some((8323072,65536)));
+    assert_eq!(phoenix_v367_a8_allocation(&d,false),None);
+    // The shared sizing path must calculate the same result independently.
+    let raw:&[u8;56]=d[..56].try_into().unwrap();
+    assert_eq!(phoenix_v11_shape(raw),Some((8323072,65536)));
+    for (offset,value) in [(32,189u32),(32,190),(36,4),(48,1),(56,1),(60,1),(64,2),(24,0)] {
+        let mut bad=d;bad[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(phoenix_v367_a8_allocation(&bad,true),None);
+    }
+    // Use the dimensions, not a constant derived from the log.
+    d[16..20].copy_from_slice(&256u32.to_le_bytes());
+    d[24..28].copy_from_slice(&128u32.to_le_bytes());
+    assert_eq!(phoenix_v367_a8_allocation(&d,true),Some((65536,65536)));
+}
+
 fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut GuestMemory)->Result<u64,ExitReason>{
     let (device,out)={let o=objects.lock().map_err(|_|FAULT)?;
         match (o.0.get(&a.rcx),o.0.get(&a.rdx)) {
@@ -6284,7 +6732,13 @@ fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut Gu
                 eprintln!("[PHOENIX-V12-ALLOC2] ordinary MSAA opaque extension={:02x?}",&desc[64..68]);
             }
             phoenix_v11_shape(raw)
-        }else{None};
+        }else{
+            let admitted=phoenix_v367_a8_allocation(&desc,std::env::var_os("XENORA_PHOENIX_V36_7_ALLOC2").is_some_and(|v|v=="1"));
+            if let Some((size,align))=admitted {
+                eprintln!("[PHOENIX-V37.0-ALLOC2-RT] index={i} size={size} alignment={align} opaque extension=1; allocation metadata only");
+            }
+            admitted
+        };
         let Some((size,align))=shape else {
             let mut fail=[0u8;16];fail[..8].copy_from_slice(&u64::MAX.to_le_bytes());
             m.write_bytes(out,&fail).map_err(ExitReason::MemoryFault)?;
@@ -6708,6 +7162,17 @@ fn phoenix_v8_compute_pso(
         for l in crate::cci::structure_lines(&bytes) {eprintln!("[PHOENIX-V8-COMPUTE] {l}");}
         crate::cci::phoenix_v8_probe_native(&bytes,crate::cci::ShaderStage::Compute, true);
     }
+
+    // V37.3: classify real compute resource requirements before the existing
+    // E_NOTIMPL return. No compute handle is created until dispatch is wired.
+    if std::env::var_os("XENORA_PHOENIX_V37_3_RESOURCE_TRACE").is_some_and(|v|v=="1") {
+        match crate::cci::phoenix_v3_extract_numeric_programs(&bytes,crate::cci::ShaderStage::Compute){
+            Ok(programs)=>for p in programs{
+                eprintln!("[PHOENIX-V37.3-COMPUTE-PLAN] stage={} wave32={} plan={:?}",p.record.slot,p.record.wave32,p.record.phoenix_v373_resource_plan());
+            },
+            Err(e)=>eprintln!("[PHOENIX-V37.3-COMPUTE-PLAN] extraction rejected: {e}"),
+        }
+    }
     // Correct failure contract until compute ABI, kernel resources and
     // command-list Dispatch are implemented together. No phantom handles.
     Ok(NOTIMPL)
@@ -6846,9 +7311,22 @@ fn slot86_create_pipeline_state(
                 }
                 match crate::cci::phoenix_v3_extract_numeric_programs(blob,*expected) {
                     Ok(mut programs) if programs.len()==1=>{
-                        let program=programs.pop().unwrap();
-                        if program.record.wave32&&program.record.roots.iter().all(|r|r.kind==1)&&program.record.used.iter().all(|u|u.root_kind==1){
+                        let mut program=programs.pop().unwrap();
+                        // Admit the numeric container for pair-wise V36 validation only.
+                        // A handle is not allocated until actual native PSO preparation succeeds.
+                        if !program.record.wave32 && std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v|v=="1") &&
+                            matches!(program.record.slot,"VS"|"PS") {
                             numeric.push(program);continue;
+                        }
+                        if program.record.roots.iter().all(|r|r.kind==1)&&program.record.used.iter().all(|u|u.root_kind==1){
+                            match xenora_shader::phoenix_v33b_graphics_code(&program.code,program.record.wave32) {
+                                Ok(code)=>{
+                                    let len=code.len();program.code.truncate(len);
+                                    if trace{eprintln!("[PHOENIX-V33B-PSO] stage={} wave32={} admitted bounded graphics code bytes={len}; pipeline not yet compiled",expected.name(),program.record.wave32);}
+                                    numeric.push(program);continue;
+                                }
+                                Err(reason)=>{if trace{eprintln!("[PHOENIX-V33B-PSO-REJECT] stage={} {reason}",expected.name());}}
+                            }
                         }
                         if trace {eprintln!("[PHOENIX-V18-PSO] stage={} decoded but native root/Wave64 ABI not yet executable",expected.name());}
                     }
@@ -6927,6 +7405,7 @@ fn slot86_create_pipeline_state(
         }
     }
     let mut root_has_srv_sampler = false;
+    let mut v36_root_signature=None;
     match parsed.root_signature() {
         None | Some(0) => {}
         Some(pointer) => {
@@ -6948,6 +7427,7 @@ fn slot86_create_pipeline_state(
                 }
                 return Ok(INVALID);
             };
+            v36_root_signature=Some(root_handle);
             root_has_srv_sampler = state
                 .graphics
                 .lock()
@@ -6955,7 +7435,8 @@ fn slot86_create_pipeline_state(
                 .root_signature_has_srv_and_sampler(root_handle);
         }
     }
-    let texture_bindings = if root_has_srv_sampler && user_sgprs.unwrap_or(0) == 0 {
+    let v36_pair=numeric.len()==2 && numeric.iter().all(|p|!p.record.wave32);
+    let texture_bindings = if !v36_pair && root_has_srv_sampler && user_sgprs.unwrap_or(0) == 0 {
         vec![xenora_shader::TextureBinding {
             resource: 0,
             sampler: 8,
@@ -6965,16 +7446,22 @@ fn slot86_create_pipeline_state(
     } else {
         Vec::new()
     };
-    let spec = match crate::graphics_pipeline::PipelineSpec::derive_with_textures(
+    let spec = match crate::graphics_pipeline::PipelineSpec::derive_with_textures_v366(
         &parsed,
         crate::cci::ShaderStage::Vertex,
         user_sgprs.unwrap_or(0),
         &elements,
         texture_bindings,
+        v36_pair && std::env::var_os("XENORA_PHOENIX_V36_6_FORMATS").is_some_and(|v|v=="1"),
     ) {
         Ok(spec) => spec,
         Err(error) => {
-            if trace {
+            if trace || std::env::var_os("XENORA_PHOENIX_V36_6_FORMATS").is_some_and(|v|v=="1") {
+                eprintln!("[PHOENIX-V36.7-PSO-ROUTE] v36_pair={v36_pair}");
+                eprintln!("[PHOENIX-V36.6-PSO-CENSUS] rt={:?} depth={:?} samples={:?} blend={:?} rasterizer={:?}",parsed.render_target_formats(),parsed.depth_stencil_format(),parsed.sample_desc(),parsed.blend(),parsed.rasterizer());
+                for kind in [crate::pipeline_stream::SubobjectKind::DepthStencil,crate::pipeline_stream::SubobjectKind::DepthStencil1] {
+                    if let Some(raw)=parsed.get(kind){eprintln!("[PHOENIX-V36.6-DEPTH-STATE] {kind:?} bytes={raw:02x?}");}
+                }
                 eprintln!("[SLOT86] pipeline state rejected: {error}");
             }
             return Ok(UNSUPPORTED);
@@ -6993,7 +7480,13 @@ fn slot86_create_pipeline_state(
     let dev_handle = d.handle;
     let pipeline_handle = {
         let mut g = state.graphics.lock().map_err(|_| FAULT)?;
-        let native_result=if numeric.len()==2&&numeric.iter().any(|p|!p.record.roots.is_empty()){
+        let native_result=if numeric.len()==2&&numeric.iter().any(|p|!p.record.wave32){
+            if !std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v|v=="1") || numeric.iter().any(|p|p.record.wave32) {
+                Err(GraphicsError::Unsupported("V36 Wave64 graphics not enabled or mixed stage widths"))
+            }else if let Some(root)=v36_root_signature {
+                g.phoenix_v36_create_graphics_pipeline(dev_handle,vertex_code,pixel_code,&numeric[0].record,&numeric[1].record,root,&spec,crate::graphics_pipeline::phoenix_v368_depth_state(&parsed).unwrap_or([8,0]),crate::graphics_pipeline::phoenix_v371_stencil_state(&parsed).unwrap_or([0;7]))
+            }else{Err(GraphicsError::Unsupported("V36 direct root signature missing"))}
+        }else if numeric.len()==2&&numeric.iter().any(|p|!p.record.roots.is_empty()){
             g.phoenix_v27_create_direct_pipeline(dev_handle,vertex_code,pixel_code,&numeric[0].record,&numeric[1].record,&spec.abi)
         }else{g.create_rdna2_pipeline_from_native(dev_handle,vertex_code,pixel_code,&spec.abi)};
         match native_result {
@@ -7008,6 +7501,7 @@ fn slot86_create_pipeline_state(
                         _ => "pipeline creation",
                     };
                     eprintln!("[SLOT86] {phase} rejected: {error}");
+                    eprintln!("[PHOENIX-V37.1-PSO-REJECT] native={error:?} vs_bytes={} ps_bytes={}",vertex_code.len(),pixel_code.len());
                 }
                 return Ok(UNSUPPORTED);
             }
@@ -7497,6 +7991,7 @@ pub(super) fn register_objects(
         "ListReset",
         "ListResetX",
         "QueueExecute",
+        "QueueExecuteX",
         "QueueSignal",
         "QueueWait",
         "FenceCompleted",
@@ -7874,6 +8369,15 @@ pub(super) fn register_objects(
 
                     Err(FAULT)
                 },
+                "QueueExecuteX" => {
+                    let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
+                    eprintln!("[PHOENIX-V36.1-EXECUTEX] queue={:#x} count={} lists={:#x} token={:#x} flags={:#x}",
+                        args.rcx, args.rdx as u32, args.r8, args.r9, flags);
+                    let enabled = std::env::var_os("XENORA_PHOENIX_V36_3_EXECUTE_FLAGS").is_some_and(|v|v=="1");
+                    let result = phoenix_v36_3_execute_x(&state, &objects, args, memory, flags, enabled);
+                    eprintln!("[PHOENIX-V36.1-EXECUTEX] result={result:?}");
+                    result
+                }
                 _ => command_method(name, &state, &objects, args, memory),
             },
         );
@@ -7987,6 +8491,67 @@ pub(super) fn register_objects(
     queue[15] = trampoline(registry, "QueueWait");
     queue[18] = trampoline(registry, "QueueGetTimestampFrequency");
     queue[19] = trampoline(registry, "QueueGetClockCalibration");
+    if std::env::var_os("XENORA_PHOENIX_V36_1_QUEUE_X").is_some_and(|v|v=="1") {
+        phoenix_v36_1_queue_table(&mut queue, unsupported, trampoline(registry, "QueueExecuteX"));
+        eprintln!("[PHOENIX-V36.1-LAYOUT] extended queue slots=44 execute_x=35");
+        if std::env::var_os("XENORA_PHOENIX_V36_4_QUEUE_SYNC").is_some_and(|v|v=="1") {
+            phoenix_v36_4_queue_sync(&mut queue,unsupported);
+            eprintln!("[PHOENIX-V36.4-LAYOUT] newer queue signal=16 wait=17; timestamp=18/19");
+        }
+    }
+    if queue.len()==44 && std::env::var_os("XENORA_PHOENIX_V36_4_PRESENT_X").is_some_and(|v|v=="1") {
+        let st=Arc::clone(state);let obs=Arc::clone(&objects);
+        registry.register_with_status(PRIVATE,"PhoenixV364PresentX",ServiceStatus::Partial,move |a,_,m|{
+            eprintln!("[PHOENIX-V36.4-PRESENT-X] queue={:#x} planes={} desc={:#x} options={:#x}",a.rcx,a.rdx as u32,a.r8,a.r9);
+            let enabled=std::env::var_os("XENORA_PHOENIX_V36_5_PRESENT_OPTIONS").is_some_and(|v|v=="1");
+            let (token,ptr)=phoenix_v36_5_present_prefix(m,a.rdx,a.r8,a.r9,enabled)?;
+            let (qh,rh)={
+                let o=obs.lock().map_err(|_|FAULT)?;
+                let queue=o.0.get(&a.rcx).filter(|v|v.kind==Kind::Queue).ok_or_else(||{
+                    eprintln!("[PHOENIX-V36.5-PRESENT-REJECT] invalid queue {:#x}",a.rcx);FAULT})?;
+                let candidate=o.0.get(&ptr);
+                if let Some(v)=candidate {
+                    eprintln!("[PHOENIX-V36.5-PRESENT-RESOURCE] object={ptr:#x} handle={:?} parent={:?} backing={:?} info={:?}",v.handle,v.parent,v.clxvi_backing,v.resource.as_ref().map(|i|(i.width,i.height,i.format,i.flags,i.initial_state)));
+                }
+                let res=candidate.filter(|v|v.kind==Kind::Resource && v.clxvi_backing.is_some()
+                    && v.parent==queue.parent && v.resource.as_ref().is_some_and(|i|i.flags==0x00300005 && i.format==28)).ok_or_else(||{
+                        eprintln!("[PHOENIX-V36.5-PRESENT-REJECT] unsupported or unknown display object {ptr:#x}");FAULT})?;
+                (queue.handle,res.handle)
+            };
+            let mut g=st.graphics.lock().map_err(|_|FAULT)?;
+            // Poll only executable work. A blocked wait is still blocked;
+            // the existing present gate rejects in-flight ownership.
+            g.phoenix_v36_pump(m).map_err(|e|{eprintln!("[PHOENIX-V36.5-PRESENT-PUMP-REJECT] {e:?}");FAULT})?;
+            g.phoenix_v36_4_present_display(qh,rh)
+                .map_err(|e|{eprintln!("[PHOENIX-V36.4-PRESENT-REJECT] token={token:#x} {e:?}");FAULT})?;
+            Ok(0)
+        });
+        queue[32]=trampoline(registry,"PhoenixV364PresentX");
+    }
+    if queue.len()==44 && std::env::var_os("XENORA_PHOENIX_V36_5_QUEUE_METADATA").is_some_and(|v|v=="1") {
+        let obs=Arc::clone(&objects);
+        registry.register_with_status(PRIVATE,"PhoenixV365QueueMarker",ServiceStatus::Partial,move |a,_,_|{
+            let o=obs.lock().map_err(|_|FAULT)?;
+            if !o.0.get(&a.rcx).is_some_and(|v|v.kind==Kind::Queue){return Err(FAULT);}
+            // Profiling metadata only. Never complete or submit work here.
+            Ok(0)
+        });
+        let marker=trampoline(registry,"PhoenixV365QueueMarker");
+        for slot in [11usize,12,13] {if queue[slot]==unsupported{queue[slot]=marker;}}
+        if queue[28]==unsupported {queue[28]=trampoline(registry,"QueueGetDesc");}
+        eprintln!("[PHOENIX-V36.5-QUEUE-METADATA] profiling slots=11/12/13 newer GetDesc=28");
+    }
+    if std::env::var_os("XENORA_PHOENIX_V36_4_SLOT_TRACE").is_some_and(|v|v=="1") && queue.len()==44 {
+        for (slot,entry) in queue.iter_mut().enumerate() {
+            if *entry!=unsupported {continue;}
+            let name=format!("PhoenixV364QueueSlot{slot}");
+            registry.register_with_status(PRIVATE,&name,ServiceStatus::Partial,move |a,_,m|{
+                eprintln!("[PHOENIX-V36.4-UNKNOWN-SLOT] kind=Queue slot={slot} caller={:x?} this={:#x} args=[{:#x},{:#x},{:#x}]",m.read_u64(a.rsp).ok(),a.rcx,a.rdx,a.r8,a.r9);
+                Err(FAULT)
+            });
+            *entry=trampoline(registry,&name);
+        }
+    }
     let mut allocator = vec![unsupported; 10];
     allocator[..3].copy_from_slice(&base);
     allocator[6] = set_name;
@@ -8021,6 +8586,33 @@ pub(super) fn register_objects(
     list[43] = trampoline(registry, "ListSetIndexBuffer");
     list[46] = trampoline(registry, "ListDxilTarget");
     list[47] = trampoline(registry, "ListClearDsv");
+
+    if std::env::var_os("XENORA_PHOENIX_V36_8_RESOLVE").is_some_and(|v|v=="1") {
+        let st=Arc::clone(state);let obs=Arc::clone(&objects);
+        registry.register_with_status(PRIVATE,"PhoenixV368ResolveSubresource",ServiceStatus::Partial,move |a,_,m|{
+            if a.r8!=0||a.get(4,m).map_err(ExitReason::MemoryFault)?!=0||a.get(5,m).map_err(ExitReason::MemoryFault)? as u32!=28{return Err(FAULT);}
+            let o=obs.lock().map_err(|_|FAULT)?;
+            let l=o.0.get(&a.rcx).filter(|x|x.kind==Kind::List).ok_or(FAULT)?;
+            let dev=list_device(&o,a.rcx).ok_or(FAULT)?;
+            let d=o.0.get(&a.rdx).filter(|x|x.kind==Kind::Resource&&x.parent==Some(dev)).ok_or(FAULT)?;
+            let s=o.0.get(&a.r9).filter(|x|x.kind==Kind::Resource&&x.parent==Some(dev)).ok_or(FAULT)?;
+            st.graphics.lock().unwrap().phoenix_v368_record_resolve(l.handle,d.handle,s.handle).map_err(|e|{eprintln!("[PHOENIX-V36.8-RESOLVE-REJECT] {e:?}");FAULT})?;Ok(0)
+        });
+        list[19]=trampoline(registry,"PhoenixV368ResolveSubresource");
+    }
+
+
+    // Console and desktop slot 24: OMSetStencilRef(uint32).
+    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1") {
+        let st=Arc::clone(state);let obs=Arc::clone(&objects);
+        registry.register_with_status(PRIVATE,"PhoenixV371StencilRef",ServiceStatus::Partial,move |a,_,_|{
+            let o=obs.lock().map_err(|_|FAULT)?;
+            let l=o.0.get(&a.rcx).filter(|x|x.kind==Kind::List).ok_or(FAULT)?;
+            st.graphics.lock().unwrap().phoenix_v371_record_stencil_ref(l.handle,a.rdx as u32).map_err(|_|FAULT)?;Ok(0)
+        });
+        list[24]=trampoline(registry,"PhoenixV371StencilRef");
+    }
+
     let mut fence = vec![unsupported; 11];
     fence[..3].copy_from_slice(&base);
     fence[6] = set_name;
@@ -8062,6 +8654,17 @@ pub(super) fn register_objects(
     cxx_vt.resize(160, unsupported);
     cxx_vt[139] = trampoline(registry, "ListResetX");
     for (slot, name) in [
+        (69usize, "ListWrite32BottomX"), (70, "ListWrite64BottomX"),
+        (71, "ListWait32BitValueX"), (72, "ListWait64BitValueX"),
+        (88, "ListWrite32TopX"), (89, "ListWrite64TopX"),
+    ] {
+        let st = Arc::clone(state);
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(PRIVATE, name, ServiceStatus::Partial,
+            move |a, _, m| phoenix_v30_memory_method(name, &st, &obs, a, m));
+        cxx_vt[slot] = trampoline(registry, name);
+    }
+    for (slot, name) in [
         (131usize, "ListXFlushGpuCacheRange"),
         (132usize, "ListXFlushShaderCacheRange"),
     ] {
@@ -8078,6 +8681,35 @@ pub(super) fn register_objects(
             )
         });
         cxx_vt[slot] = trampoline(registry, name);
+    }
+    if std::env::var_os("XENORA_PHOENIX_V33B_NEW_LIST").is_some_and(|v|v=="1") {
+        phoenix_v33b_console_base(&list,&mut cxx_vt,unsupported);
+        for slot in [69usize,70,71,72,73,74,88,89,90,91] { cxx_vt[slot]=unsupported; }
+        for (slot,name) in [(71usize,"ListWrite32BottomX"),(72,"ListWrite64BottomX"),
+            (73,"ListWait32BitValueX"),(74,"ListWait64BitValueX"),(90,"ListWrite32TopX"),(91,"ListWrite64TopX")] {
+            cxx_vt[slot]=trampoline(registry,name);
+        }
+        if std::env::var_os("XENORA_PHOENIX_V36_1_QUEUE_X").is_some_and(|v|v=="1") {
+            let st = Arc::clone(state);
+            let obs = Arc::clone(&objects);
+            registry.register_with_status(PRIVATE, "ListBarrier146X", ServiceStatus::Partial, move |a, _, m| {
+                let enabled=std::env::var_os("XENORA_PHOENIX_V36_2_BARRIER146").is_some_and(|v|v=="1");
+                phoenix_v36_2_barrier146(&st,&obs,a,m,enabled)
+            });
+            cxx_vt[146] = trampoline(registry, "ListBarrier146X");
+        }
+        eprintln!("[PHOENIX-V33B-LAYOUT] newer console list: heaps=32 writes=71/72 waits=73/74 reset=139");
+    }
+    if std::env::var_os("XENORA_PHOENIX_V36_4_SLOT_TRACE").is_some_and(|v|v=="1") {
+        for (slot,entry) in cxx_vt.iter_mut().enumerate() {
+            if *entry!=unsupported {continue;}
+            let name=format!("PhoenixV364ListSlot{slot}");
+            registry.register_with_status(PRIVATE,&name,ServiceStatus::Partial,move |a,_,m|{
+                eprintln!("[PHOENIX-V36.4-UNKNOWN-SLOT] kind=List slot={slot} caller={:x?} this={:#x} args=[{:#x},{:#x},{:#x}]",m.read_u64(a.rsp).ok(),a.rcx,a.rdx,a.r8,a.r9);
+                Err(FAULT)
+            });
+            *entry=trampoline(registry,&name);
+        }
     }
     let cxx_state = Arc::clone(state);
     let cxx_objects = Arc::clone(&objects);
@@ -8207,6 +8839,11 @@ pub(super) fn register_objects(
                 if std::env::var_os("XENORA_SLOT86_TRACE").is_some()
                     && (n <= 8 || n.is_power_of_two()) {
                     eprintln!("[PHOENIX-V5-PSO-CACHE] slot={slot} calls={n} hr=0x80004001 out=null");
+                }
+                if std::env::var_os("XENORA_PHOENIX_V36_8_CACHE_TRACE").is_some_and(|v|v=="1") && (n<=16||n.is_power_of_two()) {
+                    let mut head=[0u8;64];if m.read_bytes(a.rdx,&mut head).is_ok(){
+                        eprintln!("[PHOENIX-V36.8-CACHE] slot={slot} bytes={head:02x?}; opaque cache not executed");
+                    }
                 }
                 // E_NOTIMPL: the guest may choose its normal creation path.
                 Ok(0x8000_4001)
@@ -12336,6 +12973,621 @@ mod phoenix_iv_tests {
         }
     }
 
+    #[test]
+    fn phoenix_v36_1_execute_x_multilist() {
+        let (objects, state, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x10200, &[0; 16]).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandQueue",
+                &mut m,
+                [d, 0x10200, 0x10020, 0x10108]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandAllocator",
+                &mut m,
+                [d, 0, 0x10040, 0x10110]
+            ),
+            0
+        );
+        let q = m.read_u64(0x10108).unwrap();
+        let alloc = m.read_u64(0x10110).unwrap();
+
+        // Texture2D starts in PRESENT/COMMON (0), not RENDER_TARGET (4).
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&3u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&4u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&4u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[32..36].copy_from_slice(&28u32.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[48..52].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 1).unwrap();
+        m.write_u32(0x1040c, 1).unwrap();
+        m.write_u32(0x10410, 1).unwrap();
+        m.write_u64(0x8028, 0).unwrap(); // D3D12_RESOURCE_STATE_COMMON/PRESENT
+        m.write_u64(0x8030, 0).unwrap();
+        m.write_u64(0x8038, 0x100e0).unwrap();
+        m.write_u64(0x8040, 0x10120).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [d, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let tex = m.read_u64(0x10120).unwrap();
+        m.write_bytes(0x10500, &[0; 16]).unwrap();
+        m.write_u32(0x10500, 2).unwrap();
+        m.write_u32(0x10504, 1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateRtvHeap",
+                &mut m,
+                [d, 0x10500, 0x100f0, 0x10128]
+            ),
+            0
+        );
+        let heap = m.read_u64(0x10128).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "RtvCpuStart", &mut m, [heap, 0x10130, 0, 0]),
+            0x10130
+        );
+        let rtv = m.read_u64(0x10130).unwrap();
+        assert_eq!(call(&r, PRIVATE, "CreateRtv", &mut m, [d, tex, 0, rtv]), 0);
+        for (i, f) in [0.25f32, 0.5, 0.75, 1.0].into_iter().enumerate() {
+            m.write_u32(0x10600 + i as u64 * 4, f.to_bits()).unwrap();
+        }
+
+        // Create two command lists: list1 transitions COMMON -> RENDER_TARGET + clears;
+        // list2 issues UAV barrier + transitions RENDER_TARGET -> PRESENT.
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0x100a0).unwrap();
+        m.write_u64(0x8038, 0x10140).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let l1 = m.read_u64(0x10140).unwrap();
+        m.write_u64(0x8038, 0x10148).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let l2 = m.read_u64(0x10148).unwrap();
+
+        let mut b1 = [0u8; 32];
+        b1[0..4].copy_from_slice(&0u32.to_le_bytes()); // TRANSITION
+        b1[8..16].copy_from_slice(&tex.to_le_bytes());
+        b1[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        b1[20..24].copy_from_slice(&0u32.to_le_bytes()); // COMMON
+        b1[24..28].copy_from_slice(&4u32.to_le_bytes()); // RENDER_TARGET
+        m.write_bytes(0x10700, &b1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "ListResourceBarrier",
+                &mut m,
+                [l1, 1, 0x10700, 0]
+            ),
+            0
+        );
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListClearRtv", &mut m, [l1, rtv, 0x10600, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+
+        let mut b2 = [0u8; 64];
+        b2[0..4].copy_from_slice(&2u32.to_le_bytes()); // UAV barrier (null = global)
+        b2[32..36].copy_from_slice(&0u32.to_le_bytes()); // TRANSITION
+        b2[40..48].copy_from_slice(&tex.to_le_bytes());
+        b2[52..56].copy_from_slice(&4u32.to_le_bytes()); // RENDER_TARGET
+        b2[56..60].copy_from_slice(&0u32.to_le_bytes()); // PRESENT
+        m.write_bytes(0x10740, &b2).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "ListResourceBarrier",
+                &mut m,
+                [l2, 2, 0x10740, 0]
+            ),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l2, 0, 0, 0]), 0);
+
+        m.write_u64(0x10800, l1).unwrap();
+        m.write_u64(0x10808, l2).unwrap();
+        m.write_u64(0x8028, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "QueueExecuteX", &mut m, [q, 2, 0x10800, 1]),
+            0
+        );
+        {
+            let qh = objects.lock().unwrap().0.get(&q).unwrap().handle;
+            let th = objects.lock().unwrap().0.get(&tex).unwrap().handle;
+            let g = state.graphics.lock().unwrap();
+            let stats = g.queue_completion_stats(qh).unwrap();
+            assert_eq!(stats.submitted, 2);
+            assert_eq!(stats.retired, 2);
+            assert_eq!(stats.gpu_completed, 2);
+            assert_eq!(g.resource_state(th).unwrap(), ResourceStates::PRESENT);
+        }
+        // Now verify QueueExecute fails when clearing tex while in PRESENT state.
+        assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListClearRtv", &mut m, [l1, rtv, 0x10600, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        m.write_u64(0x10800, l1).unwrap();
+        let binding = r.binding(PRIVATE, "QueueExecuteX").unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        let err = (binding.handler)(
+            &Win64Args {
+                rcx: q,
+                rdx: 1,
+                r8: 0x10800,
+                r9: 0,
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            &mut m,
+        );
+        assert!(err.is_err());
+        assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        for ptr in [l2, l1, heap, tex, alloc, q, d] {
+            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        }
+    }
+
+    #[test]
+    fn phoenix_v36_2_barrier_multilist() {
+        let (objects, state, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x10200, &[0; 16]).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandQueue",
+                &mut m,
+                [d, 0x10200, 0x10020, 0x10108]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandAllocator",
+                &mut m,
+                [d, 0, 0x10040, 0x10110]
+            ),
+            0
+        );
+        let q = m.read_u64(0x10108).unwrap();
+        let alloc = m.read_u64(0x10110).unwrap();
+
+        // Texture2D starts in PRESENT/COMMON (0), not RENDER_TARGET (4).
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&3u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&4u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&4u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[32..36].copy_from_slice(&28u32.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[48..52].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 1).unwrap();
+        m.write_u32(0x1040c, 1).unwrap();
+        m.write_u32(0x10410, 1).unwrap();
+        m.write_u64(0x8028, 0).unwrap(); // D3D12_RESOURCE_STATE_COMMON/PRESENT
+        m.write_u64(0x8030, 0).unwrap();
+        m.write_u64(0x8038, 0x100e0).unwrap();
+        m.write_u64(0x8040, 0x10120).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [d, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let tex = m.read_u64(0x10120).unwrap();
+        m.write_bytes(0x10500, &[0; 16]).unwrap();
+        m.write_u32(0x10500, 2).unwrap();
+        m.write_u32(0x10504, 1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateRtvHeap",
+                &mut m,
+                [d, 0x10500, 0x100f0, 0x10128]
+            ),
+            0
+        );
+        let heap = m.read_u64(0x10128).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "RtvCpuStart", &mut m, [heap, 0x10130, 0, 0]),
+            0x10130
+        );
+        let rtv = m.read_u64(0x10130).unwrap();
+        assert_eq!(call(&r, PRIVATE, "CreateRtv", &mut m, [d, tex, 0, rtv]), 0);
+        for (i, f) in [0.25f32, 0.5, 0.75, 1.0].into_iter().enumerate() {
+            m.write_u32(0x10600 + i as u64 * 4, f.to_bits()).unwrap();
+        }
+
+        // Create two command lists: list1 transitions COMMON -> RENDER_TARGET + clears;
+        // list2 issues UAV barrier + transitions RENDER_TARGET -> PRESENT.
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0x100a0).unwrap();
+        m.write_u64(0x8038, 0x10140).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let l1 = m.read_u64(0x10140).unwrap();
+        m.write_u64(0x8038, 0x10148).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let l2 = m.read_u64(0x10148).unwrap();
+
+        let mut b1 = [0u8; 32];
+        b1[0..4].copy_from_slice(&0u32.to_le_bytes()); // TRANSITION
+        b1[8..16].copy_from_slice(&tex.to_le_bytes());
+        b1[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        b1[20..24].copy_from_slice(&0u32.to_le_bytes()); // COMMON
+        b1[24..28].copy_from_slice(&4u32.to_le_bytes()); // RENDER_TARGET
+        m.write_bytes(0x10700, &b1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "ListResourceBarrier",
+                &mut m,
+                [l1, 1, 0x10700, 0]
+            ),
+            0
+        );
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListClearRtv", &mut m, [l1, rtv, 0x10600, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+
+        let mut observed=[0u8;32];observed[0]=1;observed[4]=1;
+        observed[8..16].copy_from_slice(&0x10600u64.to_le_bytes());
+        m.write_bytes(0x10740,&observed).unwrap();
+        let args=Win64Args{rcx:l2,rdx:1,r8:0x10740,r9:0,rsp:0x8000};
+        assert!(phoenix_v36_2_barrier146(&state,&objects,&args,&m,false).is_err());
+        assert_eq!(phoenix_v36_2_barrier146(&state,&objects,&args,&m,true).unwrap(),0);
+        let mut b2=[0u8;32];
+        b2[8..16].copy_from_slice(&tex.to_le_bytes());
+        b2[20..24].copy_from_slice(&4u32.to_le_bytes());
+        m.write_bytes(0x10740,&b2).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "ListResourceBarrier",
+                &mut m,
+                [l2, 1, 0x10740, 0]
+            ),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l2, 0, 0, 0]), 0);
+
+        m.write_u64(0x10800, l1).unwrap();
+        m.write_u64(0x10808, l2).unwrap();
+        m.write_u64(0x8028, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "QueueExecuteX", &mut m, [q, 2, 0x10800, 1]),
+            0
+        );
+        {
+            let qh = objects.lock().unwrap().0.get(&q).unwrap().handle;
+            let th = objects.lock().unwrap().0.get(&tex).unwrap().handle;
+            let g = state.graphics.lock().unwrap();
+            let stats = g.queue_completion_stats(qh).unwrap();
+            assert_eq!(stats.submitted, 2);
+            assert_eq!(stats.retired, 2);
+            assert_eq!(stats.gpu_completed, 2);
+            assert_eq!(g.resource_state(th).unwrap(), ResourceStates::PRESENT);
+        }
+        // Now verify QueueExecute fails when clearing tex while in PRESENT state.
+        assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListClearRtv", &mut m, [l1, rtv, 0x10600, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        m.write_u64(0x10800, l1).unwrap();
+        let binding = r.binding(PRIVATE, "QueueExecuteX").unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        let err = (binding.handler)(
+            &Win64Args {
+                rcx: q,
+                rdx: 1,
+                r8: 0x10800,
+                r9: 0,
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            &mut m,
+        );
+        assert!(err.is_err());
+        assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        for ptr in [l2, l1, heap, tex, alloc, q, d] {
+            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        }
+    }
+
+    #[test]
+    fn phoenix_v36_3_execute_witness() {
+        let (objects, state, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x10200, &[0; 16]).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandQueue",
+                &mut m,
+                [d, 0x10200, 0x10020, 0x10108]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandAllocator",
+                &mut m,
+                [d, 0, 0x10040, 0x10110]
+            ),
+            0
+        );
+        let q = m.read_u64(0x10108).unwrap();
+        let alloc = m.read_u64(0x10110).unwrap();
+
+        // Texture2D starts in PRESENT/COMMON (0), not RENDER_TARGET (4).
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&3u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&4u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&4u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[32..36].copy_from_slice(&28u32.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[48..52].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 1).unwrap();
+        m.write_u32(0x1040c, 1).unwrap();
+        m.write_u32(0x10410, 1).unwrap();
+        m.write_u64(0x8028, 0).unwrap(); // D3D12_RESOURCE_STATE_COMMON/PRESENT
+        m.write_u64(0x8030, 0).unwrap();
+        m.write_u64(0x8038, 0x100e0).unwrap();
+        m.write_u64(0x8040, 0x10120).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [d, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let tex = m.read_u64(0x10120).unwrap();
+        m.write_bytes(0x10500, &[0; 16]).unwrap();
+        m.write_u32(0x10500, 2).unwrap();
+        m.write_u32(0x10504, 1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateRtvHeap",
+                &mut m,
+                [d, 0x10500, 0x100f0, 0x10128]
+            ),
+            0
+        );
+        let heap = m.read_u64(0x10128).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "RtvCpuStart", &mut m, [heap, 0x10130, 0, 0]),
+            0x10130
+        );
+        let rtv = m.read_u64(0x10130).unwrap();
+        assert_eq!(call(&r, PRIVATE, "CreateRtv", &mut m, [d, tex, 0, rtv]), 0);
+        for (i, f) in [0.25f32, 0.5, 0.75, 1.0].into_iter().enumerate() {
+            m.write_u32(0x10600 + i as u64 * 4, f.to_bits()).unwrap();
+        }
+
+        // Create two command lists: list1 transitions COMMON -> RENDER_TARGET + clears;
+        // list2 issues UAV barrier + transitions RENDER_TARGET -> PRESENT.
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0x100a0).unwrap();
+        m.write_u64(0x8038, 0x10140).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let l1 = m.read_u64(0x10140).unwrap();
+        m.write_u64(0x8038, 0x10148).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let l2 = m.read_u64(0x10148).unwrap();
+
+        let mut b1 = [0u8; 32];
+        b1[0..4].copy_from_slice(&0u32.to_le_bytes()); // TRANSITION
+        b1[8..16].copy_from_slice(&tex.to_le_bytes());
+        b1[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        b1[20..24].copy_from_slice(&0u32.to_le_bytes()); // COMMON
+        b1[24..28].copy_from_slice(&4u32.to_le_bytes()); // RENDER_TARGET
+        m.write_bytes(0x10700, &b1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "ListResourceBarrier",
+                &mut m,
+                [l1, 1, 0x10700, 0]
+            ),
+            0
+        );
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListClearRtv", &mut m, [l1, rtv, 0x10600, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+
+        let mut observed=[0u8;32];observed[0]=1;observed[4]=1;
+        observed[8..16].copy_from_slice(&0x10600u64.to_le_bytes());
+        m.write_bytes(0x10740,&observed).unwrap();
+        let args=Win64Args{rcx:l2,rdx:1,r8:0x10740,r9:0,rsp:0x8000};
+        assert!(phoenix_v36_2_barrier146(&state,&objects,&args,&m,false).is_err());
+        assert_eq!(phoenix_v36_2_barrier146(&state,&objects,&args,&m,true).unwrap(),0);
+        let mut b2=[0u8;32];
+        b2[8..16].copy_from_slice(&tex.to_le_bytes());
+        b2[20..24].copy_from_slice(&4u32.to_le_bytes());
+        m.write_bytes(0x10740,&b2).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "ListResourceBarrier",
+                &mut m,
+                [l2, 1, 0x10740, 0]
+            ),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l2, 0, 0, 0]), 0);
+
+        m.write_u64(0x10800, l1).unwrap();
+        m.write_u64(0x10808, l2).unwrap();
+        let first=Win64Args{rcx:q,rdx:1,r8:0x10800,r9:1,rsp:0x8000};
+        let second=Win64Args{rcx:q,rdx:1,r8:0x10808,r9:1,rsp:0x8000};
+        assert!(phoenix_v36_3_execute_x(&state,&objects,&first,&mut m,3,false).is_err());
+        assert!(phoenix_v36_3_execute_x(&state,&objects,&first,&mut m,7,true).is_err());
+        {
+            let qh=objects.lock().unwrap().0.get(&q).unwrap().handle;
+            assert_eq!(state.graphics.lock().unwrap().queue_completion_stats(qh).unwrap().submitted,0);
+        }
+        assert_eq!(phoenix_v36_3_execute_x(&state,&objects,&first,&mut m,3,true).unwrap(),0);
+        assert_eq!(phoenix_v36_3_execute_x(&state,&objects,&second,&mut m,3,true).unwrap(),0);
+        m.write_u64(0x8028,0).unwrap();
+        {
+            let qh = objects.lock().unwrap().0.get(&q).unwrap().handle;
+            let th = objects.lock().unwrap().0.get(&tex).unwrap().handle;
+            let g = state.graphics.lock().unwrap();
+            let stats = g.queue_completion_stats(qh).unwrap();
+            assert_eq!(stats.submitted, 2);
+            assert_eq!(stats.retired, 2);
+            assert_eq!(stats.gpu_completed, 2);
+            assert_eq!(g.resource_state(th).unwrap(), ResourceStates::PRESENT);
+        }
+        // Now verify QueueExecute fails when clearing tex while in PRESENT state.
+        assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListClearRtv", &mut m, [l1, rtv, 0x10600, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        m.write_u64(0x10800, l1).unwrap();
+        let binding = r.binding(PRIVATE, "QueueExecuteX").unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        let err = (binding.handler)(
+            &Win64Args {
+                rcx: q,
+                rdx: 1,
+                r8: 0x10800,
+                r9: 0,
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            &mut m,
+        );
+        assert!(err.is_err());
+        assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        for ptr in [l2, l1, heap, tex, alloc, q, d] {
+            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        }
+    }
+
     fn call_slot(
         registry: &ImportRegistry,
         memory: &mut GuestMemory,
@@ -14609,3 +15861,65 @@ mod phoenix_allocation_info_tests {
 // PHOENIX_FIRST_LIGHT_V28
 
 // PHOENIX_FIRST_LIGHT_V29
+
+// PHOENIX_FIRST_LIGHT_V33 cooperative service polling
+// PHOENIX_V35_ORDERED_WAIT: the flag is not a comparison override.
+fn phoenix_v35_wait_flags(is32:bool,op:u32,flags:u32,ordered:bool)->bool {
+    (1..=8).contains(&op) && (flags==0 || (!is32 && flags==1 && ordered))
+}
+// PHOENIX_V36_WAIT_FLAGS: the observed legitimate Wait64 call carries flags=1
+// with comparison GREATER_EQUAL. The flag bit is unverified console state
+// (evidence class U), so it is tolerated only where observed (Wait64, bit 0)
+// and the predicate itself is never relaxed. Unknown flags and unknown
+// comparisons still fail closed.
+fn phoenix_v36_wait_flags(is32:bool,op:u32,flags:u32)->bool {
+    (1..=8).contains(&op) && (flags==0 || (!is32 && flags==1))
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v36_wait_flag_contract() {
+    for op in 1..=8 {
+        assert!(phoenix_v36_wait_flags(false,op,0));
+        assert!(phoenix_v36_wait_flags(true,op,0));
+        // The observed Wait64 shape: flags=1 tolerated, predicate untouched.
+        assert!(phoenix_v36_wait_flags(false,op,1));
+        // Wait32 keeps the strict rule; other flag values fail closed.
+        assert!(!phoenix_v36_wait_flags(true,op,1));
+        assert!(!phoenix_v36_wait_flags(false,op,2));
+        assert!(!phoenix_v36_wait_flags(false,op,u32::MAX));
+    }
+    for op in [0,9,u32::MAX] {
+        assert!(!phoenix_v36_wait_flags(false,op,0));
+        assert!(!phoenix_v36_wait_flags(false,op,1));
+    }
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v35_wait_flag_contract() {
+    for op in 1..=8 {
+        assert!(phoenix_v35_wait_flags(false,op,0,false));
+        assert!(phoenix_v35_wait_flags(true,op,0,false));
+        assert!(phoenix_v35_wait_flags(false,op,1,true));
+        assert!(!phoenix_v35_wait_flags(false,op,1,false));
+        assert!(!phoenix_v35_wait_flags(true,op,1,true));
+        assert!(!phoenix_v35_wait_flags(false,op,2,true));
+        assert!(!phoenix_v35_wait_flags(false,op,u32::MAX,true));
+    }
+    for op in [0,9,u32::MAX] {
+        assert!(!phoenix_v35_wait_flags(false,op,0,true));
+        assert!(!phoenix_v35_wait_flags(false,op,1,true));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v37_0_bgra_allocation(){
+    let mut d=[0u8;72];
+    for (o,v) in [(0,3u32),(16,2048),(24,2048),(28,0x10001),(32,87),(36,1),(48,0x00300001),(64,1)]{d[o..o+4].copy_from_slice(&v.to_le_bytes());}
+    assert_eq!(phoenix_v367_a8_allocation(&d,true),Some((16777216,65536)));
+    assert!(phoenix_v367_a8_allocation(&d,false).is_none());
+    let mut raw=[0u8;64];raw[..56].copy_from_slice(&d[..56]);let mut cv=[0u8;20];cv[..4].copy_from_slice(&87u32.to_le_bytes());
+    assert_eq!(phoenix_v368_placed_shape(&raw,&cv,6),Some((16777216,false)));
+    cv[..4].copy_from_slice(&65u32.to_le_bytes());assert!(phoenix_v368_placed_shape(&raw,&cv,6).is_none());
+    d[64..68].copy_from_slice(&2u32.to_le_bytes());assert!(phoenix_v367_a8_allocation(&d,true).is_none());
+}

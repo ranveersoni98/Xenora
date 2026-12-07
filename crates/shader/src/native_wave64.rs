@@ -109,11 +109,87 @@ fn write_vgpr(out:&mut String,known:&mut [bool;256],r:u8,expr:&str){
     if known[usize::from(r)]{writeln!(out,"v{r}={expr};").unwrap();}else{writeln!(out,"uint v{r}={expr};").unwrap();known[usize::from(r)]=true;}
 }
 // PHOENIX_FIRST_LIGHT_V13: FP32 add/sub/mul in the bounded native ALU ABI.
+// PHOENIX_FIRST_LIGHT_V31: reuse the audited dword expression lowering.
+fn phoenix_v31_unary(op: crate::VectorUnary, src: &str) -> Result<String, &'static str> {
+    Ok(super::unary_expression(op, &format!("({src})")))
+}
+
+
+// PHOENIX_FIRST_LIGHT_V32
+pub(crate) fn phoenix_v32_helpers(out: &str) -> String {
+    let mut h=String::new();
+    if out.contains("xenora_f32_key(")||out.contains("xenora_f32_nan(")||out.contains("xenora_med3_f32("){h.push_str(super::MED3_F32_HELPERS);}
+    let half_arithmetic=["xenora_f16_add(","xenora_f16_mul(","xenora_f16_min(","xenora_f16_max(","xenora_f16_fma(","xenora_f16_med3("].iter().any(|s|out.contains(*s));
+    let half_fract=["xenora_f16_fract(","xenora_f16_frexp_"].iter().any(|s|out.contains(*s));
+    let integer_to_half=["xenora_u16_to_f16(","xenora_i16_to_f16("].iter().any(|s|out.contains(*s));
+    let ldexp=out.contains("xenora_f16_ldexp(");
+    if half_arithmetic||half_fract||integer_to_half||ldexp {h.push_str(super::F16_CLASSIFY_HELPERS);}
+    if half_arithmetic {h.push_str(super::F16_ARITHMETIC_HELPERS);}
+    if ldexp {h.push_str(super::F16_LDEXP_HELPERS);}
+    if out.contains("xenora_f16_med3("){h.push_str(super::F16_MED3_HELPERS);}
+    if integer_to_half {h.push_str(super::F16_INTEGER_HELPERS);}
+    if ["xenora_f16_to_f32(","xenora_f32_to_f16(","xenora_f16_to_u16(","xenora_f16_to_i16("].iter().any(|s|out.contains(*s)){h.push_str(super::F16_CONVERSION_HELPERS);}
+    if out.contains("xenora_f16_integral("){h.push_str(super::F16_ROUNDING_HELPERS);}
+    if half_fract {h.push_str(super::F16_FRACT_HELPERS);}
+    if out.contains("xenora_pkrtz_f16("){h.push_str(super::PKRTZ_HELPERS);}
+    if out.contains("xenora_f32_fract(")||out.contains("xenora_f32_frexp_"){h.push_str(super::F32_FRACT_HELPERS);}
+    if ["xenora_f32_to_i32(","xenora_f32_to_u32(","xenora_i4_to_f32("].iter().any(|s|out.contains(*s)){h.push_str(super::FLOAT_INT_HELPERS);}
+    h
+}
+
+// Floating compares use ordered binary32 keys with explicit NaN handling.
+// 64-bit pairs require a separate operand-span lowering and stay rejected.
+pub(crate) fn phoenix_v32_compare(op:xenora_decoder::VectorCompareOp,a:&str,b:&str)->Result<String,&'static str>{
+    use xenora_decoder::VectorCompareOp::*;
+    if matches!(op,CmpFF32|CmpLtF32|CmpEqF32|CmpLeF32|CmpGtF32|CmpLgF32|CmpGeF32|CmpOF32|CmpUF32|CmpNgeF32|CmpNlgF32|CmpNgtF32|CmpNleF32|CmpNeqF32|CmpNltF32|CmpTruF32){
+        let ordered=format!("(!xenora_f32_nan({a}) && !xenora_f32_nan({b}))");
+        let ka=format!("xenora_f32_key({a})");let kb=format!("xenora_f32_key({b})");
+        // Ordered comparisons use bit keys (signed zeros share a key), so
+        // subnormal comparisons are not affected by Metal's float mode.
+        let test=|rel:&str|format!("({ordered} && ({ka} {rel} {kb}))");
+        return Ok(match op{
+            CmpFF32=>"false".into(),CmpTruF32=>"true".into(),CmpOF32=>ordered.clone(),CmpUF32=>format!("!{ordered}"),
+            CmpLtF32=>test("<"),CmpEqF32=>test("=="),CmpLeF32=>test("<="),CmpGtF32=>test(">"),CmpLgF32=>test("!="),CmpGeF32=>test(">="),
+            CmpNgeF32=>format!("!{}",test(">=")),CmpNlgF32=>format!("!{}",test("!=")),CmpNgtF32=>format!("!{}",test(">")),CmpNleF32=>format!("!{}",test("<=")),CmpNeqF32=>format!("!{}",test("==")),CmpNltF32=>format!("!{}",test("<")),_=>unreachable!(),
+        });
+    }
+    let (a,b)=match op {
+        CmpLtI32|CmpEqI32|CmpLeI32|CmpGtI32|CmpNeI32|CmpGeI32 => (format!("as_type<int>({a})"),format!("as_type<int>({b})")),
+        CmpLtI16|CmpEqI16|CmpLeI16|CmpGtI16|CmpNeI16|CmpGeI16 => (format!("as_type<short>(ushort({a}))"),format!("as_type<short>(ushort({b}))")),
+        CmpLtU16|CmpEqU16|CmpLeU16|CmpGtU16|CmpNeU16|CmpGeU16 => (format!("ushort({a})"),format!("ushort({b})")),
+        CmpLtU32|CmpEqU32|CmpLeU32|CmpGtU32|CmpNeU32|CmpGeU32 => (a.to_owned(),b.to_owned()),
+        CmpFI32|CmpFU32=>return Ok("false".into()),
+        CmpTI32|CmpTU32=>return Ok("true".into()),
+        _=>return Err("V32 comparison requires a distinct width or floating ABI"),
+    };
+    let relation=match op {
+        CmpLtI32|CmpLtU32|CmpLtI16|CmpLtU16=>"<",
+        CmpEqI32|CmpEqU32|CmpEqI16|CmpEqU16=>"==",
+        CmpLeI32|CmpLeU32|CmpLeI16|CmpLeU16=>"<=",
+        CmpGtI32|CmpGtU32|CmpGtI16|CmpGtU16=>">",
+        CmpNeI32|CmpNeU32|CmpNeI16|CmpNeU16=>"!=",
+        CmpGeI32|CmpGeU32|CmpGeI16|CmpGeU16=>">=",
+        _=>return Err("V32 comparison relation"),
+    };
+    Ok(format!("({a} {relation} {b})"))
+}
+fn phoenix_v32_scalar_constant(src:xenora_decoder::ScalarSource,words:&[Option<u32>;108])->Result<u32,&'static str>{
+    match src {
+        xenora_decoder::ScalarSource::Immediate(v)=>Ok(v),
+        xenora_decoder::ScalarSource::Register(r)=>words.get(usize::from(r)).copied().flatten().ok_or("V32 scalar source is not a known uniform constant"),
+    }
+}
+fn phoenix_v32_scalar_write(dst:u8,value:u32,scalar:&mut [Option<String>;108],words:&mut [Option<u32>;108],pending:&[Option<String>;108])->Result<(),&'static str>{
+    let d=usize::from(dst);
+    if d>=106||pending[d].is_some(){return Err("V32 scalar destination special or pending");}
+    scalar[d]=Some(format!("0x{value:08x}u"));words[d]=Some(value);Ok(())
+}
+
 pub(crate) fn binary(op:VectorBinary,l:&str,r:&str)->Result<String,&'static str>{
     if let Some(symbol)=match op {VectorBinary::AddF32=>Some("+"),VectorBinary::SubF32=>Some("-"),VectorBinary::MulF32=>Some("*"),_=>None} {
         return Ok(format!("as_type<uint>(as_type<float>({l}) {symbol} as_type<float>({r}))"));
     }
-    if !matches!(op,VectorBinary::Add|VectorBinary::Sub|VectorBinary::Xnor|VectorBinary::MinSigned|VectorBinary::MinUnsigned|VectorBinary::MaxSigned|VectorBinary::MaxUnsigned|VectorBinary::MulUnsigned|VectorBinary::MulHiUnsigned|VectorBinary::MulHiSigned|VectorBinary::And|VectorBinary::Or|VectorBinary::Xor|VectorBinary::ShiftLeft|VectorBinary::ShiftRight|VectorBinary::ArithmeticShiftRight){return Err("native ALU binary outside integer subset");}
+    if !matches!(op,VectorBinary::Add|VectorBinary::Sub|VectorBinary::Xnor|VectorBinary::MinSigned|VectorBinary::MinUnsigned|VectorBinary::MaxSigned|VectorBinary::MaxUnsigned|VectorBinary::MulUnsigned|VectorBinary::MulHiUnsigned|VectorBinary::MulHiSigned|VectorBinary::And|VectorBinary::Or|VectorBinary::Xor|VectorBinary::ShiftLeft|VectorBinary::ShiftRight|VectorBinary::ArithmeticShiftRight|VectorBinary::Mul24Signed|VectorBinary::Mul24Unsigned|VectorBinary::MulHi24Signed|VectorBinary::MulHi24Unsigned|VectorBinary::MulLegacyF32|VectorBinary::MinF32|VectorBinary::MaxF32|VectorBinary::PackB32F16|VectorBinary::AddF16|VectorBinary::SubF16|VectorBinary::MulF16|VectorBinary::MinF16|VectorBinary::MaxF16|VectorBinary::CvtPkrtzF16F32|VectorBinary::LdexpF16){return Err("native ALU binary outside bounded subset");}
     Ok(super::vector_expression(op,l,r))
 }
 pub(crate) fn ternary(op:VectorTernary,a:&str,b:&str,c:&str)->Result<String,&'static str>{
@@ -124,7 +200,27 @@ pub(crate) fn ternary(op:VectorTernary,a:&str,b:&str,c:&str)->Result<String,&'st
         VectorTernary::LshlOrB32=>format!("(({a}<<({b}&31u))|{c})"),
         VectorTernary::AndOrB32=>format!("(({a}&{b})|{c})"),
         VectorTernary::Or3B32=>format!("({a}|{b}|{c})"),
-        _=>return Err("native ALU ternary outside integer subset"),
+        VectorTernary::BfeU32 => format!("(({a} >> ({b}&31u)) & ((1u<<({c}&31u))-1u))"),
+        VectorTernary::BfeI32 => {
+            let w=format!("({c}&31u)");
+            let extracted=format!("(as_type<uint>(as_type<int>({a}) >> ({b}&31u)) & ((1u<<{w})-1u))");
+            let sign=format!("(1u<<(({w}+31u)&31u))");
+            format!("({w}==0u ? 0u : (({extracted}^{sign})-{sign}))")
+        }
+        VectorTernary::BfiB32 => format!("(({a}&{b})|(~{a}&{c}))"),
+        VectorTernary::AlignBitB32 => format!("uint(((ulong({a})<<32u)|ulong({b}))>>({c}&31u))"),
+        VectorTernary::AlignByteB32 => format!("(({c}&31u)>=8u ? 0u : uint(((ulong({a})<<32u)|ulong({b}))>>(({c}&7u)*8u)))"),
+        VectorTernary::Min3I32 => format!("as_type<uint>(min(min(as_type<int>({a}),as_type<int>({b})),as_type<int>({c})))"),
+        VectorTernary::Min3U32 => format!("min(min({a},{b}),{c})"),
+        VectorTernary::Max3I32 => format!("as_type<uint>(max(max(as_type<int>({a}),as_type<int>({b})),as_type<int>({c})))"),
+        VectorTernary::Max3U32 => format!("max(max({a},{b}),{c})"),
+        VectorTernary::Med3I32 => format!("as_type<uint>(max(min(as_type<int>({a}),as_type<int>({b})),min(max(as_type<int>({a}),as_type<int>({b})),as_type<int>({c}))))"),
+        VectorTernary::Med3U32 => format!("max(min({a},{b}),min(max({a},{b}),{c}))"),
+        VectorTernary::FmaF16=>format!("xenora_f16_fma(({a})&0xffffu,({b})&0xffffu,({c})&0xffffu)"),
+        VectorTernary::Min3F16=>format!("xenora_f16_min(xenora_f16_min(({a})&0xffffu,({b})&0xffffu),({c})&0xffffu)"),
+        VectorTernary::Max3F16=>format!("xenora_f16_max(xenora_f16_max(({a})&0xffffu,({b})&0xffffu),({c})&0xffffu)"),
+        VectorTernary::Med3F16=>format!("xenora_f16_med3(({a})&0xffffu,({b})&0xffffu,({c})&0xffffu)"),
+        _=>return Err("native ALU ternary outside bounded subset"),
     })
 }
 /// Compiles decoded straight-line native RDNA2 integer ALU into executable MSL.
@@ -148,6 +244,7 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
     if abi.lane_vgpr==Some(abi.input_vgpr){return Err("input/lane alias");}
     let mut scalar:[Option<String>;108]=std::array::from_fn(|_|None);
     let mut pointer_words=[None;108];
+    let mut scc:Option<bool>=None;
     let mut pending:[Option<String>;108]=std::array::from_fn(|_|None);
     for &(r,v) in &abi.scalar_words{let slot=scalar.get_mut(usize::from(r)).ok_or("SGPR index")?;if slot.replace(format!("0x{v:08x}u")).is_some(){return Err("duplicate SGPR");}pointer_words[usize::from(r)]=Some(v);}
     let mut known=[false;256];let mut out=String::from("#include <metal_stdlib>\nusing namespace metal;\nkernel void phoenix_native_alu(device const uint* input [[buffer(0)]],device uint* output [[buffer(1)]],uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {\n");
@@ -160,7 +257,7 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
     let mut ds_pending:Option<(u8,String)>=None;
     // A whole 64-lane group is a caller obligation. All lanes execute all
     // barriers, including lanes whose EXEC bit was cleared by CMPX.
-    let wave_ops=instructions.iter().any(|i|matches!(i,Instruction::DataShareSwizzle{..}|Instruction::NativeReadLane{..}|Instruction::NativeCmpxEqU32{..}|Instruction::NativeCndmaskImmediate{..} ) || matches!(i,Instruction::VectorCompare{op,src0:VectorSource::Immediate(0),..} if op.assembly_name()=="v_cmp_eq_u32_e32"));
+    let wave_ops=instructions.iter().any(|i|matches!(i,Instruction::DataShareSwizzle{..}|Instruction::NativeReadLane{..}|Instruction::NativeCmpxEqU32{..}|Instruction::NativeCndmaskImmediate{..} ) || matches!(i,Instruction::VectorCompare{..}|Instruction::VectorAlu{op:xenora_decoder::VectorAluOp::CndmaskB32,..}));
     if wave_ops {
         let signature="uint lane [[thread_index_in_threadgroup]]) {";
         if !out.contains(signature){return Err("wave kernel signature");}
@@ -219,6 +316,59 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                 let lo=scalar[106].as_ref().ok_or("unbound VCC low")?;let hi=scalar[107].as_ref().ok_or("unbound VCC high")?;
                 (dst,format!("((((lane<32u?{lo}:{hi})>>(lane&31u))&1u)!=0u?{src1}u:{src0}u)"))
             }
+
+            Instruction::ScalarAlu{op,dst,src0,src1}=>{
+                let a=phoenix_v32_scalar_constant(src0,&pointer_words)?;let b=phoenix_v32_scalar_constant(src1,&pointer_words)?;
+                let carry=if op.reads_scc(){scc.ok_or("V32 SCC input is uninitialized")?}else{false};
+                let (v,flag)=op.evaluate(a,b,carry);
+                phoenix_v32_scalar_write(dst,v,&mut scalar,&mut pointer_words,&pending)?;
+                if let Some(v)=flag{scc=Some(v);}continue;
+            }
+            Instruction::ScalarUnary{op,dst,src}=>{
+                if op.writes_exec(){return Err("V32 scalar EXEC update requires structured Wave64 control");}
+                let a=phoenix_v32_scalar_constant(src,&pointer_words)?;
+                let (v,_,flag)=op.evaluate(a,0);
+                phoenix_v32_scalar_write(dst,v,&mut scalar,&mut pointer_words,&pending)?;
+                if let Some(v)=flag{scc=Some(v);}continue;
+            }
+            Instruction::ScalarCompare{op,src0,src1}=>{
+                if op.width()!=32{return Err("V32 scalar 64-bit pair comparison not admitted");}
+                let a=phoenix_v32_scalar_constant(src0,&pointer_words)?;let b=phoenix_v32_scalar_constant(src1,&pointer_words)?;
+                scc=Some(op.test_bits(u64::from(a),u64::from(b)));continue;
+            }
+            Instruction::VectorCompare{op,src0,src1}=>{
+                let a=source(src0,&known,&scalar)?;let b=source(VectorSource::Register(src1),&known,&scalar)?;
+                let predicate=phoenix_v32_compare(op,&a,&b)?;
+                let lo=format!("phoenix_v32_vcc_lo_{lane_read_id}");let hi=format!("phoenix_v32_vcc_hi_{lane_read_id}");lane_read_id+=1;
+                writeln!(out,"phoenix_v16_lanes[lane]=(phoenix_v16_exec && ({predicate}))?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); uint {lo}=0u; uint {hi}=0u; for(uint bit=0u;bit<32u;bit++) {{ {lo}|=phoenix_v16_lanes[bit]<<bit; {hi}|=phoenix_v16_lanes[bit+32u]<<bit; }} threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+                scalar[106]=Some(lo);scalar[107]=Some(hi);pointer_words[106]=None;pointer_words[107]=None;continue;
+            }
+            Instruction::VectorAlu{op:xenora_decoder::VectorAluOp::CndmaskB32,dst,src0,src1}=>{
+                let a=source(src0,&known,&scalar)?;let b=source(VectorSource::Register(src1),&known,&scalar)?;
+                let lo=scalar[106].as_ref().ok_or("V32 unbound VCC low")?;let hi=scalar[107].as_ref().ok_or("V32 unbound VCC high")?;
+                (dst,format!("((((lane<32u?{lo}:{hi})>>(lane&31u))&1u)!=0u?{b}:{a})"))
+            }
+            Instruction::VectorAluVop3{op,dst,src0,src1}=>{
+                let op=op.base();let a=source(VectorSource::Register(src0),&known,&scalar)?;let b=source(VectorSource::Register(src1),&known,&scalar)?;
+                if op.writes_vcc(){return Err("V32 VOP3 carry requires mask write");}
+                let VectorLowering::Binary(kind)=op.lowering() else{return Err("V32 VOP3 condition");};
+                let (a,b)=if op.swaps_sources(){(&b,&a)}else{(&a,&b)};(dst,binary(kind,a,b)?)
+            }
+            Instruction::VectorF16AluVop3{op,dst,src0,src1}=>{
+                let a=source(src0,&known,&scalar)?;let b=source(src1,&known,&scalar)?;
+                let op=op.base();let (a,b)=if op.swaps_sources(){(&b,&a)}else{(&a,&b)};
+                let VectorLowering::Binary(kind)=op.lowering() else{return Err("V32 half condition");};
+                if kind.is_accumulator(){let c=source(VectorSource::Register(dst),&known,&scalar)?;(dst,ternary(VectorTernary::FmaF16,a,b,&c)?)}else{(dst,binary(kind,a,b)?)}
+            }
+            Instruction::VectorLdexpF16Vop3{dst,src0,src1,..}=>{
+                let a=source(src0,&known,&scalar)?;let b=source(src1,&known,&scalar)?;(dst,binary(VectorBinary::LdexpF16,&a,&b)?)
+            }
+            Instruction::VectorF16TernaryVop3{op,dst,src0,src1,src2}=>{
+                use xenora_decoder::VectorF16TernaryVop3Op as T;
+                let a=source(src0,&known,&scalar)?;let b=source(src1,&known,&scalar)?;let c=source(src2,&known,&scalar)?;
+                let kind=match op{T::FmaF16=>VectorTernary::FmaF16,T::Min3F16=>VectorTernary::Min3F16,T::Max3F16=>VectorTernary::Max3F16,T::Med3F16=>VectorTernary::Med3F16};
+                (dst,ternary(kind,&a,&b,&c)?)
+            }
             Instruction::NativeNullMove=>continue,
             Instruction::NativeReadLane{dst,src,lane}=>{
                 if dst>105||lane>=64||pending[usize::from(dst)].is_some(){return Err("readlane operand or pending SGPR");}
@@ -251,12 +401,38 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                 let VectorLowering::Binary(b)=op.lowering() else{return Err("VOP3 condition");};
                 let a=source(VectorSource::Register(src0),&known,&scalar)?;let c=source(VectorSource::Register(src1),&known,&scalar)?;(dst,binary(b,&a,&c)?)
             }
+            Instruction::VectorUnary{op,dst,src} => {
+                let value=source(src,&known,&scalar)?;
+                (dst,phoenix_v31_unary(op.lowering(),&value)?)
+            }
+            Instruction::VectorUnaryVop3{op,dst,src} => {
+                let value=source(VectorSource::Register(src),&known,&scalar)?;
+                (dst,phoenix_v31_unary(op.base().lowering(),&value)?)
+            }
+            Instruction::VectorPackF16Vop3{dst,src0,src1,..} => {
+                let a=source(src0,&known,&scalar)?;
+                let b=source(src1,&known,&scalar)?;
+                (dst,binary(VectorBinary::PackB32F16,&a,&b)?)
+            }
+            Instruction::VectorSwap{dst,src,..} => {
+                let a=source(VectorSource::Register(dst),&known,&scalar)?;
+                let b=source(VectorSource::Register(src),&known,&scalar)?;
+                if dst!=src {
+                    let tmp=format!("phoenix_v31_swap_{lane_read_id}");lane_read_id+=1;
+                    if wave_masked {
+                        writeln!(out,"if(phoenix_v16_exec) {{ uint {tmp}={a}; v{dst}={b}; v{src}={tmp}; }}").unwrap();
+                    } else {
+                        writeln!(out,"uint {tmp}={a}; v{dst}={b}; v{src}={tmp};").unwrap();
+                    }
+                }
+                continue;
+            }
             Instruction::MoveB32{dst,src}=>(dst,source(src,&known,&scalar)?),
             Instruction::VectorAlu{op,dst,src0,src1}=>{
                 if op.writes_vcc(){return Err("VCC-writing arithmetic needs wave mask lowering");}
                 let VectorLowering::Binary(b)=op.lowering() else{return Err("conditional vector operation");};
                 let a=source(src0,&known,&scalar)?;let c=source(VectorSource::Register(src1),&known,&scalar)?;
-                let (l,r)=if op.swaps_sources(){(&c,&a)}else{(&a,&c)};(dst,binary(b,l,r)?)
+                let (l,r)=if op.swaps_sources(){(&c,&a)}else{(&a,&c)};if b.is_accumulator(){let old=source(VectorSource::Register(dst),&known,&scalar)?;(dst,ternary(VectorTernary::FmaF16,l,r,&old)?)}else{(dst,binary(b,l,r)?)}
             }
             Instruction::VectorIntegerTernaryVop3{op,dst,src0,src1,src2}=>{
                 let a=source(VectorSource::Register(src0),&known,&scalar)?;let b=source(VectorSource::Register(src1),&known,&scalar)?;let c=source(VectorSource::Register(src2),&known,&scalar)?;
@@ -274,7 +450,10 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
         }else{write_vgpr(&mut out,&mut known,dst,&expr);}
     }
     if !ended||!known[usize::from(abi.output_vgpr)]{return Err("missing end program or output register");}
-    writeln!(out,"output[gid]=v{};\n}}",abi.output_vgpr).unwrap();Ok(out)
+    writeln!(out,"output[gid]=v{};\n}}",abi.output_vgpr).unwrap();
+    let helpers=phoenix_v32_helpers(&out);
+    if !helpers.is_empty(){let at=out.find("kernel void phoenix_native_alu").ok_or("V32 kernel signature")?;out.insert_str(at,&helpers);}
+    Ok(out)
 }
 pub fn compile_alu_bytes(code:&[u8],abi:&AluAbi)->Result<String,&'static str>{
     if code.is_empty()||code.len()>16384{return Err("native ALU code size");}
@@ -433,3 +612,150 @@ fn phoenix_v29_swizzle_codegen(){
 }
 
 // PHOENIX_FIRST_LIGHT_V29
+
+// PHOENIX_FIRST_LIGHT_V31: decoded-instruction witnesses, not guest programs.
+pub fn phoenix_v31_witnesses(input: &[u32]) -> Result<Vec<(&'static str,String,Vec<u32>)>, &'static str> {
+    use xenora_decoder::{VectorUnaryOp as U, VectorIntegerTernaryVop3Op as T};
+    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:1,scalar_words:vec![]};
+    let unary: [(&str,U,fn(u32)->u32);15]=[
+        ("not",U::NotB32,|v|!v),
+        ("reverse",U::BfrevB32,|v|v.reverse_bits()),
+        ("ffbh-u",U::FfbhU32,|v|if v==0{u32::MAX}else{v.leading_zeros()}),
+        ("ffbl",U::FfblB32,|v|if v==0{u32::MAX}else{v.trailing_zeros()}),
+        ("ffbh-i",U::FfbhI32,|v|{let n=if v>>31==1{!v}else{v};if n==0{u32::MAX}else{n.leading_zeros()}}),
+        ("trunc",U::TruncF32,|v|{let f=f32::from_bits(v);if !f.is_finite(){v}else{f.trunc().to_bits()}}),
+        ("ceil",U::CeilF32,|v|{let f=f32::from_bits(v);if !f.is_finite(){v}else{f.ceil().to_bits()}}),
+        ("round-even",U::RndneF32,|v|{let f=f32::from_bits(v);if !f.is_finite(){v}else{f.round_ties_even().to_bits()}}),
+        ("floor",U::FloorF32,|v|{let f=f32::from_bits(v);if !f.is_finite(){v}else{f.floor().to_bits()}}),
+        ("i32-f32",U::CvtF32I32,|v|(v as i32 as f32).to_bits()),
+        ("u32-f32",U::CvtF32U32,|v|(v as f32).to_bits()),
+        ("byte0-f32",U::CvtF32Ubyte0,|v|((v&255) as f32).to_bits()),
+        ("byte1-f32",U::CvtF32Ubyte1,|v|(((v>>8)&255) as f32).to_bits()),
+        ("byte2-f32",U::CvtF32Ubyte2,|v|(((v>>16)&255) as f32).to_bits()),
+        ("byte3-f32",U::CvtF32Ubyte3,|v|((v>>24) as f32).to_bits()),
+    ];
+    let ternary: [(&str,T,u32,u32,fn(u32,u32,u32)->u32);11]=[
+        ("bfe-u",T::BfeU32,5,11,|v,b,c|(v>>(b&31))&((1u32<<(c&31))-1)),
+        ("bfe-i",T::BfeI32,5,11,|v,b,c|{let w=c&31;if w==0{0}else{let n=((v as i32>>(b&31)) as u32)&((1u32<<w)-1);((n<<(32-w)) as i32>>(32-w)) as u32}}),
+        ("bfi",T::BfiB32,0x12345678,0xaabbccdd,|v,b,c|(v&b)|(!v&c)),
+        ("align-bit",T::AlignBitB32,0x12345678,17,|v,b,c|(((u64::from(v)<<32)|u64::from(b))>>(c&31)) as u32),
+        ("align-byte",T::AlignByteB32,0x12345678,5,|v,b,c|(((u64::from(v)<<32)|u64::from(b)).checked_shr((c&31)*8).unwrap_or(0)) as u32),
+        ("min3-i",T::Min3I32,3,0xfffffff0,|v,b,c|(v as i32).min(b as i32).min(c as i32) as u32),
+        ("min3-u",T::Min3U32,3,0xfffffff0,|v,b,c|v.min(b).min(c)),
+        ("max3-i",T::Max3I32,3,0xfffffff0,|v,b,c|(v as i32).max(b as i32).max(c as i32) as u32),
+        ("max3-u",T::Max3U32,3,0xfffffff0,|v,b,c|v.max(b).max(c)),
+        ("med3-i",T::Med3I32,3,0xfffffff0,|v,b,c|{let mut a=[v as i32,b as i32,c as i32];a.sort_unstable();a[1] as u32}),
+        ("med3-u",T::Med3U32,3,0xfffffff0,|v,b,c|{let mut a=[v,b,c];a.sort_unstable();a[1]}),
+    ];
+    let mut cases=Vec::new();
+    for (name,op,reference) in unary {
+        let ins=Instruction::VectorUnary{op,dst:1,src:VectorSource::Register(0)};
+        cases.push((name,compile_alu(&[ins,Instruction::EndProgram],&abi)?,input.iter().map(|&v|reference(v)).collect()));
+    }
+    for (name,op,b,c,reference) in ternary {
+        let ins=Instruction::VectorIntegerMixedVop3{op,dst:1,src0:VectorSource::Register(0),src1:VectorSource::Immediate(b),src2:VectorSource::Immediate(c)};
+        cases.push((name,compile_alu(&[ins,Instruction::EndProgram],&abi)?,input.iter().map(|&v|reference(v,b,c)).collect()));
+    }
+    use xenora_decoder::{VectorAluOp as B, VectorPackF16Vop3Op};
+    // Four multiply24 variants, legacy zero semantics, FP32 min/max, and
+    // raw FP16 packing. Each exercises the actual native lowering path.
+    let binary: [(&str,B,u32,fn(u32,u32)->u32);7]=[
+        ("mul-i24",B::MulI32I24,0x00f12345,|a,b|{let a=((a<<8) as i32>>8) as i64;let b=((b<<8) as i32>>8) as i64;(a*b) as u32}),
+        ("mul-hi-i24",B::MulHiI32I24,0x00f12345,|a,b|{let a=((a<<8) as i32>>8) as i64;let b=((b<<8) as i32>>8) as i64;((a*b)>>32) as u32}),
+        ("mul-u24",B::MulU32U24,0x00f12345,|a,b|(a&0xffffff).wrapping_mul(b&0xffffff)),
+        ("mul-hi-u24",B::MulHiU32U24,0x00f12345,|a,b|((u64::from(a&0xffffff)*u64::from(b&0xffffff))>>32) as u32),
+        ("mul-legacy-zero",B::MulLegacyF32,0,|a,b|(a^b)&0x80000000),
+        ("min-f32",B::MinF32,0x3f800000,|a,b|{let x=f32::from_bits(a);if x.is_nan()||x>f32::from_bits(b){b}else{a}}),
+        ("max-f32",B::MaxF32,0x3f800000,|a,b|{let x=f32::from_bits(a);if x.is_nan()||x<f32::from_bits(b){b}else{a}}),
+    ];
+    for (name,op,c,reference) in binary {
+        let ins=Instruction::VectorAlu{op,dst:1,src0:VectorSource::Immediate(c),src1:0};
+        cases.push((name,compile_alu(&[ins,Instruction::EndProgram],&abi)?,input.iter().map(|&v|reference(v,c)).collect()));
+    }
+    let ins=Instruction::VectorPackF16Vop3{op:VectorPackF16Vop3Op::PackB32F16,dst:1,src0:VectorSource::Register(0),src1:VectorSource::Immediate(0x12345678)};
+    cases.push(("pack-f16",compile_alu(&[ins,Instruction::EndProgram],&abi)?,input.iter().map(|v|(v&0xffff)|0x56780000).collect()));
+    Ok(cases)
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v31_alu_witness_codegen() {
+    let cases=phoenix_v31_witnesses(&[0,1,u32::MAX,0x80000000,0x3fc00000,0xbfc00000]).unwrap();
+    assert_eq!(cases.len(),34);
+    for (name,msl,expected) in cases {assert!(msl.contains("uint v1="),"{name}");assert_eq!(expected.len(),6);}
+    use xenora_decoder::VectorUnaryOp;
+    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:1,scalar_words:vec![]};
+    assert!(compile_alu(&[Instruction::VectorUnary{op:VectorUnaryOp::NotB32,dst:1,src:VectorSource::Register(9)},Instruction::EndProgram],&abi).is_err());
+}
+
+// PHOENIX_FIRST_LIGHT_V32: bounded comparison and numeric witnesses.
+pub fn phoenix_v32_witnesses(input:&[u32])->Result<Vec<(&'static str,String,Vec<u32>)>,&'static str>{
+    use xenora_decoder::{VectorCompareOp as C,VectorUnaryOp as U,VectorAluOp as B,ScalarAluOp as S,ScalarSource as SS};
+    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:1,scalar_words:vec![]};
+    let mut out=Vec::new();
+    let cmp:[(&str,C,fn(u32,u32)->bool);16]=[
+        ("lt-i32",C::CmpLtI32,|a,b|(a as i32)<(b as i32)),("eq-i32",C::CmpEqI32,|a,b|a==b),
+        ("le-i32",C::CmpLeI32,|a,b|(a as i32)<=(b as i32)),("gt-i32",C::CmpGtI32,|a,b|(a as i32)>(b as i32)),
+        ("ne-i32",C::CmpNeI32,|a,b|a!=b),("ge-i32",C::CmpGeI32,|a,b|(a as i32)>=(b as i32)),
+        ("lt-u32",C::CmpLtU32,|a,b|a<b),("eq-u32",C::CmpEqU32,|a,b|a==b),
+        ("le-u32",C::CmpLeU32,|a,b|a<=b),("gt-u32",C::CmpGtU32,|a,b|a>b),
+        ("ne-u32",C::CmpNeU32,|a,b|a!=b),("ge-u32",C::CmpGeU32,|a,b|a>=b),
+        ("lt-i16",C::CmpLtI16,|a,b|(a as i16)<(b as i16)),("gt-i16",C::CmpGtI16,|a,b|(a as i16)>(b as i16)),
+        ("lt-u16",C::CmpLtU16,|a,b|(a as u16)<(b as u16)),("gt-u16",C::CmpGtU16,|a,b|(a as u16)>(b as u16)),
+    ];
+    let a=0x80000001u32;
+    for (name,op,test) in cmp {
+        let p=[Instruction::VectorCompare{op,src0:VectorSource::Immediate(a),src1:0},Instruction::NativeCndmaskImmediate{dst:1,src0:0,src1:1},Instruction::EndProgram];
+        out.push((name,compile_alu(&p,&abi)?,input.iter().map(|&b|u32::from(test(a,b))).collect()));
+    }
+    let floats:[(&str,C,fn(f32,f32)->bool);16]=[
+        ("f-f32",C::CmpFF32,|_,_|false),("t-f32",C::CmpTruF32,|_,_|true),
+        ("lt-f32",C::CmpLtF32,|a,b|a<b),("eq-f32",C::CmpEqF32,|a,b|a==b),
+        ("le-f32",C::CmpLeF32,|a,b|a<=b),("gt-f32",C::CmpGtF32,|a,b|a>b),
+        ("lg-f32",C::CmpLgF32,|a,b|!a.is_nan()&&!b.is_nan()&&a!=b),("ge-f32",C::CmpGeF32,|a,b|a>=b),
+        ("o-f32",C::CmpOF32,|a,b|!a.is_nan()&&!b.is_nan()),("u-f32",C::CmpUF32,|a,b|a.is_nan()||b.is_nan()),
+        ("nge-f32",C::CmpNgeF32,|a,b|!(a>=b)),("nlg-f32",C::CmpNlgF32,|a,b|a.is_nan()||b.is_nan()||a==b),
+        ("ngt-f32",C::CmpNgtF32,|a,b|!(a>b)),("nle-f32",C::CmpNleF32,|a,b|!(a<=b)),
+        ("neq-f32",C::CmpNeqF32,|a,b|a!=b),("nlt-f32",C::CmpNltF32,|a,b|!(a<b)),
+    ];
+    for (name,op,test) in floats {
+        // Both +0/-0 and NaN cases in the input matrix; left is -0.
+        let bits=0x80000000u32;
+        let p=[Instruction::VectorCompare{op,src0:VectorSource::Immediate(bits),src1:0},Instruction::NativeCndmaskImmediate{dst:1,src0:0,src1:1},Instruction::EndProgram];
+        out.push((name,compile_alu(&p,&abi)?,input.iter().map(|&v|u32::from(test(f32::from_bits(bits),f32::from_bits(v)))).collect()));
+    }
+    let conversions:[(&str,U,fn(u32)->u32);5]=[
+        ("f32-i32",U::ConvertF32ToI32,|a|f32::from_bits(a) as i32 as u32),
+        ("f32-u32",U::ConvertF32ToU32,|a|f32::from_bits(a) as u32),
+        ("i4-f32",U::ConvertI4ToF32,|a|((((a<<28) as i32>>28) as f32)/16.0).to_bits()),
+        ("u16-f16-zero",U::ConvertU16ToF16,|_|0),
+        ("f16-f32-zero",U::ConvertF16ToF32,|_|0),
+    ];
+    for (i,(name,op,reference)) in conversions.into_iter().enumerate(){
+        let src=if i>=3{VectorSource::Immediate(0)}else{VectorSource::Register(0)};
+        let p=[Instruction::VectorUnary{op,dst:1,src},Instruction::EndProgram];
+        out.push((name,compile_alu(&p,&abi)?,input.iter().map(|&v|reference(v)).collect()));
+    }
+    // Exact binary16 values: 1.5 (0x3e00), 2 (0x4000), 0.5 (0x3800).
+    // All input bits are explicit and output does not depend on float mode.
+    let half=[("half-add",B::AddF16,0x4300u32),("half-sub",B::SubF16,0xb800),("half-mul",B::MulF16,0x4200),("half-min",B::MinF16,0x3e00),("half-max",B::MaxF16,0x4000)];
+    for (name,op,expected) in half {
+        let p=[Instruction::MoveB32{dst:2,src:VectorSource::Immediate(0x4000)},Instruction::VectorAlu{op,dst:1,src0:VectorSource::Immediate(0x3e00),src1:2},Instruction::EndProgram];
+        out.push((name,compile_alu(&p,&abi)?,vec![expected;input.len()]));
+    }
+    let p=[Instruction::ScalarAlu{op:S::AddU32,dst:4,src0:SS::Immediate(u32::MAX),src1:SS::Immediate(2)},Instruction::ScalarAlu{op:S::AddcU32,dst:5,src0:SS::Register(4),src1:SS::Immediate(9)},Instruction::MoveB32{dst:1,src:VectorSource::Scalar(5)},Instruction::EndProgram];
+    out.push(("scalar-carry",compile_alu(&p,&abi)?,vec![11;input.len()]));
+    let p=[Instruction::VectorCompare{op:C::CmpLtU32,src0:VectorSource::Immediate(a),src1:0},Instruction::VectorAlu{op:B::CndmaskB32,dst:1,src0:VectorSource::Immediate(123),src1:0},Instruction::EndProgram];
+    out.push(("cndmask-register",compile_alu(&p,&abi)?,input.iter().map(|&v|if a<v{v}else{123}).collect()));
+    Ok(out)
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v32_numeric_comparison_codegen(){
+    let input=[0,1,0x80000000,0x7fffffff,0xffffffff,0x3fc00000];
+    let cases=phoenix_v32_witnesses(&input).unwrap();assert_eq!(cases.len(),44);
+    for (name,msl,expected) in cases{assert!(msl.contains("kernel void phoenix_native_alu"),"{name}");assert_eq!(expected.len(),input.len());}
+    use xenora_decoder::{VectorCompareOp,ScalarAluOp,ScalarSource};
+    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:0,scalar_words:vec![]};
+    assert!(compile_alu(&[Instruction::VectorCompare{op:VectorCompareOp::CmpEqU64,src0:VectorSource::Register(0),src1:0},Instruction::EndProgram],&abi).is_err());
+    assert!(compile_alu(&[Instruction::ScalarAlu{op:ScalarAluOp::AddcU32,dst:5,src0:ScalarSource::Immediate(1),src1:ScalarSource::Immediate(2)},Instruction::EndProgram],&abi).is_err());
+}

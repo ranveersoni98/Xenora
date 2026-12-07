@@ -155,13 +155,70 @@ pub(super) fn experimental_r8_mode(d: &[u8; 56]) -> Option<u32> {
 // suggestion, texture-computer creation and resource allocation. The new
 // case is a candidate host layout for the observed single-texel RGBA8
 // descriptor, not a claim of authentic Xbox flag/swizzle semantics.
+
+// V19: the six-face 1x1 RGBA8 startup descriptor uses the same bounded
+// standard-swizzle policy as the existing single-face texture. No claim of
+// hardware-identical Xbox tiling. Each face has its own complete 4 KiB tile.
+pub(super) fn phoenix_v19_cube_mode(d:&[u8;56])->Option<u32>{
+    let w=|o:usize|u32::from_le_bytes(d[o..o+4].try_into().unwrap());
+    let q=|o:usize|u64::from_le_bytes(d[o..o+8].try_into().unwrap());
+    if w(0)!=3 || q(16)!=1 || w(24)!=1 || !matches!(w(28),0x0001_0006|0x0001_000c)
+        || w(32)!=28 || w(36)!=1 || w(40)!=0 || w(48)!=0x300000{return None;}
+    // Deliberately restrict this newly observed shape to the 4 KiB mode.
+    // Do not silently substitute a different tile layout for explicit requests.
+    if matches!(q(8),0|4096)&&matches!(w(44),0|0x105){Some(0x105)}else{None}
+}
+
+/// Read every face from its own verified XG subresource. No cube sampler or
+/// Metal texture is manufactured by this host-side readback operation.
+#[cfg(test)]
+fn phoenix_v19_cube_faces(m:&crate::memory::GuestMemory,base:u64)->Result<[[u8;4];6],u64>{
+    const BYTES:u64=6*4096;
+    if base==0||base%4096!=0||base.checked_add(BYTES).is_none(){return Err(INVALID);}
+    if !m.cxxviii_is_physical_span(base,BYTES)&&m.clxxvii_sparse_backing(base,BYTES).is_none(){return Err(INVALID);}
+    let mut faces=[[0u8;4];6];
+    for (i,face) in faces.iter_mut().enumerate(){m.read_bytes(base+i as u64*4096,face).map_err(|_|INVALID)?;}
+    Ok(faces)
+}
+
+
+// V21: one independent standard 4 KiB tile per singleton array layer.
+// This is the existing opt-in host layout, not a verified hardware swizzle.
+pub(super) fn phoenix_v21_array_mode(d:&[u8;56])->Option<u32>{
+    let w=|o:usize|u32::from_le_bytes(d[o..o+4].try_into().unwrap());
+    let q=|o:usize|u64::from_le_bytes(d[o..o+8].try_into().unwrap());
+    let layers=w(28)&0xffff;
+    if w(0)!=3||q(16)!=1||w(24)!=1||w(28)>>16!=1||!(2..=64).contains(&layers)
+        ||w(32)!=28||w(36)!=1||w(40)!=0||w(48)!=0x300000{return None;}
+    if matches!(q(8),0|4096)&&matches!(w(44),0|0x105){Some(0x105)}else{None}
+}
+
+
+// V22: bounded one-row sRGB host-layout candidate. No claim of Xbox tiling.
+// Preserve the existing 64 KiB placement contract even for small requests.
+pub(super) fn phoenix_v22_1d_mode(d:&[u8;56])->Option<u32>{
+    let w=|o:usize|u32::from_le_bytes(d[o..o+4].try_into().unwrap());
+    let q=|o:usize|u64::from_le_bytes(d[o..o+8].try_into().unwrap());
+    if w(0)==2 && (1..=16384).contains(&q(16)) && w(24)==1
+        && w(28)==0x10001 && w(32)==29 && w(36)==1 && w(40)==0
+        && w(48)==0x300000 && matches!(q(8),0|4096|65536)
+        && matches!(w(44),0|1|0x100) {Some(0x100)}else{None}
+}
+
 pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
+    if let Some(mode)=phoenix_v22_1d_mode(d){return Some(mode);}
+    if let Some(mode)=phoenix_v21_array_mode(d){return Some(mode);}
+    if let Some(mode)=phoenix_v19_cube_mode(d){return Some(mode);}
     if let Some(mode) = experimental_r8_mode(d) { return Some(mode); }
+    if let Some(mode) = phoenix_v36_linear_2d_mode(d) { return Some(mode); }
     let w = |o: usize| u32::from_le_bytes(d[o..o+4].try_into().unwrap());
     let q = |o: usize| u64::from_le_bytes(d[o..o+8].try_into().unwrap());
     let h = |o: usize| u16::from_le_bytes(d[o..o+2].try_into().unwrap());
-    if w(0) != 3 || q(16) != 1 || w(24) != 1 || h(28) != 1 || h(30) != 1
-        || !matches!(w(32), 28 | 30) || w(36) != 1 || w(40) != 0 || w(48) != 0x300000 {
+    // PHOENIX_NATIVE_BATCH_V10: a singleton 3D texture has exactly one
+    // texel and one subresource. Reuse the experimental standard tile model
+    // only for this degenerate volume, not general 3D swizzling.
+    if !matches!(w(0), 3 | 4) || q(16) != 1 || w(24) != 1 || h(28) != 1 || h(30) != 1
+        || !matches!(w(32), 28 | 29 | 30 | 41 | 42 | 43 | 87 | 91) || w(36) != 1 || w(40) != 0 || w(48) != 0x300000 {
         return None;
     }
     match (w(44), q(8)) {
@@ -170,6 +227,35 @@ pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
         (0 | 0x109, 65536) | (0x109, 0) => Some(0x109),
         _ => None,
     }
+}
+
+/// PHOENIX_V36: the observed startup path asks the host to suggest a layout
+/// for a `TEXTURE2D` whose resource flags (`0x300000`) have no verified
+/// meaning. The host cannot derive a hardware tile from an unknown flag set,
+/// so the experimental policy suggests the explicit linear layout that the
+/// bounded texture computer already implements, and then accepts that layout
+/// when the guest passes it back. This is a host layout policy, not a claim
+/// about console tiling or flag semantics (evidence class U).
+fn phoenix_v36_linear_2d_mode(d: &[u8; 56]) -> Option<u32> {
+    let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+    let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
+    if w(0) != 2
+        || q(16) == 0
+        || q(16) > 16384
+        || w(24) != 1
+        || h(28) == 0
+        || h(30) == 0
+        || w(32) == 0
+        || w(36) != 1
+        || w(40) != 0
+        || w(48) != 0x300000
+        || !matches!(w(44), 0 | 1 | 0x100)
+        || !matches!(q(8), 0 | 4096 | 65536)
+    {
+        return None;
+    }
+    Some(0x100)
 }
 
 pub(super) fn phoenix_v4_surface_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
@@ -193,7 +279,8 @@ fn parse_with_policy(
     let height = w(24);
     let layers = h(28);
     let mips = h(30);
-    if !matches!(dim, 2 | 3) {
+    if !matches!(dim, 2 | 3)
+        && !(dim == 4 && experimental && phoenix_v4_surface_mode(d).is_some()) {
         return Err(UNSUPPORTED);
     }
     if width == 0
@@ -219,7 +306,9 @@ fn parse_with_policy(
 
     let (swizzle, canonical_layout) =
         swizzle_from_guest_layout(
-            dim, experimental_mode.unwrap_or(w(44))
+            // One-texel volume uses the existing candidate tile, but retain
+            // dimension 4 in the serialized resource layout and descriptor.
+            if dim == 4 { 3 } else { dim }, experimental_mode.unwrap_or(w(44))
         )?;
 
     if w(36) != 1 || w(40) != 0
@@ -231,15 +320,16 @@ fn parse_with_policy(
     let element = match w(32) {
         2 => 16,
         10 => 8,
-        28 | 29 | 30 | 41 | 87 | 91 => 4,
+        28 | 29 | 30 | 41 | 42 | 43 | 87 | 91 => 4,
         49 | 54 | 56 => 2,
         61 | 65 => 1,
         _ => return Err(UNSUPPORTED),
     };
     let base = SurfaceComputer::new(width, height, element, swizzle).ok_or(INVALID)?;
     let pitch = base.pitch_bytes;
-    let alignment = base.alignment;
-    if q(8) != 0 && q(8) != alignment && q(8) != 65536 {
+    let phoenix_v22 = experimental && phoenix_v22_1d_mode(d).is_some();
+    let alignment = if phoenix_v22 {65536} else {base.alignment};
+    if q(8) != 0 && q(8) != alignment && q(8) != 65536 && !(phoenix_v22 && q(8)==4096) {
         return Err(UNSUPPORTED);
     }
     let mut layer_bytes = 0u64;
@@ -249,6 +339,7 @@ fn parse_with_policy(
         let level = SurfaceComputer::new(mw, mh, element, swizzle).ok_or(INVALID)?;
         layer_bytes = layer_bytes.checked_add(level.size()).ok_or(INVALID)?;
     }
+    if phoenix_v22 {layer_bytes=layer_bytes.checked_add(alignment-1).ok_or(INVALID)? & !(alignment-1);}
     let total_bytes = layer_bytes.checked_mul(u64::from(layers)).ok_or(INVALID)?;
     Ok((
         SurfaceLayout {
@@ -378,7 +469,7 @@ impl SurfaceLayout {
             w(&mut b, r + o, v);
         }
         if self.mips == 1 {
-            let padded_rows = self.layer_bytes / self.pitch;
+            let padded_rows = if self.dim == 2 {1} else {self.layer_bytes / self.pitch};
 
             w(&mut b, r + 0x28, padded_rows as u32);
             w(&mut b, r + 0x48, match self.swizzle {
@@ -888,4 +979,220 @@ mod phoenix_v7_copy_tests {
         assert!(phoenix_v7_copy_surface(layout,&mut m,0x40000,0x50000,0,0,3,4,true).is_err());
         assert!(phoenix_v7_copy_surface(layout,&mut m,0x40000,0x40000,0,0,4,4,true).is_err());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn phoenix_v9_scalar_texture_layouts() {
+    // PHOENIX_NATIVE_BATCH_V9: layout byte size is independent of shader
+    // interpretation. Preserve the original exact-shape experimental gate.
+    for format in [28u32,29,30,41,42,43,87,91] {
+        let mut d=[0u8;56];
+        for (o,v) in [(0,3u32),(16,1),(24,1),(28,0x10001),(32,format),(36,1),(48,0x300000)] {
+            d[o..o+4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(phoenix_v4_surface_mode(&d),Some(0x105));
+        assert_eq!(phoenix_v4_surface_allocation(&d),Some((4096,4096)));
+        assert!(parse(&d).is_err());
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn phoenix_v10_singleton_volume_roundtrip() {
+    let mut d = [0u8; 56];
+    for (o, v) in [(0,4u32),(16,1),(24,1),(28,0x10001),(32,28),(36,1),(48,0x300000)] {
+        d[o..o+4].copy_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(phoenix_v4_surface_mode(&d), Some(0x105));
+    let (l,mode) = parse_with_policy(&d,true).unwrap();
+    assert_eq!(mode,0x105);
+    assert_eq!(l.dim,4);
+    assert_eq!((l.total_bytes,l.alignment),(4096,4096));
+    assert_eq!(l.texel(0,0,0,0,0,0),Some(0));
+    assert_eq!(l.texel(0,0,0,0,1,0),None);
+    assert_eq!(l.texel(0,0,1,0,0,0),None);
+    assert_eq!(u32::from_le_bytes(l.layout()[0x1b38..0x1b3c].try_into().unwrap()),4);
+    assert!(parse(&d).is_err());
+    let mut m=crate::memory::GuestMemory::new();
+    for base in [0x40000,0x50000,0x60000] {
+        m.map_region(base,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    }
+    m.write_bytes(0x50000,&[11,22,33,44]).unwrap();
+    phoenix_v7_copy_surface(l,&mut m,0x40000,0x50000,0,0,4,4,true).unwrap();
+    phoenix_v7_copy_surface(l,&mut m,0x40000,0x60000,0,0,4,4,false).unwrap();
+    let mut out=[0u8;4];m.read_bytes(0x60000,&mut out).unwrap();
+    assert_eq!(out,[11,22,33,44]);
+    d[28..30].copy_from_slice(&2u16.to_le_bytes());
+    assert!(parse_with_policy(&d,true).is_err());
+}
+
+#[cfg(test)]
+mod phoenix_v19_cube_tests{
+    use super::*;
+    use crate::memory::{GuestMemory,MemoryPermissions};
+    fn cube()->[u8;56]{
+        let mut d=[0u8;56];
+        for (o,v) in [(0,3u32),(16,1),(24,1),(28,0x10006),(32,28),(36,1),(48,0x300000)]{d[o..o+4].copy_from_slice(&v.to_le_bytes());}
+        d
+    }
+    #[test]
+    fn phoenix_v19_cube_layout_and_allocation(){
+        let mut d=cube();assert_eq!(phoenix_v4_surface_mode(&d),Some(0x105));assert!(parse(&d).is_err());
+        let (l,mode)=parse_with_policy(&d,true).unwrap();assert_eq!(mode,0x105);
+        assert_eq!((l.layers,l.mips,l.layer_bytes,l.total_bytes,l.alignment),(6,1,4096,24576,4096));
+        assert_eq!(phoenix_v4_surface_allocation(&d),Some((24576,4096)));
+        for i in 0..6 {assert_eq!(l.texel(0,0,0,0,i,0),Some(i*4096));}
+        assert_eq!(l.texel(0,0,0,0,6,0),None);assert_eq!(l.texel(0,1,0,0,0,0),None);
+        let meta=l.layout();assert_eq!(u64::from_le_bytes(meta[..8].try_into().unwrap()),24576);
+        assert_eq!(u64::from_le_bytes(meta[0x60..0x68].try_into().unwrap()),4096);
+        d[8..16].copy_from_slice(&4096u64.to_le_bytes());d[44..48].copy_from_slice(&0x105u32.to_le_bytes());
+        assert_eq!(phoenix_v4_surface_allocation(&d),Some((24576,4096)));
+        for (o,v) in [(28,0x10005u32),(32,41),(36,4),(40,1),(44,0x109),(48,0x700000)]{
+            let mut bad=d;bad[o..o+4].copy_from_slice(&v.to_le_bytes());assert!(phoenix_v19_cube_mode(&bad).is_none());
+        }
+    }
+    #[test]
+    fn phoenix_v19_cube_copy_roundtrip(){
+        let (l,_)=parse_with_policy(&cube(),true).unwrap();let mut m=GuestMemory::new();
+        m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
+        m.map_region(0x50000,4096,MemoryPermissions::READ_WRITE).unwrap();
+        m.map_region(0x60000,4096,MemoryPermissions::READ_WRITE).unwrap();
+        for i in 0..6u64{
+            let p=[i as u8+1,0x42,0x88,0xff];m.write_bytes(0x50000,&p).unwrap();
+            phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,i,4,4,true).unwrap();
+        }
+        for i in 0..6u64{
+            phoenix_v7_copy_surface(l,&mut m,base,0x60000,0,i,4,4,false).unwrap();
+            let mut p=[0u8;4];m.read_bytes(0x60000,&mut p).unwrap();assert_eq!(p,[i as u8+1,0x42,0x88,0xff]);
+            let mut direct=[0u8;4];m.read_bytes(base+i*4096,&mut direct).unwrap();assert_eq!(direct,p);
+        }
+        let faces=phoenix_v19_cube_faces(&m,base).unwrap();for (i,p) in faces.iter().enumerate(){assert_eq!(*p,[i as u8+1,0x42,0x88,0xff]);}
+        assert!(phoenix_v19_cube_faces(&m,base+1).is_err());
+        assert!(phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,6,4,4,true).is_err());
+        assert!(phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,0,3,4,true).is_err());
+    }
+}
+
+// PHOENIX_FIRST_LIGHT_V19
+
+#[cfg(test)]
+#[test]
+fn phoenix_v20_two_cube_layout_copy(){
+    use crate::memory::{GuestMemory,MemoryPermissions};
+    let mut d=[0u8;56];
+    for (o,v) in [(0,3u32),(16,1),(24,1),(28,0x1000c),(32,28),(36,1),(48,0x300000)]{d[o..o+4].copy_from_slice(&v.to_le_bytes());}
+    let (l,mode)=parse_with_policy(&d,true).unwrap();
+    assert_eq!(mode,0x105);assert_eq!((l.layers,l.layer_bytes,l.total_bytes,l.alignment),(12,4096,49152,4096));
+    assert_eq!(phoenix_v4_surface_allocation(&d),Some((49152,4096)));
+    assert!(parse(&d).is_err());
+    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
+    m.map_region(0x50000,4096,MemoryPermissions::READ_WRITE).unwrap();
+    m.map_region(0x60000,4096,MemoryPermissions::READ_WRITE).unwrap();
+    for i in 0..12u64{
+        assert_eq!(l.texel(0,0,0,0,i,0),Some(i*4096));
+        m.write_bytes(0x50000,&[i as u8+1,0x42,0x88,0xff]).unwrap();
+        phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,i,4,4,true).unwrap();
+    }
+    for i in 0..12u64{
+        phoenix_v7_copy_surface(l,&mut m,base,0x60000,0,i,4,4,false).unwrap();
+        let mut b=[0;4];m.read_bytes(0x60000,&mut b).unwrap();assert_eq!(b,[i as u8+1,0x42,0x88,0xff]);
+    }
+    assert!(l.texel(0,0,0,0,12,0).is_none());
+    assert!(phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,12,4,4,true).is_err());
+    for layers in [0u16,65,2048]{let mut bad=d;bad[28..30].copy_from_slice(&layers.to_le_bytes());assert!(parse_with_policy(&bad,true).is_err());}
+}
+
+// PHOENIX_FIRST_LIGHT_V20
+
+#[cfg(test)]
+#[test]
+fn phoenix_v21_singleton_array_copy(){
+    use crate::memory::{GuestMemory,MemoryPermissions};
+    let mut d=[0u8;56];
+    for (o,v) in [(0,3u32),(16,1),(24,1),(28,0x10002),(32,28),(36,1),(48,0x300000)]{d[o..o+4].copy_from_slice(&v.to_le_bytes());}
+    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
+    m.map_region(0x50000,4096,MemoryPermissions::READ_WRITE).unwrap();m.map_region(0x60000,4096,MemoryPermissions::READ_WRITE).unwrap();
+    for n in [2u16,3,4,5,6,7,12,13,32,64]{
+        d[28..30].copy_from_slice(&n.to_le_bytes());let (l,mode)=parse_with_policy(&d,true).unwrap();
+        assert_eq!(mode,0x105);assert_eq!(l.total_bytes,u64::from(n)*4096);assert_eq!(l.layer_bytes,4096);assert!(parse(&d).is_err());
+        for i in 0..u64::from(n){let value=[i as u8,0x42,0x88,0xff];m.write_bytes(0x50000,&value).unwrap();phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,i,4,4,true).unwrap();}
+        for i in 0..u64::from(n){phoenix_v7_copy_surface(l,&mut m,base,0x60000,0,i,4,4,false).unwrap();let mut out=[0;4];m.read_bytes(0x60000,&mut out).unwrap();assert_eq!(out,[i as u8,0x42,0x88,0xff]);}
+        assert!(l.texel(0,0,0,0,u64::from(n),0).is_none());
+    }
+    for n in [0u16,65,2048]{d[28..30].copy_from_slice(&n.to_le_bytes());assert!(parse_with_policy(&d,true).is_err());}
+}
+
+// PHOENIX_FIRST_LIGHT_V21
+
+#[cfg(test)]
+#[test]
+fn phoenix_v22_srgb_1d_roundtrip(){
+    use crate::memory::{GuestMemory,MemoryPermissions};
+    let mut d=[0u8;56];
+    for (o,v) in [(0,2u32),(16,256),(24,1),(28,0x10001),(32,29),(36,1),(48,0x300000)]{d[o..o+4].copy_from_slice(&v.to_le_bytes());}
+    assert!(parse(&d).is_err());
+    let (l,mode)=parse_with_policy(&d,true).unwrap();
+    assert_eq!((mode,l.pitch,l.total_bytes,l.alignment),(0x100,1024,65536,65536));
+    assert_eq!(l.texel(0,0,255,0,0,0),Some(1020));
+    assert!(l.texel(0,0,256,0,0,0).is_none());
+    assert!(l.texel(0,0,0,1,0,0).is_none());
+    for align in [0u64,4096,65536]{d[8..16].copy_from_slice(&align.to_le_bytes());assert_eq!(phoenix_v4_surface_allocation(&d),Some((65536,65536)));}
+    d[44..48].copy_from_slice(&0x100u32.to_le_bytes());assert_eq!(phoenix_v4_surface_allocation(&d),Some((65536,65536)));
+    let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
+    m.map_region(0x50000,4096,MemoryPermissions::READ_WRITE).unwrap();m.map_region(0x60000,4096,MemoryPermissions::READ_WRITE).unwrap();
+    let input:Vec<u8>=(0..1024).map(|i|((i*17+13)%251) as u8).collect();
+    m.write_bytes(0x50000,&input).unwrap();m.write_bytes(base+1024,&[0x5a;16]).unwrap();
+    phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,0,1024,1024,true).unwrap();
+    phoenix_v7_copy_surface(l,&mut m,base,0x60000,0,0,1024,1024,false).unwrap();
+    let mut out=vec![0;1024];m.read_bytes(0x60000,&mut out).unwrap();assert_eq!(out,input);
+    let mut pad=[0;16];m.read_bytes(base+1024,&mut pad).unwrap();assert_eq!(pad,[0x5a;16]);
+    assert!(phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,1,1024,1024,true).is_err());
+    assert!(phoenix_v7_copy_surface(l,&mut m,base,0x50000,0,0,1023,1024,true).is_err());
+    for (o,v) in [(24,2u32),(28,0x20001),(32,28),(36,4),(44,0x105)]{
+        let mut bad=d;bad[o..o+4].copy_from_slice(&v.to_le_bytes());assert!(phoenix_v22_1d_mode(&bad).is_none());
+    }
+}
+
+// PHOENIX_FIRST_LIGHT_V22
+
+// PHOENIX_V36: the observed startup path asks for a 2D texture whose console
+// resource flags have no verified meaning. The experimental policy suggests
+// explicit linear and the texture computer accepts it; the default policy
+// still rejects the unknown flags.
+#[cfg(test)]
+#[test]
+fn phoenix_v36_console_2d_linear_suggestion() {
+    let mut d = [0u8; 56];
+    for (o, v) in [
+        (0u32, 2u32),
+        (16, 256),
+        (24, 1),
+        (32, 29),
+        (36, 1),
+        (48, 0x300000),
+    ] {
+        d[o as usize..o as usize + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[28..30].copy_from_slice(&1u16.to_le_bytes());
+    d[30..32].copy_from_slice(&1u16.to_le_bytes());
+    assert!(parse(&d).is_err(), "unknown console flags stay rejected by default");
+    let (layout, mode) = parse_with_policy(&d, true).unwrap();
+    assert_eq!(mode, 0x100);
+    assert_eq!(layout.pitch, 1024);
+    assert_eq!(layout.texel(0, 0, 255, 0, 0, 0), Some(1020));
+    assert!(layout.texel(0, 0, 0, 1, 0, 0).is_none());
+    // The suggested layout is accepted when the guest passes it back.
+    d[44..48].copy_from_slice(&0x100u32.to_le_bytes());
+    assert!(parse_with_policy(&d, true).is_ok());
+    // A volume descriptor never reaches the 2D policy.
+    d[0..4].copy_from_slice(&3u32.to_le_bytes());
+    assert!(phoenix_v36_linear_2d_mode(&d).is_none());
+    // A nonzero sample count or unknown flags on another dimension stay out.
+    d[0..4].copy_from_slice(&2u32.to_le_bytes());
+    d[44..48].copy_from_slice(&0u32.to_le_bytes());
+    d[48..52].copy_from_slice(&0x100000u32.to_le_bytes());
+    assert!(phoenix_v36_linear_2d_mode(&d).is_none());
 }

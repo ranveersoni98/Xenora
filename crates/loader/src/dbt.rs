@@ -184,6 +184,7 @@ fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memo
         cpu.rip
     );
     eprintln!("{}", guest_fault_context(cpu, memory));
+    if cpu.rip == 0 { for line in phoenix_v26_null_call(cpu, memory) { eprintln!("{line}"); } }
     let ring = crate::imports::dump_service_provenance();
     eprintln!("[service-provenance] count={}", ring.len());
     for (idx, entry) in ring.iter().enumerate() {
@@ -5435,6 +5436,32 @@ mod tests {
         ));
     }
 
+    // PHOENIX_V25_CLZERO: actual DBT guest loop, shared semantics.
+    #[test]
+    fn phoenix_v25_clzero_dbt_loop() {
+        let code = [
+            0x0f, 0x01, 0xfc,       // clzero [rax] (implicit)
+            0x48, 0x83, 0xc0, 0x40, // add rax, 64
+            0x48, 0x39, 0xd0,       // cmp rax, rdx
+            0x72, 0xf4,             // jb -12
+            0xf4,                   // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let data = 0x4000_0000;
+        memory.map_region_with_data(data, 0x1000, MemoryPermissions::READ_WRITE, &[0x5a; 0x1000]).unwrap();
+        cpu.gpr[Register::Rax as usize] = data + 64;
+        cpu.gpr[Register::Rdx as usize] = data + 192;
+        let result = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 9);
+        assert_eq!(cpu.gpr[Register::Rax as usize], data + 192);
+        let mut bytes = [0u8; 256];
+        memory.read_bytes(data, &mut bytes).unwrap();
+        assert_eq!(&bytes[..64], &[0x5a; 64]);
+        assert_eq!(&bytes[64..192], &[0; 128]);
+        assert_eq!(&bytes[192..], &[0x5a; 64]);
+    }
+
     #[test]
     fn fences_lower_to_inner_shareable_barriers_without_fallbacks() {
         let code = [
@@ -8003,3 +8030,65 @@ mod tests {
         }
     }
 }
+
+
+/// Diagnose a transfer to NULL without changing guest state. A stack word
+/// is only a candidate return address; every possible CALL ending there is
+/// decoded independently, and only zero-valued targets are reported.
+fn phoenix_v26_null_call(cpu: &CpuState, memory: &GuestMemory) -> Vec<String> {
+    if cpu.rip != 0 { return Vec::new(); }
+    let mut out = Vec::new();
+    let rsp = cpu.get(Register::Rsp);
+    let Some(ret) = memory.read_u64(rsp).ok() else { return out; };
+    let mut before = cpu.clone();
+    let Some(old_rsp) = rsp.checked_add(8) else { return out; };
+    before.gpr[Register::Rsp as usize] = old_rsp;
+    for n in 1..=15u64 {
+        let Some(at) = ret.checked_sub(n) else { continue; };
+        let Ok(insn) = decode(at, |p| memory.fetch_instruction_byte(p)) else { continue; };
+        if insn.op != Op::Call || insn.next_rip() != ret { continue; }
+        let (slot, value) = match insn.rm {
+            Some(RmOperand::Mem(ref operand)) => {
+                let slot = x86_exec::address(&before, operand);
+                (Some(slot), memory.read_u64(slot).ok())
+            }
+            Some(RmOperand::Reg(reg)) if !reg.high => (None, before.gpr.get(usize::from(reg.index)).copied()),
+            _ if insn.encoding == Encoding::Rel => (None, Some(insn.imm)),
+            _ => continue,
+        };
+        if value == Some(0) {
+            out.push(format!("[PHOENIX-V26-NULL-CALL] candidate={at:#x} return={ret:#x} slot={slot:0x?} target=0x0 encoding={:?}", insn.encoding));
+        }
+    }
+    // RCX is only a possible Windows-x64 this pointer. Never assume that it
+    // denotes a COM object, nor repair or dereference it outside valid RAM.
+    let object = cpu.get(Register::Rcx);
+    if let Ok(table) = memory.read_u64(object) {
+        out.push(format!("[PHOENIX-V26-OBJECT] rcx={object:#x} first_word={table:#x}"));
+        if table != 0 {
+            let entries: Vec<_> = (0..16u64).map(|i| table.checked_add(i*8).and_then(|p|memory.read_u64(p).ok())).collect();
+            out.push(format!("[PHOENIX-V26-OBJECT] candidate_table_first_16={entries:0x?}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v26_null_call_witness() {
+    let mut memory = GuestMemory::new();
+    memory.map_region_with_data(0x1000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xff,0x50,0x08]).unwrap();
+    memory.map_region(0x2000, 0x2000, MemoryPermissions::READ_WRITE).unwrap();
+    memory.write_u64(0x2000, 0x1003).unwrap();
+    memory.write_u64(0x3008, 0).unwrap();
+    let mut cpu = CpuState::new(0,0x2000);
+    cpu.gpr[Register::Rax as usize] = 0x3000;
+    let before=cpu.clone();
+    let lines=phoenix_v26_null_call(&cpu,&memory);
+    assert!(lines.iter().any(|s|s.contains("candidate=0x1000") && s.contains("target=0x0")));
+    assert_eq!(cpu,before);
+    memory.write_u64(0x3008,0x1000).unwrap();
+    assert!(!phoenix_v26_null_call(&cpu,&memory).iter().any(|s|s.contains("candidate=0x1000")));
+}
+
+// PHOENIX_FIRST_LIGHT_V26

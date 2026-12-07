@@ -20,8 +20,8 @@
 # architecture's #UD.
 #
 # rm = N or [N, ...] restricts the ModRM r/m field to those values. It needs
-# register_only, so the form matches exactly those ModRM bytes. At most one
-# form per opcode and digit.
+# register_only, so the form matches exactly those ModRM bytes. Disjoint
+# fixed-register forms with matching operand shape may share a digit.
 #
 # prefix is a mandatory prefix: "66", "f3" or "f2", "66" or "f2" in map 0f38 and "66" in map 0f3a. SSE forms use size x (XMM)
 # and give the ModRM operand width in src: x = 16 bytes, q = 8, d = 4, w = 2.
@@ -166,6 +166,7 @@ cpuid = { ref = "sdm CPUID" }
 # never reads a host timer (docs/cpu/instruction-registry.md).
 rdtsc = { ref = "sdm RDTSC" }
 rdtscp = { ref = "sdm RDTSCP" }
+clzero = { faults = true, ref = "apm CLZERO" }
 cld = { ref = "sdm CLD" }
 std = { ref = "sdm STD" }
 fninit = { ref = "sdm FINIT/FNINIT" }
@@ -1000,6 +1001,17 @@ enc = "rm_unread"
 size = "n"
 register_only = true
 rm = 1
+
+# PHOENIX_V25_CLZERO: AMD APM, implicit RAX/EAX, exact 0F 01 FC.
+[[form]]
+op = "clzero"
+map = "0f"
+opcode = 0x01
+digit = 7
+enc = "rm_unread"
+size = "n"
+register_only = true
+rm = 4
 
 [[form]]
 op = "movs"

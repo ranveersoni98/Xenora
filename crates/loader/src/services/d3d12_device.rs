@@ -1083,6 +1083,33 @@ fn list_resource_barrier(
     Ok(0)
 }
 
+
+// Xbox extended command-list reset. The zero-flags, null-initial-PSO ABI
+// is observed in the runtime. Reparent the COM object along with the recording.
+fn phoenix_v29_reset_x(state:&ServicesState,objects:&Mutex<Objects>,a:&Win64Args,m:&mut GuestMemory)->Result<u64,ExitReason>{
+    if a.r8!=0||a.r9 as u32!=0{return Ok(UNSUPPORTED);}
+    let old_parent={
+        let mut o=objects.lock().map_err(|_|FAULT)?;
+        let Some(list)=o.0.get(&a.rcx).filter(|x|x.kind==Kind::List&&x.cxx_list_desc.is_some()) else{return Ok(INVALID);};
+        let Some(old)=list.parent else{return Ok(INVALID);};
+        let Some(previous)=o.0.get(&old).filter(|x|x.kind==Kind::Allocator) else{return Ok(INVALID);};
+        let Some(next)=o.0.get(&a.rdx).filter(|x|x.kind==Kind::Allocator) else{return Ok(INVALID);};
+        if previous.parent!=next.parent||previous.parent.is_none(){return Ok(INVALID);}
+        if old!=a.rdx&&next.references==u32::MAX{return Ok(OUT_OF_MEMORY);}
+        let (lh,ah)=(list.handle,next.handle);
+        let mut g=state.graphics.lock().map_err(|_|FAULT)?;
+        if g.phoenix_v29_reset_closed_list(lh,ah).is_err(){return Ok(INVALID);}
+        if old!=a.rdx{o.0.get_mut(&a.rdx).ok_or(FAULT)?.references+=1;}
+        let list=o.0.get_mut(&a.rcx).ok_or(FAULT)?;
+        list.parent=Some(a.rdx);list.dxil_mode=false;
+        (old!=a.rdx).then_some(old)
+    };
+    // release acquires the object and graphics locks itself.
+    if let Some(old)=old_parent{release(objects,state,m,old)?;}
+    eprintln!("[PHOENIX-V29-RESETX] list={:#x} allocator={:#x} previous={old_parent:x?} flags=0x0",a.rcx,a.rdx);
+    Ok(0)
+}
+
 fn command_method(
     name: &str,
     state: &ServicesState,
@@ -7468,6 +7495,7 @@ pub(super) fn register_objects(
         "AllocatorRegisterCallbackX",
         "ListClose",
         "ListReset",
+        "ListResetX",
         "QueueExecute",
         "QueueSignal",
         "QueueWait",
@@ -7549,6 +7577,7 @@ pub(super) fn register_objects(
                     }
                     Ok(0)
                 }
+                "ListResetX" => phoenix_v29_reset_x(&state,&objects,args,memory),
                 "QueueGetDesc" => queue_get_desc(&state, &objects, args, memory),
                 "QueueGetTimestampFrequency" => {
                     if !objects
@@ -8030,7 +8059,8 @@ pub(super) fn register_objects(
     // Keep desktop slot 12 unchanged. Extend only the Xbox list vtable to
     // cover observed extension slots, with explicit traps for unknown methods.
     let mut cxx_vt = list.clone();
-    cxx_vt.resize(133, unsupported);
+    cxx_vt.resize(160, unsupported);
+    cxx_vt[139] = trampoline(registry, "ListResetX");
     for (slot, name) in [
         (131usize, "ListXFlushGpuCacheRange"),
         (132usize, "ListXFlushShaderCacheRange"),
@@ -10671,6 +10701,33 @@ mod phoenix_iv_tests {
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [list, 0, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [alloc, 0, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [d, 0, 0, 0]), 0);
+    }
+
+
+    #[test]
+    fn phoenix_v29_reset_x_reparent(){
+        let state=Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let mut r=ImportRegistry::new();let objects=register_objects(&mut r,&state);let mut m=GuestMemory::new();
+        for p in [0x8000,0x10000]{m.map_region(p,4096,MemoryPermissions::READ_WRITE).unwrap();}
+        m.write_bytes(0x10000,&DEVICE).unwrap();m.write_bytes(0x10040,&ALLOCATOR).unwrap();m.write_bytes(0x10080,&CXX_LIST_X).unwrap();
+        assert_eq!(create_xbox_device_object(&state,&objects,&mut m,&DEVICE,0x10100).unwrap(),0);
+        let d=m.read_u64(0x10100).unwrap();
+        for (ty,out) in [(0,0x10108),(0,0x10110),(2,0x10118)]{assert_eq!(call(&r,PRIVATE,"CreateCommandAllocator",&mut m,[d,ty,0x10040,out]),0);}
+        let old=m.read_u64(0x10108).unwrap();let next=m.read_u64(0x10110).unwrap();let wrong=m.read_u64(0x10118).unwrap();
+        let mut vt=vec![r.dynamic_trampolines().expose(r.service_index(PRIVATE,"Unsupported").unwrap());160];
+        for (slot,name) in [(9,"ListClose"),(139,"ListResetX")]{vt[slot]=r.dynamic_trampolines().expose(r.service_index(PRIVATE,name).unwrap());}
+        m.write_bytes(0x10200,&[0,0,0,0,2,0,0,0,1,0,0,0,0,0,0,0]).unwrap();m.write_u64(0x8028,0x10080).unwrap();m.write_u64(0x8030,0x10120).unwrap();
+        let a=Win64Args{rcx:d,rdx:0x10200,r8:old,r9:0,rsp:0x8000};assert_eq!(cxx_new_command_list_x(&state,&objects,&vt,&a,&mut m,true).unwrap(),0);
+        let l=m.read_u64(0x10120).unwrap();let lv=m.read_u64(l).unwrap();assert_eq!(m.read_u64(lv+139*8).unwrap(),vt[139]);
+        assert_eq!(call(&r,PRIVATE,"ListResetX",&mut m,[l,next,0,0]),INVALID);
+        assert_eq!(call(&r,PRIVATE,"ListClose",&mut m,[l,0,0,0]),0);
+        assert_eq!(call(&r,PRIVATE,"ListResetX",&mut m,[l,wrong,0,0]),INVALID);
+        assert_eq!(call(&r,PRIVATE,"ListResetX",&mut m,[l,next,0,1]),UNSUPPORTED);
+        assert_eq!(call(&r,PRIVATE,"Release",&mut m,[old,0,0,0]),1);
+        assert_eq!(call(&r,PRIVATE,"ListResetX",&mut m,[l,next,0,0]),0);
+        {let o=objects.lock().unwrap();assert!(!o.0.contains_key(&old));assert_eq!(o.0[&l].parent,Some(next));assert_eq!(o.0[&next].references,2);}
+        assert_eq!(call(&r,PRIVATE,"ListClose",&mut m,[l,0,0,0]),0);
+        for p in [l,next,wrong,d]{assert_eq!(call(&r,PRIVATE,"Release",&mut m,[p,0,0,0]),0);}
     }
 
     #[test]
@@ -14550,3 +14607,5 @@ mod phoenix_allocation_info_tests {
 // PHOENIX_FIRST_LIGHT_V27
 
 // PHOENIX_FIRST_LIGHT_V28
+
+// PHOENIX_FIRST_LIGHT_V29

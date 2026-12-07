@@ -2145,9 +2145,13 @@ impl GraphicsContext {
         let mut slots=std::collections::BTreeMap::<u8,(u8,u32,u8,u32)>::new();
         for (code,record) in [(vertex,vs),(pixel,ps)]{
             let extents=xenora_shader::phoenix_v27_pointer_extents(code)?;
-            if record.roots.len()>16||record.used.iter().any(|u|u.root_kind!=1)||record.roots.len()!=extents.len(){return Err("V27 root/extent census mismatch");}
-            let mut stage=PhoenixV27StageRoots{record:record.clone(),bindings:Vec::new()};
-            for r in &record.roots{
+            if record.roots.len()>16||record.used.iter().any(|u|u.root_kind!=1){return Err("V27 root/extent census mismatch");}
+            let mut filtered=record.clone();
+            filtered.roots.retain(|r|r.kind!=1||extents.contains_key(&r.user_data)||record.used.iter().any(|u|u.root_slot==r.root_slot));
+            if filtered.roots.len()!=extents.len(){return Err("V29 root/extent census mismatch");}
+            filtered.root_count=filtered.roots.len() as _;
+            let mut stage=PhoenixV27StageRoots{record:filtered.clone(),bindings:Vec::new()};
+            for r in &filtered.roots{
                 if r.kind!=1||r.words!=2||r.table_offset_dwords!=0||r.user_data%2!=0||r.user_data>102{return Err("V27 non-direct root");}
                 let need=*extents.get(&r.user_data).ok_or("V27 no load for direct root")?;
                 if stage.bindings.iter().any(|b|b.0==r.root_slot){return Err("V27 duplicate root slot");}
@@ -5187,6 +5191,12 @@ impl GraphicsContext {
     /// list's type. The list adopts the allocator, clears its commands and
     /// returns to recording. A reset abandons any submission that failed
     /// before retirement.
+    pub(crate) fn phoenix_v29_reset_closed_list(&mut self,list:GraphicsHandle,allocator:GraphicsHandle)->Result<(),GraphicsError>{
+        let l=self.command_lists.get(&list).ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if l.is_recording{return Err(GraphicsError::ResourceLifetimeViolation);}
+        if self.queues.values().any(|q|q.in_flight.iter().any(|sub|sub.list==list)){return Err(GraphicsError::ResourceLifetimeViolation);}
+        self.reset_command_list(list,allocator)
+    }
     pub fn reset_command_list(
         &mut self,
         list: GraphicsHandle,
@@ -7811,9 +7821,9 @@ impl GraphicsContext {
                             .resources
                             .get(&resource)
                             .ok_or(GraphicsError::InvalidResourceHandle)?;
-                        let read_len = (cbv_size as usize).min(need);
+                        if (cbv_size as usize)<need || res.device!=device {return Err(GraphicsError::InvalidDescriptor);}
                         let mut bytes = vec![0u8; need];
-                        Self::read_resource(res, memory, offset as usize, &mut bytes[..read_len])?;
+                        Self::read_resource(res, memory, offset as usize, &mut bytes)?;
                         resolved = Some(bytes);
                         break;
                     }
@@ -10459,3 +10469,5 @@ fn phoenix_v28_live_copy_state_after_barrier(){
 }
 
 // PHOENIX_FIRST_LIGHT_V28
+
+// PHOENIX_FIRST_LIGHT_V29

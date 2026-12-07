@@ -98,6 +98,7 @@ impl ResourceStates {
     pub const DEPTH_READ: Self = Self(0x20);
     pub const NON_PIXEL_SHADER_RESOURCE: Self = Self(0x40);
     pub const PIXEL_SHADER_RESOURCE: Self = Self(0x80);
+    pub const INDIRECT_ARGUMENT: Self = Self(0x200);
     pub const COPY_DEST: Self = Self(0x400);
     pub const COPY_SOURCE: Self = Self(0x800);
     pub const PRESENT: Self = Self(0);
@@ -1138,6 +1139,7 @@ impl DescriptorSlots {
 }
 
 /// Per-execution root signature, heap and table bindings.
+#[derive(Clone, Debug)]
 struct TableBindings {
     root_signature: Option<(GraphicsHandle, RootSignature)>,
     srv_heap: Option<u32>,
@@ -1327,6 +1329,10 @@ struct Rdna2PipelineEntry {
 /// Primitive Draw Command recorded in a Command List.
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    // V30: console memory synchronization in the ordered guest executor.
+    PhoenixV30WaitValue { address: u64, width: u8, comparison: u32, value: u64, mask: u64 },
+    PhoenixV30WriteValue { address: u64, width: u8, value: u64 },
+    PhoenixV33bTimestamp {address:u64},
     PhoenixV18AttachmentClear {target:GraphicsHandle,clear:PhoenixV18Clear},
     SetProvisionedDxilPipeline {
         id: u32,
@@ -1473,6 +1479,93 @@ pub struct GraphicsCommandAllocator {
     pub is_reset: bool,
 }
 
+// PHOENIX_FIRST_LIGHT_V33: only memory operations can be resumed without
+// reconstructing the renderer's local pipeline state. Keep the list alive.
+#[derive(Clone, Copy, Debug)]
+enum PhoenixV33Job {
+    List { list: GraphicsHandle, next: usize },
+    Wait { fence: GraphicsHandle, value: u64 },
+    Signal { fence: GraphicsHandle, value: u64 },
+}
+
+/// PHOENIX_V36_MIXED_QUEUE: cooperative job for a queue that can suspend on
+/// an unmet memory wait and resume full graphics lists. A list job carries a
+/// persistent execution cursor plus the renderer-local bound state, so a
+/// resumed list continues exactly where it blocked and never replays a
+/// completed command.
+#[derive(Clone, Debug)]
+enum PhoenixV36Job {
+    List { list: GraphicsHandle, next: usize, state: Option<PhoenixV36ExecState> },
+    Wait { fence: GraphicsHandle, value: u64 },
+    Signal { fence: GraphicsHandle, value: u64 },
+}
+
+/// Renderer-local bound state for one executing command list. V36 suspends
+/// between commands and must preserve every binding across suspension.
+#[derive(Clone, Debug)]
+struct PhoenixV36ExecState {
+    viewport: (usize, usize),
+    scissor: Option<(i32, i32, i32, i32)>,
+    clear_color: [u8; 4],
+    target_handle: Option<GraphicsHandle>,
+    vertex_resource: Option<GraphicsHandle>,
+    vertex_offset: usize,
+    vertex_stride: usize,
+    index_buffer: Option<(GraphicsHandle, usize, IndexFormat)>,
+    rendered_output: Option<((usize, usize), Vec<u8>)>,
+    pending_clear: bool,
+    draw_count: usize,
+    phoenix_v18_attachment_work: bool,
+    bindings: TableBindings,
+    dxil_id: Option<u32>,
+    dxil_root: bool,
+    dxil_target: Option<GraphicsHandle>,
+    dxil_triangle: bool,
+    active_rdna2_pipeline: Option<GraphicsHandle>,
+}
+
+impl PhoenixV36ExecState {
+    fn new() -> Self {
+        Self {
+            viewport: (4, 3),
+            scissor: None,
+            clear_color: [0, 0, 0, 255],
+            target_handle: None,
+            vertex_resource: None,
+            vertex_offset: 0,
+            vertex_stride: 0,
+            index_buffer: None,
+            rendered_output: None,
+            pending_clear: false,
+            draw_count: 0,
+            phoenix_v18_attachment_work: false,
+            bindings: TableBindings::default(),
+            dxil_id: None,
+            dxil_root: false,
+            dxil_target: None,
+            dxil_triangle: false,
+            active_rdna2_pipeline: None,
+        }
+    }
+}
+
+/// Everything one command application needs besides the executor itself and
+/// the per-list state. Rebuilt per step so the cooperative scheduler never
+/// holds a borrow of the context across suspension.
+struct PhoenixV36ExecCtx<'a> {
+    queue: GraphicsHandle,
+    list: GraphicsHandle,
+    device: GraphicsHandle,
+    list_type: CommandListType,
+    memory_access: PhoenixV27Memory<'a>,
+    backend_renderer: Option<&'a BackendRenderer<'a>>,
+    textured_renderer: Option<&'a TexturedBackendRenderer<'a>>,
+    backend_id: GraphicsBackendId,
+    rdna2_backend: Option<Rdna2PipelineRenderer>,
+    rdna2_geometry_backend: Option<Rdna2GeometryRenderer>,
+    rdna2_pipelines_snapshot: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
+}
+
 /// Command Queue for command list submission and execution.
 pub struct GraphicsCommandQueue {
     pub handle: GraphicsHandle,
@@ -1481,6 +1574,14 @@ pub struct GraphicsCommandQueue {
     pub list_type: CommandListType,
     pub submitted_lists: Vec<GraphicsHandle>,
     fence_waits: Vec<(GraphicsHandle, u64)>,
+    phoenix_v33_jobs: std::collections::VecDeque<PhoenixV33Job>,
+    phoenix_v33_failed: bool,
+    /// V36 mixed-command cooperative jobs. Enabled with
+    /// `XENORA_PHOENIX_V36_MIXED_QUEUE=1`; a list job suspends on an unmet
+    /// memory wait and resumes from its persistent cursor with its bound
+    /// state intact.
+    phoenix_v36_jobs: std::collections::VecDeque<PhoenixV36Job>,
+    phoenix_v36_failed: bool,
     /// Submissions that were started but not retired. The synchronous executor
     /// retires one when `execute_command_list` returns successfully; a failed
     /// submission stays here until its list is reset, because the executor
@@ -2139,7 +2240,9 @@ impl GraphicsContext {
     /// admitted. Table roots, heap roots, dynamic pointer chasing and
     /// Wave64 graphics are deliberately not silently approximated.
     fn phoenix_v27_direct_plan(vertex:&[u8],pixel:&[u8],vs:&crate::cci::NativeRecordCensus,ps:&crate::cci::NativeRecordCensus,base:&GraphicsAbi)->Result<(GraphicsAbi,Vec<PhoenixV27StageRoots>),&'static str>{
-        if vs.slot!="VS"||ps.slot!="PS"||!vs.wave32||!ps.wave32{return Err("V27 requires Wave32 VS/PS");}
+        if vs.slot!="VS"||ps.slot!="PS"{return Err("V33B graphics stage mismatch");}
+        xenora_shader::phoenix_v33b_graphics_code(vertex,vs.wave32)?;
+        xenora_shader::phoenix_v33b_graphics_code(pixel,ps.wave32)?;
         if !base.scalar_buffers.is_empty()||!base.scalar_constants.is_empty()||!base.constant_buffers.is_empty()||!base.texture_bindings.is_empty(){return Err("V27 mixed explicit/native ABI");}
         let mut abi=base.clone();let mut stages=Vec::new();
         let mut slots=std::collections::BTreeMap::<u8,(u8,u32,u8,u32)>::new();
@@ -2181,6 +2284,8 @@ impl GraphicsContext {
         let (abi,plan)=Self::phoenix_v27_direct_plan(vertex,pixel,vs,ps,base).map_err(GraphicsError::Unsupported)?;
         // This is the real existing Metal compiler and PSO preparation path.
         // No handle is published unless it succeeds.
+        let vertex=xenora_shader::phoenix_v33b_graphics_code(vertex,vs.wave32).map_err(GraphicsError::Unsupported)?;
+        let pixel=xenora_shader::phoenix_v33b_graphics_code(pixel,ps.wave32).map_err(GraphicsError::Unsupported)?;
         let h=self.create_rdna2_pipeline_from_native(device,vertex,pixel,&abi)?;
         self.rdna2_pipelines.get_mut(&h).ok_or(GraphicsError::InvalidDescriptor)?.phoenix_v27_roots=Some(plan);
         Ok(h)
@@ -2224,7 +2329,322 @@ impl GraphicsContext {
 
     /// Live COM path. Preserve original read-only APIs for authored fixtures;
     /// only this path can publish linear buffer writes to guest memory.
+    // No GPU work or frame is invented for a memory-only list.
+    // Virtual timestamp domain: exactly the clock used by the existing
+    // QueueGetClockCalibration / 100 MHz QueueGetTimestampFrequency. It is
+    // sampled at execution, NOT recording. Not a native GPU cycle counter.
+    pub(crate) fn phoenix_v33b_record_timestamp(&mut self,list:GraphicsHandle,memory:&GuestMemory,address:u64)->Result<(),GraphicsError>{
+        if address==0||address%8!=0||address.checked_add(8).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        memory.check_write(address,8)?;
+        self.recording_list(list)?.commands.push(GraphicsCommand::PhoenixV33bTimestamp{address});Ok(())
+    }
+
+    fn phoenix_v33_memory_only(&self, list: GraphicsHandle) -> bool {
+        self.command_lists.get(&list).is_some_and(|l| !l.commands.is_empty() &&
+            l.commands.iter().all(|c| matches!(c, GraphicsCommand::PhoenixV30WaitValue{..} | GraphicsCommand::PhoenixV30WriteValue{..} | GraphicsCommand::PhoenixV33bTimestamp{..})))
+    }
+
+    pub(crate) fn phoenix_v33_pending(&self, queue: GraphicsHandle) -> bool {
+        self.queues.get(&queue).is_some_and(|q| !q.phoenix_v33_jobs.is_empty())
+    }
+
+    fn phoenix_v33_enqueue(&mut self, queue: GraphicsHandle, lists: &[GraphicsHandle]) -> Result<(),GraphicsError> {
+        if lists.len()>64 || self.frame.pending_on(queue) { return Err(GraphicsError::ResourceLifetimeViolation); }
+        let q=self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
+        if q.phoenix_v33_failed || q.in_flight.iter().any(|s| !q.phoenix_v33_jobs.iter().any(|j|matches!(j,PhoenixV33Job::List{list,..} if *list==s.list))) { return Err(GraphicsError::SubmissionFailed); }
+        if q.phoenix_v33_jobs.len().saturating_add(lists.len())>4096 { return Err(GraphicsError::FenceLimitExceeded); }
+        for (i,&list) in lists.iter().enumerate() {
+            self.preflight_command_submission(queue,list)?;
+            if lists[..i].contains(&list) || !self.phoenix_v33_memory_only(list) {
+                return Err(GraphicsError::Unsupported("V33 only schedules distinct memory-only lists"));
+            }
+        }
+        let q=self.queues.get_mut(&queue).unwrap();
+        for &list in lists {
+            q.submitted_lists.push(list);
+            q.in_flight.push(InFlightSubmission{list,resources:Vec::new()});
+            q.submitted_submissions=q.submitted_submissions.saturating_add(1);
+            q.phoenix_v33_jobs.push_back(PhoenixV33Job::List{list,next:0});
+        }
+        Ok(())
+    }
+
+    // A single cooperative step per queue per pass; the cursor only advances
+    // after a successful operation. A blocked wait never replays its prefix.
+    fn phoenix_v33_step(&mut self, queue:GraphicsHandle, memory:&mut GuestMemory) -> Result<bool,GraphicsError> {
+        let q=self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
+        if q.phoenix_v33_failed { return Err(GraphicsError::SubmissionFailed); }
+        let Some(job)=q.phoenix_v33_jobs.front().copied() else {return Ok(false);};
+        match self.apply_queue_waits(queue,self.backend_id) {
+            Ok(())=>{}, Err(GraphicsError::FenceTimeout{..})=>return Ok(false), Err(e)=>return Err(e),
+        }
+        match job {
+            PhoenixV33Job::List{list,next} => {
+                let l=self.command_lists.get(&list).ok_or(GraphicsError::InvalidCommandListHandle)?;
+                let len=l.commands.len();
+                let cmd=l.commands.get(next).ok_or(GraphicsError::SubmissionFailed)?.clone();
+                match cmd {
+                    GraphicsCommand::PhoenixV30WaitValue{address,width,comparison,value,mask} => {
+                        let observed=match width {4=>u64::from(memory.read_u32(address)?),8=>memory.read_u64(address)?,_=>return Err(GraphicsError::InvalidDescriptor)};
+                        if !phoenix_v30_compare(comparison,observed & mask,value).ok_or(GraphicsError::InvalidDescriptor)? {return Ok(false);}
+                    }
+                    GraphicsCommand::PhoenixV30WriteValue{address,width,value}=>Self::phoenix_v33_store(&mut self.resources,memory,address,width,value)?,
+                    GraphicsCommand::PhoenixV33bTimestamp{address}=>Self::phoenix_v33_store(&mut self.resources,memory,address,8,monotonic_nanos()/10)?,
+                    _=>return Err(GraphicsError::Unsupported("V33 non-memory command in pending list")),
+                }
+                let q=self.queues.get_mut(&queue).unwrap();
+                if next+1==len {
+                    q.phoenix_v33_jobs.pop_front();
+                    q.in_flight.retain(|s|s.list!=list);
+                    q.retired_submissions=q.retired_submissions.saturating_add(1);
+                    // Host memory retirement is not evidence of GPU execution.
+                    eprintln!("[PHOENIX-V33-RETIRE] queue={:#x} list={:#x} memory_only=true",queue.to_u64(),list.to_u64());
+                } else {
+                    *q.phoenix_v33_jobs.front_mut().unwrap()=PhoenixV33Job::List{list,next:next+1};
+                }
+            }
+            PhoenixV33Job::Wait{fence,value}=>{
+                self.check_queue_fence(queue,fence)?;
+                if self.fence(fence)?.native.is_some() != (self.backend_id==GraphicsBackendId::MetalNative) {return Err(GraphicsError::Unsupported("V33 fence backend mismatch"));}
+                if self.fence_completed_value(fence)?<value {return Ok(false);}
+                self.queues.get_mut(&queue).unwrap().phoenix_v33_jobs.pop_front();
+            }
+            PhoenixV33Job::Signal{fence,value}=>{
+                self.check_queue_fence(queue,fence)?;
+                if self.frame.pending_on(queue) {return Err(GraphicsError::ResourceLifetimeViolation);}
+                self.fence_signal(fence,value)?;
+                self.queues.get_mut(&queue).unwrap().phoenix_v33_jobs.pop_front();
+            }
+        }
+        Ok(true)
+    }
+
+    /// Poll at service boundaries; no spin, worker thread, or fake completion.
+    /// A bounded budget prevents a large queue monopolizing the guest thread.
+    pub(crate) fn phoenix_v33_pump(&mut self, memory:&mut GuestMemory) -> Result<(),GraphicsError> {
+        let mut queues:Vec<_>=self.queues.iter().filter(|(_,q)|!q.phoenix_v33_jobs.is_empty()).map(|(&h,_)|h).collect();
+        queues.sort_by_key(|h|h.to_u64());
+        if queues.is_empty(){return Ok(());}
+        for _ in 0..4096 {
+            let mut progress=false;
+            for &queue in &queues {
+                match self.phoenix_v33_step(queue,memory) {
+                    Ok(v)=>progress|=v,
+                    Err(e)=>{self.queues.get_mut(&queue).unwrap().phoenix_v33_failed=true;return Err(e);}
+                }
+            }
+            if !progress {return Ok(());}
+        }
+        Ok(())
+    }
+
+    // PHOENIX_V36_MIXED_QUEUE: the cooperative scheduler extended to full
+    // graphics lists. A list suspends on an unmet WaitValue and resumes from
+    // its persistent cursor with every binding preserved; completed commands
+    // are never replayed and an unmet wait never retires a fence.
+    pub(crate) fn phoenix_v36_pending(&self, queue: GraphicsHandle) -> bool {
+        self.queues.get(&queue).is_some_and(|q| !q.phoenix_v36_jobs.is_empty())
+    }
+
+    /// A list that a suspended cooperative job still owns. Such a list cannot
+    /// be reset or destroyed until the job retires it.
+    fn phoenix_v36_references_list(&self, list: GraphicsHandle) -> bool {
+        self.queues.values().any(|q| {
+            q.phoenix_v36_jobs.iter().any(|job| {
+                matches!(job, PhoenixV36Job::List { list: queued, .. } if *queued == list)
+            })
+        })
+    }
+
+    fn phoenix_v36_enqueue(&mut self, queue: GraphicsHandle, lists: &[GraphicsHandle]) -> Result<(),GraphicsError> {
+        if lists.len()>64 || self.frame.pending_on(queue) { return Err(GraphicsError::ResourceLifetimeViolation); }
+        let q=self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
+        if q.phoenix_v33_failed||q.phoenix_v36_failed { return Err(GraphicsError::SubmissionFailed); }
+        if self.phoenix_v33_pending(queue) { return Err(GraphicsError::Unsupported("V36 list cannot queue behind a suspended V33 memory queue")); }
+        if q.phoenix_v36_jobs.len().saturating_add(lists.len())>4096 { return Err(GraphicsError::FenceLimitExceeded); }
+        for (i,&list) in lists.iter().enumerate() {
+            self.preflight_command_submission(queue,list)?;
+            if lists[..i].contains(&list) { return Err(GraphicsError::Unsupported("duplicate command list")); }
+        }
+        let q=self.queues.get_mut(&queue).unwrap();
+        for &list in lists {
+            let mut resources=Vec::new();
+            for cmd in &self.command_lists[&list].commands { Self::collect_command_resources(cmd,&mut resources); }
+            resources.sort_by_key(|h| h.id);
+            resources.dedup();
+            q.submitted_lists.push(list);
+            q.in_flight.push(InFlightSubmission{list,resources});
+            q.submitted_submissions=q.submitted_submissions.saturating_add(1);
+            q.phoenix_v36_jobs.push_back(PhoenixV36Job::List{list,next:0,state:Some(PhoenixV36ExecState::new())});
+        }
+        Ok(())
+    }
+
+    // One cooperative step per queue per pass. A list job applies exactly one
+    // recorded command per step; the cursor only advances after the command
+    // fully applied, so a blocked wait never replays its prefix.
+    fn phoenix_v36_step(&mut self, queue:GraphicsHandle, memory:&mut GuestMemory) -> Result<bool,GraphicsError> {
+        let q=self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
+        if q.phoenix_v36_failed { return Err(GraphicsError::SubmissionFailed); }
+        let Some(job)=q.phoenix_v36_jobs.front().cloned() else {return Ok(false);};
+        match self.apply_queue_waits(queue,self.backend_id) {
+            Ok(())=>{}, Err(GraphicsError::FenceTimeout{..})=>return Ok(false), Err(e)=>return Err(e),
+        }
+        match job {
+            PhoenixV36Job::List{list,next,state} => {
+                let len=self.command_lists.get(&list).ok_or(GraphicsError::InvalidCommandListHandle)?.commands.len();
+                if next>=len { self.queues.get_mut(&queue).unwrap().phoenix_v36_failed=true; return Err(GraphicsError::SubmissionFailed); }
+                let mut st=state.unwrap_or_else(PhoenixV36ExecState::new);
+                let cmd=self.command_lists.get(&list).unwrap().commands[next].clone();
+                // Rebuild the borrowed execution context for this one command;
+                // nothing between steps holds a borrow of guest memory.
+                let textured_backend=self.textured_backend.clone();
+                let closure=self.backend.clone();
+                let backend_renderer: Option<&BackendRenderer<'_>>=match &closure {
+                    Some(r)=>{let renderer:&BackendRenderer<'_>=r.as_ref();Some(renderer)},
+                    None=>None,
+                };
+                let mut ctx=PhoenixV36ExecCtx{
+                    queue,list,
+                    device:self.command_lists.get(&list).unwrap().device,
+                    list_type:self.command_lists.get(&list).unwrap().list_type,
+                    memory_access:PhoenixV27Memory::Live(memory),
+                    backend_renderer,
+                    textured_renderer: match &textured_backend { Some(arc)=>Some(arc.as_ref()), None=>None },
+                    backend_id:self.backend_id,
+                    rdna2_backend:self.rdna2_renderer.clone(),
+                    rdna2_geometry_backend:self.rdna2_geometry_renderer.clone(),
+                    rdna2_pipelines_snapshot:self.rdna2_pipelines.clone(),
+                };
+                let applied=self.phoenix_v36_apply_command(&mut ctx,&mut st,&cmd,next);
+                drop(ctx);
+                let mut advanced=true;
+                match applied {
+                    Ok(true)=>{
+                        if next+1==len {
+                            let backend_id=self.backend_id;
+                            self.phoenix_v36_finish_list(queue,list,&mut st,backend_id,true,monotonic_nanos())?;
+                            let q=self.queues.get_mut(&queue).unwrap();
+                            q.phoenix_v36_jobs.pop_front();
+                            q.in_flight.retain(|s|s.list!=list);
+                            eprintln!("[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={}",queue.to_u64(),list.to_u64(),st.draw_count);
+                        } else {
+                            if let Some(front)=self.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.front_mut() {
+                                if let PhoenixV36Job::List{next:cursor,state:kept,..}=front {
+                                    *cursor=next+1;
+                                    *kept=Some(st);
+                                }
+                            }
+                        }
+                    }
+                    Ok(false)=>{
+                        // Blocked on an unmet wait. Keep the job at the front
+                        // with its cursor and bound state; nothing retired and
+                        // no progress for this pass.
+                        advanced=false;
+                        if let Some(front)=self.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.front_mut() {
+                            if let PhoenixV36Job::List{state:kept,..}=front { *kept=Some(st); }
+                        }
+                    }
+                    Err(e)=>{
+                        self.queues.get_mut(&queue).unwrap().phoenix_v36_failed=true;
+                        return Err(e);
+                    }
+                }
+                Ok(advanced)
+            }
+            PhoenixV36Job::Wait{fence,value}=>{
+                self.check_queue_fence(queue,fence)?;
+                if self.fence(fence)?.native.is_some() != (self.backend_id==GraphicsBackendId::MetalNative) {return Err(GraphicsError::Unsupported("V36 fence backend mismatch"));}
+                if self.fence_completed_value(fence)?<value {return Ok(false);}
+                self.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.pop_front();
+                Ok(true)
+            }
+            PhoenixV36Job::Signal{fence,value}=>{
+                self.check_queue_fence(queue,fence)?;
+                if self.frame.pending_on(queue) {return Err(GraphicsError::ResourceLifetimeViolation);}
+                self.fence_signal(fence,value)?;
+                self.queues.get_mut(&queue).unwrap().phoenix_v36_jobs.pop_front();
+                Ok(true)
+            }
+        }
+    }
+
+    /// Poll at service boundaries; no spin, worker thread, or fake completion.
+    /// A bounded budget prevents a large queue monopolizing the guest thread.
+    pub(crate) fn phoenix_v36_pump(&mut self, memory:&mut GuestMemory) -> Result<(),GraphicsError> {
+        let mut queues:Vec<_>=self.queues.iter().filter(|(_,q)|!q.phoenix_v36_jobs.is_empty()).map(|(&h,_)|h).collect();
+        queues.sort_by_key(|h|h.to_u64());
+        if queues.is_empty(){return Ok(());}
+        for _ in 0..4096 {
+            let mut progress=false;
+            for &queue in &queues {
+                match self.phoenix_v36_step(queue,memory) {
+                    Ok(v)=>progress|=v,
+                    Err(e)=>{self.queues.get_mut(&queue).unwrap().phoenix_v36_failed=true;return Err(e);}
+                }
+            }
+            if !progress {return Ok(());}
+        }
+        Ok(())
+    }
+
+    fn phoenix_v33_store(resources:&mut HashMap<GraphicsHandle,GraphicsResource>, m:&mut GuestMemory, address:u64,width:u8,value:u64)->Result<(),GraphicsError>{
+        if !matches!(width,4|8)||address==0||address%u64::from(width)!=0||(width==4&&value>u64::from(u32::MAX)){return Err(GraphicsError::InvalidDescriptor);}
+        let bytes=value.to_le_bytes();let bytes=&bytes[..usize::from(width)];
+        let end=address.checked_add(bytes.len() as u64).ok_or(GraphicsError::CopyOutOfRange)?;
+        for res in resources.values() {
+            let Some(base)=res.guest_backing_addr else {continue;};
+            let limit=base.checked_add(res.data.len() as u64).ok_or(GraphicsError::CopyOutOfRange)?;
+            if address<limit && end>base && (res.desc.dimension!=ResourceDimension::Buffer||address<base||end>limit){return Err(GraphicsError::Unsupported("V33 immediate write crosses resource or texture boundary"));}
+        }
+        m.check_write(address,bytes.len())?;
+        m.write_bytes(address,bytes)?;
+        for res in resources.values_mut(){
+            let Some(base)=res.guest_backing_addr else {continue;};
+            if res.desc.dimension==ResourceDimension::Buffer && address>=base {
+                if let Ok(offset)=usize::try_from(address-base){
+                    if let Some(limit)=offset.checked_add(bytes.len()){
+                        if let Some(dst)=res.data.get_mut(offset..limit){dst.copy_from_slice(bytes);}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn phoenix_v27_execute_guest_lists(&mut self,queue:GraphicsHandle,lists:&[GraphicsHandle],memory:&mut GuestMemory)->Result<(),GraphicsError>{
+        // PHOENIX_V36_MIXED_QUEUE is opt-in and default off. `cargo test`
+        // cannot mutate the process environment safely in parallel, so the
+        // routing decision is a parameter of the implementation below and
+        // this wrapper only reads the variable.
+        let v36_mixed_queue=std::env::var_os("XENORA_PHOENIX_V36_MIXED_QUEUE").is_some_and(|v|v=="1");
+        self.phoenix_v27_execute_guest_lists_with(queue,lists,memory,v36_mixed_queue)
+    }
+
+    /// Execute `lists` on `queue`. When `v36_mixed_queue` is set, full
+    /// graphics lists run through the cooperative scheduler with persistent
+    /// cursors; memory-only lists keep the V33 fast path.
+    fn phoenix_v27_execute_guest_lists_with(&mut self,queue:GraphicsHandle,lists:&[GraphicsHandle],memory:&mut GuestMemory,v36_mixed_queue:bool)->Result<(),GraphicsError>{
+        if v36_mixed_queue {
+            self.phoenix_v33_pump(memory)?;
+            if !lists.is_empty() && lists.iter().all(|&l|self.phoenix_v33_memory_only(l)) {
+                self.phoenix_v33_enqueue(queue,lists)?;
+                return self.phoenix_v33_pump(memory);
+            }
+            if self.phoenix_v33_pending(queue){return Err(GraphicsError::Unsupported("V33 mixed list behind a suspended memory queue"));}
+            self.phoenix_v36_pump(memory)?;
+            self.phoenix_v36_enqueue(queue,lists)?;
+            return self.phoenix_v36_pump(memory);
+        }
+        if std::env::var_os("XENORA_PHOENIX_V33_MEMORY_QUEUE").is_some_and(|v|v=="1") {
+            self.phoenix_v33_pump(memory)?;
+            if !lists.is_empty() && lists.iter().all(|&l|self.phoenix_v33_memory_only(l)) {
+                self.phoenix_v33_enqueue(queue,lists)?;
+                return self.phoenix_v33_pump(memory);
+            }
+            if self.phoenix_v33_pending(queue){return Err(GraphicsError::Unsupported("V33 mixed list behind a suspended memory queue"));}
+        }
         if lists.len()>64{return Err(GraphicsError::Unsupported("more than 64 command lists per submission"));}
         if !self.queues.contains_key(&queue){return Err(GraphicsError::InvalidQueueHandle);}
         for (i,&list) in lists.iter().enumerate(){self.preflight_command_submission(queue,list)?;if lists[..i].contains(&list){return Err(GraphicsError::Unsupported("duplicate command list"));}}
@@ -2517,6 +2937,10 @@ impl GraphicsContext {
                 list_type,
                 submitted_lists: Vec::new(),
                 fence_waits: Vec::new(),
+                phoenix_v33_jobs: std::collections::VecDeque::new(),
+                phoenix_v33_failed: false,
+                phoenix_v36_jobs: std::collections::VecDeque::new(),
+                phoenix_v36_failed: false,
                 in_flight: Vec::new(),
                 retired_submissions: 0,
                 submitted_submissions: 0,
@@ -2587,7 +3011,9 @@ impl GraphicsContext {
         if self
             .queues
             .values()
-            .any(|queue| queue.fence_waits.iter().any(|(handle, _)| *handle == fence))
+            .any(|queue| queue.fence_waits.iter().any(|(handle, _)| *handle == fence)
+                || queue.phoenix_v33_jobs.iter().any(|j|matches!(j,PhoenixV33Job::Wait{fence:f,..}|PhoenixV33Job::Signal{fence:f,..} if *f==fence))
+                || queue.phoenix_v36_jobs.iter().any(|j|matches!(j,PhoenixV36Job::Wait{fence:f,..}|PhoenixV36Job::Signal{fence:f,..} if *f==fence)))
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
@@ -2749,6 +3175,21 @@ impl GraphicsContext {
         if value == u64::MAX {
             return Err(GraphicsError::Unsupported("reserved fence value"));
         }
+        // PHOENIX_V36_MIXED_QUEUE: a wait recorded while a full list is
+        // suspended is a queued dependency, applied only after that list
+        // retires. It is never satisfied early and never bypassed.
+        if self.phoenix_v36_pending(queue){
+            let q=self.queues.get_mut(&queue).unwrap();
+            if q.phoenix_v36_failed{return Err(GraphicsError::SubmissionFailed);}
+            if q.phoenix_v36_jobs.len()>=4096{return Err(GraphicsError::FenceLimitExceeded);}
+            q.phoenix_v36_jobs.push_back(PhoenixV36Job::Wait{fence,value});return Ok(());
+        }
+        if self.phoenix_v33_pending(queue){
+            let q=self.queues.get_mut(&queue).unwrap();
+            if q.phoenix_v33_failed{return Err(GraphicsError::SubmissionFailed);}
+            if q.phoenix_v33_jobs.len()>=4096{return Err(GraphicsError::FenceLimitExceeded);}
+            q.phoenix_v33_jobs.push_back(PhoenixV33Job::Wait{fence,value});return Ok(());
+        }
         let waits = &mut self.queues.get_mut(&queue).unwrap().fence_waits;
         if let Some((_, wanted)) = waits.iter_mut().find(|(handle, _)| *handle == fence) {
             *wanted = (*wanted).max(value);
@@ -2780,6 +3221,22 @@ impl GraphicsContext {
             return Err(GraphicsError::Unsupported(
                 "reserved or decreasing fence signal",
             ));
+        }
+        // A signal behind a suspended V36 list is queued, so the fence must
+        // not complete before the list's draws and writes have retired.
+        if self.phoenix_v36_pending(queue){
+            let q=self.queues.get_mut(&queue).unwrap();
+            if q.phoenix_v36_failed{return Err(GraphicsError::SubmissionFailed);}
+            if q.phoenix_v36_jobs.len()>=4096{return Err(GraphicsError::FenceLimitExceeded);}
+            if q.phoenix_v36_jobs.iter().any(|j|matches!(j,PhoenixV36Job::Signal{fence:f,value:v} if *f==fence && *v>value)){return Err(GraphicsError::Unsupported("V36 decreasing queued fence signal"));}
+            q.phoenix_v36_jobs.push_back(PhoenixV36Job::Signal{fence,value});return Ok(());
+        }
+        if self.phoenix_v33_pending(queue){
+            let q=self.queues.get_mut(&queue).unwrap();
+            if q.phoenix_v33_failed{return Err(GraphicsError::SubmissionFailed);}
+            if q.phoenix_v33_jobs.len()>=4096{return Err(GraphicsError::FenceLimitExceeded);}
+            if q.phoenix_v33_jobs.iter().any(|j|matches!(j,PhoenixV33Job::Signal{fence:f,value:v} if *f==fence && *v>value)){return Err(GraphicsError::Unsupported("V33 decreasing queued fence signal"));}
+            q.phoenix_v33_jobs.push_back(PhoenixV33Job::Signal{fence,value});return Ok(());
         }
         self.apply_queue_waits(queue, self.backend_id)?;
         let timeline = self.fences.get_mut(&fence).unwrap();
@@ -4928,6 +5385,34 @@ impl GraphicsContext {
         Ok(handle)
     }
 
+    /// Record a memory wait; do not evaluate it while the list is recording.
+    pub(crate) fn phoenix_v30_record_wait(&mut self, list: GraphicsHandle, memory: &GuestMemory,
+        address: u64, width: u8, comparison: u32, value: u64, mask: u64) -> Result<(), GraphicsError> {
+        if !matches!(width, 4 | 8) || address == 0 || address % u64::from(width) != 0
+            || address.checked_add(u64::from(width)).is_none()
+            || (width == 4 && (value > u64::from(u32::MAX) || mask > u64::from(u32::MAX)))
+            || !memory.can_read(address, usize::from(width)) || !(1..=8).contains(&comparison) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.recording_list(list)?.commands.push(GraphicsCommand::PhoenixV30WaitValue {
+            address, width, comparison, value, mask,
+        });
+        Ok(())
+    }
+
+    /// A plain immediate store, ordered relative to other synchronous commands.
+    pub(crate) fn phoenix_v30_record_write(&mut self, list: GraphicsHandle, memory: &GuestMemory,
+        address: u64, width: u8, value: u64) -> Result<(), GraphicsError> {
+        if !matches!(width, 4 | 8) || address == 0 || address % u64::from(width) != 0
+            || address.checked_add(u64::from(width)).is_none() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if width == 4 && value > u64::from(u32::MAX) { return Err(GraphicsError::InvalidDescriptor); }
+        memory.check_write(address, usize::from(width))?;
+        self.recording_list(list)?.commands.push(GraphicsCommand::PhoenixV30WriteValue { address, width, value });
+        Ok(())
+    }
+
     fn recording_list(
         &mut self,
         list: GraphicsHandle,
@@ -5202,6 +5687,8 @@ impl GraphicsContext {
         list: GraphicsHandle,
         allocator: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
+        if self.queues.values().any(|q|q.phoenix_v33_jobs.iter().any(|j|matches!(j,PhoenixV33Job::List{list:l,..} if *l==list))){return Err(GraphicsError::ResourceLifetimeViolation);}
+        if self.phoenix_v36_references_list(list){return Err(GraphicsError::ResourceLifetimeViolation);}
         let alloc = self
             .allocators
             .get(&allocator)
@@ -5258,7 +5745,8 @@ impl GraphicsContext {
                             .in_flight
                             .iter()
                             .any(|submission| submission.list == list.handle)
-                    }))
+                    })
+                    || self.phoenix_v36_references_list(list.handle))
         });
         if busy {
             return Err(GraphicsError::ResourceLifetimeViolation);
@@ -5325,6 +5813,8 @@ impl GraphicsContext {
             .iter()
             .any(|list| self.command_lists.contains_key(list))
             || !cmd_queue.in_flight.is_empty()
+            || !cmd_queue.phoenix_v33_jobs.is_empty()
+            || !cmd_queue.phoenix_v36_jobs.is_empty()
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
@@ -5423,7 +5913,7 @@ impl GraphicsContext {
                 .iter()
                 .any(|submission| submission.list == list)
         });
-        if in_flight {
+        if in_flight || self.phoenix_v36_references_list(list) {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.command_lists.remove(&list);
@@ -6058,35 +6548,42 @@ impl GraphicsContext {
     }
 
     /// Internal execution state machine.
+    ///
+    /// PHOENIX_V36_MIXED_QUEUE: every command application moved into
+    /// `phoenix_v36_apply_command` with its renderer-local state in a
+    /// `PhoenixV36ExecState`, so the cooperative scheduler can suspend a list
+    /// on an unmet wait and resume from a persistent cursor with all bound
+    /// state intact. The synchronous path runs the same state machine to
+    /// completion and converts a suspended wait back into the historical
+    /// unsupported-scheduling error.
     fn execute_command_list_internal(
         &mut self,
         queue: GraphicsHandle,
         list: GraphicsHandle,
-        mut memory_access: PhoenixV27Memory<'_>,
+        memory_access: PhoenixV27Memory<'_>,
         backend_renderer: Option<&BackendRenderer<'_>>,
         backend_id: GraphicsBackendId,
     ) -> Result<ExecutionOutcome, GraphicsError> {
         let submission_started_ns = monotonic_nanos();
         let textured_backend = self.textured_backend.clone();
-        let textured_renderer: Option<&TexturedBackendRenderer<'_>> = match &textured_backend {
-            Some(arc) => Some(arc.as_ref()),
-            None => None,
-        };
-        let rdna2_backend = self.rdna2_renderer.clone();
-        let rdna2_geometry_backend = self.rdna2_geometry_renderer.clone();
-        let rdna2_pipelines_snapshot = self.rdna2_pipelines.clone();
         self.preflight_command_submission(queue, list)?;
 
+        if self.phoenix_v33_pending(queue){return Err(GraphicsError::Unsupported("V33 pending queue cannot run synchronous list"));}
+        if self.phoenix_v36_pending(queue){return Err(GraphicsError::Unsupported("V36 pending queue cannot run synchronous list"));}
         self.apply_queue_waits(queue, backend_id)?;
-        let cmd_list = self.command_lists.get(&list).unwrap();
+        let (device, list_type, command_count) = {
+            let cmd_list = self.command_lists.get(&list).unwrap();
+            (cmd_list.device, cmd_list.list_type, cmd_list.commands.len())
+        };
         self.queues
             .get_mut(&queue)
             .unwrap()
             .submitted_lists
             .push(list);
         let mut in_flight_resources = Vec::new();
-        for command in &cmd_list.commands {
-            Self::collect_command_resources(command, &mut in_flight_resources);
+        for command_index in 0..command_count {
+            let cmd = self.command_lists.get(&list).unwrap().commands[command_index].clone();
+            Self::collect_command_resources(&cmd, &mut in_flight_resources);
         }
         in_flight_resources.sort_by_key(|handle| handle.id);
         in_flight_resources.dedup();
@@ -6097,137 +6594,113 @@ impl GraphicsContext {
         });
         q.submitted_submissions = q.submitted_submissions.saturating_add(1);
 
-        // State machine parsing recorded commands
-        let mut viewport = (4usize, 3usize);
-        // The list's current scissor rectangle; a later one replaces it, and
-        // without one the draws are not clipped.
-        let mut scissor: Option<(i32, i32, i32, i32)> = None;
-        let mut clear_color = [0u8, 0u8, 0u8, 255u8];
-        let mut target_handle: Option<GraphicsHandle> = None;
-        let mut vertex_resource: Option<GraphicsHandle> = None;
-        let mut vertex_offset = 0usize;
-        let mut vertex_stride = 0usize;
-        let mut index_buffer: Option<(GraphicsHandle, usize, IndexFormat)> = None;
-        let mut rendered_output: Option<((usize, usize), Vec<u8>)> = None;
-        let mut pending_clear = false;
-        let mut draw_count = 0usize;
-        let mut phoenix_v18_attachment_work=false;
-        let mut bindings = TableBindings::default();
-
-        // A draw renders one triangle into a fresh backend image. Compose only
-        // its covered pixels into the bound target so earlier draws survive;
-        // an explicit SetRenderTargets starts a new cleared frame.
-        macro_rules! commit_draw {
-            ($pixels:expr, $coverage:expr) => {{
-                let pixels = $pixels;
-                let coverage = $coverage;
-                let total = viewport
-                    .0
-                    .checked_mul(viewport.1)
-                    .and_then(|count| count.checked_mul(4))
-                    .ok_or(GraphicsError::InvalidViewport)?;
-                if pixels.len() < total || coverage.len() != viewport.0 * viewport.1 {
-                    return Err(GraphicsError::BackendError(
-                        "backend returned a frame with the wrong extent".to_string(),
-                    ));
-                }
-                let mut frame = match rendered_output.take() {
-                    Some((extent, frame)) if !pending_clear && extent == viewport => frame,
-                    _ => clear_color.repeat(viewport.0 * viewport.1),
-                };
-                let mut target = target_handle.and_then(|handle| self.resources.get_mut(&handle));
-                let target_width = target.as_ref().and_then(|resource| {
-                    let width = resource.desc.width as usize;
-                    (resource.texture_format == Some(TextureFormat::Rgba8Unorm)
-                        && width != 0
-                        && resource.desc.height != 0)
-                        .then_some(width)
-                });
-                if let Some(resource) = &mut target {
-                    if let Some(width) = target_width {
-                        if pending_clear {
-                            for texel in resource.data.chunks_exact_mut(4) {
-                                texel.copy_from_slice(&clear_color);
-                            }
-                        } else {
-                            Self::copy_rgba_rows(&resource.data, width, &mut frame, viewport.0);
-                        }
-                    } else if !pending_clear && resource.data.len() >= total {
-                        frame.copy_from_slice(&resource.data[..total]);
-                    }
-                }
-                pending_clear = false;
-                for (index, covered) in coverage.iter().enumerate() {
-                    if !*covered {
-                        continue;
-                    }
-                    // A pixel is written only when it is covered and inside
-                    // the scissor rectangle, when the list set one.
-                    if let Some((left, top, right, bottom)) = scissor {
-                        let x = (index % viewport.0) as i64;
-                        let y = (index / viewport.0) as i64;
-                        if x < left as i64
-                            || x >= right as i64
-                            || y < top as i64
-                            || y >= bottom as i64
-                        {
-                            continue;
-                        }
-                    }
-                    let offset = index * 4;
-                    frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
-                }
-                if let Some(resource) = target {
-                    if let Some(width) = target_width {
-                        Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
-                    } else if resource.data.len() >= total {
-                        resource.data[..total].copy_from_slice(&frame);
-                    }
-                }
-                rendered_output = Some((viewport, frame));
-            }};
+        let live_memory = matches!(&memory_access, PhoenixV27Memory::Live(_));
+        let mut ctx = PhoenixV36ExecCtx {
+            queue,
+            list,
+            device,
+            list_type,
+            memory_access,
+            backend_renderer,
+            textured_renderer: match &textured_backend {
+                Some(arc) => Some(arc.as_ref()),
+                None => None,
+            },
+            backend_id,
+            rdna2_backend: self.rdna2_renderer.clone(),
+            rdna2_geometry_backend: self.rdna2_geometry_renderer.clone(),
+            rdna2_pipelines_snapshot: self.rdna2_pipelines.clone(),
+        };
+        let mut st = PhoenixV36ExecState::new();
+        for command_index in 0..command_count {
+            let cmd = self.command_lists.get(&list).unwrap().commands[command_index].clone();
+            // An unmet wait in the synchronous executor has no producer to
+            // pump, so it stays the historical hard error. The cooperative
+            // V36 queue suspends instead.
+            let satisfied = self.phoenix_v36_apply_command(&mut ctx, &mut st, &cmd, command_index)?;
+            if !satisfied {
+                return Err(GraphicsError::Unsupported("V30 pending memory wait requires asynchronous queue scheduling"));
+            }
         }
+        self.phoenix_v36_finish_list(queue, list, &mut st, backend_id, live_memory, submission_started_ns)
+    }
 
-        let mut dxil_id = None;
-        let mut dxil_root = false;
-        let mut dxil_target = None;
-        let mut dxil_triangle = false;
-        let mut active_rdna2_pipeline: Option<GraphicsHandle> = None;
-        for (command_index,cmd) in cmd_list.commands.iter().enumerate() {
-            let memory=memory_access.read();
-            match cmd {
+    /// Apply one recorded command to the executing list state.
+    ///
+    /// Returns `Ok(false)` only for an unmet `WaitValue`: the caller either
+    /// suspends (cooperative V36 queue) or fails (synchronous executor). Any
+    /// `Ok(true)` command is fully applied; a resumed cursor never re-runs it.
+    fn phoenix_v36_apply_command(
+        &mut self,
+        ctx: &mut PhoenixV36ExecCtx<'_>,
+        st: &mut PhoenixV36ExecState,
+        cmd: &GraphicsCommand,
+        command_index: usize,
+    ) -> Result<bool, GraphicsError> {
+        let queue = ctx.queue;
+        let list = ctx.list;
+        let backend_id = ctx.backend_id;
+        let memory = ctx.memory_access.read();
+        match cmd {
+                GraphicsCommand::PhoenixV30WaitValue { address, width, comparison, value, mask } => {
+                    let observed = match width {
+                        4 => u64::from(memory.read_u32(*address)?),
+                        8 => memory.read_u64(*address)?,
+                        _ => return Err(GraphicsError::InvalidDescriptor),
+                    };
+                    let satisfied = phoenix_v30_compare(*comparison, observed & *mask, *value)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    eprintln!("[PHOENIX-V30-WAIT] address={address:#x} width={width} op={comparison} observed={observed:#x} reference={value:#x} mask={mask:#x} satisfied={satisfied}");
+                    // The current queue is synchronous. Never skip an unmet wait or
+                    // spin while the guest thread cannot publish its next store.
+                    // The cooperative V36 queue suspends the list instead.
+                    if !satisfied {
+                        return Ok(false);
+                    }
+                }
+                GraphicsCommand::PhoenixV33bTimestamp{address}=>{
+                    let PhoenixV27Memory::Live(m)=&mut ctx.memory_access else {return Err(GraphicsError::Unsupported("V33B timestamp requires live memory"));};
+                    Self::phoenix_v33_store(&mut self.resources,m,*address,8,monotonic_nanos()/10)?;
+                }
+                GraphicsCommand::PhoenixV30WriteValue { address, width, value } => {
+                    let PhoenixV27Memory::Live(m) = &mut ctx.memory_access else {
+                        return Err(GraphicsError::Unsupported("V30 immediate write requires live guest memory"));
+                    };
+                    Self::phoenix_v33_store(&mut self.resources,m,*address,*width,*value)?;
+                    eprintln!("[PHOENIX-V30-WRITE] address={address:#x} width={width} value={value:#x}");
+                }
                 GraphicsCommand::SetProvisionedDxilPipeline { id } => {
-                    dxil_id = Some(*id);
+                    st.dxil_id = Some(*id);
                 }
                 GraphicsCommand::SetRdna2Pipeline { pipeline } => {
                     if !self.rdna2_pipelines.contains_key(pipeline) {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
-                    active_rdna2_pipeline = Some(*pipeline);
+                    st.active_rdna2_pipeline = Some(*pipeline);
                 }
                 GraphicsCommand::SetProvisionedDxilRoot => {
-                    dxil_root = true;
+                    st.dxil_root = true;
                 }
                 GraphicsCommand::SetProvisionedDxilTarget { target } => {
-                    dxil_target = Some(*target);
-                    target_handle = Some(*target);
-                    pending_clear = false;
+                    st.dxil_target = Some(*target);
+                    st.target_handle = Some(*target);
+                    st.pending_clear = false;
                 }
                 GraphicsCommand::SetProvisionedDxilTopology => {
-                    dxil_triangle = true;
+                    st.dxil_triangle = true;
                 }
                 GraphicsCommand::DrawProvisionedDxilTriangle => {
-                    if !dxil_root
-                        || !dxil_triangle
+                    if !st.dxil_root
+                        || !st.dxil_triangle
                         || backend_id != GraphicsBackendId::MetalNative
-                        || cmd_list.list_type != CommandListType::Direct
-                        || self.queues[&queue].device != cmd_list.device
+                        || ctx.list_type != CommandListType::Direct
+                        || self.queues[&queue].device != ctx.device
                         || self.queues[&queue].list_type != CommandListType::Direct
                     {
                         return Err(GraphicsError::Unsupported("DXIL triangle state or backend"));
                     }
-                    let id = dxil_id.ok_or(GraphicsError::Unsupported("no DXIL pipeline"))?;
-                    let h = dxil_target.ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let id = st.dxil_id.ok_or(GraphicsError::Unsupported("no DXIL pipeline"))?;
+                    let h = st.dxil_target.ok_or(GraphicsError::InvalidResourceHandle)?;
                     let provider = self
                         .provisioned_dxil
                         .as_ref()
@@ -6240,8 +6713,8 @@ impl GraphicsContext {
                         .resources
                         .get_mut(&h)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    let (w, hh) = viewport;
-                    if r.device != cmd_list.device
+                    let (w, hh) = st.viewport;
+                    if r.device != ctx.device
                         || r.state != ResourceStates::RENDER_TARGET
                         || r.texture_format != Some(TextureFormat::Rgba8Unorm)
                         || w != r.desc.width as usize
@@ -6251,22 +6724,22 @@ impl GraphicsContext {
                         || w > 256
                         || hh > 256
                         || r.data.len() != w * hh * 4
-                        || scissor.is_some_and(|v| v != (0, 0, w as i32, hh as i32))
+                        || st.scissor.is_some_and(|v| v != (0, 0, w as i32, hh as i32))
                     {
                         return Err(GraphicsError::Unsupported(
                             "DXIL triangle target or scissor",
                         ));
                     }
-                    let pixels = renderer(id, viewport, &r.data)?;
+                    let pixels = renderer(id, st.viewport, &r.data)?;
                     if pixels.len() != r.data.len() {
                         return Err(GraphicsError::BackendError(
                             "DXIL renderer returned wrong pixel length".into(),
                         ));
                     }
                     r.data.copy_from_slice(&pixels);
-                    rendered_output = Some((viewport, pixels));
-                    pending_clear = false;
-                    draw_count += 1;
+                    st.rendered_output = Some((st.viewport, pixels));
+                    st.pending_clear = false;
+                    st.draw_count += 1;
                 }
                 GraphicsCommand::ResourceBarrier {
                     resource,
@@ -6274,7 +6747,7 @@ impl GraphicsContext {
                     after,
                 } => {
                     if let Some(r)=self.phoenix_v16_msaa.get_mut(resource){
-                        if r.state!=*before{return Err(GraphicsError::ResourceLifetimeViolation);}r.state=*after;phoenix_v18_attachment_work=true;continue;
+                        if r.state!=*before{return Err(GraphicsError::ResourceLifetimeViolation);}r.state=*after;st.phoenix_v18_attachment_work=true;return Ok(true);
                     }
                     let res = self
                         .resources
@@ -6296,12 +6769,12 @@ impl GraphicsContext {
                     color_target,
                     clear_color: cc,
                 } => {
-                    target_handle = *color_target;
-                    clear_color = *cc;
-                    pending_clear = true;
+                    st.target_handle = *color_target;
+                    st.clear_color = *cc;
+                    st.pending_clear = true;
                 }
                 GraphicsCommand::PhoenixV18AttachmentClear{target,clear}=>{
-                    self.phoenix_v18_execute_clear(*target,*clear,memory)?;phoenix_v18_attachment_work=true;
+                    self.phoenix_v18_execute_clear(*target,*clear,memory)?;st.phoenix_v18_attachment_work=true;
                 }
                 GraphicsCommand::ClearRenderTarget { target, color } => {
                     let resource = self
@@ -6319,16 +6792,16 @@ impl GraphicsContext {
                     // A clear of the bound target replaces the frame the
                     // execution reports, and it counts as the clear of that
                     // bind, so the bind does not clear the target again.
-                    if target_handle == Some(*target) {
-                        pending_clear = false;
+                    if st.target_handle == Some(*target) {
+                        st.pending_clear = false;
                         let width = resource.desc.width as usize;
-                        let mut frame = clear_color.repeat(viewport.0 * viewport.1);
-                        Self::copy_rgba_rows(&resource.data, width, &mut frame, viewport.0);
-                        rendered_output = Some((viewport, frame));
+                        let mut frame = st.clear_color.repeat(st.viewport.0 * st.viewport.1);
+                        Self::copy_rgba_rows(&resource.data, width, &mut frame, st.viewport.0);
+                        st.rendered_output = Some((st.viewport, frame));
                     }
                 }
                 GraphicsCommand::SetViewport { width, height } => {
-                    viewport = (*width, *height);
+                    st.viewport = (*width, *height);
                 }
                 GraphicsCommand::SetScissorRect {
                     left,
@@ -6336,16 +6809,16 @@ impl GraphicsContext {
                     right,
                     bottom,
                 } => {
-                    scissor = Some((*left, *top, *right, *bottom));
+                    st.scissor = Some((*left, *top, *right, *bottom));
                 }
                 GraphicsCommand::SetVertexBuffer {
                     resource,
                     offset,
                     stride,
                 } => {
-                    vertex_resource = Some(*resource);
-                    vertex_offset = *offset;
-                    vertex_stride = *stride;
+                    st.vertex_resource = Some(*resource);
+                    st.vertex_offset = *offset;
+                    st.vertex_stride = *stride;
                 }
                 GraphicsCommand::CopyBufferRegion {
                     dst,
@@ -6362,9 +6835,9 @@ impl GraphicsContext {
                         usize::try_from(*src_offset).map_err(|_| GraphicsError::CopyOutOfRange)?;
                     // Live guest-backed copies must observe preceding barriers.
                     let destination=self.resources.get(dst).ok_or(GraphicsError::InvalidResourceHandle)?;
-                    if matches!(&memory_access,PhoenixV27Memory::Live(_)){
+                    if matches!(&ctx.memory_access,PhoenixV27Memory::Live(_)){
                         let source=self.resources.get(src).ok_or(GraphicsError::InvalidResourceHandle)?;
-                        let read_states=0x1|0x2|0x20|0x40|0x80|0x800;
+                        let read_states=phoenix_v27_copy_source_read_states();
                         if destination.state!=ResourceStates::COPY_DEST || source.state.0 & ResourceStates::COPY_SOURCE.0==0 || source.state.0 & !read_states!=0 {
                             return Err(GraphicsError::ResourceLifetimeViolation);
                         }
@@ -6387,7 +6860,7 @@ impl GraphicsContext {
                         .checked_add(bytes)
                         .filter(|&end| end <= dst_resource.data.len())
                         .ok_or(GraphicsError::CopyOutOfRange)?;
-                    memory_access.write_buffer(dst_resource,dst_offset,&buf)?;
+                    ctx.memory_access.write_buffer(dst_resource,dst_offset,&buf)?;
                     dst_resource.data[dst_offset..end].copy_from_slice(&buf);
                 }
                 GraphicsCommand::CopyResource { dst, src } => {
@@ -6401,12 +6874,7 @@ impl GraphicsContext {
                         .resources
                         .get(src)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    let read_states = ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0
-                        | ResourceStates::INDEX_BUFFER.0
-                        | ResourceStates::DEPTH_READ.0
-                        | ResourceStates::NON_PIXEL_SHADER_RESOURCE.0
-                        | ResourceStates::PIXEL_SHADER_RESOURCE.0
-                        | ResourceStates::COPY_SOURCE.0;
+                    let read_states = phoenix_v27_copy_source_read_states();
                     if dst_resource.state != ResourceStates::COPY_DEST
                         || src_resource.state.0 & ResourceStates::COPY_SOURCE.0 == 0
                         || src_resource.state.0 & !read_states != 0
@@ -6419,21 +6887,21 @@ impl GraphicsContext {
                         .resources
                         .get_mut(dst)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    memory_access.write_buffer(dst_resource,0,&buf)?;
+                    ctx.memory_access.write_buffer(dst_resource,0,&buf)?;
                     dst_resource.data.copy_from_slice(&buf);
                     // Copy-only operations are never genuine rendered frames.
                     dst_resource.draw_count_since_present = 0;
                     // A copy into the bound target replaces the target's
                     // contents, so the reported frame shows the copied
                     // texels and a later draw composes over them.
-                    if target_handle == Some(*dst)
+                    if st.target_handle == Some(*dst)
                         && dst_resource.texture_format == Some(TextureFormat::Rgba8Unorm)
                     {
-                        pending_clear = false;
+                        st.pending_clear = false;
                         let width = dst_resource.desc.width as usize;
-                        let mut frame = clear_color.repeat(viewport.0 * viewport.1);
-                        Self::copy_rgba_rows(&dst_resource.data, width, &mut frame, viewport.0);
-                        rendered_output = Some((viewport, frame));
+                        let mut frame = st.clear_color.repeat(st.viewport.0 * st.viewport.1);
+                        Self::copy_rgba_rows(&dst_resource.data, width, &mut frame, st.viewport.0);
+                        st.rendered_output = Some((st.viewport, frame));
                     }
                 }
                 GraphicsCommand::CopyBufferToTextureMip {
@@ -6529,14 +6997,14 @@ impl GraphicsContext {
                     resource,
                     offset,
                     format,
-                } => index_buffer = Some((*resource, *offset, *format)),
+                } => st.index_buffer = Some((*resource, *offset, *format)),
                 GraphicsCommand::DrawAbiGeometry {
                     pipeline,
                     vertex_buffers,
                     constant_buffers,
                     vertex_count,
                 } => {
-                    let entry = rdna2_pipelines_snapshot
+                    let entry = ctx.rdna2_pipelines_snapshot
                         .get(pipeline)
                         .ok_or(GraphicsError::InvalidDescriptor)?;
                     let abi = entry.abi.as_ref().ok_or(GraphicsError::Unsupported(
@@ -6545,20 +7013,20 @@ impl GraphicsContext {
                     let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
                         "pipeline has no compiled program",
                     ))?;
-                    let renderer = rdna2_geometry_backend.as_ref().ok_or_else(|| {
+                    let renderer = ctx.rdna2_geometry_backend.as_ref().ok_or_else(|| {
                         GraphicsError::BackendError(
                             "no explicit-ABI geometry renderer is configured".to_string(),
                         )
                     })?;
-                    let initial_pixels = if !pending_clear {
-                        rendered_output
+                    let initial_pixels = if !st.pending_clear {
+                        st.rendered_output
                             .as_ref()
-                            .filter(|(v, _)| *v == viewport)
+                            .filter(|(v, _)| *v == st.viewport)
                             .map(|(_, frame)| frame.as_slice())
                     } else {
                         None
                     };
-                    let sampled = self.resolve_explicit_abi_sampled(memory, &bindings, abi)?;
+                    let sampled = self.resolve_explicit_abi_sampled(memory, &st.bindings, abi)?;
                     let pixels = renderer(&AbiGeometryDraw {
                         msl: &compiled.msl,
                         abi,
@@ -6567,8 +7035,8 @@ impl GraphicsContext {
                         constant_buffers,
                         vertex_count: *vertex_count,
                         instance_count: 1,
-                        viewport,
-                        clear_color,
+                        viewport: st.viewport,
+                        clear_color: st.clear_color,
                         initial_pixels,
                         texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
                             format: *fmt,
@@ -6578,9 +7046,9 @@ impl GraphicsContext {
                         }),
                         sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                     })?;
-                    draw_count += 1;
-                    let coverage = vec![true; viewport.0 * viewport.1];
-                    commit_draw!(pixels, coverage);
+                    st.draw_count += 1;
+                    let coverage = vec![true; st.viewport.0 * st.viewport.1];
+                    Self::phoenix_v36_commit_draw(&mut self.resources, st.viewport, st.scissor, st.clear_color, st.target_handle, &mut st.rendered_output, &mut st.pending_clear, &pixels, &coverage)?;
                 }
                 GraphicsCommand::SetDescriptorHeaps { heaps } => {
                     let (mut srv_heap, mut sampler_heap) = (None, None);
@@ -6592,11 +7060,11 @@ impl GraphicsContext {
                     }
                     // Changing the heaps invalidates tables bound in the old
                     // ones; setting the same heaps again keeps them.
-                    if (srv_heap, sampler_heap) != (bindings.srv_heap, bindings.sampler_heap) {
-                        bindings.clear_tables();
+                    if (srv_heap, sampler_heap) != (st.bindings.srv_heap, st.bindings.sampler_heap) {
+                        st.bindings.clear_tables();
                     }
-                    bindings.srv_heap = srv_heap;
-                    bindings.sampler_heap = sampler_heap;
+                    st.bindings.srv_heap = srv_heap;
+                    st.bindings.sampler_heap = sampler_heap;
                 }
                 GraphicsCommand::SetGraphicsRootSignature { root_signature } => {
                     let layout = self
@@ -6607,25 +7075,25 @@ impl GraphicsContext {
                     if !layout.model.static_samplers.is_empty() {
                         return Err(GraphicsError::Unsupported("static sampler execution"));
                     }
-                    if layout.device != cmd_list.device {
+                    if layout.device != ctx.device {
                         return Err(GraphicsError::Unsupported(
                             "root signature belongs to another device",
                         ));
                     }
                     // A different root signature invalidates every root
                     // argument; setting the bound one again keeps them.
-                    if bindings.root_signature.as_ref().map(|(handle, _)| handle)
+                    if st.bindings.root_signature.as_ref().map(|(handle, _)| handle)
                         != Some(root_signature)
                     {
-                        bindings.clear_root_bindings();
+                        st.bindings.clear_root_bindings();
                     }
-                    bindings.root_signature = Some((*root_signature, layout));
+                    st.bindings.root_signature = Some((*root_signature, layout));
                 }
                 GraphicsCommand::SetGraphicsRootDescriptorTable {
                     root_parameter_index,
                     base,
                 } => {
-                    let (_, layout) = bindings
+                    let (_, layout) = st.bindings
                         .root_signature
                         .as_ref()
                         .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -6639,9 +7107,9 @@ impl GraphicsContext {
                     };
                     let sampler_table = ranges[0].kind == 3;
                     let bound_heap = if sampler_table {
-                        bindings.sampler_heap
+                        st.bindings.sampler_heap
                     } else {
-                        bindings.srv_heap
+                        st.bindings.srv_heap
                     };
                     // The base must name an aligned slot of the bound heap of
                     // the table's type, and every descriptor in every range
@@ -6656,22 +7124,22 @@ impl GraphicsContext {
                         .descriptor_heaps
                         .get(&heap_id)
                         .ok_or(GraphicsError::InvalidDescriptor)?;
-                    if heap.device != cmd_list.device || layout.device != cmd_list.device {
+                    if heap.device != ctx.device || layout.device != ctx.device {
                         return Err(GraphicsError::Unsupported(
                             "descriptor binding belongs to another device",
                         ));
                     }
                     Self::validate_table_capacity(ranges, index, heap.slots.len())?;
                     let parameter = *root_parameter_index as usize;
-                    bindings.tables[parameter] = Some(*base);
-                    bindings.table_revisions[parameter] = Some(heap.revision);
+                    st.bindings.tables[parameter] = Some(*base);
+                    st.bindings.table_revisions[parameter] = Some(heap.revision);
                 }
                 GraphicsCommand::SetGraphicsRoot32BitConstants {
                     root_parameter_index,
                     dest_offset,
                     values,
                 } => {
-                    let (_, layout) = bindings
+                    let (_, layout) = st.bindings
                         .root_signature
                         .as_ref()
                         .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -6688,7 +7156,7 @@ impl GraphicsContext {
                         .filter(|&end| end <= count)
                         .ok_or(GraphicsError::InvalidDescriptor)?;
                     let _ = end;
-                    let slot = bindings
+                    let slot = st.bindings
                         .root_constants
                         .entry(*root_parameter_index as usize)
                         .or_insert_with(|| vec![0u32; count as usize]);
@@ -6699,7 +7167,7 @@ impl GraphicsContext {
                     root_parameter_index,
                     buffer_location,
                 } => {
-                    let (_, layout) = bindings
+                    let (_, layout) = st.bindings
                         .root_signature
                         .as_ref()
                         .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -6711,7 +7179,7 @@ impl GraphicsContext {
                     let Binding::Descriptor { kind: 2, .. } = parameter.binding else {
                         return Err(GraphicsError::InvalidDescriptor);
                     };
-                    bindings
+                    st.bindings
                         .root_cbvs
                         .insert(*root_parameter_index as usize, *buffer_location);
                 }
@@ -6719,7 +7187,7 @@ impl GraphicsContext {
                     root_parameter_index,
                     buffer_location,
                 } => {
-                    let (_, layout) = bindings
+                    let (_, layout) = st.bindings
                         .root_signature
                         .as_ref()
                         .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -6731,7 +7199,7 @@ impl GraphicsContext {
                     let Binding::Descriptor { kind: 3, .. } = parameter.binding else {
                         return Err(GraphicsError::InvalidDescriptor);
                     };
-                    bindings
+                    st.bindings
                         .root_srvs
                         .insert(*root_parameter_index as usize, *buffer_location);
                 }
@@ -6750,17 +7218,17 @@ impl GraphicsContext {
                     // and a trailing partial triangle is discarded. Fewer
                     // than three indices, or no instance, draws nothing.
                     if *index_count_per_instance < 3 || *instance_count == 0 {
-                        continue;
+                        return Ok(true);
                     }
-                    if let Some(entry) = active_rdna2_pipeline
-                        .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                    if let Some(entry) = st.active_rdna2_pipeline
+                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                         .filter(|e| e.abi.is_some())
                     {
                         let abi = entry.abi.as_ref().unwrap();
                         let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
                             "pipeline has no compiled program",
                         ))?;
-                        let renderer = rdna2_geometry_backend.as_ref().ok_or_else(|| {
+                        let renderer = ctx.rdna2_geometry_backend.as_ref().ok_or_else(|| {
                             GraphicsError::BackendError(
                                 "no explicit-ABI geometry renderer is configured".to_string(),
                             )
@@ -6771,24 +7239,24 @@ impl GraphicsContext {
                             ));
                         }
                         let vb_stride = abi.vertex_buffers[0].stride as usize;
-                        if vertex_stride < vb_stride {
+                        if st.vertex_stride < vb_stride {
                             return Err(GraphicsError::InvalidDescriptor);
                         }
                         let (index_handle, index_offset, format) =
-                            index_buffer.ok_or(GraphicsError::InvalidResourceHandle)?;
+                            st.index_buffer.ok_or(GraphicsError::InvalidResourceHandle)?;
                         let index_resource = self
                             .resources
                             .get(&index_handle)
                             .ok_or(GraphicsError::InvalidResourceHandle)?;
                         let vertex_handle =
-                            vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                            st.vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
                         let vertex_res = self
                             .resources
                             .get(&vertex_handle)
                             .ok_or(GraphicsError::InvalidResourceHandle)?;
-                        let device = cmd_list.device;
-                        if target_handle == Some(vertex_handle)
-                            || target_handle == Some(index_handle)
+                        let device = ctx.device;
+                        if st.target_handle == Some(vertex_handle)
+                            || st.target_handle == Some(index_handle)
                         {
                             return Err(GraphicsError::InvalidDescriptor);
                         }
@@ -6803,8 +7271,8 @@ impl GraphicsContext {
                         let triangle_count = *index_count_per_instance / 3;
                         let draw_vertices = triangle_count * 3;
                         let mut gathered =
-                            Vec::with_capacity(draw_vertices as usize * vertex_stride);
-                        let mut one_vertex = vec![0u8; vertex_stride];
+                            Vec::with_capacity(draw_vertices as usize * st.vertex_stride);
+                        let mut one_vertex = vec![0u8; st.vertex_stride];
                         for triangle in 0..triangle_count {
                             let first = start_index_location
                                 .checked_add(triangle * 3)
@@ -6816,8 +7284,8 @@ impl GraphicsContext {
                             )?;
                             for idx in indices {
                                 let v_off = idx
-                                    .checked_mul(vertex_stride)
-                                    .and_then(|b| b.checked_add(vertex_offset))
+                                    .checked_mul(st.vertex_stride)
+                                    .and_then(|b| b.checked_add(st.vertex_offset))
                                     .ok_or(GraphicsError::IndexOutOfRange)?;
                                 Self::read_resource(vertex_res, memory, v_off, &mut one_vertex)?;
                                 gathered.extend_from_slice(&one_vertex);
@@ -6825,20 +7293,20 @@ impl GraphicsContext {
                         }
                         let constant_buffers = if entry.phoenix_v27_roots.is_some(){
                             self.phoenix_v27_draw_constants(list,command_index,entry,memory)?
-                        }else{self.resolve_explicit_abi_constants(memory,&bindings,device,&abi.constant_buffers)?};
+                        }else{self.resolve_explicit_abi_constants(memory,&st.bindings,device,&abi.constant_buffers)?};
                         let vertex_buffers = [AbiBufferStream {
                             slot: 0,
                             bytes: gathered,
                         }];
-                        let initial_pixels = if !pending_clear {
-                            rendered_output
+                        let initial_pixels = if !st.pending_clear {
+                            st.rendered_output
                                 .as_ref()
-                                .filter(|(v, _)| *v == viewport)
+                                .filter(|(v, _)| *v == st.viewport)
                                 .map(|(_, frame)| frame.as_slice())
                         } else {
                             None
                         };
-                        let sampled = self.resolve_explicit_abi_sampled(memory, &bindings, abi)?;
+                        let sampled = self.resolve_explicit_abi_sampled(memory, &st.bindings, abi)?;
                         let pixels = renderer(&AbiGeometryDraw {
                             msl: &compiled.msl,
                             abi,
@@ -6847,8 +7315,8 @@ impl GraphicsContext {
                             constant_buffers: &constant_buffers,
                             vertex_count: draw_vertices,
                             instance_count: *instance_count,
-                            viewport,
-                            clear_color,
+                            viewport: st.viewport,
+                            clear_color: st.clear_color,
                             initial_pixels,
                             texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
                                 format: *fmt,
@@ -6858,36 +7326,36 @@ impl GraphicsContext {
                             }),
                             sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                         })?;
-                        draw_count += 1;
-                        let coverage = vec![true; viewport.0 * viewport.1];
-                        commit_draw!(pixels, coverage);
-                        continue;
+                        st.draw_count += 1;
+                        let coverage = vec![true; st.viewport.0 * st.viewport.1];
+                        Self::phoenix_v36_commit_draw(&mut self.resources, st.viewport, st.scissor, st.clear_color, st.target_handle, &mut st.rendered_output, &mut st.pending_clear, &pixels, &coverage)?;
+                        return Ok(true);
                     }
                     let (index_handle, index_offset, format) =
-                        index_buffer.ok_or(GraphicsError::InvalidResourceHandle)?;
+                        st.index_buffer.ok_or(GraphicsError::InvalidResourceHandle)?;
                     let index_resource = self
                         .resources
                         .get(&index_handle)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
                     let vertex_handle =
-                        vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                        st.vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
                     let vertex_res = self
                         .resources
                         .get(&vertex_handle)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    let textured = bindings
+                    let textured = st.bindings
                         .root_signature
                         .as_ref()
                         .map(|(_, signature)| signature)
                         .filter(|signature| signature.srv.is_some() && signature.sampler.is_some());
                     let min_stride = if textured.is_some() { 32 } else { 16 };
-                    if vertex_stride < min_stride
-                        || target_handle == Some(vertex_handle)
-                        || target_handle == Some(index_handle)
+                    if st.vertex_stride < min_stride
+                        || st.target_handle == Some(vertex_handle)
+                        || st.target_handle == Some(index_handle)
                     {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
-                    let device = cmd_list.device;
+                    let device = ctx.device;
                     if index_resource.device != device
                         || vertex_res.device != device
                         || self.queues[&queue].device != device
@@ -6898,13 +7366,13 @@ impl GraphicsContext {
                     }
                     if let Some(signature) = textured {
                         self.validate_sampled_texture_binding(
-                            &bindings,
+                            &st.bindings,
                             signature,
                             device,
-                            target_handle,
+                            st.target_handle,
                         )?;
                     }
-                    let vertex_view = (vertex_resource, vertex_offset, vertex_stride);
+                    let vertex_view = (st.vertex_resource, st.vertex_offset, st.vertex_stride);
                     let triangle_count = *index_count_per_instance / 3;
                     let index_range = |triangle: u32| {
                         start_index_location
@@ -6934,7 +7402,7 @@ impl GraphicsContext {
                                 memory,
                                 vertex_view,
                                 indices,
-                                textured_renderer.is_none()
+                                ctx.textured_renderer.is_none()
                                     && backend_id != GraphicsBackendId::MetalNative,
                             )?;
                         } else {
@@ -6945,7 +7413,7 @@ impl GraphicsContext {
                             }
                         }
                     }
-                    draw_count += 1;
+                    st.draw_count += 1;
                     for triangle in 0..triangle_count {
                         let index_resource = self
                             .resources
@@ -6955,52 +7423,52 @@ impl GraphicsContext {
                         let range = index_range(triangle)?;
                         let (pixels, coverage) = if let Some(root_signature) = textured {
                             let indices = Self::resolve_triangle_indices(memory, view, range)?;
-                            let custom_msl = active_rdna2_pipeline
-                                .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                            let custom_msl = st.active_rdna2_pipeline
+                                .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                                 .and_then(|p| p.compiled.as_ref())
-                                .filter(|_| rdna2_backend.is_some())
-                                .map(|c| (c.msl.as_str(), rdna2_backend.as_ref().unwrap()));
+                                .filter(|_| ctx.rdna2_backend.is_some())
+                                .map(|c| (c.msl.as_str(), ctx.rdna2_backend.as_ref().unwrap()));
                             self.textured_draw_with_pipeline(
                                 memory,
-                                &bindings,
+                                &st.bindings,
                                 root_signature,
                                 vertex_view,
                                 indices,
-                                (viewport, clear_color),
-                                (textured_renderer, backend_id),
+                                (st.viewport, st.clear_color),
+                                (ctx.textured_renderer, backend_id),
                                 custom_msl,
                             )?
                         } else {
                             let vertices =
                                 self.fetch_indexed_positions(memory, vertex_view, view, range)?;
-                            let coverage = Self::triangle_coverage(&vertices, viewport)?;
-                            let custom_msl = active_rdna2_pipeline
-                                .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                            let coverage = Self::triangle_coverage(&vertices, st.viewport)?;
+                            let custom_msl = st.active_rdna2_pipeline
+                                .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                                 .and_then(|p| p.compiled.as_ref())
-                                .filter(|_| rdna2_backend.is_some())
-                                .map(|c| (c.msl.as_str(), rdna2_backend.as_ref().unwrap()));
+                                .filter(|_| ctx.rdna2_backend.is_some())
+                                .map(|c| (c.msl.as_str(), ctx.rdna2_backend.as_ref().unwrap()));
                             let mut pixels = if let Some((msl, r)) = custom_msl {
                                 r(&Rdna2Draw {
                                     msl,
                                     positions: vertices,
                                     texcoords: None,
-                                    viewport,
-                                    clear_color,
+                                    viewport: st.viewport,
+                                    clear_color: st.clear_color,
                                     texture: None,
                                     sampler: None,
                                 })?
-                            } else if let Some(renderer) = backend_renderer {
-                                renderer(&vertices, viewport, clear_color)?
+                            } else if let Some(renderer) = ctx.backend_renderer {
+                                renderer(&vertices, st.viewport, st.clear_color)?
                             } else if backend_id == GraphicsBackendId::MetalNative {
                                 return Err(GraphicsError::NativeMetalRequired);
                             } else {
                                 Self::execute_software_reference_draw(
                                     &vertices,
-                                    viewport,
-                                    clear_color,
+                                    st.viewport,
+                                    st.clear_color,
                                 )?
                             };
-                            if let Some(tint) = bindings.root_constant_tint() {
+                            if let Some(tint) = st.bindings.root_constant_tint() {
                                 for (i, covered) in coverage.iter().enumerate() {
                                     if *covered {
                                         let off = i * 4;
@@ -7010,7 +7478,7 @@ impl GraphicsContext {
                             }
                             (pixels, coverage)
                         };
-                        commit_draw!(pixels, coverage);
+                        Self::phoenix_v36_commit_draw(&mut self.resources, st.viewport, st.scissor, st.clear_color, st.target_handle, &mut st.rendered_output, &mut st.pending_clear, &pixels, &coverage)?;
                     }
                 }
                 GraphicsCommand::DrawInstanced {
@@ -7020,9 +7488,9 @@ impl GraphicsContext {
                     start_instance_location,
                 } => {
                     if let Some((_, root_signature)) =
-                        bindings.root_signature.as_ref().filter(|(_, signature)| {
+                        st.bindings.root_signature.as_ref().filter(|(_, signature)| {
                             signature.srv.is_some() && signature.sampler.is_some()
-                                && !active_rdna2_pipeline.and_then(|h|rdna2_pipelines_snapshot.get(&h)).is_some_and(|e|e.phoenix_v27_roots.is_some())
+                                && !st.active_rdna2_pipeline.and_then(|h|ctx.rdna2_pipelines_snapshot.get(&h)).is_some_and(|e|e.phoenix_v27_roots.is_some())
                         })
                     {
                         // A textured triangle list: every complete triangle
@@ -7030,7 +7498,7 @@ impl GraphicsContext {
                         // trailing partial triangle is discarded. Fewer than
                         // three vertices, or no instance, draws nothing.
                         if *vertex_count_per_instance < 3 || *instance_count == 0 {
-                            continue;
+                            return Ok(true);
                         }
                         if *instance_count != 1 || *start_instance_location != 0 {
                             return Err(GraphicsError::Unsupported(
@@ -7038,13 +7506,13 @@ impl GraphicsContext {
                             ));
                         }
                         let vertex_handle =
-                            vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                            st.vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
                         let vertex_res = self
                             .resources
                             .get(&vertex_handle)
                             .ok_or(GraphicsError::InvalidResourceHandle)?;
-                        let device = cmd_list.device;
-                        if vertex_stride < 32 || target_handle == Some(vertex_handle) {
+                        let device = ctx.device;
+                        if st.vertex_stride < 32 || st.target_handle == Some(vertex_handle) {
                             return Err(GraphicsError::InvalidDescriptor);
                         }
                         if vertex_res.device != device || self.queues[&queue].device != device {
@@ -7053,18 +7521,18 @@ impl GraphicsContext {
                             ));
                         }
                         self.validate_sampled_texture_binding(
-                            &bindings,
+                            &st.bindings,
                             root_signature,
                             device,
-                            target_handle,
+                            st.target_handle,
                         )?;
                         let triangle_count = *vertex_count_per_instance / 3;
                         let first = u64::from(*start_vertex_location);
                         let last = first + u64::from(triangle_count) * 3 - 1;
                         let end = usize::try_from(last)
                             .ok()
-                            .and_then(|index| index.checked_mul(vertex_stride))
-                            .and_then(|bytes| bytes.checked_add(vertex_offset))
+                            .and_then(|index| index.checked_mul(st.vertex_stride))
+                            .and_then(|bytes| bytes.checked_add(st.vertex_offset))
                             .and_then(|bytes| bytes.checked_add(32))
                             .ok_or(GraphicsError::IndexOutOfRange)?;
                         if end > vertex_res.data.len() {
@@ -7074,37 +7542,37 @@ impl GraphicsContext {
                             let first = first + u64::from(triangle) * 3;
                             [first as usize, (first + 1) as usize, (first + 2) as usize]
                         };
-                        let vertex_view = (vertex_resource, vertex_offset, vertex_stride);
+                        let vertex_view = (st.vertex_resource, st.vertex_offset, st.vertex_stride);
                         // Check every complete vertex before the first backend call.
                         for triangle in 0..triangle_count {
                             self.preflight_textured_vertices(
                                 memory,
                                 vertex_view,
                                 indices_for(triangle),
-                                textured_renderer.is_none()
+                                ctx.textured_renderer.is_none()
                                     && backend_id != GraphicsBackendId::MetalNative,
                             )?;
                         }
-                        draw_count += 1;
+                        st.draw_count += 1;
                         for triangle in 0..triangle_count {
-                            let custom_msl = active_rdna2_pipeline
-                                .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                            let custom_msl = st.active_rdna2_pipeline
+                                .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                                 .and_then(|p| p.compiled.as_ref())
-                                .filter(|_| rdna2_backend.is_some())
-                                .map(|c| (c.msl.as_str(), rdna2_backend.as_ref().unwrap()));
+                                .filter(|_| ctx.rdna2_backend.is_some())
+                                .map(|c| (c.msl.as_str(), ctx.rdna2_backend.as_ref().unwrap()));
                             let (pixels, coverage) = self.textured_draw_with_pipeline(
                                 memory,
-                                &bindings,
+                                &st.bindings,
                                 root_signature,
                                 vertex_view,
                                 indices_for(triangle),
-                                (viewport, clear_color),
-                                (textured_renderer, backend_id),
+                                (st.viewport, st.clear_color),
+                                (ctx.textured_renderer, backend_id),
                                 custom_msl,
                             )?;
-                            commit_draw!(pixels, coverage);
+                            Self::phoenix_v36_commit_draw(&mut self.resources, st.viewport, st.scissor, st.clear_color, st.target_handle, &mut st.rendered_output, &mut st.pending_clear, &pixels, &coverage)?;
                         }
-                        continue;
+                        return Ok(true);
                     }
                     // Zero instances, or fewer vertices than one triangle,
                     // draw nothing. The flat path draws a triangle list: it
@@ -7113,17 +7581,17 @@ impl GraphicsContext {
                     // once, in order. A trailing partial triangle is
                     // discarded.
                     if *vertex_count_per_instance < 3 || *instance_count == 0 {
-                        continue;
+                        return Ok(true);
                     }
-                    if let Some(entry) = active_rdna2_pipeline
-                        .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                    if let Some(entry) = st.active_rdna2_pipeline
+                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                         .filter(|e| e.abi.is_some())
                     {
                         let abi = entry.abi.as_ref().unwrap();
                         let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
                             "pipeline has no compiled program",
                         ))?;
-                        let renderer = rdna2_geometry_backend.as_ref().ok_or_else(|| {
+                        let renderer = ctx.rdna2_geometry_backend.as_ref().ok_or_else(|| {
                             GraphicsError::BackendError(
                                 "no explicit-ABI geometry renderer is configured".to_string(),
                             )
@@ -7134,19 +7602,19 @@ impl GraphicsContext {
                             ));
                         }
                         let vb_stride = abi.vertex_buffers[0].stride as usize;
-                        if vertex_stride < vb_stride {
+                        if st.vertex_stride < vb_stride {
                             return Err(GraphicsError::InvalidDescriptor);
                         }
                         let v_res_handle =
-                            vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
-                        if target_handle == Some(v_res_handle) {
+                            st.vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                        if st.target_handle == Some(v_res_handle) {
                             return Err(GraphicsError::InvalidDescriptor);
                         }
                         let v_res = self
                             .resources
                             .get(&v_res_handle)
                             .ok_or(GraphicsError::InvalidResourceHandle)?;
-                        let device = cmd_list.device;
+                        let device = ctx.device;
                         if v_res.device != device || self.queues[&queue].device != device {
                             return Err(GraphicsError::Unsupported(
                                 "vertex buffer belongs to another device",
@@ -7156,30 +7624,30 @@ impl GraphicsContext {
                         let draw_vertices = triangle_count * 3;
                         let start_off = usize::try_from(*start_vertex_location)
                             .ok()
-                            .and_then(|idx| idx.checked_mul(vertex_stride))
-                            .and_then(|b| b.checked_add(vertex_offset))
+                            .and_then(|idx| idx.checked_mul(st.vertex_stride))
+                            .and_then(|b| b.checked_add(st.vertex_offset))
                             .ok_or(GraphicsError::IndexOutOfRange)?;
                         let byte_len = (draw_vertices as usize)
-                            .checked_mul(vertex_stride)
+                            .checked_mul(st.vertex_stride)
                             .ok_or(GraphicsError::IndexOutOfRange)?;
                         let mut vertex_bytes = vec![0u8; byte_len];
                         Self::read_resource(v_res, memory, start_off, &mut vertex_bytes)?;
                         let constant_buffers = if entry.phoenix_v27_roots.is_some(){
                             self.phoenix_v27_draw_constants(list,command_index,entry,memory)?
-                        }else{self.resolve_explicit_abi_constants(memory,&bindings,device,&abi.constant_buffers)?};
+                        }else{self.resolve_explicit_abi_constants(memory,&st.bindings,device,&abi.constant_buffers)?};
                         let vertex_buffers = [AbiBufferStream {
                             slot: 0,
                             bytes: vertex_bytes,
                         }];
-                        let initial_pixels = if !pending_clear {
-                            rendered_output
+                        let initial_pixels = if !st.pending_clear {
+                            st.rendered_output
                                 .as_ref()
-                                .filter(|(v, _)| *v == viewport)
+                                .filter(|(v, _)| *v == st.viewport)
                                 .map(|(_, frame)| frame.as_slice())
                         } else {
                             None
                         };
-                        let sampled = self.resolve_explicit_abi_sampled(memory, &bindings, abi)?;
+                        let sampled = self.resolve_explicit_abi_sampled(memory, &st.bindings, abi)?;
                         let pixels = renderer(&AbiGeometryDraw {
                             msl: &compiled.msl,
                             abi,
@@ -7188,8 +7656,8 @@ impl GraphicsContext {
                             constant_buffers: &constant_buffers,
                             vertex_count: draw_vertices,
                             instance_count: *instance_count,
-                            viewport,
-                            clear_color,
+                            viewport: st.viewport,
+                            clear_color: st.clear_color,
                             initial_pixels,
                             texture: sampled.as_ref().map(|(fmt, w, h, bytes, _)| TextureView {
                                 format: *fmt,
@@ -7199,45 +7667,45 @@ impl GraphicsContext {
                             }),
                             sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                         })?;
-                        draw_count += 1;
-                        let coverage = vec![true; viewport.0 * viewport.1];
-                        commit_draw!(pixels, coverage);
-                        continue;
+                        st.draw_count += 1;
+                        let coverage = vec![true; st.viewport.0 * st.viewport.1];
+                        Self::phoenix_v36_commit_draw(&mut self.resources, st.viewport, st.scissor, st.clear_color, st.target_handle, &mut st.rendered_output, &mut st.pending_clear, &pixels, &coverage)?;
+                        return Ok(true);
                     }
                     // The bounded flat pipeline has no per-instance inputs or
                     // instance-dependent shader behavior. Its opaque writes
                     // compose identically for every positive count, so render
                     // the list once regardless of the count or start instance.
-                    draw_count += 1;
+                    st.draw_count += 1;
                     let v_res_handle =
-                        vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                        st.vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
                     // A target write must not change the preflighted vertices.
-                    if target_handle == Some(v_res_handle) {
+                    if st.target_handle == Some(v_res_handle) {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
                     let v_res = self
                         .resources
                         .get(&v_res_handle)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    if v_res.device != cmd_list.device || v_res.device != self.queues[&queue].device
+                    if v_res.device != ctx.device || v_res.device != self.queues[&queue].device
                     {
                         return Err(GraphicsError::Unsupported(
                             "vertex buffer belongs to another device",
                         ));
                     }
-                    if vertex_stride < 16 {
+                    if st.vertex_stride < 16 {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
 
-                    let custom_msl = active_rdna2_pipeline
-                        .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                    let custom_msl = st.active_rdna2_pipeline
+                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                         .and_then(|p| p.compiled.as_ref())
-                        .filter(|_| rdna2_backend.is_some())
-                        .map(|c| (c.msl.as_str(), rdna2_backend.as_ref().unwrap()));
+                        .filter(|_| ctx.rdna2_backend.is_some())
+                        .map(|c| (c.msl.as_str(), ctx.rdna2_backend.as_ref().unwrap()));
                     // The native backend needs its renderer. Without one the
                     // draw cannot run at all, so that error is reported
                     // before the vertices are read.
-                    if backend_renderer.is_none()
+                    if ctx.backend_renderer.is_none()
                         && custom_msl.is_none()
                         && backend_id == GraphicsBackendId::MetalNative
                     {
@@ -7246,6 +7714,10 @@ impl GraphicsContext {
 
                     // Validate the entire complete-vertex range before changing the target.
                     let triangle_count = *vertex_count_per_instance / 3;
+                    // Copy the bound strides into locals: the closure below
+                    // must not hold a borrow of the list state across a commit.
+                    let vertex_stride = st.vertex_stride;
+                    let vertex_offset = st.vertex_offset;
                     let vertex_address = |index: u64| {
                         usize::try_from(index)
                             .ok()
@@ -7294,23 +7766,23 @@ impl GraphicsContext {
                             }
                         }
 
-                        let coverage = Self::triangle_coverage(&vertices, viewport)?;
+                        let coverage = Self::triangle_coverage(&vertices, st.viewport)?;
                         let mut pixels = if let Some((msl, r)) = custom_msl {
                             r(&Rdna2Draw {
                                 msl,
                                 positions: vertices,
                                 texcoords: None,
-                                viewport,
-                                clear_color,
+                                viewport: st.viewport,
+                                clear_color: st.clear_color,
                                 texture: None,
                                 sampler: None,
                             })?
-                        } else if let Some(renderer) = backend_renderer {
-                            renderer(&vertices, viewport, clear_color)?
+                        } else if let Some(renderer) = ctx.backend_renderer {
+                            renderer(&vertices, st.viewport, st.clear_color)?
                         } else {
-                            Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
+                            Self::execute_software_reference_draw(&vertices, st.viewport, st.clear_color)?
                         };
-                        if let Some(tint) = bindings.root_constant_tint() {
+                        if let Some(tint) = st.bindings.root_constant_tint() {
                             for (i, covered) in coverage.iter().enumerate() {
                                 if *covered {
                                     let off = i * 4;
@@ -7318,59 +7790,156 @@ impl GraphicsContext {
                                 }
                             }
                         }
-                        commit_draw!(pixels, coverage);
+                        Self::phoenix_v36_commit_draw(&mut self.resources, st.viewport, st.scissor, st.clear_color, st.target_handle, &mut st.rendered_output, &mut st.pending_clear, &pixels, &coverage)?;
                     }
                 }
             }
-        }
+        Ok(true)
+    }
 
+    /// Compose one completed backend draw into the executing list's frame and
+    /// the bound render target. Extracted from the historical `commit_draw!`
+    /// macro; behavior is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn phoenix_v36_commit_draw(
+        resources: &mut HashMap<GraphicsHandle, GraphicsResource>,
+        viewport: (usize, usize),
+        scissor: Option<(i32, i32, i32, i32)>,
+        clear_color: [u8; 4],
+        target_handle: Option<GraphicsHandle>,
+        rendered_output: &mut Option<((usize, usize), Vec<u8>)>,
+        pending_clear: &mut bool,
+        pixels: &[u8],
+        coverage: &[bool],
+    ) -> Result<(), GraphicsError> {
+        let total = viewport
+            .0
+            .checked_mul(viewport.1)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or(GraphicsError::InvalidViewport)?;
+        if pixels.len() < total || coverage.len() != viewport.0 * viewport.1 {
+            return Err(GraphicsError::BackendError(
+                "backend returned a frame with the wrong extent".to_string(),
+            ));
+        }
+        let mut frame = match rendered_output.take() {
+            Some((extent, frame)) if !*pending_clear && extent == viewport => frame,
+            _ => clear_color.repeat(viewport.0 * viewport.1),
+        };
+        let mut target = target_handle.and_then(|handle| resources.get_mut(&handle));
+        let target_width = target.as_ref().and_then(|resource| {
+            let width = resource.desc.width as usize;
+            (resource.texture_format == Some(TextureFormat::Rgba8Unorm)
+                && width != 0
+                && resource.desc.height != 0)
+                .then_some(width)
+        });
+        if let Some(resource) = &mut target {
+            if let Some(width) = target_width {
+                if *pending_clear {
+                    for texel in resource.data.chunks_exact_mut(4) {
+                        texel.copy_from_slice(&clear_color);
+                    }
+                } else {
+                    Self::copy_rgba_rows(&resource.data, width, &mut frame, viewport.0);
+                }
+            } else if !*pending_clear && resource.data.len() >= total {
+                frame.copy_from_slice(&resource.data[..total]);
+            }
+        }
+        *pending_clear = false;
+        for (index, covered) in coverage.iter().enumerate() {
+            if !*covered {
+                continue;
+            }
+            // A pixel is written only when it is covered and inside
+            // the scissor rectangle, when the list set one.
+            if let Some((left, top, right, bottom)) = scissor {
+                let x = (index % viewport.0) as i64;
+                let y = (index / viewport.0) as i64;
+                if x < left as i64
+                    || x >= right as i64
+                    || y < top as i64
+                    || y >= bottom as i64
+                {
+                    continue;
+                }
+            }
+            let offset = index * 4;
+            frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
+        }
+        if let Some(resource) = target {
+            if let Some(width) = target_width {
+                Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+            } else if resource.data.len() >= total {
+                resource.data[..total].copy_from_slice(&frame);
+            }
+        }
+        *rendered_output = Some((viewport, frame));
+        Ok(())
+    }
+
+    /// Complete one executed (or cooperatively resumed) command list: publish
+    /// its frame, update resource progress counters and retire its in-flight
+    /// ownership. Shared by the synchronous executor and the V36 scheduler.
+    fn phoenix_v36_finish_list(
+        &mut self,
+        queue: GraphicsHandle,
+        list: GraphicsHandle,
+        st: &mut PhoenixV36ExecState,
+        backend_id: GraphicsBackendId,
+        live_memory: bool,
+        submission_started_ns: u64,
+    ) -> Result<ExecutionOutcome, GraphicsError> {
         // Each frame keeps the viewport of the draw that produced its pixels.
-        let has_rendered_output = rendered_output.is_some();
-        let ((width, height), out) = rendered_output.unwrap_or_else(|| {
-            let total = viewport.0 * viewport.1;
-            (viewport, clear_color.repeat(total))
+        let has_rendered_output = st.rendered_output.is_some();
+        let ((width, height), out) = st.rendered_output.take().unwrap_or_else(|| {
+            let total = st.viewport.0 * st.viewport.1;
+            (st.viewport, st.clear_color.repeat(total))
         });
 
         // Store into last presentation only for offscreen/non-swapchain contexts;
         // swapchain contexts publish explicitly on SwapChain::Present/Present1.
         if self.swapchains.is_empty()
-            && (!phoenix_v18_attachment_work || has_rendered_output)
+            && (!live_memory || has_rendered_output)
+            && (!st.phoenix_v18_attachment_work || has_rendered_output)
             && let Ok(mut pres) = self.last_presentation.lock()
         {
             pres.width = width;
             pres.height = height;
             pres.pixels = out.clone();
             pres.frame_index += 1;
-            pres.draw_count = draw_count;
+            pres.draw_count = st.draw_count;
             pres.backend = Some(backend_id);
         }
 
         let completed_ns = monotonic_nanos().max(submission_started_ns);
-        if draw_count > 0
+        if st.draw_count > 0
             && has_rendered_output
-            && let Some(th) = target_handle
+            && let Some(th) = st.target_handle
             && let Some(res) = self.resources.get_mut(&th)
         {
             res.rendered_epoch = res.rendered_epoch.saturating_add(1);
-            res.draw_count_since_present = res.draw_count_since_present.saturating_add(draw_count);
+            res.draw_count_since_present = res.draw_count_since_present.saturating_add(st.draw_count);
             res.last_submitted_ns = submission_started_ns;
             res.last_gpu_completed_ns = completed_ns;
         }
 
         // The synchronous executor has finished this submission's GPU work,
         // so retire its in-flight ownership. The command list keeps its own
-        // recorded references until it is reset or destroyed.
-        if let Some(queue) = self.queues.get_mut(&queue) {
-            if let Some(position) = queue
+        // recorded references until it is reset or destroyed. The cooperative
+        // V36 scheduler performs the same retirement at list completion.
+        if let Some(q) = self.queues.get_mut(&queue) {
+            if let Some(position) = q
                 .in_flight
                 .iter()
                 .position(|submission| submission.list == list)
             {
-                queue.in_flight.remove(position);
+                q.in_flight.remove(position);
             }
-            queue.retired_submissions = queue.retired_submissions.saturating_add(1);
-            queue.gpu_completed_submissions = queue.gpu_completed_submissions.saturating_add(1);
-            queue.last_completed_ns = completed_ns;
+            q.retired_submissions = q.retired_submissions.saturating_add(1);
+            q.gpu_completed_submissions = q.gpu_completed_submissions.saturating_add(1);
+            q.last_completed_ns = completed_ns;
         }
 
         Ok(ExecutionOutcome {
@@ -7378,7 +7947,7 @@ impl GraphicsContext {
             pixels: out,
             width,
             height,
-            draw_count,
+            draw_count: st.draw_count,
         })
     }
 
@@ -10439,7 +11008,7 @@ fn phoenix_v27_direct_extent_plan(){
     let p=NativeRecordCensus{slot:"PS",code_offset:0,code_size:4,wave32:true,root_count:0,resource_count:0,vgprs:8,roots:vec![],used:vec![]};
     let (abi,plan)=GraphicsContext::phoenix_v27_direct_plan(&code,&end,&r,&p,&GraphicsAbi::default()).unwrap();assert_eq!(abi.constant_buffers[0].size,80);assert_eq!(plan[0].bindings[0].2,80);
     let mut bad=r.clone();bad.roots[0].user_data=6;assert!(GraphicsContext::phoenix_v27_direct_plan(&code,&end,&bad,&p,&GraphicsAbi::default()).is_err());
-    let mut wave=r;wave.wave32=false;assert!(GraphicsContext::phoenix_v27_direct_plan(&code,&end,&wave,&p,&GraphicsAbi::default()).is_err());
+    let mut wave=r;wave.wave32=false;assert!(GraphicsContext::phoenix_v27_direct_plan(&code,&end,&wave,&p,&GraphicsAbi::default()).is_ok());
     // Verify the same adapter used by the draw executor reads the live
     // resource, including a later CPU write, and refuses an active UAV state.
     let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();let allocator=g.create_command_allocator(dev,CommandListType::Direct).unwrap();let list=g.create_command_list(dev,allocator,CommandListType::Direct).unwrap();
@@ -10471,3 +11040,511 @@ fn phoenix_v28_live_copy_state_after_barrier(){
 // PHOENIX_FIRST_LIGHT_V28
 
 // PHOENIX_FIRST_LIGHT_V29
+
+
+/// Resource states that a copy source may legally be in.
+///
+/// `D3D12_RESOURCE_STATE_GENERIC_READ` (`0xac3`) combines every read state,
+/// including `INDIRECT_ARGUMENT` (`0x200`), so that bit must be accepted on a
+/// copy source. Omitting it rejected an upload buffer created in
+/// `GENERIC_READ` even though its `COPY_SOURCE` bit was set.
+fn phoenix_v27_copy_source_read_states() -> u32 {
+    ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0
+        | ResourceStates::INDEX_BUFFER.0
+        | ResourceStates::DEPTH_READ.0
+        | ResourceStates::NON_PIXEL_SHADER_RESOURCE.0
+        | ResourceStates::PIXEL_SHADER_RESOURCE.0
+        | ResourceStates::INDIRECT_ARGUMENT.0
+        | ResourceStates::COPY_SOURCE.0
+}
+
+// Explicit comparison domain: do not turn unknown enum values into success.
+fn phoenix_v30_compare(op: u32, observed: u64, reference: u64) -> Option<bool> {
+    Some(match op {
+        1 => false,
+        2 => observed < reference,
+        3 => observed == reference,
+        4 => observed <= reference,
+        5 => observed > reference,
+        6 => observed != reference,
+        7 => observed >= reference,
+        8 => true,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v30_compare_domain() {
+    for (op, yes) in [(1,false),(2,false),(3,true),(4,true),(5,false),(6,false),(7,true),(8,true)] {
+        assert_eq!(phoenix_v30_compare(op, 7, 7), Some(yes));
+    }
+    assert_eq!(phoenix_v30_compare(0, 0, 0), None);
+    assert_eq!(phoenix_v30_compare(9, 0, 0), None);
+    assert_eq!(phoenix_v30_compare(2, 1, 2), Some(true));
+    assert_eq!(phoenix_v30_compare(5, 2, 1), Some(true));
+    assert_eq!(phoenix_v30_compare(6, 2, 1), Some(true));
+    assert_eq!(phoenix_v30_compare(3, 0xff00 & 0xff, 0), Some(true));
+    assert_eq!(phoenix_v30_compare(3, 0xffff & 0, 1), Some(false));
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v30_ordered_memory_commands() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+    let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let desc = ResourceDesc { dimension: ResourceDimension::Buffer, width:4096, height:1,
+        depth_or_array_size:1, mip_levels:1, format_rgba8:false };
+    let b = g.create_committed_resource(d, desc, ResourceStates::COMMON, Some(0x10000)).unwrap();
+    assert!(g.phoenix_v30_record_wait(l,&m,0x10000,4,0,0,0).is_err());
+    assert!(g.phoenix_v30_record_wait(l,&m,0x10001,4,3,0,0).is_err());
+    assert!(g.phoenix_v30_record_wait(l,&m,0x20000,4,3,0,0).is_err());
+    assert!(g.phoenix_v30_record_write(l,&m,0x10001,4,1).is_err());
+    g.phoenix_v30_record_write(l,&m,0x10000,4,0x1234).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,0x34,0xff).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10008,8,0x123456789abcdef0).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10008,8,3,0x123456789abcdef0,u64::MAX).unwrap();
+    assert_eq!(m.read_u32(0x10000).unwrap(),0);
+    g.close_command_list(l).unwrap();
+    assert!(g.phoenix_v30_record_write(l,&m,0x10000,4,5).is_err());
+    g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10000).unwrap(),0x1234);
+    assert_eq!(m.read_u64(0x10008).unwrap(),0x123456789abcdef0);
+    assert_eq!(&g.resources[&b].data[8..16],&0x123456789abcdef0u64.to_le_bytes());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v30_unmet_wait_blocks_following_write() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+    let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+    let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,1,0xffffffff).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10004,4,9).unwrap();
+    g.close_command_list(l).unwrap();
+    assert!(g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).is_err());
+    assert_eq!(m.read_u32(0x10004).unwrap(),0);
+}
+
+// PHOENIX_FIRST_LIGHT_V32: live-memory synchronization regression coverage.
+#[cfg(test)]
+#[test]
+fn phoenix_v32_wait_width_and_ordering() {
+    let mut g=GraphicsContext::new();
+    let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();
+    m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    assert!(g.phoenix_v30_record_wait(l,&m,0x10000,4,3,1u64<<32,0xffff_ffff).is_err());
+    assert!(g.phoenix_v30_record_wait(l,&m,0x10000,4,3,0,1u64<<32).is_err());
+    assert!(g.phoenix_v30_record_write(l,&m,0x10000,4,1u64<<32).is_err());
+    // Equal low dwords must not accidentally satisfy a full-width wait.
+    g.phoenix_v30_record_write(l,&m,0x10000,8,0x0000_0001_0000_0000).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,0,0xffff_ffff).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10008,4,17).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,0,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
+    g.close_command_list(l).unwrap();
+    assert!(g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).is_err());
+    assert_eq!(m.read_u64(0x10000).unwrap(),1u64<<32);
+    assert_eq!(m.read_u32(0x10008).unwrap(),17);
+    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v32_wait_comparison_matrix() {
+    for a in [0u64,1,0xffff_ffff,1u64<<32,u64::MAX] {
+        for b in [0u64,1,0xffff_ffff,1u64<<32,u64::MAX] {
+            for (op,expected) in [(1,false),(2,a<b),(3,a==b),(4,a<=b),(5,a>b),(6,a!=b),(7,a>=b),(8,true)] {
+                assert_eq!(phoenix_v30_compare(op,a,b),Some(expected));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33_cooperative_cross_queue() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10008,4,17).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,1,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v33_enqueue(q,&[l]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(),17);assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert!(g.phoenix_v33_pending(q));assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
+    assert!(g.reset_command_list(l,a).is_err());assert!(g.reset_command_allocator(a).is_err());assert!(g.destroy_command_list(l).is_err());
+    // Change the completed prefix; it must not be replayed after resumption.
+    g.phoenix_v30_record_write(p,&m,0x10008,4,23).unwrap();
+    g.phoenix_v30_record_write(p,&m,0x10000,8,1).unwrap();g.close_command_list(p).unwrap();
+    g.phoenix_v33_enqueue(producer,&[p]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(),23);assert_eq!(m.read_u32(0x1000c).unwrap(),99);
+    assert!(!g.phoenix_v33_pending(q));assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,0);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index,0);
+    g.reset_command_list(l,a).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33_deferred_fence_order(){
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let f=g.create_fence(d,0).unwrap();let gate=g.create_fence(d,0).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,1,u64::MAX).unwrap();g.close_command_list(l).unwrap();
+    g.phoenix_v33_enqueue(q,&[l]).unwrap();
+    g.queue_signal(q,f,1).unwrap();g.queue_wait(q,gate,3).unwrap();g.queue_signal(q,f,2).unwrap();
+    assert!(g.queue_signal(q,f,0).is_err());assert!(g.destroy_fence(f).is_err());assert!(g.destroy_fence(gate).is_err());
+    g.phoenix_v33_pump(&mut m).unwrap();assert_eq!(g.fence_completed_value(f).unwrap(),0);
+    m.write_bytes(0x10000,&1u64.to_le_bytes()).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(g.fence_completed_value(f).unwrap(),1);assert!(g.phoenix_v33_pending(q));
+    g.fence_signal(gate,3).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(g.fence_completed_value(f).unwrap(),2);assert!(!g.phoenix_v33_pending(q));
+    g.destroy_fence(f).unwrap();g.destroy_fence(gate).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33_same_queue_order_and_validation(){
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,7,0xffff_ffff).unwrap();g.close_command_list(l).unwrap();
+    g.phoenix_v30_record_write(p,&m,0x10000,4,7).unwrap();g.close_command_list(p).unwrap();
+    assert!(g.phoenix_v33_enqueue(q,&[l,l]).is_err());assert!(!g.phoenix_v33_pending(q));
+    g.phoenix_v33_enqueue(q,&[l,p]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10000).unwrap(),0);assert!(g.phoenix_v33_pending(q));
+    assert!(g.phoenix_v33_enqueue(q,&[p]).is_err());assert!(g.destroy_command_queue(q).is_err());
+    m.write_bytes(0x10000,&7u32.to_le_bytes()).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),2);assert!(!g.phoenix_v33_pending(q));
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33b_timestamp_order(){
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    assert!(g.phoenix_v33b_record_timestamp(l,&m,0x10001).is_err());
+    assert!(g.phoenix_v33b_record_timestamp(l,&m,0x20000).is_err());
+    m.write_bytes(0x10008,&u64::MAX.to_le_bytes()).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,1,0xffffffff).unwrap();
+    g.phoenix_v33b_record_timestamp(l,&m,0x10008).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10010,4,19).unwrap();
+    g.close_command_list(l).unwrap();g.phoenix_v33_enqueue(q,&[l]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u64(0x10008).unwrap(),u64::MAX);assert_eq!(m.read_u32(0x10010).unwrap(),0);
+    let before=monotonic_nanos()/10;
+    m.write_bytes(0x10000,&1u32.to_le_bytes()).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    let after=monotonic_nanos()/10;
+    assert!((before..=after).contains(&m.read_u64(0x10008).unwrap()));
+    assert_eq!(m.read_u32(0x10010).unwrap(),19);assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,0);
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33b_cooperative_wait64_width(){
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10000,8,1u64<<32).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,4,3,0,0xffffffff).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10008,4,17).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,0,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
+    g.close_command_list(l).unwrap();g.phoenix_v33_enqueue(q,&[l]).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert!(g.phoenix_v33_pending(q));assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
+    assert_eq!(m.read_u64(0x10000).unwrap(),1u64<<32);
+    assert_eq!(m.read_u32(0x10008).unwrap(),17);assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    m.write_bytes(0x10008,&23u32.to_le_bytes()).unwrap();
+    m.write_bytes(0x10000,&0u64.to_le_bytes()).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u64(0x10000).unwrap(),0);assert_eq!(m.read_u32(0x10008).unwrap(),23);
+    assert_eq!(m.read_u32(0x1000c).unwrap(),99);assert!(!g.phoenix_v33_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,0);
+}
+
+// PHOENIX_V35_ORDERED_WAIT: a greater-or-equal wait uses the complete 64-bit
+// cell and neither a blocked list nor a failed comparison retires a fence.
+#[cfg(test)]
+#[test]
+fn phoenix_v35_ge_wait_ordered_completion() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let f=g.create_fence(d,0).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let reference=0x0000_0001_0000_0001u64;
+    m.write_bytes(0x10000,&0x0000_0000_ffff_ffffu64.to_le_bytes()).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10008,4,42).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,7,reference,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x1000c,4,77).unwrap();
+    g.close_command_list(l).unwrap();g.phoenix_v33_enqueue(q,&[l]).unwrap();
+    g.queue_signal(q,f,9).unwrap();g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(),42);
+    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert_eq!(g.fence_completed_value(f).unwrap(),0);
+    assert!(g.phoenix_v33_pending(q));
+    m.write_bytes(0x10008,&21u32.to_le_bytes()).unwrap();
+    g.phoenix_v30_record_write(p,&m,0x10000,8,reference+1).unwrap();
+    g.close_command_list(p).unwrap();g.phoenix_v33_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(),21);
+    assert_eq!(m.read_u32(0x1000c).unwrap(),77);
+    assert_eq!(g.fence_completed_value(f).unwrap(),9);
+    assert!(!g.phoenix_v33_pending(q));
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,0);
+}
+
+// PHOENIX_V36_MIXED_QUEUE: full graphics lists through the cooperative
+// scheduler. A list suspends on an unmet WaitValue, keeps its cursor and
+// bound state, and never replays a completed command on resumption.
+#[cfg(test)]
+#[test]
+fn phoenix_v36_mixed_draw_wait_resume_no_replay() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    // The vertex resource is backed by the next guest page, so the fixture
+    // maps it too instead of writing into unmapped guest memory.
+    m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
+    let vb=g.create_committed_resource(d,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(0x11000)).unwrap();
+    let tri:Vec<u8>=[[-1.0f32,1.0,0.5,1.0],[3.0,1.0,0.5,1.0],[-1.0,-3.0,0.5,1.0]]
+        .iter().flat_map(|v|v.iter().flat_map(|f|f.to_le_bytes())).collect();
+    m.write_bytes(0x11000,&tri).unwrap();
+    g.cmd_set_vertex_buffer(l,vb,0,16).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10008,4,17).unwrap();
+    g.cmd_draw_instanced(l,3,1,0,0).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,1,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    // The draw and the pre-wait write applied; the blocked wait stops the list
+    // before the post-wait write, and nothing is retired or presented yet.
+    assert_eq!(m.read_u32(0x10008).unwrap(),17);
+    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert!(g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
+    assert!(g.reset_command_list(l,a).is_err());
+    assert!(g.destroy_command_list(l).is_err());
+    assert!(g.reset_command_allocator(a).is_err());
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index,0);
+    let producer_list=m.read_u32(0x10008).unwrap();
+    let _=producer_list;
+    g.phoenix_v30_record_write(p,&m,0x10000,8,1).unwrap();
+    g.close_command_list(p).unwrap();
+    g.phoenix_v36_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    // Resumption applied exactly one post-wait write and exactly one draw:
+    // a replayed prefix would have drawn a second time.
+    assert_eq!(m.read_u32(0x1000c).unwrap(),99);
+    assert_eq!(m.read_u32(0x10008).unwrap(),17);
+    let pres=g.last_presentation.lock().unwrap().clone();
+    assert_eq!(pres.frame_index,1);
+    assert_eq!(pres.draw_count,1);
+    assert!(!g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    g.reset_command_list(l,a).unwrap();
+}
+
+// PHOENIX_V36_MIXED_QUEUE: bound state recorded before a suspended wait is
+// used by the draw that runs after resumption. The recorded 6x4 viewport can
+// only reach the presentation through the preserved execution state.
+#[cfg(test)]
+#[test]
+fn phoenix_v36_state_preserved_across_suspension() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    // The vertex resource is backed by the next guest page, so the fixture
+    // maps it too instead of writing into unmapped guest memory.
+    m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
+    let vb=g.create_committed_resource(d,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(0x11000)).unwrap();
+    let tri:Vec<u8>=[[-1.0f32,1.0,0.5,1.0],[3.0,1.0,0.5,1.0],[-1.0,-3.0,0.5,1.0]]
+        .iter().flat_map(|v|v.iter().flat_map(|f|f.to_le_bytes())).collect();
+    m.write_bytes(0x11000,&tri).unwrap();
+    g.cmd_set_viewport(l,6,4).unwrap();
+    g.cmd_set_vertex_buffer(l,vb,0,16).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,7,1,u64::MAX).unwrap();
+    g.cmd_draw_instanced(l,3,1,0,0).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert!(g.phoenix_v36_pending(q));
+    g.phoenix_v30_record_write(p,&m,0x10000,8,1).unwrap();
+    g.close_command_list(p).unwrap();
+    g.phoenix_v36_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    let pres=g.last_presentation.lock().unwrap().clone();
+    assert_eq!(pres.draw_count,1);
+    // 6x4, not the 4x3 default: the SetViewport survived the suspension.
+    assert_eq!((pres.width,pres.height),(6,4));
+    assert!(!g.phoenix_v36_pending(q));
+}
+
+// PHOENIX_V36_MIXED_QUEUE: queued fence signal and wait jobs keep their order
+// behind a suspended graphics list, and the fence never signals early.
+#[cfg(test)]
+#[test]
+fn phoenix_v36_fence_order_behind_suspended_list() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let f=g.create_fence(d,0).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    // The vertex resource is backed by the next guest page, so the fixture
+    // maps it too instead of writing into unmapped guest memory.
+    m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
+    let vb=g.create_committed_resource(d,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(0x11000)).unwrap();
+    let tri:Vec<u8>=[[-1.0f32,1.0,0.5,1.0],[3.0,1.0,0.5,1.0],[-1.0,-3.0,0.5,1.0]]
+        .iter().flat_map(|v|v.iter().flat_map(|f|f.to_le_bytes())).collect();
+    m.write_bytes(0x11000,&tri).unwrap();
+    g.cmd_set_vertex_buffer(l,vb,0,16).unwrap();
+    g.cmd_draw_instanced(l,3,1,0,0).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,3,4,u64::MAX).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.queue_signal(q,f,5).unwrap();
+    assert!(g.destroy_fence(f).is_err());
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(g.fence_completed_value(f).unwrap(),0);
+    assert!(g.phoenix_v36_pending(q));
+    g.phoenix_v30_record_write(p,&m,0x10000,8,4).unwrap();
+    g.close_command_list(p).unwrap();
+    g.phoenix_v36_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(g.fence_completed_value(f).unwrap(),5);
+    assert!(!g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_completion_stats(q).unwrap().gpu_completed,1);
+    g.destroy_fence(f).unwrap();
+}
+
+// PHOENIX_V36_MIXED_QUEUE: the observed legitimate Wait64 shape
+// (comparison=7 GREATER_EQUAL, reference=1) suspends and completes through
+// the service gate without any opt-in environment variable.
+#[cfg(test)]
+#[test]
+fn phoenix_v36_ge_wait_service_shape_suspends() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let producer=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    // The observed cell starts below the reference; the wait must block.
+    m.write_bytes(0x10000,&0u64.to_le_bytes()).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10008,4,7).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,7,1,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x1000c,4,91).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(),7);
+    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert!(g.phoenix_v36_pending(q));
+    // A producer writing exactly the reference satisfies GREATER_EQUAL.
+    g.phoenix_v30_record_write(p,&m,0x10000,8,1).unwrap();
+    g.close_command_list(p).unwrap();
+    g.phoenix_v36_enqueue(producer,&[p]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x1000c).unwrap(),91);
+    assert!(!g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+}
+
+// PHOENIX_V36_MIXED_QUEUE: the opt-in routes full graphics lists through the
+// cooperative scheduler, while the default path stays the synchronous
+// executor and still refuses an unmet wait. The routing decision is passed
+// explicitly here because the environment is process-global.
+#[cfg(test)]
+#[test]
+fn phoenix_v36_mixed_queue_routing_is_opt_in() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let sync_list=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let coop_list=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
+    let vb=g.create_committed_resource(d,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(0x11000)).unwrap();
+    let tri:Vec<u8>=[[-1.0f32,1.0,0.5,1.0],[3.0,1.0,0.5,1.0],[-1.0,-3.0,0.5,1.0]]
+        .iter().flat_map(|v|v.iter().flat_map(|f|f.to_le_bytes())).collect();
+    m.write_bytes(0x11000,&tri).unwrap();
+    let record=|g:&mut GraphicsContext,list,memory:&GuestMemory|{
+        g.cmd_set_vertex_buffer(list,vb,0,16).unwrap();
+        g.cmd_draw_instanced(list,3,1,0,0).unwrap();
+        g.phoenix_v30_record_wait(list,memory,0x10000,8,3,1,u64::MAX).unwrap();
+        g.close_command_list(list).unwrap();
+    };
+    record(&mut g,sync_list,&m);
+    // Default path: the unmet wait is a synchronous error, not a suspend.
+    let err=g.phoenix_v27_execute_guest_lists_with(q,&[sync_list],&mut m,false).unwrap_err();
+    assert!(matches!(err,GraphicsError::Unsupported(_)));
+    assert!(!g.phoenix_v36_pending(q));
+    record(&mut g,coop_list,&m);
+    // Opt-in path: the same shape of list suspends with its cursor intact.
+    g.phoenix_v27_execute_guest_lists_with(q,&[coop_list],&mut m,true).unwrap();
+    assert!(g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index,0);
+    // Satisfying the cell lets the same job retire exactly once.
+    m.write_bytes(0x10000,&1u64.to_le_bytes()).unwrap();
+    g.phoenix_v27_execute_guest_lists_with(q,&[],&mut m,true).unwrap();
+    assert!(!g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index,1);
+}

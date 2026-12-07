@@ -1413,7 +1413,7 @@ impl Binary {
 /// semantics have a single implementation; callers keep the value in a dword
 /// slot and reinterpret it with `as_type` when a floating-point result is
 /// needed.
-fn unary_expression(operation: VectorUnary, src: &str) -> String {
+pub(crate) fn unary_expression(operation: VectorUnary, src: &str) -> String {
     // AMD guide 12.8: all three scans return -1 if no bit matches.
     match operation {
         VectorUnary::Not => format!("~{src}"),
@@ -1468,7 +1468,7 @@ fn unary_expression(operation: VectorUnary, src: &str) -> String {
     }
 }
 
-fn vector_expression(operation: VectorBinary, left: &str, right: &str) -> String {
+pub(crate) fn vector_expression(operation: VectorBinary, left: &str, right: &str) -> String {
     let f16 = |value: &str| format!("(({value}) & 0xffffu)");
     match operation {
         VectorBinary::AddF16 => {
@@ -1638,7 +1638,7 @@ fn f16_helper_name(operation: VectorPacked) -> &'static str {
 }
 
 /// MSL helper suffix of a dot product (guide 12.10, printed pages 164-165).
-fn dot_helper_name(operation: VectorPacked) -> &'static str {
+pub(crate) fn dot_helper_name(operation: VectorPacked) -> &'static str {
     match operation {
         VectorPacked::Dot2I16 => "dot2_i16",
         VectorPacked::Dot2U16 => "dot2_u16",
@@ -1658,7 +1658,7 @@ fn dot_helper_name(operation: VectorPacked) -> &'static str {
 /// add and subtract forms saturate to their signed or unsigned range (guide
 /// 6.5, printed page 48). The shifts read the low-half count from S0[3:0] and
 /// the high-half count from S0[19:16] of the selected count half.
-fn packed_expression(
+pub(crate) fn packed_expression(
     operation: VectorPacked,
     left: &str,
     right: &str,
@@ -1743,7 +1743,7 @@ fn packed_expression(
 /// The MSL expression of a VOP3P packed multiply-add, honouring OP_SEL and
 /// CLAMP. The product and the sum wrap at 16 bits, or saturate to the signed or
 /// unsigned 16-bit range when CLAMP is set.
-fn packed_mad_expression(
+pub(crate) fn packed_mad_expression(
     operation: VectorPacked,
     first: &str,
     second: &str,
@@ -3524,7 +3524,7 @@ const SAMPLE_DOMAIN_HELPERS: &str = "static inline bool xenora_finite(uint bits)
 /// MSL helpers for the integer CLAMP saturation of the packed forms (guide
 /// 6.5, printed page 48): signed and unsigned 16-bit saturation of an exact
 /// integer result.
-const PACKED_SAT_HELPERS: &str = "static inline uint xenora_sat_i16(int v) {
+pub(crate) const PACKED_SAT_HELPERS: &str = "static inline uint xenora_sat_i16(int v) {
     int clamped = v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
     return uint(as_type<ushort>(short(clamped)));
 }
@@ -3542,7 +3542,7 @@ static inline uint xenora_sat_u16_signed(long v) {
 /// unsigned multiply by an all-ones mask, then the products and the 32-bit
 /// accumulator are added with wrapping `uint` arithmetic. No floating-point
 /// operation is involved, so Metal math modes cannot change the result.
-const DOT_HELPERS: &str = "static inline uint xenora_sext16(uint v) {
+pub(crate) const DOT_HELPERS: &str = "static inline uint xenora_sext16(uint v) {
     return (v & 0xffffu) | (0xffff0000u * ((v >> 15u) & 1u));
 }
 static inline uint xenora_sext8(uint v) {
@@ -9251,3 +9251,61 @@ fn phoenix_v27_pointer_extent_fixture(){
 }
 
 // PHOENIX_FIRST_LIGHT_V27
+
+// PHOENIX_FIRST_LIGHT_V33B: a Wave64 declaration does not by itself require
+// lane exchange. Admit only a statically lane-independent graphics subset.
+// The actual graphics compiler must still validate all inputs and linkage.
+pub fn phoenix_v33b_graphics_code(mut code:&[u8],wave32:bool)->Result<&[u8], &'static str>{
+    while code.ends_with(&0xbf9f0000u32.to_le_bytes()) {code=&code[..code.len()-4];}
+    let decoded=decode_fixture(Architecture::Gfx1030,code).map_err(|_|"V33B graphics decode")?;
+    if decoded.is_empty() || !matches!(decoded.last().map(|d|d.instruction),Some(Instruction::EndProgram)) {
+        return Err("V33B graphics missing end program");
+    }
+    if wave32{return Ok(code);}
+    let source_ok=|s:VectorSource|matches!(s,VectorSource::Register(_)|VectorSource::Immediate(_)|VectorSource::Scalar(0..=105));
+    for d in decoded {
+        let safe=match d.instruction {
+            Instruction::ScalarNop{..}|Instruction::VectorNop|Instruction::InstructionPrefetch{..}|Instruction::EndProgram=>true,
+            Instruction::MoveB32{src,..}|Instruction::VectorUnary{src,..}=>source_ok(src),
+            Instruction::VectorAlu{op,src0,..}=>source_ok(src0)&&!op.writes_vcc()&&matches!(op.lowering(),VectorLowering::Binary(_)),
+            Instruction::VectorUnaryVop3{..}|Instruction::VectorIntegerTernaryVop3{..}=>true,
+            Instruction::VectorIntegerMixedVop3{src0,src1,src2,..}=>source_ok(src0)&&source_ok(src1)&&source_ok(src2),
+            Instruction::VectorBinaryMixedVop3{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
+            Instruction::VectorPackF16Vop3{src0,src1,..}|Instruction::VectorLdexpF16Vop3{src0,src1,..}|Instruction::VectorF16AluVop3{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
+            Instruction::VectorF16TernaryVop3{src0,src1,src2,..}=>source_ok(src0)&&source_ok(src1)&&source_ok(src2),
+            Instruction::ScalarPointerLoad{base,dst,dwords,..}=>base<104&&u16::from(dst)+u16::from(dwords)<=106,
+            Instruction::ScalarBufferLoad{..}|Instruction::WaitScalarLoad|Instruction::NativeWaitCounts{lgkm:0,..}=>true,
+            Instruction::Interpolate{..}|Instruction::ImageSampleLz{..}|Instruction::ImageSampleL{..}|Instruction::Export{..}=>true,
+            // Unknown instructions, control flow, lane reads, LDS, masks,
+            // DPP and VCC comparisons are not admitted by this subset.
+            _=>false,
+        };
+        if !safe{
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){eprintln!("[PHOENIX-V33B-GFX-LOWER] offset={} instruction={:?}",d.offset,d.instruction);}
+            return Err("V33B Wave64 graphics requires native wave execution");
+        }
+    }
+    Ok(code)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33b_graphics_wave_gate(){
+    let code:Vec<u8>=[0xf4080202u32,0xfa000040,0xbf8cc07f,0xbf810000,0xbf9f0000].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(phoenix_v33b_graphics_code(&code,false).unwrap().len(),16);
+    let compare:Vec<u8>=[0x7d841080u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(phoenix_v33b_graphics_code(&compare,false).is_err());
+    assert!(phoenix_v33b_graphics_code(&[],false).is_err());
+    assert!(phoenix_v33b_graphics_code(&code[..8],false).is_err());
+}
+
+// PHOENIX_V34_DIVERGENT_CORE
+pub mod phoenix_v34_divergent;
+// PHOENIX_V36: divergent Wave64 prepass with DPP, LDS and resource access.
+pub mod phoenix_v36_wave;
+// PHOENIX_V36: bounded native Metal graphics compiler for the observed
+// Wave64 startup vertex/pixel pair.
+pub mod phoenix_v36_graphics;
+
+// PHOENIX_V35_DECODED_WAVE
+pub mod phoenix_v35_wave;

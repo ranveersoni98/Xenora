@@ -138,6 +138,19 @@ fn install_metal_backend(
         .graphics
         .lock()
         .map_err(|_| "the hosted graphics context is poisoned")?;
+    let msaa_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v16_msaa_factory(move |d,alias|{
+        let previous=match alias {Some(t)=>Some(t.as_ref().downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::Unsupported("MSAA token type"))?),None=>None};
+        let result=msaa_gpu.phoenix_v16_place_msaa(d.width,d.height,d.samples,d.depth,usize::try_from(d.bytes).map_err(|_|GraphicsError::InvalidDescriptor)?,previous).map_err(backend_error)?;
+        Ok(Arc::new(result) as xenora_loader::graphics::PhoenixV16MsaaToken)
+    });
+    let clear_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v18_clear(move |token,clear|{
+        use xenora_loader::graphics::PhoenixV18Clear;
+        let resource=token.downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::InvalidDescriptor)?;
+        let (c,d,s)=match clear{PhoenixV18Clear::Color(c)=>(Some(c),None,None),PhoenixV18Clear::Depth{flags,depth,stencil}=>(None,(flags&1!=0).then_some(depth),(flags&2!=0).then_some(stencil))};
+        clear_gpu.phoenix_v18_clear_msaa(resource,c,d,s).map_err(backend_error)
+    });
     let fence_gpu = Arc::clone(&gpu);
     graphics.set_native_fence_factory(move |initial| {
         let fence = fence_gpu.new_render_fence(initial).map_err(backend_error)?;
@@ -884,3 +897,7 @@ mod sampler_tests {
         }
     }
 }
+
+// PHOENIX_FIRST_LIGHT_V16
+
+// PHOENIX_FIRST_LIGHT_V18

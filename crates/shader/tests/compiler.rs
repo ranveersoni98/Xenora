@@ -604,16 +604,16 @@ fn enforces_the_fixture_size_limit_before_decoding() {
         Err(CompileError::InvalidLength { bytes: 0 })
     ));
     let mut code = FIXTURE.to_vec();
-    // Prepend redundant s_waitcnt vmcnt(0) instructions to reach 1024 bytes.
+    // PHOENIX_NATIVE_BATCH_V9: exercise the new 4096-byte bound.
     code.splice(
         ..0,
-        [0x70, 0x3f, 0x8c, 0xbf].repeat((1024 - FIXTURE.len()) / 4),
+        [0x70, 0x3f, 0x8c, 0xbf].repeat((4096 - FIXTURE.len()) / 4),
     );
     assert!(compile(Architecture::Gfx1030, &code).is_ok());
     code.extend_from_slice(&[0; 4]);
     assert!(matches!(
         compile(Architecture::Gfx1030, &code),
-        Err(CompileError::InvalidLength { bytes: 1028 })
+        Err(CompileError::InvalidLength { bytes: 4100 })
     ));
 }
 
@@ -3025,4 +3025,17 @@ fn scratch_private_immediate_fixture_compiles_to_thread_private_memory() {
     );
     assert!(compiled.msl.contains("long(4)"), "{}", compiled.msl);
     assert!(compiled.msl.contains("long(-4)"), "{}", compiled.msl);
+}
+
+
+#[test]
+fn phoenix_v10_prefetch_does_not_change_compute_output_contract() {
+    // PHOENIX_NATIVE_BATCH_V10: compile an existing executable fixture with
+    // a prefetch hint, rather than a shader that merely terminates.
+    let base = compile(Architecture::Gfx1030, FIXTURE).unwrap();
+    let mut code = 0xbfa00003u32.to_le_bytes().to_vec();
+    code.extend_from_slice(FIXTURE);
+    let hinted = compile(Architecture::Gfx1030, &code).unwrap();
+    assert_eq!(hinted.compute_output, base.compute_output);
+    assert_eq!(hinted.msl, base.msl);
 }

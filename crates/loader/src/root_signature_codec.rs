@@ -51,8 +51,11 @@ pub struct RootSignature {
     // PHOENIX_GRAPHICS_BATCH_V7: preserve every public v1.0/v1.1 sampler word.
     pub static_samplers: Vec<[u32; 13]>,
 }
-const MAX_RANGES: usize = 128;
-const MAX_PAYLOAD: usize = 64 * 1024;
+// PHOENIX_NATIVE_BATCH_V9: observed 197/261-range tables are valid
+// metadata shapes. Keep the separate 64 KiB payload and root-cost checks.
+const MAX_RANGES: usize = 512;
+// PHOENIX_NATIVE_BATCH_V10: share codec limit with the COM consumer.
+pub(crate) const MAX_PAYLOAD: usize = 64 * 1024;
 const APPEND: u32 = u32::MAX;
 fn at(base: u64, offset: u64) -> Result<u64, RootError> {
     base.checked_add(offset).ok_or(RootError::Bounds)
@@ -606,4 +609,19 @@ mod tests {
         }
         assert_eq!(r.validate(), Err(RootError::Unsupported));
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn phoenix_v9_large_root_table_roundtrip() {
+    let ranges=(0..261u32).map(|i|Range {kind:0,count:1,register:i,space:1,flags:0,offset:i}).collect();
+    let model=RootSignature{version:2,flags:0x401,parameters:vec![Parameter{visibility:0,binding:Binding::Table(ranges)}],static_samplers:vec![]};
+    assert_eq!(model.validate(),Ok(1));
+    assert_eq!(RootSignature::decode_rts0(&model.encode_rts0().unwrap()).unwrap(),model);
+    let mut bad=model.clone();
+    if let Binding::Table(ranges)=&mut bad.parameters[0].binding {
+        ranges.resize(513,Range{kind:0,count:1,register:0,space:1,flags:0,offset:0});
+    }
+    assert!(bad.validate().is_err());
 }

@@ -1178,3 +1178,70 @@ fn verify_heap_and_residency_capabilities(
     }
     Ok(())
 }
+
+// Real native placement textures. Exact-overlap aliases share one heap, not
+// separate standalone textures. No rendering or CPU coherence is implied.
+// SendSync is the existing retained Metal-object wrapper in this module.
+pub struct PhoenixV16Msaa {
+    heap: Arc<SendSync<Retained<ProtocolObject<dyn MTLHeap>>>>,
+    _texture: SendSync<Retained<ProtocolObject<dyn MTLTexture>>>,
+    bytes: usize,
+}
+impl PhoenixV16Msaa {
+    pub fn aliases(&self,other:&Self)->bool{Arc::ptr_eq(&self.heap,&other.heap)}
+}
+impl NativeCompute {
+    pub fn phoenix_v16_place_msaa(&self,width:usize,height:usize,samples:usize,depth:bool,bytes:usize,alias:Option<&PhoenixV16Msaa>)->Result<PhoenixV16Msaa,MetalError>{
+        if width==0||height==0||!matches!(samples,2|4|8)||bytes==0||bytes>128*1024*1024||width.checked_mul(height).and_then(|p|p.checked_mul(samples)).and_then(|p|p.checked_mul(if depth{8}else{4})).is_none_or(|p|p>bytes){return Err(MetalError::new("MSAA placement","invalid shape or budget"));}
+        let device=self.device();if !device.supportsTextureSampleCount(samples){return Err(MetalError::new("MSAA placement","unsupported sample count"));}
+        let desc=MTLTextureDescriptor::new();desc.setTextureType(objc2_metal::MTLTextureType::Type2DMultisample);
+        desc.setPixelFormat(if depth{MTLPixelFormat::Depth32Float_Stencil8}else{MTLPixelFormat::RGBA8Unorm});
+        // SAFETY: positive, bounded dimensions and supported sample count.
+        unsafe{desc.setWidth(width);desc.setHeight(height);desc.setSampleCount(samples);}
+        desc.setStorageMode(MTLStorageMode::Private);desc.setResourceOptions(MTLResourceOptions::StorageModePrivate);desc.setUsage(MTLTextureUsage::RenderTarget|MTLTextureUsage::ShaderRead);
+        let req=device.heapTextureSizeAndAlignWithDescriptor(&desc);
+        if req.size==0||!req.align.is_power_of_two()||req.size>bytes{return Err(MetalError::new("MSAA placement","host footprint exceeds guest range"));}
+        let heap=if let Some(a)=alias {if a.bytes!=bytes{return Err(MetalError::new("MSAA placement","alias extent mismatch"));}Arc::clone(&a.heap)}else{
+            let hd=MTLHeapDescriptor::new();hd.setType(MTLHeapType::Placement);hd.setStorageMode(MTLStorageMode::Private);hd.setResourceOptions(MTLResourceOptions::StorageModePrivate);hd.setSize(bytes);
+            Arc::new(SendSync(device.newHeapWithDescriptor(&hd).ok_or_else(||MetalError::new("MSAA placement","heap allocation failed"))?))
+        };
+        if heap.0.size()<bytes{return Err(MetalError::new("MSAA placement","heap capacity"));}
+        // SAFETY: offset 0 is aligned and the queried footprint fits. Aliased
+        // textures are retained but NEVER submitted by this allocation path.
+        let texture=unsafe{heap.0.newTextureWithDescriptor_offset(&desc,0)}.ok_or_else(||MetalError::new("MSAA placement","texture placement failed"))?;
+        if texture.sampleCount()!=samples||texture.width()!=width||texture.height()!=height{return Err(MetalError::new("MSAA placement","host metadata mismatch"));}
+        Ok(PhoenixV16Msaa{heap,_texture:SendSync(texture),bytes})
+    }
+}
+
+// PHOENIX_FIRST_LIGHT_V16
+
+impl NativeCompute {
+    /// Submit a clear on the actual retained placement texture, then wait for
+    /// Metal completion. No readback or present is implied. Aliases must be
+    /// retired before this bounded path can use their shared storage.
+    pub fn phoenix_v18_clear_msaa(&self,resource:&PhoenixV16Msaa,color:Option<[u8;4]>,depth:Option<f32>,stencil:Option<u8>)->Result<(),MetalError>{
+        use objc2_metal::{MTLRenderPassDescriptor,MTLLoadAction,MTLStoreAction,MTLClearColor};
+        if Arc::strong_count(&resource.heap)!=1{return Err(MetalError::new("MSAA clear","alias activation required"));}
+        let texture=&resource._texture.0;let is_depth=texture.pixelFormat()==MTLPixelFormat::Depth32Float_Stencil8;
+        if is_depth!=(depth.is_some()||stencil.is_some())||is_depth==color.is_some()||depth.is_some_and(|x|!x.is_finite()||!(0.0..=1.0).contains(&x)){return Err(MetalError::new("MSAA clear","attachment kind or value"));}
+        autoreleasepool(|_|{
+            let pass=MTLRenderPassDescriptor::renderPassDescriptor();
+            if let Some(c)=color {
+                // SAFETY: Metal color attachment index zero is in range.
+                let a=unsafe{pass.colorAttachments().objectAtIndexedSubscript(0)};a.setTexture(Some(texture));a.setLoadAction(MTLLoadAction::Clear);a.setStoreAction(MTLStoreAction::Store);
+                let [red,green,blue,alpha]=c.map(|x|f64::from(x)/255.0);a.setClearColor(MTLClearColor{red,green,blue,alpha});
+            }else{
+                let a=pass.depthAttachment();a.setTexture(Some(texture));a.setStoreAction(MTLStoreAction::Store);
+                if let Some(d)=depth{a.setLoadAction(MTLLoadAction::Clear);a.setClearDepth(f64::from(d));}else{a.setLoadAction(MTLLoadAction::Load);}
+                let a=pass.stencilAttachment();a.setTexture(Some(texture));a.setStoreAction(MTLStoreAction::Store);
+                if let Some(v)=stencil{a.setLoadAction(MTLLoadAction::Clear);a.setClearStencil(u32::from(v));}else{a.setLoadAction(MTLLoadAction::Load);}
+            }
+            let cmd=self.queue().commandBuffer().ok_or_else(||MetalError::new("MSAA clear","command buffer"))?;
+            let enc=cmd.renderCommandEncoderWithDescriptor(&pass).ok_or_else(||MetalError::new("MSAA clear","render encoder"))?;
+            enc.endEncoding();crate::compute::complete_command(&cmd)
+        })
+    }
+}
+
+// PHOENIX_FIRST_LIGHT_V18

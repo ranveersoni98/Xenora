@@ -1110,6 +1110,111 @@ fn phoenix_v29_reset_x(state:&ServicesState,objects:&Mutex<Objects>,a:&Win64Args
     Ok(0)
 }
 
+// V30: bounded console ABI for the legacy command-list synchronization slots.
+// PHOENIX_FIRST_LIGHT_V33B: the newer console ABI differs from desktop
+// and from legacy extension slots. Reuse only implementations whose
+// argument and recording contracts are already supported. All other slots trap.
+fn phoenix_v33b_console_base(list:&[u64],vt:&mut [u64],unsupported:u64){
+    // Clear the desktop-specific mappings that would misinterpret the
+    // console query/root/heap/view calls. Leave common slots 0..27 intact.
+    vt[28..55].fill(unsupported);
+    for (old,new) in [(28usize,32usize),(30,34),(32,36),(34,38),(36,40),
+        (38,42),(40,44),(43,47),(44,48),(46,50),(47,51),(48,52)] {
+        vt[new]=list[old];
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v33b_console_layout(){
+    let desktop:Vec<u64>=(0..60).collect();let mut console=vec![999;160];
+    console[..60].copy_from_slice(&desktop);
+    phoenix_v33b_console_base(&desktop,&mut console,999);
+    for (slot,expected) in [(9,9),(25,25),(28,999),(30,999),(32,28),(34,30),(36,32),(38,34),(40,36),(42,38),(44,40),(47,43),(48,44),(50,46),(51,47),(52,48)] {assert_eq!(console[slot],expected);}
+}
+
+fn phoenix_v30_memory_method(name: &str, state: &ServicesState, objects: &Mutex<Objects>,
+    a: &Win64Args, m: &GuestMemory) -> Result<u64, ExitReason> {
+    let o = objects.lock().map_err(|_| FAULT)?;
+    let list = o.0.get(&a.rcx).filter(|x| x.kind == Kind::List && x.cxx_list_desc.is_some()).ok_or(FAULT)?;
+    let mut g = state.graphics.lock().map_err(|_| FAULT)?;
+    let result = match name {
+        "ListWait32BitValueX" | "ListWait64BitValueX" => {
+            let is32 = name == "ListWait32BitValueX";
+            let stack4 = a.get(4,m).map_err(ExitReason::MemoryFault)?;
+            let flags = if is32 { a.get(5,m).map_err(ExitReason::MemoryFault)? as u32 } else { stack4 as u32 };
+            let mask = if is32 { u64::from(stack4 as u32) } else { u64::MAX };
+            let value = if is32 { u64::from(a.r9 as u32) } else { a.r9 };
+            let op = a.r8 as u32;
+            eprintln!("[PHOENIX-V30-WAIT-ABI] list={:#x} address={:#x} op={op} value={value:#x} mask={mask:#x} flags={flags:#x} stack4={stack4:#x}",a.rcx,a.rdx);
+            // Two external implementations disagree on unknown codes. In the
+            // observed zero/zero/zero case only, an explicit opt-in permits
+            // testing the hypothesis that comparison zero denotes ALWAYS.
+            // All other unknown codes remain hard failures.
+            // PHOENIX_FIRST_LIGHT_V31: V30's live trace has nonzero stack flags.
+            // Probe only the captured zero comparison/reference/mask shape.
+            // This does not prove comparison zero is ALWAYS. Never enable by default.
+            let flags = if op == 0 && value == 0 && is32 && mask == 0
+                && stack4 == 0x100000000 && flags == 0x041e4340
+                && std::env::var_os("XENORA_PHOENIX_V31_ZERO_WAIT_PROBE").is_some_and(|v| v == "1") {
+                eprintln!("[PHOENIX-V31-ABI-PROBE] treating captured stack flags as unused; experimental");
+                0
+            } else { flags };
+            let op = if op == 0 && value == 0 && is32 && mask == 0 && flags == 0
+                && std::env::var_os("XENORA_PHOENIX_V30_ZERO_ALWAYS").is_some_and(|v| v == "1") {
+                eprintln!("[PHOENIX-V30-EXPERIMENT] comparison zero interpreted as ALWAYS; unverified ABI");
+                8
+            } else { op };
+            // PHOENIX_FIRST_LIGHT_V32: separately opt in to a bounded Wait64 ABI hypothesis.
+            // V31 captured flags=1, op=0, reference=0. Never substitute ALWAYS:
+            // a full-width equality must still be observed at queue execution.
+            let (op,flags)=if !is32 && op==0 && value==0 && flags==1 && mask==u64::MAX
+                && std::env::var_os("XENORA_PHOENIX_V32_WAIT64_EQ_ZERO").is_some_and(|v|v=="1") {
+                eprintln!("[PHOENIX-V32-WAIT64-PROBE] comparison=EQUAL reference=0 flags=1 (experimental; queue wait enforced)");
+                (3,0)
+            }else{(op,flags)};
+            // PHOENIX_V35_ORDERED_WAIT: flag 1 remains an explicit software
+            // ordering hypothesis. Preserve op/value/mask; never force a pass.
+            // PHOENIX_V36_WAIT_FLAGS: the newer console Wait64 ABI carries
+            // flags=1 on the one legitimately observed wait (comparison=7
+            // GREATER_EQUAL, reference=1, full-width mask). The flag bit's
+            // meaning is unverified (evidence class U); it is tolerated on
+            // Wait64 only, never applied as a mask, and never overrides the
+            // comparison. The wait predicate stays fully enforced at queue
+            // execution through the cooperative scheduler, so an unsatisfied
+            // wait suspends its list exactly as before. No opt-in is required:
+            // admitting the observed call shape changes no recorded
+            // comparison, value or mask. Wait32 keeps the flags==0 rule and
+            // every other flag combination fails closed.
+            if !phoenix_v36_wait_flags(is32,op,flags) { return Err(FAULT); }
+            if flags != 0 { eprintln!("[PHOENIX-V36-WAIT-FLAGS] flags={flags:#x} comparison={op} reference={value:#x}; unverified flag tolerated on Wait64, predicate enforced"); }
+            g.phoenix_v30_record_wait(list.handle,m,a.rdx,if is32 {4} else {8},op,value,mask)
+        }
+        "ListWrite32BottomX" | "ListWrite64BottomX" | "ListWrite32TopX" | "ListWrite64TopX" => {
+            let bottom = matches!(name,"ListWrite32BottomX" | "ListWrite64BottomX");
+            let is32 = matches!(name,"ListWrite32BottomX" | "ListWrite32TopX");
+            let flags = if bottom { a.get(4,m).map_err(ExitReason::MemoryFault)? as u32 } else { a.r9 as u32 };
+            let flush = if bottom { a.r9 as u32 } else {0};
+            eprintln!("[PHOENIX-V30-WRITE-ABI] name={name} address={:#x} flush={flush:#x} flags={flags:#x}",a.rdx);
+            // The newer slot 72 call shape requests a GPU timestamp, not a wait.
+            // Use the established virtual calibration domain only on explicit opt-in.
+            if bottom && !is32 && flags==1 && flush==0 && a.r8==0
+                && std::env::var_os("XENORA_PHOENIX_V33B_NEW_LIST").is_some_and(|v|v=="1")
+                && std::env::var_os("XENORA_PHOENIX_V33B_VIRTUAL_CLOCK").is_some_and(|v|v=="1") {
+                g.phoenix_v33b_record_timestamp(list.handle,m,a.rdx).map_err(|e|{eprintln!("[PHOENIX-V33B-TIMESTAMP-REJECT] {e:?}");FAULT})?;
+                eprintln!("[PHOENIX-V33B-TIMESTAMP] recorded virtual 100MHz timestamp, address={:#x}",a.rdx);
+                return Ok(0);
+            }
+            // Unknown cache and timing modes still fail closed.
+            if flags != 0 || flush != 0 { return Err(FAULT); }
+            g.phoenix_v30_record_write(list.handle,m,a.rdx,if is32 {4} else {8},if is32 {u64::from(a.r8 as u32)} else {a.r8})
+        }
+        _ => return Err(FAULT),
+    };
+    result.map_err(|err| { eprintln!("[PHOENIX-V30-MEMORY-REJECT] {name}: {err:?}"); FAULT })?;
+    Ok(0)
+}
+
 fn command_method(
     name: &str,
     state: &ServicesState,
@@ -1208,7 +1313,7 @@ fn command_method(
                     ready_events.append(&mut ready);
                 }
                 if trace {
-                    eprintln!("[graphics-submit] completed lists={count}");
+                    eprintln!("[graphics-submit] lists={count} pending={}",g.phoenix_v33_pending(obj.handle));
                 }
                 Ok(0)
             }
@@ -1233,6 +1338,7 @@ fn command_method(
                 }
                 match g.queue_signal(obj.handle, f.handle, a.r8) {
                     Ok(()) => {
+                        g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
                         if let Ok(mut ready) = g.poll_ready_fence_events() {
                             ready_events.append(&mut ready);
                         }
@@ -1242,6 +1348,7 @@ fn command_method(
                 }
             }
             ("FenceCompleted", Kind::Fence) => {
+                g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
                 let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                 if let Ok(mut ready) = g.poll_ready_fence_events() {
                     ready_events.append(&mut ready);
@@ -1250,6 +1357,7 @@ fn command_method(
             }
             ("FenceSignal", Kind::Fence) => match g.fence_signal(obj.handle, a.rdx) {
                 Ok(()) => {
+                    g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
                     if let Ok(mut ready) = g.poll_ready_fence_events() {
                         ready_events.append(&mut ready);
                     }
@@ -6846,9 +6954,16 @@ fn slot86_create_pipeline_state(
                 }
                 match crate::cci::phoenix_v3_extract_numeric_programs(blob,*expected) {
                     Ok(mut programs) if programs.len()==1=>{
-                        let program=programs.pop().unwrap();
-                        if program.record.wave32&&program.record.roots.iter().all(|r|r.kind==1)&&program.record.used.iter().all(|u|u.root_kind==1){
-                            numeric.push(program);continue;
+                        let mut program=programs.pop().unwrap();
+                        if program.record.roots.iter().all(|r|r.kind==1)&&program.record.used.iter().all(|u|u.root_kind==1){
+                            match xenora_shader::phoenix_v33b_graphics_code(&program.code,program.record.wave32) {
+                                Ok(code)=>{
+                                    let len=code.len();program.code.truncate(len);
+                                    if trace{eprintln!("[PHOENIX-V33B-PSO] stage={} wave32={} admitted bounded graphics code bytes={len}; pipeline not yet compiled",expected.name(),program.record.wave32);}
+                                    numeric.push(program);continue;
+                                }
+                                Err(reason)=>{if trace{eprintln!("[PHOENIX-V33B-PSO-REJECT] stage={} {reason}",expected.name());}}
+                            }
                         }
                         if trace {eprintln!("[PHOENIX-V18-PSO] stage={} decoded but native root/Wave64 ABI not yet executable",expected.name());}
                     }
@@ -8062,6 +8177,17 @@ pub(super) fn register_objects(
     cxx_vt.resize(160, unsupported);
     cxx_vt[139] = trampoline(registry, "ListResetX");
     for (slot, name) in [
+        (69usize, "ListWrite32BottomX"), (70, "ListWrite64BottomX"),
+        (71, "ListWait32BitValueX"), (72, "ListWait64BitValueX"),
+        (88, "ListWrite32TopX"), (89, "ListWrite64TopX"),
+    ] {
+        let st = Arc::clone(state);
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(PRIVATE, name, ServiceStatus::Partial,
+            move |a, _, m| phoenix_v30_memory_method(name, &st, &obs, a, m));
+        cxx_vt[slot] = trampoline(registry, name);
+    }
+    for (slot, name) in [
         (131usize, "ListXFlushGpuCacheRange"),
         (132usize, "ListXFlushShaderCacheRange"),
     ] {
@@ -8078,6 +8204,15 @@ pub(super) fn register_objects(
             )
         });
         cxx_vt[slot] = trampoline(registry, name);
+    }
+    if std::env::var_os("XENORA_PHOENIX_V33B_NEW_LIST").is_some_and(|v|v=="1") {
+        phoenix_v33b_console_base(&list,&mut cxx_vt,unsupported);
+        for slot in [69usize,70,71,72,73,74,88,89,90,91] { cxx_vt[slot]=unsupported; }
+        for (slot,name) in [(71usize,"ListWrite32BottomX"),(72,"ListWrite64BottomX"),
+            (73,"ListWait32BitValueX"),(74,"ListWait64BitValueX"),(90,"ListWrite32TopX"),(91,"ListWrite64TopX")] {
+            cxx_vt[slot]=trampoline(registry,name);
+        }
+        eprintln!("[PHOENIX-V33B-LAYOUT] newer console list: heaps=32 writes=71/72 waits=73/74 reset=139");
     }
     let cxx_state = Arc::clone(state);
     let cxx_objects = Arc::clone(&objects);
@@ -14609,3 +14744,52 @@ mod phoenix_allocation_info_tests {
 // PHOENIX_FIRST_LIGHT_V28
 
 // PHOENIX_FIRST_LIGHT_V29
+
+// PHOENIX_FIRST_LIGHT_V33 cooperative service polling
+// PHOENIX_V35_ORDERED_WAIT: the flag is not a comparison override.
+fn phoenix_v35_wait_flags(is32:bool,op:u32,flags:u32,ordered:bool)->bool {
+    (1..=8).contains(&op) && (flags==0 || (!is32 && flags==1 && ordered))
+}
+// PHOENIX_V36_WAIT_FLAGS: the observed legitimate Wait64 call carries flags=1
+// with comparison GREATER_EQUAL. The flag bit is unverified console state
+// (evidence class U), so it is tolerated only where observed (Wait64, bit 0)
+// and the predicate itself is never relaxed. Unknown flags and unknown
+// comparisons still fail closed.
+fn phoenix_v36_wait_flags(is32:bool,op:u32,flags:u32)->bool {
+    (1..=8).contains(&op) && (flags==0 || (!is32 && flags==1))
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v36_wait_flag_contract() {
+    for op in 1..=8 {
+        assert!(phoenix_v36_wait_flags(false,op,0));
+        assert!(phoenix_v36_wait_flags(true,op,0));
+        // The observed Wait64 shape: flags=1 tolerated, predicate untouched.
+        assert!(phoenix_v36_wait_flags(false,op,1));
+        // Wait32 keeps the strict rule; other flag values fail closed.
+        assert!(!phoenix_v36_wait_flags(true,op,1));
+        assert!(!phoenix_v36_wait_flags(false,op,2));
+        assert!(!phoenix_v36_wait_flags(false,op,u32::MAX));
+    }
+    for op in [0,9,u32::MAX] {
+        assert!(!phoenix_v36_wait_flags(false,op,0));
+        assert!(!phoenix_v36_wait_flags(false,op,1));
+    }
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v35_wait_flag_contract() {
+    for op in 1..=8 {
+        assert!(phoenix_v35_wait_flags(false,op,0,false));
+        assert!(phoenix_v35_wait_flags(true,op,0,false));
+        assert!(phoenix_v35_wait_flags(false,op,1,true));
+        assert!(!phoenix_v35_wait_flags(false,op,1,false));
+        assert!(!phoenix_v35_wait_flags(true,op,1,true));
+        assert!(!phoenix_v35_wait_flags(false,op,2,true));
+        assert!(!phoenix_v35_wait_flags(false,op,u32::MAX,true));
+    }
+    for op in [0,9,u32::MAX] {
+        assert!(!phoenix_v35_wait_flags(false,op,0,true));
+        assert!(!phoenix_v35_wait_flags(false,op,1,true));
+    }
+}

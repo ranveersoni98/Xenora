@@ -360,6 +360,7 @@ enum Op {
     /// A VOP2 integer or bitwise operation on the raw dword bits of two
     /// values, kept in a dword SSA slot like `Unary`.
     IntegerBinary(VectorBinary, Value, Value),
+    IntegerTernary(super::VectorTernary, Value, Value, Value),
     /// A VOP2 binary16 fused multiply-add whose addend is the old
     /// destination value.
     F16Fma(Value, Value, Value),
@@ -1000,13 +1001,24 @@ fn lift(
             Instruction::VectorUnary {
                 op,
                 dst,
-                src: VectorSource::Register(src),
+                src,
             } if !exporting && graphics_unary(op) => {
+                // PHOENIX_FIRST_LIGHT_V32: existing unary helpers also accept explicit scalar operands.
                 if stage == Stage::Pixel && dst < 2 {
                     return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
                 }
-                registers[usize::from(dst)] =
-                    Some(ir.push(Some(offset), Op::Unary(op.lowering(), read(src)?)));
+                let source=match src {
+                    VectorSource::Register(r)=>read(r)?,
+                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                    VectorSource::Scalar(r)=>{
+                        let r=usize::from(r);
+                        if scalar_pending[r]{return Err(error("scalar load read before wait"));}
+                        let Some((slot,word))=scalar_values[r] else{return Err(error("unbound unary scalar"));};
+                        if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                    }
+                    VectorSource::Dpp(_)=>return Err(error("graphics unary DPP requires wave execution")),
+                };
+                registers[usize::from(dst)] = Some(ir.push(Some(offset),Op::Unary(op.lowering(),source)));
             }
             Instruction::VectorPackF16Vop3 {
                 op: _,
@@ -1267,7 +1279,7 @@ fn lift(
                     scalar_pending[register] = true;
                 }
             }
-            Instruction::WaitScalarLoad if !exporting => {
+            Instruction::WaitScalarLoad | Instruction::NativeWaitCounts{lgkm:0,..} if !exporting => {
                 for pending in &mut scalar_pending {
                     *pending = false;
                 }
@@ -1427,6 +1439,31 @@ fn lift(
                 }
                 let value=ir.push(Some(offset),Op::IntegerBinary(operation,operands[0],operands[1]));
                 registers[usize::from(dst)]=Some(value);
+            }
+            // PHOENIX_FIRST_LIGHT_V31: integer VOP3 in both graphics stages.
+            Instruction::VectorIntegerTernaryVop3 {op,dst,src0,src1,src2} if !exporting => {
+                if stage==Stage::Pixel && dst<2{return Err(error("reserved pixel VGPR"));}
+                let (a,b,c)=(read(src0)?,read(src1)?,read(src2)?);
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerTernary(op.lowering(),a,b,c)));
+            }
+            Instruction::VectorIntegerMixedVop3 {op,dst,src0,src1,src2} if !exporting => {
+                if stage==Stage::Pixel && dst<2{return Err(error("reserved pixel VGPR"));}
+                let mut operands=Vec::with_capacity(3);
+                for source in [src0,src1,src2] {
+                    let value=match source {
+                        VectorSource::Register(r)=>read(r)?,
+                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                        VectorSource::Scalar(r)=>{
+                            let r=usize::from(r);
+                            if scalar_pending[r]{return Err(error("scalar load read before wait"));}
+                            let Some((slot,word))=scalar_values[r] else{return Err(error("unbound scalar source"));};
+                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                        }
+                        VectorSource::Dpp(_)=>return Err(error("DPP requires native wave execution")),
+                    };
+                    operands.push(value);
+                }
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerTernary(op.lowering(),operands[0],operands[1],operands[2])));
             }
             Instruction::InterpolateMove {..} => return Err(error("primitive parameter coefficients are not yet bound")),
             // V27: explicit raw pointer binding. The host resolves its live
@@ -1687,6 +1724,12 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!(
                     "as_type<float>(xenora_f16_fma(as_type<uint>({first}), as_type<uint>({second}), as_type<uint>({third})))"
                 ),
+            ),
+            Op::IntegerTernary(operator, a, b, c) => (
+                format!("ternary.{operator:?} {a}, {b}, {c}"),
+                format!("as_type<float>({})",super::native_wave64::ternary(operator,
+                    &format!("(as_type<uint>({a}))"),&format!("(as_type<uint>({b}))"),&format!("(as_type<uint>({c}))"))
+                    .expect("integer VOP3 decoder has a complete integer lowering")),
             ),
             Op::IntegerBinary(operator, left, right) => (
                 format!("binary.{operator:?} {left}, {right}"),
@@ -2021,6 +2064,30 @@ mod tests {
                 } if actual == select && actual_neg == low_neg
             ));
         }
+    }
+
+
+    #[test]
+    fn phoenix_v32_graphics_unary_immediate(){
+        let instructions=vec![instruction(0,Instruction::VectorUnary{op:VectorUnaryOp::NotB32,dst:8,src:VectorSource::Immediate(0x12345678)}),instruction(4,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[8,8,8,8]}),instruction(8,Instruction::EndProgram)];
+        let ir=lift(Stage::Pixel,&instructions,12).unwrap();assert!(matches!(ir.values[0].1,Op::Constant(0x12345678)));assert!(matches!(ir.values[1].1,Op::Unary(VectorUnary::Not,Value(0))));
+    }
+
+    #[test]
+    fn phoenix_v31_graphics_integer_ternary() {
+        use xenora_decoder::VectorIntegerTernaryVop3Op as T;
+        let instructions=vec![
+            instruction(0,Instruction::MoveB32{dst:8,src:VectorSource::Immediate(0x12345678)}),
+            instruction(4,Instruction::VectorIntegerMixedVop3{op:T::BfeU32,dst:9,src0:VectorSource::Register(8),src1:VectorSource::Immediate(4),src2:VectorSource::Immediate(8)}),
+            instruction(12,Instruction::VectorIntegerTernaryVop3{op:T::Med3U32,dst:10,src0:8,src1:9,src2:9}),
+            instruction(20,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[10,10,10,10]}),
+            instruction(24,Instruction::EndProgram),
+        ];
+        let ir=lift(Stage::Pixel,&instructions,28).expect("integer ternary stage");
+        assert!(ir.values.iter().any(|(_,v)|matches!(v,Op::IntegerTernary(super::super::VectorTernary::BfeU32,..))));
+        assert!(ir.values.iter().any(|(_,v)|matches!(v,Op::IntegerTernary(super::super::VectorTernary::Med3U32,..))));
+        let mut text=String::new();let mut msl=String::new();emit_values(&ir,&mut text,&mut msl);
+        assert!(text.contains("BfeU32"));assert!(text.contains("Med3U32"));assert!(msl.contains("as_type<float>"));
     }
 
     #[test]

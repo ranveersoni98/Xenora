@@ -138,6 +138,35 @@ fn install_metal_backend(
         .graphics
         .lock()
         .map_err(|_| "the hosted graphics context is poisoned")?;
+    let msaa_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v16_msaa_factory(move |d,alias|{
+        let previous=match alias {Some(t)=>Some(t.as_ref().downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::Unsupported("MSAA token type"))?),None=>None};
+        let fmt=if d.depth{20}else if d.samples>1{28}else{u32::from_le_bytes(d.clear[..4].try_into().unwrap())};
+        let result=msaa_gpu.phoenix_v370_place_typed(d.width,d.height,d.samples,d.depth,usize::try_from(d.bytes).map_err(|_|GraphicsError::InvalidDescriptor)?,previous,fmt).map_err(backend_error)?;
+        Ok(Arc::new(result) as xenora_loader::graphics::PhoenixV16MsaaToken)
+    });
+    let clear_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v18_clear(move |token,clear|{
+        use xenora_loader::graphics::PhoenixV18Clear;
+        let resource=token.downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::InvalidDescriptor)?;
+        let (c,d,s)=match clear{PhoenixV18Clear::Color(c)=>(Some(c),None,None),PhoenixV18Clear::Depth{flags,depth,stencil}=>(None,(flags&1!=0).then_some(depth),(flags&2!=0).then_some(stencil))};
+        clear_gpu.phoenix_v18_clear_msaa(resource,c,d,s).map_err(backend_error)
+    });
+    let v368_resolve_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v368_resolve(move |token|{
+        let r=token.downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::InvalidDescriptor)?;
+        v368_resolve_gpu.phoenix_v368_resolve_rgba8(r).map_err(backend_error)
+    });
+    let v369_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v369_alpha_read(move |token|{
+        let native=token.downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::InvalidDescriptor)?;
+        v369_gpu.phoenix_v370_read_color(native).map_err(backend_error)
+    });
+    let v370_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v370_bgra_write(move |token,bytes|{
+        let native=token.downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::InvalidDescriptor)?;
+        v370_gpu.phoenix_v370_write_bgra(native,bytes).map_err(backend_error)
+    });
     let fence_gpu = Arc::clone(&gpu);
     graphics.set_native_fence_factory(move |initial| {
         let fence = fence_gpu.new_render_fence(initial).map_err(backend_error)?;
@@ -299,6 +328,7 @@ fn install_metal_backend(
                         _ => Err(GraphicsError::Unsupported("sampler address mode")),
                     };
                     let mut sampler_desc = SamplerDesc::nearest_clamp();
+                    phoenix_v368_apply_sampler(&mut sampler_desc,&samp)?;
                     sampler_desc.address_u = address(samp.address_u)?;
                     sampler_desc.address_v = address(samp.address_v)?;
                     sampler_desc.border_color = border_color(&samp)?;
@@ -348,6 +378,51 @@ fn install_metal_backend(
                 .map_err(backend_error)
         },
     );
+    // V36: compile the exact shader pair and use the prepared native cache.
+    let v36_compile_gpu=Arc::clone(&gpu);
+    let v36_render_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v36_graphics_backend(
+        move |vs,ps,color_format,depth_format,blend| {
+            use xenora_shader::phoenix_v36_graphics as v36;
+            let compiled=v36::compile(vs,ps,&v36::Abi::new(0))
+                .map_err(|e|GraphicsError::BackendError(format!("V36 graphics compile: {e}")))?;
+            let mut desc=PreparedPipelineDesc::single_rgba8(compiled.msl.clone(),v36::VERTEX_ENTRY,v36::PIXEL_ENTRY);
+            desc.color_formats[0]=xenora_metal::PreparedRenderTargetFormat::from_dxgi(color_format).ok_or(GraphicsError::InvalidDescriptor)?;
+            desc.depth_format=xenora_metal::PreparedDepthFormat::from_dxgi(depth_format).ok_or(GraphicsError::InvalidDescriptor)?;
+            desc.attachments[0]=phoenix_v371_native_blend(blend)?;
+            let prepared=v36_compile_gpu.prepare_render_pipeline(&desc).map_err(backend_error)?;
+            if !prepared.vertex_buffer_slots.contains(&0) || !prepared.vertex_buffer_slots.contains(&v36::FAULT_SLOT) {
+                return Err(GraphicsError::BackendError("V36 shader reflection disagrees with root/fault ABI".into()));
+            }
+            Ok(CompiledRdna2Pipeline{uses_textures:false,msl:compiled.msl,prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>)})
+        },
+        move |draw| {
+            let prepared=draw.prepared.downcast_ref::<PreparedRenderPipeline>().ok_or(GraphicsError::NativeMetalRequired)?;
+            if let Some(token)=draw.depth{
+                use xenora_metal::{DepthCompare as C,DepthState};
+                let compare=match draw.depth_state[0]{1=>C::Never,2=>C::Less,3=>C::Equal,4=>C::LessEqual,5=>C::Greater,6=>C::NotEqual,7=>C::GreaterEqual,8=>C::Always,_=>return Err(GraphicsError::InvalidDescriptor)};
+                let depth=token.downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::InvalidDescriptor)?;
+                return v36_render_gpu.phoenix_v371_render_stencil_checked(prepared,MetalBufferStream{slot:0,bytes:draw.root_packet},draw.indices.map(|i|(i,draw.vertex_count)),draw.vertex_count,[draw.viewport.0,draw.viewport.1],draw.clear_color,draw.initial_pixels,xenora_shader::phoenix_v36_graphics::FAULT_SLOT,depth,DepthState{compare,write:draw.depth_state[1]!=0},draw.stencil_state,draw.stencil_reference).map_err(backend_error);
+            }
+            if draw.color_format!=28 {
+                return v36_render_gpu.render_with_prepared_pipeline_raw_checked(
+                    prepared,MetalBufferStream{slot:0,bytes:draw.root_packet},
+                    draw.indices.map(|i|(i,draw.vertex_count)),draw.vertex_count,1,
+                    [draw.viewport.0,draw.viewport.1],draw.clear_color,draw.initial_pixels,
+                    xenora_shader::phoenix_v36_graphics::FAULT_SLOT).map_err(backend_error);
+            }
+            v36_render_gpu.render_with_prepared_pipeline_checked(
+                prepared,MetalBufferStream{slot:0,bytes:draw.root_packet},
+                draw.indices.map(|i|(i,draw.vertex_count)),draw.vertex_count,1,
+                [draw.viewport.0,draw.viewport.1],draw.clear_color,draw.initial_pixels,
+                xenora_shader::phoenix_v36_graphics::FAULT_SLOT).map_err(backend_error)
+        },
+    );
+    let v366_clear_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v36_6_color_clear(move |format,extent,color|{
+        let format=xenora_metal::PreparedRenderTargetFormat::from_dxgi(format).ok_or(GraphicsError::InvalidDescriptor)?;
+        v366_clear_gpu.phoenix_v366_clear_color(format,extent,color).map_err(backend_error)
+    });
     struct HeadlessPresenter(MetalPresenter);
 
     // SAFETY: Constructed exclusively with `new_headless_presenter` (which holds
@@ -479,6 +554,7 @@ fn render_sampled(
         _ => Err(GraphicsError::Unsupported("sampler address mode")),
     };
     let mut sampler_desc = SamplerDesc::nearest_clamp();
+    phoenix_v368_apply_sampler(&mut sampler_desc,&draw.sampler)?;
     sampler_desc.address_u = address(draw.sampler.address_u)?;
     sampler_desc.address_v = address(draw.sampler.address_v)?;
     sampler_desc.border_color = border_color(&draw.sampler)?;
@@ -551,6 +627,13 @@ fn backend_error(error: impl std::fmt::Display) -> GraphicsError {
 /// The border colour a native Metal sampler can hold. The loader refuses a
 /// colour Metal cannot represent when an axis reads the border, and D3D12
 /// ignores the colour when no axis does.
+fn phoenix_v368_apply_sampler(out:&mut SamplerDesc,guest:&GuestSamplerDesc)->Result<(),GraphicsError>{
+    use xenora_texture::FilterMode;
+    if !std::env::var_os("XENORA_PHOENIX_V36_8_SAMPLERS").is_some_and(|v|v=="1"){return Ok(());}
+    if guest.filter&!0x15!=0||guest.mip_lod_bias!=0.0||guest.min_lod!=0.0||guest.max_lod.is_nan()||guest.max_lod<0.0{return Err(GraphicsError::InvalidDescriptor);}
+    let f=|mask|if guest.filter&mask!=0{FilterMode::Linear}else{FilterMode::Nearest};
+    out.min_filter=f(0x10);out.mag_filter=f(4);out.mip_filter=f(1);out.min_lod=guest.min_lod;out.max_lod=guest.max_lod;Ok(())
+}
 fn border_color(sampler: &GuestSamplerDesc) -> Result<BorderColor, GraphicsError> {
     let colour = sampler.border_color;
     if colour == [0.0, 0.0, 0.0, 0.0] {
@@ -613,6 +696,7 @@ pub fn native_frame_presented(state: &ServicesState) -> bool {
     let Ok(g) = state.graphics.lock() else {
         return false;
     };
+    if g.phoenix_v36_5_native_draw_presented() { return true; }
     let Ok(latest) = g.last_swapchain_presentation.lock() else {
         return false;
     };
@@ -883,4 +967,24 @@ mod sampler_tests {
             }
         }
     }
+}
+
+// PHOENIX_FIRST_LIGHT_V16
+
+// PHOENIX_FIRST_LIGHT_V18
+
+
+fn phoenix_v371_native_blend(b:[u8;8])->Result<xenora_metal::PreparedBlendAttachment,GraphicsError>{
+    use xenora_metal::{BlendFactor as F,BlendOperation as O,BlendState,ColorWriteMask,PreparedBlendAttachment};
+    let factor=|n|Ok(match n{1=>F::Zero,2=>F::One,3=>F::SourceColor,4=>F::OneMinusSourceColor,5=>F::SourceAlpha,6=>F::OneMinusSourceAlpha,7=>F::DestinationAlpha,8=>F::OneMinusDestinationAlpha,9=>F::DestinationColor,10=>F::OneMinusDestinationColor,_=>return Err(GraphicsError::InvalidDescriptor)});
+    let operation=|n|Ok(match n{1=>O::Add,2=>O::Subtract,3=>O::ReverseSubtract,4=>O::Min,5=>O::Max,_=>return Err(GraphicsError::InvalidDescriptor)});
+    if b[0]>1||b[1]&!15!=0{return Err(GraphicsError::InvalidDescriptor);}
+    Ok(PreparedBlendAttachment{blend:if b[0]==0{None}else{Some(BlendState{source_rgb:factor(b[2])?,destination_rgb:factor(b[3])?,rgb_operation:operation(b[4])?,source_alpha:factor(b[5])?,destination_alpha:factor(b[6])?,alpha_operation:operation(b[7])?})},write_mask:ColorWriteMask{red:b[1]&1!=0,green:b[1]&2!=0,blue:b[1]&4!=0,alpha:b[1]&8!=0}})
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v37_1_blend_map(){
+    use xenora_metal::BlendFactor as F;
+    let b=phoenix_v371_native_blend([1,15,9,6,1,2,6,1]).unwrap();let z=b.blend.unwrap();assert_eq!(z.source_rgb,F::DestinationColor);assert_eq!(z.destination_rgb,F::OneMinusSourceAlpha);assert!(b.write_mask.alpha);
+    let b=phoenix_v371_native_blend([0,0,0,0,0,0,0,0]).unwrap();assert!(b.blend.is_none());assert!(!b.write_mask.red);
 }

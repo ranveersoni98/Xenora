@@ -49,6 +49,38 @@ where
         }
         app.finishLaunching();
 
+        // An application-level icon replaces the raw executable's generic Dock
+        // tile. The window and CAMetalLayer are independent of icon loading.
+        {
+            use objc2::AnyThread;
+            use objc2_app_kit::NSImage;
+            use std::path::PathBuf;
+            let mut folders=Vec::new();
+            let args:Vec<_>=std::env::args_os().collect();
+            for pair in args.windows(2) {
+                if pair[0]=="--pe" {if let Some(p)=std::path::Path::new(&pair[1]).parent(){folders.push(p.to_path_buf());}}
+            }
+            if let Some(pe)=std::env::var_os("PE"){if let Some(p)=std::path::Path::new(&pe).parent(){folders.push(p.to_path_buf());}}
+            if let Ok(cwd)=std::env::current_dir(){folders.push(cwd);}
+            let mut candidates:Vec<PathBuf>=std::env::var_os("XENORA_APP_ICON").map(PathBuf::from).into_iter().collect();
+            for folder in folders {
+                for filename in ["xbs_logo_480.png","xbs_logo_480.PNG","xbs_logo_480.jpg","xbs_logo_480.jpeg","xbs_logo_480.webp","xbs_logo_480.ico","xbs_logo_480.icns","xbs_logo_480"] {
+                    candidates.push(folder.join(filename));
+                }
+            }
+            for path in candidates {
+                if !path.metadata().is_ok_and(|m|m.is_file()&&m.len()<=16*1024*1024){continue;}
+                let Some(path_str)=path.to_str() else {continue;};
+                if let Some(image)=NSImage::initWithContentsOfFile(NSImage::alloc(),&NSString::from_str(path_str)){
+                    // SAFETY: main-thread AppKit call, initialized image,
+                    // non-null argument retained by the application.
+                    unsafe {app.setApplicationIconImage(Some(&image));}
+                    eprintln!("[PHOENIX-V33B-ICON] {}",path.display());break;
+                }
+            }
+        }
+
+
         let metal = NativeCompute::new().map_err(|e| e.to_string())?;
         let mut presenter = metal
             .new_layer_presenter(target_w, target_h)

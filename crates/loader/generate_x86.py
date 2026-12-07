@@ -245,6 +245,7 @@ def load(text):
                               "lock": op in group.get("lock", ())})
 
     claimed = {}
+    fixed_claims = {}
     used = set()
     for form in forms:
         form.setdefault("map", "1")
@@ -313,9 +314,25 @@ def load(text):
             if form["map"] == "1" and opcode in RESERVED:
                 fail(f"{where}: {opcode:02x} is a prefix or escape")
             slots = claimed.setdefault((form["map"], form["prefix"], opcode), {})
-            if form["digit"] in slots or (slots and (None in slots or form["digit"] is None)):
+            # PHOENIX_V25_CLZERO: only disjoint register-only fixed r/m
+            # forms can share a digit. Preserve the primary form for tables.
+            digit = form["digit"]
+            key = (form["map"], form["prefix"], opcode, digit)
+            if slots and (None in slots or digit is None):
                 fail(f"{where}: overlapping encoding")
-            slots[form["digit"]] = form
+            if digit in slots:
+                rival = slots[digit]
+                mask = form["rm"]
+                if (digit is None or mask is None or rival["rm"] is None
+                        or not form.get("register_only") or not rival.get("register_only")
+                        or form["size"] != rival["size"] or form["enc"] != rival["enc"]
+                        or fixed_claims[key] & mask):
+                    fail(f"{where}: overlapping encoding")
+                fixed_claims[key] |= mask
+            else:
+                slots[digit] = form
+                if form["rm"] is not None:
+                    fixed_claims[key] = form["rm"]
             # 0x66 selects a 16-bit operand for an unprefixed integer form, so a
             # 66-prefixed form at the same opcode would be ambiguous.
             for other, sized in (("66", form), ("", None)):
@@ -498,6 +515,7 @@ def generate(operations, forms, lane_rules):
     out += ["];", ""]
 
     groups = []
+    fixed_alternates = []
     tables = {name: ["Entry::Unsupported"] * 256 for name in TABLES.values()}
     slots = {}
     for index, form in enumerate(forms):
@@ -505,7 +523,12 @@ def generate(operations, forms, lane_rules):
             continue
         table = TABLES[form["map"], form["prefix"]]
         for opcode in range(form["opcode"], form["opcode"] + form["count"]):
-            slots.setdefault((table, opcode), {})[form["digit"]] = index
+            digits = slots.setdefault((table, opcode), {})
+            digit = form["digit"]
+            if digit in digits:
+                fixed_alternates.append((digits[digit], form["rm"], index))
+            else:
+                digits[digit] = index
     for (table, opcode), digits in sorted(slots.items()):
         if None in digits:
             tables[table][opcode] = f"Entry::Form({digits[None]})"
@@ -517,6 +540,10 @@ def generate(operations, forms, lane_rules):
     out.append(f"pub static GROUPS: [[u16; 8]; {len(groups)}] = [")
     out += [f"    {row}," for row in groups]
     out += ["];", ""]
+    out.append("/// Disjoint register-only alternatives: (primary form, r/m mask, alternate form).")
+    out.append(f"pub static FIXED_RM_ALTERNATES: [(u16, u8, u16); {len(fixed_alternates)}] = [")
+    out += [f"    ({primary}, {mask}, {alternate})," for primary, mask, alternate in fixed_alternates]
+    out += ["] ;".replace(" ", ""), ""]
     ordered = sorted((form["vex"]["key"], index) for index, form in enumerate(forms) if "vex" in form)
     optional = lambda value: "None" if value is None else f"Some({str(value).lower()})"
     out.append("/// VEX-encoded forms by opcode map, mandatory prefix and opcode.")

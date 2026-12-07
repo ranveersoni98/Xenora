@@ -310,6 +310,7 @@ pub fn validate_graphics_abi(abi: &GraphicsAbi) -> Result<(), CompileError> {
             if scalars[register] {
                 return fail("scalar buffer descriptor overlaps an initialized scalar");
             }
+            scalars[register] = true;
         }
     }
 
@@ -1243,6 +1244,9 @@ fn lift(
                         "graphics scalar buffer load with a register offset is unsupported",
                     ));
                 }
+                if offset % 4 != 0 || !matches!(dwords,1|2|4|8|16) {
+                    return Err(error("unaligned or invalid scalar buffer load"));
+                }
                 let first = offset / 4;
                 let end = first
                     .checked_add(u32::from(dwords))
@@ -1307,7 +1311,7 @@ fn lift(
             Instruction::VectorAlu {
                 op,
                 dst,
-                src0: VectorSource::Register(src0),
+                src0,
                 src1,
             } if !exporting
                 && matches!(op.lowering(), VectorLowering::Binary(operation) if operation.is_float()) =>
@@ -1320,10 +1324,22 @@ fn lift(
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
                 };
-                let value = ir.push(
-                    Some(offset),
-                    Op::Binary(Binary::Vector(operation), read(src0)?, read(src1)?),
-                );
+                // PHOENIX_FIRST_LIGHT_V13: checked floating register/constant sources.
+                let first=match src0 {
+                    VectorSource::Register(r)=>read(r)?,
+                    VectorSource::Immediate(bits) if f32::from_bits(bits).is_finite()=>ir.push(Some(offset),Op::Constant(bits)),
+                    VectorSource::Immediate(_)=>return Err(error("nonfinite graphics inline FP32")),
+                    VectorSource::Scalar(r)=>{
+                        let r=usize::from(r);
+                        if scalar_pending[r]{return Err(error("scalar load read before wait"));}
+                        let Some((slot,word))=scalar_values[r] else{return Err(error("unbound scalar source"));};
+                        if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                    }
+                    VectorSource::Dpp(_)=>return Err(error("DPP requires native wave execution")),
+                };
+                let second=read(src1)?;
+                let (left,right)=if op.swaps_sources(){(second,first)}else{(first,second)};
+                let value=ir.push(Some(offset),Op::Binary(Binary::Vector(operation),left,right));
                 registers[usize::from(dst)] = Some(value);
             }
             Instruction::VectorAlu {
@@ -1356,10 +1372,11 @@ fn lift(
                 };
                 registers[usize::from(dst)] = Some(value);
             }
+            // PHOENIX_FIRST_LIGHT_V11: integer source classes retain their ABI.
             Instruction::VectorAlu {
                 op,
                 dst,
-                src0: VectorSource::Register(src0),
+                src0,
                 src1,
             } if !exporting
                 && matches!(op.lowering(), VectorLowering::Binary(operation) if !operation.is_float()
@@ -1373,12 +1390,60 @@ fn lift(
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
                 };
-                let value = ir.push(
-                    Some(offset),
-                    Op::IntegerBinary(operation, read(src0)?, read(src1)?),
-                );
+                let source0=match src0 {
+                    VectorSource::Register(r)=>read(r)?,
+                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                    VectorSource::Scalar(r)=>{
+                        let r=usize::from(r);
+                        if scalar_pending[r]{return Err(error("scalar load read before wait"));}
+                        let Some((slot,word))=scalar_values[r] else{return Err(error("unbound scalar source"));};
+                        if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                    }
+                    VectorSource::Dpp(_)=>return Err(error("graphics DPP source requires wave execution")),
+                };
+                let source1=read(src1)?;
+                let (left,right)=if op.swaps_sources(){(source1,source0)}else{(source0,source1)};
+                let value=ir.push(Some(offset),Op::IntegerBinary(operation,left,right));
                 registers[usize::from(dst)] = Some(value);
             }
+            // PHOENIX_FIRST_LIGHT_V12: integer VOP3 with explicit SGPR sources.
+            Instruction::VectorBinaryMixedVop3 {op,dst,src0,src1} if !exporting => {
+                if stage==Stage::Pixel && dst<2 {return Err(error("reserved pixel VGPR"));}
+                let VectorLowering::Binary(operation)=op.lowering() else {return Err(error("unsupported mixed integer operation"));};
+                if operation.is_float() || operation.is_f16(){return Err(error("not an integer VOP3"));}
+                let mut operands=Vec::with_capacity(2);
+                for source in [src0,src1] {
+                    let value=match source {
+                        VectorSource::Register(r)=>read(r)?,
+                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                        VectorSource::Scalar(r)=>{
+                            let r=usize::from(r);
+                            if scalar_pending[r]{return Err(error("scalar load read before wait"));}
+                            let Some((slot,word))=scalar_values[r] else{return Err(error("unbound scalar source"));};
+                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                        }
+                        VectorSource::Dpp(_)=>return Err(error("DPP requires native wave execution")),
+                    }; operands.push(value);
+                }
+                let value=ir.push(Some(offset),Op::IntegerBinary(operation,operands[0],operands[1]));
+                registers[usize::from(dst)]=Some(value);
+            }
+            Instruction::InterpolateMove {..} => return Err(error("primitive parameter coefficients are not yet bound")),
+            // V27: explicit raw pointer binding. The host resolves its live
+            // root and supplies the shader-derived byte extent before draw.
+            // Do not treat a pointer overwritten by a scalar load as the root.
+            Instruction::ScalarPointerLoad {dst,base,offset:byte_offset,dwords} if !exporting => {
+                let b=usize::from(base);let d=usize::from(dst);let n=usize::from(dwords);
+                if b%2!=0||b+2>106||d+n>106||byte_offset%4!=0||!matches!(dwords,1|2|4|8|16){return Err(error("invalid V27 raw scalar pointer load"));}
+                if scalar_values[b..b+2].iter().any(Option::is_some)||scalar_pending[b..b+2].iter().any(|v|*v){return Err(error("raw pointer has been overwritten"));}
+                let binding=abi.scalar_buffers.iter().find(|binding|binding.sgpr==base).ok_or_else(||error("raw pointer has no explicit ABI binding"))?;
+                let buffer=abi.constant_buffers.iter().find(|buffer|buffer.slot==binding.slot).ok_or(CompileError::GraphicsAbi{reason:"raw pointer buffer missing"})?;
+                let end=byte_offset.checked_add(u32::from(dwords)*4).ok_or_else(||error("raw pointer load overflows"))?;
+                if end>buffer.size{return Err(error("raw pointer load outside declared buffer"));}
+                for i in 0..n{if scalar_pending[d+i]{return Err(error("overlapping pending scalar load"));}}
+                for i in 0..n{scalar_values[d+i]=Some((binding.slot,byte_offset/4+i as u32));scalar_from_buffer[d+i]=true;scalar_pending[d+i]=true;}
+            }
+            Instruction::ScalarPointerLoad {..} => return Err(error("raw pointer load after export")),
             Instruction::Interpolate {
                 phase: InterpolationPhase::First,
                 dst,
@@ -1507,6 +1572,10 @@ fn lift(
                 });
                 exporting = true;
             }
+            // PHOENIX_NATIVE_BATCH_V9: NOPs preserve all stage state,
+            // including export ordering and pending memory operations.
+            // PHOENIX_NATIVE_BATCH_V10: translated code is resident.
+            Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => {},
             Instruction::EndProgram => {
                 if scalar_pending.iter().any(|pending| *pending) {
                     return Err(error("program terminates with an outstanding scalar load"));
@@ -2463,3 +2532,14 @@ mod tests {
         }
     }
 }
+
+// PHOENIX_FIRST_LIGHT_V27
+
+#[cfg(test)]
+#[test]
+fn phoenix_v28_scalar_descriptor_overlap(){
+    let mut abi=GraphicsAbi::default();abi.constant_buffers=vec![ConstantBuffer{slot:1,size:64},ConstantBuffer{slot:2,size:64}];abi.scalar_buffers=vec![ScalarBuffer{sgpr:4,slot:1},ScalarBuffer{sgpr:6,slot:2}];
+    assert!(validate_graphics_abi(&abi).is_err());abi.scalar_buffers[1].sgpr=8;assert!(validate_graphics_abi(&abi).is_ok());
+}
+
+// PHOENIX_FIRST_LIGHT_V28

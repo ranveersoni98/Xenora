@@ -6,6 +6,13 @@ use std::collections::HashMap;
 use std::fmt::{self, Write};
 
 mod graphics;
+// PHOENIX_FIRST_LIGHT_V11
+pub mod native_wave64;
+// PHOENIX_FIRST_LIGHT_V13
+pub mod wave64_execution;
+// PHOENIX_FIRST_LIGHT_V14
+pub mod native_resources;
+pub mod native_v15;
 pub use graphics::{
     ConstantBuffer, GraphicsAbi, InputRate, PIXEL_ENTRY_POINT, ScalarBuffer, ScalarConstant,
     TextureBinding, VERTEX_ENTRY_POINT, VertexAttribute, VertexBuffer, VertexFormat,
@@ -35,7 +42,8 @@ const EXEC_LO: usize = 126;
 
 /// Entry point of all kernels produced by this compiler.
 pub const ENTRY_POINT: &str = "xenora_compute";
-const MAX_CODE_BYTES: usize = 1024;
+// PHOENIX_NATIVE_BATCH_V9: admit larger programs while retaining lifting fuel.
+const MAX_CODE_BYTES: usize = 4096;
 
 /// Output buffer size and initialization required by a translated compute kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1082,7 +1090,7 @@ impl Op {
             } => {
                 // `execnz` is the only nonzero-taken test: for it a nonzero mask
                 // selects the taken path instead of the fall-through.
-                let (nonzero, zero) = if test == "execnz" {
+                let (nonzero, zero) = if test == "execnz" || test == "scc1" {
                     (name(taken), name(fallthrough))
                 } else {
                     (name(fallthrough), name(taken))
@@ -3396,7 +3404,19 @@ fn decode_fixture(
     if bytes.is_empty() || bytes.len() > MAX_CODE_BYTES || !bytes.len().is_multiple_of(4) {
         return Err(CompileError::InvalidLength { bytes: bytes.len() });
     }
-    xenora_decoder::decode(architecture, bytes).map_err(CompileError::Decode)
+    // PHOENIX_NATIVE_BATCH_V9: strip only an unreachable, decoded NOP suffix
+    // after the final ENDPGM. Never ignore arbitrary words or branch targets.
+    let mut decoded = xenora_decoder::decode(architecture, bytes).map_err(CompileError::Decode)?;
+    if let Some(last) = decoded.iter().rposition(|d| !matches!(d.instruction,
+        Instruction::ScalarNop { .. } | Instruction::VectorNop)) {
+        if matches!(decoded[last].instruction, Instruction::EndProgram) && last + 1 < decoded.len() {
+            let tail = decoded[last+1].offset;
+            if !decoded[..=last].iter().any(|d| d.branch_target().is_some_and(|t| t >= tail)) {
+                decoded.truncate(last+1);
+            }
+        }
+    }
+    Ok(decoded)
 }
 
 #[derive(Clone, Copy)]
@@ -4601,6 +4621,8 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 }
             }
         }
+        // PHOENIX_NATIVE_BATCH_V10: prefetch has no observable shader-state effect.
+        if matches!(instruction.instruction, Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. }) { continue; }
         // docs/shaders/vector-compare.md section 6: checked whatever EXEC is.
         if let Some(region) = &mut region {
             // An `s_branch` that ends the fall-through part skips an `else`. The
@@ -4734,8 +4756,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 | Instruction::VectorCndmaskVop3 { .. }
                 | Instruction::VectorAluVop3 { .. }
                 | Instruction::VectorBinaryVop3 { .. }
+                | Instruction::VectorBinaryMixedVop3 { .. }
                 | Instruction::VectorUnaryVop3 { .. }
                 | Instruction::VectorIntegerTernaryVop3 { .. }
+                | Instruction::VectorIntegerMixedVop3 { .. }
                 | Instruction::VectorFloatAluVop3 { .. }
                 | Instruction::VectorTernaryVop3 { .. }
                 | Instruction::VectorAlu { .. }
@@ -4825,7 +4849,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 | Instruction::VectorSwap { .. }
                 | Instruction::VectorUnaryVop3 { .. }
                 | Instruction::VectorIntegerTernaryVop3 { .. }
+                | Instruction::VectorIntegerMixedVop3 { .. }
                 | Instruction::VectorBinaryVop3 { .. }
+                | Instruction::VectorBinaryMixedVop3 { .. }
                 | Instruction::VectorFloatAluVop3 { .. }
                 | Instruction::VectorF16AluVop3 { .. }
                 | Instruction::VectorLdexpF16Vop3 { .. }
@@ -4888,6 +4914,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         }
         let next = Value(operations.len());
         let (dest, operation) = match instruction.instruction {
+            Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => continue,
             Instruction::FlatLoadDword { data, addr, .. }
             | Instruction::FlatLoadDwordx4 { data, addr, .. }
             | Instruction::GlobalLoadDword { data, addr, .. }
@@ -5761,6 +5788,19 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 };
                 (Some(dst), Op::Binary(Binary::Vector(binary), left, right))
             }
+            // PHOENIX_FIRST_LIGHT_V12
+            Instruction::VectorBinaryMixedVop3 {op,dst,src0,src1} => {
+                let VectorLowering::Binary(binary)=op.lowering() else {return Err(error("mixed VOP3 condition unsupported"));};
+                let left=read_vector(src0,&mut operations,&mut facts)?;
+                let right=read_vector(src1,&mut operations,&mut facts)?;
+                (Some(dst),Op::Binary(Binary::Vector(binary),left,right))
+            }
+            Instruction::NativeScalarAddF32{..} | Instruction::NativeCndmaskImmediate{..} => return Err(error("V17 requires explicit native scalar/VCC state")),
+            Instruction::NativeReadLane{..} | Instruction::NativeCmpxEqU32{..} | Instruction::NativeNullMove => return Err(error("V16 needs native Wave64 semantics")),
+            Instruction::NativeFmacF32{..} | Instruction::NativeFloatTriple{..} | Instruction::NativeExpF32{..} | Instruction::NativeBufferLoad4Offset{..} | Instruction::NativeImageStore{..} => return Err(error("V15 requires explicit native execution ABI")),
+            Instruction::NativeWaitCounts{..} | Instruction::NativeSampleArrayL{..} | Instruction::NativeGather4Lz{..} | Instruction::NativeBufferLoad3{..} | Instruction::NativeCompressedExport{..} | Instruction::NativeLogF32{..} => return Err(error("native V14 instruction requires native resource/execution ABI")),
+            Instruction::ScalarPointerLoad {..} => return Err(error("raw scalar pointer requires native resource ABI")),
+            Instruction::InterpolateMove {..} => return Err(error("interpolation move requires primitive parameter ABI")),
             Instruction::VectorBinaryVop3 {
                 op,
                 dst,
@@ -5778,6 +5818,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             Instruction::VectorUnaryVop3 { op, dst, src } => {
                 let source = read(src)?;
                 (Some(dst), Op::Unary(op.base().lowering(), source))
+            }
+            Instruction::VectorIntegerMixedVop3 {op,dst,src0,src1,src2} => {
+                let x=read_vector(src0,&mut operations,&mut facts)?;
+                let y=read_vector(src1,&mut operations,&mut facts)?;
+                let z=read_vector(src2,&mut operations,&mut facts)?;
+                (Some(dst),Op::Ternary(op.lowering(),x,y,z))
             }
             Instruction::VectorIntegerTernaryVop3 {
                 op,
@@ -6498,16 +6544,15 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             Instruction::Branch { .. }
             | Instruction::BranchSccZero { .. }
+            | Instruction::BranchSccNonzero { .. }
             | Instruction::BranchExecZero { .. }
             | Instruction::BranchExecNonzero { .. }
             | Instruction::BranchVccZero { .. }
             | Instruction::WaitLoad
             | Instruction::EndProgram => {
-                match instruction
-                    .instruction
-                    .sopp_control()
-                    .expect("decoded SOPP control")
-                {
+                let scc1=matches!(instruction.instruction,Instruction::BranchSccNonzero{..});
+                let control=if scc1 {SoppControlOp::BranchSccZero}else{instruction.instruction.sopp_control().expect("decoded SOPP control")};
+                match control {
                     SoppControlOp::WaitLoad => {
                         if let Some(writes) = pending_load.take() {
                             for (register, value) in writes {
@@ -6535,7 +6580,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         let runtime = match (op, lane_vcc, scc) {
                             (SoppControlOp::BranchVccZero, Some(mask), _) => Some(("vccz", mask)),
                             (SoppControlOp::BranchSccZero, _, Scc::Runtime(value)) => {
-                                Some(("scc0", value))
+                                Some((if scc1 {"scc1"}else{"scc0"}, value))
                             }
                             // EXEC-testing branches are wave-uniform even when
                             // the mask is run-time: they test EXEC_LO as a whole.
@@ -6573,9 +6618,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         } else {
                             let taken = match op {
                                 SoppControlOp::Branch => true,
-                                SoppControlOp::BranchSccZero => !scc
-                                    .known("conditional branch reads uninitialized SCC")
-                                    .map_err(error)?,
+                                SoppControlOp::BranchSccZero => scc.known("conditional branch reads uninitialized SCC").map_err(error)? == scc1,
                                 SoppControlOp::BranchVccZero => {
                                     let ScalarValue::Known(bits) = scalars[VCC_LO] else {
                                         return Err(error(
@@ -9078,7 +9121,11 @@ mod tests {
 pub fn phoenix_v8_native_decode_census(
     bytes: &[u8],
 ) -> Result<(usize, usize), CompileError> {
-    let decoded = decode_fixture(Architecture::Gfx1030, bytes)?;
+    // PHOENIX_FIRST_LIGHT_V13: admit terminal code padding in native census only.
+    let mut code=bytes;
+    while code.ends_with(&0xbf9f0000u32.to_le_bytes()) {code=&code[..code.len()-4];}
+    if code.len()!=bytes.len() && !code.ends_with(&0xbf810000u32.to_le_bytes()) {code=bytes;}
+    let decoded = decode_fixture(Architecture::Gfx1030, code)?;
     let branches = decoded.iter().filter(|i| i.branch_target().is_some()).count();
     Ok((decoded.len(), branches))
 }
@@ -9090,3 +9137,117 @@ fn phoenix_v8_native_decode_census_test() {
     assert!(phoenix_v8_native_decode_census(&[]).is_err());
     assert!(phoenix_v8_native_decode_census(&[0;3]).is_err());
 }
+
+
+#[cfg(test)]
+#[test]
+fn phoenix_v9_native_marker_and_padding() {
+    let w=[0xd580_2468u32,255<<18,0x1234_5678,0xbf81_0000,0xbf80_0000];
+    let bytes:Vec<u8>=w.iter().flat_map(|v|v.to_le_bytes()).collect();
+    let decoded=decode_fixture(Architecture::Gfx1030,&bytes).unwrap();
+    assert_eq!(decoded.len(),2);
+    assert_eq!(decoded[1].offset,12);
+    assert_eq!(decoded[1].instruction,Instruction::EndProgram);
+    // A non-NOP following ENDPGM must not be removed.
+    let mut bad=bytes[..16].to_vec();bad.extend_from_slice(&0xbf81_0000u32.to_le_bytes());
+    assert_eq!(decode_fixture(Architecture::Gfx1030,&bad).unwrap().len(),3);
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v13_native_padding(){
+    let code:Vec<u8>=[0xbf810000u32,0xbf9f0000,0xbf9f0000].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(phoenix_v8_native_decode_census(&code).unwrap(),(1,0));
+    assert!(phoenix_v8_native_decode_census(&0xbf9f0000u32.to_le_bytes()).is_err());
+}
+
+// PHOENIX_FIRST_LIGHT_V15
+
+// PHOENIX_FIRST_LIGHT_V16
+
+// PHOENIX_FIRST_LIGHT_V17
+
+
+/// Native decoder coverage is not executable Metal coverage. Inventory the
+/// actual decoded instruction variants without inventing a resource ABI.
+pub fn phoenix_v26_instruction_inventory(mut code:&[u8])->Result<std::collections::BTreeMap<String,usize>, &'static str>{
+    if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("invalid native corpus length");}
+    while code.ends_with(&0xbf9f0000u32.to_le_bytes()){code=&code[..code.len()-4];}
+    if code.is_empty(){return Err("padding-only native code");}
+    let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"native decode failed")?;
+    let mut count=std::collections::BTreeMap::new();
+    for item in decoded{
+        let debug=format!("{:?}",item.instruction);
+        let name=debug.split(|c:char|c=='{'||c=='('||c.is_whitespace()).next().ok_or("missing instruction name")?;
+        if name.is_empty(){return Err("empty instruction name");}
+        *count.entry(name.to_owned()).or_insert(0)+=1;
+    }
+    Ok(count)
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v26_inventory_fixture(){
+    let counts=phoenix_v26_instruction_inventory(&0xbf810000u32.to_le_bytes()).unwrap();
+    assert_eq!(counts.get("EndProgram"),Some(&1));
+    assert!(phoenix_v26_instruction_inventory(&[]).is_err());
+}
+#[cfg(test)]
+#[test]
+#[ignore="local authorized shader corpus required"]
+fn phoenix_v26_inventory_corpus(){
+    let dir=std::env::var_os("XENORA_PHOENIX_CAPTURE_DIR").expect("capture directory");
+    let mut paths=Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap(){let e=entry.unwrap();if e.file_type().unwrap().is_file()&&e.path().extension().is_some_and(|x|x=="rdna"){assert!(paths.len()<128);paths.push(e.path());}}
+    paths.sort();assert!(!paths.is_empty());
+    let mut failures=0usize;
+    for path in paths{
+        let code=std::fs::read(&path).unwrap();
+        match phoenix_v26_instruction_inventory(&code){
+            Ok(count)=>{let name=path.file_name().unwrap().to_string_lossy();for (op,n) in count{println!("[V26-ISA] {name} {op} {n}");}},
+            Err(e)=>{failures+=1;println!("[V26-ISA-FAIL] {} {e}",path.display());}
+        }
+    }
+    assert_eq!(failures,0);
+}
+
+// PHOENIX_FIRST_LIGHT_V26
+
+
+/// Required byte extents of fixed-offset scalar pointer loads. The result is
+/// usable only with the validated direct-root compiler path, not as a general
+/// pointer analysis: descriptor loads, dynamic offsets and pointer mutation
+/// must not be mistaken for reads from the original root.
+pub fn phoenix_v27_pointer_extents(mut code:&[u8])->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
+    if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("V27 native shader length");}
+    while code.ends_with(&0xbf9f0000u32.to_le_bytes()){code=&code[..code.len()-4];}
+    if code.is_empty(){return Err("V27 padding-only program");}
+    let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"V27 decode")?;
+    let mut extents=std::collections::BTreeMap::<u8,u32>::new();
+    let mut ended=false;
+    for item in decoded{
+        if ended{return Err("V27 instruction after end program");}
+        match item.instruction{
+            Instruction::EndProgram=>ended=true,
+            Instruction::ScalarPointerLoad{base,offset,dwords,dst}=>{
+                if base%2!=0||usize::from(base)+2>106||offset%4!=0||!matches!(dwords,1|2|4|8|16)||usize::from(dst)+usize::from(dwords)>106{return Err("V27 invalid direct load");}
+                let end=offset.checked_add(u32::from(dwords)*4).filter(|n|*n<=65536).ok_or("V27 direct root extent exceeds 64 KiB")?;
+                extents.entry(base).and_modify(|n|*n=(*n).max(end)).or_insert(end);
+            }
+            // A descriptor quad is not a raw 64-bit pointer. Refuse a mixed
+            // direct/descriptor program until stage-specific descriptor lowering.
+            Instruction::ScalarBufferLoad{..}=>return Err("V27 scalar descriptor ABI required"),
+            _=>{}
+        }
+    }
+    if !ended{return Err("V27 missing end program");}Ok(extents)
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v27_pointer_extent_fixture(){
+    let code:Vec<u8>=[0xf4080202u32,0xfa000040,0xbf8cc07f,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let e=phoenix_v27_pointer_extents(&code).unwrap();assert_eq!(e.get(&4),Some(&80));
+    assert!(phoenix_v27_pointer_extents(&code[..8]).is_err());
+    assert!(phoenix_v27_pointer_extents(&[]).is_err());
+}
+
+// PHOENIX_FIRST_LIGHT_V27

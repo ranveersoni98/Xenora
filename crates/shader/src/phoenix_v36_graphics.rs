@@ -59,6 +59,8 @@ const MAX_CODE: usize = 8192;
 const MAX_STEPS: u32 = 4096;
 /// Maximum number of parameters either stage may declare.
 const MAX_PARAMETERS: u8 = 8;
+/// Shared device atomic fault word; never publish a failed render.
+pub const FAULT_SLOT: u8 = 30;
 
 /// How the host declares the pixel stage interpolation.
 ///
@@ -75,7 +77,7 @@ pub enum Interpolation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Abi {
     /// Metal buffer index the root resource stream is bound to. The stream
-    /// starts with two header words (resource byte extent and base vertex),
+    /// starts with four header words (byte extent, base vertex, guest VA lo/hi),
     /// followed by the resource bytes.
     pub root_slot: u8,
     pub interpolation: Interpolation,
@@ -167,15 +169,15 @@ impl Prov {
 
 fn scalar_source(source: ScalarSource) -> String {
     match source {
-        ScalarSource::Register(register) => format!("s[{register}]"),
+        ScalarSource::Register(register) => format!("phoenix_sread(s,svalid,{register}u,fault)"),
         ScalarSource::Immediate(value) => format!("0x{value:08x}u"),
     }
 }
 
 fn vector_source(source: VectorSource) -> Result<String, String> {
     match source {
-        VectorSource::Register(register) => Ok(format!("v[{register}]")),
-        VectorSource::Scalar(register) => Ok(format!("s[{register}]")),
+        VectorSource::Register(register) => Ok(format!("phoenix_vread(v,vvalid,{register}u,fault)")),
+        VectorSource::Scalar(register) => Ok(format!("phoenix_sread(s,svalid,{register}u,fault)")),
         VectorSource::Immediate(value) => Ok(format!("0x{value:08x}u")),
         VectorSource::Dpp(_) => Err("graphics does not admit DPP sources".into()),
     }
@@ -428,7 +430,8 @@ fn analyse_vertex(nodes: &[DecodedInstruction], root_hint: Option<u8>) -> Result
             } => {
                 record_load(&mut dynamic, &affine, &written_vgpr, d.offset, address, 12)?;
                 record_quad(&mut quad, resource)?;
-                for register in dst..dst.saturating_add(3) {
+                if dst > 253 { return Err("buffer load VGPR span".into()); }
+                for register in usize::from(dst)..usize::from(dst)+3 {
                     affine[usize::from(register)] = Affine::Other;
                     written_vgpr[usize::from(register)] = true;
                 }
@@ -440,7 +443,8 @@ fn analyse_vertex(nodes: &[DecodedInstruction], root_hint: Option<u8>) -> Result
             } => {
                 record_load(&mut dynamic, &affine, &written_vgpr, d.offset, address, 16)?;
                 record_quad(&mut quad, resource)?;
-                for register in dst..dst.saturating_add(4) {
+                if dst > 252 { return Err("buffer load VGPR span".into()); }
+                for register in usize::from(dst)..usize::from(dst)+4 {
                     affine[usize::from(register)] = Affine::Other;
                     written_vgpr[usize::from(register)] = true;
                 }
@@ -652,7 +656,7 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
     let Some(attributes) = exported else {
         return Err("pixel stage has no compressed MRT0 export".into());
     };
-    if attributes == 0 || !components.iter().any(|written| *written) {
+    if attributes == 0 || attributes & (attributes + 1) != 0 || !components.iter().any(|written| *written) {
         return Err("pixel stage does not interpolate a parameter component".into());
     }
     Ok(Stage {
@@ -665,7 +669,6 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
 
 fn header(abi: &Abi, parameters: u8) -> String {
     let mut out = String::from("#include <metal_stdlib>\nusing namespace metal;\n\n");
-    out.push_str(crate::PKRTZ_HELPERS);
     let mut fields = String::new();
     for slot in 0..parameters {
         let _ = writeln!(fields, "    float4 param{slot} [[center_perspective]];");
@@ -677,11 +680,23 @@ fn header(abi: &Abi, parameters: u8) -> String {
     out.push_str("struct PhoenixV36Color { half4 color [[color(0)]]; };\n\n");
     out.push_str(
         r#"// Read one dword of the root resource. The stream starts with a header:
-// [0] = resource byte extent, [1] = base vertex, [2...] = resource words.
+// [0] = byte extent, [1] = base vertex, [2:3] = guest VA, [4...] = resource words.
+static inline uint phoenix_sread(thread uint* s, thread bool* valid, uint r, thread bool& fault) {
+    if (r >= 106u || !valid[r]) { fault=true; return 0u; }
+    return s[r];
+}
+static inline uint phoenix_vread(thread uint* v, thread bool* valid, uint r, thread bool& fault) {
+    if (r >= 256u || !valid[r]) { fault=true; return 0u; }
+    return v[r];
+}
+static inline void phoenix_descriptor(device const uint* root, thread uint* s, thread bool* valid, uint r, thread bool& fault) {
+    if (r > 102u || !valid[r] || !valid[r+1u] || !valid[r+2u] || !valid[r+3u]) { fault=true; return; }
+    if (s[r] != root[2] || (s[r+1u] & 0xffffu) != (root[3] & 0xffffu)) fault=true;
+}
 static inline uint phoenix_v36_root_word(device const uint* root, uint offset, thread bool& fault) {
     uint extent = root[0];
     if ((offset & 3u) != 0u || offset > extent || extent - offset < 4u) { fault = true; return 0u; }
-    return root[2u + (offset >> 2u)];
+    return root[4u + (offset >> 2u)];
 }
 
 static inline uint4 phoenix_v36_root_dwords(device const uint* root, uint offset, uint count, thread bool& fault) {
@@ -689,7 +704,7 @@ static inline uint4 phoenix_v36_root_dwords(device const uint* root, uint offset
     if ((offset & 3u) != 0u || count == 0u || count > 4u || offset > extent || extent - offset < count * 4u) {
         fault = true; return uint4(0u);
     }
-    uint first = 2u + (offset >> 2u);
+    uint first = 4u + (offset >> 2u);
     uint4 result = uint4(0u);
     result.x = root[first];
     if (count > 1u) { result.y = root[first + 1u]; }
@@ -713,35 +728,24 @@ fn next_offset(nodes: &[DecodedInstruction], index: usize) -> u32 {
 
 fn emit_scalar(body: &mut String, instruction: Instruction) -> Result<(), String> {
     match instruction {
-        Instruction::ScalarUnary { op, dst, src } => {
-            let (value, set) = scalar_unary_value(op, &scalar_source(src));
-            let _ = writeln!(body, "s[{dst}]={value};");
-            if let Some(set) = set {
-                let _ = writeln!(body, "scc={set};");
-            }
+        Instruction::ScalarUnary { op: ScalarUnaryOp::MovB32, dst, src } => {
+            if dst > 105 { return Err("unsupported vertex scalar destination".into()); }
+            let _ = writeln!(body, "s[{dst}]={}; svalid[{dst}]=true;", scalar_source(src));
         }
-        Instruction::ScalarAlu {
-            op,
-            dst,
-            src0,
-            src1,
-        } => {
-            let (value, set) = scalar_alu_value(
-                op,
-                &scalar_source(src0),
-                &scalar_source(src1),
-            );
-            let _ = writeln!(body, "s[{dst}]={value};");
-            if let Some(set) = set {
-                let _ = writeln!(body, "scc={set};");
-            }
+        Instruction::ScalarAlu { op, dst, src0, src1 } => {
+            if dst > 105 { return Err("unsupported vertex scalar destination".into()); }
+            scalar_alu_u32(op, 0, 0)?;
+            let (value, set) = scalar_alu_value(op, "a", "b");
+            let _ = writeln!(body, "{{ uint a={}; uint b={}; uint result={value};", scalar_source(src0), scalar_source(src1));
+            if let Some(set) = set { let _ = writeln!(body, "scc=({set}); scc_valid=true;"); }
+            let _ = writeln!(body, "s[{dst}]=result; svalid[{dst}]=true; }}");
         }
         Instruction::ScalarCompare { op, src0, src1 } => {
-            let expression =
-                scalar_compare(op, &scalar_source(src0), &scalar_source(src1))?;
-            let _ = writeln!(body, "scc={expression};");
+            if !scalar_compare_supported(op) { return Err("unsupported scalar comparison".into()); }
+            let expression = scalar_compare(op, "a", "b")?;
+            let _ = writeln!(body, "{{ uint a={}; uint b={}; scc={expression}; scc_valid=true; }}", scalar_source(src0), scalar_source(src1));
         }
-        _ => unreachable!("checked by the stage analysis"),
+        _ => return Err("unsupported scalar instruction".into()),
     }
     Ok(())
 }
@@ -760,14 +764,14 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
             Instruction::ScalarUnary { .. }
             | Instruction::ScalarAlu { .. }
             | Instruction::ScalarCompare { .. } => emit_scalar(&mut body, d.instruction)?,
-            Instruction::ScalarBufferLoad { dst, offset, .. } => {
+            Instruction::ScalarBufferLoad { dst, offset, resource, .. } => {
                 let _ = writeln!(
                     body,
-                    "s[{dst}]=phoenix_v36_root_word(root, {offset}u, fault);"
+                    "phoenix_descriptor(root,s,svalid,{resource}u,fault); s[{dst}]=phoenix_v36_root_word(root, {offset}u, fault); svalid[{dst}]=true;"
                 );
             }
             Instruction::MoveB32 { dst, src } => {
-                let _ = writeln!(body, "v[{dst}]={};", vector_source(src)?);
+                let _ = writeln!(body, "v[{dst}]={}; vvalid[{dst}]=true;", vector_source(src)?);
             }
             Instruction::VectorBinaryMixedVop3 {
                 op: VectorBinaryVop3Op::MulLoU32,
@@ -777,7 +781,7 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
             } => {
                 let _ = writeln!(
                     body,
-                    "v[{dst}]=(uint)({})*(uint)({});",
+                    "{{ ulong result=ulong({})*ulong({}); if(result>0xfffffffful) fault=true; v[{dst}]=uint(result); vvalid[{dst}]=true; }}",
                     vector_source(src0)?,
                     vector_source(src1)?
                 );
@@ -790,62 +794,59 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
             } => {
                 let _ = writeln!(
                     body,
-                    "v[{dst}]=(uint)({})+v[{src1}];",
+                    "{{ ulong result=ulong({})+ulong(phoenix_vread(v,vvalid,{src1}u,fault)); if(result>0xfffffffful) fault=true; v[{dst}]=uint(result); vvalid[{dst}]=true; }}",
                     vector_source(src0)?
                 );
             }
             Instruction::NativeBufferLoad3 {
                 dst,
                 address,
-                ..
+                resource,
             } => {
                 let _ = writeln!(
                     body,
-                    "{{ uint4 t=phoenix_v36_root_dwords(root, v[{address}], 3u, fault); v[{dst}]=t.x; v[{}]=t.y; v[{}]=t.z; }}",
-                    dst.wrapping_add(1),
-                    dst.wrapping_add(2)
+                    "{{ phoenix_descriptor(root,s,svalid,{resource}u,fault); uint4 t=phoenix_v36_root_dwords(root, phoenix_vread(v,vvalid,{address}u,fault), 3u, fault); v[{dst}]=t.x; vvalid[{dst}]=true; v[{d1}]=t.y; vvalid[{d1}]=true; v[{d2}]=t.z; vvalid[{d2}]=true; }}",
+                    d1=usize::from(dst)+1, d2=usize::from(dst)+2
                 );
             }
             Instruction::NativeBufferLoad4Offset {
                 dst,
                 address,
-                ..
+                resource,
             } => {
                 let _ = writeln!(
                     body,
-                    "{{ uint4 t=phoenix_v36_root_dwords(root, v[{address}], 4u, fault); v[{dst}]=t.x; v[{}]=t.y; v[{}]=t.z; v[{}]=t.w; }}",
-                    dst.wrapping_add(1),
-                    dst.wrapping_add(2),
-                    dst.wrapping_add(3)
+                    "{{ phoenix_descriptor(root,s,svalid,{resource}u,fault); uint4 t=phoenix_v36_root_dwords(root, phoenix_vread(v,vvalid,{address}u,fault), 4u, fault); v[{dst}]=t.x; vvalid[{dst}]=true; v[{d1}]=t.y; vvalid[{d1}]=true; v[{d2}]=t.z; vvalid[{d2}]=true; v[{d3}]=t.w; vvalid[{d3}]=true; }}",
+                    d1=usize::from(dst)+1, d2=usize::from(dst)+2, d3=usize::from(dst)+3
                 );
             }
             Instruction::BranchSccNonzero { target } => {
-                let _ = writeln!(body, "pc=scc?{target}u:{next}u;");
+                let _ = writeln!(body, "if(!scc_valid) fault=true; pc=scc?{target}u:{next}u; break;");
                 continue;
             }
             Instruction::BranchSccZero { target } => {
-                let _ = writeln!(body, "pc=scc?{next}u:{target}u;");
+                let _ = writeln!(body, "if(!scc_valid) fault=true; pc=scc?{next}u:{target}u; break;");
                 continue;
             }
             Instruction::Branch { target } => {
-                let _ = writeln!(body, "pc={target}u;");
+                let _ = writeln!(body, "pc={target}u; break;");
                 continue;
             }
             Instruction::Export { target, sources } => {
                 let [x, y, z, w] =
-                    sources.map(|register| format!("as_type<float>(v[{register}])"));
+                    sources.map(|register| format!("as_type<float>(phoenix_vread(v,vvalid,{register}u,fault))"));
                 match target {
                     ExportTarget::Position0 => {
-                        let _ = writeln!(body, "out.position=float4({x},{y},{z},{w});");
+                        let _ = writeln!(body, "out.position=float4({x},{y},{z},{w}); position_written=true;");
                     }
                     ExportTarget::Parameter(slot) => {
-                        let _ = writeln!(body, "out.param{slot}=float4({x},{y},{z},{w});");
+                        let _ = writeln!(body, "out.param{slot}=float4({x},{y},{z},{w}); param_mask|=(1u<<{slot}u);");
                     }
                     _ => return Err("vertex export target is not admitted".into()),
                 }
             }
             Instruction::EndProgram => {
-                let _ = writeln!(body, "finished=true;");
+                let _ = writeln!(body, "finished=true; break;");
                 continue;
             }
             _ => {
@@ -855,7 +856,7 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 ));
             }
         }
-        let _ = writeln!(body, "pc={next}u;");
+        let _ = writeln!(body, "pc={next}u; break;");
     }
     Ok(body)
 }
@@ -878,7 +879,7 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
             } => {
                 let _ = writeln!(
                     body,
-                    "v[{dst}]=as_type<uint>(in.param{attribute}[{component}]);"
+                    "v[{dst}]=as_type<uint>(in.param{attribute}[{component}]); vvalid[{dst}]=true;"
                 );
             }
             Instruction::VectorAlu {
@@ -889,7 +890,7 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
             } => {
                 let _ = writeln!(
                     body,
-                    "v[{dst}]=xenora_pkrtz_f16({}, v[{src1}]);",
+                    "v[{dst}]=xenora_pkrtz_f16({}, phoenix_vread(v,vvalid,{src1}u,fault)); vvalid[{dst}]=true;",
                     vector_source(src0)?
                 );
             }
@@ -901,14 +902,14 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
             } => {
                 let _ = writeln!(
                     body,
-                    "{{ uint p0=v[{}]; uint p1=v[{}]; out.color=half4(as_type<half>(ushort(p0&0xffffu)), as_type<half>(ushort(p0>>16u)), as_type<half>(ushort(p1&0xffffu)), as_type<half>(ushort(p1>>16u))); }}",
+                    "{{ uint p0=phoenix_vread(v,vvalid,{}u,fault); uint p1=phoenix_vread(v,vvalid,{}u,fault); out.color=half4(as_type<half>(ushort(p0&0xffffu)), as_type<half>(ushort(p0>>16u)), as_type<half>(ushort(p1&0xffffu)), as_type<half>(ushort(p1>>16u))); color_written=true; }}",
                     sources[0], sources[1]
                 );
-                let _ = writeln!(body, "finished=true;");
+                let _ = writeln!(body, "finished=true; break;");
                 continue;
             }
             Instruction::EndProgram => {
-                let _ = writeln!(body, "finished=true;");
+                let _ = writeln!(body, "finished=true; break;");
                 continue;
             }
             _ => {
@@ -918,7 +919,7 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 ));
             }
         }
-        let _ = writeln!(body, "pc={next}u;");
+        let _ = writeln!(body, "pc={next}u; break;");
     }
     Ok(body)
 }
@@ -929,38 +930,56 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
 pub fn compile(vertex: &[u8], pixel: &[u8], abi: &Abi) -> Result<Compiled, String> {
     let vertex_nodes = decode(vertex)?;
     let pixel_nodes = decode(pixel)?;
-    let vertex_analysis = analyse_vertex(&vertex_nodes, None)?;
-    let pixel = analyse_pixel(&pixel_nodes)?;
+    compile_decoded(&vertex_nodes, &pixel_nodes, abi)
+}
+
+/// Compile an already decoded instruction stream (also used by authored tests).
+pub fn compile_decoded(vertex_nodes: &[DecodedInstruction], pixel_nodes: &[DecodedInstruction], abi: &Abi) -> Result<Compiled, String> {
+    if abi.root_slot >= FAULT_SLOT { return Err("root slot collides with graphics fault ABI".into()); }
+    for nodes in [vertex_nodes, pixel_nodes] {
+        if nodes.is_empty() || nodes.len() > 4096 || nodes[0].offset != 0 ||
+            !matches!(nodes.last().map(|d|d.instruction),Some(Instruction::EndProgram)) ||
+            nodes.iter().any(|n|n.byte_len==0) ||
+            nodes.windows(2).any(|p|p[0].offset.checked_add(usize::from(p[0].byte_len))!=Some(p[1].offset)) {
+            return Err("invalid decoded graphics instruction stream".into());
+        }
+    }
+    let vertex_analysis = analyse_vertex(vertex_nodes, None)?;
+    let pixel = analyse_pixel(pixel_nodes)?;
     if vertex_analysis.stage.parameters != pixel.parameters {
         return Err(
             "vertex PARAM exports and pixel attr interpolation must cover the same slots".into(),
         );
     }
-    let mut vertex_body = emit_vertex(&vertex_nodes)?;
-    let pixel_body = emit_pixel(&pixel_nodes)?;
-    let helpers = crate::native_wave64::phoenix_v32_helpers(&vertex_body);
+    let mut vertex_body = emit_vertex(vertex_nodes)?;
+    let pixel_body = emit_pixel(pixel_nodes)?;
+    let helpers = crate::native_wave64::phoenix_v32_helpers(&format!("{vertex_body}\n{pixel_body}"));
     let mut msl = header(abi, vertex_analysis.stage.parameters);
     msl.push_str(&helpers);
+    let initial_sgprs = if let Some(desc) = &vertex_analysis.stage.descriptor {
+        if desc.high > 105 { return Err("descriptor user SGPR pair outside ABI".into()); }
+        format!("s[{lo}]=root[2]; svalid[{lo}]=true; s[{hi}]=root[3]; svalid[{hi}]=true;",lo=desc.low,hi=desc.high)
+    } else { String::new() };
+    let expected_params = (1u32 << vertex_analysis.stage.parameters) - 1;
     let _ = writeln!(
         msl,
-        "vertex PhoenixV36Varying {VERTEX_ENTRY}(device const uint* root [[buffer({})]], uint vid [[vertex_id]]) {{\n    uint v[256]={{0u}};\n    uint s[128]={{0u}};\n    bool scc=false,finished=false,fault=false;\n    PhoenixV36Varying out={{}};\n    v[{}]=vid+root[1u];\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n",
+        "vertex PhoenixV36Varying {VERTEX_ENTRY}(device const uint* root [[buffer({})]], device atomic_uint* status [[buffer({FAULT_SLOT})]], uint vid [[vertex_id]]) {{\n    uint v[256]={{0u}}; bool vvalid[256]={{false}};\n    uint s[128]={{0u}}; bool svalid[128]={{false}};\n    bool scc=false,scc_valid=false,finished=false,fault=false,position_written=false; uint param_mask=0u;\n    PhoenixV36Varying out={{}};\n    ulong guest_vertex=ulong(vid)+ulong(root[1u]); if(guest_vertex>0xfffffffful) fault=true;\n    v[{}]=uint(guest_vertex); vvalid[{}]=true;\n    {initial_sgprs}\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n",
         abi.root_slot,
+        vertex_analysis.stage.vertex_register.unwrap_or(0),
         vertex_analysis.stage.vertex_register.unwrap_or(0)
     )
     .unwrap();
     vertex_body.push_str("        default: fault=true;finished=true;break;\n        }\n    }\n");
     msl.push_str(&vertex_body);
-    msl.push_str(
-        "    if(!finished||fault) out.position=float4(as_type<float>(0x7fc00000u));\n    return out;\n}\n\n",
-    );
+    let _ = writeln!(msl, "    if(!finished||fault||!position_written||param_mask!={expected_params}u||!all(isfinite(out.position))) {{ atomic_fetch_or_explicit(status,1u,memory_order_relaxed); out.position=float4(0.0,0.0,0.0,1.0); }}\n    return out;\n}}\n");
     let _ = writeln!(
         msl,
-        "fragment PhoenixV36Color {PIXEL_ENTRY}(PhoenixV36Varying in [[stage_in]]) {{\n    uint v[256]={{0u}};\n    bool finished=false,fault=false;\n    PhoenixV36Color out={{}};\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n"
+        "fragment PhoenixV36Color {PIXEL_ENTRY}(PhoenixV36Varying in [[stage_in]], device atomic_uint* status [[buffer({FAULT_SLOT})]]) {{\n    uint v[256]={{0u}}; bool vvalid[256]={{false}};\n    uint s[128]={{0u}}; bool svalid[128]={{false}};\n    bool finished=false,fault=false,color_written=false;\n    PhoenixV36Color out={{}};\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n"
     );
     msl.push_str(&pixel_body);
     msl.push_str("        default: fault=true;finished=true;break;\n        }\n    }\n");
     msl.push_str(
-        "    if(!finished||fault) out.color=half4(1.0h,0.0h,1.0h,1.0h);\n    return out;\n}\n",
+        "    if(!finished||fault||!color_written) { atomic_fetch_or_explicit(status,2u,memory_order_relaxed); discard_fragment(); }\n    return out;\n}\n",
     );
     Ok(Compiled {
         msl,
@@ -983,9 +1002,11 @@ pub fn validate_extents(
     vertex_count: u32,
     base_vertex: u32,
 ) -> Result<(), String> {
-    if stage.dynamic.is_empty() {
-        return Ok(());
-    }
+    validate_extents_with_address(vertex, stage, root, vertex_count, base_vertex, None)
+}
+
+pub fn validate_extents_with_address(vertex: &[u8], stage: &Stage, root: &[u8], vertex_count: u32, base_vertex: u32, address: Option<u64>) -> Result<(), String> {
+    if stage.dynamic.is_empty() { return Err("no vertex-pulling accesses".into()); }
     if vertex_count == 0 || root.len() < 4 {
         return Err("invalid draw or root extent".into());
     }
@@ -1000,14 +1021,14 @@ pub fn validate_extents(
             }
         }
     }
-    let snapshots = scalar_snapshots(vertex, root)?;
+    let snapshots = scalar_snapshots(vertex, root, stage.descriptor.as_ref().zip(address))?;
     let last = u64::from(base_vertex)
         .checked_add(u64::from(vertex_count) - 1)
         .ok_or("vertex index overflow")?;
-    for load in &stage.dynamic {
-        let Some((_, values)) = snapshots.iter().find(|(offset, _)| *offset == load.offset) else {
-            continue;
-        };
+    if last > u64::from(u32::MAX) { return Err("vertex ID overflow".into()); }
+    for (offset, values) in &snapshots {
+        let load = stage.dynamic.iter().find(|load|load.offset==*offset)
+            .ok_or("executed dynamic load has no provenance")?;
         let base = values
             .get(usize::from(load.base_sgpr))
             .and_then(|value| *value)
@@ -1024,7 +1045,7 @@ pub fn validate_extents(
             )
             .and_then(|offset| offset.checked_add(u64::from(load.width)))
             .ok_or("buffer offset overflow")?;
-        if max > root.len() as u64 {
+        if max > root.len() as u64 || max > u64::from(u32::MAX) + 1 {
             return Err(format!(
                 "dynamic load reaches byte {max}, beyond the {} byte root resource",
                 root.len()
@@ -1039,12 +1060,14 @@ pub fn validate_extents(
 fn scalar_snapshots(
     vertex: &[u8],
     root: &[u8],
+    initial: Option<(&Descriptor,u64)>,
 ) -> Result<Vec<(usize, Vec<Option<u32>>)>, String> {
     let nodes = decode(vertex)?;
     // `None` means the value is not derivable from the bound root resource.
     // That is expected for the descriptor address words, which the host
     // resolves from the root binding instead of from shader arithmetic.
     let mut s: Vec<Option<u32>> = vec![None; 256];
+    if let Some((d, address))=initial { s[usize::from(d.low)]=Some(address as u32); s[usize::from(d.high)]=Some((address>>32) as u32); }
     let mut scc: Option<bool> = None;
     let mut pc = 0usize;
     let mut snapshots = Vec::new();
@@ -1070,12 +1093,21 @@ fn scalar_snapshots(
                 src0,
                 src1,
             } => {
-                let result = match (value(&s, src0), value(&s, src1)) {
-                    (Some(a), Some(b)) => Some(scalar_alu_u32(op, a, b)?),
-                    _ => None,
+                let operands = (value(&s, src0), value(&s, src1));
+                let (result, flag) = match operands {
+                    (Some(a), Some(b)) => {
+                        let result = scalar_alu_u32(op, a, b)?;
+                        let flag = match op {
+                            ScalarAluOp::AddU32 => a.overflowing_add(b).1,
+                            ScalarAluOp::SubU32 => a.overflowing_sub(b).1,
+                            _ => result != 0,
+                        };
+                        (Some(result), Some(flag))
+                    }
+                    _ => (None,None),
                 };
                 s[usize::from(dst)] = result;
-                scc = result.map(|value| value != 0);
+                scc = flag;
             }
             Instruction::ScalarCompare { op, src0, src1 } => {
                 scc = match (value(&s, src0), value(&s, src1)) {
@@ -1268,4 +1300,18 @@ mod tests {
         let pixel = bytes(OBSERVED_PIXEL_WORDS);
         assert!(compile(&[], &pixel, &Abi::new(0)).is_err());
     }
+}
+
+
+/// ABI packet for a live root SRV. Padding is transport-only; the actual
+/// mapped extent is visible to the generated bounds checks.
+pub fn root_packet(bytes: &[u8], base_vertex: u32, guest_address: u64) -> Result<Vec<u8>, String> {
+    let extent = u32::try_from(bytes.len()).map_err(|_|"root exceeds the 32-bit byte extent ABI")?;
+    if extent == 0 || guest_address >> 48 != 0 || guest_address & 3 != 0 {
+        return Err("invalid root resource address or extent".into());
+    }
+    let capacity=bytes.len().checked_add(19).ok_or("root packet overflow")? & !3;
+    let mut out=Vec::new(); out.try_reserve_exact(capacity).map_err(|_|"root packet allocation")?;
+    for word in [extent,base_vertex,guest_address as u32,(guest_address>>32) as u32] { out.extend_from_slice(&word.to_le_bytes()); }
+    out.extend_from_slice(bytes); out.resize(capacity,0); Ok(out)
 }

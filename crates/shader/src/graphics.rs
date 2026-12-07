@@ -39,8 +39,7 @@ enum Float4Input {
 }
 
 /// A 32-bit vertex attribute component format supported by the explicit
-/// graphics ABI. Every accepted format is one or more 32-bit words, so a
-/// component always occupies exactly one VGPR.
+/// graphics ABI. Each decoded component occupies one VGPR; packed formats share one input word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VertexFormat {
     Float32,
@@ -51,6 +50,10 @@ pub enum VertexFormat {
     Uint32x2,
     Uint32x3,
     Uint32x4,
+    Unorm8x4,
+    Uint8x4,
+    Snorm8x4,
+    Sint8x4,
 }
 
 impl VertexFormat {
@@ -60,13 +63,35 @@ impl VertexFormat {
             Self::Float32 | Self::Uint32 => 1,
             Self::Float32x2 | Self::Uint32x2 => 2,
             Self::Float32x3 | Self::Uint32x3 => 3,
-            Self::Float32x4 | Self::Uint32x4 => 4,
+            Self::Float32x4 | Self::Uint32x4 | Self::Unorm8x4 | Self::Uint8x4 | Self::Snorm8x4 | Self::Sint8x4 => 4,
         }
     }
 
     /// Size of the format in bytes.
     pub const fn byte_width(self) -> u32 {
-        4 * self.components() as u32
+        if self.is_packed_rgba8() { 4 } else { 4 * self.components() as u32 }
+    }
+
+    /// Packed RGBA8 formats occupy one dword, but initialize four VGPRs.
+    pub const fn is_packed_rgba8(self) -> bool {
+        matches!(self, Self::Unorm8x4 | Self::Uint8x4 | Self::Snorm8x4 | Self::Sint8x4)
+    }
+
+    /// Lower one packed component into the float-typed SSA representation
+    /// used by this compiler. Integer components preserve their raw bits.
+    /// `word` is an internal MSL expression for an aligned uint load.
+    pub fn packed_rgba8_component_msl(self, word: &str, component: u8) -> Option<String> {
+        if !self.is_packed_rgba8() || component >= 4 { return None; }
+        let shift = u32::from(component) * 8;
+        let byte = format!("(({word} >> {shift}u) & 255u)");
+        let signed = format!("(as_type<int>({byte} << 24u) >> 24)");
+        Some(match self {
+            Self::Unorm8x4 => format!("(float({byte}) / 255.0f)"),
+            Self::Uint8x4 => format!("as_type<float>({byte})"),
+            Self::Snorm8x4 => format!("max(-1.0f, float({signed}) / 127.0f)"),
+            Self::Sint8x4 => format!("as_type<float>({signed})"),
+            _ => return None,
+        })
     }
 }
 
@@ -1673,13 +1698,13 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                     InputRate::PerInstance => "instance_id",
                 };
                 let stride_words = stride / 4;
-                let word = offset / 4 + u32::from(component);
+                let word = offset / 4 + if format.is_packed_rgba8() { 0 } else { u32::from(component) };
                 let load = format!(
                     "vertex_buffer{buffer}[{index} * {stride_words}u + {word}u]"
                 );
                 (
                     format!("load.vertex.{format:?} {load}"),
-                    format!("as_type<float>({load})"),
+                    format.packed_rgba8_component_msl(&load, component).unwrap_or_else(|| format!("as_type<float>({load})")),
                 )
             }
             Op::UniformConstant { slot, word } => (
@@ -2351,6 +2376,43 @@ mod tests {
             ],
             ..GraphicsAbi::default()
         }
+    }
+
+
+    #[test]
+    fn phoenix_v37_2_packed_vertex_attributes() {
+        for format in [VertexFormat::Unorm8x4, VertexFormat::Uint8x4,
+                       VertexFormat::Snorm8x4, VertexFormat::Sint8x4] {
+            assert_eq!(format.byte_width(), 4);
+            assert_eq!(format.components(), 4);
+            let mut abi = abi_with_attributes();
+            abi.vertex_buffers[0].stride = 4;
+            abi.vertex_attributes.truncate(1);
+            abi.vertex_attributes[0].format = format;
+            super::validate_graphics_abi(&abi).expect("packed attribute fits one dword");
+            let instructions = [
+                instruction(0, Instruction::Export { target: ExportTarget::Position0, sources: [0,1,2,3] }),
+                instruction(4, Instruction::EndProgram),
+            ];
+            let ir = super::lift(Stage::Vertex, &instructions, 8, &abi, false).unwrap();
+            let (mut ir_text, mut msl) = (String::new(), String::new());
+            super::emit_values(&ir, &mut ir_text, &mut msl);
+            for component in 0..4 {
+                let expr = format.packed_rgba8_component_msl("vertex_buffer0[vertex_id * 1u + 0u]", component).unwrap();
+                assert!(msl.contains(&expr), "missing channel {component}: {msl}");
+            }
+            assert!(!msl.contains("vertex_buffer0[vertex_id * 1u + 1u]"));
+            assert!(format.packed_rgba8_component_msl("word", 4).is_none());
+            abi.vertex_attributes[0].offset = 4;
+            assert!(super::validate_graphics_abi(&abi).is_err());
+        }
+        let mut abi = abi_with_attributes();
+        abi.vertex_attributes[0].format = VertexFormat::Unorm8x4;
+        abi.vertex_attributes[1].offset = 4;
+        abi.vertex_buffers[0].stride = 8;
+        assert!(super::validate_graphics_abi(&abi).is_ok());
+        abi.vertex_attributes[1].vgpr = 3;
+        assert!(super::validate_graphics_abi(&abi).is_err());
     }
 
     #[test]

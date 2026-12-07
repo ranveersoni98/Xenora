@@ -357,7 +357,6 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0xe030_0000, 0x8000_0100], "buffer_load_dword"),
         (&[0xe070_2000, 0x8101_0100], "buffer_store_dword"),
         (&[0xe070_2000, 0x801b_0100], "buffer_store_dword"),
-        (&[0xbf8c_3f71], "s_waitcnt"),
         (&[0xbbfd_0001], "s_waitcnt_vscnt"),
         (&[0x7e04_026b], "v_mov_b32_e32"), // VCC_HI is outside the source subset.
         (&[0x7d02_046b], "v_cmp_lt_i32_e32"), // VCC_HI source.
@@ -373,16 +372,8 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0xbf06_87fe], "s_cmp_eq_u32"),
         (&[0xbf06_ffff, 0], "s_cmp_eq_u32"),
         (&[0xbf84_fffe], "s_cbranch_scc0"),
-        (&[0x3602_0680], "v_and_b32_e32"),
-        (&[0x3803_fe80], "v_or_b32_e32"),
-        (&[0x3803_fe08], "v_or_b32_e32"),
-        (&[0x3803_feff, 0xdead_beef], "v_or_b32_e32"),
         (&[0x3803_fef9, 0x0606_0601], "v_or_b32_e32"),
-        (&[0x3402_0480], "v_lshlrev_b32_e32"),
-        (&[0x2dff_fe08], "v_lshrrev_b32_e32"),
-        (&[0x3402_04ff, 0xdead_beef], "v_lshlrev_b32_e32"),
         (&[0x3402_04f9, 0x0606_0601], "v_lshlrev_b32_e32"),
-        (&[0x1002_06f2], "v_mul_f32_e32"),
     ];
     for (words, mnemonic) in cases {
         let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -643,14 +634,21 @@ fn decodes_dpp_on_register_only_vop2_forms() {
             );
             assert_eq!(xenora_ref::decode(&bytes).unwrap_err().offset, 0);
         }
-        // An inline constant is still outside the register-only base form.
+        // Phoenix V13 admits mixed inline integer operands.
         let direct_inline = (dpp16 & !0x1ff) | 129;
-        let error = decode(Architecture::Gfx1030, &direct_inline.to_le_bytes()).unwrap_err();
-        assert_eq!(error.offset, 0);
-        assert!(matches!(
-            error.kind,
-            DecodeErrorKind::UnsupportedForm { .. }
-        ));
+        assert_eq!(
+            decode(Architecture::Gfx1030, &direct_inline.to_le_bytes()).unwrap(),
+            vec![DecodedInstruction {
+                offset: 0,
+                byte_len: 4,
+                instruction: Instruction::VectorAlu {
+                    op,
+                    dst: 3,
+                    src0: VectorSource::Immediate(1),
+                    src1: 5,
+                },
+            }]
+        );
     }
 }
 
@@ -2553,6 +2551,9 @@ fn reference_op(instruction: Instruction) -> Op {
             imm,
         },
         Instruction::EndProgram => Op::End,
+        unsupported => panic!(
+            "Reference interpreter mapping missing: {unsupported:?}"
+        ),
     }
 }
 
@@ -4312,3 +4313,45 @@ const VOP3_INTEGER_ENCODINGS: [(VectorAluVop3Op, u32); 17] = [
     // v_xor_b32_e64 v255, v0, v127            ; encoding: [0xff,0x00,0x1d,0xd5,0x00,0xff,0x02,0x02]
     (VectorAluVop3Op::XorB32, 0xd51d00ff),
 ];
+
+#[test]
+fn phoenix_v36_expanded_decoder_regression() {
+    assert_eq!(
+        decode(Architecture::Gfx1030, &0xbf8c3f71u32.to_le_bytes())
+            .unwrap()[0].instruction,
+        Instruction::NativeWaitCounts {
+            vm: 1, exp: 7, lgkm: 63,
+        }
+    );
+
+    let cases: &[(&[u32], VectorAluOp, VectorSource)] = &[
+        (&[0x36020680], VectorAluOp::AndB32, VectorSource::Immediate(0)),
+        (&[0x3803fe80], VectorAluOp::OrB32, VectorSource::Immediate(0)),
+        (&[0x3803fe08], VectorAluOp::OrB32, VectorSource::Scalar(8)),
+        (&[0x3803feff, 0xdeadbeef], VectorAluOp::OrB32, VectorSource::Immediate(0xdeadbeef)),
+        (&[0x34020480], VectorAluOp::LshlrevB32, VectorSource::Immediate(0)),
+        (&[0x2dfffe08], VectorAluOp::LshrrevB32, VectorSource::Scalar(8)),
+        (&[0x340204ff, 0xdeadbeef], VectorAluOp::LshlrevB32, VectorSource::Immediate(0xdeadbeef)),
+        (&[0x100206f2], VectorAluOp::MulF32, VectorSource::Immediate(0x3f800000)),
+    ];
+
+    for &(words, op, src0) in cases {
+        let bytes: Vec<u8> = words.iter()
+            .flat_map(|w| w.to_le_bytes()).collect();
+
+        assert_eq!(
+            decode(Architecture::Gfx1030, &bytes).unwrap(),
+            vec![DecodedInstruction {
+                offset: 0,
+                byte_len: (words.len() * 4) as u8,
+                instruction: Instruction::VectorAlu {
+                    op,
+                    dst: ((words[0] >> 17) & 255) as u8,
+                    src0,
+                    src1: ((words[0] >> 9) & 255) as u8,
+                },
+            }],
+            "instruction words: {words:x?}"
+        );
+    }
+}

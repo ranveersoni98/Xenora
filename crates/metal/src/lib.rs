@@ -25,7 +25,7 @@ pub use compute::{
     GraphicsColorFormat, GraphicsColorTarget, GraphicsPass, GraphicsPassDraw, GraphicsPassOutput,
     GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalError,
     MetalBufferStream, MetalRenderFence, NativeCompute, PreparedBlendAttachment,
-    PreparedDepthFormat, PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat,
+    PreparedDepthFormat, PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, PhoenixV366DepthDraw,
     RunProfile, Submission, SubmissionGate,
 };
 

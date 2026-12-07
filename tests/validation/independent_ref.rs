@@ -4530,6 +4530,14 @@ fn vector_integer(opcode: u32, a: u32, b: u32) -> u32 {
                 a
             }
         }
+        22 => b / 2u32.pow(a % 32),
+        24 => i64::from(b as i32)
+            .div_euclid(2i64.pow(a % 32))
+            .rem_euclid(1i64 << 32) as u32,
+        26 => (u64::from(b) * 2u64.pow(a % 32)) as u32,
+        27 => a & b,
+        28 => a | b,
+        29 => a ^ b,
         30 => (a & b) | (!a & !b),
         37 => ripple(a, b, false).0,
         38 => ripple(a, !b, true).0,
@@ -6295,7 +6303,18 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     ] {
         if first & mask == value {
             if first & 0x100 == 0 {
-                return Err(fail("VOP2 source modifier"));
+                let (src0, len) = vector_src0(
+                    code, offset, first, "VOP2"
+                )?;
+                return Ok((
+                    Insn::VInt(
+                        (first >> 25) & 0x3f,
+                        (first >> 17) as u8,
+                        src0,
+                        (first >> 9) as u8,
+                    ),
+                    len,
+                ));
             }
             let dst = (first >> 17) as u8;
             let a = first as u8;

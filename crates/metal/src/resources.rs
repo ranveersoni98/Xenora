@@ -1189,20 +1189,30 @@ pub struct PhoenixV16Msaa {
 }
 impl PhoenixV16Msaa {
     pub fn aliases(&self,other:&Self)->bool{Arc::ptr_eq(&self.heap,&other.heap)}
+    pub(crate) fn phoenix_v368_depth_texture(&self)->Result<&ProtocolObject<dyn MTLTexture>,MetalError>{
+        let t=&self._texture.0;
+        if Arc::strong_count(&self.heap)!=1||t.sampleCount()!=1||t.pixelFormat()!=MTLPixelFormat::Depth32Float_Stencil8{return Err(MetalError::new("V36.8 depth","invalid retained DSV"));}
+        Ok(t)
+    }
 }
 impl NativeCompute {
     pub fn phoenix_v16_place_msaa(&self,width:usize,height:usize,samples:usize,depth:bool,bytes:usize,alias:Option<&PhoenixV16Msaa>)->Result<PhoenixV16Msaa,MetalError>{
-        if width==0||height==0||!matches!(samples,2|4|8)||bytes==0||bytes>128*1024*1024||width.checked_mul(height).and_then(|p|p.checked_mul(samples)).and_then(|p|p.checked_mul(if depth{8}else{4})).is_none_or(|p|p>bytes){return Err(MetalError::new("MSAA placement","invalid shape or budget"));}
+        self.phoenix_v370_place_typed(width,height,samples,depth,bytes,alias,if depth{20}else if samples==1{65}else{28})
+    }
+    pub fn phoenix_v370_place_typed(&self,width:usize,height:usize,samples:usize,depth:bool,bytes:usize,alias:Option<&PhoenixV16Msaa>,format:u32)->Result<PhoenixV16Msaa,MetalError>{
+        if !matches!((depth,samples,format),(true,_,20)|(false,1,65|87)|(false,2|4|8,28)){return Err(MetalError::new("V37.0 placement","format/sample mismatch"));}
+
+        if width==0||height==0||!matches!(samples,1|2|4|8)||bytes==0||bytes>128*1024*1024||width.checked_mul(height).and_then(|p|p.checked_mul(samples)).and_then(|p|p.checked_mul(if depth{8}else if format==65{1}else{4})).is_none_or(|p|p>bytes){return Err(MetalError::new("MSAA placement","invalid shape or budget"));}
         let device=self.device();if !device.supportsTextureSampleCount(samples){return Err(MetalError::new("MSAA placement","unsupported sample count"));}
-        let desc=MTLTextureDescriptor::new();desc.setTextureType(objc2_metal::MTLTextureType::Type2DMultisample);
-        desc.setPixelFormat(if depth{MTLPixelFormat::Depth32Float_Stencil8}else{MTLPixelFormat::RGBA8Unorm});
+        let desc=MTLTextureDescriptor::new();desc.setTextureType(if samples==1{objc2_metal::MTLTextureType::Type2D}else{objc2_metal::MTLTextureType::Type2DMultisample});
+        desc.setPixelFormat(if depth{MTLPixelFormat::Depth32Float_Stencil8}else if format==65{MTLPixelFormat::R8Unorm}else if format==87{MTLPixelFormat::BGRA8Unorm}else{MTLPixelFormat::RGBA8Unorm});
         // SAFETY: positive, bounded dimensions and supported sample count.
         unsafe{desc.setWidth(width);desc.setHeight(height);desc.setSampleCount(samples);}
         desc.setStorageMode(MTLStorageMode::Private);desc.setResourceOptions(MTLResourceOptions::StorageModePrivate);desc.setUsage(MTLTextureUsage::RenderTarget|MTLTextureUsage::ShaderRead);
         let req=device.heapTextureSizeAndAlignWithDescriptor(&desc);
-        if req.size==0||!req.align.is_power_of_two()||req.size>bytes{return Err(MetalError::new("MSAA placement","host footprint exceeds guest range"));}
+        if req.size==0||!req.align.is_power_of_two()||(samples>1&&req.size>bytes)||req.size>256*1024*1024|| (samples==1&&alias.is_some()){return Err(MetalError::new("MSAA placement","host footprint or alias"));}
         let heap=if let Some(a)=alias {if a.bytes!=bytes{return Err(MetalError::new("MSAA placement","alias extent mismatch"));}Arc::clone(&a.heap)}else{
-            let hd=MTLHeapDescriptor::new();hd.setType(MTLHeapType::Placement);hd.setStorageMode(MTLStorageMode::Private);hd.setResourceOptions(MTLResourceOptions::StorageModePrivate);hd.setSize(bytes);
+            let hd=MTLHeapDescriptor::new();hd.setType(MTLHeapType::Placement);hd.setStorageMode(MTLStorageMode::Private);hd.setResourceOptions(MTLResourceOptions::StorageModePrivate);hd.setSize(bytes.max(req.size));
             Arc::new(SendSync(device.newHeapWithDescriptor(&hd).ok_or_else(||MetalError::new("MSAA placement","heap allocation failed"))?))
         };
         if heap.0.size()<bytes{return Err(MetalError::new("MSAA placement","heap capacity"));}
@@ -1230,7 +1240,7 @@ impl NativeCompute {
             if let Some(c)=color {
                 // SAFETY: Metal color attachment index zero is in range.
                 let a=unsafe{pass.colorAttachments().objectAtIndexedSubscript(0)};a.setTexture(Some(texture));a.setLoadAction(MTLLoadAction::Clear);a.setStoreAction(MTLStoreAction::Store);
-                let [red,green,blue,alpha]=c.map(|x|f64::from(x)/255.0);a.setClearColor(MTLClearColor{red,green,blue,alpha});
+                let [red,green,blue,alpha]=if texture.pixelFormat()==MTLPixelFormat::R8Unorm{[c[3],0,0,255]}else{c}.map(|x|f64::from(x)/255.0);a.setClearColor(MTLClearColor{red,green,blue,alpha});
             }else{
                 let a=pass.depthAttachment();a.setTexture(Some(texture));a.setStoreAction(MTLStoreAction::Store);
                 if let Some(d)=depth{a.setLoadAction(MTLLoadAction::Clear);a.setClearDepth(f64::from(d));}else{a.setLoadAction(MTLLoadAction::Load);}
@@ -1245,3 +1255,75 @@ impl NativeCompute {
 }
 
 // PHOENIX_FIRST_LIGHT_V18
+
+
+impl NativeCompute {
+    /// Resolve the contents of the retained RGBA8 MSAA texture into a real
+    /// single-sample shared texture. Preserve the source samples.
+    pub fn phoenix_v368_resolve_rgba8(&self,source:&PhoenixV16Msaa)->Result<Vec<u8>,MetalError>{
+        use objc2_metal::{MTLRenderPassDescriptor,MTLLoadAction,MTLStoreAction,MTLTextureType};
+        let src=&source._texture.0;let w=src.width();let h=src.height();
+        if Arc::strong_count(&source.heap)!=1||src.pixelFormat()!=MTLPixelFormat::RGBA8Unorm||src.sampleCount()<=1||w==0||h==0||w>4096||h>4096{return Err(MetalError::new("V36.8 resolve","invalid MSAA source"));}
+        autoreleasepool(|_|{
+            let desc=unsafe{MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::RGBA8Unorm,w,h,false)};
+            desc.setTextureType(MTLTextureType::Type2D);desc.setStorageMode(MTLStorageMode::Shared);desc.setUsage(MTLTextureUsage::RenderTarget);
+            let dst=self.device().newTextureWithDescriptor(&desc).ok_or_else(||MetalError::new("V36.8 resolve","destination allocation"))?;
+            let pass=MTLRenderPassDescriptor::renderPassDescriptor();let c=unsafe{pass.colorAttachments().objectAtIndexedSubscript(0)};
+            c.setTexture(Some(src));c.setResolveTexture(Some(&dst));c.setLoadAction(MTLLoadAction::Load);c.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+            let cmd=self.queue().commandBuffer().ok_or_else(||MetalError::new("V36.8 resolve","command buffer"))?;
+            let enc=cmd.renderCommandEncoderWithDescriptor(&pass).ok_or_else(||MetalError::new("V36.8 resolve","render encoder"))?;enc.endEncoding();crate::compute::complete_command(&cmd)?;
+            let mut pixels=vec![0u8;w*h*4];let region=MTLRegion{origin:MTLOrigin{x:0,y:0,z:0},size:MTLSize{width:w,height:h,depth:1}};
+            unsafe{dst.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::from(pixels.as_mut_slice()).cast(),w*4,region,0);}
+            Ok(pixels)
+        })
+    }
+}
+
+
+impl NativeCompute {
+    /// Read actual R8 storage from a retained single-sample A8 placement.
+    /// Caller must establish initialization, state and alias ordering.
+    pub fn phoenix_v369_read_alpha(&self,r:&PhoenixV16Msaa)->Result<Vec<u8>,MetalError>{
+        if r._texture.0.pixelFormat()!=MTLPixelFormat::R8Unorm{return Err(MetalError::new("V36.9 A8","not alpha storage"));}
+        self.phoenix_v370_read_color(r)
+    }
+    pub fn phoenix_v370_read_color(&self,r:&PhoenixV16Msaa)->Result<Vec<u8>,MetalError>{
+        let src=&r._texture.0;let w=src.width();let h=src.height();
+        if Arc::strong_count(&r.heap)!=1||!matches!(src.pixelFormat(),MTLPixelFormat::R8Unorm|MTLPixelFormat::BGRA8Unorm)||src.sampleCount()!=1||w==0||h==0||w>4096||h>4096{return Err(MetalError::new("V36.9 A8","incompatible native resource"));}
+        let tight=w*if src.pixelFormat()==MTLPixelFormat::BGRA8Unorm{4}else{1};
+        let row=tight.checked_add(255).ok_or_else(||MetalError::new("V36.9 A8","row overflow"))?&!255;
+        let len=row.checked_mul(h).ok_or_else(||MetalError::new("V36.9 A8","length overflow"))?;
+        autoreleasepool(|_|{
+            let dst=self.device().newBufferWithLength_options(len,MTLResourceOptions::StorageModeShared).ok_or_else(||MetalError::new("V36.9 A8","staging allocation"))?;
+            let cmd=self.queue().commandBuffer().ok_or_else(||MetalError::new("V36.9 A8","command buffer"))?;
+            let blit=cmd.blitCommandEncoder().ok_or_else(||MetalError::new("V36.9 A8","blit encoder"))?;
+            // SAFETY: bounded single-level R8 texture, padded row pitch and
+            // a staging buffer with the full checked destination extent.
+            unsafe{blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(src,0,0,MTLOrigin{x:0,y:0,z:0},MTLSize{width:w,height:h,depth:1},&dst,0,row,len);}
+            blit.endEncoding();crate::compute::complete_command(&cmd)?;
+            // Only read bytes written by the blit, not row padding.
+            let mut pixels=Vec::with_capacity(tight*h);
+            for y in 0..h {unsafe{pixels.extend_from_slice(std::slice::from_raw_parts(dst.contents().cast::<u8>().as_ptr().add(y*row),tight));}}
+            Ok(pixels)
+        })
+    }
+}
+
+
+impl NativeCompute {
+    /// Write exact BGRA8 native bytes to a retained texture. No channel
+    /// reinterpretation, padding leakage, or CPU-visible guest layout claim.
+    pub fn phoenix_v370_write_bgra(&self,r:&PhoenixV16Msaa,pixels:&[u8])->Result<(),MetalError>{
+        let dst=&r._texture.0;let w=dst.width();let h=dst.height();
+        if Arc::strong_count(&r.heap)!=1||dst.pixelFormat()!=MTLPixelFormat::BGRA8Unorm||dst.sampleCount()!=1||w==0||h==0||w>4096||h>4096||pixels.len()!=w*h*4{return Err(MetalError::new("V37.0 BGRA upload","shape or alias"));}
+        let tight=w*4;let row=(tight+255)&!255;let len=row*h;
+        autoreleasepool(|_|{
+            let src=self.device().newBufferWithLength_options(len,MTLResourceOptions::StorageModeShared).ok_or_else(||MetalError::new("V37.0 BGRA upload","staging"))?;
+            for y in 0..h{unsafe{std::ptr::copy_nonoverlapping(pixels.as_ptr().add(y*tight),src.contents().cast::<u8>().as_ptr().add(y*row),tight);}}
+            let cmd=self.queue().commandBuffer().ok_or_else(||MetalError::new("V37.0 BGRA upload","command"))?;
+            let blit=cmd.blitCommandEncoder().ok_or_else(||MetalError::new("V37.0 BGRA upload","encoder"))?;
+            unsafe{blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(&src,0,row,len,MTLSize{width:w,height:h,depth:1},dst,0,0,MTLOrigin{x:0,y:0,z:0});}
+            blit.endEncoding();crate::compute::complete_command(&cmd)
+        })
+    }
+}

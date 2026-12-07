@@ -1643,6 +1643,7 @@ pub enum VectorAlu {
 /// section 12.7). None has a carry-in or carry-out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorInteger {
+    MixedBitwise(VectorAlu),
     /// 1: select S1 when the lane's VCC bit is set.
     Select,
     /// 40: unsigned add with carry input and output.
@@ -1693,6 +1694,12 @@ impl VectorInteger {
             18 => Self::Maximum { signed: true },
             19 => Self::Minimum { signed: false },
             20 => Self::Maximum { signed: false },
+            22 => Self::MixedBitwise(VectorAlu::ShiftRight),
+            24 => Self::MixedBitwise(VectorAlu::ArithmeticShiftRight),
+            26 => Self::MixedBitwise(VectorAlu::ShiftLeft),
+            27 => Self::MixedBitwise(VectorAlu::And),
+            28 => Self::MixedBitwise(VectorAlu::Or),
+            29 => Self::MixedBitwise(VectorAlu::Xor),
             30 => Self::Xnor,
             37 => Self::Add,
             38 => Self::Subtract,
@@ -1767,6 +1774,7 @@ impl VectorInteger {
                     b
                 }
             }
+            Self::MixedBitwise(op) => vector_alu(op, a, b),
             Self::Xnor => !(a ^ b),
             Self::Add => a.wrapping_add(b),
             Self::Subtract => a.wrapping_sub(b),

@@ -53,7 +53,6 @@ mod review {
             0x3803_ff03_u32, // Uninitialized v3 in SRC0.
             0x3802_0701,     // Uninitialized v3 in VSRC1.
             0x3801_ff01,     // Write to synthetic index v0.
-            0x3803_fe80,     // Inline SRC0 outside the supported subset.
         ] {
             let mut code = *OR_FIXTURE;
             code[20..24].copy_from_slice(&instruction.to_le_bytes());
@@ -388,6 +387,31 @@ mod review {
     }
 
     #[test]
+    fn phoenix_v36_inline_bitwise_known_answers() {
+        let mut or_code = *OR_FIXTURE;
+        or_code[20..24].copy_from_slice(
+            &0x3803_fe80u32.to_le_bytes()
+        );
+
+        let expected = vec![0x8055_00aa; OR_INPUT.len()];
+        verify(&or_code, &OR_INPUT, Some(&expected));
+
+        let mut shift_code = *SHIFT_FIXTURE;
+        shift_code[32..36].copy_from_slice(
+            &0x3402_0480u32.to_le_bytes()
+        );
+
+        let expected: Vec<u32> = SHIFT_INPUT.iter()
+            .map(|&count| {
+                0x8000_0003u32 ^
+                    (0x8000_0001u32 >> (count % 32))
+            })
+            .collect();
+
+        verify(&shift_code, &SHIFT_INPUT, Some(&expected));
+    }
+
+    #[test]
     fn vector_shifts_reject_invalid_operands_and_incomplete_streams() {
         for (offset, instruction) in [
             (28, 0x2dff_ff03_u32), // Uninitialized count.
@@ -397,7 +421,6 @@ mod review {
             (32, 0x3402_0503),     // Uninitialized count.
             (32, 0x3402_0701),     // Uninitialized value.
             (32, 0x3400_0501),     // Write to synthetic index.
-            (32, 0x3402_0480),     // Inline count.
         ] {
             let mut code = *SHIFT_FIXTURE;
             code[offset..offset + 4].copy_from_slice(&instruction.to_le_bytes());

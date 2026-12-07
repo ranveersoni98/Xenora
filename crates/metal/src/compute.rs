@@ -40,7 +40,7 @@ pub use render::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
     IndexedPass, MetalBufferStream, MetalRenderFence, PreparedBlendAttachment, PreparedDepthFormat,
-    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat,
+    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, PhoenixV366DepthDraw,
 };
 
 const MAX_THREADS_PER_GROUP: usize = 64;

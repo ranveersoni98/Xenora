@@ -68,7 +68,7 @@ fn rejects_truncated_export_and_each_invalid_operand_field() {
     );
     // Flipping bit 4, 5 or 7 selects another bounded valid target (MRT1,
     // MRT2 or MRTZ); flipping bit 11 only clears DONE on a valid MRT0 export.
-    for bit in (0..26).filter(|bit| ![4, 5, 7, 11].contains(bit)) {
+    for bit in (0..26).filter(|bit| ![4, 5, 7, 10, 11].contains(bit)) {
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&(valid ^ (1 << bit)).to_le_bytes());
         assert!(
@@ -85,4 +85,26 @@ fn rejects_truncated_export_and_each_invalid_operand_field() {
             "export bit {bit}"
         );
     }
+}
+
+#[test]
+fn phoenix_v36_compressed_export_regression() {
+    let words = [0xf8001c0fu32, 0x00000100];
+    let bytes: Vec<u8> = words.iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::NativeCompressedExport {
+                target: 0,
+                sources: [0, 1],
+                done: true,
+                valid_mask: true,
+            },
+        }]
+    );
 }

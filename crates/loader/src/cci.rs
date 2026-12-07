@@ -2120,3 +2120,112 @@ fn phoenix_v18_unified_direct_and_static(){
 // PHOENIX_FIRST_LIGHT_V18
 
 // PHOENIX_FIRST_LIGHT_V23
+
+
+/// A validated metadata-only plan for one shader stage. Descriptor words are
+/// still resolved at execution time from the actual bound resource storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhoenixV373ResourcePlan {
+    pub tables: Vec<(u8,u32)>, // root slot, minimum dword extent
+    pub direct: Vec<(u8,u32)>, // root slot, register
+    pub static_samplers: Vec<(u8,u32)>,
+}
+
+impl NativeRecordCensus {
+    pub fn phoenix_v373_resource_plan(&self) -> Result<PhoenixV373ResourcePlan,&'static str> {
+        use std::collections::{BTreeMap,BTreeSet};
+        if !matches!(self.slot,"VS"|"PS"|"CS") || self.roots.len()>4096 || self.used.len()>4096 ||
+           self.root_count as usize!=self.roots.len() || self.resource_count as usize!=self.used.len() {
+            return Err("V37.3 stage/count mismatch");
+        }
+        let mut tables=BTreeMap::<u8,u32>::new();
+        let mut direct=BTreeSet::<(u8,u32)>::new();
+        let mut static_samplers=BTreeSet::<(u8,u32)>::new();
+        let mut ranges=BTreeMap::<u8,Vec<(u32,u32,&NativeUsedBinding)>>::new();
+        for u in &self.used {
+            if !matches!(u.descriptor_words,4|8) || !matches!(u.kind,0..=3) {
+                return Err("V37.3 unsupported resource kind/width");
+            }
+            let mut roots=self.roots.iter().filter(|r|r.kind==u32::from(u.root_kind) && r.root_slot==u.root_slot && r.register==u.register && r.table_offset_dwords==u.table_offset_dwords && r.user_data==u.user_data);
+            let r=roots.next().ok_or("V37.3 used resource has no matching root record")?;
+            if roots.next().is_some(){return Err("V37.3 ambiguous root record");}
+            match u.root_kind {
+                1 if r.words==2 && r.table_offset_dwords==0 && u.kind!=1 => {
+                    direct.insert((u.root_slot,u.register));
+                }
+                3 if r.words==1 => {
+                    let end=u.table_offset_dwords.checked_add(u32::from(u.descriptor_words)).ok_or("V37.3 descriptor overflow")?;
+                    if end>4*1024*1024 {return Err("V37.3 descriptor range exceeds 16 MiB");}
+                    let previous=ranges.entry(u.root_slot).or_default();
+                    for &(start,stop,old) in previous.iter(){
+                        if start<end && u.table_offset_dwords<stop && old!=u {
+                            return Err("V37.3 overlapping incompatible descriptors");
+                        }
+                    }
+                    previous.push((u.table_offset_dwords,end,u));
+                    tables.entry(u.root_slot).and_modify(|n|*n=(*n).max(end)).or_insert(end);
+                }
+                4 if r.words==0 && u.kind==1 && u.descriptor_words==4 => {
+                    static_samplers.insert((u.root_slot,u.register));
+                }
+                _=>return Err("V37.3 unimplemented native resource root form"),
+            }
+        }
+        Ok(PhoenixV373ResourcePlan {tables:tables.into_iter().collect(),direct:direct.into_iter().collect(),static_samplers:static_samplers.into_iter().collect()})
+    }
+
+    /// Resolve the complete live descriptor set using the existing V18
+    /// memory authority, after checking the per-stage minimum table extents.
+    /// This does not invent descriptor data or claim a shader was dispatched.
+    pub fn phoenix_v373_resolve_resources(&self,roots:&[V14RootValue],tables:&[V14Table],samplers:&[V16StaticSampler],direct:&[V17DirectRoot],m:&crate::memory::GuestMemory)->Result<V18ResolvedBindings,&'static str>{
+        let p=self.phoenix_v373_resource_plan()?;
+        for &(slot,words) in &p.tables {
+            let mut found=tables.iter().filter(|t|t.root_slot==slot);
+            let t=found.next().ok_or("V37.3 required table missing")?;
+            if found.next().is_some() || t.dwords<words {return Err("V37.3 ambiguous/short table");}
+        }
+        for &(slot,reg) in &p.direct {
+            if direct.iter().filter(|d|d.root_slot==slot&&d.register==reg).count()!=1{return Err("V37.3 required direct resource missing/ambiguous");}
+        }
+        for &(slot,reg) in &p.static_samplers {
+            if samplers.iter().filter(|s|s.root_slot==slot&&s.register==reg).count()!=1{return Err("V37.3 required static sampler missing/ambiguous");}
+        }
+        self.resolve_v18_bindings(roots,tables,samplers,direct,m)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v37_3_multi_resource_metadata_plan(){
+    let make=|kind:u8,root_kind:u8,offset:u32,register:u32,words:u8,user_data:u8,root_slot:u8| NativeUsedBinding{kind,root_kind,table_offset_dwords:offset,register,stride:0,descriptor_words:words,user_data,root_slot};
+    let used=vec![make(0,3,0,10,8,4,0),make(3,3,8,11,8,4,0),make(2,3,16,12,4,4,0),make(1,4,0,3,4,0,1),make(0,1,0,4,4,8,2)];
+    let roots=used.iter().map(|u|NativeRootBinding{kind:u32::from(u.root_kind),table_offset_dwords:u.table_offset_dwords,words:match u.root_kind{1=>2,3=>1,_=>0},register:u.register,user_data:u.user_data,root_slot:u.root_slot}).collect();
+    let mut r=NativeRecordCensus{slot:"CS",code_offset:0,code_size:4,wave32:false,root_count:5,resource_count:5,roots,used,vgprs:8};
+    let p=r.phoenix_v373_resource_plan().unwrap();
+    assert_eq!(p.tables,vec![(0,20)]);assert_eq!(p.direct,vec![(2,4)]);assert_eq!(p.static_samplers,vec![(1,3)]);
+    let mut m=crate::memory::GuestMemory::new();
+    assert!(r.phoenix_v373_resolve_resources(&[],&[V14Table{root_slot:0,gpu_base:0x1000,dwords:19}],&[],&[],&m).is_err());
+    m.wave48_configure_gpu_va(4).unwrap();
+    let base=m.wave49_commit_gpu_va(0x200000).unwrap();
+    let table_words:Vec<u32>=(0..20).map(|i|0x100+i).collect();
+    let bytes:Vec<u8>=table_words.iter().flat_map(|x|x.to_le_bytes()).collect();
+    m.write_bytes(base,&bytes).unwrap();
+    let address=base+4096;
+    let values=vec![V14RootValue{root_slot:0,table_offset_dwords:0,register:10,words:vec![17]},
+        V14RootValue{root_slot:0,table_offset_dwords:8,register:11,words:vec![17]},
+        V14RootValue{root_slot:0,table_offset_dwords:16,register:12,words:vec![17]},
+        V14RootValue{root_slot:2,table_offset_dwords:0,register:4,words:vec![address as u32,(address>>32)as u32]}];
+    let table=V14Table{root_slot:0,gpu_base:base,dwords:20};
+    let direct=V17DirectRoot{root_slot:2,register:4,address,bytes:64,writable:false};
+    let sampler=V16StaticSampler{root_slot:1,register:3,words:[1,2,3,4]};
+    let result=r.phoenix_v373_resolve_resources(&values,&[table],&[sampler],&[direct],&m).unwrap();
+    assert_eq!(result.sgprs[4],Some(17));assert_eq!(result.sgprs[8],Some(address as u32));
+    assert_eq!(result.tables.len(),3);assert_eq!(result.tables[0].words,table_words[0..8]);
+    assert_eq!(result.tables[1].words,table_words[8..16]);assert_eq!(result.tables[2].words,table_words[16..20]);
+    assert_eq!(result.direct.len(),1);assert_eq!(result.samplers.len(),1);
+    r.used[1].table_offset_dwords=4;r.roots[1].table_offset_dwords=4;
+    assert_eq!(r.phoenix_v373_resource_plan().unwrap_err(),"V37.3 overlapping incompatible descriptors");
+    r.used[1].table_offset_dwords=8;r.roots[1].table_offset_dwords=8;
+    r.used[0].register=99;
+    assert!(r.phoenix_v373_resource_plan().is_err());
+}

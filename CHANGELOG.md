@@ -195,6 +195,10 @@ exact revision and known limitations.
 ### Added
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 
+- Add a native SDK Metal I/O benchmark that measures prepared-file encoding, completion and host readback with exact authored bytes and matched queue settings (#3012).
+
+- Report the active Metal device’s argument-buffer tier, BC texture compression support, and threadgroup dimension and memory limits in the opt-in hosted worker ledger (#3012).
+
 - Add a native sustained CPU benchmark runner with public macOS thermal-state sampling, correctness checks and shareable host summaries (#3012).
 
 - Add an opt-in hosted PE worker memory report with macOS task footprint, resident memory and system compression/swap, guest virtual ranges and sparse XMem backing, JIT cache usage, and readings from the worker’s actual Metal device. It also tracks live CPU graphics resource payload. The counters have separate accounting scopes and the report marks unavailable readings explicitly (#3012).

@@ -157,7 +157,8 @@ collides or any source fails admission. The receiving guest can modify its
 copy. Host paths and host file metadata stay outside the guest.
 
 Use `--export-guest-file <guest-path> <host-path>` to save a single file of
-up to 16 MiB from the synthetic drive when the session finishes. The host
+up to 16 MiB from the synthetic drive when the session finishes. Export
+matches names using the synthetic drive's Unicode lowercase keys. The host
 destination must be new, in an existing directory.
 
 ```sh

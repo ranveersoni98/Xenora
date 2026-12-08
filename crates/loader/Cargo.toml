@@ -24,6 +24,8 @@ xenora-texture = { path = "../texture" }
 xenora-frame = { path = "../frame" }
 xenora-xaudio2 = { path = "../xaudio2" }
 xenora-audio = { path = "../audio" }
+xenora-profile = { path = "../profile" }
+xenora-save = { path = "../save" }
 sha1 = "0.10.6"
 md-5 = "0.10.6"
 digest = "0.10.7"

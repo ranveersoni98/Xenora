@@ -7294,21 +7294,8 @@ fn slot86_create_pipeline_state(
                 console.push(parsed);
             }
             Err(error) => {
-                if trace {
-                    eprintln!(
-                        "[SLOT86] {} container rejected ({} bytes): {error}",
-                        expected.name(),
-                        blob.len()
-                    );
-                    // Structure only: sizes, offsets, counts and printable
-                    // four-character tags. No program bytes.
-                    for line in crate::cci::structure_lines(blob) {
-                        eprintln!(
-                            "[SLOT86]   {} container structure: {line}",
-                            expected.name()
-                        );
-                    }
-                }
+                // PHOENIX_V42_SLOT86_RESOURCE: failure of the authored parser
+                // is not a container rejection if numeric ingestion succeeds.
                 match crate::cci::phoenix_v3_extract_numeric_programs(blob,*expected) {
                     Ok(mut programs) if programs.len()==1=>{
                         let mut program=programs.pop().unwrap();
@@ -7316,6 +7303,7 @@ fn slot86_create_pipeline_state(
                         // A handle is not allocated until actual native PSO preparation succeeds.
                         if !program.record.wave32 && std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v|v=="1") &&
                             matches!(program.record.slot,"VS"|"PS") {
+                            if trace {eprintln!("[PHOENIX-V42-NUMERIC] stage={} wave32={} code_bytes={} roots={} used={} candidate=V36; PSO not yet compiled",expected.name(),program.record.wave32,program.code.len(),program.record.root_count,program.record.resource_count);}
                             numeric.push(program);continue;
                         }
                         if program.record.roots.iter().all(|r|r.kind==1)&&program.record.used.iter().all(|u|u.root_kind==1){
@@ -7334,6 +7322,10 @@ fn slot86_create_pipeline_state(
                 }
                 rejected = true;
                 if trace {
+                    eprintln!("[SLOT86] {} container not admitted ({} bytes); authored parser: {error}",expected.name(),blob.len());
+                    for line in crate::cci::structure_lines(blob) {
+                        eprintln!("[SLOT86]   {} container structure: {line}",expected.name());
+                    }
                     crate::cci::phoenix_v8_probe_native(blob,*expected,false);
                     match crate::cci::phoenix_v3_extract_numeric_programs(blob, *expected) {
                         Ok(programs) => for program in programs {

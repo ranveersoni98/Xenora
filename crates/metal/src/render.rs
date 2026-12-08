@@ -2540,7 +2540,7 @@ impl NativeCompute {
                 "expected a nonzero triangle-list vertex count",
             ));
         }
-        let limit=if fault_slot.is_some(){4096usize*4096}else{MAX_PIXELS};
+        let limit=if fault_slot.is_some()||raw_format{4096usize*4096}else{MAX_PIXELS}; // PHOENIX_V44_EXPLICIT_NATIVE
         let pixels=width.checked_mul(height).filter(|&n| n>0 && n<=limit && width<=4096 && height<=4096)
             .ok_or_else(||MetalError::new("render bounds","unsupported render target extent"))?;
         if let Some(existing) = initial_pixels

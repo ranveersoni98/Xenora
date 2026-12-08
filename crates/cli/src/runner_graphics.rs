@@ -375,6 +375,48 @@ fn install_metal_backend(
             }
         },
     );
+
+    // PHOENIX_V43_STAGE_ABI: compile and prepare the two distinct stage ABIs.
+    let stage_gpu = Arc::clone(&gpu);
+    graphics.set_phoenix_v43_stage_compiler(move |vs, ps, va, pa| {
+        let compiled = xenora_shader::compile_graphics_with_stage_abi(Architecture::Gfx1030, vs, ps, va, pa)
+            .map_err(|e| GraphicsError::BackendError(format!("V43 stage ABI compile: {e}")))?;
+        let prepared = stage_gpu.prepare_render_pipeline(&PreparedPipelineDesc::single_rgba8(
+            compiled.msl.clone(), VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT)).map_err(backend_error)?;
+        Ok(CompiledRdna2Pipeline {
+            uses_textures: compiled.msl.contains("texture2d<float>"), msl: compiled.msl,
+            prepared: Some(prepared as Arc<dyn std::any::Any + Send + Sync>),
+        })
+    });
+
+    // PHOENIX_V44_EXPLICIT_NATIVE: translated explicit IA with exact
+    // attachment formats and separately bound VS/PS streams.
+    let v44_compile_gpu=Arc::clone(&gpu);
+    let v44_render_gpu=Arc::clone(&gpu);
+    graphics.set_phoenix_v44_backend(move |vs,ps,va,pa,color,depth,blend| {
+        let compiled=xenora_shader::compile_graphics_with_stage_abi(Architecture::Gfx1030,vs,ps,va,pa)
+            .map_err(|e|GraphicsError::BackendError(format!("V44 explicit shader compile: {e}")))?;
+        let mut desc=PreparedPipelineDesc::single_rgba8(compiled.msl.clone(),VERTEX_ENTRY_POINT,PIXEL_ENTRY_POINT);
+        desc.color_formats[0]=xenora_metal::PreparedRenderTargetFormat::from_dxgi(color).ok_or(GraphicsError::InvalidDescriptor)?;
+        desc.depth_format=xenora_metal::PreparedDepthFormat::from_dxgi(depth).ok_or(GraphicsError::InvalidDescriptor)?;
+        desc.attachments[0]=phoenix_v371_native_blend(blend)?;
+        let prepared=v44_compile_gpu.prepare_render_pipeline(&desc).map_err(backend_error)?;
+        Ok(CompiledRdna2Pipeline{uses_textures:compiled.msl.contains("texture2d<float"),msl:compiled.msl,prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>)})
+    },move |draw| {
+        let prepared=draw.prepared.downcast_ref::<PreparedRenderPipeline>().ok_or(GraphicsError::NativeMetalRequired)?;
+        let vertex:Vec<_>=draw.vertex_buffers.iter().map(|b|MetalBufferStream{slot:b.slot,bytes:&b.bytes}).collect();
+        let constants:Vec<_>=draw.constant_buffers.iter().map(|b|MetalBufferStream{slot:b.slot,bytes:&b.bytes}).collect();
+        let depth=if let Some(token)=draw.depth {
+            use xenora_metal::{DepthCompare as C,DepthState};
+            let compare=match draw.depth_state[0]{1=>C::Never,2=>C::Less,3=>C::Equal,4=>C::LessEqual,5=>C::Greater,6=>C::NotEqual,7=>C::GreaterEqual,8=>C::Always,_=>return Err(GraphicsError::InvalidDescriptor)};
+            let d=token.downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::InvalidDescriptor)?;
+            Some((d,DepthState{compare,write:draw.depth_state[1]!=0}))
+        }else{None};
+        let stencil=if depth.is_some()&&draw.stencil[0]!=0{Some((draw.stencil,draw.stencil_reference))}else{None};
+        v44_render_gpu.render_with_resource_bindings(prepared,&vertex,&constants,None,draw.vertex_count,1,
+            [draw.viewport.0,draw.viewport.1],draw.clear,draw.initial,&[],&[],None,depth,stencil).map_err(backend_error)
+    });
+
     // V36: compile the exact shader pair and use the prepared native cache.
     let v36_compile_gpu=Arc::clone(&gpu);
     let v36_render_gpu=Arc::clone(&gpu);

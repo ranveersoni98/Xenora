@@ -212,10 +212,25 @@ The ARM64 release worker verified 240 exact frames across auto and the modeled 8
 ## Storage, audio and expanded Metal startup baselines
 
 - **Metal I/O.** Three standalone native test invocations round-tripped 4,202,496 freshly authored bytes and checked every output byte, multiple commands, and completion event value 1. The Zlib/high-priority median was 120.9 ms (86.0–170.7 ms). The LZ4/low-priority median was 1,044.8 ms (952.1–4,333.7 ms) in those runs. Each interval includes temporary file creation, compression, Metal setup and transfer, decode and readback. The codecs used different priorities, and the intervals varied widely on the busy host. This baseline does not provide disk throughput or establish a ranking between codecs.
-- **Audio.** The original 24-quantum guest passed its exact PCM witness with the mock clock, and a separate native CoreAudio run produced rendered frames through the authored XAudio2 and WASAPI paths. The test does not report native callback lateness, underruns or physical audio latency.
+- **Audio.** The original 24-quantum guest passed its exact PCM witness with the mock clock. The native CoreAudio witness and targeted trace are described below.
 - **Metal startup.** The expanded 4,096-word add run checked every output across 30 fresh processes and 100 repeated dispatches. Fresh process wall median was 94.37 ms and p99 was 256.21 ms. Fresh medians were 73.20 ms for device setup, 0.96 ms for Metal library creation and 6.18 ms for pipeline creation. Repeated submit median was 0.284 ms and p99 was 1.512 ms. The repeated same-process library and pipeline phases were zero in the existing lookup path. This is a startup baseline, with the OS caches left intact.
 
 The native ARM64 release binaries were checked with `file`, `lipo` and `otool -L`. The final DBT suite passed 123 active tests, with two manual tests ignored. All 14 pressure and memory stress tests passed, including repeated polling and reclamation with a pending native link. The targeted CPU differential, guest page stress and memory boundary suites passed 16 tests. Both formatting checks retain the same 2,467 baseline hunks.
+
+## Native CoreAudio baseline
+
+The authored 24-quantum guest sends stereo samples through XAudio2 and WASAPI. The native witness checks the mixer output for allowed exact pulse-code modulation (PCM) values, source-frame counts and overlap, then verifies that CoreAudio consumed frames. Three separate native debug runs used an LLDB breakpoint after the test copied the final available diagnostics and before its final assertion. Each run continued and passed. Each snapshot recorded 11,520 stereo frames accepted into the shared ring, 10,240 copied into CoreAudio callback buffers, zero frames zero-filled because the ring ran short, and zero frames refused because it was full.
+
+The snapshot is within the asynchronous shutdown window. The ring counters are independently sampled fields, and a post-drain observation is required for total delivery. Platform audio overloads and transducer latency are separate boundaries. [Apple Audio Unit render callback](https://developer.apple.com/documentation/audiotoolbox/aurendercallback?language=objc) · [Understanding audio workgroups](https://developer.apple.com/documentation/audiotoolbox/understanding-audio-workgroups)
+
+Three fresh ARM64 release processes each passed the same native witness under the installed Audio System Trace template. The 72 hardware abstraction layer (HAL) client I/O procedure intervals and 69 adjacent start gaps were re-derived independently from the launched process and its matching audio thread. The longest interval was the final recorded interval in each trace and is included. The initial debug trace stalled during finalization. A retry with explicit target-output capture completed, followed by all three release traces.
+
+| Pooled release measurement | Count | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| HAL client I/O procedure duration | 72 | 11.792 µs | 33.708 µs | 630.750 µs |
+| Adjacent starts within a trace and thread | 69 | 10.666291 ms | 10.684125 ms | 10.691500 ms |
+
+The table uses median p50 and nearest-rank p95 and p99. The interval ends at the instrumented client boundary. Exact Rust callback-body cost, full drain behavior and physical audio latency require separate measurements. [Apple Audio Unit render callback](https://developer.apple.com/documentation/audiotoolbox/aurendercallback?language=objc)
 
 ## Prepared-file Metal I/O SDK baseline
 
@@ -321,7 +336,7 @@ P-core intervals accounted for 7,781.045 ms and E-core intervals for 36.553 ms o
 | GPU | Exact native draw/readback witnesses, device allocation trace and logical copy accounting | Shared compute optimization, descriptor and residency policy, pipeline and render-pass changes after correctness coordination |
 | Memory | Per-worker report, sparse physical alias witness, hosted JIT budgets and modeled reclaim and recovery | General backing identity, in-flight rehydration, staging limits and physical memory pressure |
 | Hardware | Live M1 Max capability queries cross-checked against the native SDK and modeled 8, 16 and 24 GiB JIT limits | Physical MacBook Neo, M5 Air and broader Apple Silicon measurements |
-| User and runtime | Documented opt-in metrics, exact guest frame transport, storage and audio witnesses, and system thermal observations | Physical input-to-display latency, realtime underruns and energy per completed unit of work |
+| User and runtime | Documented opt-in metrics, exact guest frame transport, storage and audio witnesses, and system thermal observations | Physical input-to-display latency, sustained realtime underruns and energy per completed unit of work |
 | Delivery | One signed draft with ARM64 release evidence and local merge simulations | Maintainer review, correctness dependency integration and post-integration measurements |
 
 ## Reproduction
@@ -395,6 +410,36 @@ CARGO_BUILD_JOBS=2 cargo test --locked --release --target aarch64-apple-darwin \
 XENORA_AUDIO_OUTPUT=coreaudio CARGO_BUILD_JOBS=2 cargo test --locked \
   --target aarch64-apple-darwin -p xenora-loader --test guest_audio_stream \
   guest_sustains_both_audio_apis_on_native_output -- --ignored --exact
+```
+
+Use the actual native witness for audio timing. The printed Cargo executable must be the ARM64 release test binary. Read the launched PID from each trace's table of contents and resolve table-local XML references before filtering the HAL client table to that PID, its audio thread and `IOProc` records. Compute start gaps within each process and thread.
+
+```sh
+CARGO_BUILD_JOBS=2 cargo test --locked --release --target aarch64-apple-darwin \
+  -p xenora-loader --test guest_audio_stream --no-run
+audio_test=/path/to/printed/guest_audio_stream
+for round in 1 2 3; do
+  trace_root="$PWD/artifacts/phoenix-v68/audio-native-$round"
+  xcrun xctrace record --template 'Audio System Trace' --time-limit 12s --no-prompt \
+    --env XENORA_AUDIO_OUTPUT=coreaudio --target-stdout "$trace_root.stdout" \
+    --output "$trace_root.trace" --launch -- "$audio_test" \
+    guest_sustains_both_audio_apis_on_native_output --ignored --exact --nocapture --test-threads=1
+  xcrun xctrace export --input "$trace_root.trace" --toc --output "$trace_root.toc.xml"
+  xcrun xctrace export --input "$trace_root.trace" \
+    --xpath '/trace-toc/run[@number="1"]/data/table[@schema="audio-hal-client-io-cycle-ioproc"]' \
+    --output "$trace_root.ioproc.xml"
+done
+```
+
+To inspect the ring counters separately, build the test without `--release` so LLDB can read `native` at the final assertion. Continue past the breakpoint and verify the test's successful exit.
+
+```sh
+xcrun lldb --batch \
+  -o 'settings set target.env-vars XENORA_AUDIO_OUTPUT=coreaudio' \
+  -o 'breakpoint set --file guest_audio_stream.rs --line 114' \
+  -o run -o 'frame variable native' -o continue \
+  -- /path/to/debug/guest_audio_stream guest_sustains_both_audio_apis_on_native_output \
+  --ignored --exact --nocapture --test-threads=1
 ```
 
 Run the standalone SDK Metal I/O probe on macOS 14 or newer. Keep the validation run separate from the timing processes. Each process has a wall timeout as well as an internal completion timeout.

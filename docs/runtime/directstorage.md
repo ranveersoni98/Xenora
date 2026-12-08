@@ -47,6 +47,30 @@ are removed without failure and do not poison later markers. Closing a queue
 discards all its outstanding work immediately; incomplete status entries are
 not completed retroactively.
 
+## Asynchronous host storage
+
+Create an opt-in host factory with `StorageFactory::new_async(worker_count)`
+for 1 through 4 native workers. A submission can start positioned reads and
+decoding immediately. The owner calls `poll_next` to retrieve a completed
+buffer or publish a status, fence, or event without waiting for worker I/O.
+The opt-in factory's `process_next` performs the same nonblocking poll.
+
+The factory dispatches one request per queue at a time. Priority and
+submission order select among eligible queue heads and completed results.
+An earlier request always publishes before a later request or marker on its
+own queue. Completion timing across independent queues can vary. Queue
+capacity and factory byte charges include dispatched jobs. Cancellation and
+close discard outstanding results and release their charges when the owner
+polls and reaps them. Destroying the factory joins outstanding workers, so a
+blocked host file read can delay destruction.
+
+The pending byte budgets count declared request sizes. Asynchronous worker
+admission also reserves actual decoder output capacity. Each LZ4 frame job
+reserves the codec's full 64 MiB output limit even if the request declares
+fewer bytes. The workers share a 128 MiB output-buffer budget, with one
+extra overflow byte per worker for DEFLATE. Codec scratch is separately
+bounded by the decoder. Workers return owned buffers to the host scheduler.
+
 ## Phoenix guest CPU batches
 
 The experimental guest DirectStorage service defaults to inline CPU file and

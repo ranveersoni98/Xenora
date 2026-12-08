@@ -181,6 +181,10 @@ exact revision and known limitations.
 
 - Added a live standalone RTS0 root-signature creation path for guest graphics and generalized its bounded descriptor-table runtime. `xenora_graphics.dll!XenoraCreateRootSignatureRts0` reads an aligned, bounded RTS0 payload from guest memory, decodes it through the shared root-signature codec, rejects malformed trailing or gapped bytes, and admits root signatures whose pixel-visible `t0` SRV and `s0` sampler bindings are unambiguous. Tables may use multi-descriptor SRV/sampler ranges with explicit or `APPEND` offsets and additional unused non-pixel tables; execution validates that each whole declared table fits the bound 64-descriptor heap and resolves register zero through the declared offset. Cross-device descriptor heaps, views and root signatures are rejected. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags remain explicit errors. Loader tests cover RTS0 creation validation, appended-range resolution, heap-capacity rejection, cross-device rejection and end-to-end textured execution; Metal reflection now validates the fixed translated texture/sampler binding contract, but arbitrary guest root-signature reflection is not yet implemented.
 
+### Changed
+
+- Drop decoded instruction arrays after publishing native-only ARM64 translations and compute flag liveness without a per-block heap allocation. The opt-in DBT benchmark reports guest source and retained decoded payload. Two authored workloads showed lower peak process footprint on a loaded Apple M1 Max. Their CPU timing does not establish a general throughput gain ([Overdrive report](docs/performance/overdrive.md), #3012).
+
 ### Added
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 

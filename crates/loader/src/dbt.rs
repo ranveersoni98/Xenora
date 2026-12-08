@@ -386,10 +386,15 @@ pub struct DbtProfileSnapshot {
     pub translated_guest_instructions: u64,
     pub guest_memory_helper_calls: u64,
     pub verified_cache_bytes: u64,
-    /// Native bytes currently committed in the W^X code cache.
+    /// Occupied byte range of the W^X code cache, including alignment padding.
+    /// This does not describe physical memory residency.
     pub code_cache_used_bytes: usize,
     /// Aligned capacity of that code cache.
     pub code_cache_capacity_bytes: usize,
+    /// Byte payload of the guest source copies stored in the lookup caches.
+    pub cached_source_bytes: usize,
+    /// Byte payload owned by published shared-semantics translations.
+    pub retained_instruction_bytes: usize,
     /// `code_cache_used_bytes * 1_000_000 / code_cache_capacity_bytes`, or
     /// zero when capacity is zero.
     pub code_cache_utilization_ppm: u64,
@@ -782,6 +787,8 @@ struct EmittedWords {
     body: usize,
     /// Whether every emitted word is free of host pointers and direct links.
     portable: bool,
+    /// At least one helper call takes the address of a decoded instruction.
+    borrows_instructions: bool,
 }
 
 /// A block the dispatcher selected: its entry point, link records and the
@@ -848,7 +855,8 @@ pub struct DbtEngine {
     /// is always zero between translations; keeping only the capacity avoids
     /// one vector allocation per cold block.
     fault_guard_scratch: Vec<usize>,
-    /// Decoded instructions that emitted helper calls point into.
+    /// Kept through the JIT epoch because emitted shared-semantics calls
+    /// hold pointers into these boxed slices.
     decoded_blocks: Vec<Box<[Insn]>>,
     links: LinkArena,
     /// Current verification epoch; see the type documentation.
@@ -1140,6 +1148,17 @@ impl DbtEngine {
             verified_cache_bytes: p.verified_cache_bytes,
             code_cache_used_bytes: used,
             code_cache_capacity_bytes: capacity,
+            cached_source_bytes: self
+                .block_cache
+                .values()
+                .chain(self.limited_block_cache.values())
+                .map(|block| block.source.len())
+                .sum(),
+            retained_instruction_bytes: self
+                .decoded_blocks
+                .iter()
+                .map(|block| std::mem::size_of_val(block.as_ref()))
+                .sum(),
             code_cache_utilization_ppm: ratio(u128::from(used as u64), capacity as u64),
             emitted_native_bytes_per_guest_instruction_ppm: ratio(
                 u128::from(self.metrics.native_bytes_emitted as u64),
@@ -1654,9 +1673,6 @@ impl DbtEngine {
         } = decoded_block;
 
         let codegen_started = self.profiling.then(Instant::now);
-        // Emitted code holds pointers into `insns` for helper calls, so the
-        // decoded block lives as long as the engine's code cache.
-
         // Reuse the emission buffer across cold block translations.
         let asm = &mut self.assembler;
         asm.clear();
@@ -1687,7 +1703,11 @@ impl DbtEngine {
         if let Some(started) = codegen_started {
             self.profile.codegen_ns += started.elapsed().as_nanos();
         }
-        let EmittedWords { body, portable } = emitted_words;
+        let EmittedWords {
+            body,
+            portable,
+            borrows_instructions,
+        } = emitted_words;
 
         let native_bytes = asm.instructions().len() * 4;
         let publish_started = self.profiling.then(Instant::now);
@@ -1738,7 +1758,10 @@ impl DbtEngine {
         self.metrics.native_bytes_emitted += native_bytes;
         self.profile.translations += 1;
         self.profile.translated_guest_instructions += insns.len() as u64;
-        self.decoded_blocks.push(insns);
+        if borrows_instructions {
+            // Moving the Box preserves the pointers encoded in native code.
+            self.decoded_blocks.push(insns);
+        }
         // Stores into these bytes must end a chain from now on.
         self.code_start = self.code_start.min(start_rip);
         self.code_end = self.code_end.max(rip);
@@ -1866,6 +1889,7 @@ fn emit_translation_words(
         asm,
         fault_guards: guards,
         portable: true,
+        borrows_instructions: false,
     };
     debug_assert!(emitter.fault_guards.is_empty());
     let live = flags_live_after(insns);
@@ -1880,6 +1904,7 @@ fn emit_translation_words(
         asm,
         fault_guards: mut guards,
         portable,
+        borrows_instructions,
     } = emitter;
     let mut portable = portable;
 
@@ -1921,7 +1946,11 @@ fn emit_translation_words(
     asm.ldr_uoff_64(X21, SP, 32);
     asm.ldp_post_64(X29, X30, SP, 48);
     asm.ret();
-    EmittedWords { body, portable }
+    EmittedWords {
+        body,
+        portable,
+        borrows_instructions,
+    }
 }
 
 /// Guest addresses a block's last instruction passes control to that are
@@ -2347,9 +2376,9 @@ fn may_leave_block(insn: &Insn) -> bool {
 /// writes them. The others need not be stored. Every flag is live at the end
 /// of the block, so the guest state at every block boundary, fault and budget
 /// stop is unchanged.
-fn flags_live_after(insns: &[Insn]) -> Vec<u8> {
+fn flags_live_after(insns: &[Insn]) -> [u8; MAX_BLOCK_INSTRUCTIONS] {
     let mut live = ALL_FLAGS;
-    let mut after = vec![ALL_FLAGS; insns.len()];
+    let mut after = [ALL_FLAGS; MAX_BLOCK_INSTRUCTIONS];
     for (index, insn) in insns.iter().enumerate().rev() {
         after[index] = live;
         live = if may_leave_block(insn) {
@@ -2369,6 +2398,7 @@ struct Emitter<'a> {
     /// False as soon as a host address, helper pointer or decoded-instruction
     /// pointer is emitted. Only portable blocks may enter the on-disk cache.
     portable: bool,
+    borrows_instructions: bool,
 }
 
 impl Emitter<'_> {
@@ -2385,6 +2415,7 @@ impl Emitter<'_> {
 
     /// Execute through the shared semantics.
     fn call_semantics(&mut self, insn: &Insn, completed: usize) {
+        self.borrows_instructions = true;
         self.asm.mov_reg_64(X1, X19);
         self.asm
             .load_imm_64(X2, std::ptr::from_ref(insn) as usize as u64);
@@ -5199,6 +5230,45 @@ mod tests {
         for invalid in ["0", "257", "garbage", "-1"] {
             assert_eq!(hosted_jit_capacity(None, Some(invalid)), 16 * JIT_MIB);
         }
+    }
+
+    #[test]
+    fn only_shared_semantics_blocks_keep_decoded_instructions() {
+        // A linkable native block with a checked read, followed by a block whose
+        // 8-bit ADD calls the shared semantics with an instruction pointer.
+        let code = [
+            0x48, 0x8B, 0x05, 0x05, 0, 0, 0, // mov rax, [rip + 5]
+            0xEB, 0x00, // jmp to the next instruction
+            0x04, 0x01, // add al, 1
+            0xF4, // hlt
+            41, 0, 0, 0, 0, 0, 0, 0, // data
+        ];
+        let (mut engine, initial, mut memory) = fixture(&code);
+        let expected =
+            interpreted_with_cpu(initial.clone(), &code, MemoryPermissions::READ_EXECUTE, 100);
+        assert_eq!(expected.exit_reason, ExitReason::Halt);
+        assert_eq!(expected.final_state.get(Register::Rax), 42);
+        for _ in 0..2 {
+            let mut cpu = initial.clone();
+            let actual = engine.run(&mut cpu, &mut memory, 100);
+            assert_eq!(actual.exit_reason, expected.exit_reason);
+            assert_eq!(actual.final_state, expected.final_state);
+            assert_eq!(actual.instructions_executed, 4);
+            let profile = engine.profile();
+            assert_eq!(profile.cached_source_bytes, 12);
+            assert_eq!(profile.retained_instruction_bytes, 2 * size_of::<Insn>());
+        }
+        assert_eq!(engine.metrics.blocks_compiled, 2);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+
+        engine.recycle_jit();
+        assert_eq!(engine.profile().retained_instruction_bytes, 0);
+        assert_eq!(engine.profile().cached_source_bytes, 0);
+        let mut cpu = initial;
+        let actual = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(actual.exit_reason, expected.exit_reason);
+        assert_eq!(actual.final_state, expected.final_state);
+        assert_eq!(actual.instructions_executed, 4);
     }
 
     #[test]

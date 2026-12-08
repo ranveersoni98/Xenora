@@ -14,6 +14,7 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 exec cargo test --locked --target aarch64-apple-darwin -p xenora-loader --lib -- \
     wave55_hosted_capacity_is_bounded_and_configurable \
     wave55_recycles_small_cache_without_losing_guest_state \
+    dbt_pressure \
     only_shared_semantics_blocks_keep_decoded_instructions \
     wave50_large_commits_and_resident_budget \
     wave51_fill_preflights_permissions_and_resident_budget \

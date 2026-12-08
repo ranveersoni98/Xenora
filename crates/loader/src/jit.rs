@@ -23,6 +23,7 @@ unsafe extern "C" {
 pub enum JitError {
     AllocationFailed(i32),
     CapacityExceeded,
+    InvalidMemoryProfile,
     ProtectionFailed,
     InvalidCodeHandle,
     InvalidBranchSite,
@@ -35,6 +36,12 @@ impl fmt::Display for JitError {
         match self {
             Self::AllocationFailed(err) => write!(f, "mmap MAP_JIT failed with errno {err}"),
             Self::CapacityExceeded => write!(f, "JIT code cache capacity exceeded"),
+            Self::InvalidMemoryProfile => {
+                write!(
+                    f,
+                    "XENORA_MEMORY_PROFILE must be auto, 8gib, 16gib, or 24gib"
+                )
+            }
             Self::ProtectionFailed => write!(f, "failed to alter JIT memory protection"),
             Self::InvalidCodeHandle => write!(f, "invalid, foreign or stale JIT code handle"),
             Self::InvalidBranchSite => write!(f, "invalid JIT branch site"),
@@ -75,7 +82,9 @@ fn next_epoch() -> u64 {
 pub struct JitMemory {
     ptr: NonNull<u8>,
     capacity: usize,
+    publication_limit: usize,
     used: usize,
+    written_since_discard: usize,
     epoch: u64,
 }
 
@@ -113,7 +122,9 @@ impl JitMemory {
         Ok(Self {
             ptr: NonNull::new(ptr as *mut u8).unwrap(),
             capacity: aligned_capacity,
+            publication_limit: aligned_capacity,
             used: 0,
+            written_since_discard: 0,
             epoch: next_epoch(),
         })
     }
@@ -128,7 +139,16 @@ impl JitMemory {
         self.capacity
     }
 
-    /// Currently committed bytes.
+    pub(crate) fn publication_limit(&self) -> usize {
+        self.publication_limit
+    }
+
+    pub(crate) fn set_publication_limit(&mut self, limit: usize) {
+        assert!(limit <= self.capacity && self.used <= limit);
+        self.publication_limit = limit;
+    }
+
+    /// Bytes emitted in the current epoch.
     pub fn used(&self) -> usize {
         self.used
     }
@@ -138,7 +158,7 @@ impl JitMemory {
     /// Automatically manages `pthread_jit_write_protect_np`, copies bytes,
     /// flushes data cache and invalidates instruction cache.
     pub fn emit_block(&mut self, instructions: &[u32]) -> Result<*const u8, JitError> {
-        let bytes_len = emit_len(self.used, instructions.len(), self.capacity)?;
+        let bytes_len = emit_len(self.used, instructions.len(), self.publication_limit)?;
 
         let emit_offset = self.used;
         let dst_ptr = unsafe { self.ptr.as_ptr().add(emit_offset) };
@@ -159,6 +179,7 @@ impl JitMemory {
         }
 
         self.used += bytes_len;
+        self.written_since_discard = self.written_since_discard.max(self.used);
         Ok(dst_ptr as *const u8)
     }
 
@@ -183,7 +204,7 @@ impl JitMemory {
         {
             return Err(JitError::InvalidBranchSite);
         }
-        let len = emit_len(self.used, instructions.len(), self.capacity)?;
+        let len = emit_len(self.used, instructions.len(), self.publication_limit)?;
         let block = JitBlock {
             epoch: self.epoch,
             offset: self.used,
@@ -281,6 +302,26 @@ impl JitMemory {
         self.epoch = next_epoch();
         self.used = 0;
     }
+
+    /// Retire the epoch and offer old code pages to the system for reuse.
+    /// The caller must first retire every route into the retired epoch.
+    pub(crate) fn discard_code(&mut self) -> std::io::Result<usize> {
+        // Ordinary clear() recycles the current epoch without discarding its
+        // pages. Include bytes written since the last successful advice.
+        let written = self.written_since_discard;
+        self.clear();
+        if written != 0 {
+            // SAFETY: the mapping starts on a page boundary. `written` is at most
+            // its page-aligned capacity, and the retired bytes are never read.
+            let result =
+                unsafe { libc::madvise(self.ptr.as_ptr().cast(), written, libc::MADV_FREE) };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        self.written_since_discard = 0;
+        Ok(written)
+    }
 }
 
 /// ARM A64 B uses a signed 26-bit word displacement relative to the instruction.
@@ -328,6 +369,34 @@ impl Drop for JitMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dbt_pressure_publication_limit_applies_to_both_jit_entries() {
+        let mut jit = JitMemory::new(64 * 1024).unwrap();
+        let capacity = jit.capacity();
+        let old_len = 32 * 1024;
+        jit.emit_block(&vec![NOP; old_len / size_of::<u32>()])
+            .unwrap();
+        jit.clear();
+        jit.set_publication_limit(4);
+        assert_eq!(jit.emit_block(&[NOP, NOP]), Err(JitError::CapacityExceeded));
+        assert_eq!(
+            jit.emit_linkable_block::<0>(&[NOP, NOP], []),
+            Err(JitError::CapacityExceeded)
+        );
+        assert_eq!(jit.used(), 0);
+
+        let (old, []) = jit.emit_linkable_block::<0>(&[NOP], []).unwrap();
+        assert!(jit.entry_ptr(old).is_ok());
+        assert_eq!(jit.discard_code().unwrap(), old_len);
+        assert_eq!(jit.discard_code().unwrap(), 0);
+        assert_eq!(jit.entry_ptr(old), Err(JitError::InvalidCodeHandle));
+        assert_eq!(jit.capacity(), capacity);
+        assert_eq!(jit.publication_limit(), 4);
+
+        jit.set_publication_limit(capacity);
+        assert!(jit.emit_block(&[NOP, NOP]).is_ok());
+    }
 
     #[test]
     fn capacity_rounds_up_to_whole_pages() {

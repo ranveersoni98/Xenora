@@ -14,9 +14,14 @@ use crate::dbt_cache::{
     CacheBenchmarkSnapshot, CacheError, CacheIdentity, CachedTranslation,
     PersistentTranslationCache,
 };
+use crate::dbt_pressure::{
+    CachePressure, MemoryProfile, PressureSample, current_pressure, watch_host_pressure,
+};
 use crate::jit::{JitBlock, JitBranchSite, JitError, JitMemory};
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
-use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
+use crate::x86_decode::{
+    Encoding, Insn, MAX_INSTRUCTION_LEN, MemOperand, RegOperand, RmOperand, Segment, decode,
+};
 use crate::x86_exec;
 use crate::x86_table::{FORMS, Op, lane_binary_rule};
 use std::cmp::Reverse;
@@ -284,6 +289,9 @@ fn guest_fault_context(cpu: &CpuState, memory: &GuestMemory) -> String {
 
 // A native code cache is separate from guest XMem and is not a process RSS cap.
 const JIT_MIB: usize = 1024 * 1024;
+// Run slices already provide frequent safe points. Bound native chains in
+// longer hosted runs too, so pressure is observed without polling per block.
+const PRESSURE_POLL_INSTRUCTIONS: usize = 16_384;
 
 fn hosted_jit_capacity(ram: Option<u64>, override_mib: Option<&str>) -> usize {
     // One 256th of physical memory, bounded to 8-128 MiB by default.
@@ -295,6 +303,20 @@ fn hosted_jit_capacity(ram: Option<u64>, override_mib: Option<&str>) -> usize {
         .filter(|value| (1..=256).contains(value))
         .unwrap_or(default);
     mib * JIT_MIB
+}
+
+fn profiled_jit_capacity(
+    profile: MemoryProfile,
+    ram: Option<u64>,
+    override_mib: Option<&str>,
+) -> usize {
+    let ram = profile.effective_ram(ram);
+    let requested = hosted_jit_capacity(ram, override_mib);
+    if profile == MemoryProfile::Auto {
+        requested
+    } else {
+        requested.min(hosted_jit_capacity(ram, None))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -391,6 +413,8 @@ pub struct DbtProfileSnapshot {
     pub code_cache_used_bytes: usize,
     /// Aligned capacity of that code cache.
     pub code_cache_capacity_bytes: usize,
+    /// Maximum native code bytes admitted in the current pressure tier.
+    pub code_cache_publication_limit_bytes: usize,
     /// Byte payload of the guest source copies stored in the lookup caches.
     pub cached_source_bytes: usize,
     /// Byte payload owned by published shared-semantics translations.
@@ -803,6 +827,25 @@ struct SelectedBlock {
 
 impl CachedBlock {
     fn is_current(&self, memory: &GuestMemory) -> bool {
+        // Use the same first mapping that instruction fetch would select.
+        // If it covers the entire span, read_bytes checks the guard bit and
+        // copies directly from that mapping without allocating.
+        const MAX_SOURCE_LEN: usize = MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN;
+        let len = self.source.len();
+        if (1..=MAX_SOURCE_LEN).contains(&len)
+            && let Some(end) = self.start.checked_add(len as u64)
+            && let Some(region) = memory.committed_region_info(self.start)
+            && end <= region.end
+            && region.permissions.read
+            && region.permissions.execute
+        {
+            let mut bytes = [0; MAX_SOURCE_LEN];
+            let bytes = &mut bytes[..len];
+            if memory.read_bytes(self.start, bytes).is_ok() {
+                return bytes == self.source.as_ref();
+            }
+        }
+
         self.source.iter().enumerate().all(|(offset, &byte)| {
             let address = self.start.wrapping_add(offset as u64);
             matches!(memory.fetch_instruction_byte(address), Ok(current) if current == byte)
@@ -848,6 +891,13 @@ pub struct DbtEngine {
     jit: JitMemory,
     recycle_jit_on_exhaustion: bool,
     jit_recycles: u64,
+    cache_pressure: Option<CachePressure>,
+    #[cfg(test)]
+    simulated_pressure: std::collections::VecDeque<(PressureSample, Instant)>,
+    #[cfg(test)]
+    pressure_polls: usize,
+    #[cfg(test)]
+    pressure_retires_pending_link: bool,
     block_cache: HashMap<u64, CachedBlock>,
     limited_block_cache: HashMap<(u64, usize), CachedBlock>,
     assembler: Arm64Assembler,
@@ -899,6 +949,13 @@ impl DbtEngine {
             jit: JitMemory::new(capacity)?,
             recycle_jit_on_exhaustion: false,
             jit_recycles: 0,
+            cache_pressure: None,
+            #[cfg(test)]
+            simulated_pressure: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            pressure_polls: 0,
+            #[cfg(test)]
+            pressure_retires_pending_link: false,
             block_cache: HashMap::new(),
             limited_block_cache: HashMap::new(),
             assembler: Arm64Assembler::new(),
@@ -928,14 +985,25 @@ impl DbtEngine {
 
     /// Hosted PE execution uses a bounded cache that can be recycled at dispatcher boundaries.
     pub(crate) fn new_hosted() -> Result<Self, JitError> {
+        let host_ram = hosted_ram_bytes();
+        let profile = std::env::var_os("XENORA_MEMORY_PROFILE");
+        let profile = MemoryProfile::parse(profile.as_deref())?;
         let override_mib = std::env::var("XENORA_JIT_CACHE_MIB").ok();
-        let capacity = hosted_jit_capacity(hosted_ram_bytes(), override_mib.as_deref());
+        let capacity = profiled_jit_capacity(profile, host_ram, override_mib.as_deref());
         let mut engine = Self::new(capacity)?;
         engine.set_jit_recycling(true);
+        if watch_host_pressure() {
+            engine.cache_pressure = Some(CachePressure::new(current_pressure()));
+        }
         if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            let observer = if engine.cache_pressure.is_some() {
+                "initialized"
+            } else {
+                "unavailable"
+            };
             eprintln!(
-                "[jit-cache] capacity_bytes={} recycling=enabled",
-                engine.jit.capacity()
+                "[jit-cache] capacity_bytes={} recycling=enabled memory_profile={profile:?} host_ram_bytes={host_ram:?} pressure_observer={observer}",
+                engine.jit.capacity(),
             );
         }
         Ok(engine)
@@ -955,6 +1023,19 @@ impl DbtEngine {
     /// code and every host pointer embedded in it become unreachable together.
     fn recycle_jit(&mut self) {
         let used = self.jit.used();
+        self.retire_translations();
+        self.jit.clear();
+        if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            eprintln!(
+                "[jit-cache] recycled={} previous_used_bytes={} capacity_bytes={}",
+                self.jit_recycles,
+                used,
+                self.jit.capacity()
+            );
+        }
+    }
+
+    fn retire_translations(&mut self) {
         self.advance_epoch();
         self.block_cache.clear();
         self.limited_block_cache.clear();
@@ -965,14 +1046,60 @@ impl DbtEngine {
         self.code_pages = CodePages::default();
         self.code_start = u64::MAX;
         self.code_end = 0;
-        self.jit.clear();
         self.jit_recycles = self.jit_recycles.saturating_add(1);
+    }
+
+    fn poll_cache_pressure(&mut self, missed_slot: &mut *mut LinkSlot) {
+        #[cfg(test)]
+        if let Some(&(sample, now)) = self.simulated_pressure.front() {
+            if self.simulated_pressure.len() > 1 {
+                self.simulated_pressure.pop_front();
+            }
+            self.pressure_polls += 1;
+            self.apply_cache_pressure(sample, || now, missed_slot);
+            return;
+        }
+        self.apply_cache_pressure(current_pressure(), Instant::now, missed_slot);
+    }
+
+    /// Called at dispatcher boundaries with no active native block.
+    fn apply_cache_pressure(
+        &mut self,
+        sample: PressureSample,
+        clock: impl FnOnce() -> Instant,
+        missed_slot: &mut *mut LinkSlot,
+    ) {
+        let Some(adjustment) = self
+            .cache_pressure
+            .as_mut()
+            .and_then(|policy| policy.adjust(sample, self.jit.capacity(), clock))
+        else {
+            return;
+        };
+
+        let mut advised_bytes = 0;
+        if adjustment.reclaim {
+            #[cfg(test)]
+            {
+                self.pressure_retires_pending_link |= !(*missed_slot).is_null();
+            }
+            *missed_slot = std::ptr::null_mut();
+            self.retire_translations();
+            self.block_cache.shrink_to_fit();
+            self.limited_block_cache.shrink_to_fit();
+            self.assembler = Arm64Assembler::new();
+            self.fault_guard_scratch = Vec::new();
+            self.decoded_blocks = Vec::new();
+            match self.jit.discard_code() {
+                Ok(bytes) => advised_bytes = bytes,
+                Err(error) => eprintln!("[jit-cache] host declined code-page discard: {error}"),
+            }
+        }
+        self.jit.set_publication_limit(adjustment.publication_limit);
         if std::env::var_os("XENORA_JIT_TRACE").is_some() {
             eprintln!(
-                "[jit-cache] recycled={} previous_used_bytes={} capacity_bytes={}",
-                self.jit_recycles,
-                used,
-                self.jit.capacity()
+                "[jit-cache] pressure={:?} publication_limit_bytes={} discard_advised_bytes={advised_bytes}",
+                adjustment.pressure, adjustment.publication_limit,
             );
         }
     }
@@ -1148,6 +1275,7 @@ impl DbtEngine {
             verified_cache_bytes: p.verified_cache_bytes,
             code_cache_used_bytes: used,
             code_cache_capacity_bytes: capacity,
+            code_cache_publication_limit_bytes: self.jit.publication_limit(),
             cached_source_bytes: self
                 .block_cache
                 .values()
@@ -1259,8 +1387,14 @@ impl DbtEngine {
         // The slot a block's exit stub could not follow, for the block the
         // dispatcher selects next.
         let mut missed_slot: *mut LinkSlot = std::ptr::null_mut();
+        let monitor_pressure = self.cache_pressure.is_some();
+        let mut next_pressure_poll = 0usize;
 
         while instructions_count < max_instructions {
+            if monitor_pressure && instructions_count >= next_pressure_poll {
+                self.poll_cache_pressure(&mut missed_slot);
+                next_pressure_poll = instructions_count.saturating_add(PRESSURE_POLL_INSTRUCTIONS);
+            }
             // Check if current RIP is an attached import registry trampoline
             if let Some(registry) = &self.import_registry
                 && registry.is_service_trampoline(cpu.rip)
@@ -1377,11 +1511,15 @@ impl DbtEngine {
             // only with a whole block of budget left for `run`, and with any
             // budget left for a slice.
             let remaining = max_instructions - instructions_count;
-            let headroom = match (self.links_enabled() && phoenix_xciii.is_none(), exact) {
+            let mut headroom = match (self.links_enabled() && phoenix_xciii.is_none(), exact) {
                 (false, _) => 0,
                 (true, true) => remaining.saturating_sub(MAX_BLOCK_INSTRUCTIONS),
                 (true, false) => remaining - 1,
-            } as u64;
+            };
+            if monitor_pressure {
+                headroom = headroom.min(next_pressure_poll.saturating_sub(instructions_count));
+            }
+            let headroom = headroom as u64;
             let mut ctx = BlockContext {
                 memory_ptr: memory as *mut GuestMemory,
                 faulted: 0,
@@ -4394,6 +4532,110 @@ mod tests {
     }
 
     #[test]
+    fn cached_block_rechecks_execute_and_guard_on_byte_identical_mappings() {
+        let code = mov_eax(7);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, 0x1000, MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+
+        let execute_only = MemoryPermissions {
+            read: false,
+            ..MemoryPermissions::READ_EXECUTE
+        };
+        let end = ENTRY + 0x1000;
+        memory
+            .protect_committed_range(ENTRY, end, execute_only)
+            .unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+        assert_eq!(engine.metrics.cache_hits, 2);
+
+        for (permissions, guard, required) in [
+            (MemoryPermissions::READ_EXECUTE, true, "guard"),
+            (MemoryPermissions::READ_ONLY, false, "execute"),
+        ] {
+            memory
+                .protect_committed_range_with_guard(ENTRY, end, permissions, guard)
+                .unwrap();
+            let mut cpu = CpuState::new(ENTRY, 0);
+            let result = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                    address: ENTRY,
+                    required,
+                })
+            );
+        }
+        assert_eq!(engine.metrics.cache_hits, 2);
+    }
+
+    #[test]
+    fn cached_block_rechecks_execute_after_first_overlapping_mapping_ends() {
+        use crate::memory::PROCESS_HEAP;
+
+        const BASE: u64 = 0x0000_0003_0000_0000;
+        let code = mov_eax(7);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, 2, MemoryPermissions::READ_EXECUTE, &code[..2])
+            .unwrap();
+        memory
+            .map_region_with_data(
+                BASE + 2,
+                code.len() - 2,
+                MemoryPermissions::READ_EXECUTE,
+                &code[2..],
+            )
+            .unwrap();
+
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        for _ in 0..2 {
+            let mut cpu = CpuState::new(BASE, 0);
+            let result = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(cpu.get(Register::Rax), 7);
+        }
+        assert_eq!(engine.metrics.cache_hits, 1);
+
+        // Growing an empty heap block at a shared base leaves the first mapping
+        // in place. The heap supplies the byte-identical tail without execute
+        // permission.
+        let mut overlap = GuestMemory::new();
+        overlap
+            .map_region(ENTRY, 1, MemoryPermissions::NO_ACCESS)
+            .unwrap();
+        overlap
+            .map_region_with_data(BASE, 2, MemoryPermissions::READ_EXECUTE, &code[..2])
+            .unwrap();
+        assert_eq!(overlap.map_heap_allocation(PROCESS_HEAP, 0), Ok(BASE));
+        assert_eq!(
+            overlap.resize_heap_allocation(PROCESS_HEAP, BASE, code.len(), true),
+            Ok(BASE)
+        );
+        overlap.write_bytes(BASE + 2, &code[2..]).unwrap();
+        let mut bytes = [0; 6];
+        overlap.read_bytes(BASE, &mut bytes).unwrap();
+        assert_eq!(bytes, code);
+
+        let mut cpu = CpuState::new(BASE, 0);
+        let result = engine.run(&mut cpu, &mut overlap, 16);
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: BASE + 2,
+                required: "execute",
+            })
+        );
+        assert_eq!(engine.metrics.cache_hits, 1);
+    }
+
+    #[test]
     fn profile_reports_translation_cache_and_native_activity() {
         let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
         engine.set_profiling(true);
@@ -5230,6 +5472,107 @@ mod tests {
         for invalid in ["0", "257", "garbage", "-1"] {
             assert_eq!(hosted_jit_capacity(None, Some(invalid)), 16 * JIT_MIB);
         }
+    }
+
+    #[test]
+    fn dbt_pressure_explicit_profile_caps_host_and_override() {
+        use std::ffi::OsStr;
+        for (requested, capacity_mib) in [("8gib", 32), ("16gib", 64), ("24gib", 96)] {
+            let profile = MemoryProfile::parse(Some(OsStr::new(requested))).unwrap();
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(32 << 30), Some("256")),
+                capacity_mib * JIT_MIB
+            );
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(6 << 30), None),
+                24 * JIT_MIB
+            );
+            assert_eq!(profiled_jit_capacity(profile, None, None), 16 * JIT_MIB);
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(32 << 30), Some("1")),
+                JIT_MIB
+            );
+        }
+        assert_eq!(
+            MemoryProfile::parse(Some(OsStr::new("8gb"))),
+            Err(JitError::InvalidMemoryProfile)
+        );
+        assert_eq!(
+            profiled_jit_capacity(MemoryProfile::Auto, Some(48 << 30), Some("256")),
+            256 * JIT_MIB
+        );
+    }
+
+    #[test]
+    fn dbt_pressure_retires_and_rebuilds_linked_native_guest_code() {
+        use crate::dbt_pressure::Pressure;
+        use std::time::Duration;
+
+        let code = counted_loop(10_000);
+        let (_, initial, mut memory) = fixture(&code);
+        let budget = 60_000;
+        let expected = interpreted_with_cpu(
+            initial.clone(),
+            &code,
+            MemoryPermissions::READ_EXECUTE,
+            budget,
+        );
+        assert_eq!(expected.final_state.get(Register::Rax), 30_000);
+        let mut engine = DbtEngine::new_with_native_branch_publication(4 * JIT_MIB).unwrap();
+        let initial_pressure = PressureSample::default();
+        let now = Instant::now();
+        engine.cache_pressure = Some(CachePressure::new(initial_pressure));
+        let warning = initial_pressure.record(Pressure::Warning);
+        engine.simulated_pressure = [(initial_pressure, now), (warning, now)].into();
+
+        let mut cpu = initial.clone();
+        let first = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(first.final_state, expected.final_state);
+        assert!(engine.link_metrics.links_followed > 0);
+        assert!(engine.native_branch_publications() > 0);
+        assert!(
+            engine.pressure_polls > 1,
+            "long linked chains need safe points"
+        );
+        assert!(engine.pressure_retires_pending_link);
+        assert_eq!(engine.jit_recycles(), 1);
+
+        let mut cpu = initial.clone();
+        let rebuilt = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(
+            engine.profile().code_cache_publication_limit_bytes,
+            2 * JIT_MIB
+        );
+        assert_eq!(engine.jit_recycles(), 1);
+        assert_eq!(rebuilt.exit_reason, first.exit_reason);
+        assert_eq!(rebuilt.final_state, first.final_state);
+        assert_eq!(rebuilt.instructions_executed, first.instructions_executed);
+
+        let critical = warning.record(Pressure::Critical);
+        let mut cpu = initial.clone();
+        engine.simulated_pressure = [(critical, now)].into();
+        let stopped = engine.run_slice(&mut cpu, &mut memory, 5);
+        assert_eq!(stopped.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(engine.profile().code_cache_publication_limit_bytes, JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 2);
+
+        let normal = critical.record(Pressure::Normal);
+        engine.simulated_pressure = [(normal, now)].into();
+        let _ = engine.run_slice(&mut cpu, &mut memory, 5);
+        assert_eq!(engine.profile().code_cache_publication_limit_bytes, JIT_MIB);
+
+        let mut cpu = initial;
+        engine.simulated_pressure = [(normal, now + Duration::from_secs(30))].into();
+        let recovered = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(engine.jit_recycles(), 2);
+        assert_eq!(
+            engine.profile().code_cache_publication_limit_bytes,
+            4 * JIT_MIB
+        );
+        assert_eq!(recovered.exit_reason, first.exit_reason);
+        assert_eq!(recovered.final_state, first.final_state);
+        assert_eq!(recovered.instructions_executed, first.instructions_executed);
     }
 
     #[test]
@@ -7166,8 +7509,10 @@ mod tests {
 
     /// mov ecx, count; xor eax, eax; L: add rax, 3; sub rcx, 1; jnz L; hlt.
     /// 2 + 3 * count + 1 instructions.
-    fn counted_loop(count: u8) -> Vec<u8> {
-        let mut code = vec![0xB9, count, 0, 0, 0, 0x31, 0xC0];
+    fn counted_loop(count: u32) -> Vec<u8> {
+        let mut code = vec![0xB9];
+        code.extend_from_slice(&count.to_le_bytes());
+        code.extend_from_slice(&[0x31, 0xC0]);
         let head = ENTRY + code.len() as u64;
         code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x03, 0x48, 0x83, 0xE9, 0x01, 0x75]);
         let next = ENTRY + code.len() as u64 + 1;

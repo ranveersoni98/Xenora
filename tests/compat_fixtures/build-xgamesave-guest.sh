@@ -23,6 +23,8 @@ LIBRARY xgameruntime.dll
 EXPORTS
     XGameRuntimeInitialize
     XGameRuntimeUninitialize
+    XTaskQueueCreate
+    XTaskQueueCloseHandle
     XUserAddAsync
     XUserAddResult
     XUserGetId
@@ -63,14 +65,20 @@ LIBRARY kernel32.dll
 EXPORTS
     ExitProcess
 DEF
+cat > xenora-save-test.def <<'DEF'
+LIBRARY xenora-save-test.dll
+EXPORTS
+    OpenHandleCount
+DEF
+link /lib /def:xenora-save-test.def /machine:x64 /out:xenora-save-test.lib
 link /lib /def:xgameruntime.def /machine:x64 /out:xgameruntime.lib
 link /lib /def:kernel32.def /machine:x64 /out:kernel32.lib
 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
   -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
   -c "$here/xgamesave_guest.c" -o guest.obj
 link /entry:write_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-  /out:"$out/xgamesave-write.exe" guest.obj xgameruntime.lib kernel32.lib
+  /out:"$out/xgamesave-write.exe" guest.obj xgameruntime.lib kernel32.lib xenora-save-test.lib
 link /entry:read_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-  /out:"$out/xgamesave-read.exe" guest.obj xgameruntime.lib kernel32.lib
+  /out:"$out/xgamesave-read.exe" guest.obj xgameruntime.lib kernel32.lib xenora-save-test.lib
 link /entry:async_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-  /out:"$out/xgamesave-async.exe" guest.obj xgameruntime.lib kernel32.lib
+  /out:"$out/xgamesave-async.exe" guest.obj xgameruntime.lib kernel32.lib xenora-save-test.lib

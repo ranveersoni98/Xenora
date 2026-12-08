@@ -69,6 +69,10 @@ fn run_guest(bytes: &[u8], root: &Path, engine: Engine) -> ExitReason {
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
     register_synthetic_lifecycle(&mut registry, Arc::clone(&state));
+    let counted_state = Arc::clone(&state);
+    registry.register("xenora-save-test.dll", "OpenHandleCount", move |_, _, _| {
+        Ok(counted_state.open_handle_count() as u64)
+    });
     match engine {
         Engine::Dbt => run_synthetic_startup(bytes, LAYOUT, registry, 2_000_000),
         Engine::Interpreter => run_synthetic_startup_interpreted_scheduled(

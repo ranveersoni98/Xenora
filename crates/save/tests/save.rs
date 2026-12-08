@@ -248,6 +248,107 @@ fn failed_validation_leaves_the_prior_snapshot_unchanged() {
 }
 
 #[test]
+fn container_limit_rejects_new_commits_without_blocking_existing_ones() {
+    const CONTAINER_LIMIT: usize = 1024;
+    let root = TempRoot::new();
+    let containers = root.0.join("containers");
+
+    // Seed independent empty version-1 snapshots to reach the boundary
+    // without performing a full provider scan and disk sync for each seed.
+    let mut header = Vec::new();
+    header.extend_from_slice(&1u32.to_le_bytes()); // version
+    header.extend_from_slice(&1u64.to_le_bytes()); // generation
+    header.extend_from_slice(&0u32.to_le_bytes()); // blob count
+    header.extend_from_slice(&0u64.to_le_bytes()); // entry bytes
+    let mut snapshot = b"XNSAVE01".to_vec();
+    snapshot.extend_from_slice(&header);
+    snapshot.extend_from_slice(&(!crc32_update(!0, &header)).to_le_bytes());
+    for index in 0..CONTAINER_LIMIT - 1 {
+        let name = format!("slot-{index:04}");
+        let directory = containers.join(logical_name_hex(&name));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("container.xnsv"), &snapshot).unwrap();
+    }
+    {
+        let provider = provider(&root);
+        let last = provider.create_container("last").unwrap();
+        last.create_update().unwrap().submit().unwrap();
+        assert_eq!(
+            provider.enumerate_containers().unwrap().len(),
+            CONTAINER_LIMIT
+        );
+
+        let overflow = provider.create_container("overflow").unwrap();
+        let mut update = overflow.create_update().unwrap();
+        update.write_blob("new", b"uncommitted").unwrap();
+        assert_eq!(update.submit().unwrap_err(), SaveError::TooManyContainers);
+        assert_eq!(overflow.info().unwrap_err(), SaveError::ContainerNotFound);
+    }
+    assert!(!containers.join(logical_name_hex("overflow")).exists());
+
+    // A prior interrupted first commit can leave a directory without a snapshot.
+    std::fs::create_dir(containers.join(logical_name_hex("interrupted"))).unwrap();
+    let reopened = provider(&root);
+    assert_eq!(
+        reopened.enumerate_containers().unwrap().len(),
+        CONTAINER_LIMIT
+    );
+    assert_eq!(reopened.quota().unwrap().used, 0);
+    {
+        let existing = reopened.create_container("last").unwrap();
+        let mut update = existing.create_update().unwrap();
+        update.write_blob("kept", b"committed").unwrap();
+        update.submit().unwrap();
+        assert_eq!(existing.info().unwrap().generation, 2);
+        assert_eq!(existing.read_blob("kept").unwrap(), b"committed");
+    }
+    assert_eq!(reopened.quota().unwrap().used, 9);
+    reopened.delete_container("last").unwrap();
+    let replacement = reopened.create_container("overflow").unwrap();
+    replacement.create_update().unwrap().submit().unwrap();
+    assert_eq!(
+        reopened.enumerate_containers().unwrap().len(),
+        CONTAINER_LIMIT
+    );
+}
+
+fn logical_name_hex(name: &str) -> String {
+    name.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn abandoned_temporary_snapshot_is_ignored_before_replacement() {
+    let root = TempRoot::new();
+    {
+        let provider = provider(&root);
+        let container = provider.create_container("slot").unwrap();
+        let mut update = container.create_update().unwrap();
+        update.write_blob("kept", b"old value").unwrap();
+        update.submit().unwrap();
+    }
+
+    let committed = snapshot_file(&root);
+    let interrupted = committed.with_file_name(".container-1234-99.tmp");
+    let other_file = committed.with_file_name("notes.tmp");
+    std::fs::write(&interrupted, b"partial snapshot").unwrap();
+    std::fs::write(&other_file, b"keep this file").unwrap();
+    let reopened = provider(&root);
+    let container = reopened.create_container("slot").unwrap();
+    assert_eq!(reopened.enumerate_containers().unwrap().len(), 1);
+    assert_eq!(container.info().unwrap().generation, 1);
+    assert_eq!(container.read_blob("kept").unwrap(), b"old value");
+    assert!(interrupted.exists());
+
+    let mut update = container.create_update().unwrap();
+    update.write_blob("kept", b"new value").unwrap();
+    update.submit().unwrap();
+    assert_eq!(container.info().unwrap().generation, 2);
+    assert_eq!(container.read_blob("kept").unwrap(), b"new value");
+    assert!(!interrupted.exists());
+    assert_eq!(std::fs::read(other_file).unwrap(), b"keep this file");
+}
+
+#[test]
 fn blob_and_update_size_bounds_are_enforced_before_commit() {
     let root = TempRoot::new();
     let provider = provider(&root);

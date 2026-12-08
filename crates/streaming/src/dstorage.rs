@@ -32,6 +32,7 @@ use std::{fmt, io};
 
 use crate::asset_file::{AssetFile, AssetReadError, MAX_ASSET_READ_BYTES};
 use crate::decode;
+use crate::gdeflate::{GDeflateError, MAX_GDEFLATE_OUTPUT_BYTES, decode_gdeflate};
 use crate::lz4frame::{Lz4FrameError, MAX_LZ4_FRAME_OUTPUT_BYTES, decode_lz4_frame};
 use crate::queue::Priority;
 use crate::signal::{EventMode, StreamEvent, StreamFence, WaitError};
@@ -58,6 +59,7 @@ pub enum Compression {
     Deflate,
     Lz4Block,
     Lz4Frame,
+    GDeflate,
 }
 
 /// Source kind a queue accepts.
@@ -223,6 +225,7 @@ pub enum StorageFailure {
     ZlibOrDeflate,
     Lz4Block,
     Lz4Frame(Lz4FrameError),
+    GDeflate(GDeflateError),
     SizeMismatch,
     Allocation,
     WorkerPanicked,
@@ -235,6 +238,7 @@ impl fmt::Display for StorageFailure {
             Self::ZlibOrDeflate => f.write_str("zlib or DEFLATE stream did not decode exactly"),
             Self::Lz4Block => f.write_str("LZ4 block did not decode exactly"),
             Self::Lz4Frame(error) => error.fmt(f),
+            Self::GDeflate(error) => error.fmt(f),
             Self::SizeMismatch => {
                 f.write_str("decoded size differs from the request destination size")
             }
@@ -1119,6 +1123,13 @@ impl StorageFactory {
                 }
                 Ok(output)
             }
+            Compression::GDeflate => {
+                let output = decode_gdeflate(&encoded).map_err(StorageFailure::GDeflate)?;
+                if output.len() != request.uncompressed_size {
+                    return Err(StorageFailure::SizeMismatch);
+                }
+                Ok(output)
+            }
         }
     }
 
@@ -1168,9 +1179,10 @@ impl StorageFactory {
 
 fn worker_output_charge(request: &StorageRequest) -> usize {
     match request.compression {
-        // The frame can declare or produce more bytes than the request.
+        // A container can declare or produce more bytes than the request.
         // Reserve the codec's full output bound before starting the job.
         Compression::Lz4Frame => MAX_LZ4_FRAME_OUTPUT_BYTES,
+        Compression::GDeflate => MAX_GDEFLATE_OUTPUT_BYTES,
         Compression::Zlib | Compression::Deflate => request.uncompressed_size + 1,
         Compression::None | Compression::Lz4Block => request.uncompressed_size,
     }

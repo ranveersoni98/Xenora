@@ -68,10 +68,11 @@ owner polls and reaps them. Factory destruction joins outstanding workers.
 A blocked host file read can delay destruction.
 
 The pending byte budgets count declared request sizes. Asynchronous worker
-admission also reserves actual decoder output capacity. Each LZ4 frame job
-reserves the codec's full 64 MiB output limit even if the request declares
-fewer bytes. The workers share a 128 MiB output-buffer budget, with one
-extra overflow byte per worker for DEFLATE. Codec scratch is separately
+admission also reserves actual decoder output capacity. Each LZ4 frame or
+GDeflate job reserves its decoder's full 64 MiB output limit even if the
+request declares fewer bytes. The staging limit applies to the requested
+output size. The workers share a 128 MiB output-buffer budget plus one extra
+overflow byte per worker for DEFLATE. Codec scratch is separately
 bounded by the decoder. Workers return owned buffers to the host scheduler.
 
 ## Phoenix guest CPU batches
@@ -137,7 +138,8 @@ Each request is independently decodable. The host model currently supports:
 - uncompressed bytes with exact source/destination size equality;
 - RFC 1950 zlib and RFC 1951 raw DEFLATE through the existing bounded decoder;
 - raw LZ4 blocks through the existing bounded decoder;
-- one complete LZ4 frame through the new safe-Rust frame decoder.
+- one complete LZ4 frame through the safe-Rust frame decoder;
+- a tiled GDeflate stream through Xenora's existing scalar CPU decoder.
 
 The LZ4 frame decoder validates the public frame magic, descriptor version,
 reserved bits, block-size code, optional content size, header checksum,
@@ -149,9 +151,18 @@ matching the public console-facing compressed-input rule. LZ4 frame support is
 a Xenora host middleware addition, not a claim that it is a built-in Xbox
 DirectStorage compression format.
 
-The queue does not provide GDeflate or Zstandard request decoding, GPU
-destinations, custom decompression callbacks, a separate API for enqueuing
-descriptor arrays, or parallel hardware decoding.
+For `Compression::GDeflate`, a valid stream must decode to the exact
+requested byte count. A valid stream with a different decoded size produces
+`StorageFailure::SizeMismatch`. A malformed stream carries the decoder's
+error through `StorageFailure::GDeflate`. The path works in both inline
+and asynchronous host factories. The tests decode a memory request inline
+and an aligned file range asynchronously, comparing every returned byte with
+the original vector's plaintext.
+[Public format description](https://github.com/microsoft/DirectStorage/blob/main/GDeflate/GDeflate/README.md)
+
+Zstandard, GPU destinations, custom decompression callbacks, descriptor
+arrays, and hardware decoding remain outside this host queue's contract.
+Guest DirectStorage has its own decoder and request formats.
 
 ## Bounds and evidence
 

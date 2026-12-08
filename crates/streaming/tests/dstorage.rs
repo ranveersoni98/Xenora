@@ -1265,3 +1265,109 @@ fn multi_flight_queue_keeps_worker_budget_and_reaps_all_matching_cancellations()
     assert_eq!(factory.pending_output_bytes(), 0);
     assert_eq!(factory.pending_source_bytes(), 0);
 }
+
+#[test]
+fn gdeflate_requests_decode_exact_bytes_and_respect_worker_budget() {
+    use xenora_streaming::gdeflate::GDeflateError;
+
+    // Reuse the reference-compressed random vector. Reconstruct the original
+    // plaintext independently of the runtime decoder.
+    let encoded = include_bytes!("gdeflate-vectors/random.gd");
+    let mut random = 0x1234_5678u32;
+    let expected: Vec<_> = (0..300)
+        .map(|_| {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+            ((random >> 7) & 0xff) as u8
+        })
+        .collect();
+    let mut contents = encoded.to_vec();
+    contents.resize(contents.len().next_multiple_of(16), 0);
+    let inline =
+        process_single_memory_request(memory(encoded), Compression::GDeflate, expected.len())
+            .unwrap();
+    assert_eq!(inline, expected);
+
+    let valid_offset = 16;
+    let invalid_offset = valid_offset + contents.len() as u64;
+    let mut invalid = encoded.to_vec();
+    invalid[0] = 0;
+    contents.extend_from_slice(&invalid);
+    let (_asset, file) = TempAsset::create(&contents, valid_offset);
+
+    let mut factory = StorageFactory::new_async(4).unwrap();
+    let id = factory
+        .create_queue(queue(Priority::Normal, 8, SourceType::File))
+        .unwrap();
+    let status = factory.create_status_array(1).unwrap();
+    let request = |offset, size, tag| {
+        StorageRequest::file(
+            file.clone(),
+            offset,
+            encoded.len(),
+            Compression::GDeflate,
+            size,
+        )
+        .with_cancellation_tag(tag)
+    };
+    assert_eq!(
+        factory.enqueue_request(id, request(valid_offset + 1, expected.len(), 0)),
+        Err(StorageError::InvalidRequest(
+            "compressed file offset is not 16-byte aligned"
+        ))
+    );
+    factory
+        .enqueue_request(id, request(valid_offset, expected.len(), 1))
+        .unwrap();
+    factory
+        .enqueue_request(id, request(valid_offset, expected.len() + 1, 2))
+        .unwrap();
+    factory
+        .enqueue_request(id, request(invalid_offset, expected.len(), 3))
+        .unwrap();
+    factory.enqueue_status(id, Arc::clone(&status), 0).unwrap();
+    assert_eq!(factory.submit(id), Ok(4));
+
+    // The full 64 MiB decoder reservation limits four workers to two GDeflate
+    // jobs even though all three queued destinations are much smaller.
+    assert_eq!(factory.in_flight_requests(), 2);
+    assert_eq!(factory.query_queue(id).unwrap().submitted, 4);
+    assert_eq!(factory.pending_output_bytes(), 3 * expected.len() + 1);
+    assert_eq!(factory.pending_source_bytes(), 3 * encoded.len());
+    assert_eq!(status.is_complete(0), Some(false));
+
+    let size = expected.len();
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (1, Ok(expected))
+    );
+    assert_eq!(factory.in_flight_requests(), 2);
+    assert_eq!(factory.pending_output_bytes(), 2 * size + 1);
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (2, Err(StorageFailure::SizeMismatch))
+    );
+    assert_eq!(factory.in_flight_requests(), 1);
+    assert_eq!(factory.pending_output_bytes(), size);
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (
+            3,
+            Err(StorageFailure::GDeflate(GDeflateError::InvalidHeader))
+        )
+    );
+    assert_eq!(status.is_complete(0), Some(false));
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Status { queue, index: 0, failed: true } if queue == id
+    ));
+    assert_eq!(
+        status.snapshot(0).unwrap().failure,
+        Some(StorageFailure::SizeMismatch)
+    );
+    let record = factory.retrieve_error_record(id).unwrap();
+    assert_eq!(record.failure_count, 2);
+    assert_eq!(record.first_failure.unwrap().cancellation_tag, 2);
+    assert_eq!(factory.in_flight_requests(), 0);
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+}

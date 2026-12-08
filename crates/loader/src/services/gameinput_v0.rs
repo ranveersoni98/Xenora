@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Public GameInput v0 interface and bounded current gamepad readings.
 //! See microsoftconnect/GameInput include/v0/GameInput.h.
+use super::xinput::XInputConnection;
 use super::{ServicesState, XInputControllerState};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -17,9 +18,15 @@ const INPUT: [u8; 16] = [
 const READING: [u8; 16] = [
     0x7a, 0x94, 0x56, 0x21, 0xfa, 0xe1, 0xe0, 0x4d, 0xa3, 0x0b, 0xd8, 0x12, 0x93, 0x1d, 0xbd, 0x8d,
 ];
+const DEVICE: [u8; 16] = [
+    0xfb, 0x86, 0xdd, 0x31, 0x1b, 0x4c, 0x8a, 0x40, 0x86, 0x8f, 0x43, 0x9b, 0x3c, 0xd4, 0x71, 0x25,
+];
+const DEVICE_CONNECTED: u64 = 0x01;
+const DEVICE_INPUT_ENABLED: u64 = 0x02;
 const GAMEPAD: u32 = 0x0004_0000;
 const GAMEPAD_STATE_BYTES: usize = 28;
 const MAX_LIVE_READINGS: usize = 128;
+const MAX_LIVE_DEVICES: usize = 128;
 const INVALID: u64 = 0x80070057;
 const POINTER: u64 = 0x80004003;
 const NOINTERFACE: u64 = 0x80004002;
@@ -82,11 +89,50 @@ const READING_NAMES: [&str; 25] = [
     "ReadingGetUiNavigationState",
 ];
 const READING_SIZE: usize = 8 + 8 * READING_NAMES.len();
+const DEVICE_NAMES: [&str; 22] = [
+    "DeviceQueryInterface",
+    "DeviceAddRef",
+    "DeviceRelease",
+    "DeviceGetDeviceInfo",
+    "DeviceGetDeviceStatus",
+    "DeviceGetBatteryState",
+    "DeviceCreateForceFeedbackEffect",
+    "DeviceIsForceFeedbackMotorPoweredOn",
+    "DeviceSetForceFeedbackMotorGain",
+    "DeviceSetHapticMotorState",
+    "DeviceSetRumbleState",
+    "DeviceSetInputSynchronizationState",
+    "DeviceSendInputSynchronizationHint",
+    "DevicePowerOff",
+    "DeviceCreateRawDeviceReport",
+    "DeviceGetRawDeviceFeature",
+    "DeviceSetRawDeviceFeature",
+    "DeviceSendRawDeviceOutput",
+    "DeviceSendRawDeviceOutputWithResponse",
+    "DeviceExecuteRawDeviceIoControl",
+    "DeviceAcquireExclusiveRawDeviceAccess",
+    "DeviceReleaseExclusiveRawDeviceAccess",
+];
+const DEVICE_SIZE: usize = 8 + 8 * DEVICE_NAMES.len();
+
+#[derive(Clone, Copy)]
+struct Vtables {
+    reading: [u64; READING_NAMES.len()],
+    device: [u64; DEVICE_NAMES.len()],
+}
+
+struct Device {
+    connection: XInputConnection,
+    refs: u32,
+    // A guest cannot use Release to consume the reading's internal reference.
+    guest_refs: u32,
+}
 
 struct Reading {
     refs: u32,
     timestamp: u64,
     gamepad: XInputControllerState,
+    device: u64,
 }
 
 #[derive(Default)]
@@ -97,6 +143,7 @@ struct InputState {
     callbacks: BTreeMap<u64, bool>,
     focus: u32,
     readings: BTreeMap<u64, Reading>,
+    devices: BTreeMap<u64, Device>,
 }
 fn fault(e: crate::memory::MemoryError) -> ExitReason {
     ExitReason::MemoryFault(e)
@@ -115,6 +162,10 @@ impl InputState {
                 .readings
                 .keys()
                 .any(|&address| overlaps(p, size, address, READING_SIZE))
+            || self
+                .devices
+                .keys()
+                .any(|&address| overlaps(p, size, address, DEVICE_SIZE))
         {
             return Err(LIMIT);
         }
@@ -124,6 +175,56 @@ impl InputState {
     fn clear_output(&self, m: &mut GuestMemory, p: u64) -> Result<(), ExitReason> {
         self.validate_output(m, p, 8)?;
         m.write_u64(p, 0).map_err(fault)
+    }
+
+    fn retain_reading_device(
+        &mut self,
+        m: &mut GuestMemory,
+        connection: XInputConnection,
+        entries: &[u64; DEVICE_NAMES.len()],
+    ) -> Result<Option<u64>, ExitReason> {
+        if let Some((&address, device)) = self
+            .devices
+            .iter_mut()
+            .find(|(_, device)| device.connection == connection)
+        {
+            device.refs = device.refs.checked_add(1).ok_or(LIMIT)?;
+            return Ok(Some(address));
+        }
+        if self.devices.len() >= MAX_LIVE_DEVICES {
+            return Ok(None);
+        }
+        let Some(address) = allocate_object(m, entries)? else {
+            return Ok(None);
+        };
+        self.devices.insert(
+            address,
+            Device {
+                connection,
+                refs: 1,
+                guest_refs: 0,
+            },
+        );
+        Ok(Some(address))
+    }
+
+    fn release_device(
+        &mut self,
+        m: &mut GuestMemory,
+        address: u64,
+        guest: bool,
+    ) -> Result<u64, ExitReason> {
+        let device = self.devices.get_mut(&address).ok_or(LIMIT)?;
+        if guest {
+            device.guest_refs = device.guest_refs.checked_sub(1).ok_or(LIMIT)?;
+        }
+        device.refs -= 1;
+        let refs = device.refs;
+        if refs == 0 {
+            self.devices.remove(&address);
+            m.release_heap_allocation(PROCESS_HEAP, address);
+        }
+        Ok(u64::from(refs))
     }
 }
 
@@ -137,6 +238,105 @@ fn live(s: &InputState, p: u64) -> Result<(), ExitReason> {
 fn reference(s: &mut InputState) -> Result<u64, ExitReason> {
     s.refs = s.refs.checked_add(1).ok_or(LIMIT)?;
     Ok(u64::from(s.refs))
+}
+
+fn allocate_object<const SLOTS: usize>(
+    m: &mut GuestMemory,
+    entries: &[u64; SLOTS],
+) -> Result<Option<u64>, ExitReason> {
+    let size = 8 + 8 * SLOTS;
+    let Ok(address) = m.map_heap_allocation(PROCESS_HEAP, size) else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(&(address + 8).to_le_bytes());
+    for entry in entries {
+        bytes.extend_from_slice(&entry.to_le_bytes());
+    }
+    if let Err(error) = m.write_bytes(address, &bytes) {
+        m.release_heap_allocation(PROCESS_HEAP, address);
+        return Err(fault(error));
+    }
+    Ok(Some(address))
+}
+
+fn return_device(
+    s: &mut InputState,
+    m: &mut GuestMemory,
+    address: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    s.validate_output(m, output, 8)?;
+    let device = s.devices.get_mut(&address).ok_or(LIMIT)?;
+    let refs = device.refs.checked_add(1).ok_or(LIMIT)?;
+    m.write_u64(output, address).map_err(fault)?;
+    device.refs = refs;
+    device.guest_refs += 1;
+    Ok(0)
+}
+
+fn register_devices(
+    registry: &mut ImportRegistry,
+    shared: &Arc<Mutex<InputState>>,
+    host: &Arc<ServicesState>,
+) -> [u64; DEVICE_NAMES.len()] {
+    for (slot, name) in DEVICE_NAMES.iter().enumerate() {
+        let shared = Arc::clone(shared);
+        let host = Arc::clone(host);
+        let status = match slot {
+            0..=2 | 4 => ServiceStatus::Implemented,
+            _ => ServiceStatus::Stub,
+        };
+        registry.register_with_status(PRIVATE, name, status, move |a, _, m| {
+            let mut s = shared.lock().expect("GameInput state");
+            let address = a.rcx;
+            let device = s.devices.get_mut(&address).ok_or(LIMIT)?;
+            if device.guest_refs == 0 {
+                return Err(LIMIT);
+            }
+            match slot {
+                0 => {
+                    let p = a.r8;
+                    if p == 0 {
+                        return Ok(POINTER);
+                    }
+                    s.validate_output(m, p, 8)?;
+                    if a.rdx == 0 {
+                        s.clear_output(m, p)?;
+                        return Ok(INVALID);
+                    }
+                    let mut iid = [0; 16];
+                    m.read_bytes(a.rdx, &mut iid).map_err(fault)?;
+                    if iid != DEVICE && iid != UNKNOWN {
+                        s.clear_output(m, p)?;
+                        return Ok(NOINTERFACE);
+                    }
+                    return_device(&mut s, m, address, p)
+                }
+                1 => {
+                    device.refs = device.refs.checked_add(1).ok_or(LIMIT)?;
+                    device.guest_refs += 1;
+                    Ok(u64::from(device.refs))
+                }
+                2 => s.release_device(m, address, true),
+                4 => Ok(
+                    if host.xinput_publication(Some(device.connection)).is_some() {
+                        DEVICE_CONNECTED | DEVICE_INPUT_ENABLED
+                    } else {
+                        0
+                    },
+                ),
+                _ => Err(LIMIT),
+            }
+        });
+    }
+    DEVICE_NAMES.map(|name| {
+        registry.dynamic_trampolines().expose(
+            registry
+                .service_index(PRIVATE, name)
+                .expect("GameInput device slot"),
+        )
+    })
 }
 
 fn gamepad_bytes(state: XInputControllerState) -> [u8; GAMEPAD_STATE_BYTES] {
@@ -174,7 +374,7 @@ fn register_readings(
         // Return a guest execution error for unsupported methods with no
         // HRESULT failure channel instead of reporting invented data.
         let status = match slot {
-            0..=3 | 5 | 22 => ServiceStatus::Implemented,
+            0..=3 | 5 | 6 | 22 => ServiceStatus::Implemented,
             _ => ServiceStatus::Stub,
         };
         registry.register_with_status(PRIVATE, name, status, move |a, _, m| {
@@ -216,13 +416,19 @@ fn register_readings(
                     reading.refs -= 1;
                     let refs = reading.refs;
                     if refs == 0 {
+                        let device = reading.device;
                         s.readings.remove(&address);
                         m.release_heap_allocation(PROCESS_HEAP, address);
+                        s.release_device(m, device, false)?;
                     }
                     Ok(u64::from(refs))
                 }
                 3 => Ok(u64::from(GAMEPAD)),
                 5 => Ok(s.readings[&address].timestamp),
+                6 => {
+                    let device = s.readings[&address].device;
+                    return_device(&mut s, m, device, a.rdx)
+                }
                 22 => {
                     if a.rdx == 0 {
                         return Ok(0);
@@ -253,49 +459,64 @@ fn current_reading(
     p: u64,
     filter: u32,
     device: u64,
-    entries: &[u64; READING_NAMES.len()],
+    entries: &Vtables,
 ) -> Result<u64, ExitReason> {
     if p == 0 {
         return Ok(POINTER);
     }
-    s.validate_output(m, p, 8)?;
-    m.write_u64(p, 0).map_err(fault)?;
-    if device != 0 {
+    s.clear_output(m, p)?;
+    let connection = if device == 0 {
+        None
+    } else {
+        let Some(device) = s
+            .devices
+            .get(&device)
+            .filter(|device| device.guest_refs != 0)
+        else {
+            return Ok(DISCONNECTED);
+        };
+        Some(device.connection)
+    };
+    let publication = host.xinput_publication(connection);
+    if connection.is_some() && publication.is_none() {
         return Ok(DISCONNECTED);
     }
     if filter == 0 {
         return Ok(INVALID);
     }
-    let Some((timestamp, gamepad)) = (filter & GAMEPAD != 0)
-        .then(|| host.latest_xinput_controller())
-        .flatten()
-    else {
+    let Some(publication) = publication.filter(|_| filter & GAMEPAD != 0) else {
         return Ok(READING_NOT_FOUND);
     };
     if s.readings.len() >= MAX_LIVE_READINGS {
         return Ok(OOM);
     }
-    let Ok(address) = m.map_heap_allocation(PROCESS_HEAP, READING_SIZE) else {
+    let Some(device) = s.retain_reading_device(m, publication.connection, &entries.device)? else {
         return Ok(OOM);
     };
-    let mut bytes = [0; READING_SIZE];
-    bytes[..8].copy_from_slice(&(address + 8).to_le_bytes());
-    for (field, entry) in bytes[8..].chunks_exact_mut(8).zip(entries) {
-        field.copy_from_slice(&entry.to_le_bytes());
-    }
-    if let Err(e) = m
-        .write_bytes(address, &bytes)
-        .and_then(|()| m.write_u64(p, address))
-    {
-        m.release_heap_allocation(PROCESS_HEAP, address);
-        return Err(fault(e));
-    }
+    let reading = allocate_object(m, &entries.reading).and_then(|address| {
+        let Some(address) = address else {
+            return Ok(None);
+        };
+        if let Err(error) = m.write_u64(p, address) {
+            m.release_heap_allocation(PROCESS_HEAP, address);
+            return Err(fault(error));
+        }
+        Ok(Some(address))
+    });
+    let address = match reading {
+        Ok(Some(address)) => address,
+        result => {
+            s.release_device(m, device, false)?;
+            return result.map(|_| OOM);
+        }
+    };
     s.readings.insert(
         address,
         Reading {
             refs: 1,
-            timestamp,
-            gamepad,
+            timestamp: publication.timestamp,
+            gamepad: publication.gamepad,
+            device,
         },
     );
     Ok(0)
@@ -303,7 +524,10 @@ fn current_reading(
 
 pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>) {
     let shared = Arc::new(Mutex::new(InputState::default()));
-    let reading_entries = register_readings(registry, &shared);
+    let vtables = Vtables {
+        reading: register_readings(registry, &shared),
+        device: register_devices(registry, &shared, host),
+    };
     for (slot, name) in NAMES.iter().enumerate() {
         let shared = Arc::clone(&shared);
         let host = Arc::clone(host);
@@ -342,7 +566,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     Ok(u64::from(s.refs))
                 }
                 3 => Ok(host.clock.performance_count() / 10),
-                4 => current_reading(&mut s, &host, m, a.r9, a.rdx as u32, a.r8, &reading_entries),
+                4 => current_reading(&mut s, &host, m, a.r9, a.rdx as u32, a.r8, &vtables),
                 5..=7 => {
                     let p = if slot == 5 || slot == 6 {
                         a.get(4, m).map_err(fault)?

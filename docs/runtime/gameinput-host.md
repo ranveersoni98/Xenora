@@ -17,8 +17,9 @@ most recently published snapshot among connected slots. A new connection or a
 change in gamepad state updates the slot's publication time. Repeating the
 same state or updating only battery or vibration metadata preserves its
 timestamp and order. Publications with the same timestamp are ordered by
-arrival at the slot publisher. Disconnect removes that slot from future
-polls. A non-null device filter returns `GAMEINPUT_E_DEVICE_DISCONNECTED`.
+arrival at the slot publisher. A connected device filter selects its own slot,
+regardless of which slot published last. A disconnected device filter returns
+`GAMEINPUT_E_DEVICE_DISCONNECTED` and clears the output pointer.
 
 Each successful poll owns an immutable `IGameInputReading` until its final
 `Release`, including across disconnect or release of the factory interface.
@@ -27,15 +28,24 @@ same clock as `GetCurrentTimestamp`, and the public v0 gamepad state.
 Polling an unchanged snapshot can return a distinct reading object. Buttons are
 remapped to the v0 enum, triggers are normalized to [0, 1], and each signed
 axis maps both endpoints to [-1, 1]. The Guide bit has no v0 gamepad-state
-counterpart. At most 128 readings can be live at once.
+counterpart. Each reading retains its device. `GetDevice` gives the caller a
+reference to the same `IGameInputDevice` for one uninterrupted host-published
+slot connection. The device supports `QueryInterface`, `AddRef`, `Release`, and
+`GetDeviceStatus`. It reports connected and input-enabled while that
+publication is live. After an explicit disconnect, retained references stay
+valid and report zero status. A later connection of the same slot gets a new
+identity. A physical replacement without a published disconnect is outside
+this identity model.
 
-Device objects, filtered device polling, history, sequence numbers, readings
-for other input kinds, and host-generated callbacks are unsupported in the
-guest service. The host model below remains separate from this polling path.
+Up to 128 readings and 128 devices can be live at once. Device information,
+history, sequence numbers, readings for other input kinds, and host-generated
+callbacks remain unsupported in the guest service. The host model below
+remains separate from this polling path.
 
 Public ABI references include Microsoft's [v0 header](https://github.com/microsoftconnect/GameInput/blob/4a3150cbe27d5fa7bad98dbacd79a40152e4b05e/include/v0/GameInput.h),
 [GetCurrentReading](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinput/methods/igameinput_getcurrentreading),
 [GetTimestamp](https://learn.microsoft.com/en-us/xbox/gdk/docs/reference/input/gameinput/interfaces/igameinputreading/methods/igameinputreading_gettimestamp),
+[GetDevice](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinputreading/methods/igameinputreading_getdevice),
 and [GameInputGamepadState](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/structs/gameinputgamepadstate).
 
 ## Devices and lifecycle

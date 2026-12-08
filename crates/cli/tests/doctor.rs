@@ -22,7 +22,12 @@ fn doctor_skips_unconfigured_inputs() {
     assert!(summary.contains(&format!("Build architecture: {}", std::env::consts::ARCH)));
     assert!(summary.contains("macOS release:"));
     assert!(summary.contains("Native Metal backend:"));
-    for label in ["PE headers", "Content directory", "Save directory"] {
+    for label in [
+        "PE headers",
+        "Content directory",
+        "Save directory",
+        "MicrosoftGame.config",
+    ] {
         assert!(summary.contains(&format!("{label}: skipped (unconfigured)")));
     }
 }
@@ -87,6 +92,8 @@ fn doctor_rejects_bad_syntax_without_echoing_arguments() {
         &["--save-dir"],
         &["--pe", "--content", "private-value"],
         &["--pe", "private-first", "--pe", "private-second"],
+        &["--microsoft-game-config", "private-config"],
+        &["--pe", "private-pe", "--microsoft-game-config"],
     ] {
         let output = doctor().args(args).output().expect("launch Xenora");
         assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -95,4 +102,159 @@ fn doctor_rejects_bad_syntax_without_echoing_arguments() {
         assert!(stderr.starts_with("usage: xenora doctor"));
         assert!(!stderr.contains("private-"));
     }
+}
+
+#[cfg(target_os = "macos")]
+fn manifest_test_directory(suffix: &str) -> std::path::PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "doctor-private-manifest-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&path).unwrap();
+    let authored =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pe/delay-imports.exe");
+    fs::copy(authored, path.join("private-selected PE.exe")).unwrap();
+    path
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_matches_an_explicit_manifest_to_the_selected_pe_without_disclosing_paths() {
+    let directory = manifest_test_directory("match");
+    let manifest = directory.join("private-config.xml");
+    let bytes = br#"<?xml version="1.0" encoding="utf-8"?>
+        <!-- The private file stays on the host. -->
+        <Game configVersion="1">
+          <Identity Publisher="private publisher" />
+          <ExecutableList>
+            <Executable Name = 'PRIVATE-SELECTED PE.EXE' TargetDeviceFamily = "Scarlett"/>
+          </ExecutableList>
+        </Game>"#;
+    fs::write(&manifest, bytes).unwrap();
+
+    let summary = report(
+        doctor()
+            .current_dir(&directory)
+            .args(["--pe", "private-selected PE.exe"])
+            .arg("--microsoft-game-config")
+            .arg(&manifest)
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(
+        summary.contains("selected executable declaration matched (declared target: Scarlett)")
+    );
+    assert!(!summary.contains("private-") && !summary.contains("private publisher"));
+    assert_eq!(fs::read(&manifest).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+
+    fs::write(
+        &manifest,
+        br#"<Game><ExecutableList><Executable Name="private-selected PE.exe"/></ExecutableList></Game>"#,
+    )
+    .unwrap();
+    let summary = report(
+        doctor()
+            .arg("--pe")
+            .arg(directory.join("private-selected PE.exe"))
+            .arg("--microsoft-game-config")
+            .arg(&manifest)
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(summary.contains("declared target: unspecified"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_rejects_bad_manifest_declarations_without_printing_input_values() {
+    let directory = manifest_test_directory("bad");
+    let manifest = directory.join("private-config.xml");
+    for invalid in [
+        &br#"<Game><ExecutableList><Executable Name="private-unselected.exe"/></ExecutableList></Game>"#[..],
+        &br#"<Game></Game><ExecutableList><Executable Name="private-selected PE.exe"/></ExecutableList>"#[..],
+        &br#"<Game><ExecutableList><Executable Name="private-selected PE.exe"/></Game>"#[..],
+        &br#"<Game><ExecutableList><Executable Name="private-selected PE.exe" TargetDeviceFamily="PC" TargetDeviceFamily="Scarlett"/></ExecutableList></Game>"#[..],
+        &br#"<Game><ExecutableList><Executable Name="./private-selected PE.exe"/></ExecutableList></Game>"#[..],
+    ] {
+        fs::write(&manifest, invalid).unwrap();
+        let summary = report(
+            doctor()
+                .arg("--pe")
+                .arg(directory.join("private-selected PE.exe"))
+                .arg("--microsoft-game-config")
+                .arg(&manifest)
+                .output()
+                .unwrap(),
+            1,
+        );
+        assert!(summary.contains("MicrosoftGame.config:"));
+        assert!(!summary.contains("declaration matched") && !summary.contains("private-"));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_refuses_oversized_and_nonregular_manifest_files() {
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let directory = manifest_test_directory("files");
+    let pe = directory.join("private-selected PE.exe");
+    let oversized = directory.join("private-large.xml");
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(256 * 1024 + 1)
+        .unwrap();
+    let regular = directory.join("private-target.xml");
+    fs::write(
+        &regular,
+        br#"<Game><ExecutableList><Executable Name="private-selected PE.exe"/></ExecutableList></Game>"#,
+    )
+    .unwrap();
+    let linked = directory.join("private-link.xml");
+    symlink(&regular, &linked).unwrap();
+    let pipe = directory.join("private-pipe");
+    assert!(
+        Command::new("/usr/bin/mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for (path, reason) in [
+        (&oversized, "manifest exceeds the 256 KiB limit"),
+        (&linked, "expected a readable regular manifest file"),
+        (&directory, "expected a readable regular manifest file"),
+        (&pipe, "expected a readable regular manifest file"),
+    ] {
+        let mut child = doctor()
+            .arg("--pe")
+            .arg(&pe)
+            .arg("--microsoft-game-config")
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("manifest preflight did not return");
+            }
+            std::thread::yield_now();
+        }
+        let summary = report(child.wait_with_output().unwrap(), 1);
+        assert!(summary.contains(reason), "{summary}");
+        assert!(!summary.contains("private-"));
+    }
+    fs::remove_dir_all(directory).unwrap();
 }

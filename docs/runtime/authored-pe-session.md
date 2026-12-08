@@ -88,8 +88,11 @@ coverage. These fixture interfaces do not grant access to services that need
 authentication or entitlements.
 
 The same command can read lines from a terminal. Each line contains one
-unsigned 32-bit decimal input followed by a newline. Closing stdin sends
-Stop. The launcher writes `ready` after startup, a numbered `frame` line
+unsigned 32-bit decimal input followed by a newline. Type `stop` on its own
+line or close stdin to request graceful shutdown. This works even if the
+host keeps its end of stdin open after writing `stop`. Replay files contain
+decimal inputs and stop at end of file. The launcher writes `ready` after
+startup, a numbered `frame` line
 with the dimensions and SHA-256 of each accepted RGBA8 image, and
 `done frames=<count>` after clean exit. Add `--pixels` to include lowercase
 hexadecimal RGBA bytes on each frame line. A previously delivered frame can
@@ -144,6 +147,15 @@ printf '10\n21\n10\n' | xenora-pe-session --experimental --pe authored-session.e
     --stdin-file settings.bin -- "two words" "" --guest-option
 ```
 
+Use `--startup-file <guest-path> <host-path>` to copy a selected local regular
+file into the worker's synthetic `C:` drive before package attach or the
+executable's entry point. The option can be repeated for up to 256 files
+and 16 MiB combined. A symbolic link may resolve to a regular source file.
+Guest names use the drive's normal case-insensitive rules and require
+existing parent directories. The entire batch is rejected if a name
+collides or any source fails admission. The receiving guest can modify its
+copy. Host paths and host file metadata stay outside the guest.
+
 Use `--export-guest-file <guest-path> <host-path>` to save a single file of
 up to 16 MiB from the synthetic drive when the session finishes. The host
 destination must be new, in an existing directory.
@@ -157,7 +169,8 @@ The supervisor publishes the file after the worker completes the guest
 shutdown and exits successfully. The reported `done` follows publication.
 A guest or worker failure, a missing guest file or an occupied destination
 prevents publication. Once a file is published, it remains available if the
-output stream closes before receiving `done`.
+output stream closes before receiving `done`. Pass that export to a later
+worker with `--startup-file` when an authored guest needs to resume from it.
 
 ## Xenora.app
 

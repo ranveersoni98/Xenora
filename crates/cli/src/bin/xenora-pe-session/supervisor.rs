@@ -68,6 +68,7 @@ impl WorkerProcess {
         if let Some(path) = &options.standard_input {
             command.arg("--stdin-file").arg(path);
         }
+        options.startup_files.forward(&mut command);
         let export = if let Some(GuestExport::Host {
             guest_path,
             destination,

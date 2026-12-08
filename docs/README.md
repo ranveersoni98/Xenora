@@ -13,6 +13,8 @@ retired prototype's fixture and coverage record is in
 
 ## Architecture and technical design
 
+- [Overdrive performance report](performance/overdrive.md), [Apple Silicon guidance](performance/apple-guidance-matrix.md), [ownership and memory accounting](performance/memory-ownership.md), and [external comparison](performance/external-comparison.md) — Authored CPU and Metal baselines, measurements, dependencies, and reproduction commands.
+
 - [Interface contracts](interfaces.md) — Translated shader stages, guest services, native command submission, and synthetic textures.
 - [Fixture memory model](adr/0003-demo-memory-model.md), [shared MUBUF output memory](adr/0005-mubuf-shared-output-memory.md), [bounded FLAT/GLOBAL memory](adr/0006-flat-virtual-address-space.md) and [CPU boundary](adr/0004-cpu-boundary.md) — Buffer bindings, bounded multi-word access, atomics, guest address translation, and dependency direction.
 

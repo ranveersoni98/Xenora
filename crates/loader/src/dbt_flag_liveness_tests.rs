@@ -43,7 +43,7 @@ fn live_masks(code: &[u8]) -> Vec<u8> {
         .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, code)
         .unwrap();
     let block = decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS).unwrap();
-    flags_live_after(&block.insns)
+    flags_live_after(&block.insns)[..block.insns.len()].to_vec()
 }
 
 #[test]

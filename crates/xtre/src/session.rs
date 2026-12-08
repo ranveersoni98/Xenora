@@ -8,9 +8,9 @@ use xenora::startup_environment::install_startup_environment;
 use xenora_loader::imports::ImportRegistry;
 use xenora_loader::module_graph::PackageModule;
 use xenora_loader::module_layout::ModuleLayoutArena;
-use xenora_loader::package::ImportDisposition;
 use xenora_loader::package::{
-    PackageEntryEvent, PackageStartupError, PackageStartupLayout,
+    ImportDisposition, InitializationOutcome, InitializationPhase, PackageEntryEvent,
+    PackageStartupError, PackageStartupLayout, StartupDiagnostics,
     run_package_startup_with_entry_observer,
 };
 use xenora_loader::pe::DEFAULT_MAPPED_IMAGE_BUDGET;
@@ -237,6 +237,8 @@ impl RuntimeSession {
         hook.register(&mut registry);
 
         let quantum = config.scheduler_quantum.unwrap_or(64);
+        let mut entry_state = None;
+        let mut detach_failure = None;
         let (bound_imports, tls_callbacks, execution) = if config.modules.is_empty() {
             let result = run_synthetic_startup_scheduled_with_budget(
                 &config.image,
@@ -307,10 +309,43 @@ impl RuntimeSession {
                             milestones.push(Milestone::PackageInitialized { records: 0 });
                         }
                     }
-                    PackageEntryEvent::Leaving => hook.entering(None),
+                    PackageEntryEvent::Leaving => {
+                        entry_state = Some((state.exit_status(), hook.failure()));
+                        hook.entering(None);
+                    }
                 },
-            )
-            .map_err(package_failure)?;
+            );
+            let result = match result {
+                Ok(result) => result,
+                Err(PackageStartupError::Initialization {
+                    detail,
+                    diagnostics,
+                }) if diagnostics
+                    .initialization
+                    .last()
+                    .is_some_and(|record| record.phase == InitializationPhase::ProcessEntry) =>
+                {
+                    // Cleanup setup failed after the loader recorded the entry outcome.
+                    let entry = diagnostics
+                        .initialization
+                        .last()
+                        .expect("recorded process entry");
+                    let exit_reason = match entry.outcome {
+                        InitializationOutcome::ProcessExit(status) => {
+                            ExitReason::ProcessExit(status)
+                        }
+                        InitializationOutcome::Fault(reason) => reason,
+                        _ => ExitReason::Halt,
+                    };
+                    let (status, protocol_failure) =
+                        entry_state.unwrap_or_else(|| (state.exit_status(), hook.failure()));
+                    check_execution(&config, exit_reason, status, protocol_failure)?;
+                    return Err(package_detach_fault(&diagnostics).unwrap_or_else(|| {
+                        FirstFailure::new(FailurePhase::Shutdown, "module-detach", detail)
+                    }));
+                }
+                Err(error) => return Err(package_failure(error)),
+            };
 
             // The IAT report counts package-export slots. Host-service
             // bindings share the same IAT but are recorded only in the
@@ -338,24 +373,10 @@ impl RuntimeSession {
             }) {
                 *milestone = result.diagnostics.initialization.len();
             }
-            let shutdown = result.diagnostics.shutdown.len();
-            if let Some(fault) = result.diagnostics.shutdown.iter().find(|record| {
-                matches!(
-                    record.outcome,
-                    xenora_loader::InitializationOutcome::Fault(_)
-                        | xenora_loader::InitializationOutcome::ReturnedZero
-                )
-            }) {
-                return Err(FirstFailure::new(
-                    FailurePhase::Shutdown,
-                    "module-detach",
-                    format!(
-                        "{} {:?} did not complete shutdown cleanly",
-                        fault.file_name, fault.phase
-                    ),
-                ));
-            }
-            milestones.push(Milestone::PackageShutdown { records: shutdown });
+            milestones.push(Milestone::PackageShutdown {
+                records: result.diagnostics.shutdown.len(),
+            });
+            detach_failure = package_detach_fault(&result.diagnostics);
             (
                 result.imports.written_slot_count() + service_imports,
                 tls_callbacks,
@@ -363,10 +384,21 @@ impl RuntimeSession {
             )
         };
 
+        let (exit_status, protocol_failure) =
+            entry_state.unwrap_or_else(|| (state.exit_status(), hook.failure()));
+        check_execution(
+            &config,
+            execution.exit_reason,
+            exit_status,
+            protocol_failure,
+        )?;
+        if let Some(failure) = detach_failure {
+            return Err(failure);
+        }
         if let Some(error) = hook.failure() {
             return Err(FirstFailure::new(
-                FailurePhase::Execution,
-                "persistent-session-abi",
+                FailurePhase::Shutdown,
+                "persistent-session",
                 error,
             ));
         }
@@ -376,28 +408,6 @@ impl RuntimeSession {
             instructions: execution.instructions_executed,
         });
 
-        let expected = ExitReason::ProcessExit(config.expected_exit_code);
-        if execution.exit_reason != expected {
-            return Err(FirstFailure::new(
-                FailurePhase::Execution,
-                "unexpected-exit",
-                format!(
-                    "expected ProcessExit({}), observed {}",
-                    config.expected_exit_code, execution.exit_reason
-                ),
-            ));
-        }
-        if state.exit_status() != Some(config.expected_exit_code) {
-            return Err(FirstFailure::new(
-                FailurePhase::Execution,
-                "exit-status-mismatch",
-                format!(
-                    "the guest service state reports {:?}, expected {}",
-                    state.exit_status(),
-                    config.expected_exit_code
-                ),
-            ));
-        }
         hook.verify(&state).map_err(|error| {
             FirstFailure::new(FailurePhase::Shutdown, "persistent-session", error)
         })?;
@@ -422,7 +432,7 @@ impl RuntimeSession {
             tls_callbacks,
             instructions_executed: execution.instructions_executed,
             exit_reason: execution.exit_reason,
-            exit_status: state.exit_status(),
+            exit_status,
             open_handles,
             standard_output: state.standard_output(),
             standard_error: state.standard_error(),
@@ -462,6 +472,60 @@ fn record_loader_event(milestones: &mut Vec<Milestone>, event: StartupEvent) {
             milestones.push(Milestone::Entering { step_limit });
         }
     }
+}
+
+fn check_execution(
+    config: &ApplicationConfig,
+    exit_reason: ExitReason,
+    status: Option<u32>,
+    protocol_failure: Option<String>,
+) -> Result<(), FirstFailure> {
+    if let Some(error) = protocol_failure {
+        return Err(FirstFailure::new(
+            FailurePhase::Execution,
+            "persistent-session-abi",
+            error,
+        ));
+    }
+    if exit_reason != ExitReason::ProcessExit(config.expected_exit_code) {
+        return Err(FirstFailure::new(
+            FailurePhase::Execution,
+            "unexpected-exit",
+            format!(
+                "expected ProcessExit({}), observed {exit_reason}",
+                config.expected_exit_code,
+            ),
+        ));
+    }
+    if status != Some(config.expected_exit_code) {
+        return Err(FirstFailure::new(
+            FailurePhase::Execution,
+            "exit-status-mismatch",
+            format!(
+                "the guest service state reports {status:?}, expected {}",
+                config.expected_exit_code,
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn package_detach_fault(diagnostics: &StartupDiagnostics) -> Option<FirstFailure> {
+    diagnostics
+        .shutdown
+        .iter()
+        .find_map(|record| match (record.phase, record.outcome) {
+            (InitializationPhase::DllDetach, InitializationOutcome::Returned(_))
+            | (InitializationPhase::TlsDetach { .. }, InitializationOutcome::Completed) => None,
+            _ => Some(FirstFailure::new(
+                FailurePhase::Shutdown,
+                "module-detach",
+                format!(
+                    "{} {:?} stopped with {:?}",
+                    record.file_name, record.phase, record.outcome,
+                ),
+            )),
+        })
 }
 
 fn package_failure(error: PackageStartupError) -> FirstFailure {

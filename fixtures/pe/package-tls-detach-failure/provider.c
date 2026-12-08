@@ -4,6 +4,8 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef void (*TlsCallback)(void *, u32, void *);
 
+__declspec(dllimport) __declspec(noreturn) void ExitProcess(u32);
+
 static volatile u32 attached;
 static volatile u32 detached;
 
@@ -23,8 +25,10 @@ static void second(void *module, u32 reason, void *reserved) {
         attached = attached * 10 + 2;
     else if (reason == 0) {
         detached = detached * 10 + 2;
-#if FAIL_DETACH
+#if DETACH_MODE == 1
         detached = *(volatile const u32 *)0x1000;
+#elif DETACH_MODE == 2
+        ExitProcess(61);
 #endif
     }
 }

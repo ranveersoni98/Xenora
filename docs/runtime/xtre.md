@@ -122,7 +122,17 @@ A successful report records these milestones in observed order:
 storage scope, the graphics backend name, a numeric exit status, open-handle
 count, captured standard streams and a comma-separated milestone list. Its
 human-facing `ExitReason` display text is reported separately in the `exited`
-milestone; callers must not parse that display text as a stable ABI.
+milestone. Use the machine-readable codes for automation.
+
+Call `launch_with_diagnostics` on an ordinary or persistent XTRE session to
+receive its usual report and a `LaunchDiagnostics` value. The opt-in record
+keeps entry scheduler steps separate from dynamic binary translation (DBT)
+counters. The DBT counters describe the main engine's startup and entry work,
+including block compilation, cache activity, emitted bytes, dispatches,
+executed instructions, interpreter fallbacks, and service calls. Package
+detach runs on a separate engine outside the reported window.
+`LaunchDiagnostics::summary_json` returns the counters and names that scope.
+The existing startup and compatibility reports use their original schemas.
 
 ## First failures
 

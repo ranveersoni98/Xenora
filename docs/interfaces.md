@@ -3831,6 +3831,14 @@ all loader bindings, including host services. The package path adds host-service
 dispositions to the loader's package-export slot count because those bindings
 occupy the same import address table but are reported in a different list.
 
+`RuntimeSession::launch_with_diagnostics` and
+`PersistentSession::launch_with_diagnostics` return the existing report
+alongside a `LaunchDiagnostics` value. `entry_guest_steps` matches the
+report's `instructions_executed` field. `dbt` contains the loader's dynamic
+binary translation counters for the main engine during startup and entry.
+Package detach uses a separate engine. `LaunchDiagnostics::summary_json`
+provides the same values and a `dbt_scope` string for machine readers.
+
 `summary_json` is a compact machine-readable summary. Its `exit_reason` uses a
 fixed vocabulary such as `process-exit`; the loader's human-facing `ExitReason`
 display text remains available in the `exited` milestone but is not a stable

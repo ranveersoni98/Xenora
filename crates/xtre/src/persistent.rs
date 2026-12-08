@@ -21,7 +21,7 @@ use xenora_loader::graphics::{FramePresentation, GraphicsBackendId};
 use xenora_loader::services::{MockClock, ServicesState};
 
 use crate::config::{ApplicationConfig, GraphicsBackend, StartupInputs};
-use crate::diagnostics::{FailurePhase, FirstFailure, StartupReport};
+use crate::diagnostics::{FailurePhase, FirstFailure, LaunchDiagnostics, StartupReport};
 use crate::session::{LaunchHook, RuntimeSession};
 
 /// A bounded input plan for a persistent session.
@@ -296,6 +296,14 @@ impl PersistentSession {
     /// Run the guest until it consumes the stop request, then check that it
     /// finished the protocol with no open runtime handles.
     pub fn launch(self) -> Result<PersistentReport, FirstFailure> {
+        let (report, _) = self.launch_with_diagnostics()?;
+        Ok(report)
+    }
+
+    /// Run the same persistent session and return its existing CPU counters.
+    pub fn launch_with_diagnostics(
+        self,
+    ) -> Result<(PersistentReport, LaunchDiagnostics), FirstFailure> {
         let Self {
             inner,
             protocol,
@@ -312,10 +320,8 @@ impl PersistentSession {
                 )
             })?
             .clone();
-        Ok(PersistentReport {
-            startup: outcome.into_report(),
-            frames,
-        })
+        let (startup, diagnostics) = outcome.into_report();
+        Ok((PersistentReport { startup, frames }, diagnostics))
     }
 }
 

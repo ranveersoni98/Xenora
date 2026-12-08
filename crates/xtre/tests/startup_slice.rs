@@ -162,6 +162,29 @@ fn multi_module_startup_uses_the_existing_package_lifecycle() {
 }
 
 #[test]
+fn launch_diagnostics_report_existing_counters_for_single_and_packaged_pe() {
+    for config in [startup_config(0), package_config(CHAIN)] {
+        let legacy = run(config.clone()).expect("launch through the existing API");
+        let (report, diagnostics) = RuntimeSession::new(config)
+            .expect("prepare the diagnostic launch")
+            .launch_with_diagnostics()
+            .expect("launch with diagnostics");
+
+        assert_eq!(report.summary_json(), legacy.summary_json());
+        assert_eq!(
+            report.compatibility_report_json(),
+            legacy.compatibility_report_json()
+        );
+        assert_eq!(diagnostics.entry_guest_steps, report.instructions_executed);
+        assert!(diagnostics.entry_guest_steps > 0);
+        assert!(diagnostics.dbt.instructions_executed > 0);
+        assert!(diagnostics.dbt.native_bytes_emitted > 0);
+        assert!(diagnostics.dbt.dbt_dispatches > 0);
+        assert!(diagnostics.dbt.service_calls > 0);
+    }
+}
+
+#[test]
 fn package_reports_entry_failure_before_detach_failure() {
     let output = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("xtre-package-detach-{}", std::process::id()));

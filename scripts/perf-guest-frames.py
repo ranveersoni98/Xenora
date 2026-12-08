@@ -17,6 +17,10 @@ import time
 
 
 INPUTS = (10, 21, 10)
+FRAME_WIDTH = 4
+FRAME_HEIGHT = 3
+FRAME_RGBA_BYTES = FRAME_WIDTH * FRAME_HEIGHT * 4
+FRAME_WIRE_HEADER_BYTES = 1 + 2 * 4
 PROFILE_NAMES = {"auto": "Auto", "8gib": "GiB8", "16gib": "GiB16", "24gib": "GiB24"}
 PHASES = {
     "worker_input_to_guest_frame_ns": "input_to_present_ns",
@@ -218,7 +222,7 @@ def benchmark(options):
         "format_version": 1,
         "fixture": fixture.name,
         "fixture_sha256": pe_digest,
-        "resolution": [4, 3],
+        "resolution": [FRAME_WIDTH, FRAME_HEIGHT],
         "graphics_backend": "metal",
         "memory_profile_policy_requested": options.memory_profile,
         "jit_cache_mib_requested": options.jit_cache_mib,
@@ -241,7 +245,7 @@ def benchmark(options):
         },
         "session_binary": host_binary,
         "cache_protocol": "Fresh supervisor and worker per run. First frame and later frames are summarized separately. OS and driver caches persist across runs.",
-        "latency_scope": "Frame timing starts at worker input receipt and stops at the guest frame callback, before the worker copies pixels for the pipe. It includes Metal render and readback. There is no display scanout.",
+        "latency_scope": "Frame timing starts at worker input receipt and stops at the guest frame callback, before the worker writes pixels to the pipe. It includes Metal render and readback. There is no display scanout.",
         "percentiles": "p50 is the median. p95 and p99 use nearest rank. Missing GPU timestamps are excluded.",
         "validation_protocol": "One separate process with Metal API and shader validation enabled, then timed processes with both disabled. Every process checks exact pixel output.",
     }
@@ -291,6 +295,15 @@ def benchmark(options):
         ):
             if not readings.get(key, {}).get("available_samples"):
                 raise ValueError(f"native validation worker did not observe {key}")
+        # Authored session holds two 3x4 f32 vertex sets and one RGBA target.
+        expected_graphics_bytes = 2 * 3 * 4 * 4 + FRAME_RGBA_BYTES
+        graphics = readings.get("graphics_live_resource_vec_payload_bytes", {})
+        if (
+            not graphics.get("available_samples")
+            or graphics["sampled_peak"] != expected_graphics_bytes
+            or graphics["latest_observation"] != 0
+        ):
+            raise ValueError("worker did not observe the expected graphics payload and release")
         write_json(output / "memory-ledger.json", ledgers[0])
     metadata["memory_ledger_in_validation_only"] = options.memory_ledger
     write_json(output / "manifest.json", metadata)
@@ -317,6 +330,12 @@ def benchmark(options):
         "verified_processes": len(runs) + 1,
         "verified_frames": (len(runs) + 1) * len(inputs),
         "timed_frames": len(groups["all"]),
+        "frame_payload_accounting": {
+            "scope": "Logical bytes derived from verified dimensions and one offscreen Metal draw per timed frame. The counts exclude physical traffic and non-frame pipe messages.",
+            "native_texture_readback_bytes": len(groups["all"]) * FRAME_RGBA_BYTES,
+            "worker_pipe_rgba_bytes": len(groups["all"]) * FRAME_RGBA_BYTES,
+            "worker_pipe_frame_header_bytes": len(groups["all"]) * FRAME_WIRE_HEADER_BYTES,
+        },
         "process_wall_ns": summarize(run["process_wall_ns"] for run in runs),
         "frame_timings": {
             group: {

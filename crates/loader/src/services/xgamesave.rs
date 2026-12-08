@@ -117,6 +117,8 @@ fn save_error(error: SaveError) -> u64 {
         SaveError::CorruptContainer(_)
         | SaveError::Io(_)
         | SaveError::PublicationNotSynced(_)
+        | SaveError::HistoryNotFinalized(_)
+        | SaveError::DeletionCleanupIncomplete(_)
         | SaveError::PoisonedLock => E_UNEXPECTED,
     }
 }

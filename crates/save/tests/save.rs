@@ -958,3 +958,366 @@ fn reads_leave_lock_absent_and_writers_reject_unsafe_lock_leaves() {
     provider.delete_container("copy").unwrap();
     assert!(lock.exists());
 }
+
+#[cfg(unix)]
+fn replace_save_blob(provider: &SaveProvider, name: &str, bytes: &[u8]) {
+    let container = provider.create_container(name).unwrap();
+    let mut update = container.create_update().unwrap();
+    update.write_blob("keep", bytes).unwrap();
+    update.submit().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn previous_export_keeps_original_v1_bytes_and_rotates_inside_the_same_quota() {
+    let root = TempRoot::new();
+    write_v1_snapshot(&root);
+    let provider = SaveProvider::open_existing(&root.0, 5).unwrap();
+    let archive_root = TempRoot::new();
+    let archive = archive_root.0.join("prior.xnsv");
+    assert_eq!(
+        provider
+            .backup_previous_container("slot", &archive)
+            .unwrap_err(),
+        SaveError::Io(std::io::ErrorKind::NotFound)
+    );
+    assert!(!root.0.join(".xenora-save.lock").exists());
+    assert!(!archive.exists());
+
+    let active = snapshot_file(&root);
+    let original_v1 = std::fs::read(&active).unwrap();
+    replace_save_blob(&provider, "slot", b"four");
+    let first_update = std::fs::read(&active).unwrap();
+    provider
+        .backup_previous_container("slot", &archive)
+        .unwrap();
+    assert_eq!(std::fs::read(&archive).unwrap(), original_v1);
+    assert_eq!(provider.quota().unwrap().used, 4);
+    assert_eq!(provider.enumerate_containers().unwrap().len(), 1);
+    assert_eq!(
+        provider
+            .backup_previous_container("slot", &archive)
+            .unwrap_err(),
+        SaveError::Io(std::io::ErrorKind::AlreadyExists)
+    );
+
+    replace_save_blob(&provider, "slot", b"new");
+    let current = std::fs::read(&active).unwrap();
+    let latest_archive = archive_root.0.join("latest-prior.xnsv");
+    let container = provider.create_container("slot").unwrap();
+    let mut over_quota = container.create_update().unwrap();
+    over_quota.write_blob("extra", b"over").unwrap();
+    assert_eq!(over_quota.submit().unwrap_err(), SaveError::QuotaExceeded);
+    provider
+        .backup_previous_container("slot", &latest_archive)
+        .unwrap();
+    assert_eq!(std::fs::read(latest_archive).unwrap(), first_update);
+    assert_eq!(std::fs::read(&active).unwrap(), current);
+    assert_eq!(provider.quota().unwrap().used, 3);
+
+    let directory = active.parent().unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["container.xnsv", "previous.xnsv"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn previous_export_distinguishes_interruptions_before_and_after_active_publication() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    replace_save_blob(&provider, "slot", b"one");
+    let active = snapshot_file(&root);
+    replace_save_blob(&provider, "slot", b"two");
+    let generation_two = std::fs::read(&active).unwrap();
+    replace_save_blob(&provider, "slot", b"three");
+    let generation_three = std::fs::read(&active).unwrap();
+
+    let directory = active.parent().unwrap();
+    let previous = directory.join("previous.xnsv");
+    let pending = directory.join("previous-pending.xnsv");
+    // Match the on-disk files after publishing pending-old but before changing
+    // the active snapshot. The former rollback must still be readable.
+    std::fs::write(&previous, &generation_two).unwrap();
+    std::fs::write(&pending, &generation_three).unwrap();
+    let exports = TempRoot::new();
+    let before = exports.0.join("before.xnsv");
+    provider.backup_previous_container("slot", &before).unwrap();
+    assert_eq!(std::fs::read(before).unwrap(), generation_two);
+
+    // Keep sidecars unchanged and install a valid distinct active snapshot,
+    // as if termination happened immediately after publishing the active file.
+    let other_root = TempRoot::new();
+    replace_save_blob(
+        &SaveProvider::open_with_default_quota(&other_root.0).unwrap(),
+        "slot",
+        b"four",
+    );
+    let replacement = std::fs::read(snapshot_file(&other_root)).unwrap();
+    std::fs::write(&active, &replacement).unwrap();
+    let after = exports.0.join("after.xnsv");
+    provider.backup_previous_container("slot", &after).unwrap();
+    assert_eq!(std::fs::read(after).unwrap(), generation_three);
+
+    replace_save_blob(&provider, "slot", b"five");
+    assert_eq!(std::fs::read(&previous).unwrap(), replacement);
+    assert!(!pending.exists());
+    let subsequent = exports.0.join("subsequent.xnsv");
+    provider
+        .backup_previous_container("slot", &subsequent)
+        .unwrap();
+    assert_eq!(std::fs::read(subsequent).unwrap(), replacement);
+
+    // Refuse to replace an unexpected directory at the pending path. The
+    // failed prepublication write keeps the active and logical prior intact.
+    std::fs::create_dir(&pending).unwrap();
+    let unchanged = std::fs::read(&active).unwrap();
+    let container = provider.create_container("slot").unwrap();
+    let mut update = container.create_update().unwrap();
+    update.write_blob("keep", b"unpublished").unwrap();
+    assert_eq!(
+        update.submit().unwrap_err(),
+        SaveError::CorruptContainer("slot".to_owned())
+    );
+    assert_eq!(std::fs::read(&active).unwrap(), unchanged);
+    let after_failure = exports.0.join("after-failure.xnsv");
+    assert_eq!(
+        provider
+            .backup_previous_container("slot", &after_failure)
+            .unwrap_err(),
+        SaveError::CorruptContainer("slot".to_owned())
+    );
+    assert!(!after_failure.exists());
+    std::fs::remove_dir(&pending).unwrap();
+    provider
+        .backup_previous_container("slot", &after_failure)
+        .unwrap();
+    assert_eq!(std::fs::read(after_failure).unwrap(), replacement);
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_active_save_requires_explicit_prior_export_and_create_only_recovery() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    replace_save_blob(&provider, "slot", b"recover this");
+    let active = snapshot_file(&root);
+    let original = std::fs::read(&active).unwrap();
+    replace_save_blob(&provider, "slot", b"later");
+    let mut corrupt = std::fs::read(&active).unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    std::fs::write(&active, &corrupt).unwrap();
+    let container = provider.create_container("slot").unwrap();
+    assert_eq!(
+        container.read_blob("keep").unwrap_err(),
+        SaveError::CorruptContainer("slot".to_owned())
+    );
+    assert_eq!(
+        container.create_update().unwrap().submit().unwrap_err(),
+        SaveError::CorruptContainer("slot".to_owned())
+    );
+
+    let exports = TempRoot::new();
+    let archive = exports.0.join("recover.xnsv");
+    provider
+        .backup_previous_container("slot", &archive)
+        .unwrap();
+    assert_eq!(std::fs::read(&archive).unwrap(), original);
+    assert_eq!(std::fs::read(active).unwrap(), corrupt);
+    let recovered_root = TempRoot::new();
+    let recovered = SaveProvider::open_with_default_quota(&recovered_root.0).unwrap();
+    recovered.restore_container("copy", &archive).unwrap();
+    assert_eq!(
+        recovered
+            .create_container("copy")
+            .unwrap()
+            .read_blob("keep")
+            .unwrap(),
+        b"recover this"
+    );
+    assert_eq!(
+        std::fs::read(snapshot_file(&recovered_root)).unwrap(),
+        original
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_pending_history_fails_closed_and_recreated_names_start_without_history() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let name = "a".repeat(60);
+    let nested = format!("{name}b");
+    replace_save_blob(&provider, &name, b"one");
+    let active = snapshot_file(&root);
+    let oldest = std::fs::read(&active).unwrap();
+    replace_save_blob(&provider, &name, b"two");
+    replace_save_blob(&provider, &name, b"three");
+    replace_save_blob(&provider, &nested, b"nested");
+    let directory = active.parent().unwrap();
+    let previous = directory.join("previous.xnsv");
+    let pending = directory.join("previous-pending.xnsv");
+    let exports = TempRoot::new();
+    let archive = exports.0.join("prior.xnsv");
+    provider.backup_previous_container(&name, &archive).unwrap();
+    let finalized = std::fs::read(&archive).unwrap();
+    let corrupt = b"corrupt pending";
+    std::fs::write(&pending, corrupt).unwrap();
+
+    let failed_export = exports.0.join("failed.xnsv");
+    let active_bytes = std::fs::read(&active).unwrap();
+    assert_eq!(
+        provider
+            .backup_previous_container(&name, &failed_export)
+            .unwrap_err(),
+        SaveError::CorruptContainer(name.clone())
+    );
+    assert!(!failed_export.exists());
+    let container = provider.create_container(&name).unwrap();
+    assert_eq!(container.read_blob("keep").unwrap(), b"three");
+    let mut update = container.create_update().unwrap();
+    update.write_blob("keep", b"unpublished").unwrap();
+    assert_eq!(
+        update.submit().unwrap_err(),
+        SaveError::CorruptContainer(name.clone())
+    );
+    assert_eq!(std::fs::read(&active).unwrap(), active_bytes);
+    assert_eq!(std::fs::read(&previous).unwrap(), finalized);
+    assert_eq!(std::fs::read(&pending).unwrap(), corrupt);
+    drop(container);
+
+    provider.delete_container(&name).unwrap();
+    assert!(!previous.exists());
+    assert!(!pending.exists());
+    assert_eq!(
+        provider
+            .create_container(&nested)
+            .unwrap()
+            .read_blob("keep")
+            .unwrap(),
+        b"nested"
+    );
+    // An orphaned history file cannot attach itself to the next lineage.
+    std::fs::write(&previous, &oldest).unwrap();
+    std::fs::write(&pending, &oldest).unwrap();
+    let no_history = exports.0.join("no-history.xnsv");
+    assert_eq!(
+        provider
+            .backup_previous_container(&name, &no_history)
+            .unwrap_err(),
+        SaveError::ContainerNotFound
+    );
+    replace_save_blob(&provider, &name, b"new lineage");
+    assert_eq!(
+        provider
+            .backup_previous_container(&name, &no_history)
+            .unwrap_err(),
+        SaveError::Io(std::io::ErrorKind::NotFound)
+    );
+    assert!(!previous.exists());
+    assert!(!pending.exists());
+    assert!(!no_history.exists());
+
+    provider.delete_container(&name).unwrap();
+    std::fs::write(&previous, &oldest).unwrap();
+    provider.restore_container(&name, &archive).unwrap();
+    assert!(!previous.exists());
+    assert_eq!(
+        provider
+            .backup_previous_container(&name, &no_history)
+            .unwrap_err(),
+        SaveError::Io(std::io::ErrorKind::NotFound)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_active_with_pending_history_cannot_export_an_ambiguous_generation() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    replace_save_blob(&provider, "slot", b"finalized prior");
+    let active = snapshot_file(&root);
+    let finalized = std::fs::read(&active).unwrap();
+    replace_save_blob(&provider, "slot", b"still current");
+    let mut current = std::fs::read(&active).unwrap();
+    let pending = active.with_file_name("previous-pending.xnsv");
+    let previous = active.with_file_name("previous.xnsv");
+    // Interruption before publishing a replacement: the pending old bytes
+    // are still the active generation and do not belong in a prior export.
+    std::fs::write(&pending, &current).unwrap();
+    let pending_bytes = current.clone();
+    *current.last_mut().unwrap() ^= 1;
+    std::fs::write(&active, &current).unwrap();
+
+    let exports = TempRoot::new();
+    let archive = exports.0.join("ambiguous.xnsv");
+    assert_eq!(
+        provider
+            .backup_previous_container("slot", &archive)
+            .unwrap_err(),
+        SaveError::CorruptContainer("slot".to_owned())
+    );
+    assert!(!archive.exists());
+    assert_eq!(std::fs::read(active).unwrap(), current);
+    assert_eq!(std::fs::read(pending).unwrap(), pending_bytes);
+    assert_eq!(std::fs::read(previous).unwrap(), finalized);
+}
+
+#[cfg(unix)]
+#[test]
+fn prior_finalization_failure_reports_already_published_active_snapshot() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    replace_save_blob(&provider, "slot", b"prior");
+    let active = snapshot_file(&root);
+    let earlier = std::fs::read(&active).unwrap();
+    let previous = active.with_file_name("previous.xnsv");
+    std::fs::create_dir(&previous).unwrap();
+    let container = provider.create_container("slot").unwrap();
+    let mut update = container.create_update().unwrap();
+    update.write_blob("keep", b"new active").unwrap();
+    assert!(matches!(
+        update.submit(),
+        Err(SaveError::HistoryNotFinalized(_))
+    ));
+    assert_eq!(container.read_blob("keep").unwrap(), b"new active");
+    assert_eq!(
+        std::fs::read(active.with_file_name("previous-pending.xnsv")).unwrap(),
+        earlier
+    );
+    let exports = TempRoot::new();
+    let archive = exports.0.join("unfinalized.xnsv");
+    provider
+        .backup_previous_container("slot", &archive)
+        .unwrap();
+    assert_eq!(std::fs::read(archive).unwrap(), earlier);
+}
+
+#[cfg(unix)]
+#[test]
+fn deletion_cleanup_error_reports_that_the_active_snapshot_is_gone() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    replace_save_blob(&provider, "slot", b"earlier");
+    replace_save_blob(&provider, "slot", b"active");
+    let active = snapshot_file(&root);
+    let pending = active.with_file_name("previous-pending.xnsv");
+    std::fs::create_dir(&pending).unwrap();
+
+    assert!(matches!(
+        provider.delete_container("slot"),
+        Err(SaveError::DeletionCleanupIncomplete(_))
+    ));
+    assert!(!active.exists());
+    assert!(pending.is_dir());
+    let exports = TempRoot::new();
+    let archive = exports.0.join("deleted.xnsv");
+    assert_eq!(
+        provider.backup_previous_container("slot", &archive),
+        Err(SaveError::ContainerNotFound)
+    );
+    assert!(!archive.exists());
+}

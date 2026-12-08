@@ -16,6 +16,7 @@ use xenora_loader::graphics::{
     GraphicsBackendId, GraphicsError, NativeFence, Rdna2Draw, SamplerDesc as GuestSamplerDesc,
     TextureFormat, TexturedDraw,
 };
+use xenora_loader::memory_ledger::{self, MetalMemoryReading};
 use xenora_metal::frame::MetalFrameBackend;
 use xenora_metal::sampler::MetalSampler;
 use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
@@ -134,6 +135,20 @@ fn install_metal_backend(
     let flat_msl = compile_rgba_shader()?;
     let sampled_msl = compile_sampled_shader()?;
     let gpu = Arc::new(NativeCompute::new()?);
+    if memory_ledger::is_active() {
+        let device_owner = Arc::downgrade(&gpu);
+        memory_ledger::register_metal_device(move || {
+            let reading = device_owner.upgrade()?.device_memory_snapshot();
+            Some(MetalMemoryReading {
+                allocated_bytes: reading.allocated_bytes,
+                recommended_working_set_bytes: reading.recommended_working_set_bytes,
+                max_buffer_length_bytes: reading.max_buffer_length_bytes,
+                unified_memory: reading.unified_memory,
+                highest_known_apple_family: reading.highest_known_apple_family,
+                metal4_family_supported: reading.metal4_family_supported,
+            })
+        });
+    }
     let mut graphics = state
         .graphics
         .lock()

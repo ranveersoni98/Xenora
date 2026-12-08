@@ -821,3 +821,140 @@ fn concurrent_backups_publish_once_and_leave_no_temporary_files() {
     assert_eq!(std::fs::read(&archive).unwrap(), expected);
     assert_eq!(std::fs::read_dir(&output_root.0).unwrap().count(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn independent_process_updates_merge_and_restores_share_quota() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    const QUOTA: u64 = 5;
+    if let Some(root) = std::env::var_os("XENORA_TEST_SAVE_WRITER_ROOT") {
+        let id = std::env::var("XENORA_TEST_SAVE_WRITER_ID").unwrap();
+        let archive = std::env::var_os("XENORA_TEST_SAVE_WRITER_ARCHIVE").unwrap();
+        let provider = SaveProvider::open_existing(root, QUOTA).unwrap();
+        let container = provider.create_container("shared").unwrap();
+        let mut update = container.create_update().unwrap();
+        update.write_blob(&id, id.as_bytes()).unwrap();
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        update.submit().unwrap();
+        match provider.restore_container(&format!("restored-{id}"), archive) {
+            Ok(()) => println!("restore committed"),
+            Err(SaveError::QuotaExceeded) => println!("restore refused by quota"),
+            Err(error) => panic!("restore failed: {error}"),
+        }
+        return;
+    }
+
+    let root = TempRoot::new();
+    let archive_root = TempRoot::new();
+    write_v1_snapshot(&archive_root);
+    let archive = snapshot_file(&archive_root);
+    let provider = SaveProvider::open_existing(&root.0, QUOTA).unwrap();
+    let container = provider.create_container("shared").unwrap();
+    container.create_update().unwrap().submit().unwrap();
+    drop(container);
+
+    let mut children = ["a", "b"].map(|id| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "independent_process_updates_merge_and_restores_share_quota",
+                "--nocapture",
+            ])
+            .env("XENORA_TEST_SAVE_WRITER_ROOT", &root.0)
+            .env("XENORA_TEST_SAVE_WRITER_ID", id)
+            .env("XENORA_TEST_SAVE_WRITER_ARCHIVE", &archive)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    for child in &mut children {
+        child.stdin.take().unwrap().write_all(b"1").unwrap();
+    }
+    let output = children.map(|child| {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "child writer failed: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    });
+    assert_eq!(
+        output
+            .iter()
+            .filter(|line| line.contains("restore committed"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        output
+            .iter()
+            .filter(|line| line.contains("restore refused by quota"))
+            .count(),
+        1
+    );
+    let merged = provider.create_container("shared").unwrap();
+    assert_eq!(merged.info().unwrap().generation, 3);
+    assert_eq!(merged.read_blob("a").unwrap(), b"a");
+    assert_eq!(merged.read_blob("b").unwrap(), b"b");
+    assert_eq!(provider.enumerate_containers().unwrap().len(), 2);
+    assert_eq!(provider.quota().unwrap().used, QUOTA);
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_leave_lock_absent_and_writers_reject_unsafe_lock_leaves() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = TempRoot::new();
+    write_v1_snapshot(&root);
+    let provider = SaveProvider::open_existing(&root.0, DEFAULT_QUOTA_BYTES).unwrap();
+    let lock = root.0.join(".xenora-save.lock");
+    let archive = root.0.join("export.xnsv");
+    assert_eq!(provider.enumerate_containers().unwrap().len(), 1);
+    assert_eq!(
+        provider
+            .create_container("slot")
+            .unwrap()
+            .read_blob("keep")
+            .unwrap(),
+        b"abc"
+    );
+    provider.backup_container("slot", &archive).unwrap();
+    assert!(!lock.exists());
+    assert_eq!(
+        provider
+            .backup_container("slot", root.0.join(".XENORA-SAVE.LOCK"))
+            .unwrap_err(),
+        SaveError::Io(std::io::ErrorKind::InvalidInput)
+    );
+
+    let outside = TempRoot::new();
+    let target = outside.0.join("external");
+    std::fs::write(&target, b"preserve").unwrap();
+    let refuses_write = || {
+        assert!(matches!(
+            provider.restore_container("copy", &archive),
+            Err(SaveError::Io(_))
+        ));
+        assert_eq!(provider.enumerate_containers().unwrap().len(), 1);
+    };
+    symlink(&target, &lock).unwrap();
+    refuses_write();
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    refuses_write();
+    std::fs::remove_dir(&lock).unwrap();
+    std::fs::hard_link(&target, &lock).unwrap();
+    refuses_write();
+    assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
+    std::fs::remove_file(&lock).unwrap();
+
+    provider.restore_container("copy", &archive).unwrap();
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    provider.delete_container("copy").unwrap();
+    assert!(lock.exists());
+}

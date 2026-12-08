@@ -41,6 +41,7 @@ const SNAPSHOT_VERSION_V1: u32 = 1;
 const SNAPSHOT_VERSION: u32 = 2;
 const SNAPSHOT_HEADER_BYTES: usize = 36;
 const SNAPSHOT_FILE: &str = "container.xnsv";
+const NAMESPACE_LOCK_FILE: &str = ".xenora-save.lock";
 #[cfg(unix)]
 static TRANSFER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -540,6 +541,16 @@ fn sync_publication_directory(directory: &Path) -> Result<()> {
         .map_err(|error| SaveError::PublicationNotSynced(error.kind()))
 }
 
+fn sync_snapshot_ancestors(directory: &Path, root: &Path) -> Result<()> {
+    for ancestor in directory
+        .ancestors()
+        .take_while(|ancestor| ancestor.starts_with(root))
+    {
+        sync_publication_directory(ancestor)?;
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn publish_new_snapshot(_destination: &Path, _bytes: &[u8]) -> Result<()> {
     Err(SaveError::Io(io::ErrorKind::Unsupported))
@@ -600,25 +611,19 @@ fn write_snapshot_atomic(
     cleanup_stale_temporary_files(&directory)?;
     let bytes = serialize_snapshot(snapshot)?;
     let temporary = directory.join(format!(".container-{}-{sequence}.tmp", std::process::id()));
-    let outcome = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(io_error)?;
-        file.write_all(&bytes).map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
-        drop(file);
-        fs::rename(&temporary, directory.join(SNAPSHOT_FILE)).map_err(io_error)?;
-        if let Ok(directory_file) = File::open(&directory) {
-            let _ = directory_file.sync_all();
-        }
-        Ok(())
-    })();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(io_error)?;
+    let outcome = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let outcome = outcome.and_then(|()| fs::rename(&temporary, directory.join(SNAPSHOT_FILE)));
     if outcome.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    outcome
+    outcome.map_err(io_error)?;
+    sync_snapshot_ancestors(&directory, root)
 }
 
 fn scan_containers(root: &Path) -> Result<Vec<ContainerInfo>> {
@@ -693,6 +698,7 @@ struct ProviderInner {
     root: PathBuf,
     quota: u64,
     active: AtomicBool,
+    #[cfg(not(unix))]
     commit_lock: Mutex<()>,
     open_containers: Mutex<HashMap<String, usize>>,
     temporary_sequence: AtomicU64,
@@ -707,6 +713,31 @@ impl ProviderInner {
         }
     }
 
+    #[cfg(unix)]
+    fn commit_guard(&self) -> Result<File> {
+        use std::os::unix::fs::MetadataExt;
+
+        // Open a separate descriptor for each operation. Retain the same
+        // directory entry so every writer locks the same inode.
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.root.join(NAMESPACE_LOCK_FILE))
+            .map_err(io_error)?;
+        let metadata = guard.metadata().map_err(io_error)?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(SaveError::Io(io::ErrorKind::InvalidInput));
+        }
+        guard.lock().map_err(io_error)?;
+        self.active()?;
+        Ok(guard)
+    }
+
+    #[cfg(not(unix))]
     fn commit_guard(&self) -> Result<MutexGuard<'_, ()>> {
         self.commit_lock.lock().map_err(|_| SaveError::PoisonedLock)
     }
@@ -718,8 +749,9 @@ impl ProviderInner {
     }
 }
 
-/// A bounded local save provider. One provider owns one dedicated host root;
-/// external modification of that root is outside the supported model.
+/// A bounded local save provider over a dedicated host namespace.
+/// On Unix, cooperating writers serialize mutations to the same namespace.
+/// Container handle bookkeeping is local to one provider.
 pub struct SaveProvider {
     inner: Arc<ProviderInner>,
 }
@@ -750,6 +782,7 @@ impl SaveProvider {
                 root,
                 quota: quota_bytes,
                 active: AtomicBool::new(true),
+                #[cfg(not(unix))]
                 commit_lock: Mutex::new(()),
                 open_containers: Mutex::new(HashMap::new()),
                 temporary_sequence: AtomicU64::new(0),
@@ -912,7 +945,11 @@ impl SaveProvider {
         if directory.starts_with(containers_root(&self.inner.root)) {
             return Err(SaveError::Io(io::ErrorKind::InvalidInput));
         }
-        let destination = directory.join(destination.file_name().expect("validated archive name"));
+        let filename = destination.file_name().expect("validated archive name");
+        if filename.eq_ignore_ascii_case(std::ffi::OsStr::new(NAMESPACE_LOCK_FILE)) {
+            return Err(SaveError::Io(io::ErrorKind::InvalidInput));
+        }
+        let destination = directory.join(filename);
         require_absent(&destination)?;
         reject_symlink_components(&self.inner.root, name)?;
         let (bytes, _) = read_snapshot_file(&snapshot_path(&self.inner.root, name), name, false)?
@@ -955,15 +992,11 @@ impl SaveProvider {
         fs::create_dir_all(directory).map_err(io_error)?;
         reject_symlink_components(&self.inner.root, name)?;
         publish_new_snapshot(&destination, &bytes)?;
-        // A restore may also create directories below the provider root.
-        for ancestor in directory
-            .ancestors()
-            .skip(1)
-            .take_while(|ancestor| ancestor.starts_with(&self.inner.root))
-        {
-            sync_publication_directory(ancestor)?;
-        }
-        Ok(())
+        // Publication already synchronized the snapshot's immediate parent.
+        let parent = directory
+            .parent()
+            .expect("container directory has a parent");
+        sync_snapshot_ancestors(parent, &self.inner.root)
     }
 
     pub fn delete_container(&self, name: &str) -> Result<()> {
@@ -971,6 +1004,7 @@ impl SaveProvider {
         if !valid_container_name(name) {
             return Err(SaveError::InvalidContainerName);
         }
+        let _commit = self.inner.commit_guard()?;
         let open = self.inner.open_guard()?;
         if open.get(name).copied().unwrap_or(0) != 0 {
             return Err(SaveError::ContainerInUse);
@@ -1225,4 +1259,69 @@ impl SaveUpdate {
     }
 
     pub fn close(self) {}
+}
+
+#[cfg(all(test, unix))]
+mod namespace_lock_tests {
+    use super::*;
+    use std::{fs::TryLockError, process::Command};
+
+    #[test]
+    fn namespace_guard_excludes_independent_process() {
+        if let Some(path) = std::env::var_os("XENORA_TEST_SAVE_LOCK_PATH") {
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let result = lock.try_lock();
+            if std::env::var_os("XENORA_TEST_SAVE_LOCK_HELD").is_some() {
+                assert!(matches!(result, Err(TryLockError::WouldBlock)));
+            } else {
+                result.unwrap();
+            }
+            println!("independent lock probe ran");
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "xenora-lock-unit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let provider = SaveProvider::open(&root, DEFAULT_QUOTA_BYTES).unwrap();
+        let held = provider.inner.commit_guard().unwrap();
+        let probe = |locked| {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "namespace_lock_tests::namespace_guard_excludes_independent_process",
+                    "--nocapture",
+                ])
+                .env("XENORA_TEST_SAVE_LOCK_PATH", root.join(NAMESPACE_LOCK_FILE))
+                .env_remove("XENORA_TEST_SAVE_LOCK_HELD");
+            if locked {
+                child.env("XENORA_TEST_SAVE_LOCK_HELD", "1");
+            }
+            child.output().unwrap()
+        };
+        let excluded = probe(true);
+        drop(held);
+        let available = probe(false);
+        fs::remove_dir_all(&root).unwrap();
+        for output in [excluded, available] {
+            assert!(
+                output.status.success(),
+                "child lock probe failed: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("independent lock probe ran"),
+                "child lock probe was not executed: {output:?}"
+            );
+        }
+    }
 }

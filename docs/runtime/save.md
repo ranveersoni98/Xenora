@@ -10,10 +10,13 @@ The crate forbids unsafe code and uses the existing Unix libc binding for nonblo
 
 ## Provider, containers and blobs
 
-A `SaveProvider` owns one dedicated caller-selected host directory. The
-directory must not be modified externally while the provider uses it, and one
-storage root is supported by one process at a time. Closing the provider expires
-all operations reached through its container handles.
+A `SaveProvider` uses a dedicated caller-selected host namespace. On Unix,
+cooperating Xenora writers can share a namespace on a local filesystem using
+the same quota configuration. They acquire an exclusive advisory lock on
+`.xenora-save.lock`, created on the first write. Keep that file and the
+namespace in place while any writer can use them. Closing a provider expires
+its handles and prevents operations still waiting for the lock from starting
+a commit.
 
 A provider opens containers by name. Publicly documented container-name rules
 are enforced:
@@ -32,8 +35,9 @@ container path components are rejected.
 Creating a container handle does not make the container visible. As in the
 public model, enumeration reports it only after an update has been submitted.
 `SaveProvider::delete_container` removes a committed container, but this host
-implementation deliberately refuses deletion while any handle or update still
-references that container.
+implementation refuses deletion while a handle or update from that provider
+still references the container. Handles opened through another provider do
+not veto deletion.
 
 Blob names are non-empty printable ASCII strings of at most 256 bytes. Public
 documentation reviewed for this slice specifies a byte bound but not a complete
@@ -52,11 +56,13 @@ Deleting a blob that does not exist is a strict host-side error.
 Before commit, the update is applied to an in-memory snapshot. Blob-count,
 container-size and quota checks all run before replacement. The serialized
 snapshot is written completely to a sibling temporary file, synchronized,
-renamed over the prior snapshot and followed by a best-effort directory
-synchronization. A failure before or during replacement leaves the previously
-committed snapshot in place. Submissions for one provider are serialized;
-concurrent readers either see the old complete snapshot or the new complete
-snapshot.
+renamed over the prior snapshot, and followed by directory synchronization
+through the provider root. A failure before replacement leaves the prior
+snapshot in place. A sync failure after replacement reports
+`PublicationNotSynced` because the new snapshot may already be visible.
+The namespace lock covers the current snapshot read, quota and count checks,
+and publication. Create-only restores and container deletes take the same
+lock. A concurrent reader sees a complete committed snapshot.
 
 The original `XNSAVE01` snapshot format contains a version, generation, entry
 lengths and a CRC-32 over the version, generation, blob count, entry-byte length
@@ -101,8 +107,8 @@ container encoding.
 `SaveProvider::list_sessions` reports the existing session keys below one
 shared root in deterministic order, failing closed on unexpected entries.
 `SaveProvider::delete_session` removes one session's whole namespace; the
-caller must ensure no provider for that session is still open, and a missing
-session reports `SessionNotFound`. Symlinked session directories, and a
+caller must ensure that all processes have closed their providers and stopped
+any operations for that session. A missing session reports `SessionNotFound`. Symlinked session directories, and a
 symlinked `sessions` directory itself, are refused.
 
 ## Offline guest service
@@ -124,14 +130,15 @@ environment with `ServicesState::set_save_root` before any save object exists.
 Guest environment values supplied through `--env` cannot select a host root.
 
 The loader uses the existing offline completion helper for supported async
-calls. Only one process should own a root at a time.
+calls. Guest updates use the same namespace lock as the save-management CLI.
 
 ## Save management command
 
 Use `xenora saves list` to discover session keys, then add `--session KEY` to
 select one. Without that option, the command uses the separate top-level
 namespace. All commands accept `--root PATH` or read `XENORA_SAVE_ROOT` from the
-host environment. Stop the guest and other save tools before using a root.
+host environment. Listing, inspection, and backup do not create the
+namespace lock file.
 
 ```sh
 export XENORA_SAVE_ROOT="$HOME/Library/Application Support/Xenora/saves"
@@ -151,9 +158,7 @@ leave an empty storage directory, with no committed container.
 Backup and restore sync the file before atomic publication. Restore also syncs
 directories within the provider. A post-publication sync failure is reported
 separately because the new file may already be visible. Interrupted staging can
-leave a private temporary file, which the provider ignores. Concurrent
-processes sharing one root and authentic console save formats remain outside
-the supported contract.
+leave a private temporary file, which the provider ignores.
 
 ## Unsupported contracts
 
@@ -165,7 +170,6 @@ The following remain explicit non-goals of this middleware slice:
   service-configured quota extensions;
 - authentic Xbox save files, proprietary metadata or commercial-title save
   compatibility;
-- cross-process locking of one storage root;
 - package virtualization or a Windows-path VFS.
 
 ## Verification
@@ -186,7 +190,9 @@ corruption fail-closed behavior, nested logical names, deletion with open
 handles, provider and container expiry, concurrent readers and serialized
 writers, distinct empty path segments, symlinked storage refusal, exhaustive
 single-bit corruption of every byte in a small snapshot, every truncated prefix
-of that snapshot, and 10,000 container-handle churn cycles.
+of that snapshot, and 10,000 container-handle churn cycles. Unix subprocess
+tests verify lock exclusion and release, concurrent updates that retain both
+changes, and quota enforcement across simultaneous restores.
 
 The session suite covers namespace and quota isolation between two sessions and
 the shared root, persistence across session reopening, deterministic session

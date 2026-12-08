@@ -25,7 +25,7 @@ use xenora_loader::{Clock, ExitReason};
 use crate::config::{
     ApplicationConfig, GraphicsBackend, MAX_STANDARD_INPUT_BYTES, STORAGE_SCOPE_ENV, StartupInputs,
 };
-use crate::diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
+use crate::diagnostics::{FailurePhase, FirstFailure, LaunchDiagnostics, Milestone, StartupReport};
 
 /// Optional guest-ABI behaviour layered onto one launch.
 ///
@@ -55,7 +55,7 @@ pub(crate) struct LaunchOutcome {
     milestones: Vec<Milestone>,
     bound_imports: usize,
     tls_callbacks: usize,
-    instructions_executed: usize,
+    diagnostics: LaunchDiagnostics,
     exit_reason: ExitReason,
     exit_status: Option<u32>,
     open_handles: usize,
@@ -64,8 +64,8 @@ pub(crate) struct LaunchOutcome {
 }
 
 impl LaunchOutcome {
-    pub(crate) fn into_report(self) -> StartupReport {
-        StartupReport {
+    pub(crate) fn into_report(self) -> (StartupReport, LaunchDiagnostics) {
+        let report = StartupReport {
             application: self.application,
             modules: self.modules,
             gaming_runtime: self.gaming_runtime,
@@ -74,13 +74,14 @@ impl LaunchOutcome {
             milestones: self.milestones,
             bound_imports: self.bound_imports,
             tls_callbacks: self.tls_callbacks,
-            instructions_executed: self.instructions_executed,
+            instructions_executed: self.diagnostics.entry_guest_steps,
             exit_reason: self.exit_reason,
             exit_status: self.exit_status,
             open_handles: self.open_handles,
             standard_output: self.standard_output,
             standard_error: self.standard_error,
-        }
+        };
+        (report, self.diagnostics)
     }
 }
 
@@ -201,6 +202,14 @@ impl RuntimeSession {
     /// Compose the registry and run one application to its first observable
     /// exit. The session is consumed, so a later attempt needs a fresh one.
     pub fn launch(self) -> Result<StartupReport, FirstFailure> {
+        let (report, _) = self.launch_with_diagnostics()?;
+        Ok(report)
+    }
+
+    /// Launch the same isolated application and return its existing CPU counters.
+    pub fn launch_with_diagnostics(
+        self,
+    ) -> Result<(StartupReport, LaunchDiagnostics), FirstFailure> {
         Ok(self.launch_with(&())?.into_report())
     }
 
@@ -239,7 +248,7 @@ impl RuntimeSession {
         let quantum = config.scheduler_quantum.unwrap_or(64);
         let mut entry_state = None;
         let mut detach_failure = None;
-        let (bound_imports, tls_callbacks, execution) = if config.modules.is_empty() {
+        let (bound_imports, tls_callbacks, execution, dbt) = if config.modules.is_empty() {
             let result = run_synthetic_startup_scheduled_with_budget(
                 &config.image,
                 config.layout.into_loader(),
@@ -262,7 +271,12 @@ impl RuntimeSession {
                     error.to_string(),
                 )
             })?;
-            (result.bound_imports, result.tls_callbacks, result.execution)
+            (
+                result.bound_imports,
+                result.tls_callbacks,
+                result.execution,
+                result.dbt_metrics,
+            )
         } else {
             let names: Vec<&str> = std::iter::once(config.name.as_str())
                 .chain(
@@ -381,6 +395,7 @@ impl RuntimeSession {
                 result.imports.written_slot_count() + service_imports,
                 tls_callbacks,
                 result.execution,
+                result.dbt_metrics,
             )
         };
 
@@ -430,7 +445,10 @@ impl RuntimeSession {
             milestones,
             bound_imports,
             tls_callbacks,
-            instructions_executed: execution.instructions_executed,
+            diagnostics: LaunchDiagnostics {
+                entry_guest_steps: execution.instructions_executed,
+                dbt,
+            },
             exit_reason: execution.exit_reason,
             exit_status,
             open_handles,

@@ -461,6 +461,59 @@ fn aes_mix_columns(state: [u8; 16], inverse: bool) -> [u8; 16] {
 
 /// AESENC and AESDEC and their last-round forms, in the SDM's operation order.
 fn aes_round(op: Op, state: u128, round_key: u128) -> u128 {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::arch::is_aarch64_feature_detected!("aes") {
+        // SAFETY: the runtime feature check covers the Arm AES intrinsics.
+        return unsafe {
+            match op {
+                Op::Aesenc => aes_round_arm64::<false, true>(state, round_key),
+                Op::Aesenclast => aes_round_arm64::<false, false>(state, round_key),
+                Op::Aesdec => aes_round_arm64::<true, true>(state, round_key),
+                Op::Aesdeclast => aes_round_arm64::<true, false>(state, round_key),
+                _ => unreachable!("not an AES round"),
+            }
+        };
+    }
+
+    aes_round_portable(op, state, round_key)
+}
+
+/// The caller must establish the Arm AES feature before calling this function.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "aes")]
+unsafe fn aes_round_arm64<const INVERSE: bool, const MIX_COLUMNS: bool>(
+    state: u128,
+    round_key: u128,
+) -> u128 {
+    use core::arch::aarch64::{
+        vaesdq_u8, vaeseq_u8, vaesimcq_u8, vaesmcq_u8, vdupq_n_u8, vld1q_u8, vst1q_u8,
+    };
+
+    let mut bytes = state.to_le_bytes();
+    // SAFETY: the local array provides all 16 bytes, with byte alignment.
+    let state = unsafe { vld1q_u8(bytes.as_ptr()) };
+    let zero = vdupq_n_u8(0);
+
+    // AESE/AESD apply their key before the row shift and substitution.
+    // The x86 round XORs the key after the optional column mix instead.
+    let mut result = if INVERSE {
+        vaesdq_u8(state, zero)
+    } else {
+        vaeseq_u8(state, zero)
+    };
+    if MIX_COLUMNS {
+        result = if INVERSE {
+            vaesimcq_u8(result)
+        } else {
+            vaesmcq_u8(result)
+        };
+    }
+    // SAFETY: the result fits in the same 16-byte local array.
+    unsafe { vst1q_u8(bytes.as_mut_ptr(), result) };
+    u128::from_le_bytes(bytes) ^ round_key
+}
+
+fn aes_round_portable(op: Op, state: u128, round_key: u128) -> u128 {
     let inverse = matches!(op, Op::Aesdec | Op::Aesdeclast);
     let mut bytes = aes_shift_rows(state.to_le_bytes(), inverse);
     bytes = aes_sub_bytes(bytes, inverse);
@@ -839,4 +892,54 @@ pub(crate) fn execute_legacy(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
+mod tests {
+    use super::{Op, aes_round, aes_round_arm64, aes_round_portable};
+
+    #[test]
+    fn arm64_aes_rounds_match_portable_rounds() {
+        if !std::arch::is_aarch64_feature_detected!("aes") {
+            eprintln!("Arm AES unavailable; intrinsic comparison skipped");
+            return;
+        }
+
+        type NativeRound = unsafe fn(u128, u128) -> u128;
+        let rounds: [(Op, NativeRound); 4] = [
+            (Op::Aesenc, aes_round_arm64::<false, true>),
+            (Op::Aesenclast, aes_round_arm64::<false, false>),
+            (Op::Aesdec, aes_round_arm64::<true, true>),
+            (Op::Aesdeclast, aes_round_arm64::<true, false>),
+        ];
+
+        let mut seed = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        let mut next = || {
+            seed ^= seed << 23;
+            seed ^= seed >> 17;
+            seed ^= seed << 26;
+            seed
+        };
+        let inputs = [
+            (0, 0),
+            (0, u128::MAX),
+            (u128::MAX, 0),
+            (u128::MAX, u128::MAX),
+        ]
+        .into_iter()
+        .chain((0..256).map(|_| (next(), next())));
+        for (index, (state, key)) in inputs.enumerate() {
+            for (op, native) in rounds {
+                let expected = aes_round_portable(op, state, key);
+                // SAFETY: the test checks the AES feature before calling any round.
+                assert_eq!(
+                    unsafe { native(state, key) },
+                    expected,
+                    "{op:?} case {index}"
+                );
+                assert_eq!(aes_round(op, state, key), expected, "{op:?} case {index}");
+            }
+        }
+        eprintln!("verified all four Arm AES rounds across 260 input pairs");
+    }
 }

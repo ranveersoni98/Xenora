@@ -145,6 +145,20 @@ Checked memory improved in all five pairs for these rows. Cold p50 moved by +0.2
 
 An Instruments Allocations recording stalled after launch and produced no usable allocation counts. The source change removes growth of the temporary source vector. The change in allocation calls and bytes was not measured.
 
+## ARM64 AES round execution
+
+A three-second native stack sample of the original crypto loop recorded 2,152 main-thread samples. The scalar AES substitution, mix and AES helper accounted for 906 top-of-stack samples. The runtime now uses ARM64 AES instructions for the four guest AES round variants when the feature is present. It applies the guest round key after the optional column mix, following the x86 order. The shared interpreter and DBT helper takes the same guest operands. The portable round handles targets without the feature. [Intel AES instruction definitions](https://www.intel.com/content/www/us/en/developer/articles/technical/advanced-encryption-standard-instructions-aes-ni.html) · [Arm AES intrinsics](https://arm-software.github.io/acle/neon_intrinsics/advsimd.html#aes) · [Rust feature detection](https://doc.rust-lang.org/std/arch/macro.is_aarch64_feature_detected.html)
+
+Five alternating pairs compared the round change with `2c79a1c085d17dd7fe64c503a7602c2e7b263e2e`. Each sample group used 201 samples and ten warmups with fat LTO. Both variants executed 7,009 guest instructions and agreed on fixture output, emitted native code metrics and dispatcher counters. One-minute host load ranged from 29.82 to 30.50 on the ten-logical-CPU M1 Max. Each table cell shows the median of the five reported percentiles in microseconds.
+
+| Authored crypto loop | Scalar p50 / p95 / p99 | ARM64 AES p50 / p95 / p99 | Median paired p50 change |
+| --- | ---: | ---: | ---: |
+| Interpreter | 570.71 / 1,501.63 / 2,393.54 | 427.71 / 1,158.46 / 1,731.75 | −24.93% |
+| Cold DBT | 274.92 / 712.96 / 1,325.83 | 126.67 / 304.92 / 757.58 | −53.85% |
+| Warm DBT | 260.54 / 521.58 / 971.79 | 114.25 / 230.50 / 641.13 | −56.15% |
+
+Crypto p50 improved in all five pairs for each mode. The branch-loop control recorded a flat paired cold p50 and 0.59% lower paired warm p50. Branch p99 varied widely. The native intrinsic matched the portable helper across 260 input pairs in all four operations. Twenty-five legacy vector tests, 23 AVX tests and one compiled PE crypto fixture passed. The pre-existing known-answer test verifies literal expected bytes through both engines independently of their shared round implementation.
+
 ## Hosted worker memory samples
 
 Two native M1 Max runs used identical original 4×3 guest input and verified 120 exact frames per configuration, including 90 timed frames. The memory report was collected in each separate Metal API and shader validation worker. The timed workers had validation and the ledger disabled. `8gib` used the explicit `--jit-cache-mib 1` setting. Both configurations executed the same guest and compiled the same quantity of native code.
@@ -161,6 +175,23 @@ Two native M1 Max runs used identical original 4×3 guest input and verified 120
 | System swap used, first / last | 1,677,524,992 / 1,677,524,992 | 1,677,524,992 / 1,677,524,992 |
 
 Each validation worker recorded four host observations and two guest samples. The native device reported a recommended working set of 26,800,603,136 bytes, a maximum buffer length of 20,100,448,256 bytes, unified memory, Apple family 7 and Metal 4 family support through `supportsFamily`. System compressor storage decreased by about 4.7 MiB during the auto sample and 1.9 MiB during the smaller-cap sample. This counter includes activity from other processes. No OS pressure notification reached either worker during sampling. The sampled footprint difference across two runs cannot establish a capacity saving. Driver validation accounts for a different measurement configuration than the earlier worker-targeted Metal System Trace. Compare device counts only under matching validation settings. See [field definitions](memory-ownership.md#hosted-worker-report).
+
+## Authored offscreen frame copies
+
+The 4×3 guest issues one offscreen draw and requests guest readback. The renderer is synchronous for that path. The table gives logical byte counts from the executed path and verified dimensions. Physical memory transactions, driver copies and display scanout fall outside these counts.
+
+| Step in one authored frame | Logical bytes | Accounting scope |
+| --- | ---: | --- |
+| Guest positions read by preflight and decode | 96 | The same 48-byte position range is read twice. |
+| Native position and color buffer initialization | 96 | Two 48-byte CPU-to-Metal `newBufferWithBytes` copies. |
+| Completed Metal texture readback | 48 | One native `getBytes` for the shared 4×3 target. |
+| CPU compositor output and publication | 48 + 48 | Writes its RGBA result to the guest resource shadow and copies it into the published presentation. |
+| Explicit guest readback | 48 | CPU shadow to guest memory. |
+| Worker frame pipe | 48 + 9 | Raw RGBA and frame header. The supervisor receives the payload into an owned buffer. |
+
+The worker writes the published RGBA slice directly from the validated frame, saving one worker allocation and 48 copied bytes at 4×3 or 16,384 bytes at 64×64. The wire bounds allow up to 262,144 payload bytes per accepted frame. The lab records separate logical readback and worker-pipe bytes. The timing window ends at the frame callback before the worker writes the pipe. [Metal render path](../../crates/metal/src/render.rs) · [Guest renderer](../../crates/loader/src/graphics.rs) · [Worker encoder](../../crates/cli/src/bin/xenora-pe-session/wire.rs)
+
+The ARM64 release worker verified 240 exact frames across auto and the modeled 8 GiB configuration with a 1 MiB JIT ceiling, including 180 timed frames. The validation workers each measured a 144-byte peak of live CPU graphics resource payload and zero after release. That peak is the 96-byte resource shadow and 48-byte render-target shadow. Each profile reported 4,320 logical native texture readback bytes and 4,320 pipe payload bytes for its 90 timed frames, plus 810 header bytes. The exact-pixel 64×64 transport, output disconnect, full-pipe deadline, and native Metal guest-worker tests also passed. The transport change has quantified byte savings. Frame timings end before worker pipe serialization.
 
 ## Storage, audio and expanded Metal startup baselines
 

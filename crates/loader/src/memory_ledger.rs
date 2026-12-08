@@ -91,6 +91,30 @@ pub fn register_metal_device(probe: impl Fn() -> Option<MetalMemoryReading> + 's
     });
 }
 
+/// Read the live CPU-side resource shadows from the current worker's graphics context.
+/// An unavailable context or a contended lock must return `None`.
+pub fn register_graphics_payload(probe: impl Fn() -> Option<u64> + 'static) {
+    LEDGER.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(ledger) = slot.as_mut()
+        {
+            ledger.graphics_payload_probe = Some(Box::new(probe));
+        }
+    });
+}
+
+/// Record the graphics-only observation during the first validated frame.
+/// Host and Metal diagnostics stay at their existing worker boundaries.
+pub fn sample_first_completed_frame() {
+    LEDGER.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(ledger) = slot.as_mut()
+        {
+            ledger.record_first_completed_frame();
+        }
+    });
+}
+
 pub(crate) fn sample(engine: &DbtEngine, memory: &GuestMemory, process_exit: bool) {
     LEDGER.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
@@ -111,6 +135,7 @@ pub(crate) fn sample(engine: &DbtEngine, memory: &GuestMemory, process_exit: boo
         ledger.record_guest(memory);
         ledger.record_jit(engine);
         ledger.record_metal();
+        ledger.record_graphics_payload();
     });
 }
 
@@ -121,6 +146,8 @@ struct Ledger {
     guest_boundaries: u64,
     metrics: BTreeMap<&'static str, Reading>,
     metal_probe: Option<Box<dyn Fn() -> Option<MetalMemoryReading>>>,
+    graphics_payload_probe: Option<Box<dyn Fn() -> Option<u64>>>,
+    first_completed_frame_seen: bool,
     metal: Option<MetalMemoryReading>,
     pressure: &'static str,
 }
@@ -153,6 +180,8 @@ impl Ledger {
             guest_boundaries: 0,
             metrics: BTreeMap::new(),
             metal_probe: None,
+            graphics_payload_probe: None,
+            first_completed_frame_seen: false,
             metal: None,
             pressure: "unknown",
         };
@@ -247,10 +276,27 @@ impl Ledger {
         )]);
     }
 
+    fn record_graphics_payload(&mut self) {
+        let reading = self
+            .graphics_payload_probe
+            .as_ref()
+            .and_then(|probe| probe());
+        self.record(&[("graphics_live_resource_vec_payload_bytes", reading)]);
+    }
+
+    fn record_first_completed_frame(&mut self) {
+        if !self.first_completed_frame_seen {
+            self.first_completed_frame_seen = true;
+            self.sample_boundaries += 1;
+            self.record_graphics_payload();
+        }
+    }
+
     fn finish(mut self) -> String {
         self.sample_boundaries += 1;
         self.record_host();
         self.record_metal();
+        self.record_graphics_payload();
         self.json()
     }
 
@@ -324,6 +370,30 @@ mod tests {
         assert!(ledger.json().contains(
             "\"test_bytes\":{\"available_samples\":3,\"first\":0,\"latest_observation\":null,\"sampled_peak\":8}"
         ));
+    }
+
+    #[test]
+    fn memory_ledger_samples_live_graphics_payload_once_at_first_frame() {
+        use std::cell::Cell;
+
+        const METRIC: &str = "graphics_live_resource_vec_payload_bytes";
+        let live_bytes = Rc::new(Cell::new(None));
+        let mut ledger = Ledger::new();
+        let probe_bytes = Rc::clone(&live_bytes);
+        ledger.graphics_payload_probe = Some(Box::new(move || probe_bytes.get()));
+
+        ledger.record_graphics_payload();
+        assert_eq!(ledger.metrics[METRIC].latest_observation, None);
+        live_bytes.set(Some(144));
+        ledger.record_first_completed_frame();
+        live_bytes.set(Some(200));
+        ledger.record_first_completed_frame();
+        assert_eq!(ledger.metrics[METRIC].count, 1);
+        assert_eq!(ledger.metrics[METRIC].sampled_peak, Some(144));
+        live_bytes.set(Some(0));
+        ledger.record_graphics_payload();
+        assert_eq!(ledger.metrics[METRIC].latest_observation, Some(0));
+        assert_eq!(ledger.metrics[METRIC].sampled_peak, Some(144));
     }
 
     #[test]

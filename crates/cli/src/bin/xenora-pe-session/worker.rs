@@ -16,7 +16,7 @@ use xenora::persistent_session::{
     SessionProtocolConfig, SessionRequest, check_open_handles, new_replay_clock,
 };
 use xenora_loader::graphics::FramePresentation;
-use xenora_loader::memory_ledger::MemoryLedgerScope;
+use xenora_loader::memory_ledger::{self, MemoryLedgerScope};
 use xenora_loader::module_graph::PackageModule;
 use xenora_loader::module_layout::ModuleLayoutArena;
 use xenora_loader::module_store::ProvisionedModuleStore;
@@ -111,6 +111,15 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         None => Arc::new(SystemClock),
     };
     let services = Arc::new(ServicesState::new(clock));
+    let report_graphics_memory = memory_ledger::is_active();
+    if report_graphics_memory {
+        let graphics_owner = Arc::downgrade(&services.graphics);
+        memory_ledger::register_graphics_payload(move || {
+            let graphics_owner = graphics_owner.upgrade()?;
+            let context = graphics_owner.try_lock().ok()?;
+            Some(context.total_allocated_resource_bytes() as u64)
+        });
+    }
     options.environment.install(&services)?;
     let arguments: Vec<_> = std::iter::once(image_name)
         .chain(options.arguments.iter().map(String::as_str))
@@ -140,6 +149,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         presentation,
         Arc::clone(&services),
         WorkerHost {
+            report_graphics_memory,
             profiler: options
                 .frame_profile
                 .then(|| Mutex::new(FrameProfiler::new(metal_profile))),
@@ -352,7 +362,7 @@ fn snapshot(path: &Path, digest: Option<[u8; 32]>, remaining: u64) -> Result<Vec
     Ok(bytes)
 }
 
-fn send(reply: &Reply) -> Result<(), String> {
+fn send(reply: &Reply<&[u8]>) -> Result<(), String> {
     write_reply(io::stdout().lock(), reply)
         .map_err(|error| format!("could not send session reply: {error}"))
 }
@@ -363,6 +373,7 @@ fn profile_line(line: &str) -> Result<(), String> {
 }
 
 struct WorkerHost {
+    report_graphics_memory: bool,
     profiler: Option<Mutex<FrameProfiler>>,
 }
 
@@ -377,7 +388,7 @@ impl SessionHost for WorkerHost {
         let height =
             u32::try_from(frame.height).map_err(|_| "frame height is out of range".to_owned())?;
         // SessionProtocol has already validated the frame. Record its arrival
-        // before cloning the pixels or writing the worker's transport reply.
+        // before writing the worker's transport reply.
         let timing = if let Some(profiler) = &self.profiler {
             let presented = Instant::now();
             Some(
@@ -389,10 +400,13 @@ impl SessionHost for WorkerHost {
         } else {
             None
         };
+        if self.report_graphics_memory {
+            memory_ledger::sample_first_completed_frame();
+        }
         send(&Reply::Frame {
             width,
             height,
-            rgba: frame.pixels.clone(),
+            rgba: frame.pixels.as_slice(),
         })?;
         if let Some(timing) = timing {
             profile_line(&timing.report_line())?;

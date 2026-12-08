@@ -183,6 +183,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Execute the four guest AES round instructions with ARM64 AES intrinsics when available. The authored crypto loop passed exact-output checks and ran faster through both the interpreter and DBT on an Apple M1 Max (#3012).
+- Write hosted PE frame replies directly from the validated RGBA slice. This removes one worker allocation and full-pixel copy per accepted frame (#3012).
 - Capture cold DBT source bytes in bounded stack storage during decode and allocate their exact retained length once. The checked-memory fixture improved in five paired cold runs on a loaded M1 Max (#3012).
 - Compare warm DBT source bytes in one checked bounded read when the first guest mapping covers the block and grants read and execute access. Execute-only code and split mappings still use bytewise verification. The change passed local permission and native-link regressions and reduced warm time in the authored add-chain, checked-memory and CPU frame loops (#3012).
 - Add hosted JIT memory profiles for modeled 8, 16 and 24 GiB limits. macOS pressure notifications lower native-code publication limits and make retired code pages eligible for reuse. Focused native tests exercise modeled pressure and recovery on Apple M1 Max. Physical low-memory validation remains open (#3012).
@@ -192,7 +194,7 @@ exact revision and known limitations.
 ### Added
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 
-- Add an opt-in hosted PE worker memory report with macOS task footprint, resident memory and system compression/swap, guest virtual ranges and sparse XMem backing, JIT cache usage, and readings from the worker’s actual Metal device. The counters have separate accounting scopes and the report marks unavailable readings explicitly (#3012).
+- Add an opt-in hosted PE worker memory report with macOS task footprint, resident memory and system compression/swap, guest virtual ranges and sparse XMem backing, JIT cache usage, and readings from the worker’s actual Metal device. It also tracks live CPU graphics resource payload. The counters have separate accounting scopes and the report marks unavailable readings explicitly (#3012).
 
 - Propagate a failed native or validation submission to the caller and refuse to re-execute the command list until it is reset, so partially applied work is never silently repeated. Fence waits that fail before submission remain retryable. A failed submission keeps its resources in flight until reset. Tests: `graphics_failed_submission`.
 

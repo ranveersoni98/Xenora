@@ -6,11 +6,13 @@
 //! DirectStorage documentation. It is not a COM implementation, does not use
 //! Microsoft vtables or a console ABI, and supports memory destinations only.
 //! Work is staged, explicitly or automatically submitted, and completed by the
-//! owner calling [`StorageFactory::process_next`]. That caller-driven step is
+//! owner calling [`StorageFactory::process_next`] in the default mode. That step is
 //! deterministic: requests in one queue complete FIFO, while queues are chosen
 //! by priority and then submission sequence. Real DirectStorage permits
 //! requests to complete in any order, so this stricter order is a Xenora
-//! testing choice rather than a compatibility claim.
+//! testing choice rather than a compatibility claim. The opt-in worker path
+//! dispatches by the same priority and submission sequence and publishes in
+//! queue order through [`StorageFactory::poll_next`].
 //!
 //! A full queue refuses work instead of blocking. Compressed file sources
 //! require a 16-byte-aligned file offset, matching the public console-facing
@@ -21,25 +23,29 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use std::{fmt, io};
 
 use crate::asset_file::{AssetFile, AssetReadError, MAX_ASSET_READ_BYTES};
 use crate::decode;
-use crate::lz4frame::{Lz4FrameError, decode_lz4_frame};
+use crate::lz4frame::{Lz4FrameError, MAX_LZ4_FRAME_OUTPUT_BYTES, decode_lz4_frame};
 use crate::queue::Priority;
 use crate::signal::{EventMode, StreamEvent, StreamFence, WaitError};
 
 pub const MAX_STORAGE_QUEUE_CAPACITY: usize = 256;
 pub const MAX_STORAGE_QUEUES: usize = 16;
+pub const MAX_STORAGE_WORKERS: usize = 4;
 pub const MAX_STORAGE_PENDING_SOURCE_BYTES: usize = MAX_ASSET_READ_BYTES;
 pub const MAX_STORAGE_PENDING_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_STORAGE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STATUS_ARRAY_CAPACITY: usize = 1024;
 pub const DEFAULT_STAGING_BUFFER_SIZE: usize = 32 * 1024 * 1024;
 const MAX_REQUEST_NAME_BYTES: usize = 256;
+// The extra byte per worker is the existing deflate overflow sentinel.
+const MAX_WORKER_OUTPUT_BYTES: usize = MAX_STORAGE_PENDING_OUTPUT_BYTES + MAX_STORAGE_WORKERS;
 
 static NEXT_STORAGE_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -218,6 +224,7 @@ pub enum StorageFailure {
     Lz4Frame(Lz4FrameError),
     SizeMismatch,
     Allocation,
+    WorkerPanicked,
 }
 
 impl fmt::Display for StorageFailure {
@@ -231,6 +238,9 @@ impl fmt::Display for StorageFailure {
                 f.write_str("decoded size differs from the request destination size")
             }
             Self::Allocation => f.write_str("could not allocate a bounded storage request buffer"),
+            Self::WorkerPanicked => {
+                f.write_str("storage worker panicked while executing a request")
+            }
         }
     }
 }
@@ -368,6 +378,7 @@ struct Queue {
     capacity: usize,
     staged: VecDeque<Command>,
     submitted: VecDeque<Submitted>,
+    in_flight: bool,
     errors: StorageErrorRecord,
     error_event: Arc<StorageErrorEvent>,
     failure_since_status: Option<StorageFailure>,
@@ -381,6 +392,7 @@ impl Queue {
             capacity: desc.capacity,
             staged: VecDeque::with_capacity(desc.capacity),
             submitted: VecDeque::with_capacity(desc.capacity),
+            in_flight: false,
             errors: StorageErrorRecord::default(),
             error_event: Arc::new(StorageErrorEvent(StreamEvent::new(
                 EventMode::ManualReset,
@@ -388,6 +400,10 @@ impl Queue {
             ))),
             failure_since_status: None,
         }
+    }
+
+    fn occupied(&self) -> usize {
+        self.staged.len() + self.submitted.len() + usize::from(self.in_flight)
     }
 
     fn record_failure(&mut self, request: &StorageRequest, error: &StorageFailure) {
@@ -428,6 +444,71 @@ pub enum StorageCompletion {
     },
 }
 
+type RequestResult = Result<Vec<u8>, StorageFailure>;
+type Work = (StorageQueueId, StorageRequest);
+
+struct InFlight {
+    sequence: u64,
+    request: StorageRequest,
+    cancelled: bool,
+    result: Option<RequestResult>,
+}
+
+struct StorageWorkers {
+    work: Option<mpsc::SyncSender<Work>>,
+    // The owner reads through get_mut. The mutex also preserves StorageFactory's Sync bound.
+    results: Mutex<mpsc::Receiver<(StorageQueueId, RequestResult)>>,
+    threads: Vec<JoinHandle<()>>,
+    flights: BTreeMap<StorageQueueId, InFlight>,
+}
+
+impl StorageWorkers {
+    fn new(count: usize) -> io::Result<Self> {
+        let (send_work, receive_work) = mpsc::sync_channel::<Work>(count);
+        let (send_result, receive_result) = mpsc::sync_channel(count);
+        let receive_work = Arc::new(Mutex::new(receive_work));
+        let mut pool = Self {
+            work: Some(send_work),
+            results: Mutex::new(receive_result),
+            threads: Vec::with_capacity(count),
+            flights: BTreeMap::new(),
+        };
+        for index in 0..count {
+            let input = Arc::clone(&receive_work);
+            let output = send_result.clone();
+            pool.threads.push(
+                thread::Builder::new()
+                    .name(format!("xenora-storage-{index}"))
+                    .spawn(move || {
+                        loop {
+                            let next = input.lock().expect("storage work channel").recv();
+                            let Ok((id, request)) = next else { break };
+                            let result = std::panic::catch_unwind(|| {
+                                StorageFactory::execute_request(&request)
+                            })
+                            .unwrap_or(Err(StorageFailure::WorkerPanicked));
+                            drop(request);
+                            if output.send((id, result)).is_err() {
+                                break;
+                            }
+                        }
+                    })?,
+            );
+        }
+        Ok(pool)
+    }
+}
+
+impl Drop for StorageWorkers {
+    fn drop(&mut self) {
+        drop(self.work.take());
+        // One result per flight fits even if the owner stops polling before drop.
+        for worker in self.threads.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Factory and sole scheduler owner for bounded host storage queues.
 pub struct StorageFactory {
     queues: BTreeMap<StorageQueueId, Queue>,
@@ -435,6 +516,7 @@ pub struct StorageFactory {
     pending_source_bytes: usize,
     pending_output_bytes: usize,
     staging_buffer_size: usize,
+    workers: Option<StorageWorkers>,
 }
 
 impl Default for StorageFactory {
@@ -451,7 +533,30 @@ impl StorageFactory {
             pending_source_bytes: 0,
             pending_output_bytes: 0,
             staging_buffer_size: DEFAULT_STAGING_BUFFER_SIZE,
+            workers: None,
         }
+    }
+
+    /// Create an opt-in asynchronous factory with one to four worker threads.
+    /// Submitting dispatches work without waiting for the worker. The owner
+    /// retrieves all results and publishes markers by polling.
+    pub fn new_async(worker_count: usize) -> io::Result<Self> {
+        if !(1..=MAX_STORAGE_WORKERS).contains(&worker_count) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "storage worker count outside the bounded range",
+            ));
+        }
+        Ok(Self {
+            workers: Some(StorageWorkers::new(worker_count)?),
+            ..Self::new()
+        })
+    }
+
+    /// Requests dispatched to workers and still charged to the factory.
+    /// Includes completed results awaiting polling and discarded jobs awaiting reap.
+    pub fn in_flight_requests(&self) -> usize {
+        self.workers.as_ref().map_or(0, |pool| pool.flights.len())
     }
 
     pub fn open_file(&self, file: std::fs::File) -> Result<StorageFile, AssetReadError> {
@@ -502,7 +607,7 @@ impl StorageFactory {
             priority: queue.priority,
             capacity: queue.capacity,
             staged: queue.staged.len(),
-            submitted: queue.submitted.len(),
+            submitted: queue.submitted.len() + usize::from(queue.in_flight),
         })
     }
 
@@ -584,7 +689,7 @@ impl StorageFactory {
         command: Command,
     ) -> Result<(), StorageError> {
         let queue = self.queues.get_mut(&id).ok_or(StorageError::UnknownQueue)?;
-        if queue.staged.len() + queue.submitted.len() == queue.capacity {
+        if queue.occupied() == queue.capacity {
             return Err(StorageError::QueueFull);
         }
         queue.staged.push_back(command);
@@ -599,7 +704,7 @@ impl StorageFactory {
         let queue = self.queues.get(&id).ok_or(StorageError::UnknownQueue)?;
         let source_type = queue.source_type;
         let capacity = queue.capacity;
-        let occupied = queue.staged.len() + queue.submitted.len();
+        let occupied = queue.occupied();
         self.validate_request(source_type, &request)?;
         if occupied == capacity {
             return Err(StorageError::QueueFull);
@@ -655,7 +760,7 @@ impl StorageFactory {
         index: usize,
     ) -> Result<(), StorageError> {
         let queue = self.queues.get(&id).ok_or(StorageError::UnknownQueue)?;
-        if queue.staged.len() + queue.submitted.len() == queue.capacity {
+        if queue.occupied() == queue.capacity {
             return Err(StorageError::QueueFull);
         }
         if index >= array.capacity() {
@@ -684,11 +789,13 @@ impl StorageFactory {
             queue.submitted.push_back(Submitted { sequence, command });
         }
         self.next_sequence = end;
+        self.dispatch_workers();
         Ok(count)
     }
 
-    /// Cancel matching staged or not-yet-started submitted requests. Cancelled
-    /// requests are removed without becoming failures or status errors.
+    /// Cancel matching staged and submitted requests. A dispatched request
+    /// keeps its capacity and byte charges until its worker result is reaped.
+    /// Discarded results do not become completions or failures.
     pub fn cancel_requests_with_tag(
         &mut self,
         id: StorageQueueId,
@@ -714,10 +821,21 @@ impl StorageFactory {
             .retain(|submitted| matches(&submitted.command));
         self.pending_source_bytes -= released_source;
         self.pending_output_bytes -= released_output;
+        if let Some(flight) = self
+            .workers
+            .as_mut()
+            .and_then(|pool| pool.flights.get_mut(&id))
+            && !flight.cancelled
+            && flight.request.cancellation_tag & mask == value
+        {
+            flight.cancelled = true;
+            cancelled += 1;
+        }
         Ok(cancelled)
     }
 
     /// Close a queue immediately, discarding all staged and submitted work.
+    /// Dispatched requests keep their factory byte charges until polled.
     pub fn close_queue(&mut self, id: StorageQueueId) -> Result<(), StorageError> {
         let queue = self.queues.remove(&id).ok_or(StorageError::UnknownQueue)?;
         for command in queue
@@ -752,17 +870,160 @@ impl StorageFactory {
         Ok(record)
     }
 
+    /// Select a submitted queue head that has not been dispatched. In worker
+    /// mode this does not report ready results or available worker capacity.
+    /// Use `poll_next` to retrieve worker-mode completions.
     pub fn next_ready_queue(&self) -> Option<StorageQueueId> {
+        self.next_queued(|_| true).map(|(id, _, _)| id)
+    }
+
+    fn next_queued(
+        &self,
+        include: impl Fn(&Command) -> bool,
+    ) -> Option<(StorageQueueId, Priority, u64)> {
         self.queues
             .iter()
+            .filter(|(_, queue)| !queue.in_flight)
             .filter_map(|(&id, queue)| {
-                queue
-                    .submitted
-                    .front()
-                    .map(|front| (id, queue.priority, front.sequence))
+                let front = queue.submitted.front()?;
+                include(&front.command).then_some((id, queue.priority, front.sequence))
             })
             .max_by_key(|&(_, priority, sequence)| (priority, Reverse(sequence)))
-            .map(|(id, _, _)| id)
+    }
+
+    fn pop_command(&mut self, id: StorageQueueId) -> Submitted {
+        self.queues
+            .get_mut(&id)
+            .expect("selected queue exists")
+            .submitted
+            .pop_front()
+            .expect("selected submitted command exists")
+    }
+
+    fn dispatch_workers(&mut self) {
+        let Some(mut pool) = self.workers.take() else {
+            return;
+        };
+        let mut available_output = MAX_WORKER_OUTPUT_BYTES
+            - pool
+                .flights
+                .values()
+                .map(|flight| worker_output_charge(&flight.request))
+                .sum::<usize>();
+        while pool.flights.len() < pool.threads.len() {
+            let Some((id, _, _)) = self.next_queued(|command| {
+                matches!(command, Command::Request(request) if worker_output_charge(request) <= available_output)
+            }) else {
+                break;
+            };
+            let Submitted { sequence, command } = self.pop_command(id);
+            let Command::Request(request) = command else {
+                unreachable!("selected storage request");
+            };
+            assert!(
+                pool.work
+                    .as_ref()
+                    .expect("storage work sender")
+                    .try_send((id, request.clone()))
+                    .is_ok(),
+                "bounded storage worker has an available slot"
+            );
+            available_output -= worker_output_charge(&request);
+            pool.flights.insert(
+                id,
+                InFlight {
+                    sequence,
+                    request,
+                    cancelled: false,
+                    result: None,
+                },
+            );
+            self.queues
+                .get_mut(&id)
+                .expect("selected queue exists")
+                .in_flight = true;
+        }
+        self.workers = Some(pool);
+    }
+
+    fn release_request(&mut self, request: &StorageRequest) {
+        self.pending_source_bytes -= request.source_len;
+        self.pending_output_bytes -= request.uncompressed_size;
+    }
+
+    fn finish_request(
+        &mut self,
+        id: StorageQueueId,
+        request: StorageRequest,
+        result: RequestResult,
+    ) -> StorageCompletion {
+        self.release_request(&request);
+        if let Err(error) = &result {
+            self.queues
+                .get_mut(&id)
+                .expect("processing queue exists")
+                .record_failure(&request, error);
+        }
+        StorageCompletion::Request {
+            queue: id,
+            tag: request.cancellation_tag,
+            result,
+        }
+    }
+
+    /// Publish at most one completion without waiting for worker I/O or decode.
+    /// Returns None when no command is ready to publish or this factory uses
+    /// the inline scheduler. Continue polling to reap discarded worker jobs.
+    pub fn poll_next(&mut self) -> Option<StorageCompletion> {
+        let mut pool = self.workers.take()?;
+        while let Ok((id, result)) = pool.results.get_mut().expect("storage results").try_recv() {
+            pool.flights
+                .get_mut(&id)
+                .expect("active storage request")
+                .result = Some(result);
+        }
+        pool.flights.retain(|id, flight| {
+            if flight.result.is_none() || (!flight.cancelled && self.queues.contains_key(id)) {
+                return true;
+            }
+            if let Some(queue) = self.queues.get_mut(id) {
+                queue.in_flight = false;
+            }
+            self.release_request(&flight.request);
+            false
+        });
+
+        let ready_request = pool.flights.iter().filter_map(|(&id, flight)| {
+            let queue = self.queues.get(&id)?;
+            flight.result.as_ref()?;
+            Some((id, queue.priority, flight.sequence, true))
+        });
+        let ready_marker = self
+            .next_queued(|command| !matches!(command, Command::Request(_)))
+            .map(|(id, priority, sequence)| (id, priority, sequence, false));
+        let next = ready_request
+            .chain(ready_marker)
+            .max_by_key(|&(_, priority, sequence, _)| (priority, Reverse(sequence)));
+        let completion = next.map(|(id, _, _, request)| {
+            if request {
+                let flight = pool.flights.remove(&id).expect("completed storage request");
+                self.queues
+                    .get_mut(&id)
+                    .expect("selected queue exists")
+                    .in_flight = false;
+                self.finish_request(
+                    id,
+                    flight.request,
+                    flight.result.expect("ready storage result"),
+                )
+            } else {
+                let command = self.pop_command(id).command;
+                self.finish_command(id, command)
+            }
+        });
+        self.workers = Some(pool);
+        self.dispatch_workers();
+        completion
     }
 
     fn execute_request(request: &StorageRequest) -> Result<Vec<u8>, StorageFailure> {
@@ -812,42 +1073,29 @@ impl StorageFactory {
     }
 
     /// Complete the next submitted command. Payloads are returned to the
-    /// scheduler owner rather than written into guest memory.
+    /// scheduler owner. An asynchronous factory instead polls without waiting.
     pub fn process_next(&mut self) -> Option<StorageCompletion> {
+        if self.workers.is_some() {
+            return self.poll_next();
+        }
         let id = self.next_ready_queue()?;
-        let command = self
-            .queues
-            .get_mut(&id)
-            .expect("selected queue exists")
-            .submitted
-            .pop_front()
-            .expect("selected submitted command exists")
-            .command;
+        let command = self.pop_command(id).command;
+        Some(self.finish_command(id, command))
+    }
+
+    fn finish_command(&mut self, id: StorageQueueId, command: Command) -> StorageCompletion {
         match command {
             Command::Request(request) => {
-                self.pending_source_bytes -= request.source_len;
-                self.pending_output_bytes -= request.uncompressed_size;
-                let tag = request.cancellation_tag;
                 let result = Self::execute_request(&request);
-                if let Err(error) = &result {
-                    self.queues
-                        .get_mut(&id)
-                        .expect("processing queue exists")
-                        .record_failure(&request, error);
-                }
-                Some(StorageCompletion::Request {
-                    queue: id,
-                    tag,
-                    result,
-                })
+                self.finish_request(id, request, result)
             }
             Command::Signal { fence, value } => {
                 fence.signal(value);
-                Some(StorageCompletion::Fence { queue: id, value })
+                StorageCompletion::Fence { queue: id, value }
             }
             Command::SetEvent(event) => {
                 event.set();
-                Some(StorageCompletion::Event { queue: id })
+                StorageCompletion::Event { queue: id }
             }
             Command::Status { array, index } => {
                 let failure = self
@@ -858,13 +1106,23 @@ impl StorageFactory {
                     .take();
                 let failed = failure.is_some();
                 array.complete(index, failure);
-                Some(StorageCompletion::Status {
+                StorageCompletion::Status {
                     queue: id,
                     index,
                     failed,
-                })
+                }
             }
         }
+    }
+}
+
+fn worker_output_charge(request: &StorageRequest) -> usize {
+    match request.compression {
+        // The frame can declare or produce more bytes than the request.
+        // Reserve the codec's full output bound before starting the job.
+        Compression::Lz4Frame => MAX_LZ4_FRAME_OUTPUT_BYTES,
+        Compression::Zlib | Compression::Deflate => request.uncompressed_size + 1,
+        Compression::None | Compression::Lz4Block => request.uncompressed_size,
     }
 }
 

@@ -131,6 +131,12 @@ error, never silently no-ops an unsupported service and never reports an
 unexpected exit as success. An unresolved import, a bad module detach, a
 mismatched exit status or a leftover guest handle each fail the launch.
 
+The separate `xenora-pe-session` supervisor reports the phase and child exit
+status or signal when its worker closes the reply pipe before Ready, Frame, or
+Done. It waits for the child's status within the configured phase deadline.
+A healthy session can still wait indefinitely for host input. An early exit
+ends the failed session without publishing Done.
+
 ## Executable acceptance fixture
 
 `fixtures/pe/xtre-startup.cpp` is an original guest program built with the

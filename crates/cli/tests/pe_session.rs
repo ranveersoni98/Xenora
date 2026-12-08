@@ -610,6 +610,14 @@ fn admission_and_instruction_budget_failures_publish_no_completion() {
         rejected.diagnostics
     );
 
+    assert!(
+        rejected.diagnostics.contains(
+            "worker exited during startup before completing the protocol (exit status: 125)"
+        ),
+        "{}",
+        rejected.diagnostics
+    );
+
     let exhausted = Session::start(command(&path, None).args(["--max-steps", "1"])).finish();
     exhausted.assert_code(125);
     assert!(exhausted.lines.is_empty(), "{:?}", exhausted.lines);
@@ -640,7 +648,18 @@ fn guest_protocol_and_cleanup_failures_never_publish_done() {
             "{variant}: {:?}",
             completed.lines,
         );
-        assert!(!completed.diagnostics.is_empty(), "{variant}");
+        let phase = if variant == "leak" {
+            "shutdown"
+        } else {
+            "frame"
+        };
+        assert!(
+            completed.diagnostics.contains(&format!(
+                "worker exited during {phase} before completing the protocol (exit status: 125)"
+            )),
+            "{variant}: {}",
+            completed.diagnostics
+        );
     }
 }
 

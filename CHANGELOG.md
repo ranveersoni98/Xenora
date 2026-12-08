@@ -195,6 +195,8 @@ exact revision and known limitations.
 ### Added
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 
+- Document the native CoreAudio ring snapshots and measured HAL client intervals for the authored XAudio2 and WASAPI witness (#3012).
+
 - Add a native SDK Metal I/O benchmark that measures prepared-file encoding, completion and host readback with exact authored bytes and matched queue settings (#3012).
 
 - Report the active Metal device’s argument-buffer tier, BC texture compression support, and threadgroup dimension and memory limits in the opt-in hosted worker ledger (#3012).

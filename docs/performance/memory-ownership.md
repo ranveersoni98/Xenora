@@ -13,7 +13,7 @@ The performance integration branch starts at [`0f618439`](https://github.com/ran
 | Input, XAudio2, audio, streaming, package VFS, media, XTRE, saves, profiles, runtime services and CLI launch | [V67 runtime draft](https://github.com/ranveersoni98/Xenora/pull/3017), opened after the measurement baseline was refreshed. | Run targeted existing witnesses. A V67 integration commit and interface handoff are needed before touching these shared paths. |
 | `scripts/perf-lab.py`, `scripts/perf-guest-frames.py`, `scripts/perf-memory-stress.sh`, `docs/performance/` | V68 lab and evidence. Uses existing native build targets. | Run measurements and document ownership, results and limits. |
 
-The V66 pull request and Overdrive change different files. The V67 draft at `b04903f9d1fb2ad3e67d7851ed2d87990235d79f` shares only `CHANGELOG.md` with Overdrive. A local `git merge-tree` check found no textual conflict. Runtime integration and post-integration measurements are still pending.
+The V66 pull request and Overdrive change different files. The V67 draft at `5f89923227de5220d7e17c3965a77ff8481a29ba` shares only `CHANGELOG.md` with Overdrive. A local `git merge-tree` check found no textual conflict. Runtime integration and post-integration measurements are still pending.
 
 ## Accounting boundaries
 
@@ -24,8 +24,25 @@ The V66 pull request and Overdrive change different files. The V67 draft at `b04
 | Guest instruction source copies | Stored once per DBT cache entry, including budget-limited variants. Dropped on replacement or epoch recycling. | `cached_source_bytes` totals stored payload. Aliases between guest mappings have separate lookup entries if translated independently. |
 | Decoded instructions | Shared-semantics calls embed addresses into owned instruction arrays. A retired translation can retain its array until the native-code epoch ends. | `retained_instruction_bytes` counts those array payloads. Heap allocator overhead and collection capacity are outside this figure. |
 | JIT native code | Executable mapping owned by the DBT. Recycling retires code and pointers and resets the allocation cursor. | `code_cache_capacity_bytes` is virtual mapping capacity. `code_cache_used_bytes` is the occupied range before the cursor, including padding. Recycling alone does not establish a physical footprint drop. |
-| Metal backing | Shared buffers, private textures and staging resources. In-flight resources have to survive through GPU completion. | To attribute overlapping storage, track backing identity, generation, alias, ownership and dirty ranges. Report the Metal allocation counter and recommended working set independently of process footprint. The authored worker trace records the device allocation counter only. Reclamation requires a valid rehydration source. |
+| Metal backing | Shared buffers, private textures and staging resources. In-flight resources have to survive through GPU completion. | Report the native device allocation counter and its working-set recommendation independently of process footprint. Per-resource attribution requires backing identity, generation, alias, ownership and dirty ranges. Reclamation requires a valid rehydration source. |
 | Process and system | macOS charges memory to the benchmark process and reports system-wide swap use. | The lab reports peak footprint and resident set independently. System swap before and after each run includes other processes. Internal payload, Metal allocation and process peaks overlap, so they cannot be added as a total. |
+
+## Hosted worker report
+
+`XENORA_MEMORY_LEDGER=1` enables one JSON summary on standard error for a hosted PE session worker. Collect the `memory-ledger ` line, or use `scripts/perf-guest-frames.py --memory-ledger` to save `memory-ledger.json` from an exact-pixel Metal validation run. The report includes no asset contents, guest addresses, paths, or device identifiers. Its counters describe the individual worker and the system-wide VM queries explicitly carry a `system_` prefix.
+
+| Report group | Meaning |
+| --- | --- |
+| `process_*` and `system_*` | Resident and charged physical footprint, process anonymous and compressed attributed bytes, system compressor storage, and used swap. The task fields are checked against the returned Mach ABI field count. System-wide readings reflect all processes. |
+| `guest_occupied_virtual_union_bytes` | Union of the address ranges occupied by guest mappings and virtual reservations, including reserved spans without host backing. |
+| `guest_*_mapping_length_sum_bytes` | Logical extents of mapped guest ranges. The heap counter includes private heaps. Dense virtual and XMem mappings share a counter. Multiple views of one backing can contribute more than once to a length sum. |
+| `guest_xmem_sparse_unique_payload_bytes` | Materialized sparse XMem bytes counted once per physical backing, including detached tokens still owned by the guest. Aliases contribute to the corresponding mapped length sum without duplicating payload. |
+| `jit_*` | Hard virtual capacity, active publication limit, bytes before the current code cursor, stored guest source and retained decoded arrays. The counters exclude allocator overhead. |
+| `metal_device` and `metal_device_allocated_bytes` | Actual native renderer device. Reports highest queryable Apple GPU family, Metal 4 family support, unified memory, maximum buffer length, advisory working set, and device allocation size. |
+
+Readings carry the first available value, the value at the latest observation, the largest sample and the number of available values. Unavailable readings use `null`, while a measured zero is numeric. The worker samples host counters at scope entry and exit, and samples guest, JIT and Metal at the first hosted DBT boundary, at most once per 250 ms during execution, and at normal guest exit. The exit summary can observe the device already released. A shorter transient allocation can fall between samples. Device allocation, host footprint, and guest and JIT payload overlap. The report has no grand total. [Mach task ABI](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/task_info.h) · [Mach VM statistics ABI](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/vm_statistics.h)
+
+Private heap payload and capacity, file-backed and copy-on-write identities, dirty bytes, and per-resource Metal, audio, streaming, descriptor and pipeline ownership still need classification. Access to additional guest backing information is pending [mapping-owner coordination](https://github.com/ranveersoni98/Xenora/issues/203#issuecomment-7533516681).
 
 ## Hosted JIT profiles
 

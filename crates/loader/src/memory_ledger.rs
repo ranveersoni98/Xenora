@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded memory observations for a single hosted PE worker.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use crate::dbt::DbtEngine;
+use crate::dbt_pressure::observed_pressure;
+use crate::host_memory::HostMemorySnapshot;
+use crate::memory::GuestMemory;
+
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Reading from the Metal device that the worker actually uses for rendering.
+#[derive(Clone, Copy, Debug)]
+pub struct MetalMemoryReading {
+    pub allocated_bytes: u64,
+    pub recommended_working_set_bytes: u64,
+    pub max_buffer_length_bytes: u64,
+    pub unified_memory: bool,
+    pub highest_known_apple_family: Option<u16>,
+    pub metal4_family_supported: bool,
+}
+
+/// Owns the worker-local ledger and writes its summary to stderr on drop.
+/// The guard is bound to the thread that drives the guest scheduler.
+#[must_use]
+pub struct MemoryLedgerScope {
+    active: bool,
+    thread: PhantomData<Rc<()>>,
+}
+
+thread_local! {
+    static LEDGER: RefCell<Option<Ledger>> = const { RefCell::new(None) };
+}
+
+impl MemoryLedgerScope {
+    /// Enable through `XENORA_MEMORY_LEDGER=1`. A nested scope leaves the
+    /// worker's existing measurement in place.
+    pub fn from_environment() -> Self {
+        let requested = std::env::var_os("XENORA_MEMORY_LEDGER").is_some_and(|value| value == "1");
+        let active = requested
+            && LEDGER.with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                if slot.is_some() {
+                    return false;
+                }
+                *slot = Some(Ledger::new());
+                true
+            });
+        Self {
+            active,
+            thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for MemoryLedgerScope {
+    fn drop(&mut self) {
+        if self.active {
+            let ledger = LEDGER.with(|cell| cell.borrow_mut().take());
+            if let Some(report) = ledger.map(Ledger::finish) {
+                let _ = writeln!(std::io::stderr().lock(), "memory-ledger {report}");
+            }
+        }
+    }
+}
+
+/// Whether the current worker thread is collecting memory observations.
+pub fn is_active() -> bool {
+    LEDGER.with(|cell| cell.try_borrow().is_ok_and(|slot| slot.is_some()))
+}
+
+/// Register a reading of the installed device without extending its lifetime.
+/// The callback is only kept inside the current thread's opted-in scope.
+pub fn register_metal_device(probe: impl Fn() -> Option<MetalMemoryReading> + 'static) {
+    LEDGER.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(ledger) = slot.as_mut()
+        {
+            ledger.metal_probe = Some(Box::new(probe));
+        }
+    });
+}
+
+pub(crate) fn sample(engine: &DbtEngine, memory: &GuestMemory, process_exit: bool) {
+    LEDGER.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(ledger) = slot.as_mut() else { return };
+        let now = Instant::now();
+        if ledger
+            .last_sample
+            .is_some_and(|last| now.duration_since(last) < SAMPLE_INTERVAL)
+            && !process_exit
+        {
+            return;
+        }
+        ledger.last_sample = Some(now);
+        ledger.sample_boundaries += 1;
+        ledger.record_host();
+        ledger.record_guest(memory);
+        ledger.record_jit(engine);
+        ledger.record_metal();
+    });
+}
+
+struct Ledger {
+    start: Instant,
+    last_sample: Option<Instant>,
+    sample_boundaries: u64,
+    guest_boundaries: u64,
+    metrics: BTreeMap<&'static str, Reading>,
+    metal_probe: Option<Box<dyn Fn() -> Option<MetalMemoryReading>>>,
+    metal: Option<MetalMemoryReading>,
+    pressure: &'static str,
+}
+
+#[derive(Default)]
+struct Reading {
+    count: u64,
+    first: Option<u64>,
+    latest_observation: Option<u64>,
+    sampled_peak: Option<u64>,
+}
+
+impl Reading {
+    fn record(&mut self, value: Option<u64>) {
+        self.latest_observation = value;
+        if let Some(value) = value {
+            self.count += 1;
+            self.first.get_or_insert(value);
+            self.sampled_peak = self.sampled_peak.max(Some(value));
+        }
+    }
+}
+
+impl Ledger {
+    fn new() -> Self {
+        let mut ledger = Self {
+            start: Instant::now(),
+            last_sample: None,
+            sample_boundaries: 1,
+            guest_boundaries: 0,
+            metrics: BTreeMap::new(),
+            metal_probe: None,
+            metal: None,
+            pressure: "unknown",
+        };
+        ledger.record_host();
+        ledger
+    }
+
+    fn record(&mut self, metrics: &[(&'static str, Option<u64>)]) {
+        for &(name, value) in metrics {
+            self.metrics.entry(name).or_default().record(value);
+        }
+    }
+
+    fn record_host(&mut self) {
+        let host = HostMemorySnapshot::capture();
+        self.pressure = observed_pressure();
+        self.record(&[
+            ("process_resident_bytes", host.resident_bytes),
+            (
+                "process_physical_footprint_bytes",
+                host.physical_footprint_bytes,
+            ),
+            ("process_compressed_attributed_bytes", host.compressed_bytes),
+            ("process_anonymous_attributed_bytes", host.anonymous_bytes),
+            (
+                "system_compressor_storage_bytes",
+                host.system_compressor_bytes,
+            ),
+            ("system_swap_used_bytes", host.system_swap_used_bytes),
+        ]);
+    }
+
+    fn record_guest(&mut self, memory: &GuestMemory) {
+        let occupied = memory
+            .occupied_intervals()
+            .into_iter()
+            .map(|(start, end)| end - start)
+            .sum();
+        let (mapped, virtual_allocations, heap) = memory.usage();
+        let (xmem_mapped, xmem_backing) = memory.wave50_xmem_usage();
+        self.guest_boundaries += 1;
+        self.record(&[
+            ("guest_occupied_virtual_union_bytes", Some(occupied)),
+            ("guest_mapping_length_sum_bytes", Some(mapped)),
+            (
+                "guest_virtual_and_xmem_mapping_length_sum_bytes",
+                Some(virtual_allocations),
+            ),
+            ("guest_heap_mapping_length_sum_bytes", Some(heap)),
+            (
+                "guest_xmem_sparse_mapping_length_sum_bytes",
+                Some(xmem_mapped),
+            ),
+            ("guest_xmem_sparse_unique_payload_bytes", Some(xmem_backing)),
+        ]);
+    }
+
+    fn record_jit(&mut self, engine: &DbtEngine) {
+        let jit = engine.profile();
+        self.record(&[
+            (
+                "jit_mapping_capacity_bytes",
+                Some(jit.code_cache_capacity_bytes as u64),
+            ),
+            (
+                "jit_occupied_code_bytes",
+                Some(jit.code_cache_used_bytes as u64),
+            ),
+            (
+                "jit_publication_limit_bytes",
+                Some(jit.code_cache_publication_limit_bytes as u64),
+            ),
+            (
+                "jit_cached_guest_source_bytes",
+                Some(jit.cached_source_bytes as u64),
+            ),
+            (
+                "jit_retained_decoded_instruction_bytes",
+                Some(jit.retained_instruction_bytes as u64),
+            ),
+        ]);
+    }
+
+    fn record_metal(&mut self) {
+        let reading = self.metal_probe.as_ref().and_then(|probe| probe());
+        if reading.is_some() {
+            self.metal = reading;
+        }
+        self.record(&[(
+            "metal_device_allocated_bytes",
+            reading.map(|value| value.allocated_bytes),
+        )]);
+    }
+
+    fn finish(mut self) -> String {
+        self.sample_boundaries += 1;
+        self.record_host();
+        self.record_metal();
+        self.json()
+    }
+
+    fn json(&self) -> String {
+        fn number(out: &mut String, value: Option<u64>) {
+            if let Some(value) = value {
+                let _ = write!(out, "{value}");
+            } else {
+                out.push_str("null");
+            }
+        }
+
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "{{\"schema_version\":1,\"scope\":\"hosted_pe_worker\",\"sample_boundaries\":{},\"guest_sample_boundaries\":{},\"elapsed_ns\":{},\"latest_os_pressure_event\":\"{}\",\"metal_device\":",
+            self.sample_boundaries,
+            self.guest_boundaries,
+            self.start.elapsed().as_nanos(),
+            self.pressure
+        );
+        if let Some(metal) = self.metal {
+            let _ = write!(
+                out,
+                "{{\"recommended_working_set_bytes\":{},\"max_buffer_length_bytes\":{},\"unified_memory\":{},\"metal4_family_supported\":{},\"highest_known_apple_family\":",
+                metal.recommended_working_set_bytes,
+                metal.max_buffer_length_bytes,
+                metal.unified_memory,
+                metal.metal4_family_supported
+            );
+            number(&mut out, metal.highest_known_apple_family.map(u64::from));
+            out.push('}');
+        } else {
+            out.push_str("null");
+        }
+        out.push_str(",\"readings\":{");
+        for (index, (name, value)) in self.metrics.iter().enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "\"{name}\":{{\"available_samples\":{},\"first\":",
+                value.count
+            );
+            number(&mut out, value.first);
+            out.push_str(",\"latest_observation\":");
+            number(&mut out, value.latest_observation);
+            out.push_str(",\"sampled_peak\":");
+            number(&mut out, value.sampled_peak);
+            out.push('}');
+        }
+        out.push_str("}}");
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn memory_ledger_distinguishes_unavailable_readings_from_zero() {
+        let mut ledger = Ledger::new();
+        ledger.record(&[("test_bytes", None)]);
+        ledger.record(&[("test_bytes", Some(0))]);
+        ledger.record(&[("test_bytes", Some(8))]);
+        ledger.record(&[("test_bytes", Some(3))]);
+        ledger.record(&[("test_bytes", None)]);
+        assert!(ledger.json().contains(
+            "\"test_bytes\":{\"available_samples\":3,\"first\":0,\"latest_observation\":null,\"sampled_peak\":8}"
+        ));
+    }
+
+    #[test]
+    fn memory_ledger_renders_native_device_metadata_separately() {
+        let mut ledger = Ledger::new();
+        ledger.metal_probe = Some(Box::new(|| {
+            Some(MetalMemoryReading {
+                allocated_bytes: 4096,
+                recommended_working_set_bytes: 32768,
+                max_buffer_length_bytes: 16384,
+                unified_memory: true,
+                highest_known_apple_family: Some(7),
+                metal4_family_supported: false,
+            })
+        }));
+        ledger.record_metal();
+        let report = ledger.json();
+        assert!(
+            report.contains(
+                "\"metal_device_allocated_bytes\":{\"available_samples\":1,\"first\":4096"
+            )
+        );
+        assert!(report.contains("\"recommended_working_set_bytes\":32768"));
+        assert!(report.contains("\"highest_known_apple_family\":7"));
+        assert!(!report.contains("total_bytes"));
+    }
+
+    #[test]
+    fn memory_ledger_keeps_aliased_virtual_spans_and_one_sparse_payload() {
+        const PAGE: u64 = 65_536;
+        const SCRATCH: u64 = 0x100000;
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        memory
+            .map_region(SCRATCH, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(SCRATCH, 1).unwrap();
+        memory
+            .cxiv_allocate_pages(0x280, SCRATCH, SCRATCH + 8)
+            .unwrap();
+        let token = memory.read_u64(SCRATCH + 8).unwrap();
+        let alias = memory.wave48_reserve_gpu_va(0, 3 * PAGE).unwrap();
+        memory.write_u64(SCRATCH + 16, alias).unwrap();
+        memory.write_u64(SCRATCH + 24, alias + PAGE).unwrap();
+        memory.write_u64(SCRATCH + 32, token).unwrap();
+        memory.write_u64(SCRATCH + 40, token).unwrap();
+        assert_eq!(
+            memory.phoenix_scatter_map(SCRATCH + 16, 2, SCRATCH + 32),
+            Ok(())
+        );
+        memory.write_u8(alias, 0x42).unwrap();
+        assert_eq!(memory.read_u8(alias + PAGE), Ok(0x42));
+
+        let mut ledger = Ledger::new();
+        ledger.record_guest(&memory);
+        let observed = |name| ledger.metrics[name].latest_observation.unwrap();
+        assert_eq!(
+            observed("guest_occupied_virtual_union_bytes"),
+            4096 + 3 * PAGE
+        );
+        assert_eq!(observed("guest_mapping_length_sum_bytes"), 4096 + 2 * PAGE);
+        assert_eq!(
+            observed("guest_xmem_sparse_mapping_length_sum_bytes"),
+            2 * PAGE
+        );
+        assert_eq!(observed("guest_xmem_sparse_unique_payload_bytes"), 4096);
+    }
+}

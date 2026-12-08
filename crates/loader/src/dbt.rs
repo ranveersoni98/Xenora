@@ -19,6 +19,7 @@ use crate::dbt_pressure::{
 };
 use crate::jit::{JitBlock, JitBranchSite, JitError, JitMemory};
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
+use crate::memory_ledger;
 use crate::x86_decode::{
     Encoding, Insn, MAX_INSTRUCTION_LEN, MemOperand, RegOperand, RmOperand, Segment, decode,
 };
@@ -892,6 +893,7 @@ pub struct DbtEngine {
     recycle_jit_on_exhaustion: bool,
     jit_recycles: u64,
     cache_pressure: Option<CachePressure>,
+    report_memory: bool,
     #[cfg(test)]
     simulated_pressure: std::collections::VecDeque<(PressureSample, Instant)>,
     #[cfg(test)]
@@ -950,6 +952,7 @@ impl DbtEngine {
             recycle_jit_on_exhaustion: false,
             jit_recycles: 0,
             cache_pressure: None,
+            report_memory: false,
             #[cfg(test)]
             simulated_pressure: std::collections::VecDeque::new(),
             #[cfg(test)]
@@ -992,6 +995,7 @@ impl DbtEngine {
         let capacity = profiled_jit_capacity(profile, host_ram, override_mib.as_deref());
         let mut engine = Self::new(capacity)?;
         engine.set_jit_recycling(true);
+        engine.report_memory = memory_ledger::is_active();
         if watch_host_pressure() {
             engine.cache_pressure = Some(CachePressure::new(current_pressure()));
         }
@@ -1365,8 +1369,14 @@ impl DbtEngine {
                 exit_reason: ExitReason::ProcessExit(status),
             };
         }
+        if self.report_memory {
+            memory_ledger::sample(self, memory, false);
+        }
         let result = self.execute(cpu, memory, max_instructions, exact);
         if let ExitReason::ProcessExit(status) = result.exit_reason {
+            if self.report_memory {
+                memory_ledger::sample(self, memory, true);
+            }
             self.exited = Some(status);
         }
         result
@@ -1958,12 +1968,17 @@ fn decode_block(
     block_limit: usize,
 ) -> Result<DecodedBlock, ExitReason> {
     let mut decoded = Vec::with_capacity(block_limit);
-    let mut fetched = Vec::with_capacity(block_limit * 8);
+    // Capture on the stack and allocate only the final source slice.
+    let mut fetched = [0; MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN];
+    let mut fetched_len = 0;
     let mut rip = start_rip;
     while decoded.len() < block_limit {
         let insn = decode(rip, |address| {
             let byte = memory.fetch_instruction_byte(address)?;
-            fetched.push(byte);
+            if let Some(slot) = fetched.get_mut(fetched_len) {
+                *slot = byte;
+            }
+            fetched_len += 1;
             Ok(byte)
         })
         .map_err(ExitReason::from)?;
@@ -1977,8 +1992,10 @@ fn decode_block(
         }
     }
     let expected_source_len = rip.wrapping_sub(start_rip) as usize;
-    let source = if fetched.len() == expected_source_len {
-        fetched.into_boxed_slice()
+    let source = if fetched_len == expected_source_len
+        && let Some(bytes) = fetched.get(..fetched_len)
+    {
+        Box::from(bytes)
     } else {
         // Keep the contract exact if a decoder form ever consumes bytes
         // outside its reported length.
@@ -4529,6 +4546,32 @@ mod tests {
         let result = engine.run(&mut cpu, memory, limit);
         assert_eq!(result.exit_reason, ExitReason::Halt);
         cpu.get(Register::Rax)
+    }
+
+    #[test]
+    fn decode_block_captures_only_the_complete_instructions_in_its_budget() {
+        let mov_rax = [0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut code = mov_rax.repeat(MAX_BLOCK_INSTRUCTIONS);
+        code.extend_from_slice(&mov_rax[..4]);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+
+        for limit in [1, MAX_BLOCK_INSTRUCTIONS] {
+            let block = decode_block(&memory, ENTRY, limit).unwrap();
+            let len = limit * mov_rax.len();
+            assert_eq!(block.insns.len(), limit);
+            assert_eq!(block.next_rip, ENTRY + len as u64);
+            assert_eq!(block.source.as_ref(), &code[..len]);
+        }
+
+        let partial = ENTRY + (MAX_BLOCK_INSTRUCTIONS * mov_rax.len()) as u64;
+        assert!(matches!(
+            decode_block(&memory, partial, 1),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address)))
+                if address == ENTRY + code.len() as u64
+        ));
     }
 
     #[test]

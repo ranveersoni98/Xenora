@@ -183,6 +183,15 @@ pub(crate) fn current_pressure() -> PressureSample {
     PressureSample(OBSERVED.load(Ordering::Relaxed))
 }
 
+pub(crate) fn observed_pressure() -> &'static str {
+    match current_pressure().latest() {
+        Pressure::Unknown => "unknown",
+        Pressure::Normal => "normal",
+        Pressure::Warning => "warning",
+        Pressure::Critical => "critical",
+    }
+}
+
 pub(crate) fn watch_host_pressure() -> bool {
     *INSTALLED.get_or_init(install_source)
 }

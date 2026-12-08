@@ -16,6 +16,7 @@ use xenora::persistent_session::{
     SessionProtocolConfig, SessionRequest, check_open_handles, new_replay_clock,
 };
 use xenora_loader::graphics::FramePresentation;
+use xenora_loader::memory_ledger::MemoryLedgerScope;
 use xenora_loader::module_graph::PackageModule;
 use xenora_loader::module_layout::ModuleLayoutArena;
 use xenora_loader::module_store::ProvisionedModuleStore;
@@ -45,6 +46,7 @@ const LAYOUT: StartupLayout = StartupLayout {
 const MAIN_TEB: u64 = LAYOUT.tls_base + 0x10000;
 
 pub(super) fn run(options: &Options) -> Result<(), String> {
+    let memory_ledger = MemoryLedgerScope::from_environment();
     let session_started = options.frame_profile.then(Instant::now);
     let guest_export = if let Some(GuestExport::Worker {
         guest_path,
@@ -252,6 +254,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
             started.elapsed(),
         ))?;
     }
+    drop(memory_ledger);
     send(&Reply::Done)
 }
 

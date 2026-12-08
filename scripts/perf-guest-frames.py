@@ -204,6 +204,8 @@ def benchmark(options):
         if not key.startswith(("XENORA_", "MTL_", "METAL_"))
     }
     env["XENORA_MEMORY_PROFILE"] = options.memory_profile
+    if options.jit_cache_mib is not None:
+        env["XENORA_JIT_CACHE_MIB"] = str(options.jit_cache_mib)
     env["MTL_DEBUG_LAYER"] = "0"
     env["MTL_SHADER_VALIDATION"] = "0"
     phase_timeout = min(15, options.timeout)
@@ -219,6 +221,7 @@ def benchmark(options):
         "resolution": [4, 3],
         "graphics_backend": "metal",
         "memory_profile_policy_requested": options.memory_profile,
+        "jit_cache_mib_requested": options.jit_cache_mib,
         "inputs": inputs,
         "input_protocol": "Scripted requests prequeued on stdin with no user think time.",
         "timed_runs": options.runs,
@@ -247,6 +250,8 @@ def benchmark(options):
     # Verify an ordinary run before gathering timings. Each timed run repeats
     # the exact output check before contributing any timing samples.
     validation_env = dict(env, MTL_DEBUG_LAYER="1", MTL_SHADER_VALIDATION="1", XENORA_JIT_TRACE="1")
+    if options.memory_ledger:
+        validation_env["XENORA_MEMORY_LEDGER"] = "1"
     diagnostics, _ = run_session(
         command, validation_env, requests, expected, output, "validation", options.timeout
     )
@@ -258,7 +263,36 @@ def benchmark(options):
         not jit_startup or f"memory_profile={PROFILE_NAMES[options.memory_profile]} " not in jit_startup
     ):
         raise ValueError("hosted runtime did not report the requested JIT profile")
+    if options.jit_cache_mib is not None:
+        if jit_startup is None:
+            raise ValueError("hosted runtime did not report a JIT cache capacity")
+        capacity = int(jit_startup.split("capacity_bytes=", 1)[1].split()[0])
+        requested = options.jit_cache_mib * 1024 * 1024
+        if capacity <= 0 or capacity > requested or (options.memory_profile == "auto" and capacity != requested):
+            raise ValueError("hosted runtime did not apply the requested JIT cache ceiling")
     metadata["observed_jit_startup"] = jit_startup
+    if options.memory_ledger:
+        ledgers = [
+            json.loads(line.removeprefix("memory-ledger "))
+            for line in diagnostics.splitlines()
+            if line.startswith("memory-ledger ")
+        ]
+        if (
+            len(ledgers) != 1 or ledgers[0]["schema_version"] != 1
+            or ledgers[0]["scope"] != "hosted_pe_worker"
+            or not ledgers[0]["guest_sample_boundaries"] or ledgers[0]["metal_device"] is None
+        ):
+            raise ValueError("native validation worker did not report guest and Metal memory")
+        readings = ledgers[0]["readings"]
+        for key in (
+            "process_resident_bytes", "process_physical_footprint_bytes",
+            "guest_occupied_virtual_union_bytes", "jit_mapping_capacity_bytes",
+            "metal_device_allocated_bytes",
+        ):
+            if not readings.get(key, {}).get("available_samples"):
+                raise ValueError(f"native validation worker did not observe {key}")
+        write_json(output / "memory-ledger.json", ledgers[0])
+    metadata["memory_ledger_in_validation_only"] = options.memory_ledger
     write_json(output / "manifest.json", metadata)
     runs = []
     before = power_state()
@@ -267,6 +301,8 @@ def benchmark(options):
         diagnostics, elapsed = run_session(
             [*command, "--frame-profile"], env, requests, expected, output, label, options.timeout
         )
+        if any(line.startswith("memory-ledger ") for line in diagnostics.splitlines()):
+            raise ValueError("a timed worker unexpectedly enabled the memory sampler")
         frames, worker = timings(diagnostics, len(inputs))
         record = {"process_wall_ns": elapsed, "frames": frames, "worker": worker}
         write_json(output / f"{label}.json", record)
@@ -310,6 +346,8 @@ def main():
     parser.add_argument("--timeout", default=45, type=bounded_int(1, 120), help="seconds per process")
     parser.add_argument("--build-label", default="unknown", help="build configuration of the supplied binary")
     parser.add_argument("--memory-profile", default="auto", choices=PROFILE_NAMES)
+    parser.add_argument("--jit-cache-mib", type=bounded_int(1, 256), help="override the hosted JIT ceiling")
+    parser.add_argument("--memory-ledger", action="store_true", help="sample memory in the untimed validation worker")
     options = parser.parse_args()
     try:
         benchmark(options)

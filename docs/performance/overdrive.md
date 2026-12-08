@@ -128,6 +128,40 @@ The hosted pressure regression injects a warning while a native chain has return
 
 A separate Instruments Metal System Trace attached to the worker before submitting the 30 original inputs. All 30 frames still matched. Instruments exported 19 intervals for that worker’s `MTLDevice.currentAllocatedSize`, each at 393,216 bytes (384 KiB). The per-resource allocation and application command-submission tables were empty, so this sample cannot attribute bytes to individual resources or enumerate submissions. The sampled device bytes overlap process memory and are reported separately from the benchmark process peaks.
 
+## Cold guest-source capture
+
+The cold decoder holds up to sixteen 15-byte instructions in a bounded stack buffer. On successful decode it allocates an exact boxed source slice for verification. The previous path could grow the temporary vector and resize it when retaining the bytes. A targeted regression compares captured source and instruction order at several block budgets and checks the fault address on truncated input. Independent source review traced the same bytes through validation of persisted translations.
+
+On the loaded M1 Max, five alternating pairs per workload compared the capture change in isolation against `58fa9a008dde5b3cc39a1de1ac81188b7d37d126`. Each sample group used 201 samples and ten warmups with identical release fat LTO settings. The pairs matched guest steps, instruction counts, output, emitted native code size and dispatch counters. One-minute load was 41.37–51.53 across ten logical CPUs.
+
+| Checked-memory phase and percentile | Previous µs | Exact source allocation µs | Median paired change |
+| --- | ---: | ---: | ---: |
+| Cold execution p50 | 1,094.75 | 1,078.21 | −2.24% |
+| Cold execution p95 | 1,233.96 | 1,172.71 | −4.50% |
+| Cold execution p99 | 1,410.79 | 1,280.42 | −10.25% |
+| Instrumented decode | 356.32 | 317.84 | −8.56% |
+
+Checked memory improved in all five pairs for these rows. Cold p50 moved by +0.25% on the add chain, +0.03% on the CPU frame loop and +0.62% on the branch loop. Branch cold p95 increased 8.74% and checked-memory warm p99 increased 11.45%. The host was heavily loaded and the candidate changes only cold translation. These results establish a checked-memory cold improvement in this run. They leave the tail and warm variation unexplained.
+
+An Instruments Allocations recording stalled after launch and produced no usable allocation counts. The source change removes growth of the temporary source vector. The change in allocation calls and bytes was not measured.
+
+## Hosted worker memory samples
+
+Two native M1 Max runs used identical original 4×3 guest input and verified 120 exact frames per configuration, including 90 timed frames. The memory report was collected in each separate Metal API and shader validation worker. The timed workers had validation and the ledger disabled. `8gib` used the explicit `--jit-cache-mib 1` setting. Both configurations executed the same guest and compiled the same quantity of native code.
+
+| Worker metric in bytes | `auto` | `8gib`, 1 MiB JIT |
+| --- | ---: | ---: |
+| Guest occupied virtual union, sampled peak | 1,074,256 | 1,074,256 |
+| JIT hard mapping capacity | 134,217,728 | 1,048,576 |
+| JIT occupied code, sampled peak | 30,500 | 30,500 |
+| JIT retained guest source and decoded arrays, respectively | 1,207 / 1,400 | 1,207 / 1,400 |
+| Worker charged footprint, sampled peak | 136,610,776 | 136,463,320 |
+| Worker resident size, sampled peak | 120,242,176 | 120,078,336 |
+| Metal device allocation, first / sampled peak | 18,087,936 / 24,723,456 | 18,087,936 / 24,723,456 |
+| System swap used, first / last | 1,677,524,992 / 1,677,524,992 | 1,677,524,992 / 1,677,524,992 |
+
+Each validation worker recorded four host observations and two guest samples. The native device reported a recommended working set of 26,800,603,136 bytes, a maximum buffer length of 20,100,448,256 bytes, unified memory, Apple family 7 and Metal 4 family support through `supportsFamily`. System compressor storage decreased by about 4.7 MiB during the auto sample and 1.9 MiB during the smaller-cap sample. This counter includes activity from other processes. No OS pressure notification reached either worker during sampling. The sampled footprint difference across two runs cannot establish a capacity saving. Driver validation accounts for a different measurement configuration than the earlier worker-targeted Metal System Trace. Compare device counts only under matching validation settings. See [field definitions](memory-ownership.md#hosted-worker-report).
+
 ## Storage, audio and expanded Metal startup baselines
 
 - **Metal I/O.** Three standalone native test invocations round-tripped 4,202,496 freshly authored bytes and checked every output byte, multiple commands, and completion event value 1. The Zlib/high-priority median was 120.9 ms (86.0–170.7 ms). The LZ4/low-priority median was 1,044.8 ms (952.1–4,333.7 ms) in those runs. Each interval includes temporary file creation, compression, Metal setup and transfer, decode and readback. The codecs used different priorities, and the intervals varied widely on the busy host. This baseline does not provide disk throughput or establish a ranking between codecs.
@@ -140,7 +174,7 @@ The native ARM64 release binaries were checked with `file`, `lipo` and `otool -L
 
 1. **Guest-source verification.** The baseline CPU frame loop spent 444 µs selecting blocks of a 758 µs instrumented execution, versus 314 µs executing native blocks. It verified 54,311 source bytes. The cached-block comparison above addresses readable executable regions without changing guest-mapping interfaces. Further work should measure first-mapping lookup and the remaining bytewise path separately.
 2. **Native GPU synchronization.** Existing compute timings make completion wait a priority. Establish equivalent V66.5 draw and presentation fixtures before changing queue or readback policy. Count submissions, copies and retained resources alongside frame times.
-3. **Guest memory and staging.** Add unique backing identities, dirty-generation and in-flight ownership accounting during the residency effort. Validate eviction and rehydration before adapting budgets to live pressure.
+3. **Guest memory and staging.** Extend the worker memory report with backing identities beyond sparse XMem, dirty generations and in-flight ownership. Validate eviction and rehydration before adapting budgets to live pressure.
 4. **Cold pipeline setup, scheduling and service latency.** Separate device bring-up, pipeline cache warmness, queue interference, storage, audio deadlines and actual presents. This change contains functional input, storage and audio witnesses. Service throughput, energy per instruction, sustained fanless performance and practical Neo memory limits remain unmeasured.
 
 The [external comparison](external-comparison.md) records the relevant third-party reports and their limitations. All Xenora measurements above use original fixtures. They establish local Apple Silicon behavior, with no commercial-title execution or Xbox hardware evidence.
@@ -194,6 +228,13 @@ for profile in auto 8gib 16gib 24gib; do
     --runs 5 --repeats 10 --memory-profile "$profile" --build-label release-fat-lto
 done
 sh scripts/perf-memory-stress.sh
+
+python3 scripts/perf-guest-frames.py \
+  --session target/aarch64-apple-darwin/release/xenora-pe-session \
+  --fixture artifacts/phoenix-v68/authored-session/authored-session.exe \
+  --output artifacts/phoenix-v68/ledger-native-8gib-1mib \
+  --runs 3 --repeats 10 --memory-profile 8gib --jit-cache-mib 1 \
+  --memory-ledger --build-label release-fat-lto
 ```
 
 

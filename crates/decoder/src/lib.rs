@@ -230,6 +230,28 @@ fn unsupported(mnemonic: &'static str, detail: &'static str) -> DecodeErrorKind 
 
 fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), DecodeErrorKind> {
     let first = word(bytes, 4)?;
+    // PHOENIX_V50_SHADER_RESOURCE_RECOVERY: GFX10 V_FMA_F32 opcode 0x14b.
+    if first & 0xffff_0000 == 0xd54b_0000 {
+        let second=word(bytes,8)?;
+        if first&0xf800!=0 || second&0x1800_0000!=0 {
+            return Err(unsupported("v_fma_f32","OP_SEL, CLAMP or OMOD needs explicit lowering"));
+        }
+        let selectors=[second&511,(second>>9)&511,(second>>18)&511];
+        let mut sources=[VectorSource::Immediate(0);3];
+        let mut length=8;
+        for (i,selector) in selectors.into_iter().enumerate(){
+            sources[i]=match selector {
+                0..=105=>VectorSource::Scalar(selector as u8),
+                256..=511=>VectorSource::Register(selector as u8),
+                128..=192=>VectorSource::Immediate(selector-128),
+                193..=208=>VectorSource::Immediate(192u32.wrapping_sub(selector)),
+                255=>{length=12;VectorSource::Immediate(word(bytes,12)?)},
+                _=>VectorSource::Immediate(phoenix_v13_fp32_inline(selector).ok_or_else(||unsupported("v_fma_f32","unsupported special source"))?),
+            };
+        }
+        return Ok((Instruction::NativeFmaF32{dst:first as u8,sources,abs:((first>>8)&7)as u8,neg:((second>>29)&7)as u8},length));
+    }
+
 
     // PHOENIX_NATIVE_BATCH_V9: VOP3 V_NOP (opcode 0x180). On GFX10,
     // any source field selecting the literal consumes an additional dword,
@@ -1746,6 +1768,8 @@ fn scalar_buffer_load_dwords(first: u32) -> Option<u8> {
         0x3d08 => Some(1),
         0x3d09 => Some(2),
         0x3d0a => Some(4),
+        0x3d0b => Some(8),
+        0x3d0c => Some(16),
         _ => None,
     }
 }
@@ -1757,7 +1781,10 @@ fn scalar_buffer_load(first: u32, second: u32, dwords: u8) -> Result<Instruction
     let mnemonic = match dwords {
         1 => "s_buffer_load_dword",
         2 => "s_buffer_load_dwordx2",
-        _ => "s_buffer_load_dwordx4",
+        4 => "s_buffer_load_dwordx4",
+        8 => "s_buffer_load_dwordx8",
+        16 => "s_buffer_load_dwordx16",
+        _ => return Err(unsupported("s_buffer_load","invalid width")),
     };
     // Bits 13-17 hold DLC, GLC and reserved bits; 21-24 of the second word are
     // reserved.
@@ -3282,3 +3309,21 @@ fn phoenix_v17_observed_vop3(){
 }
 
 // PHOENIX_FIRST_LIGHT_V17
+
+#[cfg(test)]
+#[test]
+fn phoenix_v50_wide_smem_and_fma_decode(){
+    let code=|ws:&[u32]|ws.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+    for (opcode,count) in [(0xf42c0000u32,8),(0xf4300008,16)] {
+        let d=decode(Architecture::Gfx1030,&code(&[opcode,0xfa000040,0xbf810000])).unwrap();
+        assert!(matches!(d[0].instruction,Instruction::ScalarBufferLoad{dwords,offset:64,..} if dwords==count));
+        assert_eq!(d[1].offset,8);
+    }
+    let d=decode(Architecture::Gfx1030,&code(&[0xd54b0108,0x20000000|256|(257<<9)|(258<<18),0xbf810000])).unwrap();
+    assert_eq!(d[0].instruction,Instruction::NativeFmaF32{dst:8,sources:[VectorSource::Register(0),VectorSource::Register(1),VectorSource::Register(2)],abs:1,neg:1});
+    let literal=decode(Architecture::Gfx1030,&code(&[0xd54b0008,256|(1<<9)|(255<<18),0x3f800000,0xbf810000])).unwrap();
+    assert_eq!(literal[0].byte_len,12);assert_eq!(literal[1].offset,12);
+    assert!(decode(Architecture::Gfx1030,&code(&[0xf4300001,0xfa000000])).is_err());
+    assert!(decode(Architecture::Gfx1030,&code(&[0xd54b8000,0])).is_err());
+    assert!(decode(Architecture::Gfx1030,&code(&[0xd54b0000])).is_err());
+}

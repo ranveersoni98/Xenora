@@ -901,9 +901,10 @@ impl RootSignature {
             ));
         }
         if srv.is_some() != sampler.is_some() {
-            return Err(GraphicsError::Unsupported(
-                "root signature without both an SRV and a sampler table",
-            ));
+            if require_textured_pair {return Err(GraphicsError::Unsupported("root signature without both an SRV and a sampler table"));}
+            // No incomplete legacy pair is exposed. Typed V46 resolves each
+            // register and range against the actual COM signature instead.
+            srv=None;sampler=None;
         }
         Ok(Self {
             device,
@@ -2443,7 +2444,11 @@ impl GraphicsContext {
         use xenora_shader::phoenix_v36_graphics as v36;
         // PHOENIX_V44_EXPLICIT_NATIVE: opt-in, no fallback success.
         if std::env::var_os("XENORA_PHOENIX_V44_EXPLICIT").is_some_and(|v|v=="1") && !spec.abi.vertex_buffers.is_empty() {
-            return self.phoenix_v44_create_numeric(device,vertex,pixel,vs,ps,root_signature,spec,depth_state,stencil_state);
+            let result=self.phoenix_v44_create_numeric(device,vertex,pixel,vs,ps,root_signature,spec,depth_state,stencil_state);
+            if let Err(ref error)=result{
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){eprintln!("[PHOENIX-V46-PSO-REJECT] {error:?}");}
+            }
+            return result;
         }
         if !self.devices.contains_key(&device) || vs.wave32 || ps.wave32 || vs.slot!="VS" || ps.slot!="PS" ||
             spec.render_targets.count!=1 || !matches!(spec.depth_format,0|20) || !spec.abi.vertex_buffers.is_empty() ||

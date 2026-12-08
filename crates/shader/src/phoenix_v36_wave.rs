@@ -1000,6 +1000,13 @@ fn emit_instruction(
             let value = ternary(op.lowering(), "a", "b", "c").map_err(str::to_owned)?;
             writeln!(out, "v[{dst}]={value}; vvalid[{dst}]=true; }}").unwrap();
         }
+        // PHOENIX_V50_SHADER_RESOURCE_RECOVERY: honor active EXEC lanes.
+        NativeFmaF32{dst,sources,abs,neg}=>{
+            let a=apply_float_modifiers(&read_source(sources[0])?,abs&1,neg&1);
+            let b=apply_float_modifiers(&read_source(sources[1])?,abs&2,neg&2);
+            let c=apply_float_modifiers(&read_source(sources[2])?,abs&4,neg&4);
+            writeln!(out,"if(active) {{ v[{dst}]=as_type<uint>(fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))); vvalid[{dst}]=true; }}").unwrap();
+        }
         VectorTernaryVop3 { op, dst, src0, src1, src2, abs, neg } => {
             let a = apply_float_modifiers(&read_source(src0)?, abs & 1, neg & 1);
             let b = apply_float_modifiers(&read_source(src1)?, abs & 2, neg & 2);

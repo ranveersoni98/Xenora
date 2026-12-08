@@ -381,6 +381,17 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                 let value=source(VectorSource::Register(src),&known,&scalar)?;
                 writeln!(out,"phoenix_v16_exec=phoenix_v16_exec && ({value}==0u);").unwrap();wave_masked=true;continue;
             }
+            // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
+            Instruction::NativeFmaF32{dst,sources,abs,neg}=>{
+                let mut args=Vec::with_capacity(3);
+                for (i,src) in sources.into_iter().enumerate(){
+                    let mut a=source(src,&known,&scalar)?;
+                    if abs&(1<<i)!=0{a=format!("({a}&0x7fffffffu)");}
+                    if neg&(1<<i)!=0{a=format!("({a}^0x80000000u)");}
+                    args.push(format!("as_type<float>({a})"));
+                }
+                (dst,format!("as_type<uint>(fma({},{},{}))",args[0],args[1],args[2]))
+            }
             Instruction::NativeFmacF32{dst,src0,src1}=>{
                 let a=source(src0,&known,&scalar)?;let b=source(VectorSource::Register(src1),&known,&scalar)?;let c=source(VectorSource::Register(dst),&known,&scalar)?;
                 (dst,format!("as_type<uint>(fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c})))"))

@@ -5797,7 +5797,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             Instruction::NativeScalarAddF32{..} | Instruction::NativeCndmaskImmediate{..} => return Err(error("V17 requires explicit native scalar/VCC state")),
             Instruction::NativeReadLane{..} | Instruction::NativeCmpxEqU32{..} | Instruction::NativeNullMove => return Err(error("V16 needs native Wave64 semantics")),
-            Instruction::NativeFmacF32{..} | Instruction::NativeFloatTriple{..} | Instruction::NativeExpF32{..} | Instruction::NativeBufferLoad4Offset{..} | Instruction::NativeImageStore{..} => return Err(error("V15 requires explicit native execution ABI")),
+            Instruction::NativeFmaF32{..} | Instruction::NativeFmacF32{..} | Instruction::NativeFloatTriple{..} | Instruction::NativeExpF32{..} | Instruction::NativeBufferLoad4Offset{..} | Instruction::NativeImageStore{..} => return Err(error("V15 requires explicit native execution ABI")),
             Instruction::NativeWaitCounts{..} | Instruction::NativeSampleArrayL{..} | Instruction::NativeGather4Lz{..} | Instruction::NativeBufferLoad3{..} | Instruction::NativeCompressedExport{..} | Instruction::NativeLogF32{..} => return Err(error("native V14 instruction requires native resource/execution ABI")),
             Instruction::ScalarPointerLoad {..} => return Err(error("raw scalar pointer requires native resource ABI")),
             Instruction::InterpolateMove {..} => return Err(error("interpolation move requires primitive parameter ABI")),
@@ -9228,9 +9228,9 @@ pub fn phoenix_v27_pointer_extents(code:&[u8])->Result<std::collections::BTreeMa
 /// not from a static root pointer. The value is the maximum byte end the shader
 /// addresses inside that descriptor, so a caller can require that the bound
 /// constant buffer is at least that large.
-pub fn phoenix_v45_descriptor_loads(mut code:&[u8])->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
+pub fn phoenix_v45_descriptor_loads(code:&[u8])->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
     if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("V45 native shader length");}
-    while code.ends_with(&0xbf9f0000u32.to_le_bytes()){code=&code[..code.len()-4];}
+    let code=phoenix_v47_graphics_extent(code)?;
     if code.is_empty(){return Err("V45 padding-only program");}
     let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"V45 decode")?;
     let mut loads=std::collections::BTreeMap::<u8,u32>::new();
@@ -9239,7 +9239,8 @@ pub fn phoenix_v45_descriptor_loads(mut code:&[u8])->Result<std::collections::BT
         if ended{return Err("V45 instruction after end program");}
         match item.instruction{
             Instruction::EndProgram=>ended=true,
-            Instruction::ScalarBufferLoad{resource,offset,dwords,..}=>{
+            Instruction::ScalarBufferLoad{resource,offset,dwords,soffset,..}=>{
+                if soffset.is_some()||offset%4!=0||!matches!(dwords,1|2|4|8|16){return Err("V46 scalar descriptor extent is not static");}
                 if resource%4!=0||u16::from(resource)+4>106{return Err("V45 descriptor resource quad");}
                 let end=offset.checked_add(u32::from(dwords)*4).filter(|n|*n<=65536).ok_or("V45 descriptor load extent exceeds 64 KiB")?;
                 loads.entry(resource).and_modify(|n|*n=(*n).max(end)).or_insert(end);
@@ -9260,9 +9261,9 @@ pub fn phoenix_v45_descriptor_loads(mut code:&[u8])->Result<std::collections::BT
 /// `s_load_dword` still records the fixed offset it reads. Callers must only
 /// set the flag when the stage's root signature really binds a descriptor
 /// table; the flag is not a licence to treat a raw pointer as a descriptor.
-pub fn phoenix_v45_stage_extents(mut code:&[u8],allow_descriptors:bool)->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
+pub fn phoenix_v45_stage_extents(code:&[u8],allow_descriptors:bool)->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
     if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("V27 native shader length");}
-    while code.ends_with(&0xbf9f0000u32.to_le_bytes()){code=&code[..code.len()-4];}
+    let code=phoenix_v47_graphics_extent(code)?;
     if code.is_empty(){return Err("V27 padding-only program");}
     let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"V27 decode")?;
     let mut extents=std::collections::BTreeMap::<u8,u32>::new();
@@ -9300,8 +9301,8 @@ fn phoenix_v27_pointer_extent_fixture(){
 // PHOENIX_FIRST_LIGHT_V33B: a Wave64 declaration does not by itself require
 // lane exchange. Admit only a statically lane-independent graphics subset.
 // The actual graphics compiler must still validate all inputs and linkage.
-pub fn phoenix_v33b_graphics_code(mut code:&[u8],wave32:bool)->Result<&[u8], &'static str>{
-    while code.ends_with(&0xbf9f0000u32.to_le_bytes()) {code=&code[..code.len()-4];}
+pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'static str>{
+    let code=phoenix_v47_graphics_extent(code)?;
     let decoded=decode_fixture(Architecture::Gfx1030,code).map_err(|_|"V33B graphics decode")?;
     if decoded.is_empty() || !matches!(decoded.last().map(|d|d.instruction),Some(Instruction::EndProgram)) {
         return Err("V33B graphics missing end program");
@@ -9312,8 +9313,15 @@ pub fn phoenix_v33b_graphics_code(mut code:&[u8],wave32:bool)->Result<&[u8], &'s
         let safe=match d.instruction {
             Instruction::ScalarNop{..}|Instruction::VectorNop|Instruction::InstructionPrefetch{..}|Instruction::EndProgram=>true,
             Instruction::MoveB32{src,..}|Instruction::VectorUnary{src,..}=>source_ok(src),
+            Instruction::NativeFmaF32{sources,..}=>sources.into_iter().all(source_ok),
+            Instruction::NativeFmacF32{src0,..}=>source_ok(src0),
+            Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst:0..=105,src}=>matches!(src,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105)),
             Instruction::VectorAlu{op,src0,..}=>source_ok(src0)&&!op.writes_vcc()&&matches!(op.lowering(),VectorLowering::Binary(_)),
             Instruction::VectorUnaryVop3{..}|Instruction::VectorIntegerTernaryVop3{..}=>true,
+            // PHOENIX_V49_SIGNATURE_RECOVERY: existing per-lane packed SSA lowering.
+            Instruction::VectorPackedFloatVop3{..}|Instruction::VectorPackedFloatTernaryVop3{..}|
+            Instruction::VectorPackedVop3{..}|Instruction::VectorPackedMadVop3{..}|
+            Instruction::VectorPackedDotVop3{..}=>true,
             Instruction::VectorIntegerMixedVop3{src0,src1,src2,..}=>source_ok(src0)&&source_ok(src1)&&source_ok(src2),
             Instruction::VectorBinaryMixedVop3{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
             Instruction::VectorPackF16Vop3{src0,src1,..}|Instruction::VectorLdexpF16Vop3{src0,src1,..}|Instruction::VectorF16AluVop3{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
@@ -9356,3 +9364,256 @@ pub mod phoenix_v36_graphics;
 
 // PHOENIX_V35_DECODED_WAVE
 pub mod phoenix_v35_wave;
+
+
+// PHOENIX_V46_FIRST_DRAW_RECOVERY
+/// Census actual image sample operand pairs for the typed stage ABI. The
+/// current resource upload path is a single selected mip; explicit arbitrary
+/// LOD and other image instructions remain outside this contract.
+pub fn phoenix_v46_sample_pairs(code:&[u8])->Result<Vec<(u8,u8)>, &'static str>{
+    if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("V46 shader extent");}
+    let code=phoenix_v47_graphics_extent(code)?;
+    let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"V46 sample census decode")?;
+    let mut pairs=std::collections::BTreeSet::new();let mut ended=false;
+    for d in decoded{
+        if ended{return Err("V46 instruction after end program");}
+        match d.instruction{
+            Instruction::ImageSampleLz{resource,sampler,..}=>{pairs.insert((resource,sampler));},
+            Instruction::ImageSampleL{..}=>return Err("V46 explicit LOD requires a full mip-view contract"),
+            Instruction::EndProgram=>ended=true,
+            _=>{}
+        }
+    }
+    if !ended||pairs.len()>16{return Err("V46 missing end or excessive sample pairs");}
+    Ok(pairs.into_iter().collect())
+}
+
+
+// PHOENIX_V47_SHADER_EXECUTION
+/// Normalize only instruction-boundary termination followed by known padding.
+/// An end-program bit pattern inside a literal is not a terminator. A branch
+/// into discarded storage is rejected by the decoder's boundary validation.
+/// No unsupported instruction inside the executable prefix is skipped.
+pub fn phoenix_v47_graphics_extent(code: &[u8]) -> Result<&[u8], &'static str> {
+    if code.is_empty() || code.len() > 1024*1024 || code.len()%4 != 0 {
+        return Err("V47 invalid graphics code extent");
+    }
+    let mut offset=0usize;
+    while offset<code.len() {
+        let node=xenora_decoder::decode_at(Architecture::Gfx1030,code,offset).map_err(|e| {
+            phoenix_v47_decode_report(&e,code.len());
+            "V47 graphics instruction decode"
+        })?;
+        offset=offset.checked_add(usize::from(node.byte_len)).filter(|n|*n<=code.len()&&*n>offset).ok_or("V47 invalid instruction boundary")?;
+        if matches!(node.instruction,Instruction::EndProgram) {
+            let padding=code[offset..].chunks_exact(4).all(|b| {
+                let w=u32::from_le_bytes(b.try_into().unwrap());
+                // Zero-fill, canonical s_code_end and ordinary s_nop only.
+                w==0 || w==0xbf9f0000 || (w&0xffff0000)==0xbf800000
+            });
+            if !padding { return Err("V47 nonpadding bytes after end program"); }
+            xenora_decoder::decode(Architecture::Gfx1030,&code[..offset]).map_err(|e|{
+                phoenix_v47_decode_report(&e,offset);"V47 graphics branch or decode validation"
+            })?;
+            if offset!=code.len() && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                phoenix_v47_report(format!("[PHOENIX-V47-EXTENT] executable={offset} allocation={} padding={}",code.len(),code.len()-offset));
+            }
+            return Ok(&code[..offset]);
+        }
+    }
+    Err("V47 graphics missing end program")
+}
+fn phoenix_v47_report(message:String) {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex,OnceLock};
+    static SEEN:OnceLock<Mutex<BTreeSet<String>>>=OnceLock::new();
+    if let Ok(mut seen)=SEEN.get_or_init(||Mutex::new(BTreeSet::new())).lock() {
+        if seen.len()<128 && seen.insert(message.clone()){eprintln!("{message}");}
+    }
+}
+fn phoenix_v47_decode_report(e:&xenora_decoder::DecodeError,bytes:usize) {
+    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        phoenix_v47_report(format!("[PHOENIX-V47-DECODE] bytes={bytes} error={e}"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v47_extent_accepts_only_known_tail() {
+    let words=|x:&[u32]|x.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+    let valid=words(&[0xbf810000,0,0xbf800000,0xbf9f0000]);
+    assert_eq!(phoenix_v47_graphics_extent(&valid).unwrap().len(),4);
+    assert_eq!(phoenix_v33b_graphics_code(&valid,false).unwrap().len(),4);
+    assert!(phoenix_v47_graphics_extent(&words(&[0xbf810000,0xdeadbeef])).is_err());
+    assert!(phoenix_v47_graphics_extent(&words(&[0xbf800000,0])).is_err());
+    // Branch from byte 0 to byte 8, which would lie in discarded padding.
+    assert!(phoenix_v47_graphics_extent(&words(&[0xbf820001,0xbf810000,0])).is_err());
+    // Literal containing the ENDPGM bit pattern is consumed with its MOV.
+    let literal=words(&[0xbe8003ff,0xbf810000,0xbf810000,0]);
+    // Verify the instruction shape rather than accepting a raw word search.
+    let first=xenora_decoder::decode_at(Architecture::Gfx1030,&literal,0).unwrap();
+    assert_eq!(first.byte_len,8);
+    assert_eq!(phoenix_v47_graphics_extent(&literal).unwrap().len(),12);
+}
+
+
+// PHOENIX_V48_VERTEX_FETCH
+/// Locate the supported fetch-call form at a decoded instruction boundary.
+/// This is NOT a general SWAPPC implementation. Only an independently
+/// validated vertex fetch plan may consume this result.
+pub fn phoenix_v48_fetch_call(code: &[u8]) -> Result<Option<usize>, &'static str> {
+    const CALL: [u8;4]=0xbe842104u32.to_le_bytes();
+    if !code.chunks_exact(4).any(|w|w==CALL){return Ok(None);}
+    if code.is_empty()||code.len()%4!=0||code.len()>1024*1024{return Err("V48 code extent");}
+    let mut at=0usize;
+    while at<code.len() && at<=128 {
+        if code.get(at..at+4)==Some(&CALL[..]){return Ok(Some(at));}
+        let d=xenora_decoder::decode_at(Architecture::Gfx1030,code,at).map_err(|_|"V48 fetch prefix decode")?;
+        // Preloading vertex inputs at function entry is equivalent only if
+        // the prefix cannot read/write VGPRs, masks or the call-address pair.
+        match d.instruction {
+            Instruction::ScalarNop{..}|Instruction::VectorNop|Instruction::InstructionPrefetch{..}=>{},
+            Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst:0..=105,src}
+                if !matches!(d.instruction,Instruction::ScalarUnary{dst:4|5,..}) &&
+                matches!(src,ScalarSource::Immediate(_)|ScalarSource::Register(0..=3|6..=105))=>{},
+            Instruction::EndProgram=>return Ok(None),
+            _=>return Err("V48 unsupported instruction before fetch call"),
+        }
+        at=at.checked_add(usize::from(d.byte_len)).filter(|n|*n>at && *n<=code.len()).ok_or("V48 instruction bounds")?;
+    }
+    Err("V48 fetch call not in a validated entry prefix")
+}
+
+/// Lower a proven, driver-generated vertex fetch to the existing Metal
+/// vertex-attribute input ABI. Caller must prove the full fetch contract
+/// and remap the vertex attributes BEFORE calling. Never use for arbitrary
+/// indirect calls. The original byte slice is not mutated.
+pub fn phoenix_v48_link_fetch(code:&[u8],at:usize,abi:&GraphicsAbi)->Result<Vec<u8>, &'static str>{
+    if phoenix_v48_fetch_call(code)?!=Some(at){return Err("V48 call identity");}
+    if abi.vertex_attributes.is_empty()||abi.vertex_buffers.is_empty(){return Err("V48 missing fetched vertex input");}
+    validate_graphics_abi(abi).map_err(|_|"V48 invalid vertex input")?;
+    let mut out=code.to_vec();
+    // Attribute loads already emitted by lift(Stage::Vertex,...) supply the
+    // fetched values. Preserve byte offsets for every other instruction.
+    // The unsupported link-register pair is never initialized by this API.
+    out[at..at+4].copy_from_slice(&0xbf800000u32.to_le_bytes());
+    let normalized=phoenix_v47_graphics_extent(&out)?;
+    let decoded=xenora_decoder::decode(Architecture::Gfx1030,normalized).map_err(|_|"V48 linked decode")?;
+    if decoded.iter().any(|d|d.branch_target().is_some()) {return Err("V48 fetch with branch requires control-flow proof");}
+    out.truncate(normalized.len());
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v48_fetch_boundary_and_contract(){
+    let pack=|w:&[u32]|w.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+    let code=pack(&[0xbf800000,0xbe842104,0xbf810000,0]);
+    assert_eq!(phoenix_v48_fetch_call(&code),Ok(Some(4)));
+    let empty=GraphicsAbi::default();
+    assert!(phoenix_v48_link_fetch(&code,4,&empty).is_err());
+    let abi=GraphicsAbi{vertex_buffers:vec![VertexBuffer{slot:0,stride:8,step_rate:InputRate::PerVertex}],
+        vertex_attributes:vec![VertexAttribute{vgpr:2,buffer:0,offset:0,format:VertexFormat::Float32x2}],..Default::default()};
+    let linked=phoenix_v48_link_fetch(&code,4,&abi).unwrap();
+    assert_eq!(linked,pack(&[0xbf800000,0xbf800000,0xbf810000]));
+    assert_eq!(code[4..8],0xbe842104u32.to_le_bytes());
+    // A matching word inside an s_mov literal is not an indirect call.
+    let literal=pack(&[0xbe8003ff,0xbe842104,0xbf810000]);
+    assert_eq!(phoenix_v48_fetch_call(&literal),Ok(None));
+    // A prior write to the call target pair or a different target is refused.
+    assert!(phoenix_v48_fetch_call(&pack(&[0xbe840380,0xbe842104,0xbf810000])).is_err());
+    assert!(phoenix_v48_link_fetch(&code,0,&abi).is_err());
+    let two=pack(&[0xbe842104,0xbe842104,0xbf810000]);
+    assert!(phoenix_v48_link_fetch(&two,0,&abi).is_err());
+}
+
+// PHOENIX_V50_SHADER_RESOURCE_RECOVERY
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhoenixV50DescriptorOrigin {pub base:u8,pub byte_offset:u32,pub words:u8}
+
+/// Relocate typed descriptor loads into the explicit graphics ABI. Each
+/// recognized pointer load must cover complete consecutive declared resources.
+/// Restrict to a straight-line program with all such loads before any typed
+/// resource consumer; ordinary scalar data loads stay in the program.
+pub fn phoenix_v50_descriptor_origins(code:&[u8],origins:&[PhoenixV50DescriptorOrigin])
+    ->Result<(Vec<u8>,Vec<Option<u8>>),&'static str>{
+    let code=phoenix_v47_graphics_extent(code)?;
+    if origins.len()>64{return Err("V50 descriptor census limit");}
+    for (i,o) in origins.iter().enumerate(){
+        if o.base%2!=0 || o.base>104 || !matches!(o.words,4|8)||o.byte_offset%4!=0{return Err("V50 malformed descriptor origin");}
+        let end=o.byte_offset.checked_add(u32::from(o.words)*4).ok_or("V50 descriptor extent")?;
+        if origins[..i].iter().any(|p|p.base==o.base&&p.byte_offset<end&&p.byte_offset.checked_add(u32::from(p.words)*4).is_none_or(|e|o.byte_offset<e)){return Err("V50 overlapping descriptor origins");}
+    }
+    let decoded=xenora_decoder::decode(Architecture::Gfx1030,code).map_err(|_|"V50 descriptor decode")?;
+    let mut output=code.to_vec();let mut mapped=vec![None;origins.len()];let mut consumed=false;
+    let mut written=[false;256];let mut pending=false;
+    for item in decoded {
+        if item.branch_target().is_some(){return Err("V50 relocation requires straight-line control flow");}
+        match item.instruction{
+            Instruction::ScalarBufferLoad{..}|Instruction::ImageSampleLz{..}|Instruction::ImageSampleL{..}=>{
+                if pending{return Err("V50 descriptor consumed before scalar wait");}consumed=true;
+            }
+            Instruction::WaitScalarLoad|Instruction::NativeWaitCounts{lgkm:0,..}=>pending=false,
+            Instruction::ScalarPointerLoad{dst,base,offset,dwords} if origins.iter().any(|o|o.base==base)=>{
+                if consumed || item.byte_len!=8 || offset%4!=0 || u16::from(dst)+u16::from(dwords)>106 || written[usize::from(base)] || written[usize::from(base)+1]{return Err("V50 descriptor relocation after use or modified table pointer");}
+                let end=offset.checked_add(u32::from(dwords)*4).ok_or("V50 descriptor transfer extent")?;
+                let mut cursor=offset;let mut transfer=Vec::new();
+                while cursor<end{
+                    let (i,o)=origins.iter().enumerate().find(|(_,o)|o.base==base&&o.byte_offset==cursor).ok_or("V50 raw table load includes unknown data")?;
+                    let target=u32::from(dst)+(cursor-offset)/4;
+                    cursor=cursor.checked_add(u32::from(o.words)*4).ok_or("V50 descriptor extent")?;
+                    if cursor>end||target%4!=0||target+u32::from(o.words)>106||mapped[i].is_some(){return Err("V50 partial, repeated or unaligned descriptor transfer");}
+                    let target=target as u8;
+                    if origins.iter().enumerate().any(|(j,p)|mapped[j].is_some_and(|r|u16::from(r)<u16::from(target)+u16::from(o.words)&&u16::from(target)<u16::from(r)+u16::from(p.words))){return Err("V50 descriptor destination collision");}
+                    transfer.push((i,target));
+                }
+                for (i,target) in transfer{mapped[i]=Some(target);}pending=true;
+                // No guest bytes are modified. These two dwords are a lowered
+                // IR transport for an operation represented by typed ABI state.
+                // All actual resource data is still obtained at draw time.
+                output[item.offset..item.offset+4].copy_from_slice(&0xbf800000u32.to_le_bytes());
+                output[item.offset+4..item.offset+8].copy_from_slice(&0xbf800000u32.to_le_bytes());
+            }
+            _=>{}
+        }
+        // Detect modifications to an entry root pointer before its use.
+        let write=match item.instruction{
+            Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..}=>Some((dst,dwords)),
+            Instruction::ScalarUnary{dst,..}|Instruction::ScalarAlu{dst,..}|Instruction::ScalarImmediate{dst,..}=>Some((dst,2)),
+            _=>None,
+        };
+        if let Some((dst,n))=write{for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){written[r]=true;}}
+    }
+    if mapped.iter().any(Option::is_some){
+        if pending{return Err("V50 descriptor transfer without scalar wait");}
+        // Initial descriptor ABI cannot model delayed overwrites of ordinary
+        // scalar values. Reject any instruction that writes one of the mapped
+        // destinations outside the recognized descriptor transfer itself.
+        let normalized=xenora_decoder::decode(Architecture::Gfx1030,&output).map_err(|_|"V50 relocation output decode")?;
+        let overlaps=|dst:u8,words:u8| origins.iter().enumerate().any(|(i,o)|mapped[i].is_some_and(|r|u16::from(dst)<u16::from(r)+u16::from(o.words)&&u16::from(r)<u16::from(dst)+u16::from(words)));
+        for item in normalized{
+            match item.instruction{
+                Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..} if overlaps(dst,dwords)=>return Err("V50 descriptor destination overwritten by scalar load"),
+                Instruction::ScalarUnary{dst,..} if overlaps(dst,2)=>return Err("V50 descriptor destination overwritten by scalar unary"),
+                Instruction::ScalarAlu{dst,..} if overlaps(dst,2)=>return Err("V50 descriptor destination overwritten by scalar ALU"),
+                Instruction::ScalarImmediate{dst,..} if overlaps(dst,2)=>return Err("V50 descriptor destination overwritten by scalar immediate"),
+                _=>{}
+            }
+        }
+    }
+    Ok((output,mapped))
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v50_descriptor_provenance(){
+    let words=|ws:&[u32]|ws.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+    let origins=[PhoenixV50DescriptorOrigin{base:8,byte_offset:0,words:4},PhoenixV50DescriptorOrigin{base:8,byte_offset:16,words:4}];
+    let code=words(&[0xf40c0004,0xfa000000,0xbf8cc07f,0xbf810000]);
+    let (out,mapped)=phoenix_v50_descriptor_origins(&code,&origins).unwrap();
+    assert_eq!(mapped,[Some(0),Some(4)]);assert_eq!(&out[..8],&words(&[0xbf800000,0xbf800000]));
+    assert!(phoenix_v50_descriptor_origins(&code,&origins[..1]).is_err());
+    let bad=words(&[0xf40c0004,0xfa000000,0xf4000006,0xfa000000,0xbf8cc07f,0xbf810000]);
+    assert!(phoenix_v50_descriptor_origins(&bad,&origins).is_err());
+    let plain=words(&[0xf4000306,0xfa000000,0xbf8cc07f,0xbf810000]);
+    let (out,mapped)=phoenix_v50_descriptor_origins(&plain,&origins).unwrap();assert_eq!(out,plain);assert_eq!(mapped,[None,None]);
+}

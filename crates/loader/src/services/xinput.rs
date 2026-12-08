@@ -83,6 +83,7 @@ pub struct XInputBatteryState {
 #[derive(Clone, Copy, Default)]
 struct Slot {
     connected: bool,
+    connection_generation: u64,
     packet_number: u32,
     state: XInputControllerState,
     published_at_us: u64,
@@ -91,6 +92,19 @@ struct Slot {
     battery: Option<XInputBatteryState>,
     left_motor: u16,
     right_motor: u16,
+}
+
+/// Identity of one uninterrupted host publication to a controller slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct XInputConnection {
+    slot: usize,
+    generation: u64,
+}
+
+pub(super) struct XInputPublication {
+    pub connection: XInputConnection,
+    pub timestamp: u64,
+    pub gamepad: XInputControllerState,
 }
 
 pub(crate) struct Slots {
@@ -110,6 +124,18 @@ impl Default for Slots {
 }
 
 impl Slots {
+    fn publication(&self, index: usize) -> Option<XInputPublication> {
+        let slot = &self.controllers[index];
+        slot.connected.then_some(XInputPublication {
+            connection: XInputConnection {
+                slot: index,
+                generation: slot.connection_generation,
+            },
+            timestamp: slot.published_at_us,
+            gamepad: slot.state,
+        })
+    }
+
     fn mark_published(&mut self, index: usize, timestamp: u64) {
         self.controllers[index].published_at_us = timestamp;
         let position = self
@@ -158,14 +184,23 @@ impl Slot {
 }
 
 impl ServicesState {
-    /// Copy the most recently published connected gamepad for GameInput
-    /// polling. Guest XInputEnable state applies only to XInput.
-    pub(super) fn latest_xinput_controller(&self) -> Option<(u64, XInputControllerState)> {
+    /// Read a specific connection or the most recent connected publication.
+    /// The connection and snapshot are checked under the same lock.
+    pub(super) fn xinput_publication(
+        &self,
+        connection: Option<XInputConnection>,
+    ) -> Option<XInputPublication> {
         let slots = self.xinput.lock().unwrap();
-        slots.publication_order.iter().rev().find_map(|&index| {
-            let slot = &slots.controllers[index];
-            slot.connected.then_some((slot.published_at_us, slot.state))
-        })
+        if let Some(connection) = connection {
+            return slots
+                .publication(connection.slot)
+                .filter(|publication| publication.connection == connection);
+        }
+        slots
+            .publication_order
+            .iter()
+            .rev()
+            .find_map(|&index| slots.publication(index))
     }
 
     /// Read the latest vibration command accepted for a slot. The sequence
@@ -221,7 +256,14 @@ impl ServicesState {
         }
         let mut slots = self.xinput.lock().unwrap();
         let index = index as usize;
-        if slots.controllers[index].set(state, vibration_supported, battery) {
+        let slot = &mut slots.controllers[index];
+        if state.is_some() && !slot.connected {
+            let Some(generation) = slot.connection_generation.checked_add(1) else {
+                return false;
+            };
+            slot.connection_generation = generation;
+        }
+        if slot.set(state, vibration_supported, battery) {
             slots.mark_published(index, self.clock.performance_count() / 10);
         }
         true

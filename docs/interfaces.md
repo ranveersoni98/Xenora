@@ -4012,6 +4012,10 @@ devices, 64 callbacks and 1,024 retained readings exist. COM, vtables, guest
 registration, physical HID capture, XInput shaping/rumble, aggregate devices,
 keyboard-layout translation and commercial-title behavior remain unsupported.
 
+The guest loader has a separate [GameInput v0 polling slice](runtime/gameinput-host.md#guest-gameinput-v0-gamepad-polling)
+for host-published gamepad slots. A guest can obtain the logical device for a
+reading and filter future current-reading calls to that connection.
+
 ## Synthetic frame pipeline (`xenora_frame`)
 
 `xenora-frame` is the boundary between the guest runtime and its renderers. It

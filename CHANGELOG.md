@@ -185,7 +185,7 @@ exact revision and known limitations.
 
 - Add `xenora doctor` to report the build architecture and macOS release and check explicitly supplied PE headers and directory paths without opening a guest or writing to disk (#3015).
 - Let XTRE hosts seed ordinary and persistent sessions with a validated batch of in-memory file snapshots. A rejected batch publishes no files. The authored PE fixture checks byte-for-byte transfer and isolation between sessions (#1653).
-- Let guest GameInput v0 poll the most recently changed connected gamepad published by the host. A returned reading retains its values and publication timestamp through subsequent input and disconnects until the guest releases it (#3016).
+- Let guest GameInput v0 poll the most recently changed connected gamepad published by the host or filter to a specific connected device. Readings retain their values, publication timestamps, and device identity through subsequent input and published disconnects. Retained devices report their connection status (#3016).
 - Add `xenora saves` commands to list and inspect offline containers, back up a validated snapshot, and restore it under a new name. Backups and restores refuse existing destinations (#3024).
 
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
@@ -196,6 +196,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Serialize guest save updates, CLI restores, and container deletions across cooperating Unix processes. Updates now report a directory sync failure after publication, so callers can distinguish it from a failed replacement (#3026).
+- Report the real worker exit status or signal when an authored PE session fails before replying during startup, a frame, or shutdown (#3027).
 - Enforce the committed-container limit before publishing a new offline save. Existing saves remain readable and writable at capacity. Session shutdown reports now count live local-user and save handles (#3014).
 
 - Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.

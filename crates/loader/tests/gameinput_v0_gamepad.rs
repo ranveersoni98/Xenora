@@ -44,14 +44,21 @@ fn guest(clock: Arc<MockClock>) -> Guest {
     )
 }
 
-fn vcall(g: &mut Guest, slot: usize, args: [u64; 4]) -> u64 {
+fn run_vcall(g: &mut Guest, slot: usize, args: [u64; 4]) -> (u64, ExitReason) {
     for (index, arg) in args.into_iter().enumerate() {
         g.memory.write_u64(SCRATCH + 8 * index as u64, arg).unwrap();
     }
     let (cpu, exit) = g.execute(routine(slot), 1_000);
-    assert_eq!(exit, ExitReason::Halt);
-    assert_eq!(cpu.get(Register::Rsp), STACK_TOP);
-    cpu.get(Register::Rax)
+    if exit == ExitReason::Halt {
+        assert_eq!(cpu.get(Register::Rsp), STACK_TOP);
+    }
+    (cpu.get(Register::Rax), exit)
+}
+
+fn vcall(g: &mut Guest, slot: usize, args: [u64; 4]) -> u64 {
+    let (result, exit) = run_vcall(g, slot, args);
+    assert_eq!(exit, ExitReason::Halt, "vtable slot {slot}");
+    result
 }
 
 #[test]
@@ -257,5 +264,184 @@ fn gameinput_preserves_live_objects_on_overlapping_outputs() {
     assert_eq!(guest.u64_at(reading), vtable);
     assert_eq!(vcall(&mut guest, 22, [reading, STATE, 0, 0]), 1);
     assert_eq!(vcall(&mut guest, 2, [reading, 0, 0, 0]), 0);
+    assert_eq!(vcall(&mut guest, 2, [input, 0, 0, 0]), 0);
+}
+
+#[test]
+fn gamepad_devices_filter_live_snapshots_and_keep_disconnected_identity() {
+    // Public v0 IGameInputDevice IID and IUnknown, in Win64 GUID byte order.
+    const DEVICE_IID: [u8; 16] = [
+        0xfb, 0x86, 0xdd, 0x31, 0x1b, 0x4c, 0x8a, 0x40, 0x86, 0x8f, 0x43, 0x9b, 0x3c, 0xd4, 0x71,
+        0x25,
+    ];
+    const UNKNOWN_IID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+    let clock = Arc::new(MockClock::new(0));
+    let mut guest = guest(Arc::clone(&clock));
+    assert_eq!(guest.call("GameInputCreate", &[OUT]), 0);
+    let input = guest.u64_at(OUT);
+    let pad_a = XInputControllerState {
+        buttons: 0x1000,
+        ..XInputControllerState::default()
+    };
+    let pad_b = XInputControllerState {
+        buttons: 0x2000,
+        ..XInputControllerState::default()
+    };
+
+    clock.advance(250);
+    assert!(guest.state.set_xinput_controller(0, Some(pad_a)));
+    assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]), 0);
+    let original = guest.u64_at(OUT);
+    vcall(&mut guest, 6, [original, OUT, 0, 0]); // void GetDevice
+    let device_a = guest.u64_at(OUT);
+    assert_ne!(device_a, 0);
+    assert_eq!(vcall(&mut guest, 4, [device_a, 0, 0, 0]), 3);
+
+    vcall(&mut guest, 6, [original, OUT, 0, 0]);
+    assert_eq!(guest.u64_at(OUT), device_a);
+    assert_eq!(vcall(&mut guest, 2, [device_a, 0, 0, 0]), 2);
+    assert_eq!(vcall(&mut guest, 1, [device_a, 0, 0, 0]), 3);
+    assert_eq!(vcall(&mut guest, 2, [device_a, 0, 0, 0]), 2);
+    for iid in [DEVICE_IID, UNKNOWN_IID] {
+        guest.memory.write_bytes(IID, &iid).unwrap();
+        assert_eq!(vcall(&mut guest, 0, [device_a, IID, OUT, 0]), 0);
+        assert_eq!(guest.u64_at(OUT), device_a);
+        assert_eq!(vcall(&mut guest, 2, [device_a, 0, 0, 0]), 2);
+    }
+    guest.memory.write_bytes(IID, &[0xff; 16]).unwrap();
+    assert_eq!(vcall(&mut guest, 0, [device_a, IID, OUT, 0]), 0x80004002);
+    assert_eq!(guest.u64_at(OUT), 0);
+    assert_eq!(vcall(&mut guest, 0, [device_a, IID, 0, 0]), 0x80004003);
+    assert_eq!(vcall(&mut guest, 0, [device_a, 0, OUT, 0]), 0x80070057);
+    assert_eq!(
+        run_vcall(&mut guest, 3, [device_a, 0, 0, 0]).1,
+        support::RUNTIME_LIMIT
+    );
+
+    let table = guest.u64_at(device_a);
+    assert_eq!(
+        run_vcall(&mut guest, 6, [original, 0, 0, 0]).1,
+        support::RUNTIME_LIMIT
+    );
+    assert!(matches!(
+        run_vcall(&mut guest, 6, [original, 1, 0, 0]).1,
+        ExitReason::MemoryFault(_)
+    ));
+    assert_eq!(
+        run_vcall(&mut guest, 6, [original, device_a, 0, 0]).1,
+        support::RUNTIME_LIMIT
+    );
+    assert_eq!(
+        run_vcall(&mut guest, 4, [input, INPUT_KIND, device_a, table]).1,
+        support::RUNTIME_LIMIT
+    );
+    assert_eq!(guest.u64_at(device_a), table);
+
+    clock.advance(500);
+    assert!(guest.state.set_xinput_controller(1, Some(pad_b)));
+    assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]), 0);
+    let newer = guest.u64_at(OUT);
+    vcall(&mut guest, 6, [newer, OUT, 0, 0]);
+    let device_b = guest.u64_at(OUT);
+    assert_ne!(device_a, device_b);
+    assert_eq!(vcall(&mut guest, 22, [newer, STATE, 0, 0]), 1);
+    assert_eq!(guest.u32_at(STATE), 0x0008);
+
+    assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, device_a, OUT]), 0);
+    let filtered = guest.u64_at(OUT);
+    assert_eq!(vcall(&mut guest, 22, [filtered, STATE, 0, 0]), 1);
+    assert_eq!(guest.u32_at(STATE), 0x0004);
+    assert_eq!(vcall(&mut guest, 5, [filtered, 0, 0, 0]), 25);
+    vcall(&mut guest, 6, [filtered, OUT, 0, 0]);
+    assert_eq!(guest.u64_at(OUT), device_a);
+    assert_eq!(vcall(&mut guest, 2, [device_a, 0, 0, 0]), 3);
+    assert_eq!(vcall(&mut guest, 2, [filtered, 0, 0, 0]), 0);
+    assert_eq!(vcall(&mut guest, 4, [input, 1, device_a, OUT]), 0x838a0003);
+    assert_eq!(guest.u64_at(OUT), 0);
+
+    assert!(guest.state.set_xinput_controller(0, None));
+    assert_eq!(vcall(&mut guest, 4, [device_a, 0, 0, 0]), 0);
+    guest.memory.write_u64(OUT, 1).unwrap();
+    assert_eq!(
+        vcall(&mut guest, 4, [input, INPUT_KIND, device_a, OUT]),
+        0x838a0001
+    );
+    assert_eq!(guest.u64_at(OUT), 0);
+    assert_eq!(vcall(&mut guest, 22, [original, STATE, 0, 0]), 1);
+    assert_eq!(guest.u32_at(STATE), 0x0004);
+
+    // Reusing the slot does not reconnect an older episode.
+    assert!(guest.state.set_xinput_controller(0, Some(pad_b)));
+    assert_eq!(
+        vcall(&mut guest, 4, [input, INPUT_KIND, device_a, OUT]),
+        0x838a0001
+    );
+    assert_eq!(guest.u64_at(OUT), 0);
+    assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]), 0);
+    let reconnected = guest.u64_at(OUT);
+    vcall(&mut guest, 6, [reconnected, OUT, 0, 0]);
+    let replacement_device = guest.u64_at(OUT);
+    assert_ne!(replacement_device, device_a);
+    assert_ne!(replacement_device, device_b);
+    assert_eq!(vcall(&mut guest, 4, [replacement_device, 0, 0, 0]), 3);
+
+    assert_eq!(vcall(&mut guest, 2, [input, 0, 0, 0]), 0);
+    // Drop all guest device refs before reacquiring the disconnected object
+    // from its old reading. The reading itself still owns one reference.
+    assert_eq!(vcall(&mut guest, 2, [device_a, 0, 0, 0]), 1);
+    assert_eq!(
+        run_vcall(&mut guest, 2, [device_a, 0, 0, 0]).1,
+        support::RUNTIME_LIMIT
+    );
+    vcall(&mut guest, 6, [original, OUT, 0, 0]);
+    assert_eq!(guest.u64_at(OUT), device_a);
+    for (reading, device, status) in [
+        (original, device_a, 0),
+        (newer, device_b, 3),
+        (reconnected, replacement_device, 3),
+    ] {
+        assert_eq!(vcall(&mut guest, 2, [reading, 0, 0, 0]), 0);
+        assert_eq!(vcall(&mut guest, 4, [device, 0, 0, 0]), status);
+        assert_eq!(vcall(&mut guest, 2, [device, 0, 0, 0]), 0);
+        assert!(guest.memory.read_u64(device).is_err());
+    }
+}
+
+#[test]
+fn retained_disconnected_device_cap_recovers_after_release() {
+    let mut guest = guest(Arc::new(MockClock::new(0)));
+    assert_eq!(guest.call("GameInputCreate", &[OUT]), 0);
+    let input = guest.u64_at(OUT);
+    let mut devices = Vec::new();
+    for _ in 0..128 {
+        assert!(
+            guest
+                .state
+                .set_xinput_controller(0, Some(XInputControllerState::default()))
+        );
+        assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]), 0);
+        let reading = guest.u64_at(OUT);
+        vcall(&mut guest, 6, [reading, OUT, 0, 0]);
+        devices.push(guest.u64_at(OUT));
+        assert_eq!(vcall(&mut guest, 2, [reading, 0, 0, 0]), 0);
+        assert!(guest.state.set_xinput_controller(0, None));
+    }
+    assert!(
+        guest
+            .state
+            .set_xinput_controller(0, Some(XInputControllerState::default()))
+    );
+    assert_eq!(
+        vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]),
+        0x8007000e
+    );
+    assert_eq!(guest.u64_at(OUT), 0);
+    assert_eq!(vcall(&mut guest, 2, [devices.pop().unwrap(), 0, 0, 0]), 0);
+    assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]), 0);
+    let reading = guest.u64_at(OUT);
+    assert_eq!(vcall(&mut guest, 2, [reading, 0, 0, 0]), 0);
+    for device in devices {
+        assert_eq!(vcall(&mut guest, 2, [device, 0, 0, 0]), 0);
+    }
     assert_eq!(vcall(&mut guest, 2, [input, 0, 0, 0]), 0);
 }

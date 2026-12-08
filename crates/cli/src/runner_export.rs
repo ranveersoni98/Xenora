@@ -194,7 +194,8 @@ fn guest_file_key(path: &str) -> Option<String> {
             name => components.push(name),
         }
     }
-    (!components.is_empty()).then(|| components.join("\\"))
+    // Use the same Unicode lowercase keys that synthetic drive admission uses.
+    (!components.is_empty()).then(|| components.join("\\").to_lowercase())
 }
 
 /// Copy a bounded file from the synthetic guest drive into the reserved stage.

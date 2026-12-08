@@ -91,6 +91,31 @@ fn fresh_pe_session_reopens_an_explicit_file_from_an_earlier_worker() {
 }
 
 #[test]
+fn export_matches_startup_file_with_unicode_case_variants() {
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("journal.bin");
+    fs::write(&journal, ORIGINAL).unwrap();
+    let source = scratch.0.join("metadata.bin");
+    let payload = b"\0\xffsidecar\r\n";
+    fs::write(&source, payload).unwrap();
+    let destination = scratch.0.join("metadata-export.bin");
+
+    let output = session(&scratch)
+        .args(["--startup-file", r"C:\Journal.bin"])
+        .arg(&journal)
+        .args(["--startup-file", r"C:\État.bin"])
+        .arg(&source)
+        .args(["--export-guest-file", r"C:\.\ÉTAT.BIN"])
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert_exit(&output, 0);
+    assert_eq!(output.stdout, b"ready\ndone frames=0\n");
+    assert_eq!(fs::read(destination).unwrap(), payload);
+    assert_eq!(fs::read(source).unwrap(), payload);
+}
+
+#[test]
 fn startup_file_admission_refuses_bad_batches_before_ready() {
     let scratch = Scratch::new();
     let source = scratch.0.join("seed.bin");

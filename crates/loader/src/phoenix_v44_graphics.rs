@@ -17,6 +17,10 @@ pub enum PhoenixV44Source {
     NativeTableCbv { parameter:usize, offset:u32 },
     NativeTableCbvIndexed { parameter:usize, offset:u32, required_bytes:u32 },
     NativeTableSrv { parameter:usize, offset:u32 },
+    /// PHOENIX_V66_DYNAMIC_DESCRIPTORS: the CBV whose buffer descriptor the
+    /// shader selects with a uniform scalar index. `index` is evaluated at
+    /// draw time from live root constants; `offset` is the SMEM immediate.
+    NativeTableCbvDynamic { parameter:usize, offset:u32, index:xenora_shader::PhoenixV66Index, required_bytes:u32 },
     /// PHOENIX_V60_INDEXED_CBV: live CBV with an indexed 16-byte element ABI.
     TableCbvIndexed { parameter: usize, register: u32, space: u32, offset: u32, required_bytes:u32 },
     /// An SRV reached through a descriptor table. `offset` is the descriptor
@@ -93,7 +97,7 @@ type PhoenixV44Renderer=Arc<dyn Fn(&PhoenixV44Draw<'_>)->Result<Vec<u8>,Graphics
 const PHOENIX_V44_DESCRIPTOR_DWORDS: u32 = 8;
 
 fn phoenix_v44_parameter(b:&PhoenixV44Binding)->usize {
-    match b.source { PhoenixV44Source::Constants{parameter,..}|PhoenixV44Source::Direct{parameter,..}|PhoenixV44Source::TableCbv{parameter,..}|PhoenixV44Source::TableCbvIndexed{parameter,..}|PhoenixV44Source::TableSrv{parameter,..}|PhoenixV44Source::NativeTableCbv{parameter,..}|PhoenixV44Source::NativeTableCbvIndexed{parameter,..}|PhoenixV44Source::NativeTableSrv{parameter,..}=>parameter }
+    match b.source { PhoenixV44Source::Constants{parameter,..}|PhoenixV44Source::Direct{parameter,..}|PhoenixV44Source::TableCbv{parameter,..}|PhoenixV44Source::TableCbvIndexed{parameter,..}|PhoenixV44Source::TableSrv{parameter,..}|PhoenixV44Source::NativeTableCbv{parameter,..}|PhoenixV44Source::NativeTableCbvIndexed{parameter,..}|PhoenixV44Source::NativeTableSrv{parameter,..}|PhoenixV44Source::NativeTableCbvDynamic{parameter,..}=>parameter }
 }
 
 fn phoenix_v44_unsupported(detail:&str)->GraphicsError{
@@ -146,6 +150,11 @@ fn phoenix_v44_check_binding(layout:&RootSignature,b:&PhoenixV44Binding)->Result
         (Binding::Table(_),PhoenixV44Source::NativeTableCbvIndexed{parameter,offset,..})=>{
             phoenix_v64_validate_slot(layout,*parameter,*offset,b.visibility,false)?;Ok(Some(*offset))
         }
+        (Binding::Table(_),PhoenixV44Source::NativeTableCbvDynamic{..})=>{
+            if !phoenix_v64_enabled(){return Err(GraphicsError::Unsupported("V66 dynamic descriptor requires the V64 native table path"));}
+            if b.bytes!=65536{return Err(GraphicsError::InvalidDescriptor);}
+            Ok(None)
+        }
         (Binding::Table(ranges),PhoenixV44Source::TableCbv{register,space,offset,..})|
         (Binding::Table(ranges),PhoenixV44Source::TableCbvIndexed{register,space,offset,..})=>{
             if phoenix_v44_cbv_slot(ranges,*offset,*register)?!=*space{return Err(GraphicsError::InvalidDescriptor);}
@@ -168,8 +177,16 @@ impl GraphicsContext {
     // Derive only the established direct-pointer, literal-root and
     // descriptor-table-CBV contracts. Any other numeric root/used form is
     // rejected with the exact evidence, never guessed.
+    #[cfg(test)]
     fn phoenix_v44_stage(code:&[u8],record:&crate::cci::NativeRecordCensus,layout:&RootSignature,
         base:&GraphicsAbi,next:&mut u8,bindings:&mut Vec<PhoenixV44Binding>)->Result<GraphicsAbi,GraphicsError>{
+        Self::phoenix_v66_stage(code,record,layout,base,next,bindings,&[])
+    }
+
+    /// The V44 stage contract plus PHOENIX_V66 dynamic descriptor transfers
+    /// proven by [`xenora_shader::phoenix_v66_dynamic_table_loads`].
+    fn phoenix_v66_stage(code:&[u8],record:&crate::cci::NativeRecordCensus,layout:&RootSignature,
+        base:&GraphicsAbi,next:&mut u8,bindings:&mut Vec<PhoenixV44Binding>,dynamic:&[xenora_shader::PhoenixV66DynamicTransfer])->Result<GraphicsAbi,GraphicsError>{
         let visibility=match record.slot{"VS"=>1,"PS"=>5,_=>return Err(GraphicsError::InvalidDescriptor)};
         if record.roots.len()!=record.root_count as usize||record.used.len()!=record.resource_count as usize||record.roots.len()>64||record.used.len()>64{return Err(GraphicsError::InvalidDescriptor);}
         // A descriptor-table stage legitimately performs `s_buffer_load` reads.
@@ -247,6 +264,9 @@ impl GraphicsContext {
                     // The used record must name exactly one matching table root.
                     let r=phoenix_v46_matching_root(record,u)?;
                     if !matches!(r.words,1|2)||u.descriptor_words!=4{return Err(GraphicsError::InvalidDescriptor);}
+                    // PHOENIX_V66: a CBV the shader selects dynamically from
+                    // this table is bound below by its dynamic transfer.
+                    if u.user_data==r.user_data&&dynamic.iter().any(|t|t.root==r.user_data){continue;}
                     let native=phoenix_v64_enabled();
                     let offset=if native{phoenix_v64_native_slot(layout,parameter,u.table_offset_dwords,visibility,false)?}else{phoenix_v61_table_slot(ranges,u.table_offset_dwords,u.register,2)?};
                     if native{phoenix_v64_trace(record.slot,u,offset);}
@@ -306,6 +326,23 @@ impl GraphicsContext {
                 (rk,k)=>return Err(phoenix_v44_unsupported(&format!("used kind={k} root_kind={rk} root_slot={} register={}",u.root_slot,u.register))),
             }
         }
+        for t in dynamic{
+            if !phoenix_v64_enabled(){return Err(phoenix_v44_unsupported("V66 dynamic descriptor requires the V64 native table path"));}
+            let mut roots=record.roots.iter().filter(|r|r.kind==3&&r.user_data==t.root);
+            let r=roots.next().ok_or(GraphicsError::InvalidDescriptor)?;
+            if roots.next().is_some()||!matches!(r.words,1|2){return Err(GraphicsError::InvalidDescriptor);}
+            let parameter=usize::from(r.root_slot);
+            if !matches!(layout.model.parameters.get(parameter).map(|p|&p.binding),Some(Binding::Table(_))){return Err(GraphicsError::InvalidDescriptor);}
+            if indexed.contains(&t.dst){return Err(phoenix_v44_unsupported(&format!("V66 dynamic descriptor s{} is read by buffer_load, not s_buffer_load",t.dst)));}
+            let index=t.index.bind_entries(|sgpr|abi.scalar_constants.iter().find(|c|c.sgpr==sgpr).map(|c|(c.slot,c.word)))
+                .map_err(|sgpr|phoenix_v44_unsupported(&format!("V66 descriptor index reads s{sgpr}, which is not a bound root constant")))?;
+            let required_bytes=descriptor_loads.remove(&t.dst).unwrap_or(0);
+            dynamic_cbvs.remove(&t.dst);
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){
+                eprintln!("[PHOENIX-V66-DYNAMIC-DESCRIPTOR] stage={} root=s{} parameter={parameter} dst=s{} offset={:#x} index={:?}",record.slot,t.root,t.dst,t.offset,index.steps());
+            }
+            Self::phoenix_v44_push_binding(layout,&mut abi,bindings,next,visibility,65536,t.dst,4,PhoenixV44Source::NativeTableCbvDynamic{parameter,offset:t.offset,index,required_bytes})?;
+        }
         if !dynamic_roots.is_empty(){return Err(phoenix_v44_unsupported(&format!("V66 dynamic SMEM root is not a direct CBV/SRV: {dynamic_roots:?}")));}
         if !extents.is_empty(){return Err(GraphicsError::Unsupported("V44 unbound scalar pointer"));}
         if !descriptor_loads.is_empty(){return Err(GraphicsError::Unsupported("V46 unbound scalar descriptor load"));}
@@ -338,14 +375,14 @@ impl GraphicsContext {
         // PHOENIX_V47_SHADER_EXECUTION: both stages use one executable extent.
         let vertex=xenora_shader::phoenix_v47_graphics_extent(vertex).map_err(|e|GraphicsError::BackendError(format!("V47 VS decode: {e}")))?;
         let pixel=xenora_shader::phoenix_v47_graphics_extent(pixel).map_err(|e|GraphicsError::BackendError(format!("V47 PS decode: {e}")))?;
-        let (vcode,vrecord)=phoenix_v50_relocate_stage(vertex,vs)?;
-        let (pcode,precord)=phoenix_v50_relocate_stage(pixel,ps)?;
+        let (vcode,vrecord,vdynamic)=phoenix_v50_relocate_stage(vertex,vs)?;
+        let (pcode,precord,pdynamic)=phoenix_v50_relocate_stage(pixel,ps)?;
         let (vertex,pixel,vs,ps)=(vcode.as_slice(),pcode.as_slice(),&vrecord,&precord);
         let mut next=1;let mut bindings=Vec::new();
         phoenix_v62_root_contract(root,vs,layout);
         phoenix_v62_root_contract(root,ps,layout);
-        let v=Self::phoenix_v44_stage(vertex,vs,layout,&spec.abi,&mut next,&mut bindings).map_err(|e|phoenix_v63_stage_error("VS",vs,e))?;
-        let mut p=Self::phoenix_v44_stage(pixel,ps,layout,&spec.abi,&mut next,&mut bindings).map_err(|e|phoenix_v63_stage_error("PS",ps,e))?;
+        let v=Self::phoenix_v66_stage(vertex,vs,layout,&spec.abi,&mut next,&mut bindings,&vdynamic).map_err(|e|phoenix_v63_stage_error("VS",vs,e))?;
+        let mut p=Self::phoenix_v66_stage(pixel,ps,layout,&spec.abi,&mut next,&mut bindings,&pdynamic).map_err(|e|phoenix_v63_stage_error("PS",ps,e))?;
         let pairs=xenora_shader::phoenix_v46_sample_pairs(pixel).map_err(GraphicsError::Unsupported)?;
         let vpairs=xenora_shader::phoenix_v46_sample_pairs(vertex).map_err(GraphicsError::Unsupported)?;
         phoenix_v46_texture_plan(vs,layout,&vpairs).map_err(|e|phoenix_v61_context("VS texture plan",vs,layout,e))?;
@@ -415,9 +452,12 @@ impl GraphicsContext {
         let (root,layout)=st.bindings.root_signature.as_ref().ok_or(GraphicsError::InvalidDescriptor)?;
         if *root!=plan.root||layout.device!=device{return Err(GraphicsError::InvalidDescriptor);}
         let mut streams=Vec::new();
+        let mut deferred=Vec::new();
         for b in &plan.bindings{
             let table_offset=phoenix_v44_check_binding(layout,b)?;
             let bytes=match b.source{
+                // Resolved below, once every root-constant stream exists.
+                PhoenixV44Source::NativeTableCbvDynamic{..}=>{deferred.push(streams.len());Vec::new()}
                 PhoenixV44Source::Constants{parameter,first,..}=>{
                     let words=st.bindings.root_constants.get(&parameter).ok_or(GraphicsError::InvalidDescriptor)?;
                     let written=st.bindings.phoenix_v44_written.get(&parameter).ok_or(GraphicsError::InvalidDescriptor)?;
@@ -467,6 +507,34 @@ impl GraphicsContext {
                 PhoenixV44Source::TableSrv{..}|PhoenixV44Source::NativeTableSrv{..}=>return Err(GraphicsError::InvalidDescriptor),
             };
             streams.push(AbiBufferStream{slot:b.metal,bytes});
+        }
+        // PHOENIX_V66_DYNAMIC_DESCRIPTORS: evaluate the proven scalar index
+        // from the live root constants, then resolve that exact descriptor
+        // from the bound heap. No fallback slot is ever substituted.
+        for i in deferred{
+            let b=&plan.bindings[i];
+            let PhoenixV44Source::NativeTableCbvDynamic{parameter,offset,index,required_bytes}=b.source else{return Err(GraphicsError::InvalidDescriptor);};
+            let value=index.eval(|slot,word|{
+                let stream=streams.iter().find(|s|s.slot==slot)?;
+                let at=usize::try_from(word).ok()?.checked_mul(4)?;
+                stream.bytes.get(at..at.checked_add(4)?).map(|w|u32::from_le_bytes([w[0],w[1],w[2],w[3]]))
+            }).map_err(|e|GraphicsError::BackendError(format!("V66 descriptor index: {e}")))?;
+            let byte=offset.checked_add(value).ok_or(GraphicsError::InvalidDescriptor)?;
+            if byte%4!=0{return Err(GraphicsError::InvalidDescriptor);}
+            let slot=phoenix_v64_native_slot(layout,parameter,byte/4,b.visibility,false)?;
+            let heap_id=st.bindings.srv_heap.ok_or(GraphicsError::InvalidDescriptor)?;
+            if self.descriptor_heaps.get(&heap_id).is_none_or(|h|h.device!=device){return Err(GraphicsError::InvalidDescriptor);}
+            let d=self.resolve_table(&st.bindings,RequiredTableBinding{parameter,descriptor_offset:slot},Some(heap_id))?;
+            let Descriptor::Cbv{resource,offset:view,size}=d else{return Err(GraphicsError::InvalidDescriptor);};
+            if size==0||size>65536||size<required_bytes||b.bytes!=65536{return Err(GraphicsError::InvalidDescriptor);}
+            let mut window=self.phoenix_v44_buffer(memory,device,resource,usize::try_from(view).map_err(|_|GraphicsError::InvalidDescriptor)?,size,ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0)?;
+            // Only actual view bytes; the shader bounds-checks the window.
+            window.resize(65536,0);
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){
+                static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+                if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<64{eprintln!("[PHOENIX-V66-DYNAMIC-DRAW] parameter={parameter} index={value:#x} byte={byte:#x} slot={slot} size={size}");}
+            }
+            streams[i].bytes=window;
         }
         Ok(streams)
     }
@@ -818,7 +886,7 @@ fn phoenix_v46_sample_plan_static_and_dynamic(){
 
 // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
 fn phoenix_v50_relocate_stage(code:&[u8],record:&crate::cci::NativeRecordCensus)
-    ->Result<(Vec<u8>,crate::cci::NativeRecordCensus),GraphicsError>{
+    ->Result<(Vec<u8>,crate::cci::NativeRecordCensus,Vec<xenora_shader::PhoenixV66DynamicTransfer>),GraphicsError>{
     let mut ids=Vec::new();let mut origins=Vec::new();
     // PHOENIX_V57_COMPACT_ROOT: use actual metadata, not a guessed address.
     let mut compact_roots=Vec::new();
@@ -839,7 +907,12 @@ fn phoenix_v50_relocate_stage(code:&[u8],record:&crate::cci::NativeRecordCensus)
     if compact_roots.iter().any(|&r|record.roots.iter().any(|p|p.kind==3&&p.user_data==r&&p.words!=1)){
         return Err(GraphicsError::InvalidDescriptor);
     }
-    let (code,map)=/* PHOENIX_V58_DESCRIPTOR_LIFETIME */ xenora_shader::phoenix_v58_descriptor_origins(code,&origins,&compact_roots).map_err(|e|GraphicsError::BackendError(format!("V50 {} descriptor materialization: {e}",record.slot)))?;
+    // PHOENIX_V66_DYNAMIC_DESCRIPTORS: prove dynamic table loads on the
+    // original stream, before V58 rewrites any static transfer.
+    let table_roots:Vec<u8>=record.roots.iter().filter(|r|r.kind==3&&matches!(r.words,1|2)).map(|r|r.user_data).collect();
+    let compact_table_roots:Vec<u8>=record.roots.iter().filter(|r|r.kind==3&&r.words==1).map(|r|r.user_data).collect();
+    let dynamic=xenora_shader::phoenix_v66_dynamic_table_loads(code,&table_roots,&compact_table_roots).map_err(|e|GraphicsError::BackendError(format!("V66 {} dynamic descriptor: {e}",record.slot)))?;
+    let (mut code,map)=/* PHOENIX_V58_DESCRIPTOR_LIFETIME */ xenora_shader::phoenix_v58_descriptor_origins(code,&origins,&compact_roots).map_err(|e|GraphicsError::BackendError(format!("V50 {} descriptor materialization: {e}",record.slot)))?;
     let mut relocated=record.clone();
     for (j,dst) in map.into_iter().enumerate(){
         let Some(dst)=dst else{continue;};
@@ -850,7 +923,8 @@ fn phoenix_v50_relocate_stage(code:&[u8],record:&crate::cci::NativeRecordCensus)
         relocated.roots[index].user_data=dst;relocated.used[i].user_data=dst;
         if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){eprintln!("[PHOENIX-V50-RESOURCE] stage={} root={} register={} table_dw={} descriptor_sgpr={dst}",record.slot,u.root_slot,u.register,u.table_offset_dwords);}
     }
-    Ok((code,relocated))
+    let dynamic=xenora_shader::phoenix_v66_apply_dynamic_transfers(&mut code,&dynamic).map_err(|e|GraphicsError::BackendError(format!("V66 {} dynamic descriptor: {e}",record.slot)))?;
+    Ok((code,relocated,dynamic))
 }
 
 #[cfg(test)]
@@ -969,7 +1043,12 @@ fn phoenix_v66_dynamic_smem_enabled()->bool{
     !std::env::var_os("XENORA_PHOENIX_V66_DYNAMIC_SMEM").is_some_and(|v|v=="0")
 }
 
+#[cfg(test)]
+thread_local!{static PHOENIX_V64_TEST_ENABLED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 fn phoenix_v64_enabled()->bool{
+    // Tests opt in per thread instead of mutating the process environment.
+    #[cfg(test)]
+    if PHOENIX_V64_TEST_ENABLED.with(|c|c.get()){return true;}
     std::env::var_os("XENORA_PHOENIX_V64_NATIVE_TABLES").is_some_and(|v|v=="1")
 }
 fn phoenix_v64_native_slot(layout:&RootSignature,parameter:usize,dw:u32,visibility:u32,sampler:bool)->Result<u32,GraphicsError>{
@@ -1022,4 +1101,93 @@ fn phoenix_v64_native_offsets_respect_heap_kind_and_root_visibility(){
     assert!(phoenix_v64_native_slot(layout,0,16,1,true).is_err());
     assert!(phoenix_v64_native_slot(layout,0,u32::MAX,1,false).is_err());
     assert_eq!(phoenix_v64_native_slot(layout,1,4,5,true).unwrap(),1);
+}
+
+// PHOENIX_V66_DYNAMIC_DESCRIPTORS
+#[cfg(test)]
+const PHOENIX_V66_TEST_PROGRAM:[u32;9]=[
+    0x8f0e8502,             // s_lshl_b32 s14, s2, 5
+    0xf4080108,0x1c000020,  // s_load_dwordx4 s[4:7], s[16:17], s14 offset:0x20
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xf4280202,0xfa000040,  // s_buffer_load_dwordx4 s[8:11], s[4:7], 0x40
+    0xbf8cc07f,0xbf810000,0xbf9f0000];
+
+#[cfg(test)]
+fn phoenix_v66_test_layout(g:&mut GraphicsContext,dev:GraphicsHandle)->GraphicsHandle{
+    let model=Rts0RootSignature{version:2,flags:0,static_samplers:vec![],parameters:vec![
+        Rts0Parameter{visibility:0,binding:Binding::Constants{register:0,space:0,count:4}},
+        Rts0Parameter{visibility:0,binding:Binding::Table(vec![Rts0Range{kind:2,count:8,register:0,space:0,flags:0,offset:0}])}]};
+    g.create_com_root_signature_model(dev,model).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v66_dynamic_descriptor_stage_contract(){
+    use crate::cci::{NativeRecordCensus,NativeRootBinding,NativeUsedBinding};
+    PHOENIX_V64_TEST_ENABLED.with(|c|c.set(true));
+    let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();
+    let h=phoenix_v66_test_layout(&mut g,dev);let layout=&g.root_signatures[&h];
+    let code:Vec<u8>=PHOENIX_V66_TEST_PROGRAM.into_iter().flat_map(u32::to_le_bytes).collect();
+    let r=NativeRecordCensus{slot:"VS",code_offset:0,code_size:code.len(),wave32:false,root_count:2,resource_count:1,vgprs:8,
+        roots:vec![NativeRootBinding{kind:0,table_offset_dwords:0,words:1,register:0,user_data:2,root_slot:0},
+                   NativeRootBinding{kind:3,table_offset_dwords:0,words:2,register:0,user_data:16,root_slot:1}],
+        used:vec![NativeUsedBinding{kind:2,root_kind:3,table_offset_dwords:0,register:0,stride:0,descriptor_words:4,user_data:16,root_slot:1}]};
+    let extent=xenora_shader::phoenix_v47_graphics_extent(&code).unwrap();
+    let (relocated,record,dynamic)=phoenix_v50_relocate_stage(extent,&r).unwrap();
+    assert_eq!(dynamic.len(),1);
+    // The SMEM instruction became a typed transfer; the guest index stays.
+    assert_eq!(&relocated[4..12],&[0xbf808204u32,0xbf800000].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()[..]);
+    let mut next=1;let mut bindings=Vec::new();
+    let abi=GraphicsContext::phoenix_v66_stage(&relocated,&record,layout,&GraphicsAbi::default(),&mut next,&mut bindings,&dynamic).unwrap();
+    let b=bindings.iter().find(|b|matches!(b.source,PhoenixV44Source::NativeTableCbvDynamic{..})).unwrap();
+    let PhoenixV44Source::NativeTableCbvDynamic{parameter,offset,index,required_bytes}=b.source else{unreachable!()};
+    assert_eq!((parameter,offset,required_bytes,b.bytes),(1,0x20,80,65536));
+    let constant=abi.scalar_constants.iter().find(|c|c.sgpr==2).unwrap();
+    assert_eq!(index.steps()[0],xenora_shader::PhoenixV66Step::Uniform{slot:constant.slot,word:constant.word});
+    assert!(abi.scalar_buffers.iter().any(|s|s.sgpr==4&&s.slot==b.metal));
+    // An index that reads a register with no bound root constant is refused.
+    let mut unbound=record.clone();unbound.roots[0].user_data=3;
+    assert!(GraphicsContext::phoenix_v66_stage(&relocated,&unbound,layout,&GraphicsAbi::default(),&mut 1,&mut Vec::new(),&dynamic).is_err());
+    PHOENIX_V64_TEST_ENABLED.with(|c|c.set(false));
+    assert!(GraphicsContext::phoenix_v66_stage(&relocated,&record,layout,&GraphicsAbi::default(),&mut 1,&mut Vec::new(),&dynamic).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v66_dynamic_descriptor_resolves_live_slot(){
+    PHOENIX_V64_TEST_ENABLED.with(|c|c.set(true));
+    let mut g=GraphicsContext::new();let device=g.create_device().unwrap();
+    let root=phoenix_v66_test_layout(&mut g,device);
+    let heap=g.create_descriptor_heap(device,0,16,true).unwrap();
+    let buffer=g.create_committed_resource(device,ResourceDesc{dimension:ResourceDimension::Buffer,width:1024,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false},ResourceStates::VERTEX_AND_CONSTANT_BUFFER,None).unwrap();
+    for (i,b) in g.resources.get_mut(&buffer).unwrap().data.iter_mut().enumerate(){*b=(i%253) as u8+1;}
+    let cpu=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    g.create_constant_buffer_view(buffer,&ConstantBufferViewDesc{offset_bytes:256,size_bytes:512},cpu.offset(3).unwrap()).unwrap();
+    let mut st=PhoenixV36ExecState::new();st.bindings.root_signature=Some((root,g.root_signatures[&root].clone()));
+    st.bindings.srv_heap=Some(heap.id);
+    st.bindings.tables[1]=Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+    st.bindings.table_revisions[1]=Some(g.descriptor_heaps[&heap.id].revision);
+    st.bindings.root_constants.insert(0,vec![2,0,0,0]);st.bindings.phoenix_v44_written.entry(0).or_default().insert(0);
+    let code:Vec<u8>=PHOENIX_V66_TEST_PROGRAM.into_iter().flat_map(u32::to_le_bytes).collect();
+    let t=xenora_shader::phoenix_v66_dynamic_table_loads(&code,&[16],&[]).unwrap();
+    let index=t[0].index.bind_entries(|r|(r==2).then_some((1,0))).unwrap();
+    let plan=PhoenixV44Plan{root,bindings:vec![
+        PhoenixV44Binding{metal:1,bytes:4,visibility:5,source:PhoenixV44Source::Constants{parameter:0,register:0,space:0,first:0}},
+        PhoenixV44Binding{metal:2,bytes:65536,visibility:5,source:PhoenixV44Source::NativeTableCbvDynamic{parameter:1,offset:0x20,index,required_bytes:80}}],
+        textures:Vec::new(),color:28,depth:0,depth_state:[8,0],stencil:[0;7]};
+    let m=GuestMemory::new();
+    // index = 2 << 5 = 64; byte 0x20 + 64 = 96 = native dword 24 = slot 3.
+    let streams=g.phoenix_v44_constants(&st,&plan,device,&m).unwrap();
+    let window=&streams[1].bytes;assert_eq!(window.len(),65536);
+    assert_eq!(&window[..512],&g.resources[&buffer].data[256..768]);
+    assert!(window[512..].iter().all(|b|*b==0));
+    // A different live index selects slot 4, which holds no CBV: refused,
+    // never substituted with a neighbouring descriptor.
+    st.bindings.root_constants.insert(0,vec![3,0,0,0]);
+    assert!(g.phoenix_v44_constants(&st,&plan,device,&m).is_err());
+    // An index that is not descriptor aligned is refused.
+    st.bindings.root_constants.insert(0,vec![0,0,0,0]);
+    let mut odd=plan.clone();if let PhoenixV44Source::NativeTableCbvDynamic{ref mut offset,..}=odd.bindings[1].source{*offset=0x24;}
+    assert!(g.phoenix_v44_constants(&st,&odd,device,&m).is_err());
+    PHOENIX_V64_TEST_ENABLED.with(|c|c.set(false));
 }

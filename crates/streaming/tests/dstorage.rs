@@ -885,21 +885,22 @@ fn async_file_cancel_and_close_reap_charges_without_publishing_old_jobs() {
         )
         .with_cancellation_tag(tag)
     };
-    let mut factory = StorageFactory::new_async(2).unwrap();
+    let mut factory = StorageFactory::new_async(3).unwrap();
     let cancelling = factory
         .create_queue(queue(Priority::High, 1, SourceType::File))
         .unwrap();
     let closing = factory
-        .create_queue(queue(Priority::Normal, 1, SourceType::File))
+        .create_queue(queue(Priority::Normal, 4, SourceType::File))
         .unwrap();
     let cancel_errors = factory.error_event(cancelling).unwrap();
     let close_errors = factory.error_event(closing).unwrap();
 
-    // Capacity one auto-submits. The active count is owned by the factory and
-    // stays stable here even if a worker has already returned its result.
+    // Auto-submission dispatches one cancelling and two closing requests.
+    // The active count stays stable here even if workers have sent results.
     factory.enqueue_request(cancelling, request(1)).unwrap();
     factory.enqueue_request(closing, request(2)).unwrap();
-    assert_eq!(factory.in_flight_requests(), 2);
+    factory.enqueue_request(closing, request(4)).unwrap();
+    assert_eq!(factory.in_flight_requests(), 3);
     assert_eq!(factory.query_queue(cancelling).unwrap().submitted, 1);
     assert_eq!(factory.cancel_requests_with_tag(cancelling, !0, 1), Ok(1));
     assert_eq!(factory.cancel_requests_with_tag(cancelling, !0, 1), Ok(0));
@@ -908,8 +909,8 @@ fn async_file_cancel_and_close_reap_charges_without_publishing_old_jobs() {
         Err(StorageError::QueueFull)
     );
     factory.close_queue(closing).unwrap();
-    assert_eq!(factory.pending_source_bytes(), 2 * payload.len());
-    assert_eq!(factory.pending_output_bytes(), 2 * payload.len());
+    assert_eq!(factory.pending_source_bytes(), 3 * payload.len());
+    assert_eq!(factory.pending_output_bytes(), 3 * payload.len());
 
     let replacement = factory
         .create_queue(queue(Priority::Normal, 1, SourceType::File))
@@ -1018,4 +1019,249 @@ fn async_codec_reserves_output_independently_of_the_declared_size() {
     assert_eq!(factory.pending_output_bytes(), 0);
     assert_eq!(factory.pending_source_bytes(), 0);
     drop(asset);
+}
+
+#[test]
+fn closing_inline_and_async_queues_releases_staged_and_submitted_status_slots() {
+    for mut factory in [StorageFactory::new(), StorageFactory::new_async(1).unwrap()] {
+        let closing = factory
+            .create_queue(queue(Priority::Normal, 8, SourceType::Memory))
+            .unwrap();
+        let other = factory
+            .create_queue(queue(Priority::Normal, 8, SourceType::Memory))
+            .unwrap();
+        let statuses = factory.create_status_array(3).unwrap();
+        let fence = Arc::new(StreamFence::new(0));
+        let event = Arc::new(StreamEvent::new(EventMode::ManualReset, false));
+
+        factory
+            .enqueue_status(closing, Arc::clone(&statuses), 0)
+            .unwrap();
+        factory
+            .enqueue_signal(closing, Arc::clone(&fence), 1)
+            .unwrap();
+        factory.submit(closing).unwrap();
+        factory
+            .enqueue_status(closing, Arc::clone(&statuses), 1)
+            .unwrap();
+        factory
+            .enqueue_set_event(closing, Arc::clone(&event))
+            .unwrap();
+        factory
+            .enqueue_status(other, Arc::clone(&statuses), 2)
+            .unwrap();
+
+        factory.close_queue(closing).unwrap();
+        assert!(factory.process_next().is_none());
+        assert_eq!(fence.value(), 0);
+        assert!(!event.is_set());
+        for index in 0..3 {
+            let status = statuses.snapshot(index).unwrap();
+            assert!(!status.complete && status.failure.is_none());
+        }
+        assert_eq!(
+            factory.enqueue_status(other, Arc::clone(&statuses), 2),
+            Err(StorageError::StatusBusy)
+        );
+        factory
+            .enqueue_status(other, Arc::clone(&statuses), 0)
+            .unwrap();
+        factory
+            .enqueue_status(other, Arc::clone(&statuses), 1)
+            .unwrap();
+        factory.submit(other).unwrap();
+        for index in [2, 0, 1] {
+            assert_eq!(statuses.is_complete(index), Some(false));
+            assert!(matches!(
+                factory.process_next(),
+                Some(StorageCompletion::Status {
+                    queue,
+                    index: completed,
+                    failed: false,
+                }) if queue == other && completed == index
+            ));
+            assert_eq!(statuses.is_complete(index), Some(true));
+        }
+    }
+}
+
+#[test]
+fn dropping_async_factory_releases_only_its_status_slots_without_completing_them() {
+    let mut abandoned = StorageFactory::new_async(1).unwrap();
+    let mut surviving = StorageFactory::new_async(1).unwrap();
+    let discarded_queue = abandoned
+        .create_queue(queue(Priority::Normal, 8, SourceType::Memory))
+        .unwrap();
+    let live_queue = surviving
+        .create_queue(queue(Priority::Normal, 8, SourceType::Memory))
+        .unwrap();
+    let statuses = abandoned.create_status_array(3).unwrap();
+    abandoned
+        .enqueue_request(discarded_queue, plain_memory(b"outstanding", 1))
+        .unwrap();
+    abandoned
+        .enqueue_status(discarded_queue, Arc::clone(&statuses), 0)
+        .unwrap();
+    abandoned.submit(discarded_queue).unwrap();
+    assert_eq!(abandoned.in_flight_requests(), 1);
+    abandoned
+        .enqueue_status(discarded_queue, Arc::clone(&statuses), 1)
+        .unwrap();
+    surviving
+        .enqueue_status(live_queue, Arc::clone(&statuses), 2)
+        .unwrap();
+    surviving.submit(live_queue).unwrap();
+
+    drop(abandoned);
+    for index in 0..3 {
+        let status = statuses.snapshot(index).unwrap();
+        assert!(!status.complete && status.failure.is_none());
+    }
+    assert_eq!(
+        surviving.enqueue_status(live_queue, Arc::clone(&statuses), 2),
+        Err(StorageError::StatusBusy)
+    );
+    for index in 0..2 {
+        surviving
+            .enqueue_status(live_queue, Arc::clone(&statuses), index)
+            .unwrap();
+    }
+    surviving.submit(live_queue).unwrap();
+    for index in [2, 0, 1] {
+        assert_eq!(statuses.is_complete(index), Some(false));
+        assert!(matches!(
+            surviving.poll_next(),
+            Some(StorageCompletion::Status {
+                queue,
+                index: completed,
+                failed: false,
+            }) if queue == live_queue && completed == index
+        ));
+        assert_eq!(statuses.is_complete(index), Some(true));
+    }
+    assert!(surviving.poll_next().is_none());
+    assert_eq!(surviving.pending_source_bytes(), 0);
+    assert_eq!(surviving.pending_output_bytes(), 0);
+}
+
+#[test]
+fn one_async_file_batch_uses_several_workers_and_stops_dispatching_at_markers() {
+    let source = b"firstsecondthirdfourthfifth";
+    let (_asset, file) = TempAsset::create(source, 0);
+    let mut factory = StorageFactory::new_async(4).unwrap();
+    let id = factory
+        .create_queue(queue(Priority::Normal, 24, SourceType::File))
+        .unwrap();
+    let status = factory.create_status_array(1).unwrap();
+    let fence = Arc::new(StreamFence::new(0));
+    let event = Arc::new(StreamEvent::new(EventMode::ManualReset, false));
+
+    let pieces: [&[u8]; 5] = [b"first", b"second", b"third", b"fourth", b"fifth"];
+    let mut offset = 0;
+    for (index, piece) in pieces.iter().enumerate() {
+        factory
+            .enqueue_request(
+                id,
+                StorageRequest::file(
+                    file.clone(),
+                    offset,
+                    piece.len(),
+                    Compression::None,
+                    piece.len(),
+                )
+                .with_cancellation_tag(index as u64),
+            )
+            .unwrap();
+        offset += piece.len() as u64;
+        if index == 2 {
+            factory.enqueue_status(id, Arc::clone(&status), 0).unwrap();
+            factory.enqueue_set_event(id, Arc::clone(&event)).unwrap();
+            factory.enqueue_signal(id, Arc::clone(&fence), 7).unwrap();
+        }
+    }
+    assert_eq!(factory.in_flight_requests(), 0);
+    assert_eq!(factory.submit(id), Ok(8));
+    // A worker slot remains free because the status marker separates
+    // the first three requests from the final two.
+    assert_eq!(factory.in_flight_requests(), 3);
+    assert_eq!(factory.query_queue(id).unwrap().submitted, 8);
+    assert_eq!(factory.pending_source_bytes(), source.len());
+    for (index, expected) in pieces[..3].iter().enumerate() {
+        assert_eq!(
+            take_request(Some(next_async(&mut factory))),
+            (index as u64, Ok(expected.to_vec()))
+        );
+        assert_eq!(factory.in_flight_requests(), 2 - index);
+        assert_eq!(status.is_complete(0), Some(false));
+        assert!(!event.is_set());
+        assert_eq!(fence.value(), 0);
+    }
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Status { queue, index: 0, failed: false } if queue == id
+    ));
+    assert_eq!(status.is_complete(0), Some(true));
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Event { queue } if queue == id
+    ));
+    assert!(event.is_set());
+    assert_eq!(factory.in_flight_requests(), 0);
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Fence { queue, value: 7 } if queue == id
+    ));
+    assert_eq!(fence.value(), 7);
+    assert_eq!(factory.in_flight_requests(), 2);
+    for (index, expected) in pieces.iter().enumerate().skip(3) {
+        assert_eq!(
+            take_request(Some(next_async(&mut factory))),
+            (index as u64, Ok(expected.to_vec()))
+        );
+    }
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    assert_eq!(factory.query_queue(id).unwrap().submitted, 0);
+}
+
+#[test]
+fn multi_flight_queue_keeps_worker_budget_and_reaps_all_matching_cancellations() {
+    let encoded = uncompressed_lz4_frame(b"longer than its request");
+    let (_asset, file) = TempAsset::create(&encoded, 0);
+    let mut factory = StorageFactory::new_async(4).unwrap();
+    let id = factory
+        .create_queue(queue(Priority::Normal, 8, SourceType::File))
+        .unwrap();
+    for tag in [1, 3, 5, 2] {
+        factory
+            .enqueue_request(
+                id,
+                StorageRequest::file(file.clone(), 0, encoded.len(), Compression::Lz4Frame, 1)
+                    .with_cancellation_tag(tag),
+            )
+            .unwrap();
+    }
+    let status = factory.create_status_array(1).unwrap();
+    factory.enqueue_status(id, Arc::clone(&status), 0).unwrap();
+    factory.submit(id).unwrap();
+    assert_eq!(factory.in_flight_requests(), 2);
+    assert_eq!(factory.pending_output_bytes(), 4);
+    assert_eq!(factory.cancel_requests_with_tag(id, 1, 1), Ok(3));
+    assert_eq!(factory.cancel_requests_with_tag(id, 1, 1), Ok(0));
+    assert_eq!(factory.pending_output_bytes(), 3);
+    assert_eq!(factory.pending_source_bytes(), 3 * encoded.len());
+    assert_eq!(factory.query_queue(id).unwrap().submitted, 4);
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (2, Err(StorageFailure::SizeMismatch))
+    );
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Status { queue, index: 0, failed: true } if queue == id
+    ));
+    let record = factory.retrieve_error_record(id).unwrap();
+    assert_eq!(record.failure_count, 1);
+    assert_eq!(record.first_failure.unwrap().cancellation_tag, 2);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    assert_eq!(factory.pending_source_bytes(), 0);
 }

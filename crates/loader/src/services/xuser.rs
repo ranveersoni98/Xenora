@@ -11,8 +11,10 @@ use super::ServicesState;
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use xenora_profile::{GamertagComponent, LocalUserDirectory, UserHandle};
+use std::path::PathBuf;
+use xenora_profile::{GamertagComponent, GuestProfileStore, LocalUserDirectory, UserHandle};
 
 const MODULE: &str = "xgameruntime.dll";
 const E_INVALIDARG: u64 = 0x8007_0057;
@@ -21,18 +23,52 @@ const E_INSUFFICIENT_BUFFER: u64 = 0x8007_007A;
 const E_OUTOFMEMORY: u64 = 0x8007_000E;
 const FIRST_USER_HANDLE: u64 = 0x5553_5200_0000_0001;
 const MAX_USER_HANDLES: usize = 256;
+pub(super) const LEGACY_FIXTURE_KEY: &str = "local-fixture-user";
+
+fn host_user_directory() -> Option<LocalUserDirectory> {
+    let Some(key) = std::env::var_os("XENORA_LOCAL_PROFILE") else {
+        return Some(LocalUserDirectory::with_default_fixture());
+    };
+    let key = key.to_str()?;
+    let root = PathBuf::from(std::env::var_os("XENORA_PROFILE_ROOT")?);
+    if !root.is_absolute() {
+        return None;
+    }
+    let store = GuestProfileStore::open_local(root, key).ok()?;
+    let fixture = store.local_user_fixture(key).ok()?;
+    LocalUserDirectory::new(vec![fixture]).ok()
+}
+
+fn synthetic_id(user: &UserHandle) -> Result<u64, u64> {
+    let key = user.fixture_key().map_err(|_| E_HANDLE)?;
+    if key == LEGACY_FIXTURE_KEY {
+        return user
+            .local_id()
+            .map(|local| 0x5845_4e4f_0000_0000 | local)
+            .map_err(|_| E_HANDLE);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"xenora/local-profile-user-id/v1\0");
+    hash.update(key.as_bytes());
+    let digest = hash.finalize();
+    // Reserve a distinct prefix for host-selected synthetic identities.
+    let mut bytes = [0xd5; 8];
+    bytes[1..].copy_from_slice(&digest[..7]);
+    Ok(u64::from_be_bytes(bytes))
+}
 
 pub(crate) struct XUsers {
-    directory: LocalUserDirectory,
+    directory: Option<LocalUserDirectory>,
     handles: BTreeMap<u64, UserHandle>,
     next_handle: u64,
-    add_results: BTreeMap<u64, u64>,
+    // None reserves a block until XAsync accepts its completion.
+    add_results: BTreeMap<u64, Option<u64>>,
 }
 
 impl Default for XUsers {
     fn default() -> Self {
         Self {
-            directory: LocalUserDirectory::with_default_fixture(),
+            directory: host_user_directory(),
             handles: BTreeMap::new(),
             next_handle: FIRST_USER_HANDLE,
             add_results: BTreeMap::new(),
@@ -41,16 +77,18 @@ impl Default for XUsers {
 }
 
 impl XUsers {
-    fn open_default_handle(&mut self) -> Option<u64> {
+    fn open_default_handle(&mut self) -> Result<u64, u64> {
+        let directory = self.directory.as_ref().ok_or(E_INVALIDARG)?;
         if self.handles.len() >= MAX_USER_HANDLES {
-            return None;
+            return Err(E_OUTOFMEMORY);
         }
-        let local_id = self.directory.local_user_ids().ok()?.first().copied()?;
-        let user = self.directory.user_handle(local_id).ok()?;
+        let ids = directory.local_user_ids().map_err(|_| E_OUTOFMEMORY)?;
+        let local_id = ids.first().copied().ok_or(E_OUTOFMEMORY)?;
+        let user = directory.user_handle(local_id).map_err(|_| E_OUTOFMEMORY)?;
         let handle = self.next_handle;
-        self.next_handle = self.next_handle.checked_add(1)?;
+        self.next_handle = handle.checked_add(1).ok_or(E_OUTOFMEMORY)?;
         self.handles.insert(handle, user);
-        Some(handle)
+        Ok(handle)
     }
 
     pub(crate) fn user(&self, handle: u64) -> Result<&UserHandle, u64> {
@@ -84,24 +122,27 @@ fn add_async(
     }
     let handle = {
         let mut users = state.xusers.lock().expect("XUser state");
-        match users.open_default_handle() {
-            Some(handle) => handle,
-            None => return Ok(E_OUTOFMEMORY),
+        if users.add_results.contains_key(&block) {
+            return Ok(E_INVALIDARG);
         }
+        let handle = match users.open_default_handle() {
+            Ok(handle) => handle,
+            Err(error) => return Ok(error),
+        };
+        users.add_results.insert(block, None);
+        handle
     };
-    let result = super::xasync::complete_native_offline(state, memory, block, 0)?;
-    if result != 0 {
-        let mut users = state.xusers.lock().expect("XUser state");
+    // XAsync takes its own operation and queue locks. Keep those outside
+    // the XUser lock, including when completion scheduling fails.
+    let result = super::xasync::complete_native_offline(state, memory, block, 0);
+    let mut users = state.xusers.lock().expect("XUser state");
+    if matches!(result, Ok(0)) {
+        users.add_results.insert(block, Some(handle));
+    } else {
+        users.add_results.remove(&block);
         drop(users.remove_handle(handle));
-        return Ok(result);
     }
-    state
-        .xusers
-        .lock()
-        .expect("XUser state")
-        .add_results
-        .insert(block, handle);
-    Ok(0)
+    result
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<ServicesState>) {
@@ -124,14 +165,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             }
             let block = args.rcx;
             let output = args.rdx;
-            let handle = {
-                let mut users = add_result.xusers.lock().expect("XUser state");
-                users.add_results.remove(&block)
-            };
-            let Some(handle) = handle else {
+            let mut users = add_result.xusers.lock().expect("XUser state");
+            let Some(&Some(handle)) = users.add_results.get(&block) else {
                 return Ok(E_INVALIDARG);
             };
             write_u64(memory, output, handle).map_err(ExitReason::MemoryFault)?;
+            users.add_results.remove(&block);
             Ok(0)
         },
     );
@@ -146,18 +185,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 return Ok(E_INVALIDARG);
             }
             let users = get_id.xusers.lock().expect("XUser state");
-            let user = match users.user(args.rcx) {
-                Ok(user) => user,
+            let id = match users.user(args.rcx).and_then(synthetic_id) {
+                Ok(id) => id,
                 Err(error) => return Ok(error),
             };
-            // This is deliberately not a Microsoft XUID. It is a stable,
-            // nonzero synthetic identity derived from the deterministic local
-            // fixture ID so callers can compare identities within a session.
-            let local = match user.local_id() {
-                Ok(local) => local,
-                Err(_) => return Ok(E_HANDLE),
-            };
-            let id = 0x5845_4e4f_0000_0000u64 | local;
             drop(users);
             write_u64(memory, args.rdx, id).map_err(ExitReason::MemoryFault)?;
             Ok(0)
@@ -253,10 +284,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 Err(error) => return Ok(error),
             };
             let handle = users.next_handle;
-            users.next_handle = users.next_handle.wrapping_add(1);
-            users.handles.insert(handle, copied);
-            drop(users);
+            let Some(next_handle) = handle.checked_add(1) else {
+                return Ok(E_OUTOFMEMORY);
+            };
             write_u64(memory, args.rdx, handle).map_err(ExitReason::MemoryFault)?;
+            users.next_handle = next_handle;
+            users.handles.insert(handle, copied);
             Ok(0)
         },
     );
@@ -274,4 +307,102 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             Ok(0)
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::imports::Win64Args;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use std::sync::Arc;
+
+    #[test]
+    fn user_async_and_duplicate_fail_without_losing_results_or_handles() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        // The fixture is independent of host profile selection.
+        state.xusers.lock().unwrap().directory = Some(LocalUserDirectory::with_default_fixture());
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let call = |name, rcx, rdx, memory: &mut GuestMemory| {
+            let handler = &registry.binding(MODULE, name).unwrap().handler;
+            let args = Win64Args {
+                rcx,
+                rdx,
+                r8: 0,
+                r9: 0,
+                rsp: 0,
+            };
+            handler(&args, &mut CpuState::new(0, 0), memory)
+        };
+        let open = || state.xusers.lock().unwrap().active_runtime_resources();
+        let block = 0x1000;
+        let output = 0x1200;
+        let unmapped = 0x3000;
+
+        assert!(matches!(
+            call("XUserAddAsync", 1, unmapped, &mut memory),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address)))
+                if address == unmapped
+        ));
+        assert_eq!(open(), 0);
+        assert!(state.xusers.lock().unwrap().add_results.is_empty());
+
+        // An invalid queue reaches completion setup but never publishes a result.
+        memory.write_u64(block, 0xdead).unwrap();
+        assert_eq!(
+            call("XUserAddAsync", 1, block, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+        assert_eq!(open(), 0);
+        assert!(state.xusers.lock().unwrap().add_results.is_empty());
+
+        memory.write_u64(block, 0).unwrap();
+        assert_eq!(call("XUserAddAsync", 1, block, &mut memory), Ok(0));
+        assert_eq!(open(), 1);
+        assert_eq!(
+            call("XUserAddAsync", 1, block, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+        assert_eq!(open(), 1);
+        assert!(matches!(
+            call("XUserAddResult", block, unmapped, &mut memory),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address)))
+                if address == unmapped
+        ));
+        assert_eq!(call("XUserAddResult", block, output, &mut memory), Ok(0));
+        let user = memory.read_u64(output).unwrap();
+        assert_eq!(
+            call("XUserAddResult", block, output, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+
+        let next = state.xusers.lock().unwrap().next_handle;
+        assert!(matches!(
+            call("XUserDuplicateHandle", user, unmapped, &mut memory),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address)))
+                if address == unmapped
+        ));
+        assert_eq!(open(), 1);
+        assert_eq!(state.xusers.lock().unwrap().next_handle, next);
+        assert_eq!(
+            call("XUserDuplicateHandle", user, output, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), next);
+        assert_eq!(call("XUserCloseHandle", next, 0, &mut memory), Ok(0));
+        state.xusers.lock().unwrap().next_handle = u64::MAX;
+        assert_eq!(
+            call("XUserDuplicateHandle", user, output, &mut memory),
+            Ok(E_OUTOFMEMORY)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), next);
+        assert_eq!(call("XUserCloseHandle", user, 0, &mut memory), Ok(0));
+        assert_eq!(open(), 0);
+    }
 }

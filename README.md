@@ -65,6 +65,9 @@ are readable. The command leaves the directories untouched.
 cargo run --locked -p xenora -- doctor --pe fixtures/pe/delay-imports.exe
 ```
 
+Use `xenora profiles create` to configure the offline user and save ownership
+for a synthetic guest. See [named local profiles](docs/runtime/profiles.md#named-local-profiles-for-cli-runs).
+
 Use `xenora saves list --root PATH` to find offline save namespaces. See the
 [save management commands](docs/runtime/save.md#save-management-command) for
 inspecting, backing up, and restoring one container.

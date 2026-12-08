@@ -187,6 +187,8 @@ exact revision and known limitations.
 - Let XTRE hosts seed ordinary and persistent sessions with a validated batch of in-memory file snapshots. A rejected batch publishes no files. The authored PE fixture checks byte-for-byte transfer and isolation between sessions (#1653).
 - Let guest GameInput v0 poll the most recently changed connected gamepad published by the host or filter to a specific connected device. Readings retain their values, publication timestamps, and device identity through subsequent input and published disconnects. Retained devices report their connection status (#3016).
 - Add `xenora saves` commands to list and inspect offline containers, back up a validated snapshot, and restore it under a new name. Backups and restores refuse existing destinations (#3024).
+- Retain the previous committed offline save and export it with `xenora saves backup --previous` for explicit recovery to a new container (#3029).
+- Add `xenora profiles` to create, list, and inspect persisted offline users. Select a named profile for synthetic guest runs to give it its own per-title saves. Unconfigured launches keep access to their legacy saves (#3028).
 
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 

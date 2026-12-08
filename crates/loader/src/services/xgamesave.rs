@@ -7,11 +7,13 @@
 //! cloud synchronization, service UI or authentic console container format.
 
 use super::ServicesState;
+use super::xuser::LEGACY_FIXTURE_KEY;
 use crate::cpu::ExitReason;
 use crate::imports::{
     CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args,
 };
 use crate::memory::{GuestMemory, MemoryPermissions};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -210,19 +212,38 @@ fn configuration_session(user: u64, configuration: &str) -> Option<String> {
     (prefix.len() + encoded.len() <= xenora_save::MAX_SESSION_NAME_BYTES).then(|| prefix + &encoded)
 }
 
+fn named_profile_session(key: &str, configuration: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"xenora/local-profile-save/v1\0");
+    // Fixture keys and title configuration strings are independently validated.
+    for field in [key.as_bytes(), configuration.as_bytes()] {
+        hash.update((field.len() as u32).to_be_bytes());
+        hash.update(field);
+    }
+    let digest = hash.finalize();
+    let mut name = String::with_capacity(59);
+    name.push_str("p1-");
+    for &byte in &digest[..28] {
+        name.push(char::from_digit(u32::from(byte >> 4), 16).expect("hex digit"));
+        name.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("hex digit"));
+    }
+    name
+}
+
 fn open_provider(
     state: &ServicesState,
     memory: &GuestMemory,
     user_handle: u64,
     configuration_address: u64,
 ) -> Result<std::result::Result<u64, u64>, ExitReason> {
-    let local_id = {
+    let (local_id, fixture_key) = {
         let users = state.xusers.lock().expect("XUser state");
-        match users
-            .user(user_handle)
-            .and_then(|user| user.local_id().map_err(|_| E_HANDLE))
-        {
-            Ok(id) => id,
+        match users.user(user_handle).and_then(|user| {
+            let id = user.local_id().map_err(|_| E_HANDLE)?;
+            let key = user.fixture_key().map_err(|_| E_HANDLE)?;
+            Ok((id, key))
+        }) {
+            Ok(identity) => identity,
             Err(error) => return Ok(Err(error)),
         }
     };
@@ -234,8 +255,13 @@ fn open_provider(
         }
         _ => return Ok(Err(E_INVALIDARG)),
     };
-    let Some(session) = configuration_session(local_id, &configuration) else {
-        return Ok(Err(E_INVALIDARG));
+    let session = if fixture_key == LEGACY_FIXTURE_KEY {
+        let Some(session) = configuration_session(local_id, &configuration) else {
+            return Ok(Err(E_INVALIDARG));
+        };
+        session
+    } else {
+        named_profile_session(&fixture_key, &configuration)
     };
     let mut saves = state.xgamesaves.lock().expect("XGameSave state");
     let Some(root) = &saves.root else {

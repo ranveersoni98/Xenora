@@ -58,12 +58,17 @@ open build/Xenora.app
 Select **Run trusted fixture** to verify the guest display using an original test program.
 
 Check the host build and optionally inspect a PE executable with `xenora doctor`.
+On Apple Silicon, it reports the CoreAudio device count, whether CoreAudio has
+a default output, and how many controllers are visible to GameController.
+The audio count includes input and virtual devices. The controller count
+describes the devices visible at the time of the check. It cannot establish
+accessory permissions or input delivery.
 Use `--content PATH` and `--save-dir PATH` to check whether existing directories
 are readable. The command leaves the directories untouched. With `--pe`,
 add `--microsoft-game-config PATH` to check whether the supplied manifest
 declares the selected PE basename and report its declared device family.
-This preflight checks PE headers and the selected declaration. Guest
-admission and execution are separate.
+The manifest preflight checks PE headers and the selected declaration.
+Guest admission and execution are separate.
 
 ```sh
 cargo run --locked -p xenora -- doctor --pe fixtures/pe/delay-imports.exe

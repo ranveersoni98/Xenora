@@ -33,6 +33,32 @@ fn doctor_skips_unconfigured_inputs() {
 }
 
 #[test]
+fn doctor_reports_native_device_snapshots_without_requiring_hardware() {
+    let summary = report(doctor().output().expect("launch Xenora"), 0);
+    let field = |prefix| {
+        summary
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {summary}"))
+    };
+    let audio_count = field("CoreAudio devices: ");
+    let default_output = field("CoreAudio default output: ");
+    let controller_count = field("GameController connected controllers: ");
+    // These are discovery snapshots. Zero is valid, and a query error remains
+    // informational. The test does not claim playback or physical input works.
+    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        assert!(audio_count == "unavailable" || audio_count.parse::<u32>().is_ok());
+        assert!(matches!(default_output, "present" | "none" | "unavailable"));
+        assert!(controller_count == "unavailable" || controller_count.parse::<usize>().is_ok());
+    } else {
+        assert_eq!(
+            [audio_count, default_output, controller_count],
+            ["unavailable"; 3]
+        );
+    }
+}
+
+#[test]
 fn doctor_checks_inputs_without_disclosing_paths_or_creating_files() {
     let authored =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pe/delay-imports.exe");

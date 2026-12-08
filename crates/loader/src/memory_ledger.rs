@@ -26,6 +26,11 @@ pub struct MetalMemoryReading {
     pub unified_memory: bool,
     pub highest_known_apple_family: Option<u16>,
     pub metal4_family_supported: bool,
+    pub argument_buffer_tier: Option<u8>,
+    pub bc_texture_compression_supported: bool,
+    /// Maximum threads along the x, y and z axes, respectively.
+    pub max_threads_per_threadgroup: [u64; 3],
+    pub max_threadgroup_memory_bytes: u64,
 }
 
 /// Owns the worker-local ledger and writes its summary to stderr on drop.
@@ -328,7 +333,14 @@ impl Ledger {
                 metal.metal4_family_supported
             );
             number(&mut out, metal.highest_known_apple_family.map(u64::from));
-            out.push('}');
+            out.push_str(",\"argument_buffer_tier\":");
+            number(&mut out, metal.argument_buffer_tier.map(u64::from));
+            let [x, y, z] = metal.max_threads_per_threadgroup;
+            let _ = write!(
+                out,
+                ",\"bc_texture_compression_supported\":{},\"max_threads_per_threadgroup\":{{\"x\":{},\"y\":{},\"z\":{}}},\"max_threadgroup_memory_bytes\":{}}}",
+                metal.bc_texture_compression_supported, x, y, z, metal.max_threadgroup_memory_bytes
+            );
         } else {
             out.push_str("null");
         }
@@ -407,6 +419,10 @@ mod tests {
                 unified_memory: true,
                 highest_known_apple_family: Some(7),
                 metal4_family_supported: false,
+                argument_buffer_tier: Some(2),
+                bc_texture_compression_supported: true,
+                max_threads_per_threadgroup: [1024, 512, 64],
+                max_threadgroup_memory_bytes: 32768,
             })
         }));
         ledger.record_metal();
@@ -418,7 +434,14 @@ mod tests {
         );
         assert!(report.contains("\"recommended_working_set_bytes\":32768"));
         assert!(report.contains("\"highest_known_apple_family\":7"));
+        assert!(report.contains("\"argument_buffer_tier\":2"));
+        assert!(report.contains("\"bc_texture_compression_supported\":true"));
+        assert!(report.contains("\"max_threads_per_threadgroup\":{\"x\":1024,\"y\":512,\"z\":64}"));
+        assert!(report.contains("\"max_threadgroup_memory_bytes\":32768"));
         assert!(!report.contains("total_bytes"));
+
+        ledger.metal.as_mut().unwrap().argument_buffer_tier = None;
+        assert!(ledger.json().contains("\"argument_buffer_tier\":null"));
     }
 
     #[test]

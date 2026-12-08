@@ -146,6 +146,10 @@ fn install_metal_backend(
                 unified_memory: reading.unified_memory,
                 highest_known_apple_family: reading.highest_known_apple_family,
                 metal4_family_supported: reading.metal4_family_supported,
+                argument_buffer_tier: reading.argument_buffer_tier,
+                bc_texture_compression_supported: reading.bc_texture_compression_supported,
+                max_threads_per_threadgroup: reading.max_threads_per_threadgroup,
+                max_threadgroup_memory_bytes: reading.max_threadgroup_memory_bytes,
             })
         });
     }

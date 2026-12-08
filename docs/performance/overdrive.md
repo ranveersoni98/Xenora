@@ -190,6 +190,8 @@ Two native M1 Max runs used identical original 4×3 guest input and verified 120
 
 Each validation worker recorded four host observations and two guest samples. The native device reported a recommended working set of 26,800,603,136 bytes, a maximum buffer length of 20,100,448,256 bytes, unified memory, Apple family 7 and Metal 4 family support through `supportsFamily`. System compressor storage decreased by about 4.7 MiB during the auto sample and 1.9 MiB during the smaller-cap sample. This counter includes activity from other processes. No OS pressure notification reached either worker during sampling. The sampled footprint difference across two runs cannot establish a capacity saving. Driver validation accounts for a different measurement configuration than the earlier worker-targeted Metal System Trace. Compare device counts only under matching validation settings. See [field definitions](memory-ownership.md#hosted-worker-report).
 
+The final ARM64 worker cross-check reported argument-buffer Tier 2, BC texture compression, 1,024 threads per axis and 32 KiB of threadgroup memory. All four fields and the advisory working-set value matched an independent native Objective-C SDK probe. The same release run verified 120 exact Metal frames, including 90 timed frames. These are device capability readings. An individual compute pipeline determines its own total threadgroup limit. [Device dimensions](https://developer.apple.com/documentation/metal/mtldevice/maxthreadsperthreadgroup) · [Pipeline total limit](https://developer.apple.com/documentation/metal/mtlcomputepipelinestate/maxtotalthreadsperthreadgroup)
+
 ## Authored offscreen frame copies
 
 The 4×3 guest issues one offscreen draw and requests guest readback. The renderer is synchronous for that path. The table gives logical byte counts from the executed path and verified dimensions. Physical memory transactions, driver copies and display scanout fall outside these counts.
@@ -214,6 +216,20 @@ The ARM64 release worker verified 240 exact frames across auto and the modeled 8
 - **Metal startup.** The expanded 4,096-word add run checked every output across 30 fresh processes and 100 repeated dispatches. Fresh process wall median was 94.37 ms and p99 was 256.21 ms. Fresh medians were 73.20 ms for device setup, 0.96 ms for Metal library creation and 6.18 ms for pipeline creation. Repeated submit median was 0.284 ms and p99 was 1.512 ms. The repeated same-process library and pipeline phases were zero in the existing lookup path. This is a startup baseline, with the OS caches left intact.
 
 The native ARM64 release binaries were checked with `file`, `lipo` and `otool -L`. The final DBT suite passed 123 active tests, with two manual tests ignored. All 14 pressure and memory stress tests passed, including repeated polling and reclamation with a pending native link. The targeted CPU differential, guest page stress and memory boundary suites passed 16 tests. Both formatting checks retain the same 2,467 baseline hunks.
+
+## Prepared-file Metal I/O SDK baseline
+
+The standalone ARM64 SDK probe uses the same authored 4,202,496 decoded bytes for Zlib and LZ4. Five fresh M1 Max processes each prepared one read-only pack per codec and reused one normal-priority serial queue, shared destination and event. Each request loads 64 full 65,536-byte chunks and an 8,192-byte tail. Each process alternated codec order over 24 pairs. The 240 timed requests passed the completion status, event value and exact decoded-byte checks. Eight additional requests passed with Metal validation enabled. The timed groups set `MTL_DEBUG_LAYER=0` and `MTL_SHADER_VALIDATION=0`.
+
+| Phase, pooled p50 / p95 / p99 µs | Zlib | LZ4 |
+| --- | ---: | ---: |
+| Command encoding | 44.8 / 81.1 / 146.1 | 45.1 / 58.0 / 62.8 |
+| Commit to host-observed completion | 3,847.4 / 22,368.6 / 44,903.0 | 1,494.6 / 20,610.1 / 41,990.0 |
+| Host readback copy | 128.6 / 375.3 / 468.0 | 134.9 / 201.0 / 265.2 |
+
+Pooled p50 is the median across 120 requests per codec. Tail percentiles use nearest rank. Per-process completion medians ranged from 3.12 to 5.39 ms for Zlib and 1.32 to 1.95 ms for LZ4. Device and queue setup medians were 59.91 and 0.97 ms. The packs occupied 355,104 and 877,330 bytes. The separately timed pack preparations include compression, writes and flush, and prepare Zlib first in each process. The host one-minute load ranged from 39.88 to 42.38 at process endpoints.
+
+Commit-to-completion includes host submission, queue and I/O activity, decoding, callback delivery and the waiting thread resuming. Readback measures a host copy from the shared destination. The probe reuses just-prepared packs and leaves the OS cache intact. These are native SDK measurements for one original payload. Physical disk throughput and Xenora service overhead require separate measurements after the runtime handoff. [Apple Metal resource loading](https://developer.apple.com/documentation/metal/resource-loading) · [Metal I/O command buffers](https://developer.apple.com/documentation/metal/mtliocommandbuffer)
 
 ## Native release compiler settings
 
@@ -282,15 +298,29 @@ The [Metal scope request](https://github.com/ranveersoni98/Xenora/issues/2434#is
 
 The [external comparison](external-comparison.md) records the relevant third-party reports and their limitations. All Xenora measurements above use original fixtures. They establish local Apple Silicon behavior, with no commercial-title execution or Xbox hardware evidence.
 
+## Native CPU scheduler trace
+
+The installed Instruments System Trace template recorded the original `frame-loop` benchmark on the M1 Max. The target's main-thread state intervals cover 8.006360 seconds from its first observed runnable event through the trace cutoff. An initial 1.021447-second blocked interval precedes that window. The same executable passed all three 6,001-sample phases on the authored workload in a separate correctness-gated run.
+
+| Instruments scheduler state | Time in the recorded window |
+| --- | ---: |
+| Running | 7,817.598 ms |
+| Preempted | 169.961 ms |
+| Interrupted | 17.478 ms |
+| Runnable | 0.070 ms |
+| Blocked | 1.254 ms |
+
+P-core intervals accounted for 7,781.045 ms and E-core intervals for 36.553 ms of running time, using the trace's core labels. Successive running intervals resumed on a different logical core 2,365 times, including 204 class crossings. Instruments annotated 438 preempted intervals as rebalanced from a CPU. Core changes compare adjacent observed execution intervals. Rebalance annotations count a distinct recorded event. The measurement describes one heavily loaded host session and gives a baseline for scheduler work.
+
 ## Acceptance evidence and open gates
 
 | Gate | Local evidence | Open scope |
 | --- | --- | --- |
-| Baseline | Original CPU, Metal compute, offscreen frame, I/O, audio and thermal workloads with recorded commands and environment | Idle-host baselines for a broader set of workloads |
-| CPU | DBT source verification and invalidation regressions, shorter cold checked-memory time, and independent AES and carry-less multiply vectors | Scheduler and service mix attribution on representative guest workloads |
+| Baseline | Original CPU, Metal compute, offscreen frame, I/O, audio, thermal and scheduler workloads with recorded commands and environment | Idle-host baselines for a broader set of workloads |
+| CPU | DBT source verification and invalidation regressions, shorter cold checked-memory time, and independent AES and carry-less multiply vectors | Scheduler and service attribution across representative guest workloads |
 | GPU | Exact native draw/readback witnesses, device allocation trace and logical copy accounting | Shared compute optimization, descriptor and residency policy, pipeline and render-pass changes after correctness coordination |
 | Memory | Per-worker report, sparse physical alias witness, hosted JIT budgets and modeled reclaim and recovery | General backing identity, in-flight rehydration, staging limits and physical memory pressure |
-| Hardware | Real M1 Max capability queries and modeled 8, 16 and 24 GiB JIT limits | Physical MacBook Neo, M5 Air and broader Apple Silicon measurements |
+| Hardware | Live M1 Max capability queries cross-checked against the native SDK and modeled 8, 16 and 24 GiB JIT limits | Physical MacBook Neo, M5 Air and broader Apple Silicon measurements |
 | User and runtime | Documented opt-in metrics, exact guest frame transport, storage and audio witnesses, and system thermal observations | Physical input-to-display latency, realtime underruns and energy per completed unit of work |
 | Delivery | One signed draft with ARM64 release evidence and local merge simulations | Maintainer review, correctness dependency integration and post-integration measurements |
 
@@ -367,6 +397,23 @@ XENORA_AUDIO_OUTPUT=coreaudio CARGO_BUILD_JOBS=2 cargo test --locked \
   guest_sustains_both_audio_apis_on_native_output -- --ignored --exact
 ```
 
+Run the standalone SDK Metal I/O probe on macOS 14 or newer. Keep the validation run separate from the timing processes. Each process has a wall timeout as well as an internal completion timeout.
+
+```sh
+mkdir -p artifacts/phoenix-v68
+xcrun --sdk macosx clang -O2 -arch arm64 -fobjc-arc -mmacosx-version-min=14.0 \
+  -Wall -Wextra -Werror -framework Foundation -framework Metal \
+  scripts/perf-metal-io.m -o artifacts/phoenix-v68/perf-metal-io
+env MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 /usr/bin/arch -arm64 /usr/bin/python3 -c \
+  'import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=180)' \
+  artifacts/phoenix-v68/perf-metal-io 4 > artifacts/phoenix-v68/metal-io-validation.jsonl
+for round in 1 2 3 4 5; do
+  env MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 /usr/bin/arch -arm64 /usr/bin/python3 -c \
+    'import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=180)' \
+    artifacts/phoenix-v68/perf-metal-io 24 > "artifacts/phoenix-v68/metal-io-prepared-$round.jsonl"
+done
+```
+
 Run the opt-in sustained CPU screen with a native release-fat-LTO benchmark built from the supplied clean checkout. New benchmark invocations may start for 120 seconds. The final invocation has a 30-second timeout, followed by sampler cleanup and an endpoint reading.
 
 ```sh
@@ -381,5 +428,21 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=11.0 -fobjc-arc \
 ```
 
 The runner captures executable hashes, the clean checkout revision and declared build mode. Preserve the actual build command with that evidence. The summary records the system power-source line and omits the battery identifier.
+
+Capture the scheduler baseline with the installed System Trace template. Export each table separately. The table-local XML references resolve to the thread and process definitions in the corresponding export. Read the benchmark PID from the trace table of contents, filter to that PID and its main thread, and add contiguous interval durations by state from the first observed runnable event. The context-switch export checks the counts and supplies the CPU scheduling details.
+
+```sh
+xcrun xctrace record --template 'System Trace' --time-limit 8s \
+  --output "$PWD/artifacts/phoenix-v68/authored-cpu-system.trace" \
+  --env XENORA_DBT_BENCH_WORKLOAD=frame-loop --env XENORA_DBT_BENCH_SAMPLES=6001 \
+  --env XENORA_DBT_BENCH_WARMUP=10 --launch -- /path/to/release/dbt_bench
+xcrun xctrace export --input artifacts/phoenix-v68/authored-cpu-system.trace --toc \
+  --output artifacts/phoenix-v68/authored-cpu-system-toc.xml
+for schema in thread-state context-switch; do
+  xcrun xctrace export --input artifacts/phoenix-v68/authored-cpu-system.trace \
+    --xpath "/trace-toc/run[@number='1']/data/table[@schema='$schema']" \
+    --output "artifacts/phoenix-v68/authored-cpu-$schema.xml"
+done
+```
 
 Keep raw logs and Instruments captures under ignored `artifacts/`. These may contain local paths and host process details. The benchmark process runs only repository-authored workloads and uses temporary authored data. Exported comparisons can share the workload parameters, binary hashes and timing summaries above without shipping guest images or traces.

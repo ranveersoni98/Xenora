@@ -101,7 +101,9 @@ before any file from that batch becomes visible. A batch supplies at most
 16 MiB of bytes and shares the existing file count and storage budget with
 the rest of that drive. The new files receive the drive's normal timestamps
 and are writable by the receiving guest. A snapshot carries bytes alone.
-Each session owns its drive independently of the host filesystem.
+Each session owns its drive independently of the host filesystem. The
+[persistent PE launcher](authored-pe-session.md) exposes the same admission
+as `--startup-file` for files selected by the host.
 
 ## Observable milestones
 
@@ -126,10 +128,12 @@ milestone; callers must not parse that display text as a stable ABI.
 
 A failure carries a phase, a stable code and a message. The phases are
 `config`, `services`, `package`, `imports`, `initialization`, `execution` and
-`shutdown`. Startup stops at the first failure: it never substitutes a later
-error, never silently no-ops an unsupported service and never reports an
-unexpected exit as success. An unresolved import, a bad module detach, a
-mismatched exit status or a leftover guest handle each fail the launch.
+`shutdown`. For package execution, XTRE records the entry result and guest
+exit status before detach. An entry fault, unexpected exit, or persistent
+protocol failure at entry takes precedence over a later teardown error.
+After successful entry, a failed module detach reports
+`shutdown/module-detach` with the recorded outcome. Unresolved imports
+and leftover guest handles also fail the launch.
 
 The separate `xenora-pe-session` supervisor reports the phase and child exit
 status or signal when its worker closes the reply pipe before Ready, Frame, or
@@ -154,6 +158,8 @@ The test suite in `crates/xtre/tests/startup_slice.rs` covers:
 - the original multi-DLL package with dependency initialization and teardown;
 - invalid configuration before a session is created;
 - an expected-exit mismatch as a structured execution failure;
+- an earlier entry mismatch followed by a detach fault, a detach memory
+  fault after successful entry, and a detach callback that calls `ExitProcess`;
 - an unresolved package export as a structured import failure.
 
 The original multi-DLL import tables declare nine imports: seven in the

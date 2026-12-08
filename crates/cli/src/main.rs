@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod demo;
+mod doctor;
 mod present;
 mod present_window;
 mod runner;
@@ -15,7 +16,9 @@ const DEFAULT_REPORT_DIR: &str = "diagnostics/probe";
 const MAX_COMPAT_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
 
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
+    let subcommand = std::env::args_os().nth(1);
+    match subcommand.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("doctor") => doctor::command(std::env::args_os().skip(2)),
         Some("info") => {
             println!(
                 "Xenora {} ({})",
@@ -128,7 +131,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: xenora <info|demo|inspect|present|probe|run|imports|shaders>");
+            eprintln!("usage: xenora <info|doctor|demo|inspect|present|probe|run|imports|shaders>");
             ExitCode::from(2)
         }
     }

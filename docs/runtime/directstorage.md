@@ -47,6 +47,20 @@ are removed without failure and do not poison later markers. Closing a queue
 discards all its outstanding work immediately; incomplete status entries are
 not completed retroactively.
 
+## Phoenix guest CPU batches
+
+The experimental recovery service for the guest DirectStorage interfaces runs
+submitted CPU file and memory requests in the caller. Each drain reuses one
+input buffer, sized up to the largest accepted request in that drain and
+released when the drain returns. Compressed requests can also allocate a
+decoded buffer. Input and output are each capped at 16 MiB per transfer.
+
+Short reads and invalid zlib streams leave the destination unchanged. A
+failure in one submit remains pending until the next status marker, whose
+result covers the transfers since the previous marker. The next marker
+starts a new interval. The tests exercise these boundaries with synthetic
+requests on the loader service. The guest CPU batch path is synchronous.
+
 ## Compression slice
 
 Each request is independently decodable. The host model currently supports:

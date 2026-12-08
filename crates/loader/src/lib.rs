@@ -17,6 +17,7 @@ pub mod compat_report;
 pub mod cpu;
 pub mod dbt;
 pub mod dbt_cache;
+mod dbt_pressure;
 pub(crate) mod exceptions;
 pub mod export_table;
 pub mod graphics;

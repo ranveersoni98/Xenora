@@ -75,9 +75,70 @@ A separate startup run used three fresh processes for the 4,096-word add fixture
 
 Two separate source reviews checked instruction ownership, bounded liveness and JIT epoch behavior. This is local fixture evidence and source review. Campaign acceptance and physical M5 and Neo coverage remain open.
 
+## Cached source verification
+
+A second comparison isolated the warm verification path. The earlier Overdrive runtime verified every byte through instruction fetch. The new path uses the same first mapping and takes a bounded read when that mapping covers the whole cached block and grants both read and execute access. The checked read still enforces the guard bit. Split and execute-only mappings, overflow and any unreadable range retain bytewise verification. The optimization preserves the source check at entry and native link invalidation.
+
+The baseline binary was built before committing the identical stage-one runtime, which is on `d5ec5fd9288ef362b5bb42e70ffae45f8927f63c`. Its SHA-256 is `dba59a4fc1910d56d9431538f4f5fd2c776850781843e061baa4c7e45b732cf8`. The source-only candidate binary SHA-256 is `67d7ed570f93b097b391ad1939a51357135db1cea3a3958346421d8a76911e2e`. The pressure policy was developed and verified separately. Both binaries ran on the same M1 Max, with code linking enabled and native branch publication disabled, 10 warmups and 201 samples in each of 24 alternating pairs. One-minute load was 29.25–34.96 across the run on 10 logical CPUs. These short authored workloads establish local source-check cost, not frame rate or real game performance.
+
+| Workload | Warm median before → after (µs) | Median paired warm change | Median paired cold change | Warm p95 (µs) | Warm p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Add chain | 279.7 → 52.6 | −81.2% | +2.4% | 358.7 → 92.7 | 626.7 → 266.1 |
+| Checked memory | 236.6 → 111.2 | −53.1% | +0.5% | 427.8 → 253.4 | 737.9 → 714.0 |
+| CPU frame loop | 700.4 → 476.9 | −32.1% | −30.8% | 886.3 → 790.5 | 1,564.1 → 1,250.8 |
+| Call/return loop | 237.9 → 203.0 | −14.7% | −13.5% | 262.2 → 244.5 | 483.9 → 560.5 |
+| Branch loop | 13.7 → 13.6 | −0.3% | +0.2% | 14.5 → 14.4 | 20.2 → 15.0 |
+| Indirect call loop | 430.5 → 321.9 | −25.2% | −24.4% | 706.0 → 521.6 | 1,522.4 → 721.2 |
+| Floating-point loop | 268.4 → 215.1 | −19.9% | −19.2% | 304.8 → 262.6 | 656.4 → 665.2 |
+| Crypto loop | 409.8 → 260.3 | −37.2% | −35.7% | 1,112.3 → 752.6 | 2,215.7 → 1,662.0 |
+
+For add-chain, the separate instrumented warm sample verified 40,011 bytes across 626 cache hits on both revisions. Median time selecting and verifying warm blocks fell from 256.1 to 34.8 µs. Every workload preserved executed guest instructions and dispatch counters. Three floating-point or crypto pairs differed by four bytes of emitted code. Warm call/return p99 increased from 483.9 to 560.5 µs and warm floating-point p99 from 656.4 to 665.3 µs. The cold loop runs include repeat visits to already translated blocks. The data therefore includes verification as well as fresh translation in the cold medians.
+
+The two new regressions preserve permission and guard faults even when instruction bytes are identical and exercise a same-base overlap whose tail lacks execute permission. Existing native block linking and differential tests also cover modified code, guard pages, split instructions and exact budgets.
+
+
+### Integrated CPU repeat against the recovery baseline
+
+The integrated runtime benchmark (`fb04037f2022db0ce261a876ec3f2170c258650e3511513fc290e8d6fc637639`) was compared directly with the clean `0f618439` binary from the original baseline. Twelve fresh-process pairs used the same 10 warmups and 201 measured samples. The host one-minute load ranged from 39.46 to 42.68. All guest checks passed. The direct repeat shows that the warm add-chain slowdown from the first Overdrive change does not persist in the combined implementation. The near-flat branch loop was 1.9% slower in this repeat. Its absolute paired shift was about a quarter of a microsecond.
+
+| Workload | Warm median before → after (µs) | Median paired warm change | Median paired cold change |
+| --- | ---: | ---: | ---: |
+| Add chain | 266.2 → 49.9 | -81.4% | -1.5% |
+| Checked memory | 223.4 → 105.2 | -53.1% | -0.6% |
+| CPU frame loop | 680.9 → 470.1 | -32.0% | -30.2% |
+| Branch loop | 13.4 → 13.7 | +1.9% | -0.8% |
+
+Median peak process footprint was 3,801,568 → 3,277,280 bytes for add-chain and 3,916,256 → 3,424,736 for checked memory. Median peak RSS moved from 9,879,552 to 9,814,016 bytes and from 9,895,936 to 9,912,320 bytes respectively. The CPU frame loop warm p99 increased from 1,185.9 to 1,417.7 µs in this loaded-host repeat despite the lower median. These peaks come from the benchmark processes and include their reference and profiled passes.
+
+## Native authored guest frames and modeled JIT profiles
+
+An original 4×3 guest draws a triangle and publishes a frame through the existing Metal worker. The frame harness checks exact RGBA, independently computed SHA-256 digests, one native draw per timed frame and clean process completion. Each profile ran one separate Metal-validation process and five timing processes with both validation layers off. Each process issued 30 scripted inputs, giving 180 checked frames per profile and 600 timed frames across all profiles. The guest SHA-256 was `1d5e18e4a1e339e81ce4597e4eb3a2bf079bf6a8d9f6cddce91f5b9ef1f27a81` and the release session binary SHA-256 was `faacc0571d58c204ba8e0e39c999e9a1cffe332bfb74bab19bced9c09bf8a31d`. All runs used the same 32 GiB M1 Max. Each validation log confirmed the JIT mapping capacity and observer initialization. An invalid profile produced a startup error before any frame was published. These tests model JIT capacity on a larger Mac. Physical Neo and M5 Air testing, and delivery of real pressure alerts during guest execution, remain open.
+
+All durations are microseconds. The first frame is from a fresh worker, with the system and driver caches left as they were after validation. Each first-frame median has five samples. Later-frame distributions have 145 samples per profile and list p50 / p95 / p99. Inputs were queued with no user think time. Worker latency ends at its guest frame callback and includes render and readback. It excludes pixel transport and display scanout. Profiles ran in sequence at a one-minute load average of about 37, so their times are baselines per configuration and do not establish profile speed differences.
+
+| Profile | Reported JIT capacity | First-frame worker latency p50 | Later worker latency | Later render/readback | Later GPU command |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `auto` | 128 MiB | 7,684.0 | 545.6 / 1,382.5 / 1,750.7 | 522.3 / 1,252.8 / 1,730.0 | 34.0 / 137.2 / 578.1 |
+| `8gib` | 32 MiB | 5,579.0 | 473.2 / 1,135.2 / 1,983.8 | 450.2 / 1,077.8 / 1,949.9 | 34.4 / 96.9 / 610.3 |
+| `16gib` | 64 MiB | 6,227.2 | 506.9 / 1,517.2 / 1,958.8 | 480.3 / 1,407.1 / 1,931.7 | 34.0 / 72.9 / 609.9 |
+| `24gib` | 96 MiB | 6,216.7 | 437.0 / 732.7 / 1,301.5 | 416.6 / 687.2 / 1,192.1 | 33.9 / 37.6 / 49.0 |
+
+The hosted pressure regression injects a warning while a native chain has returned a pending link slot. Reclaim retires that slot and code before a new translation can execute. A separate test advises pages used before an ordinary recycle. The system-wide pressure source registered on native macOS, and the warning, critical and recovery transitions in these tests were modeled.
+
+
+A separate Instruments Metal System Trace attached to the worker before submitting the 30 original inputs. All 30 frames still matched. Instruments exported 19 intervals for that worker’s `MTLDevice.currentAllocatedSize`, each at 393,216 bytes (384 KiB). The per-resource allocation and application command-submission tables were empty, so this sample cannot attribute bytes to individual resources or enumerate submissions. The sampled device bytes overlap process memory and are reported separately from the benchmark process peaks.
+
+## Storage, audio and expanded Metal startup baselines
+
+- **Metal I/O.** Three standalone native test invocations round-tripped 4,202,496 freshly authored bytes and checked every output byte, multiple commands, and completion event value 1. The Zlib/high-priority median was 120.9 ms (86.0–170.7 ms). The LZ4/low-priority median was 1,044.8 ms (952.1–4,333.7 ms) in those runs. Each interval includes temporary file creation, compression, Metal setup and transfer, decode and readback. The codecs used different priorities, and the intervals varied widely on the busy host. This baseline does not provide disk throughput or establish a ranking between codecs.
+- **Audio.** The original 24-quantum guest passed its exact PCM witness with the mock clock, and a separate native CoreAudio run produced rendered frames through the authored XAudio2 and WASAPI paths. The test does not report native callback lateness, underruns or physical audio latency.
+- **Metal startup.** The expanded 4,096-word add run checked every output across 30 fresh processes and 100 repeated dispatches. Fresh process wall median was 94.37 ms and p99 was 256.21 ms. Fresh medians were 73.20 ms for device setup, 0.96 ms for Metal library creation and 6.18 ms for pipeline creation. Repeated submit median was 0.284 ms and p99 was 1.512 ms. The repeated same-process library and pipeline phases were zero in the existing lookup path. This is a startup baseline, with the OS caches left intact.
+
+The native ARM64 release binaries were checked with `file`, `lipo` and `otool -L`. The final DBT suite passed 123 active tests, with two manual tests ignored. All 14 pressure and memory stress tests passed, including repeated polling and reclamation with a pending native link. The targeted CPU differential, guest page stress and memory boundary suites passed 16 tests. Both formatting checks retain the same 2,467 baseline hunks.
+
 ## Remaining bottlenecks
 
-1. **Guest-source verification.** The baseline CPU frame loop spent 444 µs selecting blocks of a 758 µs instrumented execution, versus 314 µs executing native blocks. It verified 54,311 source bytes. This favors a checked executable-range comparison experiment after guest-mapping ownership is resolved. Preserve execute-only mappings, guard faults, split mappings and self-modifying code.
+1. **Guest-source verification.** The baseline CPU frame loop spent 444 µs selecting blocks of a 758 µs instrumented execution, versus 314 µs executing native blocks. It verified 54,311 source bytes. The cached-block comparison above addresses readable executable regions without changing guest-mapping interfaces. Further work should measure first-mapping lookup and the remaining bytewise path separately.
 2. **Native GPU synchronization.** Existing compute timings make completion wait a priority. Establish equivalent V66.5 draw and presentation fixtures before changing queue or readback policy. Count submissions, copies and retained resources alongside frame times.
 3. **Guest memory and staging.** Add unique backing identities, dirty-generation and in-flight ownership accounting during the residency effort. Validate eviction and rehydration before adapting budgets to live pressure.
 4. **Cold pipeline setup, scheduling and service latency.** Separate device bring-up, pipeline cache warmness, queue interference, storage, audio deadlines and actual presents. This change contains functional input, storage and audio witnesses. Service throughput, energy per instruction, sustained fanless performance and practical Neo memory limits remain unmeasured.
@@ -116,6 +177,38 @@ xcrun xctrace record --template 'Time Profiler' --time-limit 12s \
   --output "$PWD/artifacts/phoenix-v68/dbt-time-profiler.trace" \
   --env XENORA_DBT_BENCH_WORKLOAD=frame-loop --env XENORA_DBT_BENCH_SAMPLES=1001 \
   --launch -- /path/to/baseline/dbt_bench
+```
+
+
+To measure the exact-pixel M1 Max guest baselines and verify the host memory profiles:
+
+```sh
+CARGO_BUILD_JOBS=2 cargo build --locked --release --target aarch64-apple-darwin \
+  -p xenora --bin xenora --bin xenora-pe-session
+sh fixtures/pe/authored-session/build-authored-session.sh artifacts/phoenix-v68/authored-session
+for profile in auto 8gib 16gib 24gib; do
+  python3 scripts/perf-guest-frames.py \
+    --session target/aarch64-apple-darwin/release/xenora-pe-session \
+    --fixture artifacts/phoenix-v68/authored-session/authored-session.exe \
+    --output "artifacts/phoenix-v68/native-frame-$profile" \
+    --runs 5 --repeats 10 --memory-profile "$profile" --build-label release-fat-lto
+done
+sh scripts/perf-memory-stress.sh
+```
+
+
+Use these targeted commands for the expanded compute startup, native I/O and audio witnesses:
+
+```sh
+MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 target/aarch64-apple-darwin/release/xenora-bench \
+  startup --fixture add --words 4096 --processes 30 --reps 100 \
+  --output artifacts/phoenix-v68/gpu-startup-expanded
+CARGO_BUILD_JOBS=2 cargo test --locked --release --target aarch64-apple-darwin \
+  -p xenora-streaming --features gpu-tests --test native_metal_io \
+  metal_io_reads_original_multimegabyte_assets_for_both_codecs -- --exact --nocapture
+XENORA_AUDIO_OUTPUT=coreaudio CARGO_BUILD_JOBS=2 cargo test --locked \
+  --target aarch64-apple-darwin -p xenora-loader --test guest_audio_stream \
+  guest_sustains_both_audio_apis_on_native_output -- --ignored --exact
 ```
 
 Keep raw logs and Instruments captures under ignored `artifacts/`. These may contain local paths and host process details. The benchmark process runs only repository-authored workloads and uses temporary authored data. Exported comparisons can share the workload parameters, binary hashes and timing summaries above without shipping guest images or traces.

@@ -183,6 +183,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- Compare warm DBT source bytes in one checked bounded read when the first guest mapping covers the block and grants read and execute access. Execute-only code and split mappings still use bytewise verification. The change passed local permission and native-link regressions and reduced warm time in the authored add-chain, checked-memory and CPU frame loops (#3012).
+- Add hosted JIT memory profiles for modeled 8, 16 and 24 GiB limits. macOS pressure notifications lower native-code publication limits and make retired code pages eligible for reuse. Focused native tests exercise modeled pressure and recovery on Apple M1 Max. Physical low-memory validation remains open (#3012).
+
 - Drop decoded instruction arrays after publishing native-only ARM64 translations and compute flag liveness without a per-block heap allocation. The opt-in DBT benchmark reports guest source and retained decoded payload. Two authored workloads showed lower peak process footprint on a loaded Apple M1 Max. Their CPU timing does not establish a general throughput gain ([Overdrive report](docs/performance/overdrive.md), #3012).
 
 ### Added

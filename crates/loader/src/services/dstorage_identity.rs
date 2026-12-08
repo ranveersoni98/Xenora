@@ -192,11 +192,29 @@ fn live(f: &Factory, object: u64) -> Result<(), ExitReason> {
 }
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<super::ServicesState>) {
     let enabled = std::env::var_os("XENORA_DSTORAGE_FACTORY_X").as_deref() == Some(std::ffi::OsStr::new("1"));
-    register_impl(registry, enabled, Arc::clone(state));
+    register_configured(
+        registry,
+        enabled,
+        Arc::clone(state),
+        phoenix_storage_batch::FileWorkerConfig::from_env(),
+    );
 }
 
+#[cfg(test)]
 fn register_impl(registry: &mut ImportRegistry, enabled: bool, state: Arc<super::ServicesState>) {
-    let factory = Arc::new(Mutex::new(Factory::default()));
+    register_configured(registry, enabled, state, Default::default());
+}
+
+fn register_configured(
+    registry: &mut ImportRegistry,
+    enabled: bool,
+    state: Arc<super::ServicesState>,
+    file_workers: phoenix_storage_batch::FileWorkerConfig,
+) {
+    let factory = Arc::new(Mutex::new(Factory {
+        storage_batch: phoenix_storage_batch::State::new(file_workers),
+        ..Factory::default()
+    }));
     let shared = Arc::clone(&factory);
     registry.register_with_status(
         PRIVATE,
@@ -694,6 +712,10 @@ mod phoenix_storage_batch {
     use super::*;
     use crate::imports::Win64Args;
     use std::collections::{BTreeMap, VecDeque};
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
     const PENDING: u64 = 0x8000000a;
     const ABORT: u64 = 0x80004004;
     const FAIL: u64 = 0x80004005;
@@ -709,13 +731,193 @@ mod phoenix_storage_batch {
     const MAX_BYTES: usize = MAX_QUEUE * PENDING_REQUEST_BYTES;
     const MAX_COPY: usize = 16 * 1024 * 1024;
 
+    const MAX_FILE_WORKERS: usize = 4;
+    type ReadSource = super::super::files::PhoenixReadSource;
+
+    #[derive(Clone, Copy, Default)]
+    pub(super) enum FileWorkerConfig {
+        #[default]
+        Inline,
+        Parallel(usize),
+        Invalid,
+    }
+
+    impl FileWorkerConfig {
+        pub(super) fn from_env() -> Self {
+            match std::env::var("XENORA_DS_FILE_WORKERS") {
+                Ok(value) => Self::parse(&value),
+                Err(std::env::VarError::NotPresent) => Self::Inline,
+                Err(_) => Self::Invalid,
+            }
+        }
+
+        fn parse(value: &str) -> Self {
+            match value.parse::<usize>() {
+                Ok(0) => Self::Inline,
+                Ok(count) if count <= MAX_FILE_WORKERS => Self::Parallel(count),
+                _ => Self::Invalid,
+            }
+        }
+    }
+
+    struct FileJob {
+        source: Arc<ReadSource>,
+        offset: u64,
+        input: usize,
+        output: usize,
+        zlib: bool,
+    }
+
+    #[derive(Default)]
+    struct IoStats {
+        read_bytes: u64,
+        decoded_bytes: u64,
+        read_time: Duration,
+        decode_time: Duration,
+    }
+
+    impl IoStats {
+        fn add(&mut self, other: Self) {
+            self.read_bytes += other.read_bytes;
+            self.decoded_bytes += other.decoded_bytes;
+            self.read_time += other.read_time;
+            self.decode_time += other.decode_time;
+        }
+    }
+
+    struct FileResult {
+        data: Result<Vec<u8>, ()>,
+        io: IoStats,
+    }
+
+    impl FileJob {
+        fn run(self, scratch: &mut Vec<u8>) -> FileResult {
+            let mut io = IoStats::default();
+            let data = (|| {
+                reserve_input(scratch, self.input)?;
+                let start = Instant::now();
+                let result = self.source.read_at(self.offset, scratch).map_err(|_| ());
+                io.read_time = start.elapsed();
+                result?;
+                io.read_bytes = self.input as u64;
+                if !self.zlib {
+                    return Ok(std::mem::take(scratch));
+                }
+                let start = Instant::now();
+                let result = crate::zlib::decompress_zlib_exact(scratch, self.output, MAX_COPY)
+                    .map_err(|_| ());
+                io.decode_time = start.elapsed();
+                if let Ok(data) = &result {
+                    io.decoded_bytes = data.len() as u64;
+                }
+                result
+            })();
+            FileResult { data, io }
+        }
+    }
+
+    struct FileWorker {
+        jobs: Option<SyncSender<FileJob>>,
+        results: Receiver<FileResult>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl FileWorker {
+        fn start(index: usize) -> std::io::Result<Self> {
+            // The caller submits at most one job per worker before receiving
+            // that worker's result. The channels can hold one item each.
+            let (send_jobs, jobs) = mpsc::sync_channel::<FileJob>(1);
+            let (send_results, results) = mpsc::sync_channel(1);
+            let thread = thread::Builder::new()
+                .name(format!("xenora-storage-{index}"))
+                .spawn(move || {
+                    let mut scratch = Vec::new();
+                    while let Ok(job) = jobs.recv() {
+                        if send_results.send(job.run(&mut scratch)).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            Ok(Self {
+                jobs: Some(send_jobs),
+                results,
+                thread: Some(thread),
+            })
+        }
+
+        fn submit(&self, transfer: &Transfer) -> Result<(), ()> {
+            let Source::File(source, offset) = &transfer.source else {
+                return Err(());
+            };
+            self.jobs
+                .as_ref()
+                .ok_or(())?
+                .send(FileJob {
+                    source: Arc::clone(source),
+                    offset: *offset,
+                    input: transfer.input,
+                    output: transfer.output,
+                    zlib: transfer.zlib,
+                })
+                .map_err(|_| ())
+        }
+    }
+
+    impl Drop for FileWorker {
+        fn drop(&mut self) {
+            drop(self.jobs.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    struct FileWorkers(Vec<FileWorker>);
+
+    impl FileWorkers {
+        fn new(count: usize) -> std::io::Result<Self> {
+            (0..count)
+                .map(FileWorker::start)
+                .collect::<Result<Vec<_>, _>>()
+                .map(Self)
+        }
+
+        fn read_batch(&self, transfers: &[Transfer]) -> Vec<Result<FileResult, ()>> {
+            debug_assert!(transfers.len() <= self.0.len());
+            // Start the whole group before waiting for any individual result.
+            // Receives are ordered by request, independent of host scheduling.
+            let admissions = self
+                .0
+                .iter()
+                .zip(transfers)
+                .map(|(worker, transfer)| worker.submit(transfer))
+                .collect::<Vec<_>>();
+            self.0
+                .iter()
+                .zip(admissions)
+                .map(|(worker, admitted)| {
+                    admitted?;
+                    worker.results.recv().map_err(|_| ())
+                })
+                .collect()
+        }
+    }
+
+    fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), ()> {
+        input
+            .try_reserve_exact(size.saturating_sub(input.len()))
+            .map_err(|_| ())?;
+        input.resize(size, 0);
+        Ok(())
+    }
+
     struct Status { refs: u32, identity: [u8;16], values: Vec<u64> }
 
     // PHOENIX_STREAM_BATCH_V1: a request owns its file backing until it is
     // completed/cancelled. The destination is validated again at submission.
     enum Source {
         Memory(u64),
-        File(Arc<super::super::files::PhoenixReadSource>, u64),
+        File(Arc<ReadSource>, u64),
     }
     struct Transfer {
         source: Source,
@@ -730,10 +932,7 @@ mod phoenix_storage_batch {
         fn execute(&self, m: &mut GuestMemory, input: &mut Vec<u8>) -> Result<(), ()> {
             m.validate_access(self.destination, self.output, "write")
                 .map_err(|_| ())?;
-            input
-                .try_reserve_exact(self.input.saturating_sub(input.len()))
-                .map_err(|_| ())?;
-            input.resize(self.input, 0);
+            reserve_input(input, self.input)?;
             match &self.source {
                 Source::Memory(ptr) => m.read_bytes(*ptr, input).map_err(|_| ())?,
                 Source::File(file, offset) => file.read_at(*offset, input).map_err(|_| ())?,
@@ -746,10 +945,17 @@ mod phoenix_storage_batch {
             } else {
                 input.as_slice()
             };
+            self.write_output(m, bytes)
+        }
+
+        fn write_output(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), ()> {
             if bytes.len() != self.output {
                 return Err(());
             }
-            m.write_bytes(self.destination, bytes).map_err(|_| ())
+            memory
+                .validate_access(self.destination, bytes.len(), "write")
+                .map_err(|_| ())?;
+            memory.write_bytes(self.destination, bytes).map_err(|_| ())
         }
     }
     enum Command { Copy(Transfer), Marker(u64, usize) }
@@ -761,7 +967,38 @@ mod phoenix_storage_batch {
     pub(super) struct State {
         statuses: BTreeMap<u64, Status>,
         pub(super) queues: BTreeMap<u64, Lane>,
+        file_workers: FileWorkerConfig,
+        workers: Option<FileWorkers>,
     }
+
+    impl State {
+        pub(super) fn new(file_workers: FileWorkerConfig) -> Self {
+            Self {
+                file_workers,
+                ..Self::default()
+            }
+        }
+
+        fn prepare_file_workers(&mut self) -> Result<(), u64> {
+            match self.file_workers {
+                FileWorkerConfig::Inline => Ok(()),
+                FileWorkerConfig::Invalid => {
+                    eprintln!("[DS-CONFIG] XENORA_DS_FILE_WORKERS must be between 0 and {MAX_FILE_WORKERS}");
+                    Err(CIV_INVALIDARG)
+                }
+                FileWorkerConfig::Parallel(count) => {
+                    if self.workers.is_none() {
+                        self.workers = Some(FileWorkers::new(count).map_err(|error| {
+                            eprintln!("[DS-WORKER] could not start a file worker: {}", error.kind());
+                            E_OUTOFMEMORY
+                        })?);
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
     fn overlaps(a:u64,n:u64,b:u64,k:u64)->bool {
         match (a.checked_add(n),b.checked_add(k)) {
             (Some(ae),Some(be)) => a<be && b<ae,
@@ -866,6 +1103,11 @@ mod phoenix_storage_batch {
         );
         return Ok(E_OUTOFMEMORY);
     }
+        if q(&b, 0) == 0 {
+            if let Err(hr) = f.storage_batch.prepare_file_workers() {
+                return Ok(hr);
+            }
+        }
         let Some(p) = publish(m,a.r9,entries)? else {
         eprintln!("[DS-LIMIT] queue guest heap allocation failed");
         return Ok(E_OUTOFMEMORY);
@@ -883,32 +1125,122 @@ mod phoenix_storage_batch {
         *f.storage_batch.statuses.get_mut(&p).ok_or(LIMIT)?.values.get_mut(index).ok_or(LIMIT)?=hr;
         drop_status(f,m,p)?;Ok(())
     }
-    fn drain(f:&mut Factory,m:&mut GuestMemory,p:u64,abort:bool)->Result<(),ExitReason>{
-        let lane=f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
-        let cmds=std::mem::take(&mut lane.commands);lane.bytes=0;
-        let mut hr=std::mem::take(&mut lane.first_failure);
-        // Keep one input buffer for the drain. A later request reads its entire
-        // slice before publishing output, even after a short read or decode error.
-        let mut input = Vec::new();
-        let (mut completed, mut failed, mut cancelled, mut output_bytes) = (0usize, 0usize, 0usize, 0u64);
-        for cmd in cmds {
-            match cmd {
-                Command::Copy(r)=>{
-                    if abort { cancelled += 1; }
-                    else if !range_free(f,r.destination,r.output as u64) || r.execute(m, &mut input).is_err() {
-                        failed += 1;
-                        if hr == 0 { hr = FAIL; }
-                        if failed <= 4 { eprintln!("[DS-TRANSFER-FAIL] queue={p:#x} output={} input={} zlib={} tag={:#x}",r.output,r.input,r.zlib,r.tag); }
-                    } else { completed += 1; output_bytes += r.output as u64; }
-                }
-                Command::Marker(a,i)=>{marker(f,m,a,i,if abort{ABORT}else{hr})?;hr=0;}
+    #[derive(Default)]
+    struct DrainStats {
+        completed: usize,
+        failed: usize,
+        cancelled: usize,
+        output_bytes: u64,
+        worker_jobs: usize,
+        widest_batch: usize,
+        io: IoStats,
+    }
+
+    impl DrainStats {
+        fn completion(
+            &mut self,
+            queue: u64,
+            transfer: &Transfer,
+            result: Result<(), ()>,
+            hr: &mut u64,
+        ) {
+            if result.is_ok() {
+                self.completed += 1;
+                self.output_bytes += transfer.output as u64;
+                return;
+            }
+            self.failed += 1;
+            if *hr == 0 {
+                *hr = FAIL;
+            }
+            if self.failed <= 4 {
+                eprintln!(
+                    "[DS-TRANSFER-FAIL] queue={queue:#x} output={} input={} zlib={} tag={:#x}",
+                    transfer.output, transfer.input, transfer.zlib, transfer.tag
+                );
             }
         }
-        if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() && (completed+failed+cancelled != 0) {
-            eprintln!("[DS-DRAIN] queue={p:#x} completed={completed} failed={failed} cancelled={cancelled} output_bytes={output_bytes} pending_hr={hr:#x}");
+    }
+
+    fn drain(f: &mut Factory, m: &mut GuestMemory, p: u64, abort: bool) -> Result<(), ExitReason> {
+        let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
+        let file_lane = !lane.memory_source;
+        let mut cmds = std::mem::take(&mut lane.commands);
+        lane.bytes = 0;
+        let mut hr = std::mem::take(&mut lane.first_failure);
+        let mut input = Vec::new();
+        let mut stats = DrainStats::default();
+        let start = Instant::now();
+        let mut batch = Vec::new();
+        while let Some(cmd) = cmds.pop_front() {
+            match cmd {
+                Command::Copy(_) if abort => stats.cancelled += 1,
+                Command::Copy(transfer) => {
+                    let workers = f.storage_batch.workers.as_ref().filter(|_| file_lane);
+                    if let Some(workers) = workers {
+                        batch.push(transfer);
+                        while batch.len() < workers.0.len() {
+                            if !matches!(cmds.front(), Some(Command::Copy(_))) {
+                                break;
+                            }
+                            let Some(Command::Copy(transfer)) = cmds.pop_front() else {
+                                unreachable!("the next entry is a copy");
+                            };
+                            batch.push(transfer);
+                        }
+                        stats.widest_batch = stats.widest_batch.max(batch.len());
+                        let results = workers.read_batch(&batch);
+                        for (transfer, result) in batch.drain(..).zip(results) {
+                            let result = result.and_then(|prepared| {
+                                stats.worker_jobs += 1;
+                                stats.io.add(prepared.io);
+                                let output = prepared.data?;
+                                if !range_free(f, transfer.destination, transfer.output as u64) {
+                                    return Err(());
+                                }
+                                transfer.write_output(m, &output)
+                            });
+                            stats.completion(p, &transfer, result, &mut hr);
+                        }
+                    } else {
+                        let result = if range_free(f, transfer.destination, transfer.output as u64) {
+                            transfer.execute(m, &mut input)
+                        } else {
+                            Err(())
+                        };
+                        stats.completion(p, &transfer, result, &mut hr);
+                    }
+                }
+                Command::Marker(a, i) => {
+                    marker(f, m, a, i, if abort { ABORT } else { hr })?;
+                    hr = 0;
+                }
+            }
+        }
+        if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some()
+            && stats.completed + stats.failed + stats.cancelled != 0
+        {
+            eprintln!(
+                "[DS-DRAIN] queue={p:#x} completed={} failed={} cancelled={} output_bytes={} \
+                 worker_jobs={} worker_batch={} worker_read_bytes={} worker_decoded_bytes={} \
+                 worker_read_ns={} worker_decode_ns={} drain_ns={} pending_hr={hr:#x}",
+                stats.completed,
+                stats.failed,
+                stats.cancelled,
+                stats.output_bytes,
+                stats.worker_jobs,
+                stats.widest_batch,
+                stats.io.read_bytes,
+                stats.io.decoded_bytes,
+                stats.io.read_time.as_nanos(),
+                stats.io.decode_time.as_nanos(),
+                start.elapsed().as_nanos()
+            );
         }
         // Preserve failures across submits until a status marker consumes them.
-        if !abort { f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.first_failure=hr; }
+        if !abort {
+            f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.first_failure = hr;
+        }
         Ok(())
     }
     fn auto(f:&mut Factory,m:&mut GuestMemory,p:u64)->Result<(),ExitReason>{
@@ -1167,9 +1499,20 @@ mod phoenix_storage_batch_tests {
     #[cfg(unix)]
     #[test]
     fn phoenix_stream_batch_file_and_zlib() {
+        check_file_batch(phoenix_storage_batch::FileWorkerConfig::Inline);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phoenix_stream_parallel_file_and_zlib() {
+        check_file_batch(phoenix_storage_batch::FileWorkerConfig::Parallel(2));
+    }
+
+    #[cfg(unix)]
+    fn check_file_batch(config: phoenix_storage_batch::FileWorkerConfig) {
         let state = Arc::new(super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0))));
         let mut reg = ImportRegistry::new();
-        register_impl(&mut reg, true, Arc::clone(&state));
+        register_configured(&mut reg, true, Arc::clone(&state), config);
         let mut m = GuestMemory::new();
         let scratch = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
         let run = |m: &mut GuestMemory, dll: &str, name: &str, args: [u64;4]| {
@@ -1177,14 +1520,24 @@ mod phoenix_storage_batch_tests {
             (b.handler)(&Win64Args { rcx: args[0], rdx: args[1], r8: args[2], r9: args[3], rsp: scratch+0x500 }, &mut CpuState::new(0,0), m)
         };
         let plain = b"asset-stream";
+        let alternate = b"final-stream";
         let packed = crate::zlib::compress_zlib_stored(plain);
         let name = format!("phoenix-stream-{}-{:?}.rpf", std::process::id(), std::thread::current().id()).replace(['(', ')'], "");
         let path = std::env::temp_dir().join(name);
         let mut bytes = plain.to_vec();
         bytes.extend_from_slice(&packed);
-        let mut host = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let alternate_offset = bytes.len() as u64;
+        bytes.extend_from_slice(alternate);
+        let live_length = bytes.len() as u64;
+        // The pinned range remains valid against the file's admitted length.
+        // Truncate the backing before submitting to exercise an actual short read.
+        bytes.resize(bytes.len() + 32, 0);
+        let mut host = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
         std::io::Write::write_all(&mut host, &bytes).unwrap();
-        drop(host);
         let file = std::fs::File::open(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         state.provision_asset_stream("fixture.bin", file).unwrap();
@@ -1201,15 +1554,18 @@ mod phoenix_storage_batch_tests {
         m.write_bytes(scratch+0x100,&desc).unwrap();
         assert_eq!(run(&mut m,PRIVATE,"FactorySlot10",[factory,scratch+0x100,scratch,scratch+0x50]),Ok(0));
         let queue = m.read_u64(scratch+0x50).unwrap();
+        let revoked = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let target = |index: u64| scratch + 0x300 + index * 32;
         let requests = [
-            (1, plain.len() as u64, packed.len(), plain.as_slice()),
-            (0, (bytes.len() - 2) as u64, plain.len(), b"unchanged!!!".as_slice()),
-            (0, 0, plain.len(), plain.as_slice()),
-            (1, 0, plain.len(), b"unchanged!!!".as_slice()),
-            (1, plain.len() as u64, packed.len(), plain.as_slice()),
+            (1, plain.len() as u64, packed.len(), target(0)),
+            (0, live_length - 2, plain.len(), target(1)),
+            (0, 0, plain.len(), target(2)),
+            (1, 0, plain.len(), target(3)),
+            (1, plain.len() as u64, packed.len(), target(4)),
+            (0, alternate_offset, alternate.len(), target(4)),
+            (0, 0, plain.len(), revoked),
         ];
-        for (index, &(options, offset, input_len, _)) in requests.iter().enumerate() {
-            let destination = scratch + 0x300 + index as u64 * 32;
+        for (options, offset, input_len, destination) in requests {
             m.write_bytes(destination, b"unchanged!!!").unwrap();
             let mut request = [0u8; 72];
             for (at, value) in [(0, options), (8, destination), (32, file), (40, offset)] {
@@ -1223,14 +1579,19 @@ mod phoenix_storage_batch_tests {
                 Ok(0)
             );
         }
+        assert!(m.release_heap_allocation(PROCESS_HEAP, revoked));
+        host.set_len(live_length).unwrap();
+        assert_eq!(m.write_fault, None);
         // Each transfer retains the file even when the guest releases its handle.
         assert_eq!(run(&mut m, PRIVATE, "FileRelease", [file, 0, 0, 0]), Ok(0));
         assert_eq!(run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
-        for (index, &(_, _, _, expected)) in requests.iter().enumerate() {
+        let outputs = [plain, b"unchanged!!!", plain, b"unchanged!!!", alternate];
+        for (index, expected) in outputs.iter().enumerate() {
             let mut actual = [0; 12];
-            m.read_bytes(scratch + 0x300 + index as u64 * 32, &mut actual).unwrap();
-            assert_eq!(actual, expected);
+            m.read_bytes(target(index as u64), &mut actual).unwrap();
+            assert_eq!(&actual, *expected);
         }
+        assert_eq!(m.write_fault, None);
 
         // A failed command in an earlier submit is reported to one marker only.
         m.write_u64(scratch + 0x500 + 40, scratch + 0x58).unwrap();

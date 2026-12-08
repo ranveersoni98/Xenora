@@ -285,7 +285,7 @@ fn compiles_explicit_vertex_abi_and_maps_textures() {
     // constant from a bound constant buffer. The pixel stage samples the
     // resource/sampler pair the ABI maps to texture 2 / sampler 3.
     let abi = GraphicsAbi {
-        vertex_buffers: vec![VertexBuffer {
+        indexed_cbvs: Vec::new(), vertex_buffers: vec![VertexBuffer {
             slot: 0,
             stride: 32,
             step_rate: InputRate::PerVertex,

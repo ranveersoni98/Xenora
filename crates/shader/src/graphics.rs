@@ -179,6 +179,9 @@ pub struct GraphicsAbi {
     pub constant_buffers: Vec<ConstantBuffer>,
     pub scalar_constants: Vec<ScalarConstant>,
     pub scalar_buffers: Vec<ScalarBuffer>,
+    /// PHOENIX_V60_INDEXED_CBV: descriptor SGPRs with a typed 16-byte CBV index contract.
+    /// The caller supplies a 64 KiB zero-extended snapshot of the live table CBV.
+    pub indexed_cbvs: Vec<u8>,
     pub texture_bindings: Vec<TextureBinding>,
 }
 
@@ -217,6 +220,7 @@ impl GraphicsAbi {
             constant_buffers: Vec::new(),
             scalar_constants: Vec::new(),
             scalar_buffers: Vec::new(),
+            indexed_cbvs: Vec::new(),
             texture_bindings: vec![TextureBinding {
                 resource: 0,
                 sampler: 8,
@@ -339,6 +343,11 @@ pub fn validate_graphics_abi(abi: &GraphicsAbi) -> Result<(), CompileError> {
         }
     }
 
+    for (i,&r) in abi.indexed_cbvs.iter().enumerate(){
+        if r%4!=0||r>100||abi.indexed_cbvs[..i].contains(&r){return fail("V60 invalid indexed CBV register");}
+        let Some(binding)=abi.scalar_buffers.iter().find(|b|b.sgpr==r) else{return fail("V60 indexed CBV has no scalar descriptor binding");};
+        if !abi.constant_buffers.iter().any(|b|b.slot==binding.slot&&b.size==65536){return fail("V60 indexed CBV snapshot must be 64 KiB");}
+    }
     for (index, binding) in abi.texture_bindings.iter().enumerate() {
         if binding.texture > 31 || binding.sampler_index > 31 {
             return fail("texture or sampler slot exceeds 31");
@@ -355,6 +364,7 @@ pub fn validate_graphics_abi(abi: &GraphicsAbi) -> Result<(), CompileError> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
+    IndexedCbvLoad { slot:u8,index:Value,component:u8 },
     VertexInput(Float4Input, u8),
     /// A vertex attribute fetched from an explicit ABI vertex buffer.
     VertexAttribute {
@@ -390,7 +400,14 @@ enum Op {
     /// A VOP2 binary16 fused multiply-add whose addend is the old
     /// destination value.
     F16Fma(Value, Value, Value),
-    F32Fma(Value, Value, Value,u8,u8), // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
+    F32Reciprocal(Value), // PHOENIX_V59_RCP
+    // PHOENIX_V59_LANE_MASK: full EXEC, lane-local predicate only.
+    F32Predicate(xenora_decoder::VectorCompareOp,Value,Value),
+    LaneSelect(Value,Value,Value),
+    F32SourceModifier(Value,bool,bool), // PHOENIX_V62_MIXED_F32
+    F32Fma(Value, Value, Value,u8,u8),
+    F32Triple(Value, Value, Value,u8,u8,u8), // PHOENIX_V51_MASK_RESOURCE
+ // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
     /// A VOP3 three-source binary16 minimum.
     F16Min3(Value, Value, Value),
     /// A VOP3 three-source binary16 maximum.
@@ -426,6 +443,8 @@ enum Op {
         texture_index: u8,
         sampler_index: u8,
     },
+    // PHOENIX_V55_OPERANDS: implicit derivatives are evaluated by the fragment pipeline.
+    Sample2dImplicit { u: Value, v: Value, texture_index: u8, sampler_index: u8 },
     SampleChannel {
         sample: Value,
         component: u8,
@@ -584,7 +603,7 @@ pub fn compile_graphics_with_stage_abi(
     let has_sampling = pixel
         .values
         .iter()
-        .any(|(_, op)| matches!(op, Op::Sample2d { .. }));
+        .any(|(_, op)| matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. }));
 
     let mut disassembly = String::new();
     for (name, instructions) in [("vertex", vertex_decoded), ("pixel", pixel_decoded)] {
@@ -1013,9 +1032,13 @@ fn lift(
         scalar_values[usize::from(constant.sgpr)] = Some((constant.slot, constant.word));
     }
     let mut scalar_pending = [false; 256];
+    let mut saved_exec=[false;53];
+    let mut exec_expanded=false;
 
     let mut instructions = decoded.iter();
     let mut exporting = false;
+    let mut phoenix_v63_m0=false;
+    let mut lane_vcc:Option<Value>=None;
     while let Some(&DecodedInstruction {
         instruction,
         offset,
@@ -1027,7 +1050,44 @@ fn lift(
             registers[usize::from(register)]
                 .ok_or_else(|| error("source VGPR is uninitialized or reserved"))
         };
+        // Invalidate saved mask provenance on ordinary scalar writes.
+        let write=match instruction {
+            Instruction::ScalarUnary{dst,..}=>Some((dst,1)),
+            Instruction::NativeMaskLogic{dst,..}=>Some((dst,2)),
+            Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..}=>Some((dst,dwords)),
+            _=>None,
+        };
+        if let Some((dst,n))=write{for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(106){saved_exec[r/2]=false;}}
+        if exec_expanded && matches!(instruction,Instruction::Export{..}|Instruction::NativeCompressedExport{..}|Instruction::EndProgram){return Err(error("V51 WQM not restored before export or termination"));}
         match instruction {
+            // AND(original EXEC, WQM(original EXEC)) == original EXEC.
+            // Only a proven restore is legal in this per-fragment backend.
+            // SCC is not observed by the accepted straight-line subset.
+            Instruction::NativeMaskLogic{dst:126,src0,src1,op:0} if !exporting=>{
+                if synthetic||stage!=Stage::Pixel{return Err(error("V53 mask restoration requires pixel ABI"));}
+                let saved=if src0==126 {src1} else if src1==126 {src0} else {return Err(error("V53 AND does not restore EXEC"));};
+                if saved>104||saved%2!=0||!saved_exec[usize::from(saved)/2]{return Err(error("V53 EXEC AND lacks original mask provenance"));}
+                exec_expanded=false;
+            }
+            Instruction::NativeMaskPair{dst,src,wqm} if !exporting => {
+                if synthetic||stage!=Stage::Pixel{return Err(error("V51 mask proof requires explicit pixel ABI"));}
+                if wqm {
+                    if dst!=126||src!=126||exec_expanded{return Err(error("V51 unsupported WQM mask source"));}
+                    exec_expanded=true;
+                } else if dst==126 {
+                    if src>104||src%2!=0||!saved_exec[usize::from(src)/2]{return Err(error("V51 EXEC restore without original-mask proof"));}
+                    exec_expanded=false;
+                } else if src==126 && !exec_expanded && dst<=104 && dst%2==0 {
+                    let d=usize::from(dst);
+                    if scalar_pending[d..d+2].iter().any(|p|*p)||
+                       abi.scalar_buffers.iter().any(|b|usize::from(b.sgpr)<d+2&&d<usize::from(b.sgpr)+4)||
+                       abi.texture_bindings.iter().any(|b|[(usize::from(b.resource),8usize),(usize::from(b.sampler),4usize)].into_iter().any(|(r,n)|r<d+2&&d<r+n)){
+                        return Err(error("V51 saved EXEC overlaps pending or typed resource"));
+                    }
+                    saved_exec[d/2]=true;
+                    for r in d..d+2{scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;}
+                } else {return Err(error("V51 unsupported mask pair in raster lowering"));}
+            }
             Instruction::VectorUnaryVop3 { op, dst, src }
                 if !exporting && graphics_unary(op.base()) =>
             {
@@ -1269,6 +1329,23 @@ fn lift(
                 );
                 registers[usize::from(dst)] = Some(value);
             }
+            // PHOENIX_V63_INTERPOLATION: Metal owns rasterizer parameter
+            // storage. This opt-in maps only the observed implicit system SGPR
+            // setup to the existing paired-varying path, not arbitrary M0 uses.
+            Instruction::ScalarUnary{op:xenora_decoder::ScalarUnaryOp::MovB32,dst:124,src:xenora_decoder::ScalarSource::Register(12)} if !exporting=>{
+                if synthetic||stage!=Stage::Pixel||phoenix_v63_m0||!std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v|v=="1"){
+                    return Err(error("V63 M0 requires explicit pixel interpolation ABI"));
+                }
+                if scalar_values[12].is_some()||scalar_immediate[12].is_some()||scalar_pending[12]||
+                    abi.scalar_buffers.iter().any(|b|u16::from(b.sgpr)<=12&&12<u16::from(b.sgpr)+4)||
+                    abi.texture_bindings.iter().any(|b|(u16::from(b.resource)<=12&&12<u16::from(b.resource)+8)||(u16::from(b.sampler)<=12&&12<u16::from(b.sampler)+4)){
+                    return Err(error("V63 M0 source overlaps explicit user data"));
+                }
+                if !instructions.clone().any(|n|matches!(n.instruction,Instruction::Interpolate{phase:InterpolationPhase::First,coordinate:0,..})){
+                    return Err(error("V63 M0 has no supported interpolation consumer"));
+                }
+                phoenix_v63_m0=true;
+            }
             Instruction::ScalarUnary {op:xenora_decoder::ScalarUnaryOp::MovB32,dst,src} if !exporting => {
                 let d=usize::from(dst);
                 if d>105||scalar_pending[d]{return Err(error("V47 invalid or pending scalar MOV destination"));}
@@ -1284,6 +1361,18 @@ fn lift(
                     _=>return Err(error("V47 scalar MOV special register is unsupported")),
                 };
                 scalar_values[d]=value;scalar_immediate[d]=immediate;scalar_from_buffer[d]=from_buffer;
+            }
+            Instruction::BufferLoad{data,index,resource,width:xenora_decoder::BufferLoadWidth::Dwordx4} if !exporting=>{
+                if synthetic||!abi.indexed_cbvs.contains(&resource){return Err(error("V60 indexed load requires typed CBV contract"));}
+                if data>252||stage==Stage::Pixel&&data<2{return Err(error("V60 invalid indexed load destination"));}
+                let r=usize::from(resource);
+                if r+4>106||scalar_values[r..r+4].iter().any(Option::is_some)||scalar_immediate[r..r+4].iter().any(Option::is_some)||scalar_pending[r..r+4].iter().any(|p|*p){return Err(error("V60 CBV descriptor overwritten or pending"));}
+                let b=abi.scalar_buffers.iter().find(|b|b.sgpr==resource).ok_or_else(||error("V60 missing CBV descriptor"))?;
+                if !abi.constant_buffers.iter().any(|c|c.slot==b.slot&&c.size==65536){return Err(error("V60 missing full bounded CBV snapshot"));}
+                let address=read(index)?;
+                for component in 0..4u8{
+                    registers[usize::from(data+component)]=Some(ir.push(Some(offset),Op::IndexedCbvLoad{slot:b.slot,index:address,component}));
+                }
             }
             Instruction::ScalarBufferLoad {
                 dst,
@@ -1554,6 +1643,97 @@ fn lift(
                 }
                 registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerTernary(op.lowering(),operands[0],operands[1],operands[2])));
             }
+            // PHOENIX_V59_LEGACY: route the existing typed DX9 multiply
+            // through the established legacy semantics, not ordinary fmul.
+            Instruction::VectorFloatAluVop3{dst,src0,src1,abs,neg,..} if !exporting&&abs<4&&neg<4 =>{
+                if stage==Stage::Pixel&&dst<2{return Err(error("reserved pixel VGPR"));}
+                let mut operands=Vec::with_capacity(2);
+                for src in [src0,src1]{
+                    let v=match src{
+                        VectorSource::Register(r)=>read(r)?,
+                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r<=105=>{
+                            let r=usize::from(r);if scalar_pending[r]{return Err(error("legacy multiply reads pending scalar"));}
+                            if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
+                                let Some((slot,word))=scalar_values[r] else{return Err(error("legacy multiply reads unbound scalar"));};
+                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                            }
+                        }
+                        _=>return Err(error("legacy multiply unsupported source")),
+                    };operands.push(v);
+                }
+                let a=ir.push(Some(offset),Op::F32SourceModifier(operands[0],abs&1!=0,neg&1!=0));
+                let b=ir.push(Some(offset),Op::F32SourceModifier(operands[1],abs&2!=0,neg&2!=0));
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulLegacyF32,a,b)));
+            }
+            Instruction::NativeRcpF32{dst,src} if !exporting=>{
+                if synthetic || stage==Stage::Pixel&&dst<2{return Err(error("V54 reciprocal requires explicit ABI and nonreserved destination"));}
+                let a=match src{
+                    VectorSource::Register(r)=>read(r)?,
+                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r<=105=>{
+                        let r=usize::from(r);if scalar_pending[r]{return Err(error("V54 reciprocal reads pending scalar"));}
+                        if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
+                            let Some((slot,word))=scalar_values[r] else{return Err(error("V54 reciprocal reads unbound scalar"));};
+                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                        }
+                    }
+                    _=>return Err(error("V54 reciprocal unsupported source")),
+                };
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Reciprocal(a)));
+            }
+            Instruction::VectorCompare{op,src0,src1} if !exporting&&matches!(op,xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLgF32)=>{
+                let a=match src0{
+                    VectorSource::Register(r)=>read(r)?,
+                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r<=105=>{
+                        let r=usize::from(r);if scalar_pending[r]{return Err(error("compare reads pending scalar"));}
+                        if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
+                            let Some((slot,word))=scalar_values[r]else{return Err(error("compare reads unbound scalar"));};
+                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                        }
+                    }
+                    _=>return Err(error("unsupported compare source")),
+                };
+                let b=read(src1)?;
+                lane_vcc=Some(ir.push(Some(offset),Op::F32Predicate(op,a,b)));
+            }
+            Instruction::NativeCndmaskImmediate{dst,src0,src1} if !exporting=>{
+                if stage==Stage::Pixel&&dst<2{return Err(error("reserved pixel VGPR"));}
+                let p=lane_vcc.ok_or_else(||error("conditional mask reads unbound VCC"))?;
+                let a=ir.push(Some(offset),Op::Constant(src0));
+                let b=ir.push(Some(offset),Op::Constant(src1));
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::LaneSelect(p,a,b)));
+            }
+
+            // PHOENIX_V62_MIXED_F32: lane-local arithmetic, ordinary sources only.
+            Instruction::NativeBinaryF32Vop3{op,dst,src0,src1,abs,neg} if !exporting=>{
+                if stage==Stage::Pixel&&dst<2{return Err(error("V62 reserved pixel VGPR"));}
+                if abs>=4||neg>=4{return Err(error("V62 invalid modifiers"));}
+                let base=op.base();
+                let VectorLowering::Binary(operation)=base.lowering() else{return Err(error("V62 not binary"));};
+                if !matches!(operation,VectorBinary::AddF32|VectorBinary::SubF32|VectorBinary::MulF32|VectorBinary::MinF32|VectorBinary::MaxF32){return Err(error("V62 not supported FP32"));}
+                let mut operands=Vec::with_capacity(2);
+                for src in [src0,src1]{
+                    let v=match src{
+                        VectorSource::Register(r)=>read(r)?,
+                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r<=105=>{
+                            let r=usize::from(r);if scalar_pending[r]{return Err(error("V62 reads pending scalar"));}
+                            if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
+                                let Some((slot,word))=scalar_values[r]else{return Err(error("V62 reads unbound scalar"));};
+                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                            }
+                        }
+                        _=>return Err(error("V62 unsupported source")),
+                    };operands.push(v);
+                }
+                // ABS then NEG affect raw binary32 bits, including signed zero.
+                let a=ir.push(Some(offset),Op::F32SourceModifier(operands[0],abs&1!=0,neg&1!=0));
+                let b=ir.push(Some(offset),Op::F32SourceModifier(operands[1],abs&2!=0,neg&2!=0));
+                let (a,b)=if base.swaps_sources(){(b,a)}else{(a,b)};
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerBinary(operation,a,b)));
+            }
             Instruction::NativeFmaF32{dst,sources,abs,neg} if !exporting =>{
                 if synthetic || stage==Stage::Pixel&&dst<2{return Err(error("V50 FMA requires explicit ABI and nonreserved destination"));}
                 let mut operands=Vec::with_capacity(3);
@@ -1590,6 +1770,30 @@ fn lift(
                 };
                 let b=read(src1)?;let c=read(dst)?;
                 registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Fma(a,b,c,0,0)));
+            }
+            Instruction::NativeFloatTriple{dst,sources,mode} if !exporting=>{
+                if synthetic||stage==Stage::Pixel&&dst<2||mode>2{return Err(error("V51 triple ABI"));}
+                let a=read(sources[0])?;let b=read(sources[1])?;let c=read(sources[2])?;
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Triple(a,b,c,mode,0,0)));
+            }
+            Instruction::NativeFloatTripleMixed{dst,sources,mode,abs,neg} if !exporting=>{
+                if synthetic||stage==Stage::Pixel&&dst<2||mode>2{return Err(error("V51 triple ABI"));}
+                let mut values=Vec::with_capacity(3);
+                for source in sources{
+                    let value=match source{
+                        VectorSource::Register(r)=>read(r)?,
+                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r<=105=>{
+                            let r=usize::from(r);if scalar_pending[r]{return Err(error("V51 triple pending scalar"));}
+                            if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
+                                let Some((slot,word))=scalar_values[r] else{return Err(error("V51 triple unbound scalar"));};
+                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                            }
+                        }
+                        _=>return Err(error("V51 triple source")),
+                    };values.push(value);
+                }
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Triple(values[0],values[1],values[2],mode,abs,neg)));
             }
             Instruction::InterpolateMove {..} => return Err(error("primitive parameter coefficients are not yet bound")),
             // V27: explicit raw pointer binding. The host resolves its live
@@ -1712,6 +1916,51 @@ fn lift(
                         Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
                 }
             }
+            Instruction::NativeImageSample2d {dst,coords,resource,sampler,dmask}
+                if stage==Stage::Pixel && dst>=2 && !exporting => {
+                // The ABI maps the resource and sampler register pair to the
+                // Metal texture and sampler slots. The synthetic ABI keeps the
+                // historical s[0:7]/s[8:11] -> texture 0/sampler 0 mapping.
+                let binding = abi
+                    .texture_bindings
+                    .iter()
+                    .find(|binding| binding.resource == resource && binding.sampler == sampler)
+                    .ok_or_else(|| {
+                        if synthetic {
+                            error(
+                                "sampling outside synthetic resource binding ABI s[0:7] and s[8:11]",
+                            )
+                        } else {
+                            error("sampling register pair is not mapped by the graphics ABI")
+                        }
+                    })?;
+                // No mutable/raw descriptor register is silently treated as an
+                // unchanged Metal texture binding.
+                for (base,count) in [(usize::from(resource),8usize),(usize::from(sampler),4usize)]{
+                    if base+count>scalar_values.len() || scalar_values[base..base+count].iter().any(Option::is_some)||scalar_immediate[base..base+count].iter().any(Option::is_some) || scalar_pending[base..base+count].iter().any(|v|*v){
+                        return Err(error("V46 sampled descriptor overwritten or pending"));
+                    }
+                }
+                let texture_index = binding.texture;
+                let sampler_index = binding.sampler_index;
+                if !(1..=15).contains(&dmask) {
+                    return Err(error("image sample requires a nonempty RGBA mask"));
+                }
+                let dst_end = dst
+                    .checked_add(dmask.count_ones() as u8 - 1)
+                    .ok_or_else(|| error("image sample result span exceeds v255"))?;
+                let u=read(coords[0])?;
+                let v=read(coords[1])?;
+                let sample=ir.push(Some(offset),Op::Sample2dImplicit{u,v,texture_index,sampler_index});
+                let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
+                for (register, component) in registers[usize::from(dst)..=usize::from(dst_end)]
+                    .iter_mut()
+                    .zip(channels)
+                {
+                    *register =
+                        Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
+                }
+            }
             // PHOENIX_V41_PACKED_EXPORT: lower the documented full RGBA
             // packed binary16 color export in the ordinary graphics compiler.
             Instruction::NativeCompressedExport { target, sources, done, valid_mask } => {
@@ -1765,6 +2014,32 @@ fn lift(
             // PHOENIX_NATIVE_BATCH_V9: NOPs preserve all stage state,
             // including export ordering and pending memory operations.
             // PHOENIX_NATIVE_BATCH_V10: translated code is resident.
+            // PHOENIX_V58_DESCRIPTOR_LIFETIME: materialization is a reaching
+            // definition, not a preexisting scalar value. Invalidate the old
+            // scalar values only at the actual, validated transfer point.
+            Instruction::ScalarNop { cycles } if cycles&0xf000==0x8000 => {
+                if synthetic||exporting{return Err(error("V58 internal transfer requires explicit stage ABI"));}
+                let dst=(cycles&127) as usize;let words=((cycles>>7)&31) as usize;
+                if !matches!(words,4|8|16)||dst%4!=0||dst+words>106{return Err(error("V58 invalid descriptor transfer tag"));}
+                let mut cursor=dst;
+                while cursor<dst+words{
+                    let cb=abi.scalar_buffers.iter().any(|b|usize::from(b.sgpr)==cursor);
+                    let tex=abi.texture_bindings.iter().any(|b|usize::from(b.resource)==cursor);
+                    let samp=abi.texture_bindings.iter().any(|b|usize::from(b.sampler)==cursor);
+                    let span=match (cb,tex,samp){(true,false,false)|(false,false,true)=>4,(false,true,false)=>8,_=>return Err(error("V58 transfer lacks unique typed descriptor binding"))};
+                    if cursor+span>dst+words{return Err(error("V58 incomplete descriptor transfer"));}
+                    cursor+=span;
+                }
+                for r in dst..dst+words{
+                    if scalar_pending[r]{return Err(error("V58 overlapping pending scalar transfer"));}
+                    scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;scalar_pending[r]=true;
+                }
+            }
+            // PHOENIX_V59_SYNCHRONOUS_WAITS: SSA samples and exports have
+            // no asynchronous VM/EXP queue. A nonzero LGKM count must not
+            // release pending scalar loads. Only the existing LGKM=0 path does.
+            Instruction::WaitLoad | Instruction::WaitStore => {},
+            Instruction::NativeWaitCounts { lgkm, .. } if lgkm != 0 => {},
             Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => {},
             Instruction::EndProgram => {
                 if scalar_pending.iter().any(|pending| *pending) {
@@ -1839,6 +2114,10 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!("load.uniform scalar_buffer{slot}[{word}]"),
                 format!("as_type<float>(scalar_buffer{slot}[{word}])"),
             ),
+            Op::IndexedCbvLoad{slot,index,component}=>(
+                format!("buffer_load_dwordx4.cbv scalar_buffer{slot}[{index}][{component}]"),
+                format!("as_type<float>(as_type<uint>({index}) < 4096u ? scalar_buffer{slot}[as_type<uint>({index}) * 4u + {component}u] : 0u)"),
+            ),
             Op::BufferLoad { slot, word } => (
                 format!("s_buffer_load scalar_buffer{slot}[{word}]"),
                 format!("as_type<float>(scalar_buffer{slot}[{word}])"),
@@ -1877,6 +2156,34 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                     "as_type<float>(xenora_f16_max(xenora_f16_max(as_type<uint>({first}), as_type<uint>({second})), as_type<uint>({third})))"
                 ),
             ),
+            Op::F32Triple(a,b,c,mode,abs,neg)=>{
+                let modifier=|value:Value,i:u8|{
+                    let mut raw=format!("as_type<uint>({value})");
+                    if abs&(1<<i)!=0{raw=format!("({raw} & 0x7fffffffu)");}
+                    if neg&(1<<i)!=0{raw=format!("({raw} ^ 0x80000000u)");}
+                    format!("as_type<float>({raw})")
+                };
+                let (a,b,c)=(modifier(a,0),modifier(b,1),modifier(c,2));
+                let expr=match mode{0=>format!("fmin(fmin({a},{b}),{c})"),1=>format!("fmax(fmax({a},{b}),{c})"),_=>format!("fmax(fmin({a},{b}),fmin(fmax({a},{b}),{c}))")};
+                (format!("triple.f32 mode={mode}"),expr)
+            }
+            Op::F32Reciprocal(a)=>(format!("rcp.f32 {a}"),format!("(1.0f / {a})")),
+            Op::F32Predicate(op,a,b)=>{
+                let test=match op{
+                    xenora_decoder::VectorCompareOp::CmpLtF32=>format!("({a} < {b})"),
+                    xenora_decoder::VectorCompareOp::CmpGtF32=>format!("({a} > {b})"),
+                    xenora_decoder::VectorCompareOp::CmpLgF32=>format!("(({a} < {b}) || ({a} > {b}))"),
+                    _=>unreachable!("unsupported lane predicate"),
+                };
+                (format!("compare.{op:?} {a}, {b}"),format!("({test} ? 1.0f : 0.0f)"))
+            }
+            Op::LaneSelect(p,a,b)=>(format!("select {p}, {a}, {b}"),format!("(({p} != 0.0f) ? {b} : {a})")),
+            Op::F32SourceModifier(value,abs,neg)=>{
+                let mut bits=format!("as_type<uint>({value})");
+                if abs{bits=format!("({bits} & 0x7fffffffu)");}
+                if neg{bits=format!("({bits} ^ 0x80000000u)");}
+                (format!("fp32.source.mod {value} abs={abs} neg={neg}"),format!("as_type<float>({bits})"))
+            }
             Op::F32Fma(a,b,c,abs,neg)=>{
                 let modifier=|value:Value,i:u8|{
                     let mut raw=format!("as_type<uint>({value})");
@@ -2033,6 +2340,10 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                     ),
                 )
             }
+            Op::Sample2dImplicit{u,v,texture_index,sampler_index} => (
+                format!("sample.2d.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v})"),
+                format!("tex{texture_index}.sample(samp{sampler_index}, float2({u}, {v}))"),
+            ),
             Op::SampleChannel { sample, component } => (
                 format!("extract.f32 {sample}[{component}]"),
                 format!("{sample}[{component}]"),
@@ -2042,7 +2353,7 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             let _ = write!(ir, "{offset:04x}: ");
         }
         let _ = writeln!(ir, "{value} = {operation}");
-        let ty = if matches!(op, Op::Sample2d { .. }) {
+        let ty = if matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. }) {
             "float4"
         } else {
             "float"
@@ -2526,7 +2837,7 @@ mod tests {
 
     fn abi_with_attributes() -> GraphicsAbi {
         GraphicsAbi {
-            vertex_buffers: vec![VertexBuffer {
+            indexed_cbvs: Vec::new(), vertex_buffers: vec![VertexBuffer {
                 slot: 0,
                 stride: 20,
                 step_rate: InputRate::PerVertex,
@@ -2653,7 +2964,7 @@ mod tests {
     #[test]
     fn initialized_scalar_constant_moves_succeed() {
         let abi = GraphicsAbi {
-            constant_buffers: vec![ConstantBuffer { slot: 3, size: 16 }],
+            indexed_cbvs: Vec::new(), constant_buffers: vec![ConstantBuffer { slot: 3, size: 16 }],
             scalar_constants: vec![ScalarConstant {
                 sgpr: 0,
                 slot: 3,
@@ -2685,7 +2996,7 @@ mod tests {
     #[test]
     fn scalar_buffer_loads_require_waitcnt_and_stay_in_bounds() {
         let abi = GraphicsAbi {
-            constant_buffers: vec![ConstantBuffer { slot: 2, size: 16 }],
+            indexed_cbvs: Vec::new(), constant_buffers: vec![ConstantBuffer { slot: 2, size: 16 }],
             scalar_buffers: vec![ScalarBuffer {
                 sgpr: 8,
                 slot: 2,
@@ -2941,4 +3252,156 @@ fn phoenix_v50_explicit_fma_is_fused(){
     assert!(msl.contains("fma("));assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::F32Fma(..))));
     let mut bad=nodes;bad[1].instruction=Instruction::NativeFmaF32{dst:3,sources:[VectorSource::Scalar(50);3],abs:0,neg:0};
     assert!(lift(Stage::Pixel,&bad,16,&GraphicsAbi::default(),false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v51_mask_raster_proof(){
+    let n=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let mut nodes=[n(0,Instruction::NativeMaskPair{dst:14,src:126,wqm:false}),
+        n(4,Instruction::NativeMaskPair{dst:126,src:126,wqm:true}),
+        n(8,Instruction::MoveB32{dst:2,src:VectorSource::Immediate(0x3f800000)}),
+        n(12,Instruction::NativeMaskPair{dst:126,src:14,wqm:false}),
+        n(16,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[2;4]}),n(20,Instruction::EndProgram)];
+    assert!(lift(Stage::Pixel,&nodes,24,&GraphicsAbi::default(),false).is_ok());
+    nodes[3].instruction=Instruction::ScalarNop{cycles:0};
+    assert!(lift(Stage::Pixel,&nodes,24,&GraphicsAbi::default(),false).is_err());
+    nodes[3].instruction=Instruction::NativeMaskPair{dst:126,src:16,wqm:false};
+    assert!(lift(Stage::Pixel,&nodes,24,&GraphicsAbi::default(),false).is_err());
+    nodes[3].instruction=Instruction::NativeMaskPair{dst:126,src:14,wqm:false};
+    nodes[2].instruction=Instruction::MoveB32{dst:2,src:VectorSource::Scalar(14)};
+    assert!(lift(Stage::Pixel,&nodes,24,&GraphicsAbi::default(),false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v53_raster_mask_and(){
+    let n=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let mut nodes=[n(0,Instruction::NativeMaskPair{dst:14,src:126,wqm:false}),
+        n(4,Instruction::NativeMaskPair{dst:126,src:126,wqm:true}),
+        n(8,Instruction::MoveB32{dst:2,src:VectorSource::Immediate(0x3f800000)}),
+        n(12,Instruction::NativeMaskLogic{dst:126,src0:126,src1:14,op:0}),
+        n(16,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[2;4]}),n(20,Instruction::EndProgram)];
+    assert!(lift(Stage::Pixel,&nodes,24,&GraphicsAbi::default(),false).is_ok());
+    nodes[3].instruction=Instruction::NativeMaskLogic{dst:126,src0:14,src1:126,op:0};
+    assert!(lift(Stage::Pixel,&nodes,24,&GraphicsAbi::default(),false).is_ok());
+    nodes[3].instruction=Instruction::NativeMaskLogic{dst:126,src0:126,src1:16,op:0};
+    assert!(lift(Stage::Pixel,&nodes,24,&GraphicsAbi::default(),false).is_err());
+    nodes[3].instruction=Instruction::NativeMaskLogic{dst:126,src0:126,src1:14,op:1};
+    assert!(lift(Stage::Pixel,&nodes,24,&GraphicsAbi::default(),false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v55_implicit_sample_emission(){
+    // Isolate emission from the separate descriptor-binding proof.
+    let mut stage=StageIr::default();
+    let u=stage.push(Some(0),Op::Constant(0x3e800000));
+    let v=stage.push(Some(4),Op::Constant(0x3f000000));
+    stage.push(Some(8),Op::Sample2dImplicit{u,v,texture_index:0,sampler_index:0});
+    let mut ir=String::new();let mut msl=String::new();emit_values(&stage,&mut ir,&mut msl);
+    assert!(msl.contains(".sample(samp0, float2("));assert!(!msl.contains("level("));
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v58_timed_descriptor_lift(){
+    let abi=GraphicsAbi{indexed_cbvs: Vec::new(), constant_buffers:vec![ConstantBuffer{slot:1,size:16}],scalar_buffers:vec![ScalarBuffer{sgpr:8,slot:1}],..GraphicsAbi::default()};
+    let node=|offset,byte_len,instruction|DecodedInstruction{offset,byte_len,instruction};
+    let nodes=[
+        node(0,4,Instruction::ScalarUnary{op:xenora_decoder::ScalarUnaryOp::MovB32,dst:9,src:xenora_decoder::ScalarSource::Immediate(0)}),
+        node(4,4,Instruction::ScalarNop{cycles:0x8208}),
+        node(8,4,Instruction::ScalarNop{cycles:0}),
+        node(12,4,Instruction::WaitScalarLoad),
+        node(16,8,Instruction::ScalarBufferLoad{dst:12,resource:8,offset:0,soffset:None,dwords:4}),
+        node(24,4,Instruction::WaitScalarLoad),
+        node(28,4,Instruction::MoveB32{dst:8,src:VectorSource::Scalar(12)}),
+        node(32,8,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[8,8,8,8]}),
+        node(40,4,Instruction::EndProgram),
+    ];
+    let ir=lift(Stage::Pixel,&nodes,44,&abi,false).unwrap();
+    assert!(ir.values.iter().any(|(_,op)|matches!(op,Op::BufferLoad{slot:1,word:0})));
+    let mut bad=nodes.clone();bad[3].instruction=Instruction::ScalarNop{cycles:0};
+    assert!(lift(Stage::Pixel,&bad,44,&abi,false).is_err());
+    let mut bad=nodes.clone();bad[1].instruction=Instruction::ScalarNop{cycles:0};
+    assert!(lift(Stage::Pixel,&bad,44,&abi,false).is_err());
+    assert!(lift(Stage::Pixel,&nodes,44,&GraphicsAbi::default(),false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v59_wait_lift(){
+    let node=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let nodes=[node(0,Instruction::MoveB32{dst:8,src:VectorSource::Immediate(0x3f800000)}),
+        node(4,Instruction::WaitLoad),
+        node(8,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[8;4]}),
+        node(12,Instruction::NativeWaitCounts{vm:63,exp:0,lgkm:63}),node(16,Instruction::EndProgram)];
+    assert!(lift(Stage::Pixel,&nodes,20,&GraphicsAbi::default(),false).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v59_legacy_lift(){
+    let raw=|w:&[u32]|w.iter().flat_map(|v|v.to_le_bytes()).collect::<Vec<_>>();
+    let code=raw(&[0xbe820381,0xbe830382,0xd5070002,0x00000602,0xbf810000]);
+    let nodes=xenora_decoder::decode(Architecture::Gfx1030,&code).unwrap();
+    let ir=lift(Stage::Pixel,&nodes,code.len(),&GraphicsAbi::default(),false).unwrap();
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::IntegerBinary(VectorBinary::MulLegacyF32,_,_))));
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v59_rcp_graphics_ir() {
+    let n=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let nodes=[n(0,Instruction::MoveB32{dst:2,src:VectorSource::Immediate(0x40000000)}),
+        n(4,Instruction::NativeRcpF32{dst:3,src:VectorSource::Register(2)}),
+        n(8,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[3;4]}),n(12,Instruction::EndProgram)];
+    let ir=lift(Stage::Pixel,&nodes,16,&GraphicsAbi::default(),false).unwrap();
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::F32Reciprocal(..))));
+    let mut text=String::new();let mut msl=String::new();emit_values(&ir,&mut text,&mut msl);
+    assert!(msl.contains("1.0f /"));
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v59_masks_lift(){
+    let node=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let nodes=[node(0,Instruction::MoveB32{dst:7,src:VectorSource::Immediate(0x40000000)}),
+        node(4,Instruction::VectorCompare{op:xenora_decoder::VectorCompareOp::CmpLtF32,src0:VectorSource::Immediate(0),src1:7}),
+        node(8,Instruction::NativeCndmaskImmediate{dst:8,src0:0x3f800000,src1:0}),node(12,Instruction::EndProgram)];
+    let ir=lift(Stage::Pixel,&nodes,16,&GraphicsAbi::default(),false).unwrap();
+    let mut text=String::new();let mut msl=String::new();emit_values(&ir,&mut text,&mut msl);
+    assert!(msl.contains(" < "));assert!(msl.contains(" != 0.0f"));
+    let mut bad=nodes;bad[1].instruction=Instruction::VectorNop;
+    assert!(lift(Stage::Pixel,&bad,16,&GraphicsAbi::default(),false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v60_indexed_cbv_lift(){
+    let abi=GraphicsAbi{constant_buffers:vec![ConstantBuffer{slot:1,size:65536}],scalar_buffers:vec![ScalarBuffer{sgpr:0,slot:1}],indexed_cbvs:vec![0],..GraphicsAbi::default()};
+    let n=|offset,byte_len,instruction|DecodedInstruction{offset,byte_len,instruction};
+    let nodes=[n(0,4,Instruction::MoveB32{dst:6,src:VectorSource::Immediate(3)}),
+        n(4,8,Instruction::BufferLoad{data:6,index:6,resource:0,width:xenora_decoder::BufferLoadWidth::Dwordx4}),
+        n(12,4,Instruction::WaitLoad),n(16,8,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[6,7,8,9]}),n(24,4,Instruction::EndProgram)];
+    let ir=lift(Stage::Pixel,&nodes,28,&abi,false).unwrap();
+    let mut txt=String::new();let mut msl=String::new();emit_values(&ir,&mut txt,&mut msl);
+    assert!(msl.contains("< 4096u"));assert!(msl.contains("* 4u + 3u"));
+    assert_eq!(ir.values.iter().filter(|(_,x)|matches!(x,Op::IndexedCbvLoad{..})).count(),4);
+    let mut bad=abi.clone();bad.indexed_cbvs.clear();assert!(lift(Stage::Pixel,&nodes,28,&bad,false).is_err());
+    let mut bad=abi;bad.constant_buffers[0].size=16;assert!(lift(Stage::Pixel,&nodes,28,&bad,false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v62_mixed_f32_lift(){
+    let n=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let nodes=[n(0,Instruction::MoveB32{dst:4,src:VectorSource::Immediate(0xc0000000)}),
+        n(4,Instruction::NativeBinaryF32Vop3{op:xenora_decoder::VectorAluVop3Op::SubF32,dst:5,src0:VectorSource::Immediate(0x3f800000),src1:VectorSource::Register(4),abs:2,neg:0}),
+        n(8,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[5;4]}),n(12,Instruction::EndProgram)];
+    let ir=lift(Stage::Pixel,&nodes,16,&GraphicsAbi::default(),false).unwrap();
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::F32SourceModifier(_,true,false))));
+    assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::IntegerBinary(VectorBinary::SubF32,_,_))));
+    let mut text=String::new();let mut msl=String::new();emit_values(&ir,&mut text,&mut msl);
+    assert!(msl.contains("0x7fffffffu"));
 }

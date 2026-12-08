@@ -5,7 +5,7 @@ use xenora_metal::{MetalBufferStream,NativeCompute,PreparedPipelineDesc,Prepared
 use xenora_shader::{Architecture,GraphicsAbi,InputRate,VertexAttribute,VertexBuffer,VertexFormat,VERTEX_ENTRY_POINT,PIXEL_ENTRY_POINT,compile_graphics_with_stage_abi};
 #[test]
 fn phoenix_v44_explicit_bgra_native_readback(){
-    let va=GraphicsAbi{vertex_buffers:vec![VertexBuffer{slot:0,stride:32,step_rate:InputRate::PerVertex}],vertex_attributes:vec![VertexAttribute{vgpr:0,buffer:0,offset:0,format:VertexFormat::Float32x4},VertexAttribute{vgpr:4,buffer:0,offset:16,format:VertexFormat::Float32x4}],..GraphicsAbi::default()};
+    let va=GraphicsAbi{indexed_cbvs: Vec::new(), vertex_buffers:vec![VertexBuffer{slot:0,stride:32,step_rate:InputRate::PerVertex}],vertex_attributes:vec![VertexAttribute{vgpr:0,buffer:0,offset:0,format:VertexFormat::Float32x4},VertexAttribute{vgpr:4,buffer:0,offset:16,format:VertexFormat::Float32x4}],..GraphicsAbi::default()};
     let vs=include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin");
     let ps=include_bytes!("../../../fixtures/rdna2/x9-varying-ps.bin");
     let compiled=compile_graphics_with_stage_abi(Architecture::Gfx1030,vs,ps,&va,&GraphicsAbi::default()).expect("translated authored shaders");

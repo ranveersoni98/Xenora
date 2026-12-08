@@ -22,14 +22,14 @@ fn phoenix_v43_native_stage_local_scalar_readback() {
     ps.extend_from_slice(&0x7e120208u32.to_le_bytes());
     ps.extend_from_slice(&fixture_ps[32..]);
     let vertex = GraphicsAbi {
-        vertex_buffers: vec![VertexBuffer {slot:0,stride:32,step_rate:InputRate::PerVertex}],
+        indexed_cbvs: Vec::new(), vertex_buffers: vec![VertexBuffer {slot:0,stride:32,step_rate:InputRate::PerVertex}],
         vertex_attributes: vec![VertexAttribute {vgpr:0,buffer:0,offset:0,format:VertexFormat::Float32x4},
             VertexAttribute {vgpr:4,buffer:0,offset:16,format:VertexFormat::Float32x4}],
         constant_buffers: vec![ConstantBuffer{slot:2,size:4}],
         scalar_constants: vec![ScalarConstant{sgpr:8,slot:2,word:0}],
         ..GraphicsAbi::default()
     };
-    let pixel = GraphicsAbi { constant_buffers: vec![ConstantBuffer{slot:3,size:4}],
+    let pixel = GraphicsAbi { indexed_cbvs: Vec::new(), constant_buffers: vec![ConstantBuffer{slot:3,size:4}],
         scalar_constants: vec![ScalarConstant{sgpr:8,slot:3,word:0}], ..GraphicsAbi::default() };
     let compiled = compile_graphics_with_stage_abi(Architecture::Gfx1030,&vs,&ps,&vertex,&pixel).expect("stage-specific lowering");
     let gpu = NativeCompute::new().expect("Metal device required");

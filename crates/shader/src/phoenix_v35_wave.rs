@@ -211,6 +211,11 @@ fn emit_instruction(out:&mut String,nodes:&[DecodedInstruction],i:usize,abi:&Abi
             writeln!(out,"bool pass=false; if(active) {{ uint a={a};uint b={b};pass={}; }}",compare_vector(op,"a","b")?).unwrap();
             ballot(out,"active && pass",false);
         },
+        NativeCmpxEqU32Mixed{src0,src1}=>{
+            let a=vector(src0)?;let b=vread(src1);
+            writeln!(out,"bool pass=false; if(active) {{ uint a={a}; uint b={b}; pass=(a==b); }}").unwrap();
+            ballot(out,"active && pass",true);
+        },
         NativeCmpxEqU32{src}=>{
             writeln!(out,"bool pass=false; if(active) pass=({}==0u);",vread(src)).unwrap();
             ballot(out,"active && pass",true);
@@ -243,6 +248,25 @@ fn emit_instruction(out:&mut String,nodes:&[DecodedInstruction],i:usize,abi:&Abi
                 !matches!(dwords,1|2|4|8|16) || offset%4!=0{return Err("invalid scalar load".into());}
             if abi.regions.is_empty(){return Err("scalar pointer has no immutable resource regions".into());}
             writeln!(out,"uint ptr_hi={}; uint ptr_lo={}; ulong address=(ulong(ptr_hi)<<32u)|ulong(ptr_lo); if(address>0xfffffffffffffffful-{}ul) fault=true; else {{ address+={}ul;",sread(base+1)?,sread(base)?,offset,offset).unwrap();
+            let bytes=u32::from(dwords)*4;
+            writeln!(out,"if((address&3ul)!=0ul || address>0xfffffffffffffffful-{}ul) fault=true; else {{ bool found=false;",bytes).unwrap();
+            for (j,r) in abi.regions.iter().enumerate(){
+                let end=r.address+r.words.len() as u64*4;
+                writeln!(out,"if(address>={}ul && address+{}ul<={}ul) {{ found=true; uint word=uint((address-{}ul)/4ul);",r.address,bytes,end,r.address).unwrap();
+                for k in 0..dwords {
+                    let reg=dst+k;
+                    writeln!(out,"if(pending[{reg}]) fault=true; s[{reg}]=region{j}[word+{k}u]; svalid[{reg}]=false; pending[{reg}]=true;").unwrap();
+                }
+                out.push_str("}\n");
+            }
+            out.push_str("if(!found) fault=true; }}\n");
+        },
+        NativeScalarPointerLoadReg{dst,base,offset,soffset,dwords}=>{
+            if base%2!=0 || base>104 || usize::from(dst)+usize::from(dwords)>106 ||
+                !matches!(dwords,1|2|4|8|16) || offset%4!=0{return Err("invalid scalar load".into());}
+            if soffset>105 {return Err("V55 invalid SMEM offset register".into());}
+            if abi.regions.is_empty(){return Err("scalar pointer has no immutable resource regions".into());}
+            writeln!(out,"uint ptr_hi={}; uint ptr_lo={}; ulong delta=ulong({})+{}ul; ulong address=(ulong(ptr_hi)<<32u)|ulong(ptr_lo); if(address>0xfffffffffffffffful-delta) fault=true; else {{ address+=delta;",sread(base+1)?,sread(base)?,sread(soffset)?,offset).unwrap();
             let bytes=u32::from(dwords)*4;
             writeln!(out,"if((address&3ul)!=0ul || address>0xfffffffffffffffful-{}ul) fault=true; else {{ bool found=false;",bytes).unwrap();
             for (j,r) in abi.regions.iter().enumerate(){

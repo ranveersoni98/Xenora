@@ -1001,6 +1001,43 @@ fn emit_instruction(
             writeln!(out, "v[{dst}]={value}; vvalid[{dst}]=true; }}").unwrap();
         }
         // PHOENIX_V50_SHADER_RESOURCE_RECOVERY: honor active EXEC lanes.
+        // PHOENIX_V51_MASK_RESOURCE: read both source halves before writing either.
+        NativeMaskLogic{dst,src0,src1,op}=>{
+            let pair=|r:u8|r%2==0&&matches!(r,0..=104|106|126);
+            if !pair(dst)||!pair(src0)||!pair(src1){return Err("V53 invalid logic pair".into());}
+            let (al,ah,bl,bh)=(sread(src0)?,sread(src0+1)?,sread(src1)?,sread(src1+1)?);
+            // Snapshot all operands before any destination write (pairs may alias).
+            writeln!(out,"uint logic_al={al},logic_ah={ah},logic_bl={bl},logic_bh={bh};").unwrap();
+            let (lo,hi)=match op{
+                0=>("logic_al & logic_bl","logic_ah & logic_bh"),
+                1=>("logic_al | logic_bl","logic_ah | logic_bh"),
+                2=>("logic_al ^ logic_bl","logic_ah ^ logic_bh"),
+                3=>("logic_al & ~logic_bl","logic_ah & ~logic_bh"),
+                _=>return Err("V53 invalid pair logic opcode".into()),
+            };
+            writeln!(out,"uint logic_lo={lo},logic_hi={hi}; scc=(logic_lo|logic_hi)!=0u; scc_known=true;").unwrap();
+            emit_swrite(out,dst,"logic_lo")?;emit_swrite(out,dst+1,"logic_hi")?;
+        }
+        NativeMaskPair{dst,src,wqm}=>{
+            let pair=|r:u8|r%2==0&&matches!(r,0..=104|106|126);
+            if !pair(dst)||!pair(src){return Err("V51 invalid mask pair".into());}
+            let lo=sread(src)?;let hi=sread(src+1)?;
+            writeln!(out,"uint pair_lo={lo},pair_hi={hi};").unwrap();
+            if wqm {
+                out.push_str("pair_lo=((pair_lo|(pair_lo>>1u)|(pair_lo>>2u)|(pair_lo>>3u))&0x11111111u)*15u; pair_hi=((pair_hi|(pair_hi>>1u)|(pair_hi>>2u)|(pair_hi>>3u))&0x11111111u)*15u; scc=(pair_lo|pair_hi)!=0u; scc_known=true;\n");
+            }
+            // The existing wave loop faults if EXEC includes a lane absent
+            // from the explicit packet; never fabricate helper-lane inputs.
+            emit_swrite(out,dst,"pair_lo")?;emit_swrite(out,dst+1,"pair_hi")?;
+        }
+        NativeFloatTripleMixed{dst,sources,mode,abs,neg}=>{
+            let a=apply_float_modifiers(&read_source(sources[0])?,abs&1,neg&1);
+            let b=apply_float_modifiers(&read_source(sources[1])?,abs&2,neg&2);
+            let c=apply_float_modifiers(&read_source(sources[2])?,abs&4,neg&4);
+            let (a,b,c)=(format!("as_type<float>({a})"),format!("as_type<float>({b})"),format!("as_type<float>({c})"));
+            let value=match mode{0=>format!("fmin(fmin({a},{b}),{c})"),1=>format!("fmax(fmax({a},{b}),{c})"),2=>format!("fmax(fmin({a},{b}),fmin(fmax({a},{b}),{c}))"),_=>return Err("V51 triple mode".into())};
+            writeln!(out,"if(active) {{ v[{dst}]=as_type<uint>({value}); vvalid[{dst}]=true; }}").unwrap();
+        }
         NativeFmaF32{dst,sources,abs,neg}=>{
             let a=apply_float_modifiers(&read_source(sources[0])?,abs&1,neg&1);
             let b=apply_float_modifiers(&read_source(sources[1])?,abs&2,neg&2);
@@ -1090,6 +1127,11 @@ fn emit_instruction(
                 "VOP3 compare mask destinations are Wave32-only and are not lowered in this Wave64 ABI"
                     .into(),
             );
+        }
+        NativeCmpxEqU32Mixed{src0,src1}=>{
+            let a=read_source(src0)?;let b=vread(src1);
+            writeln!(out,"bool pass=false; if(active) {{ uint a={a}; uint b={b}; pass=(a==b); }}").unwrap();
+            emit_ballot(out,"active && pass",Ballot::Exec);
         }
         NativeCmpxEqU32 { src } => {
             let a = vread(src);
@@ -1230,6 +1272,53 @@ fn emit_instruction(
                 "uint ptr_hi={}; uint ptr_lo={}; ulong address=(ulong(ptr_hi)<<32u)|ulong(ptr_lo); if(address>0xfffffffffffffffful-{offset}ul) fault=true; else {{ address+={offset}ul;",
                 sread(base + 1)?,
                 sread(base)?
+            )
+            .unwrap();
+            let bytes = u32::from(dwords) * 4;
+            writeln!(
+                out,
+                "if((address&3ul)!=0ul || address>0xfffffffffffffffful-{bytes}ul) fault=true; else {{ bool found=false;"
+            )
+            .unwrap();
+            for (j, r) in abi.regions.iter().enumerate() {
+                let end = r.address + r.words.len() as u64 * 4;
+                writeln!(
+                    out,
+                    "if(address>={}ul && address+{bytes}ul<={end}ul) {{ found=true; uint word=uint((address-{}ul)/4ul);",
+                    r.address, r.address
+                )
+                .unwrap();
+                for k in 0..dwords {
+                    let reg = dst + k;
+                    writeln!(
+                        out,
+                        "if(pending[{reg}]) fault=true; s[{reg}]=region{j}[word+{k}u]; svalid[{reg}]=false; pending[{reg}]=true;"
+                    )
+                    .unwrap();
+                }
+                out.push_str("}\n");
+            }
+            out.push_str("if(!found) fault=true; }}\n");
+        }
+        NativeScalarPointerLoadReg { dst, base, offset, soffset, dwords } => {
+            if base % 2 != 0
+                || base > 104
+                || usize::from(dst) + usize::from(dwords) > 106
+                || !matches!(dwords, 1 | 2 | 4 | 8 | 16)
+                || offset % 4 != 0
+            {
+                return Err("invalid scalar load".into());
+            }
+            if soffset>105 {return Err("V55 invalid SMEM offset register".into());}
+            if abi.regions.is_empty() {
+                return Err("scalar pointer has no immutable resource regions".into());
+            }
+            writeln!(
+                out,
+                "uint ptr_hi={}; uint ptr_lo={}; ulong delta=ulong({})+{offset}ul; ulong address=(ulong(ptr_hi)<<32u)|ulong(ptr_lo); if(address>0xfffffffffffffffful-delta) fault=true; else {{ address+=delta;",
+                sread(base + 1)?,
+                sread(base)?,
+                sread(soffset)?
             )
             .unwrap();
             let bytes = u32::from(dwords) * 4;
@@ -2378,4 +2467,23 @@ fn phoenix_v38_fragment_packet_transport() {
     assert_eq!(no_interpolation.packet_from_runtime(prefix.clone(), &[]).unwrap(), prefix);
     assert!(a.read_colors(&[0; 255]).is_err());
     assert!(a.read_colors(&[f32::INFINITY.to_bits(); 256]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v55_wave_dynamic_load_and_cmpx(){
+    let mut abi=Abi::register(64,0,0);
+    abi.scalar_words=vec![(8,0x1000),(9,0),(2,4)];
+    abi.regions=vec![Region{address:0x1000,words:vec![11,22,33,44]}];
+    let d=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
+    let nodes=[
+        d(0,Instruction::NativeScalarPointerLoadReg{dst:12,base:8,offset:0,soffset:2,dwords:1}),
+        d(4,Instruction::WaitScalarLoad),
+        d(8,Instruction::NativeCmpxEqU32Mixed{src0:VectorSource::Scalar(12),src1:0}),
+        d(12,Instruction::EndProgram),
+    ];
+    let msl=compile_decoded(&nodes,&abi).unwrap();
+    assert!(msl.contains("ulong delta=ulong("));
+    assert!(msl.contains("pass=(a==b)"));
+    assert!(msl.contains("address+=delta"));
 }

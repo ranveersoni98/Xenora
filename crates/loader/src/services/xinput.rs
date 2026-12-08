@@ -128,6 +128,16 @@ impl Slot {
 }
 
 impl ServicesState {
+    /// Copy the lowest connected host-published slot for guest GameInput
+    /// polling. Guest XInputEnable state applies only to XInput.
+    pub(super) fn first_xinput_controller(&self) -> Option<XInputControllerState> {
+        self.xinput
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|slot| slot.get().map(|(_, state)| state))
+    }
+
     /// Read the latest vibration command accepted for a slot. The sequence
     /// increments for every accepted command, including repeated motor values.
     pub fn xinput_vibration(&self, index: u32) -> Option<(u32, u16, u16, bool)> {

@@ -3368,10 +3368,21 @@ The host API additionally caps one serialized container at 64 MiB, each
 container at 1024 blobs and one provider at 1024 committed containers. Blob
 names are bounded to printable ASCII because the reviewed public pages do not
 define a complete blob character set. Container deletion is refused while a
-handle or update is open. There is no guest `XGameSave` registration,
-Connected Storage ABI, Xbox Live identity, cloud synchronization, console save
-format or commercial-title compatibility. See `docs/runtime/save.md`; run the
-suite with `cargo test --locked -p xenora-save`.
+handle or update is open. The loader registers a partial offline
+`xgameruntime.dll` XGameSave surface backed by this model. It covers provider
+and container lifetime, blob updates and reads, enumeration, deletion, and
+quota. Hosts call `ServicesState::set_save_root` before opening a provider to
+select a persistent root. Separate namespaces isolate the local user and
+configuration. Version-2 snapshots store the display name atomically with
+the blob data. Version-1 snapshots remain readable.
+
+The fixture uses the opt-in synthetic Gaming Runtime lifecycle and checks
+the stored bytes across fresh guest instances. The host can run the
+middleware suite with `cargo test --locked -p xenora-save` and the authored
+guest witness with `cargo test --locked -p xenora-loader --test guest_xgamesave`.
+Cloud synchronization, Connected Storage, console save formats and
+cross-process root coordination remain unsupported. See [Local save
+containers](runtime/save.md).
 
 ### Deterministic local user profiles
 
@@ -3383,12 +3394,13 @@ reports fixture locale/region metadata. Handle duplication, user comparison,
 independent closure and directory-wide expiry are race-free, with at most 256
 live handles.
 
-The crate does not implement guest `XUser` registration, Xbox Live network
-authentication, account UI, real Microsoft account identity, tokens or any
-privilege elevation. Those operations fail explicitly. Fixture keys are not
-XUIDs and the built-in `XenoraLocal`/`en-US`/`US` values are deterministic
-synthetic defaults, not host-account facts. See `docs/runtime/profiles.md`;
-run the suite with `cargo test --locked -p xenora-profile`.
+The loader exposes a partial guest XUser interface for the default synthetic
+user. It supports add and result, local and synthetic user identifiers,
+gamertag reads, handle duplication and closure. The built-in
+`XenoraLocal`/`en-US`/`US` values are deterministic defaults. Xbox Live
+authentication, real Microsoft account identity, account UI and privileges
+remain unsupported. Run the host suite with `cargo test --locked -p
+xenora-profile`. See [Local profiles](runtime/profiles.md).
 
 ### Read-only package VFS
 
@@ -3569,8 +3581,9 @@ before and after initialization. This is not real service discovery.
 `XGameRuntimeInitialize` and `XGameRuntimeUninitialize` services separately
 from standard services. This models one linked library: repeated initialize
 calls succeed without adding references, and teardown releases that library.
-Open GDK queue handles make teardown terminal; future initialization returns
-`E_GAMERUNTIME_UNINITIALIZE_ACTIVEOBJECTS` (0x89240105).
+Open Gaming Runtime queue, local user, or save handles make teardown terminal.
+A later initialization returns `E_GAMERUNTIME_UNINITIALIZE_ACTIVEOBJECTS`
+(0x89240105).
 
 Microsoft documents two layers: library initialization is idempotent, while
 the underlying DLL counts references from libraries. Xenora does not load
@@ -3749,6 +3762,19 @@ select single-image or explicit-package startup, and stop at the first
 observable failure. A session is consumed by launch; a later attempt needs a
 fresh session, and one session cannot observe another's handles, task queues,
 command line or Gaming Runtime state.
+
+Call `RuntimeSession::with_startup_files` or `PersistentSession::with_startup_files`
+with a `Vec<(String, Vec<u8>)>` before launch to install explicit binary
+snapshots. The host can obtain the bytes from a producer session with
+`ServicesState::file_contents`. Paths are relative to the synthetic `C:`
+root, with an optional drive-root prefix. Parent directories must already
+exist. Normalized duplicate names, existing drive entries, invalid names and
+exhausted limits fail with the `config` phase and `startup-files` code
+before any file from that batch becomes visible. A batch supplies at most
+16 MiB of bytes and shares the existing file count and storage budget with
+the rest of that drive. The new files receive the drive's normal timestamps
+and are writable by the receiving guest. A snapshot carries bytes alone.
+Each session owns its drive independently of the host filesystem.
 
 `xenora::persistent_session` owns the authored persistent-session ABI shared
 by the CLI worker and XTRE. It registers `XenoraSessionNextInput`,

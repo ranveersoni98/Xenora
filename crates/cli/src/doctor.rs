@@ -4,11 +4,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: xenora doctor [--pe PATH] [--content PATH] [--save-dir PATH]";
+#[path = "microsoft_game_config.rs"]
+mod microsoft_game_config;
+
+const USAGE: &str = "usage: xenora doctor [--pe PATH [--microsoft-game-config PATH]] [--content PATH] [--save-dir PATH]";
 
 #[derive(Default)]
 struct Inputs {
     pe: Option<PathBuf>,
+    microsoft_game_config: Option<PathBuf>,
     content: Option<PathBuf>,
     save_dir: Option<PathBuf>,
 }
@@ -18,6 +22,7 @@ pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
     while let Some(flag) = args.next() {
         let path = match flag.to_str() {
             Some("--pe") => &mut inputs.pe,
+            Some("--microsoft-game-config") => &mut inputs.microsoft_game_config,
             Some("--content") => &mut inputs.content,
             Some("--save-dir") => &mut inputs.save_dir,
             _ => return usage_error(),
@@ -29,6 +34,9 @@ pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
             return usage_error();
         }
         *path = Some(PathBuf::from(value));
+    }
+    if inputs.microsoft_game_config.is_some() && inputs.pe.is_none() {
+        return usage_error();
     }
 
     println!("Build architecture: {}", std::env::consts::ARCH);
@@ -67,11 +75,91 @@ pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
         "readable (write access unchecked)",
         "expected a readable directory",
     );
-    if pe_ok && content_ok && save_ok {
+    let manifest_ok = match inputs.microsoft_game_config.as_deref() {
+        Some(_) if !pe_ok => {
+            println!("MicrosoftGame.config: requires readable AMD64 PE32+ input");
+            false
+        }
+        Some(path) => check_manifest(path, inputs.pe.as_deref().expect("manifest requires PE")),
+        None => {
+            println!("MicrosoftGame.config: skipped (unconfigured)");
+            true
+        }
+    };
+    if pe_ok && content_ok && save_ok && manifest_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn check_manifest(path: &Path, pe: &Path) -> bool {
+    let result = (|| {
+        let basename = pe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("selected PE basename must be UTF-8")?;
+        let bytes = read_manifest(path)?;
+        let microsoft_game_config::Manifest {
+            executable: _selected_executable,
+            target,
+        } = microsoft_game_config::validate(&bytes, basename)?;
+        Ok::<_, &'static str>(target)
+    })();
+    match result {
+        Ok(target) => {
+            println!(
+                "MicrosoftGame.config: selected executable declaration matched (declared target: {})",
+                target.as_deref().unwrap_or("unspecified")
+            );
+            true
+        }
+        Err(reason) => {
+            println!("MicrosoftGame.config: {reason}");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_manifest(path: &Path) -> Result<Vec<u8>, &'static str> {
+    use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
+
+    const NO_FOLLOW: i32 = 0x0100; // Darwin O_NOFOLLOW
+    const NONBLOCK: i32 = 0x0004; // Darwin O_NONBLOCK
+    const REGULAR: &str = "expected a readable regular manifest file (no symlink)";
+    const LIMIT: &str = "manifest exceeds the 256 KiB limit";
+
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(REGULAR);
+    }
+    // A replacement symlink or FIFO cannot redirect or block this open.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(NO_FOLLOW | NONBLOCK)
+        .open(path)
+        .map_err(|_| REGULAR)?;
+    let metadata = file.metadata().map_err(|_| REGULAR)?;
+    if !metadata.is_file() {
+        return Err(REGULAR);
+    }
+    let limit = microsoft_game_config::MAX_BYTES;
+    if metadata.len() > limit as u64 {
+        return Err(LIMIT);
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| REGULAR)?;
+    if bytes.len() > limit {
+        return Err(LIMIT);
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_manifest(_path: &Path) -> Result<Vec<u8>, &'static str> {
+    Err("manifest preflight requires native macOS file admission")
 }
 
 fn usage_error() -> ExitCode {

@@ -59,7 +59,11 @@ Select **Run trusted fixture** to verify the guest display using an original tes
 
 Check the host build and optionally inspect a PE executable with `xenora doctor`.
 Use `--content PATH` and `--save-dir PATH` to check whether existing directories
-are readable. The command leaves the directories untouched.
+are readable. The command leaves the directories untouched. With `--pe`,
+add `--microsoft-game-config PATH` to check whether the supplied manifest
+declares the selected PE basename and report its declared device family.
+This preflight checks PE headers and the selected declaration. Guest
+admission and execution are separate.
 
 ```sh
 cargo run --locked -p xenora -- doctor --pe fixtures/pe/delay-imports.exe

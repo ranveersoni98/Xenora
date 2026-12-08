@@ -189,6 +189,9 @@ exact revision and known limitations.
 - Add `xenora saves` commands to list and inspect offline containers, back up a validated snapshot, and restore it under a new name. Backups and restores refuse existing destinations (#3024).
 - Retain the previous committed offline save and export it with `xenora saves backup --previous` for explicit recovery to a new container (#3029).
 - Add `xenora profiles` to create, list, and inspect persisted offline users. Select a named profile for synthetic guest runs to give it its own per-title saves. Unconfigured launches keep access to their legacy saves (#3028).
+- Let `xenora-pe-session --startup-file` copy explicitly selected files into a fresh worker's synthetic drive before package attach or guest entry (#3031).
+- Accept an interactive `stop` line to finish a PE session and publish its export after verified shutdown, even if the client keeps stdin open (#3032).
+- Let `xenora doctor --microsoft-game-config` check the selected PE basename against a bounded manifest and report its declared device family (#3033).
 
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 
@@ -200,6 +203,7 @@ exact revision and known limitations.
 
 - Serialize guest save updates, CLI restores, and container deletions across cooperating Unix processes. Updates now report a directory sync failure after publication, so callers can distinguish it from a failed replacement (#3026).
 - Report the real worker exit status or signal when an authored PE session fails before replying during startup, a frame, or shutdown (#3027).
+- Preserve the first XTRE package entry failure through module teardown and report the recorded detach outcome when shutdown fails after successful entry (#3034).
 - Enforce the committed-container limit before publishing a new offline save. Existing saves remain readable and writable at capacity. Session shutdown reports now count live local-user and save handles (#3014).
 
 - Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.

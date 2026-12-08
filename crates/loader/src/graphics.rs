@@ -1150,6 +1150,7 @@ struct TableBindings {
     /// with the live heap so a rewritten or copied descriptor is never
     /// mistaken for the contents the table was recorded against.
     table_revisions: [Option<u64>; 64],
+    phoenix_v44_written:BTreeMap<usize,std::collections::BTreeSet<u32>>,
     root_constants: BTreeMap<usize, Vec<u32>>,
     root_cbvs: BTreeMap<usize, u64>,
     root_srvs: BTreeMap<usize, u64>,
@@ -1163,6 +1164,7 @@ impl Default for TableBindings {
             sampler_heap: None,
             tables: [None; 64],
             table_revisions: [None; 64],
+            phoenix_v44_written:BTreeMap::new(),
             root_constants: BTreeMap::new(),
             root_cbvs: BTreeMap::new(),
             root_srvs: BTreeMap::new(),
@@ -1178,6 +1180,7 @@ impl TableBindings {
 
     fn clear_root_bindings(&mut self) {
         self.clear_tables();
+        self.phoenix_v44_written.clear();
         self.root_constants.clear();
         self.root_cbvs.clear();
         self.root_srvs.clear();
@@ -1309,6 +1312,10 @@ pub struct AbiGeometryDraw<'a> {
 }
 
 /// Compiler for guest native code with explicit ABI metadata.
+// PHOENIX_V43_STAGE_ABI
+pub type PhoenixV43StageCompiler = Arc<dyn Fn(&[u8], &[u8], &GraphicsAbi, &GraphicsAbi)
+    -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync>;
+
 pub type Rdna2AbiPipelineCompiler = Arc<
     dyn Fn(&[u8], &[u8], &GraphicsAbi) -> Result<CompiledRdna2Pipeline, GraphicsError>
         + Send
@@ -1364,6 +1371,7 @@ type PhoenixV36GraphicsRenderer=Arc<dyn Fn(&PhoenixV36GraphicsDraw<'_>)->Result<
 
 #[derive(Clone, Debug)]
 struct Rdna2PipelineEntry {
+    phoenix_v44:Option<PhoenixV44Plan>,
     phoenix_v36_graphics:Option<PhoenixV36GraphicsPlan>,
     phoenix_v27_roots:Option<Vec<PhoenixV27StageRoots>>,
     device: GraphicsHandle,
@@ -1999,6 +2007,9 @@ pub struct GraphicsContext {
     phoenix_v36_6_color_clear:Option<PhoenixV366ColorClear>,
     phoenix_v36_graphics_renderer: Option<PhoenixV36GraphicsRenderer>,
     phoenix_v40_fragment_backend: Option<PhoenixV40FragmentBackend>,
+    phoenix_v43_stage_compiler: Option<PhoenixV43StageCompiler>,
+    phoenix_v44_compiler:Option<PhoenixV44Compiler>,
+    phoenix_v44_renderer:Option<PhoenixV44Renderer>,
     rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
     rdna2_geometry_renderer: Option<Rdna2GeometryRenderer>,
     next_id: u32,
@@ -2083,6 +2094,9 @@ impl GraphicsContext {
             phoenix_v36_6_color_clear:None,
             phoenix_v36_graphics_renderer: None,
             phoenix_v40_fragment_backend: None,
+            phoenix_v43_stage_compiler: None,
+            phoenix_v44_compiler:None,
+            phoenix_v44_renderer:None,
             rdna2_abi_compiler: None,
             rdna2_geometry_renderer: None,
             next_id: 1,
@@ -2427,6 +2441,10 @@ impl GraphicsContext {
 
     pub(crate) fn phoenix_v36_create_graphics_pipeline(&mut self,device:GraphicsHandle,vertex:&[u8],pixel:&[u8],vs:&crate::cci::NativeRecordCensus,ps:&crate::cci::NativeRecordCensus,root_signature:GraphicsHandle,spec:&crate::graphics_pipeline::PipelineSpec,depth_state:[u32;2],stencil_state:[u32;7])->Result<GraphicsHandle,GraphicsError>{
         use xenora_shader::phoenix_v36_graphics as v36;
+        // PHOENIX_V44_EXPLICIT_NATIVE: opt-in, no fallback success.
+        if std::env::var_os("XENORA_PHOENIX_V44_EXPLICIT").is_some_and(|v|v=="1") && !spec.abi.vertex_buffers.is_empty() {
+            return self.phoenix_v44_create_numeric(device,vertex,pixel,vs,ps,root_signature,spec,depth_state,stencil_state);
+        }
         if !self.devices.contains_key(&device) || vs.wave32 || ps.wave32 || vs.slot!="VS" || ps.slot!="PS" ||
             spec.render_targets.count!=1 || !matches!(spec.depth_format,0|20) || !spec.abi.vertex_buffers.is_empty() ||
             !spec.abi.scalar_constants.is_empty() || !spec.abi.texture_bindings.is_empty() {
@@ -2475,6 +2493,17 @@ impl GraphicsContext {
             }
             if std::env::var_os("XENORA_PHOENIX_V37_3_RESOURCE_TRACE").is_some_and(|v|v=="1") {
                 eprintln!("[PHOENIX-V37.3-RESOURCE-PLAN] VS={:?} PS={:?}",vs.phoenix_v373_resource_plan(),ps.phoenix_v373_resource_plan());
+                // PHOENIX_V42_SLOT86_RESOURCE: expose the exact ABI blockers,
+                // without changing which pipelines are eligible for execution.
+                eprintln!("[PHOENIX-V42-ABI] device_ok={} stages_ok={} wave64={} rt_count={} rt_formats={:?} depth={} vertex_buffers={:?} attrs={:?} constants={} textures={}",
+                    self.devices.contains_key(&device),vs.slot=="VS" && ps.slot=="PS",!vs.wave32 && !ps.wave32,
+                    spec.render_targets.count,spec.render_targets.active(),spec.depth_format,spec.abi.vertex_buffers,
+                    spec.abi.vertex_attributes,spec.abi.scalar_constants.len(),spec.abi.texture_bindings.len());
+                for record in [vs,ps] {
+                    for line in record.phoenix_v42_resource_diagnostics() {
+                        eprintln!("[PHOENIX-V42-ROOT] {} {line}",record.slot);
+                    }
+                }
             }
             return Err(GraphicsError::Unsupported("V36 native Wave64 input/root ABI not implemented for this pipeline"));
         }
@@ -2505,7 +2534,7 @@ impl GraphicsContext {
         if compiled.prepared.is_none() || compiled.msl!=translated.msl {return Err(GraphicsError::Unsupported("V36 backend did not prepare the exact translation"));}
         let plan=PhoenixV36GraphicsPlan{code:vertex.to_vec(),stage:translated.vertex,root_signature,root_slot:root.root_slot,register:root.register,register_space,color_format,depth_format:spec.depth_format,depth_state,stencil_state};
         let handle=self.allocate_handle();
-        self.rdna2_pipelines.insert(handle,Rdna2PipelineEntry{device,compiled:Some(compiled),abi:None,phoenix_v27_roots:None,phoenix_v36_graphics:Some(plan)});
+        self.rdna2_pipelines.insert(handle,Rdna2PipelineEntry{phoenix_v44:None,device,compiled:Some(compiled),abi:None,phoenix_v27_roots:None,phoenix_v36_graphics:Some(plan)});
         eprintln!("[PHOENIX-V36-GRAPHICS-PSO] native Metal pipeline prepared; handle={} root_slot={}",handle.to_u64(),root.root_slot);
         eprintln!("[PHOENIX-V36.6-PSO] color_dxgi={color_format} depth_dxgi={} samples=1 handle={}",spec.depth_format,handle.to_u64());
         Ok(handle)
@@ -2642,7 +2671,7 @@ impl GraphicsContext {
         };
         let handle = self.allocate_handle();
         self.rdna2_pipelines
-            .insert(handle, Rdna2PipelineEntry { device, compiled, abi: None, phoenix_v27_roots:None, phoenix_v36_graphics:None });
+            .insert(handle, Rdna2PipelineEntry {phoenix_v44:None, device, compiled, abi: None, phoenix_v27_roots:None, phoenix_v36_graphics:None });
         Ok(handle)
     }
 
@@ -2683,7 +2712,7 @@ impl GraphicsContext {
         let handle = self.allocate_handle();
         self.rdna2_pipelines.insert(
             handle,
-            Rdna2PipelineEntry {
+            Rdna2PipelineEntry {phoenix_v44:None,
                 device,
                 compiled: Some(compiled),
                 abi: Some(abi.clone()),
@@ -2740,7 +2769,75 @@ impl GraphicsContext {
         xenora_shader::validate_graphics_abi(&abi).map_err(|_|"V27 generated graphics ABI rejected")?;
         Ok((abi,stages))
     }
+
+    // PHOENIX_V43_STAGE_ABI: preserve the V27 live-resource resolver but
+    // allocate separate Metal streams for independent stage SGPR namespaces.
+    fn phoenix_v43_direct_plan(vertex: &[u8], pixel: &[u8],
+        vs: &crate::cci::NativeRecordCensus, ps: &crate::cci::NativeRecordCensus,
+        base: &GraphicsAbi) -> Result<(GraphicsAbi, GraphicsAbi, GraphicsAbi, Vec<PhoenixV27StageRoots>), &'static str> {
+        if vs.slot != "VS" || ps.slot != "PS" { return Err("V43 stage mismatch"); }
+        let end = 0xbf810000u32.to_le_bytes();
+        let empty = |record: &crate::cci::NativeRecordCensus| {
+            let mut r = record.clone();
+            r.roots.clear(); r.used.clear(); r.root_count = 0; r.resource_count = 0;
+            r.code_offset = 0; r.code_size = 4;
+            r
+        };
+        let (vabi, mut vplan) = Self::phoenix_v27_direct_plan(vertex, &end, vs, &empty(ps), base)?;
+        let (mut pabi, mut pplan) = Self::phoenix_v27_direct_plan(&end, pixel, &empty(vs), ps, base)?;
+        // Retain only the actual stage from each independent proof.
+        let vstage = vplan.remove(0);
+        let mut pstage = pplan.remove(1);
+        let mut occupied = std::collections::BTreeSet::new();
+        occupied.extend(vabi.vertex_buffers.iter().map(|b| b.slot));
+        occupied.extend(vabi.constant_buffers.iter().map(|b| b.slot));
+        let mut slots = std::collections::BTreeMap::new();
+        for cb in &mut pabi.constant_buffers {
+            let old = cb.slot;
+            let new = (1u8..=30).find(|s| !occupied.contains(s)).ok_or("V43 Metal slots exhausted")?;
+            occupied.insert(new); slots.insert(old, new); cb.slot = new;
+        }
+        for b in &mut pabi.scalar_buffers { b.slot = *slots.get(&b.slot).ok_or("V43 scalar slot missing")?; }
+        for b in &mut pabi.scalar_constants { b.slot = *slots.get(&b.slot).ok_or("V43 constant slot missing")?; }
+        for b in &mut pstage.bindings { b.3 = *slots.get(&b.3).ok_or("V43 root slot missing")?; }
+        pabi.vertex_buffers.clear(); pabi.vertex_attributes.clear();
+        let mut draw_abi = base.clone();
+        draw_abi.constant_buffers.extend(vabi.constant_buffers.iter().copied());
+        draw_abi.constant_buffers.extend(pabi.constant_buffers.iter().copied());
+        for abi in [&vabi, &pabi, &draw_abi] {
+            xenora_shader::validate_graphics_abi(abi).map_err(|_| "V43 invalid derived stage ABI")?;
+        }
+        Ok((vabi, pabi, draw_abi, vec![vstage, pstage]))
+    }
+
+    pub fn set_phoenix_v43_stage_compiler<C>(&mut self, compiler: C)
+    where C: Fn(&[u8], &[u8], &GraphicsAbi, &GraphicsAbi) -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync + 'static {
+        self.phoenix_v43_stage_compiler = Some(Arc::new(compiler));
+    }
+
+    fn phoenix_v43_create_direct_pipeline(&mut self, device: GraphicsHandle, vertex: &[u8], pixel: &[u8],
+        vs: &crate::cci::NativeRecordCensus, ps: &crate::cci::NativeRecordCensus, base: &GraphicsAbi,
+        compiler: PhoenixV43StageCompiler) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) { return Err(GraphicsError::InvalidDeviceHandle); }
+        if self.rdna2_geometry_renderer.is_none() { return Err(GraphicsError::NativeMetalRequired); }
+        let (va, pa, draw, plan) = Self::phoenix_v43_direct_plan(vertex, pixel, vs, ps, base).map_err(GraphicsError::Unsupported)?;
+        let v = xenora_shader::phoenix_v33b_graphics_code(vertex, vs.wave32).map_err(GraphicsError::Unsupported)?;
+        let p = xenora_shader::phoenix_v33b_graphics_code(pixel, ps.wave32).map_err(GraphicsError::Unsupported)?;
+        let compiled = compiler(v, p, &va, &pa)?;
+        if compiled.prepared.is_none() { return Err(GraphicsError::NativeMetalRequired); }
+        let handle = self.allocate_handle();
+        self.rdna2_pipelines.insert(handle, Rdna2PipelineEntry {phoenix_v44:None, device, compiled: Some(compiled), abi: Some(draw),
+            phoenix_v27_roots: Some(plan), phoenix_v36_graphics: None });
+        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            eprintln!("[PHOENIX-V43-STAGE-PSO] prepared handle={}", handle.to_u64());
+        }
+        Ok(handle)
+    }
+
     pub(crate) fn phoenix_v27_create_direct_pipeline(&mut self,device:GraphicsHandle,vertex:&[u8],pixel:&[u8],vs:&crate::cci::NativeRecordCensus,ps:&crate::cci::NativeRecordCensus,base:&GraphicsAbi)->Result<GraphicsHandle,GraphicsError>{
+        if let Some(compiler) = self.phoenix_v43_stage_compiler.clone() {
+            return self.phoenix_v43_create_direct_pipeline(device,vertex,pixel,vs,ps,base,compiler);
+        }
         let (abi,plan)=Self::phoenix_v27_direct_plan(vertex,pixel,vs,ps,base).map_err(GraphicsError::Unsupported)?;
         // This is the real existing Metal compiler and PSO preparation path.
         // No handle is published unless it succeeds.
@@ -7689,6 +7786,7 @@ impl GraphicsContext {
                         .or_insert_with(|| vec![0u32; count as usize]);
                     let start = *dest_offset as usize;
                     slot[start..start + values.len()].copy_from_slice(values);
+                    st.bindings.phoenix_v44_written.entry(*root_parameter_index as usize).or_default().extend(*dest_offset..end);
                 }
                 GraphicsCommand::SetGraphicsRootConstantBufferView {
                     root_parameter_index,
@@ -7737,6 +7835,12 @@ impl GraphicsContext {
                     base_vertex_location,
                     start_instance_location,
                 } => {
+                    if let Some(entry)=st.active_rdna2_pipeline.and_then(|h|ctx.rdna2_pipelines_snapshot.get(&h)).filter(|e|e.phoenix_v44.is_some()).cloned(){
+                        if *instance_count==0 || *index_count_per_instance<3{return Ok(true);}
+                        if *instance_count!=1||*start_instance_location!=0{return Err(GraphicsError::Unsupported("V44 instance subset"));}
+                        self.phoenix_v44_draw_explicit(st,&entry,memory,ctx.device,*index_count_per_instance/3*3,0,Some((*start_index_location,*base_vertex_location)))?;
+                        return Ok(true);
+                    }
                     if (st.depth_target.is_some()||st.target_handle.is_some_and(|h|self.phoenix_v16_msaa.contains_key(&h)))&&!st.active_rdna2_pipeline.and_then(|h|ctx.rdna2_pipelines_snapshot.get(&h)).is_some_and(|e|e.phoenix_v36_graphics.is_some()){return Err(GraphicsError::Unsupported("V36.8 depth requires translated native pipeline"));}
                     if let Some(entry)=st.active_rdna2_pipeline.and_then(|h|ctx.rdna2_pipelines_snapshot.get(&h)).filter(|p|p.phoenix_v36_graphics.is_some()).cloned(){
                         if *instance_count==0 || *index_count_per_instance<3{return Ok(true);}
@@ -8037,6 +8141,12 @@ impl GraphicsContext {
                     start_vertex_location,
                     start_instance_location,
                 } => {
+                    if let Some(entry)=st.active_rdna2_pipeline.and_then(|h|ctx.rdna2_pipelines_snapshot.get(&h)).filter(|e|e.phoenix_v44.is_some()).cloned(){
+                        if *instance_count==0 || *vertex_count_per_instance<3{return Ok(true);}
+                        if *instance_count!=1||*start_instance_location!=0{return Err(GraphicsError::Unsupported("V44 instance subset"));}
+                        self.phoenix_v44_draw_explicit(st,&entry,memory,ctx.device,*vertex_count_per_instance/3*3,*start_vertex_location,None)?;
+                        return Ok(true);
+                    }
                     if (st.depth_target.is_some()||st.target_handle.is_some_and(|h|self.phoenix_v16_msaa.contains_key(&h)))&&!st.active_rdna2_pipeline.and_then(|h|ctx.rdna2_pipelines_snapshot.get(&h)).is_some_and(|e|e.phoenix_v36_graphics.is_some()){return Err(GraphicsError::Unsupported("V36.8 depth requires translated native pipeline"));}
                     if let Some(entry)=st.active_rdna2_pipeline.and_then(|h|ctx.rdna2_pipelines_snapshot.get(&h)).filter(|p|p.phoenix_v36_graphics.is_some()).cloned(){
                         if *instance_count==0 || *vertex_count_per_instance<3{return Ok(true);}
@@ -11725,7 +11835,7 @@ fn phoenix_v27_direct_extent_plan(){
     let desc=ResourceDesc{dimension:ResourceDimension::Buffer,width:4096,height:1,depth_or_array_size:1,mip_levels:1,format_rgba8:false};
     let res=g.create_committed_resource(dev,desc,ResourceStates::VERTEX_AND_CONSTANT_BUFFER,Some(base)).unwrap();
     g.cmd_set_graphics_root_signature(list,root).unwrap();g.cmd_set_graphics_root_constant_buffer_view(list,0,base+256).unwrap();
-    let entry=Rdna2PipelineEntry{device:dev,compiled:None,abi:Some(abi),phoenix_v27_roots:Some(plan),phoenix_v36_graphics:None};
+    let entry=Rdna2PipelineEntry{phoenix_v44:None,device:dev,compiled:None,abi:Some(abi),phoenix_v27_roots:Some(plan),phoenix_v36_graphics:None};
     m.write_bytes(base+256+64,&[1,2,3,4]).unwrap();let x=g.phoenix_v27_draw_constants(list,2,&entry,&m).unwrap();assert_eq!(&x[0].bytes[64..68],&[1,2,3,4]);
     m.write_bytes(base+256+64,&[4,3,2,1]).unwrap();let x=g.phoenix_v27_draw_constants(list,2,&entry,&m).unwrap();assert_eq!(&x[0].bytes[64..68],&[4,3,2,1]);
     g.resources.get_mut(&res).unwrap().state=ResourceStates::UNORDERED_ACCESS;assert!(g.phoenix_v27_draw_constants(list,2,&entry,&m).is_err());
@@ -12294,3 +12404,25 @@ fn phoenix_v37_0_bgra_view_lifetime(){
     assert!(g.phoenix_v370_sample_bgra(h,d,&GuestMemory::new()).is_err());
     assert!(matches!(g.descriptor_heap(heap).unwrap().slots.get(1),Some(Descriptor::PhoenixV17MsaaSrv{resource,format:87}) if resource==h));
 }
+
+#[cfg(test)]
+#[test]
+fn phoenix_v43_stage_roots_are_independent() {
+    use crate::cci::{NativeRecordCensus, NativeRootBinding, NativeUsedBinding};
+    let code: Vec<u8> = [0xf4080202u32, 0xfa000040, 0xbf8cc07f, 0xbf810000]
+        .into_iter().flat_map(u32::to_le_bytes).collect();
+    let record = |slot, root_slot, register| NativeRecordCensus { slot, code_offset: 0, code_size: 16,
+        wave32: false, root_count: 1, resource_count: 1, vgprs: 8,
+        roots: vec![NativeRootBinding { kind: 1, table_offset_dwords: 0, words: 2, register, user_data: 4, root_slot }],
+        used: vec![NativeUsedBinding { kind: 0, root_kind: 1, table_offset_dwords: 0, register, stride: 1, descriptor_words: 4, user_data: 4, root_slot }] };
+    let vs = record("VS", 0, 0); let ps = record("PS", 1, 1);
+    let (v,p,d,plan) = GraphicsContext::phoenix_v43_direct_plan(&code,&code,&vs,&ps,&GraphicsAbi::default()).unwrap();
+    assert_eq!(v.scalar_buffers[0].sgpr, 4); assert_eq!(p.scalar_buffers[0].sgpr, 4);
+    assert_ne!(v.scalar_buffers[0].slot, p.scalar_buffers[0].slot);
+    assert_eq!(d.constant_buffers.len(), 2); assert!(d.scalar_buffers.is_empty());
+    assert_eq!(plan[0].bindings[0].0, 0); assert_eq!(plan[1].bindings[0].0, 1);
+    let mut bad = ps.clone(); bad.used[0].root_kind = 3;
+    assert!(GraphicsContext::phoenix_v43_direct_plan(&code,&code,&vs,&bad,&GraphicsAbi::default()).is_err());
+}
+
+include!("phoenix_v44_graphics.rs");

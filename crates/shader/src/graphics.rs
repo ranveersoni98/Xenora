@@ -488,9 +488,30 @@ pub fn compile_graphics_with_abi(
     pixel: &[u8],
     abi: &GraphicsAbi,
 ) -> Result<CompiledShader, CompileError> {
-    validate_graphics_abi(abi)?;
-    let synthetic = abi.is_synthetic();
-    let compile_stage = |stage: Stage, bytes: &[u8]| {
+    compile_graphics_with_stage_abi(architecture, vertex, pixel, abi, abi)
+}
+
+// PHOENIX_V43_STAGE_ABI
+/// Translate independently declared VS and PS scalar/resource namespaces.
+/// Metal stream slots remain globally named: a shared slot denotes the same
+/// backing bytes, never two stage-local buffers with different contents.
+pub fn compile_graphics_with_stage_abi(
+    architecture: Architecture,
+    vertex: &[u8],
+    pixel: &[u8],
+    vertex_abi: &GraphicsAbi,
+    pixel_abi: &GraphicsAbi,
+) -> Result<CompiledShader, CompileError> {
+    validate_graphics_abi(vertex_abi)?;
+    validate_graphics_abi(pixel_abi)?;
+    for cb in &pixel_abi.constant_buffers {
+        if vertex_abi.vertex_buffers.iter().any(|v| v.slot == cb.slot) ||
+            vertex_abi.constant_buffers.iter().any(|v| v.slot == cb.slot && v.size != cb.size) {
+            return Err(CompileError::GraphicsAbi { reason: "stage buffer slot collision" });
+        }
+    }
+    let synthetic = vertex_abi.is_synthetic() && pixel_abi.is_synthetic();
+    let compile_stage = |stage: Stage, bytes: &[u8], abi: &GraphicsAbi| {
         let result = decode_fixture(architecture, bytes).and_then(|decoded| {
             let lifted = lift(stage, &decoded, bytes.len(), abi, synthetic)?;
             Ok((decoded, lifted))
@@ -500,8 +521,8 @@ pub fn compile_graphics_with_abi(
             error: Box::new(error),
         })
     };
-    let (vertex_decoded, vertex) = compile_stage(Stage::Vertex, vertex)?;
-    let (pixel_decoded, pixel) = compile_stage(Stage::Pixel, pixel)?;
+    let (vertex_decoded, vertex) = compile_stage(Stage::Vertex, vertex, vertex_abi)?;
+    let (pixel_decoded, pixel) = compile_stage(Stage::Pixel, pixel, pixel_abi)?;
     let position = vertex.position.as_ref().ok_or(CompileError::GraphicsLink {
         reason: "vertex stage requires a POS0 export",
     })?;
@@ -646,8 +667,8 @@ pub fn compile_graphics_with_abi(
             "uint vertex_id [[vertex_id]]".to_string(),
             "uint instance_id [[instance_id]]".to_string(),
         ];
-        for buffer in &abi.vertex_buffers {
-            if abi
+        for buffer in &vertex_abi.vertex_buffers {
+            if vertex_abi
                 .vertex_attributes
                 .iter()
                 .any(|attribute| attribute.buffer == buffer.slot)
@@ -658,7 +679,7 @@ pub fn compile_graphics_with_abi(
                 ));
             }
         }
-        for buffer in &abi.constant_buffers {
+        for buffer in &vertex_abi.constant_buffers {
             params.push(format!(
                 "constant uint* scalar_buffer{slot} [[buffer({slot})]]",
                 slot = buffer.slot
@@ -699,9 +720,9 @@ pub fn compile_graphics_with_abi(
         }
     } else {
         if has_sampling {
-            params.extend(phoenix_v374_sample_parameters(&abi.texture_bindings));
+            params.extend(phoenix_v374_sample_parameters(&pixel_abi.texture_bindings));
         }
-        for buffer in &abi.constant_buffers {
+        for buffer in &pixel_abi.constant_buffers {
             params.push(format!(
                 "constant uint* scalar_buffer{slot} [[buffer({slot})]]",
                 slot = buffer.slot

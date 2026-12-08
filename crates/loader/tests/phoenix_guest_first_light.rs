@@ -43,6 +43,14 @@ use xenora_shader::{
     Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics_with_abi,
 };
 
+/// Serialize the native GPU acceptance tests, which also lets the numeric
+/// Wave64 regression set the production opt-in environment for its own run
+/// without racing the authored-path tests in the same binary.
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    GPU_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 const VERTEX_CODE: &[u8] = include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin");
 const PIXEL_CODE: &[u8] = include_bytes!("../../../fixtures/rdna2/x9-varying-ps.bin");
 
@@ -208,6 +216,7 @@ fn install_native_abi_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
 
 #[test]
 fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
+    let _lock = gpu_test_lock();
     let Ok(gpu) = NativeCompute::new() else {
         eprintln!("skipping native Metal First Light guest test: no Metal device");
         return;
@@ -499,7 +508,19 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
     g.memory.write_u64(lists_arr, list).unwrap();
     assert_eq!(vcall(&mut g, 10, &[queue, 1, lists_arr]), 0);
     assert_eq!(vcall(&mut g, 14, &[queue, fence, 1]), 0);
-    assert_eq!(vcall(&mut g, 8, &[fence]), 1);
+    {
+        let expected = 1;
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(1);
+        let mut completed = vcall(&mut g, 8, &[fence]);
+        while completed < expected
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            completed = vcall(&mut g, 8, &[fence]);
+        }
+        assert_eq!(completed, expected, "Metal fence completion");
+    }
 
     // 6. Present through IDXGISwapChain3::Present and verify literal pixel readback + MetalPresenter.
     assert_eq!(vcall(&mut g, 8, &[swapchain, 0, 0]), 0);
@@ -537,6 +558,7 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
 
 #[test]
 fn ordinary_guest_root_sig_instanced_multiframe_present() {
+    let _lock = gpu_test_lock();
     let Ok(gpu) = NativeCompute::new() else {
         eprintln!("skipping native Metal multi-frame guest test: no Metal device");
         return;
@@ -805,7 +827,19 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
 
         assert_eq!(vcall(&mut g, 10, &[queue, 1, lists_arr]), 0);
         assert_eq!(vcall(&mut g, 14, &[queue, fence, frame_idx + 1]), 0);
-        assert_eq!(vcall(&mut g, 8, &[fence]), frame_idx + 1);
+        {
+            let expected = frame_idx + 1;
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(1);
+            let mut completed = vcall(&mut g, 8, &[fence]);
+            while completed < expected
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                completed = vcall(&mut g, 8, &[fence]);
+            }
+            assert_eq!(completed, expected, "Metal fence completion");
+        }
         assert_eq!(vcall(&mut g, 8, &[swapchain, 0, 0]), 0);
 
         let frame_pixels = {
@@ -1140,7 +1174,535 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
         assert_eq!(vcall(&mut g, 9, &[list]), 0);
         assert_eq!(vcall(&mut g, 10, &[queue, 1, lists_arr]), 0);
         assert_eq!(vcall(&mut g, 14, &[queue, fence, frame_idx as u64 + 1]), 0);
-        assert_eq!(vcall(&mut g, 8, &[fence]), frame_idx as u64 + 1);
+        {
+            let expected = frame_idx as u64 + 1;
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(1);
+            let mut completed = vcall(&mut g, 8, &[fence]);
+            while completed < expected
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                completed = vcall(&mut g, 8, &[fence]);
+            }
+            assert_eq!(completed, expected, "Metal fence completion");
+        }
+        assert_eq!(vcall(&mut g, 8, &[swapchain, 0, 0]), 0);
+    }
+
+    let gfx = g.state.graphics.lock().unwrap();
+    let frames = gfx.presented_frames_snapshot();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].pixels, [255, 0, 0, 255].repeat(8 * 8));
+    assert_eq!(frames[1].pixels, [0, 0, 255, 255].repeat(8 * 8));
+}
+
+/// A paired Wave64 numeric fixture: one stage record with a descriptor-table
+/// CBV whose `s_buffer_load_dwordx4` is actually consumed, and one stage with
+/// no resources. The records are independently authored here; nothing is read
+/// back from the production resolver.
+fn numeric_wave64_fssm(vs_code: &[u8], ps_code: &[u8]) -> Vec<u8> {
+    const VS_RECORD: usize = 112;
+    const PS_RECORD: usize = 208;
+    const VS_CODE: usize = 320;
+    const PS_CODE: usize = 368;
+    const VS_ROOTS: usize = 416;
+    const VS_USED: usize = 440;
+    const PAYLOAD: usize = 512;
+    let mut p = vec![0u8; PAYLOAD];
+    let put32 = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    put64(&mut p, 0, 6);
+    put64(&mut p, 40, VS_RECORD as u64);
+    put64(&mut p, 48, PS_RECORD as u64);
+    let record = |p: &mut [u8], at: usize, code: usize, size: usize, roots: usize, used: usize, rc: u32, uc: u32| {
+        put64(p, at, code as u64);
+        put64(p, at + 8, size as u64);
+        put64(p, at + 0x28, roots as u64);
+        put64(p, at + 0x30, used as u64);
+        put32(p, at + 0x38, rc);
+        put32(p, at + 0x3c, uc);
+        put32(p, at + 0x50, 8);
+    };
+    record(&mut p, VS_RECORD, VS_CODE, vs_code.len(), VS_ROOTS, VS_USED, 1, 1);
+    record(&mut p, PS_RECORD, PS_CODE, ps_code.len(), 0, 0, 0, 0);
+    p[VS_CODE..VS_CODE + vs_code.len()].copy_from_slice(vs_code);
+    p[PS_CODE..PS_CODE + ps_code.len()].copy_from_slice(ps_code);
+    // Root: a descriptor table (kind 3) exposing CBV b2 through slot 0.
+    put32(&mut p, VS_ROOTS, 3);
+    put32(&mut p, VS_ROOTS + 4, 0);
+    put32(&mut p, VS_ROOTS + 8, 1);
+    put32(&mut p, VS_ROOTS + 12, 2);
+    p[VS_ROOTS + 16] = 0;
+    p[VS_ROOTS + 17] = 0;
+    // Used: CBV at descriptor slot 0, 256 bytes, read through s0.
+    p[VS_USED] = 2;
+    p[VS_USED + 1] = 3;
+    put32(&mut p, VS_USED + 4, 0);
+    put32(&mut p, VS_USED + 8, 2);
+    put32(&mut p, VS_USED + 12, 0);
+    p[VS_USED + 16] = 64;
+    p[VS_USED + 17] = 0;
+    p[VS_USED + 18] = 0;
+    let mut fssm = vec![0u8; 16];
+    fssm[..4].copy_from_slice(b"FSSM");
+    fssm[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    fssm[8..16].copy_from_slice(&(PAYLOAD as u64).to_le_bytes());
+    fssm.extend_from_slice(&p);
+    fssm
+}
+
+fn native_v44_blend(b:[u8;8])->Result<xenora_metal::PreparedBlendAttachment,GraphicsError>{
+    use xenora_metal::{BlendFactor as F,BlendOperation as O,BlendState,ColorWriteMask,PreparedBlendAttachment};
+    let factor=|n|Ok(match n{1=>F::Zero,2=>F::One,3=>F::SourceColor,4=>F::OneMinusSourceColor,5=>F::SourceAlpha,6=>F::OneMinusSourceAlpha,7=>F::DestinationAlpha,8=>F::OneMinusDestinationAlpha,9=>F::DestinationColor,10=>F::OneMinusDestinationColor,_=>return Err(GraphicsError::InvalidDescriptor)});
+    let operation=|n|Ok(match n{1=>O::Add,2=>O::Subtract,3=>O::ReverseSubtract,4=>O::Min,5=>O::Max,_=>return Err(GraphicsError::InvalidDescriptor)});
+    if b[0]>1||b[1]&!15!=0{return Err(GraphicsError::InvalidDescriptor);}
+    Ok(PreparedBlendAttachment{blend:if b[0]==0{None}else{Some(BlendState{source_rgb:factor(b[2])?,destination_rgb:factor(b[3])?,rgb_operation:operation(b[4])?,source_alpha:factor(b[5])?,destination_alpha:factor(b[6])?,alpha_operation:operation(b[7])?})},write_mask:ColorWriteMask{red:b[1]&1!=0,green:b[1]&2!=0,blue:b[1]&4!=0,alpha:b[1]&8!=0}})
+}
+
+fn install_v44_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
+    let fence_gpu = Arc::clone(&gpu);
+    let compile_gpu = Arc::clone(&gpu);
+    let draw_gpu = Arc::clone(&gpu);
+    let mut gfx = g.state.graphics.lock().unwrap();
+    gfx.set_native_fence_factory(move |initial| {
+        let fence = fence_gpu
+            .new_render_fence(initial)
+            .map_err(|e| GraphicsError::BackendError(e.to_string()))?;
+        let adapter: NativeFence = Box::new(move |op| {
+            match op {
+                FenceOperation::CompletedValue => fence.completed_value(),
+                FenceOperation::Signal(v) => fence.signal(v),
+                FenceOperation::QueueWait { value, timeout } => fence.queue_wait(value, timeout),
+                FenceOperation::HostWait { value, timeout } => fence.host_wait(value, timeout),
+            }
+            .map_err(|e| GraphicsError::BackendError(e.to_string()))
+        });
+        Ok(adapter)
+    })
+    .unwrap();
+    gfx.set_phoenix_v44_backend(
+        move |vs, ps, va, pa, color, depth, blend| {
+            use xenora_shader::compile_graphics_with_stage_abi;
+            let compiled = compile_graphics_with_stage_abi(Architecture::Gfx1030, vs, ps, va, pa)
+                .map_err(|e| GraphicsError::BackendError(format!("V44 compile: {e}")))?;
+            let mut desc = PreparedPipelineDesc::single_rgba8(
+                compiled.msl.clone(),
+                VERTEX_ENTRY_POINT,
+                PIXEL_ENTRY_POINT,
+            );
+            desc.color_formats[0] = xenora_metal::PreparedRenderTargetFormat::from_dxgi(color)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            desc.depth_format = xenora_metal::PreparedDepthFormat::from_dxgi(depth)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            desc.attachments[0] = native_v44_blend(blend)?;
+            let prepared = compile_gpu.prepare_render_pipeline(&desc).map_err(|e| {
+                GraphicsError::BackendError(format!("V44 prepare: {e}"))
+            })?;
+            Ok(CompiledRdna2Pipeline {
+                uses_textures: compiled.msl.contains("texture2d<float>"),
+                msl: compiled.msl,
+                prepared: Some(Arc::new(prepared) as Arc<dyn std::any::Any + Send + Sync>),
+            })
+        },
+        move |draw| {
+            let prepared = draw
+                .prepared
+                .downcast_ref::<PreparedRenderPipeline>()
+                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let vertex: Vec<MetalBufferStream<'_>> = draw
+                .vertex_buffers
+                .iter()
+                .map(|b| MetalBufferStream { slot: b.slot, bytes: &b.bytes })
+                .collect();
+            let constants: Vec<MetalBufferStream<'_>> = draw
+                .constant_buffers
+                .iter()
+                .map(|b| MetalBufferStream { slot: b.slot, bytes: &b.bytes })
+                .collect();
+            draw_gpu
+                .render_with_resource_bindings(
+                    prepared,
+                    &vertex,
+                    &constants,
+                    None,
+                    draw.vertex_count,
+                    1,
+                    [draw.viewport.0, draw.viewport.1],
+                    draw.clear,
+                    draw.initial,
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|e| GraphicsError::BackendError(e.to_string()))
+        },
+    );
+}
+
+#[test]
+fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
+    let _lock = gpu_test_lock();
+    let Ok(gpu) = NativeCompute::new() else {
+        eprintln!("skipping numeric Wave64 V44 guest test: no Metal device");
+        return;
+    };
+    let gpu = Arc::new(gpu);
+
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: the GPU test lock serializes every environment read and
+            // write in this test binary; no other thread observes the values.
+            unsafe {
+                std::env::remove_var("XENORA_PHOENIX_V36_GRAPHICS");
+                std::env::remove_var("XENORA_PHOENIX_V44_EXPLICIT");
+            }
+        }
+    }
+    // SAFETY: see `EnvGuard::drop`.
+    unsafe {
+        std::env::set_var("XENORA_PHOENIX_V36_GRAPHICS", "1");
+        std::env::set_var("XENORA_PHOENIX_V44_EXPLICIT", "1");
+    }
+    let _env = EnvGuard;
+
+    let routines: Vec<Vec<u8>> = (0..90).map(vcall_code).collect();
+    let mut g = Guest::new(
+        &[
+            ("d3d12_xs.dll", "D3D12XboxCreateDevice"),
+            ("d3d12.dll", "D3D12SerializeVersionedRootSignature"),
+            ("dxgi.dll", "CreateDXGIFactory2"),
+            ("user32.dll", "RegisterClassExA"),
+            ("user32.dll", "CreateWindowExA"),
+        ],
+        &routines,
+    );
+    install_v44_backend(&mut g, Arc::clone(&gpu));
+
+    let base = SCRATCH + 0x200;
+    let params = base;
+    let iid_dev = base + 0x20;
+    let iid_q = base + 0x30;
+    let iid_a = base + 0x40;
+    let iid_l = base + 0x50;
+    let iid_r = base + 0x60;
+    let iid_h = base + 0x70;
+    let iid_f = base + 0x80;
+    let iid_p = base + 0x90;
+    let out = base + 0xa0;
+
+    g.memory.write_u32(params, 0x0002_0004).unwrap();
+    g.memory.write_bytes(iid_dev, &IID_ID3D12DEVICE11).unwrap();
+    g.memory.write_bytes(iid_q, &IID_QUEUE).unwrap();
+    g.memory.write_bytes(iid_a, &IID_ALLOCATOR).unwrap();
+    g.memory.write_bytes(iid_l, &IID_LIST).unwrap();
+    g.memory.write_bytes(iid_r, &IID_RESOURCE).unwrap();
+    g.memory.write_bytes(iid_h, &IID_HEAP).unwrap();
+    g.memory.write_bytes(iid_f, &IID_FENCE).unwrap();
+    g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
+
+    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    let device = g.u64_at(out);
+    let qdesc = base + 0xb0;
+    g.memory.write_bytes(qdesc, &[0; 16]).unwrap();
+    assert_eq!(vcall(&mut g, 8, &[device, qdesc, iid_q, out]), 0);
+    let queue = g.u64_at(out);
+    assert_eq!(vcall(&mut g, 9, &[device, 0, iid_a, out]), 0);
+    let alloc = g.u64_at(out);
+    assert_eq!(vcall(&mut g, 12, &[device, 0, 0, alloc, 0, iid_l, out]), 0);
+    let list = g.u64_at(out);
+
+    let hdesc = base + 0xc0;
+    g.memory.write_u32(hdesc, 2).unwrap();
+    g.memory.write_u32(hdesc + 4, 2).unwrap();
+    assert_eq!(vcall(&mut g, 14, &[device, hdesc, iid_h, out]), 0);
+    let rtv_heap = g.u64_at(out);
+    assert_eq!(vcall(&mut g, 9, &[rtv_heap, out]), out);
+    let rtv_base = g.u64_at(out);
+    let rtv_inc = vcall(&mut g, 15, &[device, 2]);
+    assert_eq!(vcall(&mut g, 36, &[device, 0, 0, iid_f, out]), 0);
+    let fence = g.u64_at(out);
+
+    let blob_base = 0x4000_0000u64;
+    g.memory
+        .map_region(
+            blob_base,
+            0x8000,
+            xenora_loader::memory::MemoryPermissions::READ_WRITE_EXECUTE,
+        )
+        .unwrap();
+    let wnd_proc = blob_base + 0x7000;
+    g.memory
+        .write_bytes(wnd_proc, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3])
+        .unwrap();
+    let wnd_name = base + 0x200;
+    g.memory.write_bytes(wnd_name, b"XenoraNumeric\0").unwrap();
+    let wnd_cls = base + 0x220;
+    g.memory.write_bytes(wnd_cls, &[0; 80]).unwrap();
+    g.memory.write_u32(wnd_cls, 80).unwrap();
+    g.memory.write_u64(wnd_cls + 8, wnd_proc).unwrap();
+    g.memory.write_u64(wnd_cls + 64, wnd_name).unwrap();
+    let atom = g.call("RegisterClassExA", &[wnd_cls]);
+    let hwnd = g.call("CreateWindowExA", &[0, atom, 0, 0, 0, 0, 8, 8, 0, 0, 0, 0]);
+    assert_ne!(hwnd, 0);
+
+    let iid_fac = base + 0xd0;
+    g.memory.write_bytes(iid_fac, &IID_DXGI_FACTORY4).unwrap();
+    assert_eq!(g.call("CreateDXGIFactory2", &[0, iid_fac, out]), 0);
+    let factory = g.u64_at(out);
+    let sc_desc = base + 0xe0;
+    let mut sc_raw = [0u8; 48];
+    sc_raw[0..4].copy_from_slice(&8u32.to_le_bytes());
+    sc_raw[4..8].copy_from_slice(&8u32.to_le_bytes());
+    sc_raw[8..12].copy_from_slice(&28u32.to_le_bytes());
+    sc_raw[16..20].copy_from_slice(&1u32.to_le_bytes());
+    sc_raw[24..28].copy_from_slice(&0x20u32.to_le_bytes());
+    sc_raw[28..32].copy_from_slice(&2u32.to_le_bytes());
+    sc_raw[36..40].copy_from_slice(&4u32.to_le_bytes());
+    g.memory.write_bytes(sc_desc, &sc_raw).unwrap();
+    assert_eq!(
+        vcall(&mut g, 15, &[factory, queue, hwnd, sc_desc, 0, 0, out]),
+        0
+    );
+    let swapchain = g.u64_at(out);
+    let mut targets = [0u64; 2];
+    for (idx, t) in targets.iter_mut().enumerate() {
+        assert_eq!(vcall(&mut g, 9, &[swapchain, idx as u64, iid_r, out]), 0);
+        *t = g.u64_at(out);
+        assert_eq!(
+            vcall(&mut g, 20, &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]),
+            0
+        );
+    }
+
+    // Root signature: one descriptor table with a single CBV range b2, space 0.
+    let rs_param = blob_base + 0x4000;
+    g.memory.write_bytes(rs_param, &[0; 32]).unwrap();
+    g.memory.write_u32(rs_param, 0).unwrap(); // DescriptorTable
+    g.memory.write_u32(rs_param + 8, 1).unwrap(); // one range
+    let rs_range = blob_base + 0x4040;
+    g.memory.write_u64(rs_param + 16, rs_range).unwrap();
+    g.memory.write_u32(rs_param + 24, 0).unwrap(); // visibility ALL
+    g.memory.write_bytes(rs_range, &[0; 24]).unwrap();
+    g.memory.write_u32(rs_range, 2).unwrap(); // CBV
+    g.memory.write_u32(rs_range + 4, 1).unwrap();
+    g.memory.write_u32(rs_range + 8, 2).unwrap(); // register
+    g.memory.write_u32(rs_range + 12, 0).unwrap(); // space
+    let rs_desc = blob_base + 0x4080;
+    g.memory.write_bytes(rs_desc, &[0; 48]).unwrap();
+    g.memory.write_u32(rs_desc, 2).unwrap(); // version 1.1
+    g.memory.write_u32(rs_desc + 8, 1).unwrap();
+    g.memory.write_u64(rs_desc + 16, rs_param).unwrap();
+    let blob_out = blob_base + 0x40c0;
+    let err_out = blob_base + 0x40c8;
+    assert_eq!(
+        g.call("D3D12SerializeVersionedRootSignature", &[rs_desc, blob_out, err_out]),
+        0
+    );
+    let rs_blob = g.u64_at(blob_out);
+    let rs_ptr = vcall(&mut g, 3, &[rs_blob]);
+    let rs_len = vcall(&mut g, 4, &[rs_blob]);
+    let iid_rs = blob_base + 0x40e0;
+    // IID_ID3D12RootSignature = {c54a6b66-72df-4ee8-8be5-a946a1429214}
+    g.memory
+        .write_bytes(
+            iid_rs,
+            &[
+                0x66, 0x6b, 0x4a, 0xc5, 0xdf, 0x72, 0xe8, 0x4e, 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42,
+                0x92, 0x14,
+            ],
+        )
+        .unwrap();
+    assert_eq!(vcall(&mut g, 16, &[device, 0, rs_ptr, rs_len, iid_rs, out]), 0);
+    let root_sig = g.u64_at(out);
+
+    // A shader-visible CBV/SRV/UAV heap with one descriptor.
+    let vh_desc = base + 0x120;
+    g.memory.write_u32(vh_desc, 0).unwrap();
+    g.memory.write_u32(vh_desc + 4, 1).unwrap();
+    g.memory.write_u32(vh_desc + 8, 1).unwrap(); // shader visible
+    assert_eq!(vcall(&mut g, 14, &[device, vh_desc, iid_h, out]), 0);
+    let view_heap = g.u64_at(out);
+    assert_eq!(vcall(&mut g, 9, &[view_heap, out]), out);
+    let view_cpu = g.u64_at(out);
+    assert_eq!(vcall(&mut g, 10, &[view_heap, out]), out);
+    let view_gpu = g.u64_at(out);
+
+    // Upload buffer holding the triangle vertices and a 256-byte CBV region.
+    let heap_upload = base + 0x130;
+    g.memory.write_bytes(heap_upload, &[0; 20]).unwrap();
+    g.memory.write_u32(heap_upload, 2).unwrap();
+    let vb_desc = base + 0x150;
+    g.memory.write_bytes(vb_desc, &[0; 56]).unwrap();
+    g.memory.write_u32(vb_desc, 1).unwrap();
+    g.memory.write_u64(vb_desc + 16, 2048).unwrap();
+    g.memory.write_u32(vb_desc + 24, 1).unwrap();
+    g.memory.write_u16(vb_desc + 28, 1).unwrap();
+    g.memory.write_u16(vb_desc + 30, 1).unwrap();
+    g.memory.write_u32(vb_desc + 36, 1).unwrap();
+    g.memory.write_u32(vb_desc + 44, 1).unwrap();
+    assert_eq!(
+        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        0
+    );
+    let buf = g.u64_at(out);
+    let map_out = base + 0x190;
+    assert_eq!(vcall(&mut g, 8, &[buf, 0, 0, map_out]), 0);
+    let buf_ptr = g.u64_at(map_out);
+    let verts: Vec<u8> = [
+        vertex([-1.0, -1.0, 0.0, 1.0], [0.0; 4]),
+        vertex([3.0, -1.0, 0.0, 1.0], [0.0; 4]),
+        vertex([-1.0, 3.0, 0.0, 1.0], [0.0; 4]),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    g.memory.write_bytes(buf_ptr, &verts).unwrap();
+    let buf_gpu = vcall(&mut g, 11, &[buf]);
+    let cbv_gpu = (buf_gpu + 255) & !255u64;
+    assert!(cbv_gpu + 256 <= buf_gpu + 2048, "CBV window inside upload buffer");
+    let cbv_offset = cbv_gpu - buf_gpu;
+
+    let cbv_desc = base + 0x1b0;
+    g.memory.write_u64(cbv_desc, cbv_gpu).unwrap();
+    g.memory.write_u32(cbv_desc + 8, 256).unwrap();
+    assert_eq!(vcall(&mut g, 17, &[device, cbv_desc, view_cpu]), 0);
+
+    // Wave64 VS: s_buffer_load_dwordx4 s[0:3], s[0:3], 0; wait; move to
+    // v4..v7; then export pos0 from v0..v3 and param0 from v4..v7.
+    let mut vs_code = Vec::new();
+    for word in [0xf428_0000u32, 0xfa00_0000, 0xbf8c_c07f, 0x7e08_0200, 0x7e0a_0201, 0x7e0c_0202, 0x7e0e_0203] {
+        vs_code.extend_from_slice(&word.to_le_bytes());
+    }
+    vs_code.extend_from_slice(VERTEX_CODE);
+    let vs_container = cci::build_numeric_console_shader(
+        ShaderStage::Vertex,
+        0x66,
+        &numeric_wave64_fssm(&vs_code, PIXEL_CODE),
+    );
+    let ps_container = cci::build_numeric_console_shader(
+        ShaderStage::Pixel,
+        0x66,
+        &numeric_wave64_fssm(&vs_code, PIXEL_CODE),
+    );
+
+    let vs_addr = blob_base;
+    let ps_addr = blob_base + 0x1000;
+    let elem_addr = blob_base + 0x2000;
+    let stream_addr = blob_base + 0x2200;
+    let pso_desc_addr = blob_base + 0x2800;
+    g.memory.write_bytes(vs_addr, &vs_container).unwrap();
+    g.memory.write_bytes(ps_addr, &ps_container).unwrap();
+    let raw_elems: Vec<u8> = [
+        input_element(R32G32B32A32_FLOAT, 0, 0),
+        input_element(R32G32B32A32_FLOAT, 0, 16),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    g.memory.write_bytes(elem_addr, &raw_elems).unwrap();
+    let stream = PipelineStreamBuilder::new()
+        .subobject(SubobjectKind::RootSignature, &root_signature_payload(root_sig))
+        .subobject(SubobjectKind::VertexShader, &shader_payload(vs_addr, vs_container.len() as u64))
+        .subobject(SubobjectKind::PixelShader, &shader_payload(ps_addr, ps_container.len() as u64))
+        .subobject(SubobjectKind::Blend, &blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]))
+        .subobject(SubobjectKind::SampleMask, &u32::MAX.to_le_bytes())
+        .subobject(SubobjectKind::Rasterizer, &rasterizer_payload(3, 1, true))
+        .subobject(SubobjectKind::SampleDesc, &sample_desc_payload(1, 0))
+        .subobject(SubobjectKind::InputLayout, &input_layout_payload(elem_addr, 2))
+        .subobject(SubobjectKind::PrimitiveTopology, &3u32.to_le_bytes())
+        .subobject(SubobjectKind::RenderTargetFormats, &render_target_formats_payload(&[28]))
+        .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
+        .build();
+    g.memory.write_bytes(stream_addr, &stream).unwrap();
+    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
+    assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
+    let pipeline = g.u64_at(out);
+
+    let barrier_addr = blob_base + 0x2880;
+    let vp_addr = blob_base + 0x2900;
+    for (i, val) in [0.0f32, 0.0, 8.0, 8.0, 0.0, 1.0].into_iter().enumerate() {
+        g.memory
+            .write_u32(vp_addr + i as u64 * 4, val.to_bits())
+            .unwrap();
+    }
+    let clear_addr = blob_base + 0x2960;
+    for (i, c) in CLEAR.into_iter().enumerate() {
+        g.memory
+            .write_u32(clear_addr + i as u64 * 4, (f32::from(c) / 255.0).to_bits())
+            .unwrap();
+    }
+    let rtv_ptr = blob_base + 0x2940;
+    let vbv_addr = blob_base + 0x2980;
+    let lists_arr = blob_base + 0x29c0;
+    let heaps_arr = blob_base + 0x2a00;
+    g.memory.write_u64(lists_arr, list).unwrap();
+    g.memory.write_u64(heaps_arr, view_heap).unwrap();
+
+    let expected = [
+        [1.0f32, 0.0, 0.0, 1.0],
+        [0.0f32, 0.0, 1.0, 1.0],
+    ];
+    for (frame_idx, color) in expected.iter().enumerate() {
+        let mut cbv = [0u8; 256];
+        for (i, f) in color.iter().enumerate() {
+            cbv[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+        }
+        g.memory.write_bytes(buf_ptr + cbv_offset, &cbv).unwrap();
+        if frame_idx > 0 {
+            assert_eq!(vcall(&mut g, 10, &[list, alloc, 0]), 0);
+        }
+        let target = targets[frame_idx % 2];
+        let rtv_cpu = rtv_base + (frame_idx as u64 % 2) * rtv_inc;
+
+        g.memory.write_bytes(barrier_addr, &[0; 32]).unwrap();
+        g.memory.write_u64(barrier_addr + 8, target).unwrap();
+        g.memory.write_u32(barrier_addr + 16, u32::MAX).unwrap();
+        g.memory.write_u32(barrier_addr + 20, 0).unwrap();
+        g.memory.write_u32(barrier_addr + 24, 4).unwrap();
+        assert_eq!(vcall(&mut g, 26, &[list, 1, barrier_addr]), 0);
+
+        assert_eq!(vcall(&mut g, 25, &[list, pipeline]), 0);
+        assert_eq!(vcall(&mut g, 30, &[list, root_sig]), 0);
+        assert_eq!(vcall(&mut g, 28, &[list, 1, heaps_arr]), 0);
+        assert_eq!(vcall(&mut g, 32, &[list, 0, view_gpu]), 0);
+        assert_eq!(vcall(&mut g, 20, &[list, 4]), 0);
+        assert_eq!(vcall(&mut g, 21, &[list, 1, vp_addr]), 0);
+        g.memory.write_u64(rtv_ptr, rtv_cpu).unwrap();
+        assert_eq!(vcall(&mut g, 46, &[list, 1, rtv_ptr, 1, 0]), 0);
+        assert_eq!(vcall(&mut g, 48, &[list, rtv_cpu, clear_addr, 0, 0]), 0);
+
+        g.memory.write_u64(vbv_addr, buf_gpu).unwrap();
+        g.memory.write_u32(vbv_addr + 8, 96).unwrap();
+        g.memory.write_u32(vbv_addr + 12, 32).unwrap();
+        assert_eq!(vcall(&mut g, 44, &[list, 0, 1, vbv_addr]), 0);
+        assert_eq!(vcall(&mut g, 12, &[list, 3, 1, 0, 0]), 0);
+
+        g.memory.write_u32(barrier_addr + 20, 4).unwrap();
+        g.memory.write_u32(barrier_addr + 24, 0).unwrap();
+        assert_eq!(vcall(&mut g, 26, &[list, 1, barrier_addr]), 0);
+        assert_eq!(vcall(&mut g, 9, &[list]), 0);
+        eprintln!(
+            "[V44-DBG] queue={queue:#x} list={list:#x} qvt={:#x} slot10={:#x}",
+            g.u64_at(queue),
+            g.u64_at(g.u64_at(queue) + 80)
+        );
+        assert_eq!(vcall(&mut g, 10, &[queue, 1, lists_arr]), 0);
+        assert_eq!(vcall(&mut g, 14, &[queue, fence, frame_idx as u64 + 1]), 0);
+        {
+            let want = frame_idx as u64 + 1;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut completed = vcall(&mut g, 8, &[fence]);
+            while completed < want && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                completed = vcall(&mut g, 8, &[fence]);
+            }
+            assert_eq!(completed, want, "Metal fence completion");
+        }
         assert_eq!(vcall(&mut g, 8, &[swapchain, 0, 0]), 0);
     }
 

@@ -903,6 +903,43 @@ pub fn build_fssm(stage: ShaderStage, user_sgprs: u32, flags: u32) -> Vec<u8> {
     out
 }
 
+/// Build a numeric `DXIL` part carrying one unpacked `FSSM` record for `stage`.
+///
+/// The numeric directory uses offsets relative to the start of the `DXIL` part
+/// (including the 24-byte part header), not the authored XDAT layout. Entry
+/// kind `0x0c` declares the record is stored unpacked.
+pub fn build_numeric_dxil_part(stage: ShaderStage, model: u8, fssm: &[u8]) -> Vec<u8> {
+    assert!(!fssm.is_empty());
+    // One directory entry: the 12-byte numeric entry table ends at part offset
+    // 48 after the 24-byte DXIL header plus the 12-byte XDAT header.
+    let offset = 48usize;
+    let len = (offset + fssm.len()).next_multiple_of(4);
+    let mut out = vec![0u8; len];
+    let version = (u32::from(stage.dxil_kind()) << 16) | u32::from(model);
+    out[0..4].copy_from_slice(&version.to_le_bytes());
+    out[4..8].copy_from_slice(&((len / 4) as u32).to_le_bytes());
+    out[8..12].copy_from_slice(&DXIL_MAGIC);
+    out[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+    out[20..24].copy_from_slice(&4u32.to_le_bytes());
+    out[24..28].copy_from_slice(&XDAT_MAGIC);
+    out[28..32].copy_from_slice(&1u32.to_le_bytes());
+    out[32..36].copy_from_slice(&(XDAT_ENTRY_BYTES as u32).to_le_bytes());
+    out[36..40].copy_from_slice(&0x0cu32.to_le_bytes());
+    out[40..44].copy_from_slice(&(offset as u32).to_le_bytes());
+    out[44..48].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    out[offset..offset + fssm.len()].copy_from_slice(fssm);
+    out
+}
+
+/// Assemble a complete console shader container around a numeric `DXIL` part.
+pub fn build_numeric_console_shader(stage: ShaderStage, model: u8, fssm: &[u8]) -> Vec<u8> {
+    ContainerBuilder::new()
+        .part(*b"SFI0", vec![0u8; 8])
+        .part(*b"ISG1", vec![0u8; 8])
+        .part(*b"DXIL", build_numeric_dxil_part(stage, model, fssm))
+        .build()
+}
+
 /// Build an authored `XR2S` native program container.
 pub fn build_xr2s(stage: ShaderStage, code: &[u8]) -> Vec<u8> {
     assert!(code.len().is_multiple_of(4));
@@ -1037,6 +1074,10 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
                 Ok(records) => for r in records { lines.push(format!("native census slot={} code_offset={} code_size={} wave32={} roots={} resources={}",r.slot,r.code_offset,r.code_size,r.wave32,r.root_count,r.resource_count)); },
                 Err(error) => lines.push(format!("native census rejected: {error}")),
             }
+            // PHOENIX_V42_SLOT86_RESOURCE: a validated numeric directory has a
+            // different coordinate system from the authored directory.
+            // Do not print a second, misleading interpretation of its fields.
+            return lines;
         }
         Err(error) => lines.push(format!("numeric XDAT rejected: {error}")),
     }
@@ -2153,7 +2194,10 @@ impl NativeRecordCensus {
                 1 if r.words==2 && r.table_offset_dwords==0 && u.kind!=1 => {
                     direct.insert((u.root_slot,u.register));
                 }
-                3 if r.words==1 => {
+                // A caller-authored two-dword table address is supported only
+                // with the live pointer/extent checks in the resolver below.
+                // The existing one-dword token contract is unchanged.
+                3 if matches!(r.words,1|2) => {
                     let end=u.table_offset_dwords.checked_add(u32::from(u.descriptor_words)).ok_or("V37.3 descriptor overflow")?;
                     if end>4*1024*1024 {return Err("V37.3 descriptor range exceeds 16 MiB");}
                     let previous=ranges.entry(u.root_slot).or_default();
@@ -2183,6 +2227,21 @@ impl NativeRecordCensus {
             let mut found=tables.iter().filter(|t|t.root_slot==slot);
             let t=found.next().ok_or("V37.3 required table missing")?;
             if found.next().is_some() || t.dwords<words {return Err("V37.3 ambiguous/short table");}
+            // PHOENIX_V42_SLOT86_RESOURCE: do not treat a two-word address as
+            // an opaque one-word token. Require the actual caller-bound table
+            // pointer for every associated root record; V15 checks mapped backing.
+            for r in self.roots.iter().filter(|r|r.kind==3 && r.root_slot==slot && r.words==2) {
+                let mut values=roots.iter().filter(|v|v.root_slot==r.root_slot &&
+                    v.register==r.register && v.table_offset_dwords==r.table_offset_dwords);
+                let v=values.next().ok_or("V42 missing two-word table address")?;
+                if values.next().is_some() || v.words.len()!=2 {
+                    return Err("V42 ambiguous or invalid two-word table address");
+                }
+                let address=u64::from(v.words[0]) | (u64::from(v.words[1])<<32);
+                if address==0 || address!=t.gpu_base || address%4!=0 {
+                    return Err("V42 table address differs from live bound table");
+                }
+            }
         }
         for &(slot,reg) in &p.direct {
             if direct.iter().filter(|d|d.root_slot==slot&&d.register==reg).count()!=1{return Err("V37.3 required direct resource missing/ambiguous");}
@@ -2398,4 +2457,63 @@ fn phoenix_v38_fragment_snapshot_refresh_and_reject() {
     r.wave32 = false;
     let mut writable = spans.clone(); writable[0].writable = true;
     assert!(r.phoenix_v38_fragment_snapshot(&roots, &[], &[], &writable, &[], &m, Abi::position(64,0), vec![0], vec![(0,0)]).is_err());
+}
+
+// PHOENIX_V42_SLOT86_RESOURCE: metadata only. No shader bytes or memory dumps.
+impl NativeRecordCensus {
+    pub fn phoenix_v42_resource_diagnostics(&self) -> Vec<String> {
+        let mut out=vec![format!("stage={} wave32={} roots={} used={}",self.slot,self.wave32,self.roots.len(),self.used.len())];
+        for r in self.roots.iter().take(32) {
+            out.push(format!("root kind={} slot={} reg={} offset_dw={} words={} sgpr={}",
+                r.kind,r.root_slot,r.register,r.table_offset_dwords,r.words,r.user_data));
+        }
+        for u in self.used.iter().take(32) {
+            let matching: Vec<_>=self.roots.iter().filter(|r|r.kind==u32::from(u.root_kind) &&
+                r.root_slot==u.root_slot && r.register==u.register &&
+                r.table_offset_dwords==u.table_offset_dwords && r.user_data==u.user_data).collect();
+            let reason=if matching.len()!=1 {"missing-or-ambiguous-root"}
+                else if !matches!(u.descriptor_words,4|8) || !matches!(u.kind,0..=3) {"unsupported-kind-or-width"}
+                else {let r=matching[0]; match u.root_kind {
+                    1 if r.words==2 && r.table_offset_dwords==0 && u.kind!=1 => "direct-candidate",
+                    3 if matches!(r.words,1|2) => "table-candidate",
+                    4 if r.words==0 && u.kind==1 && u.descriptor_words==4 => "static-sampler-candidate",
+                    _=>"unsupported-root-form",
+                }};
+            out.push(format!("used kind={} root_kind={} slot={} reg={} offset_dw={} width={} sgpr={} stride={} match_count={} classification={}",
+                u.kind,u.root_kind,u.root_slot,u.register,u.table_offset_dwords,u.descriptor_words,u.user_data,u.stride,matching.len(),reason));
+        }
+        if self.roots.len()>32 || self.used.len()>32 {out.push("metadata trace truncated at 32 records per category".into());}
+        out
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v42_two_word_table_address_contract() {
+    let mut memory=crate::memory::GuestMemory::new();
+    memory.wave48_configure_gpu_va(4).unwrap();
+    let base=memory.wave49_commit_gpu_va(0x200000).unwrap();
+    let words=[11u32,22,33,44];
+    let bytes:Vec<u8>=words.iter().flat_map(|w|w.to_le_bytes()).collect();
+    memory.write_bytes(base,&bytes).unwrap();
+    let mut record=NativeRecordCensus{slot:"PS",code_offset:0,code_size:4,wave32:false,
+        root_count:1,resource_count:1,vgprs:8,
+        roots:vec![NativeRootBinding{kind:3,table_offset_dwords:0,words:2,register:7,user_data:4,root_slot:0}],
+        used:vec![NativeUsedBinding{kind:0,root_kind:3,table_offset_dwords:0,register:7,stride:0,descriptor_words:4,user_data:4,root_slot:0}]};
+    let value=V14RootValue{root_slot:0,table_offset_dwords:0,register:7,words:vec![base as u32,(base>>32)as u32]};
+    let table=V14Table{root_slot:0,gpu_base:base,dwords:4};
+    assert_eq!(record.phoenix_v373_resource_plan().unwrap().tables,vec![(0,4)]);
+    let resolved=record.phoenix_v373_resolve_resources(&[value.clone()],&[table.clone()],&[],&[],&memory).unwrap();
+    assert_eq!(resolved.sgprs[4],Some(base as u32));
+    assert_eq!(resolved.sgprs[5],Some((base>>32)as u32));
+    assert_eq!(resolved.tables[0].words.as_slice(),&words);
+    let mut wrong=value.clone(); wrong.words[0]^=4;
+    assert!(record.phoenix_v373_resolve_resources(&[wrong],&[table.clone()],&[],&[],&memory).is_err());
+    assert!(record.phoenix_v373_resolve_resources(&[],&[table.clone()],&[],&[],&memory).is_err());
+    assert!(record.phoenix_v373_resolve_resources(&[value.clone(),value.clone()],&[table.clone()],&[],&[],&memory).is_err());
+    assert!(record.phoenix_v373_resolve_resources(&[value],&[V14Table{dwords:3,..table}],&[],&[],&memory).is_err());
+    assert!(record.phoenix_v42_resource_diagnostics().iter().any(|s|s.contains("classification=table-candidate")));
+    record.roots[0].words=3;
+    assert!(record.phoenix_v373_resource_plan().is_err());
+    assert!(record.phoenix_v42_resource_diagnostics().iter().any(|s|s.contains("classification=unsupported-root-form")));
 }

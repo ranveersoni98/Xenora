@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// PHOENIX_V44_EXPLICIT_NATIVE. This file is included in graphics.rs.
+// Typed, independently declared resource identities; no private descriptor
+// interpretation, arbitrary pointer chasing, or success-handle fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoenixV44Source {
+    Constants { parameter: usize, register: u32, space: u32, first: u32 },
+    Direct { parameter: usize, register: u32, space: u32, kind: u32 },
+    /// A CBV reached through a descriptor table. `offset` is the descriptor
+    /// slot inside the bound table, resolved from the numeric record and then
+    /// checked against the root signature's CBV range.
+    TableCbv { parameter: usize, register: u32, space: u32, offset: u32 },
+    /// An SRV reached through a descriptor table. `offset` is the descriptor
+    /// slot inside the bound table; `kind` is the D3D12 range type the numeric
+    /// record declared and `dimension` the translated texture kind.
+    TableSrv { parameter: usize, register: u32, space: u32, offset: u32, kind: u32, dimension: u32 },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhoenixV44Binding {
+    pub metal: u8,
+    pub bytes: u32,
+    pub visibility: u32,
+    pub source: PhoenixV44Source,
+}
+/// A sampled 2D texture and sampler reached through a descriptor table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhoenixV44Texture {
+    /// Metal texture slot inside the owning stage.
+    pub texture: u8,
+    /// Metal sampler slot inside the owning stage.
+    pub sampler: u8,
+    pub visibility: u32,
+    pub source: PhoenixV44Source,
+}
+#[derive(Clone, Debug)]
+struct PhoenixV44Plan {
+    root: GraphicsHandle,
+    bindings: Vec<PhoenixV44Binding>,
+    textures: Vec<PhoenixV44Texture>,
+    color: u32,
+    depth: u32,
+    depth_state: [u32;2],
+    stencil: [u32;7],
+}
+pub struct PhoenixV44Draw<'a> {
+    pub prepared: &'a Arc<dyn std::any::Any + Send + Sync>,
+    pub vertex_buffers: &'a [AbiBufferStream],
+    pub constant_buffers: &'a [AbiBufferStream],
+    /// Resolved texture bytes in the translated stage namespace.
+    pub textures: &'a [PhoenixV44ResolvedTexture<'a>],
+    /// Resolved sampler state in the translated stage namespace.
+    pub samplers: &'a [PhoenixV44ResolvedSampler<'a>],
+    pub vertex_count: u32,
+    pub viewport: (usize,usize),
+    pub initial: Option<&'a [u8]>,
+    pub clear: [u8;4],
+    pub depth: Option<&'a PhoenixV16MsaaToken>,
+    pub depth_state: [u32;2],
+    pub stencil: [u32;7],
+    pub stencil_reference: u32,
+}
+/// A texture resolved at draw time: format, extent, bytes and stage slot.
+pub struct PhoenixV44ResolvedTexture<'a> {
+    pub visibility: u32,
+    pub slot: u8,
+    pub format: TextureFormat,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: &'a [u8],
+}
+/// A sampler resolved at draw time.
+pub struct PhoenixV44ResolvedSampler<'a> {
+    pub visibility: u32,
+    pub slot: u8,
+    pub desc: &'a SamplerDesc,
+}
+type PhoenixV44Compiler=Arc<dyn Fn(&[u8],&[u8],&GraphicsAbi,&GraphicsAbi,u32,u32,[u8;8])->Result<CompiledRdna2Pipeline,GraphicsError>+Send+Sync>;
+type PhoenixV44Renderer=Arc<dyn Fn(&PhoenixV44Draw<'_>)->Result<Vec<u8>,GraphicsError>+Send+Sync>;
+
+/// One D3D12 descriptor occupies eight dwords. The numeric record states table
+/// positions in descriptor dwords, so this is the only conversion used when a
+/// root-signature table range agrees with that position.
+const PHOENIX_V44_DESCRIPTOR_DWORDS: u32 = 8;
+
+fn phoenix_v44_parameter(b:&PhoenixV44Binding)->usize {
+    match b.source { PhoenixV44Source::Constants{parameter,..}|PhoenixV44Source::Direct{parameter,..}|PhoenixV44Source::TableCbv{parameter,..}|PhoenixV44Source::TableSrv{parameter,..}=>parameter }
+}
+
+fn phoenix_v44_unsupported(detail:&str)->GraphicsError{
+    GraphicsError::BackendError(format!("V44 native resource contract unresolved: {detail}"))
+}
+
+// A table offset is in *public descriptor slots*, not native metadata dwords.
+// Find the exact CBV register and register space; APPEND is handled by RTS0.
+// Only the authored explicit path uses register lookup; numeric records state
+// the descriptor slot, which is disambiguated by `phoenix_v44_cbv_slot`.
+#[cfg(test)]
+fn phoenix_v44_cbv_offset(ranges:&[Rts0Range],register:u32,space:u32)->Result<u32,GraphicsError>{
+    let offsets=RootSignature::table_offsets(ranges)?;
+    let mut found=None;
+    for (r,base) in ranges.iter().zip(offsets){
+        if r.kind!=2 || r.space!=space || r.flags!=0 {continue;}
+        let Some(delta)=register.checked_sub(r.register) else{continue;};
+        if delta>=r.count{continue;}
+        let offset=base.checked_add(delta).ok_or(GraphicsError::InvalidDescriptor)?;
+        if found.replace(offset).is_some(){return Err(GraphicsError::InvalidDescriptor);}
+    }
+    found.ok_or(GraphicsError::InvalidDescriptor)
+}
+
+// Validate a descriptor slot against the CBV ranges and recover the register
+// space the range declares. Both the slot and the numeric register must agree;
+// a register alone is not enough because a table can expose the same register
+// in more than one range.
+fn phoenix_v44_cbv_slot(ranges:&[Rts0Range],offset:u32,register:u32)->Result<u32,GraphicsError>{
+    let offsets=RootSignature::table_offsets(ranges)?;
+    let mut found=None;
+    for (r,base) in ranges.iter().zip(offsets){
+        if r.kind!=2 || r.flags!=0 {continue;}
+        let end=base.checked_add(r.count).ok_or(GraphicsError::InvalidDescriptor)?;
+        if offset<base || offset>=end {continue;}
+        if r.register.checked_add(offset-base)!=Some(register){continue;}
+        if found.replace(r.space).is_some(){return Err(GraphicsError::InvalidDescriptor);}
+    }
+    found.ok_or(GraphicsError::InvalidDescriptor)
+}
+
+fn phoenix_v44_check_binding(layout:&RootSignature,b:&PhoenixV44Binding)->Result<Option<u32>,GraphicsError>{
+    if b.metal==0||b.metal>=30||b.bytes==0||b.bytes%4!=0||b.bytes>65536||!matches!(b.visibility,1|5){return Err(GraphicsError::InvalidDescriptor);}
+    let p=layout.model.parameters.get(phoenix_v44_parameter(b)).ok_or(GraphicsError::InvalidDescriptor)?;
+    if p.visibility!=0&&u32::from(p.visibility)!=b.visibility{return Err(GraphicsError::InvalidDescriptor);}
+    match (&p.binding,&b.source){
+        (Binding::Constants{register,space,count},PhoenixV44Source::Constants{register:r,space:s,first,..}) if register==r&&space==s&&first.checked_add(b.bytes/4).is_some_and(|end|end<=*count)=>Ok(None),
+        (Binding::Descriptor{kind,register,space,flags:0},PhoenixV44Source::Direct{kind:k,register:r,space:s,..}) if kind==k&&register==r&&space==s&&matches!(*kind,2|3)=>Ok(None),
+        (Binding::Table(ranges),PhoenixV44Source::TableCbv{register,space,offset,..})=>{
+            if phoenix_v44_cbv_slot(ranges,*offset,*register)?!=*space{return Err(GraphicsError::InvalidDescriptor);}
+            Ok(Some(*offset))
+        }
+        _=>Err(GraphicsError::InvalidDescriptor),
+    }
+}
+
+impl GraphicsContext {
+    pub fn set_phoenix_v44_backend<C,R>(&mut self,compiler:C,renderer:R)
+    where C:Fn(&[u8],&[u8],&GraphicsAbi,&GraphicsAbi,u32,u32,[u8;8])->Result<CompiledRdna2Pipeline,GraphicsError>+Send+Sync+'static,
+          R:Fn(&PhoenixV44Draw<'_>)->Result<Vec<u8>,GraphicsError>+Send+Sync+'static {
+        self.phoenix_v44_compiler=Some(Arc::new(compiler));
+        self.phoenix_v44_renderer=Some(Arc::new(renderer));
+    }
+
+    // Derive only the established direct-pointer, literal-root and
+    // descriptor-table-CBV contracts. Any other numeric root/used form is
+    // rejected with the exact evidence, never guessed.
+    fn phoenix_v44_stage(code:&[u8],record:&crate::cci::NativeRecordCensus,layout:&RootSignature,
+        base:&GraphicsAbi,next:&mut u8,bindings:&mut Vec<PhoenixV44Binding>)->Result<GraphicsAbi,GraphicsError>{
+        let visibility=match record.slot{"VS"=>1,"PS"=>5,_=>return Err(GraphicsError::InvalidDescriptor)};
+        if record.roots.len()!=record.root_count as usize||record.used.len()!=record.resource_count as usize||record.roots.len()>64||record.used.len()>64{return Err(GraphicsError::InvalidDescriptor);}
+        // A descriptor-table stage legitimately performs `s_buffer_load` reads.
+        // A stage that names no table root must still present raw pointer loads.
+        let allow_descriptors=record.roots.iter().any(|r|r.kind==3);
+        let code=xenora_shader::phoenix_v33b_graphics_code(code,record.wave32).map_err(GraphicsError::Unsupported)?;
+        let mut extents=xenora_shader::phoenix_v45_stage_extents(code,allow_descriptors).map_err(GraphicsError::Unsupported)?;
+        let descriptor_loads=xenora_shader::phoenix_v45_descriptor_loads(code).map_err(GraphicsError::Unsupported)?;
+        let mut abi=base.clone();
+        if visibility==5{abi.vertex_buffers.clear();abi.vertex_attributes.clear();}
+        // Pass 1: literal-root constants and direct descriptor roots.
+        for r in &record.roots{
+            let parameter=usize::from(r.root_slot);
+            let p=layout.model.parameters.get(parameter).ok_or(GraphicsError::InvalidDescriptor)?;
+            let (bytes,source)=match (&p.binding,r.kind){
+                (Binding::Constants{register,space,count},0) if *register==r.register&&r.words>0&&r.words<=32&&r.table_offset_dwords.checked_add(r.words).is_some_and(|end|end<=*count)=>{
+                    if u32::from(r.user_data)+r.words>106{return Err(GraphicsError::InvalidDescriptor);}
+                    (r.words*4,PhoenixV44Source::Constants{parameter,register:*register,space:*space,first:r.table_offset_dwords})
+                }
+                (Binding::Descriptor{kind,register,space,flags:0},1) if matches!(*kind,2|3)&&*register==r.register&&r.words==2&&r.table_offset_dwords==0=>{
+                    let Some(bytes)=extents.remove(&r.user_data) else{
+                        if record.used.iter().any(|u|u.root_slot==r.root_slot&&u.register==r.register){return Err(GraphicsError::Unsupported("V44 direct resource without static extent"));}
+                        continue;
+                    };
+                    (bytes,PhoenixV44Source::Direct{parameter,register:*register,space:*space,kind:*kind})
+                }
+                // Table CBVs are derived once per used record, below.
+                (Binding::Table(_),3)=>continue,
+                // Sampler heaps carry no CBV; reject only when referenced.
+                (_,6)=>continue,
+                _=>return Err(phoenix_v44_unsupported(&format!("root kind={} root_slot={} register={} words={} binding={:?}",r.kind,r.root_slot,r.register,r.words,p.binding))),
+            };
+            Self::phoenix_v44_push_binding(layout,&mut abi,bindings,next,visibility,bytes,r.user_data,r.words,source)?;
+        }
+        // Pass 2: descriptor-table CBVs. Each used CBV names a table register;
+        // the numeric `table_offset_dwords` and the root-signature range must
+        // agree on the same descriptor slot.
+        for u in &record.used{
+            match (u.root_kind,u.kind){
+                (1,_)=>continue,
+                (3,2)=>{
+                    let parameter=usize::from(u.root_slot);
+                    let p=layout.model.parameters.get(parameter).ok_or(GraphicsError::InvalidDescriptor)?;
+                    let Binding::Table(ranges)=&p.binding else{return Err(GraphicsError::InvalidDescriptor);};
+                    // The used record must name exactly one matching table root.
+                    if record.roots.iter().filter(|r|r.kind==3&&r.root_slot==u.root_slot&&r.register==u.register&&r.table_offset_dwords==u.table_offset_dwords).count()!=1{return Err(GraphicsError::InvalidDescriptor);}
+                    let offset=u.table_offset_dwords/PHOENIX_V44_DESCRIPTOR_DWORDS;
+                    if u.table_offset_dwords%PHOENIX_V44_DESCRIPTOR_DWORDS!=0{return Err(GraphicsError::InvalidDescriptor);}
+                    // The shader must actually perform the scalar-buffer load
+                    // that this record claims; otherwise the binding is inert.
+                    let Some(addressed)=descriptor_loads.get(&u.user_data) else{return Err(phoenix_v44_unsupported(&format!("table CBV used without a matching s_buffer_load sgpr={} register={}",u.user_data,u.register)));};
+                    if u.descriptor_words==0||u32::from(u.descriptor_words)*4<*addressed{return Err(phoenix_v44_unsupported(&format!("table CBV descriptor is smaller than the shader read sgpr={} addressed={} descriptor_words={}",u.user_data,addressed,u.descriptor_words)));}
+                    let space=phoenix_v44_cbv_slot(ranges,offset,u.register)?;
+                    if u.descriptor_words==0{return Err(GraphicsError::InvalidDescriptor);}
+                    let bytes=u32::from(u.descriptor_words)*4;
+                    let source=PhoenixV44Source::TableCbv{parameter,register:u.register,space,offset};
+                    Self::phoenix_v44_push_binding(layout,&mut abi,bindings,next,visibility,bytes,u.user_data,u32::from(u.descriptor_words),source)?;
+                }
+                (3,k)=>return Err(phoenix_v44_unsupported(&format!("descriptor-table used kind={k} (Srv/Sampler/Uav) root_slot={} register={}",u.root_slot,u.register))),
+                (6,k)=>return Err(phoenix_v44_unsupported(&format!("sampler-heap used kind={k} root_slot={} register={}",u.root_slot,u.register))),
+                (rk,k)=>return Err(phoenix_v44_unsupported(&format!("used kind={k} root_kind={rk} root_slot={} register={}",u.root_slot,u.register))),
+            }
+        }
+        if !extents.is_empty(){return Err(GraphicsError::Unsupported("V44 unbound scalar pointer"));}
+        xenora_shader::validate_graphics_abi(&abi).map_err(|e|GraphicsError::BackendError(format!("V44 stage ABI: {e}")))?;
+        Ok(abi)
+    }
+
+    fn phoenix_v44_push_binding(layout:&RootSignature,abi:&mut GraphicsAbi,bindings:&mut Vec<PhoenixV44Binding>,next:&mut u8,visibility:u32,bytes:u32,user_data:u8,words:u32,source:PhoenixV44Source)->Result<(),GraphicsError>{
+        if *next>=30{return Err(GraphicsError::InvalidDescriptor);}
+        let metal=*next;*next+=1;
+        let b=PhoenixV44Binding{metal,bytes,visibility,source};
+        phoenix_v44_check_binding(layout,&b)?;
+        if abi.constant_buffers.iter().any(|c|c.slot==metal){return Err(GraphicsError::InvalidDescriptor);}
+        abi.constant_buffers.push(xenora_shader::ConstantBuffer{slot:metal,size:bytes});
+        if matches!(source,PhoenixV44Source::Constants{..}){
+            if bytes/4!=words||u32::from(user_data).checked_add(words).is_none_or(|end|end>106){return Err(GraphicsError::InvalidDescriptor);}
+            for word in 0..words{abi.scalar_constants.push(xenora_shader::ScalarConstant{sgpr:user_data+word as u8,slot:metal,word});}
+        }else{
+            abi.scalar_buffers.push(xenora_shader::ScalarBuffer{sgpr:user_data,slot:metal});
+        }
+        bindings.push(b);
+        Ok(())
+    }
+
+    fn phoenix_v44_create_numeric(&mut self,device:GraphicsHandle,vertex:&[u8],pixel:&[u8],vs:&crate::cci::NativeRecordCensus,ps:&crate::cci::NativeRecordCensus,root:GraphicsHandle,spec:&crate::graphics_pipeline::PipelineSpec,depth_state:[u32;2],stencil:[u32;7])->Result<GraphicsHandle,GraphicsError>{
+        if vs.slot!="VS"||ps.slot!="PS"||!spec.abi.scalar_constants.is_empty()||!spec.abi.scalar_buffers.is_empty()||!spec.abi.constant_buffers.is_empty()||!spec.abi.texture_bindings.is_empty(){return Err(GraphicsError::InvalidDescriptor);}
+        let layout=self.root_signatures.get(&root).ok_or(GraphicsError::InvalidDescriptor)?;
+        let mut next=1;let mut bindings=Vec::new();
+        let v=Self::phoenix_v44_stage(vertex,vs,layout,&spec.abi,&mut next,&mut bindings)?;
+        let p=Self::phoenix_v44_stage(pixel,ps,layout,&spec.abi,&mut next,&mut bindings)?;
+        let vertex=xenora_shader::phoenix_v33b_graphics_code(vertex,vs.wave32).map_err(GraphicsError::Unsupported)?;
+        let pixel=xenora_shader::phoenix_v33b_graphics_code(pixel,ps.wave32).map_err(GraphicsError::Unsupported)?;
+        self.phoenix_v44_create_explicit(device,vertex,pixel,root,spec,&v,&p,bindings,depth_state,stencil)
+    }
+
+    /// Public typed ABI for authored fixtures. Table CBVs are explicitly
+    /// named here, not inferred from an opaque numeric XDAT resource record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn phoenix_v44_create_explicit(&mut self,device:GraphicsHandle,vertex:&[u8],pixel:&[u8],root:GraphicsHandle,spec:&crate::graphics_pipeline::PipelineSpec,v:&GraphicsAbi,p:&GraphicsAbi,bindings:Vec<PhoenixV44Binding>,depth_state:[u32;2],stencil:[u32;7])->Result<GraphicsHandle,GraphicsError>{
+        let layout=self.root_signatures.get(&root).ok_or(GraphicsError::InvalidDescriptor)?;
+        if layout.device!=device||!self.devices.contains_key(&device)||!layout.model.static_samplers.is_empty()||
+            spec.render_targets.count!=1||!matches!(spec.render_targets.active()[0],28|87)||!matches!(spec.depth_format,0|20)||
+            spec.sample.count!=1||spec.sample_mask!=u32::MAX||spec.topology!=crate::pipeline_stream::PrimitiveTopology::Triangle||
+            spec.rasterizer.fill_mode!=3||spec.rasterizer.cull_mode!=1||spec.rasterizer.depth_bias!=0||spec.rasterizer.depth_bias_clamp!=0.0||spec.rasterizer.slope_scaled_depth_bias!=0.0||
+            spec.rasterizer.forced_sample_count!=0||spec.rasterizer.conservative_raster!=0||!spec.rasterizer.depth_clip_enable||spec.rasterizer.multisample_enable||spec.rasterizer.antialiased_line_enable||
+            !matches!(depth_state[0],1..=8)||depth_state[1]>1||stencil[0]>1||(spec.depth_format==0&&(depth_state!=[8,0]||stencil[0]!=0))||
+            v.vertex_buffers.len()!=1||v.vertex_buffers[0].slot!=0||v.vertex_buffers[0].step_rate!=xenora_shader::InputRate::PerVertex||v.vertex_attributes.is_empty()||
+            v.vertex_buffers!=spec.abi.vertex_buffers||v.vertex_attributes!=spec.abi.vertex_attributes||!p.vertex_buffers.is_empty()||!p.vertex_attributes.is_empty()||
+            !v.texture_bindings.is_empty()||!p.texture_bindings.is_empty(){return Err(GraphicsError::Unsupported("V44 explicit fixed-function/IA/resource subset"));}
+        for abi in [v,p]{xenora_shader::validate_graphics_abi(abi).map_err(|e|GraphicsError::BackendError(format!("V44 graphics ABI: {e}")))?;}
+        let mut draw=GraphicsAbi{vertex_buffers:v.vertex_buffers.clone(),vertex_attributes:v.vertex_attributes.clone(),..GraphicsAbi::default()};
+        for (abi,vis) in [(v,1u32),(p,5u32)]{
+            for cb in &abi.constant_buffers{
+                if bindings.iter().filter(|b|b.metal==cb.slot&&b.bytes==cb.size&&b.visibility==vis).count()!=1||draw.constant_buffers.iter().any(|b|b.slot==cb.slot){return Err(GraphicsError::InvalidDescriptor);}
+                draw.constant_buffers.push(*cb);
+            }
+        }
+        if draw.constant_buffers.len()!=bindings.len(){return Err(GraphicsError::InvalidDescriptor);}
+        for b in &bindings{phoenix_v44_check_binding(layout,b)?;}
+        let blend=crate::graphics_pipeline::phoenix_v371_blend(&spec.blend).ok_or(GraphicsError::InvalidDescriptor)?;
+        let color=spec.render_targets.active()[0];
+        let compiler=self.phoenix_v44_compiler.as_ref().ok_or(GraphicsError::NativeMetalRequired)?;
+        if self.phoenix_v44_renderer.is_none(){return Err(GraphicsError::NativeMetalRequired);}
+        let compiled=compiler(vertex,pixel,v,p,color,spec.depth_format,blend)?;
+        if compiled.prepared.is_none()||compiled.uses_textures{return Err(GraphicsError::NativeMetalRequired);}
+        let plan=PhoenixV44Plan{root,bindings,textures:Vec::new(),color,depth:spec.depth_format,depth_state,stencil};
+        let handle=self.allocate_handle();
+        self.rdna2_pipelines.insert(handle,Rdna2PipelineEntry{device,compiled:Some(compiled),abi:Some(draw),phoenix_v27_roots:None,phoenix_v36_graphics:None,phoenix_v44:Some(plan)});
+        eprintln!("[PHOENIX-V44-PSO] prepared native explicit pipeline handle={} color={color}",handle.to_u64());
+        Ok(handle)
+    }
+
+    fn phoenix_v44_buffer(&self,memory:&GuestMemory,device:GraphicsHandle,handle:GraphicsHandle,offset:usize,bytes:u32,required:u32)->Result<Vec<u8>,GraphicsError>{
+        let r=self.resources.get(&handle).ok_or(GraphicsError::InvalidResourceHandle)?;
+        if r.device!=device||r.desc.dimension!=ResourceDimension::Buffer||(r.state.0!=0&&(r.state.0&!READ_STATES!=0||r.state.0&required==0)){return Err(GraphicsError::ResourceLifetimeViolation);}
+        let mut out=vec![0;bytes as usize];Self::read_resource(r,memory,offset,&mut out)?;Ok(out)
+    }
+    fn phoenix_v44_constants(&self,st:&PhoenixV36ExecState,plan:&PhoenixV44Plan,device:GraphicsHandle,memory:&GuestMemory)->Result<Vec<AbiBufferStream>,GraphicsError>{
+        let (root,layout)=st.bindings.root_signature.as_ref().ok_or(GraphicsError::InvalidDescriptor)?;
+        if *root!=plan.root||layout.device!=device{return Err(GraphicsError::InvalidDescriptor);}
+        let mut streams=Vec::new();
+        for b in &plan.bindings{
+            let table_offset=phoenix_v44_check_binding(layout,b)?;
+            let bytes=match b.source{
+                PhoenixV44Source::Constants{parameter,first,..}=>{
+                    let words=st.bindings.root_constants.get(&parameter).ok_or(GraphicsError::InvalidDescriptor)?;
+                    let written=st.bindings.phoenix_v44_written.get(&parameter).ok_or(GraphicsError::InvalidDescriptor)?;
+                    let end=first.checked_add(b.bytes/4).ok_or(GraphicsError::InvalidDescriptor)?;
+                    if !(first..end).all(|i|written.contains(&i)){return Err(GraphicsError::InvalidDescriptor);}
+                    words.get(first as usize..end as usize).ok_or(GraphicsError::InvalidDescriptor)?.iter().flat_map(|w|w.to_le_bytes()).collect()
+                }
+                PhoenixV44Source::Direct{parameter,kind,..}=>{
+                    let (addr,align,required)=if kind==2{(st.bindings.root_cbvs.get(&parameter),256,ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0)}else{(st.bindings.root_srvs.get(&parameter),4,if b.visibility==1{ResourceStates::NON_PIXEL_SHADER_RESOURCE.0}else{ResourceStates::PIXEL_SHADER_RESOURCE.0})};
+                    let addr=*addr.ok_or(GraphicsError::InvalidDescriptor)?;
+                    if addr==0||addr%align!=0{return Err(GraphicsError::InvalidGpuAddress);}
+                    let (handle,off)=self.translate_gpu_address(device,addr,u64::from(b.bytes))?;
+                    self.phoenix_v44_buffer(memory,device,handle,off,b.bytes,required)?
+                }
+                PhoenixV44Source::TableCbv{parameter,..}=>{
+                    let heap_id=st.bindings.srv_heap.ok_or(GraphicsError::InvalidDescriptor)?;
+                    if self.descriptor_heaps.get(&heap_id).is_none_or(|h|h.device!=device){return Err(GraphicsError::InvalidDescriptor);}
+                    let d=self.resolve_table(&st.bindings,RequiredTableBinding{parameter,descriptor_offset:table_offset.ok_or(GraphicsError::InvalidDescriptor)?},Some(heap_id))?;
+                    let Descriptor::Cbv{resource,offset,size}=d else{return Err(GraphicsError::InvalidDescriptor);};
+                    if size<b.bytes{return Err(GraphicsError::InvalidDescriptor);}
+                    self.phoenix_v44_buffer(memory,device,resource,usize::try_from(offset).map_err(|_|GraphicsError::InvalidDescriptor)?,b.bytes,ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0)?
+                }
+                PhoenixV44Source::TableSrv{..}=>return Err(GraphicsError::InvalidDescriptor),
+            };
+            streams.push(AbiBufferStream{slot:b.metal,bytes});
+        }
+        Ok(streams)
+    }
+
+    fn phoenix_v44_draw_explicit(&mut self,st:&mut PhoenixV36ExecState,entry:&Rdna2PipelineEntry,memory:&GuestMemory,device:GraphicsHandle,count:u32,first:u32,indexed:Option<(u32,i32)>)->Result<(),GraphicsError>{
+        let plan=entry.phoenix_v44.as_ref().ok_or(GraphicsError::InvalidDescriptor)?;
+        let abi=entry.abi.as_ref().ok_or(GraphicsError::InvalidDescriptor)?;
+        if entry.device!=device||count==0||count%3!=0||count>65535{return Err(GraphicsError::InvalidDescriptor);}
+        let vb=abi.vertex_buffers.first().ok_or(GraphicsError::InvalidDescriptor)?;
+        let stride=vb.stride as usize;
+        if stride==0||st.vertex_stride<stride{return Err(GraphicsError::InvalidDescriptor);}
+        let vh=st.vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+        let vr=self.resources.get(&vh).ok_or(GraphicsError::InvalidResourceHandle)?;
+        if vr.device!=device||vr.desc.dimension!=ResourceDimension::Buffer||st.target_handle==Some(vh)||(vr.state.0!=0&&(vr.state.0&!READ_STATES!=0||vr.state.0&ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0==0)){return Err(GraphicsError::ResourceLifetimeViolation);}
+        let mut ids=Vec::with_capacity(count as usize);
+        if let Some((start,base))=indexed{
+            let (ih,offset,format)=st.index_buffer.ok_or(GraphicsError::InvalidResourceHandle)?;
+            let ir=self.resources.get(&ih).ok_or(GraphicsError::InvalidResourceHandle)?;
+            if ir.device!=device||ir.desc.dimension!=ResourceDimension::Buffer||st.target_handle==Some(ih)||(ir.state.0!=0&&(ir.state.0&!READ_STATES!=0||ir.state.0&ResourceStates::INDEX_BUFFER.0==0)){return Err(GraphicsError::ResourceLifetimeViolation);}
+            for t in 0..count/3{ids.extend(Self::resolve_triangle_indices(memory,(ir,offset,format),(start.checked_add(t*3).ok_or(GraphicsError::IndexOutOfRange)?,base))?);}
+        }else{let end=first.checked_add(count).ok_or(GraphicsError::IndexOutOfRange)?;ids.extend((first..end).map(|i|i as usize));}
+        let n=(count as usize).checked_mul(stride).filter(|n|*n<=64*1024*1024).ok_or(GraphicsError::InvalidDescriptor)?;
+        let mut vertices=vec![0;n];
+        for (id,dest) in ids.into_iter().zip(vertices.chunks_exact_mut(stride)){
+            let off=id.checked_mul(st.vertex_stride).and_then(|n|n.checked_add(st.vertex_offset)).ok_or(GraphicsError::IndexOutOfRange)?;
+            Self::read_resource(vr,memory,off,dest)?;
+        }
+        let vertices=[AbiBufferStream{slot:0,bytes:vertices}];
+        let constants=self.phoenix_v44_constants(st,plan,device,memory)?;
+        let (w,h)=st.viewport;
+        let total=w.checked_mul(h).and_then(|n|n.checked_mul(4)).filter(|n|*n>0&&*n<=128*1024*1024).ok_or(GraphicsError::InvalidViewport)?;
+        if st.scissor.is_some_and(|r|r!=(0,0,w as i32,h as i32)){return Err(GraphicsError::Unsupported("V44 non-full scissor"));}
+        let depth=self.phoenix_v368_depth_for_draw(st.depth_target,device,plan.depth,[plan.depth_state[0],u32::from(plan.depth_state[1]!=0||(plan.stencil[0]!=0&&plan.stencil[2]!=0&&plan.stencil[3..6].iter().any(|&op|op!=1)))],st.viewport,memory)?;
+        let target=st.target_handle.ok_or(GraphicsError::InvalidResourceHandle)?;
+        let prepared=entry.compiled.as_ref().and_then(|c|c.prepared.as_ref()).ok_or(GraphicsError::NativeMetalRequired)?;
+        let renderer=self.phoenix_v44_renderer.clone().ok_or(GraphicsError::NativeMetalRequired)?;
+        let render=|initial:Option<&[u8]>|renderer(&PhoenixV44Draw{prepared,vertex_buffers:&vertices,constant_buffers:&constants,textures:&[],samplers:&[],vertex_count:count,viewport:st.viewport,initial,clear:st.clear_color,depth:depth.as_ref(),depth_state:plan.depth_state,stencil:plan.stencil,stencil_reference:st.stencil_reference});
+        if plan.color==87{
+            let r=self.phoenix_v370_color_entry(target,87)?;
+            if r.device!=device||r.state!=ResourceStates::RENDER_TARGET||r.phoenix_v368_clear_mask&4==0||(r.desc.width,r.desc.height)!=(w,h)||(!memory.cxxviii_is_physical_span(r.desc.base,r.desc.bytes)&&memory.clxxvii_sparse_backing(r.desc.base,r.desc.bytes).is_none())||self.phoenix_v16_msaa.iter().any(|(key,x)|*key!=target&&x.device==device&&x.desc.base==r.desc.base){return Err(GraphicsError::ResourceLifetimeViolation);}
+            let token=r.token.clone();let initial=self.phoenix_v369_alpha_read.as_ref().ok_or(GraphicsError::NativeMetalRequired)?(&token)?;
+            if initial.len()!=total{return Err(GraphicsError::InvalidDescriptor);}
+            let pixels=render(Some(&initial))?;
+            if pixels.len()!=total{return Err(GraphicsError::InvalidDescriptor);}
+            self.phoenix_v370_bgra_write.as_ref().ok_or(GraphicsError::NativeMetalRequired)?(&token,&pixels)?;
+            st.rendered_output=None;st.pending_clear=false;st.phoenix_v18_attachment_work=true;
+            eprintln!("[PHOENIX-V44-BGRA] completed vertices={count} changed={}",pixels!=initial);
+        }else{
+            let r=self.resources.get(&target).ok_or(GraphicsError::InvalidResourceHandle)?;
+            if r.device!=device||r.dxgi_format!=28||r.texture_format!=Some(TextureFormat::Rgba8Unorm)||r.state!=ResourceStates::RENDER_TARGET||r.desc.dimension!=ResourceDimension::Texture2D||r.desc.depth_or_array_size!=1||r.desc.mip_levels!=1||r.desc.width!=w as u64||r.desc.height as usize!=h||r.data.len()!=total||r.guest_backing_addr.is_some()||self.swizzle_modes.contains_key(&target){return Err(GraphicsError::InvalidDescriptor);}
+            let pixels=render((!st.pending_clear).then_some(r.data.as_slice()))?;
+            if pixels.len()!=total{return Err(GraphicsError::InvalidDescriptor);}
+            Self::phoenix_v36_commit_draw(&mut self.resources,st.viewport,st.scissor,st.clear_color,st.target_handle,&mut st.rendered_output,&mut st.pending_clear,&pixels,&vec![true;w*h])?;
+        }
+        st.draw_count+=1;
+        eprintln!("[PHOENIX-V44-DRAW] completed native draw vertices={count} indexed={} color={}",indexed.is_some(),plan.color);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v44_exact_table_and_root_identity(){
+    let ranges=vec![Rts0Range{kind:0,count:4,register:0,space:0,flags:0,offset:0},Rts0Range{kind:2,count:3,register:7,space:3,flags:0,offset:DESCRIPTOR_RANGE_OFFSET_APPEND}];
+    assert_eq!(phoenix_v44_cbv_offset(&ranges,8,3).unwrap(),5);
+    assert!(phoenix_v44_cbv_offset(&ranges,8,0).is_err());
+    assert!(phoenix_v44_cbv_offset(&ranges,10,3).is_err());
+    // Slot-first lookup disambiguates the descriptor dword position.
+    assert_eq!(phoenix_v44_cbv_slot(&ranges,5,8).unwrap(),3);
+    assert!(phoenix_v44_cbv_slot(&ranges,5,7).is_err());
+    assert!(phoenix_v44_cbv_slot(&ranges,3,8).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v44_root_constants_are_not_invented(){
+    let mut g=GraphicsContext::new();let device=g.create_device().unwrap();
+    let model=Rts0RootSignature{version:2,flags:0,static_samplers:vec![],parameters:vec![Rts0Parameter{visibility:1,binding:Binding::Constants{register:5,space:0,count:4}}]};
+    let root=g.create_com_root_signature_model(device,model).unwrap();
+    let mut st=PhoenixV36ExecState::new();st.bindings.root_signature=Some((root,g.root_signatures[&root].clone()));
+    let mut plan=PhoenixV44Plan{root,bindings:vec![PhoenixV44Binding{metal:1,bytes:8,visibility:1,source:PhoenixV44Source::Constants{parameter:0,register:5,space:0,first:1}}],textures:Vec::new(),color:28,depth:0,depth_state:[8,0],stencil:[0;7]};
+    let m=GuestMemory::new();st.bindings.root_constants.insert(0,vec![0,7,9,0]);
+    st.bindings.phoenix_v44_written.entry(0).or_default().insert(1);
+    assert!(g.phoenix_v44_constants(&st,&plan,device,&m).is_err());
+    st.bindings.phoenix_v44_written.entry(0).or_default().insert(2);
+    let streams=g.phoenix_v44_constants(&st,&plan,device,&m).unwrap();
+    assert_eq!(streams[0].slot,1);assert_eq!(streams[0].bytes,[7u32.to_le_bytes(),9u32.to_le_bytes()].concat());
+    plan.bindings[0].visibility=5;
+    assert!(g.phoenix_v44_constants(&st,&plan,device,&m).is_err());
+    st.bindings.clear_root_bindings();assert!(st.bindings.phoenix_v44_written.is_empty());
+}

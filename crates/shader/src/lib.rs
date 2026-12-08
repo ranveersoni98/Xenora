@@ -16,7 +16,7 @@ pub mod native_v15;
 pub use graphics::{
     ConstantBuffer, GraphicsAbi, InputRate, PIXEL_ENTRY_POINT, ScalarBuffer, ScalarConstant,
     TextureBinding, VERTEX_ENTRY_POINT, VertexAttribute, VertexBuffer, VertexFormat,
-    compile_graphics, compile_graphics_with_abi, validate_graphics_abi,
+    compile_graphics, compile_graphics_with_abi, compile_graphics_with_stage_abi, validate_graphics_abi,
 };
 
 pub use xenora_decoder::Architecture;
@@ -9217,7 +9217,50 @@ fn phoenix_v26_inventory_corpus(){
 /// usable only with the validated direct-root compiler path, not as a general
 /// pointer analysis: descriptor loads, dynamic offsets and pointer mutation
 /// must not be mistaken for reads from the original root.
-pub fn phoenix_v27_pointer_extents(mut code:&[u8])->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
+pub fn phoenix_v27_pointer_extents(code:&[u8])->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
+    phoenix_v45_stage_extents(code,false)
+}
+
+/// Descriptor-quad reads (`s_buffer_load_*`) keyed by the resource SGPR base.
+///
+/// These are kept separate from [`phoenix_v45_stage_extents`] because a
+/// descriptor's byte extent comes from the descriptor resolved at draw time,
+/// not from a static root pointer. The value is the maximum byte end the shader
+/// addresses inside that descriptor, so a caller can require that the bound
+/// constant buffer is at least that large.
+pub fn phoenix_v45_descriptor_loads(mut code:&[u8])->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
+    if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("V45 native shader length");}
+    while code.ends_with(&0xbf9f0000u32.to_le_bytes()){code=&code[..code.len()-4];}
+    if code.is_empty(){return Err("V45 padding-only program");}
+    let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"V45 decode")?;
+    let mut loads=std::collections::BTreeMap::<u8,u32>::new();
+    let mut ended=false;
+    for item in decoded{
+        if ended{return Err("V45 instruction after end program");}
+        match item.instruction{
+            Instruction::EndProgram=>ended=true,
+            Instruction::ScalarBufferLoad{resource,offset,dwords,..}=>{
+                if resource%4!=0||u16::from(resource)+4>106{return Err("V45 descriptor resource quad");}
+                let end=offset.checked_add(u32::from(dwords)*4).filter(|n|*n<=65536).ok_or("V45 descriptor load extent exceeds 64 KiB")?;
+                loads.entry(resource).and_modify(|n|*n=(*n).max(end)).or_insert(end);
+            }
+            _=>{}
+        }
+    }
+    if !ended{return Err("V45 missing end program");}Ok(loads)
+}
+
+/// PHOENIX_V45_STAGE_EXTENTS: the strict V27 direct-pointer analysis, but with
+/// an explicit opt-in for descriptor-table loads.
+///
+/// When `allow_descriptors` is true, an `s_buffer_load` (a descriptor-quad
+/// read) is admitted instead of rejected. Such a load names no static byte
+/// extent: its size comes from the descriptor resolved at draw time, so it
+/// contributes nothing to the returned direct-root extents. A direct
+/// `s_load_dword` still records the fixed offset it reads. Callers must only
+/// set the flag when the stage's root signature really binds a descriptor
+/// table; the flag is not a licence to treat a raw pointer as a descriptor.
+pub fn phoenix_v45_stage_extents(mut code:&[u8],allow_descriptors:bool)->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
     if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("V27 native shader length");}
     while code.ends_with(&0xbf9f0000u32.to_le_bytes()){code=&code[..code.len()-4];}
     if code.is_empty(){return Err("V27 padding-only program");}
@@ -9233,9 +9276,11 @@ pub fn phoenix_v27_pointer_extents(mut code:&[u8])->Result<std::collections::BTr
                 let end=offset.checked_add(u32::from(dwords)*4).filter(|n|*n<=65536).ok_or("V27 direct root extent exceeds 64 KiB")?;
                 extents.entry(base).and_modify(|n|*n=(*n).max(end)).or_insert(end);
             }
-            // A descriptor quad is not a raw 64-bit pointer. Refuse a mixed
-            // direct/descriptor program until stage-specific descriptor lowering.
-            Instruction::ScalarBufferLoad{..}=>return Err("V27 scalar descriptor ABI required"),
+            // A descriptor quad is not a raw 64-bit pointer. Keep refusing a
+            // mixed direct/descriptor program unless the caller has proved the
+            // stage binds the descriptor table that supplies this quad.
+            Instruction::ScalarBufferLoad{..} if !allow_descriptors=>return Err("V27 scalar descriptor ABI required"),
+            Instruction::ScalarBufferLoad{..}=>{},
             _=>{}
         }
     }
@@ -9276,6 +9321,8 @@ pub fn phoenix_v33b_graphics_code(mut code:&[u8],wave32:bool)->Result<&[u8], &'s
             Instruction::ScalarPointerLoad{base,dst,dwords,..}=>base<104&&u16::from(dst)+u16::from(dwords)<=106,
             Instruction::ScalarBufferLoad{..}|Instruction::WaitScalarLoad|Instruction::NativeWaitCounts{lgkm:0,..}=>true,
             Instruction::Interpolate{..}|Instruction::ImageSampleLz{..}|Instruction::ImageSampleL{..}|Instruction::Export{..}=>true,
+            // PHOENIX_V43_STAGE_ABI: V41 lowering, unchanged full EXEC.
+            Instruction::NativeCompressedExport{target,valid_mask:true,..} if target<4=>true,
             // Unknown instructions, control flow, lane reads, LDS, masks,
             // DPP and VCC comparisons are not admitted by this subset.
             _=>false,

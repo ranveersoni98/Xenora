@@ -9229,26 +9229,35 @@ pub fn phoenix_v27_pointer_extents(code:&[u8])->Result<std::collections::BTreeMa
 /// addresses inside that descriptor, so a caller can require that the bound
 /// constant buffer is at least that large.
 pub fn phoenix_v45_descriptor_loads(code:&[u8])->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
+    phoenix_v65_descriptor_contract(code,false).map(|(static_bytes,_)|static_bytes)
+}
+
+pub fn phoenix_v65_descriptor_contract(code:&[u8],allow_dynamic:bool)->Result<(std::collections::BTreeMap<u8,u32>,std::collections::BTreeSet<u8>),&'static str>{
     if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("V45 native shader length");}
     let code=phoenix_v47_graphics_extent(code)?;
     if code.is_empty(){return Err("V45 padding-only program");}
     let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"V45 decode")?;
     let mut loads=std::collections::BTreeMap::<u8,u32>::new();
+    let mut dynamic=std::collections::BTreeSet::<u8>::new();
     let mut ended=false;
     for item in decoded{
         if ended{return Err("V45 instruction after end program");}
         match item.instruction{
             Instruction::EndProgram=>ended=true,
             Instruction::ScalarBufferLoad{resource,offset,dwords,soffset,..}=>{
-                if soffset.is_some()||offset%4!=0||!matches!(dwords,1|2|4|8|16){return Err("V46 scalar descriptor extent is not static");}
+                if offset%4!=0||!matches!(dwords,1|2|4|8|16){return Err("V65 scalar descriptor load shape");}
                 if resource%4!=0||u16::from(resource)+4>106{return Err("V45 descriptor resource quad");}
+                if let Some(r)=soffset{
+                    if !allow_dynamic||r>105{return Err("V46 scalar descriptor extent is not static");}
+                    dynamic.insert(resource);continue;
+                }
                 let end=offset.checked_add(u32::from(dwords)*4).filter(|n|*n<=65536).ok_or("V45 descriptor load extent exceeds 64 KiB")?;
                 loads.entry(resource).and_modify(|n|*n=(*n).max(end)).or_insert(end);
             }
             _=>{}
         }
     }
-    if !ended{return Err("V45 missing end program");}Ok(loads)
+    if !ended{return Err("V45 missing end program");}Ok((loads,dynamic))
 }
 
 /// PHOENIX_V45_STAGE_EXTENTS: the strict V27 direct-pointer analysis, but with
@@ -9302,6 +9311,11 @@ fn phoenix_v27_pointer_extent_fixture(){
 // PHOENIX_FIRST_LIGHT_V33B: a Wave64 declaration does not by itself require
 // lane exchange. Admit only a statically lane-independent graphics subset.
 // The actual graphics compiler must still validate all inputs and linkage.
+// PHOENIX_V65_SCALAR_SSA: no SCC consumers are admitted here.
+pub(crate) fn phoenix_v65_scalar_op(op:xenora_decoder::ScalarAluOp)->bool{
+    use xenora_decoder::ScalarAluOp::*;
+    matches!(op,LshlB32|LshrB32|AshrI32|AddU32|AddI32|SubU32|SubI32|AndB32|OrB32|XorB32|Andn2B32|MulI32|MinU32|MaxU32|MinI32|MaxI32|Lshl1AddU32|Lshl2AddU32|Lshl3AddU32|Lshl4AddU32)
+}
 pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'static str>{
     let code=phoenix_v47_graphics_extent(code)?;
     let decoded=decode_fixture(Architecture::Gfx1030,code).map_err(|_|"V33B graphics decode")?;
@@ -9336,6 +9350,7 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             Instruction::NativeFloatTripleMixed{sources,..}=>sources.into_iter().all(source_ok),
             Instruction::NativeFmacF32{src0,..}=>source_ok(src0),
             Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst:0..=105,src}=>matches!(src,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105)),
+            Instruction::ScalarAlu{op,dst:0..=105,src0,src1}=>phoenix_v65_scalar_op(op)&&[src0,src1].into_iter().all(|s|matches!(s,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105))),
             Instruction::VectorAlu{op,src0,..}=>source_ok(src0)&&!op.writes_vcc()&&matches!(op.lowering(),VectorLowering::Binary(_)),
             Instruction::VectorUnaryVop3{..}|Instruction::VectorIntegerTernaryVop3{..}=>true,
             // PHOENIX_V49_SIGNATURE_RECOVERY: existing per-lane packed SSA lowering.
@@ -10158,4 +10173,15 @@ pub fn phoenix_v63_timed_sample_span(code:&[u8],base:u8,words:u8)->Result<bool,&
         }
     }
     Ok(sampled)
+}
+
+
+#[cfg(test)]
+#[test]
+fn phoenix_v65_descriptor_census(){
+    // s_buffer_load_dwordx4 s[8:11],s[0:3],s14; s_waitcnt; s_endpgm.
+    let code:Vec<u8>=[0xf4280200u32,0x1c000000,0xbf8cc07f,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let (fixed,dynamic)=phoenix_v65_descriptor_contract(&code,true).unwrap();
+    assert!(fixed.is_empty());assert_eq!(dynamic.into_iter().collect::<Vec<_>>(),vec![0]);
+    assert!(phoenix_v45_descriptor_loads(&code).is_err());
 }

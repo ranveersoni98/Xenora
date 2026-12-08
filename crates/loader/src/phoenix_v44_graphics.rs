@@ -175,7 +175,8 @@ impl GraphicsContext {
         let allow_descriptors=record.roots.iter().any(|r|r.kind==3);
         let code=xenora_shader::phoenix_v33b_graphics_code(code,record.wave32).map_err(GraphicsError::Unsupported)?;
         let mut extents=xenora_shader::phoenix_v45_stage_extents(code,allow_descriptors).map_err(GraphicsError::Unsupported)?;
-        let mut descriptor_loads=xenora_shader::phoenix_v45_descriptor_loads(code).map_err(GraphicsError::Unsupported)?;
+        // PHOENIX_V65_SCALAR_SSA: only the numeric native table path opts in.
+        let (mut descriptor_loads,mut dynamic_cbvs)=xenora_shader::phoenix_v65_descriptor_contract(code,phoenix_v64_enabled()).map_err(GraphicsError::Unsupported)?;
         let mut indexed=xenora_shader::phoenix_v60_indexed_resources(code).map_err(GraphicsError::Unsupported)?;
         let mut abi=base.clone();
         if visibility==5{abi.vertex_buffers.clear();abi.vertex_attributes.clear();}
@@ -249,11 +250,12 @@ impl GraphicsContext {
                     // that this record claims; otherwise the binding is inert.
                     let scalar_extent=descriptor_loads.remove(&u.user_data);
                     let is_indexed=indexed.remove(&u.user_data);
-                    if is_indexed{
+                    let is_dynamic=dynamic_cbvs.remove(&u.user_data);
+                    if is_indexed||is_dynamic{
                         // A nonzero native stride is direct evidence. Zero is
                         // unspecified; the canonical float4 CBV layout is a
                         // deliberately opt-in experiment, never a silent guess.
-                        if u.stride!=16 && !(u.stride==0 && std::env::var_os("XENORA_PHOENIX_V60_CBV_STRIDE16").is_some_and(|v|v=="1")){
+                        if is_indexed && u.stride!=16 && !(u.stride==0 && std::env::var_os("XENORA_PHOENIX_V60_CBV_STRIDE16").is_some_and(|v|v=="1")){
                             return Err(phoenix_v44_unsupported(&format!("V60 indexed CBV stride={} sgpr={} register={}",u.stride,u.user_data,u.register)));
                         }
                         let required_bytes=scalar_extent.unwrap_or(0);
@@ -262,7 +264,11 @@ impl GraphicsContext {
                             PhoenixV44Source::TableCbvIndexed{parameter,register:u.register,space,offset,required_bytes}
                         };
                         Self::phoenix_v44_push_binding(layout,&mut abi,bindings,next,visibility,65536,u.user_data,4,source)?;
-                        abi.indexed_cbvs.push(u.user_data);
+                        if is_indexed{abi.indexed_cbvs.push(u.user_data);}
+                        if is_dynamic&&std::env::var_os("XENORA_SLOT86_TRACE").is_some(){
+                            static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+                            if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<64{eprintln!("[PHOENIX-V65-DYNAMIC-CBV] stage={} sgpr={} table_dw={}",record.slot,u.user_data,u.table_offset_dwords);}
+                        }
                         if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){
                             static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
                             if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<64{eprintln!("[PHOENIX-V60-INDEXED-CBV] stage={} sgpr={} table_dw={} stride_meta={} stride=16",record.slot,u.user_data,u.table_offset_dwords,u.stride);}
@@ -299,6 +305,7 @@ impl GraphicsContext {
         if !extents.is_empty(){return Err(GraphicsError::Unsupported("V44 unbound scalar pointer"));}
         if !descriptor_loads.is_empty(){return Err(GraphicsError::Unsupported("V46 unbound scalar descriptor load"));}
         if !indexed.is_empty(){return Err(phoenix_v44_unsupported(&format!("V60 indexed buffer lacks typed CBV: {indexed:?}")));}
+        if !dynamic_cbvs.is_empty(){return Err(phoenix_v44_unsupported(&format!("V65 dynamic scalar load lacks typed CBV: {dynamic_cbvs:?}")));}
         xenora_shader::validate_graphics_abi(&abi).map_err(|e|GraphicsError::BackendError(format!("V44 stage ABI: {e}")))?;
         Ok(abi)
     }

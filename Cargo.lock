@@ -446,6 +446,7 @@ dependencies = [
  "xenora-loader",
  "xenora-metal",
  "xenora-ref",
+ "xenora-save",
  "xenora-shader",
  "xenora-texture",
 ]
@@ -581,6 +582,9 @@ version = "0.1.0"
 [[package]]
 name = "xenora-save"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "xenora-semantic-review"

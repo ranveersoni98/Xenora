@@ -35,7 +35,8 @@ const MAX_NAMES: usize = 1024;
 const MAX_NAME_BYTES: usize = 256;
 
 pub(crate) struct XGameSaves {
-    pub(crate) root: PathBuf,
+    // None records an explicitly selected but invalid environment value.
+    pub(crate) root: Option<PathBuf>,
     next_handle: u64,
     providers: BTreeMap<u64, SaveProvider>,
     containers: BTreeMap<u64, SaveContainer>,
@@ -56,11 +57,17 @@ enum AsyncValue {
 impl Default for XGameSaves {
     fn default() -> Self {
         Self {
-            root: std::env::temp_dir().join(format!(
-                "xenora-xgamesave-{}-{}",
-                std::process::id(),
-                TEMP_ROOT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            )),
+            root: match std::env::var_os("XENORA_SAVE_ROOT") {
+                Some(path) => {
+                    let path = PathBuf::from(path);
+                    path.is_absolute().then_some(path)
+                }
+                None => Some(std::env::temp_dir().join(format!(
+                    "xenora-xgamesave-{}-{}",
+                    std::process::id(),
+                    TEMP_ROOT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                ))),
+            },
             next_handle: FIRST_SAVE_HANDLE,
             providers: BTreeMap::new(),
             containers: BTreeMap::new(),
@@ -107,7 +114,10 @@ fn save_error(error: SaveError) -> u64 {
         SaveError::ContainerNotFound | SaveError::SessionNotFound => 0x8007_0002,
         SaveError::HandleExpired => E_GS_HANDLE_EXPIRED,
         SaveError::ContainerInUse => E_UNEXPECTED,
-        SaveError::CorruptContainer(_) | SaveError::Io(_) | SaveError::PoisonedLock => E_UNEXPECTED,
+        SaveError::CorruptContainer(_)
+        | SaveError::Io(_)
+        | SaveError::PublicationNotSynced(_)
+        | SaveError::PoisonedLock => E_UNEXPECTED,
     }
 }
 
@@ -226,8 +236,11 @@ fn open_provider(
         return Ok(Err(E_INVALIDARG));
     };
     let mut saves = state.xgamesaves.lock().expect("XGameSave state");
+    let Some(root) = &saves.root else {
+        return Ok(Err(E_INVALIDARG));
+    };
     let provider =
-        match SaveProvider::open_session(&saves.root, &session, xenora_save::DEFAULT_QUOTA_BYTES) {
+        match SaveProvider::open_session(root, &session, xenora_save::DEFAULT_QUOTA_BYTES) {
             Ok(provider) => provider,
             Err(error) => return Ok(Err(save_error(error))),
         };

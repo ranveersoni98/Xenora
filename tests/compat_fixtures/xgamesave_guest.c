@@ -89,7 +89,12 @@ IMPORT u32 XGameSaveReadBlobDataAsync(u64 container, const char **names, u32 cou
 IMPORT u32 XGameSaveReadBlobDataResult(XAsyncBlock *async, u64 size, void *buffer, u32 *count);
 IMPORT u32 XGameSaveDeleteContainerAsync(u64 provider, const char *name, XAsyncBlock *async);
 IMPORT u32 XGameSaveDeleteContainerResult(XAsyncBlock *async);
+#if XENORA_SAVE_HANDLE_WITNESS
 IMPORT u64 OpenHandleCount(void);
+#define CHECK_HANDLES(count, status) CHECK(OpenHandleCount() == (count), status)
+#else
+#define CHECK_HANDLES(count, status) ((void)0)
+#endif
 IMPORT __declspec(noreturn) void ExitProcess(u32 status);
 
 static const char slot_name[] = "slot1";
@@ -154,24 +159,24 @@ void write_entry(void) {
     user_block.queue = queue;
     u64 user = open_user();
     XTaskQueueCloseHandle(queue);
-    CHECK(OpenHandleCount() == 1, 44);
+    CHECK_HANDLES(1, 44);
     u64 provider = open_provider(user);
     u64 container = 0, update = 0, quota_before = 0, quota_after = 0;
     CHECK(XGameSaveCreateContainer(provider, slot_name, &container) == 0 && container != 0, 30);
     CHECK(XGameSaveCreateUpdate(container, display_name, &update) == 0 && update != 0, 31);
-    CHECK(OpenHandleCount() == 4, 37);
+    CHECK_HANDLES(4, 37);
     CHECK(XGameSaveSubmitBlobWrite(update, player_name, player_bytes, sizeof(player_bytes)) == 0, 32);
     CHECK(XGameSaveSubmitBlobWrite(update, inventory_name, inventory_bytes, sizeof(inventory_bytes)) == 0, 33);
     CHECK(XGameSaveGetRemainingQuota(provider, &quota_before) == 0, 34);
     CHECK(XGameSaveSubmitUpdate(update) == 0, 35);
-    CHECK(OpenHandleCount() == 3, 38);
+    CHECK_HANDLES(3, 38);
     CHECK(XGameSaveGetRemainingQuota(provider, &quota_after) == 0 && quota_after < quota_before, 36);
     XGameSaveCloseContainer(container);
-    CHECK(OpenHandleCount() == 2, 39);
+    CHECK_HANDLES(2, 39);
     XGameSaveCloseProvider(provider);
-    CHECK(OpenHandleCount() == 1, 40);
+    CHECK_HANDLES(1, 40);
     XUserCloseHandle(user);
-    CHECK(OpenHandleCount() == 0, 41);
+    CHECK_HANDLES(0, 41);
     XGameRuntimeUninitialize();
     ExitProcess(0);
 }

@@ -294,6 +294,18 @@ fn container_limit_rejects_new_commits_without_blocking_existing_ones() {
         CONTAINER_LIMIT
     );
     assert_eq!(reopened.quota().unwrap().used, 0);
+    #[cfg(unix)]
+    {
+        let archive = root.0.join("last.xnsv");
+        reopened.backup_container("last", &archive).unwrap();
+        assert_eq!(
+            reopened
+                .restore_container("overflow", &archive)
+                .unwrap_err(),
+            SaveError::TooManyContainers
+        );
+        assert!(!containers.join(logical_name_hex("overflow")).exists());
+    }
     {
         let existing = reopened.create_container("last").unwrap();
         let mut update = existing.create_update().unwrap();
@@ -611,4 +623,201 @@ fn ten_thousand_container_handle_churn_cycles_keep_deletion_consistent() {
     }
     provider.delete_container("slot").unwrap();
     assert!(provider.enumerate_containers().unwrap().is_empty());
+}
+
+#[test]
+fn existing_provider_open_does_not_create_namespaces() {
+    let root = TempRoot::new();
+    let missing = root.0.join("missing");
+    assert_eq!(
+        SaveProvider::open_existing(&missing, 100).err().unwrap(),
+        SaveError::Io(std::io::ErrorKind::NotFound)
+    );
+    assert!(!missing.exists());
+    assert_eq!(
+        SaveProvider::open_existing_session(&root.0, "missing", 100)
+            .err()
+            .unwrap(),
+        SaveError::SessionNotFound
+    );
+    assert!(!root.0.join("sessions").exists());
+
+    let session = SaveProvider::open_session(&root.0, "saved", 100).unwrap();
+    let container = session.create_container("slot").unwrap();
+    container.create_update().unwrap().submit().unwrap();
+    drop(container);
+    drop(session);
+    let reopened = SaveProvider::open_existing_session(&root.0, "saved", 100).unwrap();
+    assert_eq!(reopened.enumerate_containers().unwrap()[0].name, "slot");
+    assert!(
+        SaveProvider::open_existing(&root.0, 100)
+            .unwrap()
+            .enumerate_containers()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_and_create_only_restore_preserve_both_snapshot_versions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let destination = TempRoot::new();
+    for legacy in [false, true] {
+        let source_root = TempRoot::new();
+        if legacy {
+            write_v1_snapshot(&source_root);
+        }
+        let source = provider(&source_root);
+        if !legacy {
+            let slot = source.create_container("slot").unwrap();
+            let mut update = slot.create_update_with_display_name("Chapter 3").unwrap();
+            update.write_blob("keep", [0, 255, 13, 10]).unwrap();
+            update.submit().unwrap();
+        }
+        let committed = snapshot_file(&source_root);
+        let original = std::fs::read(&committed).unwrap();
+        let archive = destination.0.join(if legacy {
+            "legacy.xnsv"
+        } else {
+            "current.xnsv"
+        });
+        source.backup_container("slot", &archive).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+        assert_eq!(
+            std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            source.backup_container("slot", &archive).unwrap_err(),
+            SaveError::Io(std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+
+        let target_root = TempRoot::new();
+        let target = provider(&target_root);
+        target.restore_container("copy", &archive).unwrap();
+        assert_eq!(
+            std::fs::read(snapshot_file(&target_root)).unwrap(),
+            original
+        );
+        let info = &target.enumerate_containers().unwrap()[0];
+        assert_eq!(info.name, "copy");
+        assert_eq!(info.display_name, if legacy { "copy" } else { "Chapter 3" });
+        assert_eq!(
+            target.restore_container("copy", &archive).unwrap_err(),
+            SaveError::Io(std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(
+            std::fs::read(snapshot_file(&target_root)).unwrap(),
+            original
+        );
+        assert_eq!(
+            source.backup_container("slot", &committed).unwrap_err(),
+            SaveError::Io(std::io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(std::fs::read(committed).unwrap(), original);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_rejects_invalid_archives_and_destinations_before_publication() {
+    use std::os::unix::fs::symlink;
+
+    let archive_root = TempRoot::new();
+    write_v1_snapshot(&archive_root);
+    let archive = snapshot_file(&archive_root);
+    let corrupt = archive_root.0.join("corrupt.xnsv");
+    let mut bytes = std::fs::read(&archive).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&corrupt, bytes).unwrap();
+    let oversized = archive_root.0.join("oversized.xnsv");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    let linked = archive_root.0.join("linked.xnsv");
+    symlink(&archive, &linked).unwrap();
+    let source = provider(&archive_root);
+    let output = archive_root.0.join("new-backup.xnsv");
+    symlink(&output, archive_root.0.join("backup-link.xnsv")).unwrap();
+    assert_eq!(
+        source
+            .backup_container("slot", archive_root.0.join("backup-link.xnsv"))
+            .unwrap_err(),
+        SaveError::Io(std::io::ErrorKind::AlreadyExists)
+    );
+    assert!(!output.exists());
+
+    let target_root = TempRoot::new();
+    let target = SaveProvider::open(&target_root.0, 2).unwrap();
+    for path in [&corrupt, &oversized, &linked, &archive_root.0] {
+        assert_eq!(
+            target.restore_container("copy", path).unwrap_err(),
+            SaveError::CorruptContainer("copy".to_owned())
+        );
+    }
+    assert_eq!(
+        target.restore_container("../copy", &archive).unwrap_err(),
+        SaveError::InvalidContainerName
+    );
+    assert_eq!(
+        target
+            .restore_container("copy", archive_root.0.join("other/../corrupt.xnsv"))
+            .unwrap_err(),
+        SaveError::Io(std::io::ErrorKind::InvalidInput)
+    );
+    let open = target.create_container("copy").unwrap();
+    assert_eq!(
+        target.restore_container("copy", &archive).unwrap_err(),
+        SaveError::ContainerInUse
+    );
+    drop(open);
+    assert_eq!(
+        target.restore_container("copy", &archive).unwrap_err(),
+        SaveError::QuotaExceeded
+    );
+    assert!(!target_root.0.join("containers").exists());
+
+    let containers = target_root.0.join("containers");
+    std::fs::create_dir(&containers).unwrap();
+    let linked_container = containers.join(logical_name_hex("copy"));
+    symlink(&archive_root.0, &linked_container).unwrap();
+    assert_eq!(
+        target.restore_container("copy", &archive).unwrap_err(),
+        SaveError::InvalidContainerName
+    );
+    assert!(!archive_root.0.join("container.xnsv").exists());
+    std::fs::remove_file(linked_container).unwrap();
+    assert!(target.enumerate_containers().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_backups_publish_once_and_leave_no_temporary_files() {
+    let source_root = TempRoot::new();
+    write_v1_snapshot(&source_root);
+    let source = provider(&source_root);
+    let expected = std::fs::read(snapshot_file(&source_root)).unwrap();
+    let output_root = TempRoot::new();
+    let archive = output_root.0.join("backup.xnsv");
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let backup = || {
+            start.wait();
+            source.backup_container("slot", &archive)
+        };
+        let other = scope.spawn(backup);
+        let local = backup();
+        let other = other.join().unwrap();
+        assert_ne!(local.is_ok(), other.is_ok());
+        assert_eq!(
+            local.and(other).unwrap_err(),
+            SaveError::Io(std::io::ErrorKind::AlreadyExists)
+        );
+    });
+    assert_eq!(std::fs::read(&archive).unwrap(), expected);
+    assert_eq!(std::fs::read_dir(&output_root.0).unwrap().count(), 1);
 }

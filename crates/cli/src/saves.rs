@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use xenora_save::{DEFAULT_QUOTA_BYTES, SaveError, SaveProvider};
+
+const USAGE: &str = "\
+usage: xenora saves list [--root PATH] [--session KEY]
+       xenora saves inspect [--root PATH] [--session KEY] --container NAME
+       xenora saves <backup|restore> [--root PATH] [--session KEY] --container NAME --file PATH
+       Supply --root PATH or set XENORA_SAVE_ROOT to an absolute path.";
+
+enum Action {
+    List,
+    Inspect(String),
+    Backup(String, PathBuf),
+    Restore(String, PathBuf),
+}
+
+struct Options {
+    action: Action,
+    root: PathBuf,
+    session: Option<String>,
+}
+
+impl Options {
+    fn parse(
+        command: &str,
+        mut args: impl Iterator<Item = OsString>,
+    ) -> Result<Self, &'static str> {
+        let (mut root, mut session, mut container, mut file) = (None, None, None, None);
+        while let Some(flag) = args.next() {
+            let slot = match flag.to_str() {
+                Some("--root") => &mut root,
+                Some("--session") => &mut session,
+                Some("--container") => &mut container,
+                Some("--file") => &mut file,
+                _ => return Err("unrecognized save option"),
+            };
+            let value = args.next().ok_or("missing save option value")?;
+            if value.is_empty() || value.as_encoded_bytes().starts_with(b"--") {
+                return Err("missing save option value");
+            }
+            if slot.replace(value).is_some() {
+                return Err("duplicate save option");
+            }
+        }
+
+        let container = container
+            .map(OsString::into_string)
+            .transpose()
+            .map_err(|_| "container name must be UTF-8")?;
+        let action = match (command, container, file) {
+            ("list", None, None) => Action::List,
+            ("inspect", Some(name), None) => Action::Inspect(name),
+            ("backup", Some(name), Some(path)) => Action::Backup(name, path.into()),
+            ("restore", Some(name), Some(path)) => Action::Restore(name, path.into()),
+            _ => return Err("invalid options for save command"),
+        };
+        let root = match root {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let path = std::env::var_os("XENORA_SAVE_ROOT")
+                    .map(PathBuf::from)
+                    .ok_or("no save root configured")?;
+                if !path.is_absolute() {
+                    return Err("XENORA_SAVE_ROOT must be an absolute path");
+                }
+                path
+            }
+        };
+        let session = session
+            .map(OsString::into_string)
+            .transpose()
+            .map_err(|_| "session key must be UTF-8")?;
+        Ok(Self {
+            action,
+            root,
+            session,
+        })
+    }
+
+    fn execute(self) -> Result<(), SaveError> {
+        let provider = match (self.session.as_deref(), &self.action) {
+            (Some(session), Action::Restore(..)) => {
+                SaveProvider::open_session(&self.root, session, DEFAULT_QUOTA_BYTES)?
+            }
+            (None, Action::Restore(..)) => SaveProvider::open(&self.root, DEFAULT_QUOTA_BYTES)?,
+            (Some(session), _) => {
+                SaveProvider::open_existing_session(&self.root, session, DEFAULT_QUOTA_BYTES)?
+            }
+            (None, _) => SaveProvider::open_existing(&self.root, DEFAULT_QUOTA_BYTES)?,
+        };
+        match self.action {
+            Action::List => {
+                if self.session.is_none() {
+                    for session in SaveProvider::list_sessions(&self.root)? {
+                        println!("session\t{session}");
+                    }
+                }
+                for entry in provider.enumerate_containers()? {
+                    println!(
+                        "container\t{}\t{} bytes\t{} blobs",
+                        entry.name, entry.total_size, entry.blob_count
+                    );
+                }
+            }
+            Action::Inspect(name) => {
+                let container = provider.create_container(&name)?;
+                let info = container.info()?;
+                let blobs = container.enumerate_blobs()?;
+                println!("Container: {}", info.name);
+                println!("Display name: {:?}", info.display_name);
+                println!("Generation: {}", info.generation);
+                println!("Size: {} bytes", info.total_size);
+                for blob in blobs {
+                    println!("blob\t{:?}\t{} bytes", blob.name, blob.size);
+                }
+            }
+            Action::Backup(name, path) => {
+                provider.backup_container(&name, path)?;
+                println!("Backed up {name}");
+            }
+            Action::Restore(name, path) => {
+                provider.restore_container(&name, path)?;
+                println!("Restored {name}");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
+    let subcommand = args.next();
+    if subcommand.as_deref().is_some_and(|flag| flag == "--help") && args.next().is_none() {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(subcommand) = subcommand.as_deref().and_then(std::ffi::OsStr::to_str) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let options = match Options::parse(subcommand, args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("saves: {error}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match options.execute() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("saves: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -6,7 +6,7 @@ documentation. It is not the guest `xgameruntime.dll` ABI, does not use Xbox
 Live or any console identity, does not synchronize with cloud storage and does
 not read or write an authentic console save format.
 
-The crate has `#![forbid(unsafe_code)]` and no external dependencies.
+The crate forbids unsafe code and uses the existing Unix libc binding for nonblocking, no-follow file opens.
 
 ## Provider, containers and blobs
 
@@ -108,15 +108,52 @@ symlinked `sessions` directory itself, are refused.
 ## Offline guest service
 
 Xenora registers a partial XUser and XGameSave service for synthetic guests.
-Set the persistence directory with `ServicesState::set_save_root` before the
-guest opens a provider. The service derives separate storage namespaces from
-the synthetic local user and the caller's service configuration ID. A
-configured root can be reopened in a later guest session. Sessions without
-an explicit root use a temporary namespace.
+Run an authored guest with an absolute host save root and the opt-in
+synthetic Gaming Runtime.
+
+```sh
+XENORA_SAVE_ROOT="$HOME/Library/Application Support/Xenora/saves" \
+  xenora run --experimental --pe application.exe --gdk-runtime synthetic
+```
+
+The service derives separate storage namespaces from the synthetic local user
+and service configuration ID. The same host root can be reopened in a later
+guest session. An unset `XENORA_SAVE_ROOT` selects a temporary namespace. An
+empty or relative value fails provider initialization. Hosts can override the
+environment with `ServicesState::set_save_root` before any save object exists.
+Guest environment values supplied through `--env` cannot select a host root.
 
 The loader uses the existing offline completion helper for supported async
-calls. Only one process should own a root at a time. This branch exposes the
-root through the host API.
+calls. Only one process should own a root at a time.
+
+## Save management command
+
+Use `xenora saves list` to discover session keys, then add `--session KEY` to
+select one. Without that option, the command uses the separate top-level
+namespace. All commands accept `--root PATH` or read `XENORA_SAVE_ROOT` from the
+host environment. Stop the guest and other save tools before using a root.
+
+```sh
+export XENORA_SAVE_ROOT="$HOME/Library/Application Support/Xenora/saves"
+xenora saves list
+xenora saves list --session "$SESSION"
+xenora saves inspect --session "$SESSION" --container chapter/progress
+xenora saves backup --session "$SESSION" --container chapter/progress --file progress.xnsv
+xenora saves restore --session "$SESSION" --container chapter/recovered --file progress.xnsv
+```
+
+A backup contains one original Xenora snapshot. The command copies its exact
+bytes to a new private file on a filesystem that supports hard links. Restore
+checks the snapshot format, checksum, payload limits, logical destination name,
+and provider quota. The CLI has no overwrite mode. A rejected restore can
+leave an empty storage directory, with no committed container.
+
+Backup and restore sync the file before atomic publication. Restore also syncs
+directories within the provider. A post-publication sync failure is reported
+separately because the new file may already be visible. Interrupted staging can
+leave a private temporary file, which the provider ignores. Concurrent
+processes sharing one root and authentic console save formats remain outside
+the supported contract.
 
 ## Unsupported contracts
 

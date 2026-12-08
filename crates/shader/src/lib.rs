@@ -9318,6 +9318,10 @@ pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynami
             _=>{}
         }
         if item.branch_target().is_some(){entry=[false;256];continue;}
+        if let Instruction::ScalarNop{cycles}=item.instruction && cycles&0xf000==0x8000{
+            let d=usize::from((cycles&127) as u8);let n=usize::from(((cycles>>7)&31) as u8);
+            for r in d..(d+n).min(256){entry[r]=false;}
+        }
         match phoenix_v56_sgpr_effect(item.instruction){
             Some(Some((dst,n)))=>for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){entry[r]=false;},
             Some(None)=>{},
@@ -9439,6 +9443,10 @@ fn phoenix_v33b_graphics_wave_gate(){
     assert!(phoenix_v33b_graphics_code(&[],false).is_err());
     assert!(phoenix_v33b_graphics_code(&code[..8],false).is_err());
 }
+
+// PHOENIX_V66_DYNAMIC_DESCRIPTORS
+pub mod phoenix_v66_dynamic;
+pub use phoenix_v66_dynamic::{PhoenixV66DynamicTransfer, PhoenixV66Index, PhoenixV66Step, phoenix_v66_apply_dynamic_transfers, phoenix_v66_dynamic_table_loads, phoenix_v66_scalar_alu};
 
 // PHOENIX_V34_DIVERGENT_CORE
 pub mod phoenix_v34_divergent;

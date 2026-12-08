@@ -6707,6 +6707,7 @@ fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut Gu
     let descs=a.get(4,m).map_err(ExitReason::MemoryFault)?;
     let infos=a.get(5,m).map_err(ExitReason::MemoryFault)?;
     let count=a.r9;
+    if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){eprintln!("[PHOENIX-V52-ALLOC2-ENTRY] out={out:#x} device={device:#x} visible={:#x} count={count} descs={descs:#x} infos={infos:#x}",a.r8);}
     if descs==0{return Err(FAULT);}
     let disjoint=|p:u64,n:u64,q:u64,k:u64|match(p.checked_add(n),q.checked_add(k)){(Some(x),Some(y))=>x<=q||y<=p,_=>false};
     let object_size=m.heap_allocation_size(PROCESS_HEAP,device).ok_or(FAULT)? as u64;
@@ -6754,6 +6755,7 @@ fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut Gu
     let mut aggregate=[0u8;16];aggregate[..8].copy_from_slice(&total.to_le_bytes());aggregate[8..].copy_from_slice(&alignment.to_le_bytes());
     if infos!=0 {m.write_bytes(infos,&records).map_err(ExitReason::MemoryFault)?;}
     m.write_bytes(out,&aggregate).map_err(ExitReason::MemoryFault)?;
+    if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){eprintln!("[PHOENIX-V52-ALLOC2-EXIT] total={total:#x} alignment={alignment:#x}");}
     Ok(out)
 }
 
@@ -7492,7 +7494,7 @@ fn slot86_create_pipeline_state(
         match result{
             Ok(Some((code,abi)))=>{spec.abi=abi;linked_vertex=Some(code);},
             Ok(None)=>{},
-            Err(reason)=>{if trace{eprintln!("[PHOENIX-V48-FETCH-REJECT] {reason}");}return Ok(UNSUPPORTED);}
+            Err(reason)=>{if trace{eprintln!("[PHOENIX-V48-FETCH-REJECT] {reason}");xenora_shader::phoenix_v52_census_report("VS",vertex_code);xenora_shader::phoenix_v52_census_report("PS",pixel_code);}return Ok(UNSUPPORTED);}
         }
     }
     let vertex_code=linked_vertex.as_deref().unwrap_or(vertex_code);
@@ -16012,7 +16014,7 @@ fn phoenix_v48_fetch_mapping_uses_real_semantics(){
     use xenora_shader::{GraphicsAbi,VertexBuffer,VertexAttribute,VertexFormat,InputRate};
     use crate::{cci::PhoenixV48FetchInput,graphics_pipeline::InputElement};
     let elements=[InputElement{semantic_index:0,format:16,slot:0,offset:0,classification:0,step_rate:0},InputElement{semantic_index:0,format:28,slot:0,offset:8,classification:0,step_rate:0}];
-    let abi=GraphicsAbi{vertex_buffers:vec![VertexBuffer{slot:0,stride:12,step_rate:InputRate::PerVertex}],vertex_attributes:vec![VertexAttribute{vgpr:0,buffer:0,offset:0,format:VertexFormat::Float32x2},VertexAttribute{vgpr:2,buffer:0,offset:8,format:VertexFormat::Unorm8x4}],..Default::default()};
+    let abi=GraphicsAbi{indexed_cbvs: Vec::new(), vertex_buffers:vec![VertexBuffer{slot:0,stride:12,step_rate:InputRate::PerVertex}],vertex_attributes:vec![VertexAttribute{vgpr:0,buffer:0,offset:0,format:VertexFormat::Float32x2},VertexAttribute{vgpr:2,buffer:0,offset:8,format:VertexFormat::Unorm8x4}],..Default::default()};
     let names=[String::from("POSITION"),String::from("COLOR")];
     let plan=[PhoenixV48FetchInput{semantic:"COLOR".into(),semantic_index:0,component_type:3,vgpr:8,components:4},PhoenixV48FetchInput{semantic:"POSITION".into(),semantic_index:0,component_type:3,vgpr:2,components:2}];
     let x=phoenix_v48_remap_fetch(&abi,&elements,&names,&plan).unwrap();
@@ -16031,7 +16033,7 @@ fn phoenix_v49_unused_input_preserves_real_stride() {
     use crate::{cci::PhoenixV48FetchInput,graphics_pipeline::InputElement};
     let elem=|offset,format|InputElement{semantic_index:0,format,slot:0,offset,classification:0,step_rate:0};
     let elements=[elem(0,28),elem(4,16),elem(12,16)];
-    let abi=GraphicsAbi{vertex_buffers:vec![VertexBuffer{slot:0,stride:20,step_rate:InputRate::PerVertex}],
+    let abi=GraphicsAbi{indexed_cbvs: Vec::new(), vertex_buffers:vec![VertexBuffer{slot:0,stride:20,step_rate:InputRate::PerVertex}],
         vertex_attributes:vec![VertexAttribute{vgpr:0,buffer:0,offset:0,format:VertexFormat::Unorm8x4},
             VertexAttribute{vgpr:4,buffer:0,offset:4,format:VertexFormat::Float32x2},
             VertexAttribute{vgpr:6,buffer:0,offset:12,format:VertexFormat::Float32x2}],..Default::default()};

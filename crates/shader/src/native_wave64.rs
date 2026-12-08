@@ -404,6 +404,7 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
             }
             Instruction::NativeExpF32{dst,src}=>{let a=source(src,&known,&scalar)?;(dst,format!("as_type<uint>(exp2(as_type<float>({a})))"))}
             Instruction::NativeLogF32{dst,src}=>{let a=source(src,&known,&scalar)?;(dst,format!("as_type<uint>(log2(as_type<float>({a})))"))}
+            Instruction::NativeRcpF32{dst,src}=>{let a=source(src,&known,&scalar)?;(dst,format!("as_type<uint>(1.0f / as_type<float>({a}))"))}
             Instruction::VectorBinaryMixedVop3{op,dst,src0,src1}=>{
                 let VectorLowering::Binary(b)=op.lowering() else{return Err("mixed VOP3 condition");};
                 let a=source(src0,&known,&scalar)?;let c=source(src1,&known,&scalar)?;(dst,binary(b,&a,&c)?)

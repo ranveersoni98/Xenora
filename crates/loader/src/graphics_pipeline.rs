@@ -399,7 +399,7 @@ impl PipelineSpec {
         }
 
         let abi = GraphicsAbi {
-            vertex_buffers,
+            indexed_cbvs: Vec::new(), vertex_buffers,
             vertex_attributes,
             constant_buffers,
             scalar_constants,

@@ -65,6 +65,7 @@ pub fn compile(code:&[u8],abi:&KernelAbi)->Result<String,&'static str>{
             let expression=match mode{0=>format!("fmin(fmin({a},{b}),{c})"),1=>format!("fmax(fmax({a},{b}),{c})"),2=>format!("fmax(fmin({a},{b}),fmin(fmax({a},{b}),{c}))"),_=>return Err("float triple mode")};
             known[usize::from(dst)]=true;writeln!(out,"v[{dst}]=as_type<uint>({expression});").unwrap();
         }
+        Instruction::NativeRcpF32{dst,src}=>{let e=source(&known,&scalar,src)?;known[usize::from(dst)]=true;writeln!(out,"v[{dst}]=as_type<uint>(1.0f / as_type<float>({e})); ").unwrap();}
         Instruction::NativeExpF32{dst,src}|Instruction::NativeLogF32{dst,src}=>{let e=source(&known,&scalar,src)?;let op=if matches!(item.instruction,Instruction::NativeExpF32{..}){"exp2"}else{"log2"};known[usize::from(dst)]=true;writeln!(out,"v[{dst}]=as_type<uint>({op}(as_type<float>({e}))); ").unwrap();}
         Instruction::NativeBufferLoad4Offset{dst,address,resource}|Instruction::NativeBufferLoad3{dst,address,resource}=>{
             let n=if matches!(item.instruction,Instruction::NativeBufferLoad4Offset{..}){4u16}else{3};let b=abi.buffers.iter().find(|b|b.sgpr==resource).ok_or("unbound buffer")?;

@@ -1192,6 +1192,31 @@ fn install(
 /// what each of its three results means. The filter is not called again for
 /// an exception raised while a filter of the same thread runs: that one gets
 /// the default action at once (a Xenora policy; the pages read are silent).
+// PHOENIX_V52_DIAGNOSE
+/// Registers, stack top and the code around RIP at the point of an exception,
+/// so the guest check that precedes a deliberate int3 can be read directly.
+fn phoenix_v52_exception_context(dispatch: &Dispatch, memory: &GuestMemory) {
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_none() { return; }
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    let code = memory.read_u32(dispatch.scratch + RECORD_AT).unwrap_or(0);
+    let o = &dispatch.origin;
+    let rip = o.rip;
+    let rsp = o.get(Register::Rsp);
+    let mut before = [0u8; 48];
+    let mut after = [0u8; 16];
+    let before_ok = memory.read_bytes(rip.saturating_sub(48), &mut before).is_ok();
+    let after_ok = memory.read_bytes(rip, &mut after).is_ok();
+    let stack: Vec<String> = (0..6u64)
+        .map(|i| memory.read_u64(rsp.wrapping_add(i * 8)).map_or("?".to_string(), |v| format!("{v:#x}")))
+        .collect();
+    eprintln!(
+        "[PHOENIX-V52-EXC] code={code:#010x} rip={rip:#x} rsp={rsp:#x} rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} frames={}",
+        o.get(Register::Rax), o.get(Register::Rcx), o.get(Register::Rdx), o.get(Register::R8), o.get(Register::R9), dispatch.frames);
+    eprintln!("[PHOENIX-V52-EXC] stack[rsp..]={}", stack.join(" "));
+    eprintln!("[PHOENIX-V52-EXC] code_before_rip({:#x})={}", rip.saturating_sub(48), if before_ok { hex(&before) } else { "unreadable".to_string() });
+    eprintln!("[PHOENIX-V52-EXC] code_at_rip={}", if after_ok { hex(&after) } else { "unreadable".to_string() });
+}
+
 fn unhandled(
     mut dispatch: Dispatch,
     cpu: &mut CpuState,
@@ -1199,6 +1224,7 @@ fn unhandled(
 ) -> Result<(), ExitReason> {
     let filter = memory.unhandled_filter;
     let teb = cpu.gs_base;
+    phoenix_v52_exception_context(&dispatch, &*memory);
     let filtering = memory
         .exception_frames
         .iter()

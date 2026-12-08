@@ -184,13 +184,10 @@ fn vector_source(source: VectorSource) -> Result<String, String> {
 }
 
 fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, String> {
-    let mut code = code;
     if code.is_empty() || code.len() > MAX_CODE || !code.len().is_multiple_of(4) {
         return Err("invalid native code extent".into());
     }
-    while code.ends_with(&0xbf9f0000u32.to_le_bytes()) {
-        code = &code[..code.len() - 4];
-    }
+    let code=crate::phoenix_v47_graphics_extent(code).map_err(str::to_owned)?;
     if code.is_empty() {
         return Err("padding-only program".into());
     }

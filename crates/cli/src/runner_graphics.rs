@@ -401,7 +401,12 @@ fn install_metal_backend(
         desc.depth_format=xenora_metal::PreparedDepthFormat::from_dxgi(depth).ok_or(GraphicsError::InvalidDescriptor)?;
         desc.attachments[0]=phoenix_v371_native_blend(blend)?;
         let prepared=v44_compile_gpu.prepare_render_pipeline(&desc).map_err(backend_error)?;
-        Ok(CompiledRdna2Pipeline{uses_textures:compiled.msl.contains("texture2d<float"),msl:compiled.msl,prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>)})
+        let mut expected_t:Vec<_>=pa.texture_bindings.iter().map(|b|b.texture).collect();expected_t.sort_unstable();expected_t.dedup();
+        let mut expected_s:Vec<_>=pa.texture_bindings.iter().map(|b|b.sampler_index).collect();expected_s.sort_unstable();expected_s.dedup();
+        if prepared.fragment_texture_slots!=expected_t||prepared.fragment_sampler_slots!=expected_s||!prepared.vertex_texture_slots.is_empty()||!prepared.vertex_sampler_slots.is_empty(){
+            return Err(GraphicsError::BackendError("V46 texture/sampler Metal reflection mismatch".into()));
+        }
+        Ok(CompiledRdna2Pipeline{uses_textures:!expected_t.is_empty(),msl:compiled.msl,prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>)})
     },move |draw| {
         let prepared=draw.prepared.downcast_ref::<PreparedRenderPipeline>().ok_or(GraphicsError::NativeMetalRequired)?;
         let vertex:Vec<_>=draw.vertex_buffers.iter().map(|b|MetalBufferStream{slot:b.slot,bytes:&b.bytes}).collect();
@@ -413,8 +418,39 @@ fn install_metal_backend(
             Some((d,DepthState{compare,write:draw.depth_state[1]!=0}))
         }else{None};
         let stencil=if depth.is_some()&&draw.stencil[0]!=0{Some((draw.stencil,draw.stencil_reference))}else{None};
+
+        // PHOENIX_V46_FIRST_DRAW_RECOVERY: upload only the actual resolved
+        // view, and bind all reflected fragment texture/sampler slots.
+        let mut uploaded=Vec::new();
+        for tex in draw.textures {
+            if tex.visibility!=5{return Err(GraphicsError::InvalidDescriptor);}
+            let expanded;
+            let bytes=match tex.format {
+                TextureFormat::Rgba8Unorm=>tex.bytes,
+                TextureFormat::R8Unorm=>{expanded=tex.bytes.iter().flat_map(|&r|[r,0,0,255]).collect::<Vec<_>>();expanded.as_slice()},
+                _=>return Err(GraphicsError::Unsupported("V46 sampled format")),
+            };
+            let desc=Rgba8TextureDesc::new(tex.width as usize,tex.height as usize,1).map_err(backend_error)?;
+            let level=Rgba8MipLevel::new_packed(0,tex.width as usize,tex.height as usize,bytes);
+            uploaded.push((tex.slot,MetalRgba8Texture::upload(v44_render_gpu.device(),desc,&[level]).map_err(backend_error)?));
+        }
+        let mut native_samplers=Vec::new();
+        for item in draw.samplers {
+            if item.visibility!=5{return Err(GraphicsError::InvalidDescriptor);}
+            let s=item.desc;
+            let mut desc=SamplerDesc::nearest_clamp();
+            use xenora_texture::FilterMode;
+            if s.filter&!0x15!=0||s.mip_lod_bias!=0.||s.min_lod!=0.||s.max_lod.is_nan()||s.max_lod<0.{return Err(GraphicsError::InvalidDescriptor);}
+            let f=|mask|if s.filter&mask!=0{FilterMode::Linear}else{FilterMode::Nearest};
+            desc.min_filter=f(0x10);desc.mag_filter=f(4);desc.mip_filter=f(1);desc.min_lod=s.min_lod;desc.max_lod=s.max_lod;
+            let address=|mode|match mode{D3D12_TEXTURE_ADDRESS_MODE_CLAMP=>Ok(AddressMode::ClampToEdge),D3D12_TEXTURE_ADDRESS_MODE_WRAP=>Ok(AddressMode::Wrap),D3D12_TEXTURE_ADDRESS_MODE_MIRROR=>Ok(AddressMode::Mirror),D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE=>Ok(AddressMode::MirrorOnce),D3D12_TEXTURE_ADDRESS_MODE_BORDER=>Ok(AddressMode::ClampToBorder),_=>Err(GraphicsError::InvalidDescriptor)};
+            desc.address_u=address(s.address_u)?;desc.address_v=address(s.address_v)?;desc.border_color=border_color(s)?;
+            native_samplers.push((item.slot,MetalSampler::new(v44_render_gpu.device(),desc).map_err(backend_error)?));
+        }
+        let textures:Vec<_>=uploaded.iter().map(|(slot,texture)|xenora_metal::MetalTextureBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,texture}).collect();
+        let samplers:Vec<_>=native_samplers.iter().map(|(slot,sampler)|xenora_metal::MetalSamplerBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,sampler}).collect();
         v44_render_gpu.render_with_resource_bindings(prepared,&vertex,&constants,None,draw.vertex_count,1,
-            [draw.viewport.0,draw.viewport.1],draw.clear,draw.initial,&[],&[],None,depth,stencil).map_err(backend_error)
+            [draw.viewport.0,draw.viewport.1],draw.clear,draw.initial,&textures,&samplers,None,depth,stencil).map_err(backend_error)
     });
 
     // V36: compile the exact shader pair and use the prepared native cache.

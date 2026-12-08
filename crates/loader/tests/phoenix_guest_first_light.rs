@@ -873,6 +873,7 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
 
 #[test]
 fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
+    let _lock = gpu_test_lock();
     let Ok(gpu) = NativeCompute::new() else {
         eprintln!("skipping native Metal CBV128 guest test: no Metal device");
         return;
@@ -1235,13 +1236,13 @@ fn numeric_wave64_fssm(vs_code: &[u8], ps_code: &[u8]) -> Vec<u8> {
     put32(&mut p, VS_ROOTS + 12, 2);
     p[VS_ROOTS + 16] = 0;
     p[VS_ROOTS + 17] = 0;
-    // Used: CBV at descriptor slot 0, 256 bytes, read through s0.
+    // Used: four-dword CBV descriptor at slot 0, read through s0.
     p[VS_USED] = 2;
     p[VS_USED + 1] = 3;
     put32(&mut p, VS_USED + 4, 0);
     put32(&mut p, VS_USED + 8, 2);
     put32(&mut p, VS_USED + 12, 0);
-    p[VS_USED + 16] = 64;
+    p[VS_USED + 16] = 4;
     p[VS_USED + 17] = 0;
     p[VS_USED + 18] = 0;
     let mut fssm = vec![0u8; 16];
@@ -1302,7 +1303,7 @@ fn install_v44_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
             Ok(CompiledRdna2Pipeline {
                 uses_textures: compiled.msl.contains("texture2d<float>"),
                 msl: compiled.msl,
-                prepared: Some(Arc::new(prepared) as Arc<dyn std::any::Any + Send + Sync>),
+                prepared: Some(prepared as Arc<dyn std::any::Any + Send + Sync>),
             })
         },
         move |draw| {
@@ -1351,23 +1352,19 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     };
     let gpu = Arc::new(gpu);
 
-    struct EnvGuard;
+    // The other acceptance cases share GPU_TEST_LOCK. The installer also
+    // removes inherited experimental ABI switches before running this binary.
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            // SAFETY: the GPU test lock serializes every environment read and
-            // write in this test binary; no other thread observes the values.
-            unsafe {
-                std::env::remove_var("XENORA_PHOENIX_V36_GRAPHICS");
-                std::env::remove_var("XENORA_PHOENIX_V44_EXPLICIT");
+            for (name, old) in &self.0 {
+                // SAFETY: this test binary serializes its guest tests.
+                unsafe { match old { Some(value) => std::env::set_var(name,value), None => std::env::remove_var(name) } }
             }
         }
     }
-    // SAFETY: see `EnvGuard::drop`.
-    unsafe {
-        std::env::set_var("XENORA_PHOENIX_V36_GRAPHICS", "1");
-        std::env::set_var("XENORA_PHOENIX_V44_EXPLICIT", "1");
-    }
-    let _env = EnvGuard;
+    let _env=EnvGuard(["XENORA_PHOENIX_V36_GRAPHICS","XENORA_PHOENIX_V44_EXPLICIT","XENORA_GRAPHICS_TRACE","XENORA_SLOT86_TRACE"].into_iter().map(|name| (name,std::env::var_os(name))).collect());
+    for (name, _) in &_env.0 { unsafe { std::env::set_var(name,"1"); } }
 
     let routines: Vec<Vec<u8>> = (0..90).map(vcall_code).collect();
     let mut g = Guest::new(
@@ -1524,6 +1521,7 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     g.memory.write_u32(vh_desc, 0).unwrap();
     g.memory.write_u32(vh_desc + 4, 1).unwrap();
     g.memory.write_u32(vh_desc + 8, 1).unwrap(); // shader visible
+    g.memory.write_u32(vh_desc + 12, 0).unwrap(); // NodeMask
     assert_eq!(vcall(&mut g, 14, &[device, vh_desc, iid_h, out]), 0);
     let view_heap = g.u64_at(out);
     assert_eq!(vcall(&mut g, 9, &[view_heap, out]), out);
@@ -1562,9 +1560,11 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     .collect();
     g.memory.write_bytes(buf_ptr, &verts).unwrap();
     let buf_gpu = vcall(&mut g, 11, &[buf]);
-    let cbv_gpu = (buf_gpu + 255) & !255u64;
+    // Keep the CBV disjoint from all 96 vertex bytes, including an aligned VB.
+    let cbv_gpu = (buf_gpu + 512 + 255) & !255u64;
     assert!(cbv_gpu + 256 <= buf_gpu + 2048, "CBV window inside upload buffer");
     let cbv_offset = cbv_gpu - buf_gpu;
+    assert!(cbv_offset >= 96);
 
     let cbv_desc = base + 0x1b0;
     g.memory.write_u64(cbv_desc, cbv_gpu).unwrap();
@@ -1652,7 +1652,13 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
         for (i, f) in color.iter().enumerate() {
             cbv[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
         }
-        g.memory.write_bytes(buf_ptr + cbv_offset, &cbv).unwrap();
+        // Both contents and the descriptor's live GPU address change. The
+        // second CBV is disjoint from the first and from the vertex buffer.
+        let frame_offset = cbv_offset + (frame_idx as u64) * 256;
+        assert!(frame_offset + 256 <= 2048);
+        g.memory.write_bytes(buf_ptr + frame_offset, &cbv).unwrap();
+        g.memory.write_u64(cbv_desc, buf_gpu + frame_offset).unwrap();
+        assert_eq!(vcall(&mut g, 17, &[device, cbv_desc, view_cpu]), 0);
         if frame_idx > 0 {
             assert_eq!(vcall(&mut g, 10, &[list, alloc, 0]), 0);
         }
@@ -1686,11 +1692,7 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
         g.memory.write_u32(barrier_addr + 24, 0).unwrap();
         assert_eq!(vcall(&mut g, 26, &[list, 1, barrier_addr]), 0);
         assert_eq!(vcall(&mut g, 9, &[list]), 0);
-        eprintln!(
-            "[V44-DBG] queue={queue:#x} list={list:#x} qvt={:#x} slot10={:#x}",
-            g.u64_at(queue),
-            g.u64_at(g.u64_at(queue) + 80)
-        );
+        eprintln!("[V46-WITNESS] submit frame={frame_idx} queue={queue:#x} list={list:#x}");
         assert_eq!(vcall(&mut g, 10, &[queue, 1, lists_arr]), 0);
         assert_eq!(vcall(&mut g, 14, &[queue, fence, frame_idx as u64 + 1]), 0);
         {

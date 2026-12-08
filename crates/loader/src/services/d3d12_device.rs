@@ -7438,7 +7438,7 @@ fn slot86_create_pipeline_state(
     } else {
         Vec::new()
     };
-    let spec = match crate::graphics_pipeline::PipelineSpec::derive_with_textures_v366(
+    let mut spec = match crate::graphics_pipeline::PipelineSpec::derive_with_textures_v366(
         &parsed,
         crate::cci::ShaderStage::Vertex,
         user_sgprs.unwrap_or(0),
@@ -7460,6 +7460,43 @@ fn slot86_create_pipeline_state(
         }
     };
 
+
+    // PHOENIX_V48_VERTEX_FETCH: change only the exact numeric vertex program
+    // with a fully checked, explicit fetch contract. Ordinary numeric and
+    // authored shaders continue to use their existing paths.
+    let mut linked_vertex=None;
+    if v36_pair && std::env::var_os("XENORA_PHOENIX_V48_FETCH").is_some_and(|v|v=="1") {
+        let result=(|| -> Result<Option<(Vec<u8>,xenora_shader::GraphicsAbi)>,&'static str> {
+            let Some(at)=xenora_shader::phoenix_v48_fetch_call(vertex_code)? else{return Ok(None);};
+            let record=&numeric[0].record;
+            if record.slot!="VS"||record.wave32{return Err("V48 vertex stage identity");}
+            // The link pair is clobbered by SWAPPC; no root or descriptor
+            // may supply it as a data source in the ordinary graphics ABI.
+            let overlaps=|base:u8,words:u32|u32::from(base)<6 && u32::from(base).saturating_add(words)>4;
+            if record.roots.iter().any(|r|overlaps(r.user_data,r.words))||record.used.iter().any(|u|overlaps(u.user_data,u32::from(u.descriptor_words))){return Err("V48 fetch link pair overlaps resource metadata");}
+            let (_,blob)=shaders.iter().find(|(stage,_)|*stage==crate::cci::ShaderStage::Vertex).ok_or("V48 vertex container absent")?;
+            let fetched=crate::cci::phoenix_v48_fetch_inputs(blob,vertex_code)?;
+            let layout=parsed.input_layout().map_err(|_|"V48 input layout")?;
+            if layout.count as usize!=elements.len(){return Err("V48 input layout count");}
+            let mut names=Vec::new();
+            for i in 0..elements.len(){
+                let address=layout.pointer.checked_add((i*32)as u64).ok_or("V48 input element address")?;
+                let name=m.read_u64(address).map_err(|_|"V48 input semantic pointer")?;
+                names.push(phoenix_v48_semantic(m,name)?);
+            }
+            let abi=phoenix_v48_remap_fetch(&spec.abi,&elements,&names,&fetched)?;
+            let code=xenora_shader::phoenix_v48_link_fetch(vertex_code,at,&abi)?;
+            if trace{eprintln!("[PHOENIX-V48-FETCH-ABI] call_offset={at:#x} inputs={} attributes={:?} executable_bytes={}",fetched.len(),abi.vertex_attributes,code.len());}
+            Ok(Some((code,abi)))
+        })();
+        match result{
+            Ok(Some((code,abi)))=>{spec.abi=abi;linked_vertex=Some(code);},
+            Ok(None)=>{},
+            Err(reason)=>{if trace{eprintln!("[PHOENIX-V48-FETCH-REJECT] {reason}");}return Ok(UNSUPPORTED);}
+        }
+    }
+    let vertex_code=linked_vertex.as_deref().unwrap_or(vertex_code);
+
     let mut o = objects.lock().map_err(|_| FAULT)?;
     let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
         if trace { eprintln!("[SLOT86] device validation rejected: invalid device object"); }
@@ -7476,7 +7513,10 @@ fn slot86_create_pipeline_state(
             if !std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v|v=="1") || numeric.iter().any(|p|p.record.wave32) {
                 Err(GraphicsError::Unsupported("V36 Wave64 graphics not enabled or mixed stage widths"))
             }else if let Some(root)=v36_root_signature {
-                g.phoenix_v36_create_graphics_pipeline(dev_handle,vertex_code,pixel_code,&numeric[0].record,&numeric[1].record,root,&spec,crate::graphics_pipeline::phoenix_v368_depth_state(&parsed).unwrap_or([8,0]),crate::graphics_pipeline::phoenix_v371_stencil_state(&parsed).unwrap_or([0;7]))
+                match (crate::graphics_pipeline::phoenix_v368_depth_state(&parsed),crate::graphics_pipeline::phoenix_v371_stencil_state(&parsed)){
+                    (Some(depth),Some(stencil))=>g.phoenix_v36_create_graphics_pipeline(dev_handle,vertex_code,pixel_code,&numeric[0].record,&numeric[1].record,root,&spec,depth,stencil),
+                    _=>Err(GraphicsError::Unsupported("V46 invalid depth/stencil state")),
+                }
             }else{Err(GraphicsError::Unsupported("V36 direct root signature missing"))}
         }else if numeric.len()==2&&numeric.iter().any(|p|!p.record.roots.is_empty()){
             g.phoenix_v27_create_direct_pipeline(dev_handle,vertex_code,pixel_code,&numeric[0].record,&numeric[1].record,&spec.abi)
@@ -15914,4 +15954,95 @@ fn phoenix_v37_0_bgra_allocation(){
     assert_eq!(phoenix_v368_placed_shape(&raw,&cv,6),Some((16777216,false)));
     cv[..4].copy_from_slice(&65u32.to_le_bytes());assert!(phoenix_v368_placed_shape(&raw,&cv,6).is_none());
     d[64..68].copy_from_slice(&2u32.to_le_bytes());assert!(phoenix_v367_a8_allocation(&d,true).is_none());
+}
+
+
+// PHOENIX_V48_VERTEX_FETCH
+fn phoenix_v48_semantic(memory:&GuestMemory,address:u64)->Result<String,&'static str>{
+    if address==0{return Err("V48 null input semantic");}
+    let mut bytes=Vec::new();
+    for i in 0..129u64 {
+        let mut one=[0u8;1];
+        memory.read_bytes(address.checked_add(i).ok_or("V48 semantic address overflow")?,&mut one).map_err(|_|"V48 semantic read")?;
+        if one[0]==0{
+            if bytes.is_empty(){return Err("V48 empty semantic");}
+            return String::from_utf8(bytes).map(|x|x.to_ascii_uppercase()).map_err(|_|"V48 semantic text");
+        }
+        if !one[0].is_ascii_alphanumeric()&&one[0]!=b'_'{return Err("V48 invalid semantic character");}
+        bytes.push(one[0]);
+    }
+    Err("V48 semantic too long")
+}
+
+fn phoenix_v48_remap_fetch(
+    abi:&xenora_shader::GraphicsAbi,
+    elements:&[crate::graphics_pipeline::InputElement],
+    names:&[String],
+    fetched:&[crate::cci::PhoenixV48FetchInput],
+)->Result<xenora_shader::GraphicsAbi,&'static str>{
+    if elements.is_empty()||elements.len()!=names.len()||elements.len()!=abi.vertex_attributes.len()||fetched.is_empty()||fetched.len()>elements.len(){return Err("V49 incomplete fetch/layout mapping");}
+    let mut remapped=abi.clone();
+    let mut seen=std::collections::BTreeSet::new();
+    for f in fetched{
+        let mut matches=elements.iter().zip(names).enumerate().filter(|(_, (e,n))|n.as_str()==f.semantic.as_str()&&e.semantic_index==f.semantic_index);
+        let (i,(e,_))=matches.next().ok_or("V48 fetch semantic absent in input layout")?;
+        if matches.next().is_some()||!seen.insert(i){return Err("V48 ambiguous fetch semantic");}
+        let format=e.vertex_format().map_err(|_|"V48 fetch vertex format")?;
+        let component_type=match e.format{3|7|17|30|42=>1,32=>2,2|6|16|28|31|41=>3,_=>return Err("V48 fetch component format")};
+        let a=&mut remapped.vertex_attributes[i];
+        if e.classification!=0||e.step_rate!=0||format.components()<f.components||f.component_type!=component_type||a.format!=format||u32::from(a.buffer)!=e.slot||a.offset!=e.offset{
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){eprintln!("[PHOENIX-V50-LAYOUT] semantic={}:{} layout_format={} layout_components={} shader_type={} shader_components={}",f.semantic,f.semantic_index,e.format,format.components(),f.component_type,f.components);}
+            return Err("V48 fetch input type/layout mismatch");
+        } // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
+        a.vgpr=f.vgpr;
+    }
+    // Remove unused shader inputs, but preserve the original stride of
+    // every retained stream. Never compact the guest's vertex records.
+    remapped.vertex_attributes=remapped.vertex_attributes.into_iter().enumerate()
+        .filter_map(|(i,a)|seen.contains(&i).then_some(a)).collect();
+    let slots:std::collections::BTreeSet<u8>=remapped.vertex_attributes.iter().map(|a|a.buffer).collect();
+    remapped.vertex_buffers.retain(|b|slots.contains(&b.slot));
+    xenora_shader::validate_graphics_abi(&remapped).map_err(|_|"V49 remapped graphics ABI")?;
+    Ok(remapped)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v48_fetch_mapping_uses_real_semantics(){
+    use xenora_shader::{GraphicsAbi,VertexBuffer,VertexAttribute,VertexFormat,InputRate};
+    use crate::{cci::PhoenixV48FetchInput,graphics_pipeline::InputElement};
+    let elements=[InputElement{semantic_index:0,format:16,slot:0,offset:0,classification:0,step_rate:0},InputElement{semantic_index:0,format:28,slot:0,offset:8,classification:0,step_rate:0}];
+    let abi=GraphicsAbi{vertex_buffers:vec![VertexBuffer{slot:0,stride:12,step_rate:InputRate::PerVertex}],vertex_attributes:vec![VertexAttribute{vgpr:0,buffer:0,offset:0,format:VertexFormat::Float32x2},VertexAttribute{vgpr:2,buffer:0,offset:8,format:VertexFormat::Unorm8x4}],..Default::default()};
+    let names=[String::from("POSITION"),String::from("COLOR")];
+    let plan=[PhoenixV48FetchInput{semantic:"COLOR".into(),semantic_index:0,component_type:3,vgpr:8,components:4},PhoenixV48FetchInput{semantic:"POSITION".into(),semantic_index:0,component_type:3,vgpr:2,components:2}];
+    let x=phoenix_v48_remap_fetch(&abi,&elements,&names,&plan).unwrap();
+    assert_eq!(x.vertex_attributes[0].vgpr,2);assert_eq!(x.vertex_attributes[1].vgpr,8);
+    let mut bad=plan.clone();bad[1].vgpr=9;assert!(phoenix_v48_remap_fetch(&abi,&elements,&names,&bad).is_err());
+    let mut bad=plan.clone();bad[1].semantic="OTHER".into();assert!(phoenix_v48_remap_fetch(&abi,&elements,&names,&bad).is_err());
+    let mut bad=plan.clone();bad[1].component_type=1;assert!(phoenix_v48_remap_fetch(&abi,&elements,&names,&bad).is_err());
+}
+
+
+// PHOENIX_V49_SIGNATURE_RECOVERY
+#[cfg(test)]
+#[test]
+fn phoenix_v49_unused_input_preserves_real_stride() {
+    use xenora_shader::{GraphicsAbi,VertexBuffer,VertexAttribute,VertexFormat,InputRate};
+    use crate::{cci::PhoenixV48FetchInput,graphics_pipeline::InputElement};
+    let elem=|offset,format|InputElement{semantic_index:0,format,slot:0,offset,classification:0,step_rate:0};
+    let elements=[elem(0,28),elem(4,16),elem(12,16)];
+    let abi=GraphicsAbi{vertex_buffers:vec![VertexBuffer{slot:0,stride:20,step_rate:InputRate::PerVertex}],
+        vertex_attributes:vec![VertexAttribute{vgpr:0,buffer:0,offset:0,format:VertexFormat::Unorm8x4},
+            VertexAttribute{vgpr:4,buffer:0,offset:4,format:VertexFormat::Float32x2},
+            VertexAttribute{vgpr:6,buffer:0,offset:12,format:VertexFormat::Float32x2}],..Default::default()};
+    let names=["UNUSED".into(),"POSITION".into(),"TEXCOORD".into()];
+    let plan=[PhoenixV48FetchInput{semantic:"TEXCOORD".into(),semantic_index:0,component_type:3,vgpr:8,components:2},
+        PhoenixV48FetchInput{semantic:"POSITION".into(),semantic_index:0,component_type:3,vgpr:4,components:2}];
+    let out=phoenix_v48_remap_fetch(&abi,&elements,&names,&plan).unwrap();
+    assert_eq!(out.vertex_buffers[0].stride,20);
+    assert_eq!(out.vertex_attributes.len(),2);
+    assert_eq!((out.vertex_attributes[0].offset,out.vertex_attributes[0].vgpr),(4,4));
+    assert_eq!((out.vertex_attributes[1].offset,out.vertex_attributes[1].vgpr),(12,8));
+    let mut bad=plan.clone();bad[0].semantic="MISSING".into();
+    assert!(phoenix_v48_remap_fetch(&abi,&elements,&names,&bad).is_err());
 }

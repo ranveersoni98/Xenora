@@ -2517,3 +2517,238 @@ fn phoenix_v42_two_word_table_address_contract() {
     assert!(record.phoenix_v373_resource_plan().is_err());
     assert!(record.phoenix_v42_resource_diagnostics().iter().any(|s|s.contains("classification=unsupported-root-form")));
 }
+
+
+// PHOENIX_V48_VERTEX_FETCH
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct PhoenixV48FetchInput {
+    pub semantic:String,
+    pub semantic_index:u32,
+    pub component_type:u32,
+    pub vgpr:u8,
+    pub components:u8,
+}
+#[derive(Clone,Debug)]
+struct PhoenixV48SignatureInput {
+    semantic:String,index:u32,component_type:u32,system_value:u32,register:u32,mask:u8,read_mask:u8,
+}
+
+fn phoenix_v48_signature(part:&[u8])->Result<Vec<PhoenixV48SignatureInput>,&'static str>{
+    // Public ISG1 signature: count, record offset, 32-byte records.
+    let count=v2_u32(part,0)? as usize;
+    let start=v2_u32(part,4)? as usize;
+    if !(1..=32).contains(&count)||start<8||start%4!=0{return Err("V48 ISG1 header");}
+    let end=start.checked_add(count*32).ok_or("V48 ISG1 extent")?;
+    let entries=v2_span(part,start,count*32)?;
+    let mut result=Vec::new();
+    for r in entries.chunks_exact(32){
+        if v2_u32(r,0)?!=0{return Err("V48 nonzero signature stream");}
+        let off=v2_u32(r,4)? as usize;
+        if off<end{return Err("V48 signature string overlaps records");}
+        let tail=part.get(off..).ok_or("V48 signature string offset")?;
+        let len=tail.iter().take(129).position(|v|*v==0).ok_or("V48 signature name length")?;
+        if len==0||!tail[..len].iter().all(|c|c.is_ascii_alphanumeric()||*c==b'_'){return Err("V48 signature semantic name");}
+        let semantic=std::str::from_utf8(&tail[..len]).map_err(|_|"V48 signature text")?.to_ascii_uppercase();
+        let input=PhoenixV48SignatureInput{semantic,index:v2_u32(r,8)?,system_value:v2_u32(r,12)?,component_type:v2_u32(r,16)?,register:v2_u32(r,20)?,mask:r[24],read_mask:r[25]};
+        if input.mask==0||input.mask&!15!=0||input.read_mask&!input.mask!=0{return Err("V49 signature mask");}
+        if result.iter().any(|p:&PhoenixV48SignatureInput|p.register==input.register||(p.semantic==input.semantic&&p.index==input.index)){return Err("V48 ambiguous signature input");}
+        result.push(input);
+    }
+    Ok(result)
+}
+
+fn phoenix_v48_fetch_table(header:&[u8],signature:&[PhoenixV48SignatureInput])->Result<Vec<PhoenixV48FetchInput>,&'static str>{
+    // Experimental FSSM v0x101 header contract. These offsets are a bounded
+    // hypothesis until witnessed on the user's local, authorized corpus.
+    // Never scan other offsets or infer unknown record kinds from code.
+    const START:usize=0x138;
+    const COUNT:usize=0x1d8;
+    if header.get(..4)!=Some(&b"FSSM"[..])||v2_u32(header,4)?!=0x101{return Err("V48 fetch header version");}
+    let count=v2_u32(header,COUNT)? as usize;
+    if !(1..=32).contains(&count)||START+count*5>COUNT{return Err("V48 fetch record count/header layout");}
+    let records=v2_span(header,START,count*5)?;
+    let mut out=Vec::new();
+    let mut occupied=[false;256];
+    for rec in records.chunks_exact(5){
+        let kind=rec[0];let register=u32::from(rec[1]);let mask=rec[2];let vgpr=rec[3];
+        let components=rec[4].checked_add(1).filter(|n|(1..=4).contains(n)).ok_or("V48 fetch component count")?;
+        // Independently authored subset: kind zero, ordinary contiguous full
+        // format loads. Other kinds and partial/missing components need a
+        // measured contract rather than speculative defaults.
+        if kind!=0 {return Err("V48 unverified fetch record kind");}
+        if mask!=((1u16<<components)-1)as u8{return Err("V48 sparse fetch mask unsupported");}
+        let input=signature.iter().find(|p|p.register==register).ok_or("V48 fetch signature register")?;
+        if input.system_value!=0||input.mask!=mask||!(1..=3).contains(&input.component_type){return Err("V48 signature/fetch mismatch");}
+        let start=usize::from(vgpr);let end=start+usize::from(components);
+        if end>256||occupied[start..end].iter().any(|p|*p){return Err("V48 fetch VGPR overlap");}
+        if out.iter().any(|p:&PhoenixV48FetchInput|p.semantic==input.semantic&&p.semantic_index==input.index){return Err("V48 duplicate fetched semantic");}
+        occupied[start..end].fill(true);
+        out.push(PhoenixV48FetchInput{semantic:input.semantic.clone(),semantic_index:input.index,component_type:input.component_type,vgpr,components});
+    }
+    Ok(out)
+}
+
+/// Resolve metadata only from the exact numeric container that supplied the
+/// vertex program. No raw shader file, arbitrary address, or alternate header
+/// offset is substituted for this validated container.
+pub(crate) fn phoenix_v48_fetch_inputs(container:&[u8],code:&[u8])->Result<Vec<PhoenixV48FetchInput>,&'static str>{
+    let parsed=DxbcContainer::parse(container).map_err(|_|"V48 invalid DXBC")?;
+    if parsed.parts.iter().filter(|p|p.tag==*b"ISG1").count()!=1||parsed.parts.iter().filter(|p|p.tag==*b"DXIL").count()!=1{return Err("V48 unique DXIL/ISG1 required");}
+    let signature=phoenix_v48_signature(parsed.part(b"ISG1").ok_or("V48 ISG1 missing")?)?;
+    let part=parsed.part(b"DXIL").ok_or("V48 DXIL missing")?;
+    let mut found=None;
+    for e in numeric_xdat(part)?{
+        if !matches!(e.kind,0x0c|0x0d){continue;}
+        let blob=v2_span(part,e.offset,e.size)?;
+        let owned;
+        let raw=if e.kind==0x0d{owned=v2_unpack(blob)?;owned.as_slice()}else{blob};
+        let payload=v2_span(raw,16,v2_usize(v2_u64(raw,8)?)?)?;
+        for rec in v2_fssm(raw)?.into_iter().filter(|r|r.slot=="VS"){
+            if v2_span(payload,rec.code_offset,rec.code_size)?!=code{continue;}
+            if found.is_some(){return Err("V48 ambiguous matching native vertex record");}
+            let header=v2_span(raw,0,16usize.checked_add(rec.code_offset).ok_or("V48 header extent")?)?;
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){
+                // Bounded metadata-only evidence. No shader bytes or assets.
+                let count=v2_u32(header,0x1d8).ok();
+                let kinds=count.filter(|n|(1..=32).contains(n)).and_then(|n|v2_span(header,0x138,n as usize*5).ok()).map(|r|r.chunks_exact(5).map(|x|x[0]).collect::<Vec<_>>());
+                eprintln!("[PHOENIX-V48-FETCH-HEADER] header_bytes={} count={count:?} kinds={kinds:?} signature_inputs={}",header.len(),signature.len());
+            }
+            found=Some(phoenix_v49_fetch_contract(header,&signature)?);
+        }
+    }
+    found.ok_or("V48 matching fetch header absent")
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v48_fetch_table_is_semantic_not_declaration_order(){
+    let mut sig=vec![0u8;80];
+    let put=|b:&mut[u8],at:usize,v:u32|b[at..at+4].copy_from_slice(&v.to_le_bytes());
+    put(&mut sig,0,2);put(&mut sig,4,8);
+    for (at,name,reg,mask) in [(8,72,4,3u8),(40,76,1,15u8)]{
+        put(&mut sig,at+4,name);put(&mut sig,at+16,3);put(&mut sig,at+20,reg);sig[at+24]=mask;
+    }
+    sig[72..76].copy_from_slice(b"POS\0");sig[76..80].copy_from_slice(b"COL\0");
+    let sig=phoenix_v48_signature(&sig).unwrap();
+    let mut h=vec![0u8;0x1dc];h[..4].copy_from_slice(b"FSSM");put(&mut h,4,0x101);put(&mut h,0x1d8,2);
+    h[0x138..0x142].copy_from_slice(&[0,1,15,8,3,0,4,3,2,1]);
+    let plan=phoenix_v48_fetch_table(&h,&sig).unwrap();
+    assert_eq!((plan[0].semantic.as_str(),plan[0].vgpr,plan[0].components),("COL",8,4));
+    assert_eq!((plan[1].semantic.as_str(),plan[1].vgpr,plan[1].components),("POS",2,2));
+    let mut bad=h.clone();bad[0x138]=7;assert!(phoenix_v48_fetch_table(&bad,&sig).is_err());
+    let mut bad=h.clone();bad[0x140]=9;assert!(phoenix_v48_fetch_table(&bad,&sig).is_err());
+    let mut bad=h.clone();bad[0x139]=99;assert!(phoenix_v48_fetch_table(&bad,&sig).is_err());
+    let mut bad=h.clone();bad[0x13a]=5;assert!(phoenix_v48_fetch_table(&bad,&sig).is_err());
+    assert!(phoenix_v48_fetch_table(&h[..0x1d8],&sig).is_err());
+}
+
+
+// PHOENIX_V49_SIGNATURE_RECOVERY
+fn phoenix_v49_signature_plan(
+    signature: &[PhoenixV48SignatureInput],
+) -> Result<Vec<PhoenixV48FetchInput>, &'static str> {
+    if signature.is_empty() || signature.len() > 32 {
+        return Err("V49 vertex signature count");
+    }
+    let read_info = signature.iter().any(|s| s.read_mask != 0);
+    let mut active: Vec<_> = signature.iter()
+        .filter(|s| !read_info || s.read_mask != 0).collect();
+    active.sort_by_key(|s| s.register);
+    let mut result = Vec::with_capacity(active.len());
+    let mut previous = None;
+    for (ordinal, entry) in active.into_iter().enumerate() {
+        if entry.system_value != 0 || entry.semantic.starts_with("SV_") {
+            return Err("V49 system vertex input needs explicit hardware ABI");
+        }
+        if previous == Some(entry.register) || entry.register >= 32 {
+            return Err("V49 ambiguous or out-of-range signature register");
+        }
+        previous = Some(entry.register);
+        let components = entry.mask.count_ones() as u8;
+        if components == 0 || components > 4 || entry.mask != ((1u16 << components)-1) as u8
+            || entry.read_mask & !entry.mask != 0 || !(1..=3).contains(&entry.component_type) {
+            return Err("V49 sparse/invalid vertex signature component contract");
+        }
+        let vgpr = u8::try_from(4usize + ordinal*4).map_err(|_| "V49 VGPR extent")?;
+        result.push(PhoenixV48FetchInput {
+            semantic: entry.semantic.clone(), semantic_index: entry.index,
+            component_type: entry.component_type, vgpr, components,
+        });
+    }
+    if result.is_empty() { return Err("V49 no active vertex attributes"); }
+    Ok(result)
+}
+
+fn phoenix_v49_fetch_contract(header: &[u8], signature: &[PhoenixV48SignatureInput])
+    -> Result<Vec<PhoenixV48FetchInput>, &'static str>
+{
+    if header.get(..4) != Some(&b"FSSM"[..]) || v2_u32(header,4)? != 0x101 {
+        return Err("V49 unsupported FSSM envelope");
+    }
+    // Keep the previously authored kind-zero fixture valid, but do not
+    // transplant its speculative record-field interpretation into kind six.
+    let count = v2_u32(header,0x1d8)? as usize;
+    if !(1..=32).contains(&count) { return Err("V49 fetch metadata count"); }
+    let records = v2_span(header,0x138,count*5)?;
+    if records.chunks_exact(5).all(|r| r[0] == 0) {
+        return phoenix_v48_fetch_table(header,signature);
+    }
+    if v2_u32(header,0x10)? != 6 || !records.chunks_exact(5).all(|r| r[0] == 6) {
+        return Err("V49 unsupported vertex signature metadata generation");
+    }
+    let plan = phoenix_v49_signature_plan(signature)?;
+    // Corroborate the signature against the bounded header count observed
+    // by V48. Other record bytes are NOT claimed to be physical registers.
+    if count != signature.len() && count != plan.len() {
+        return Err("V49 header/signature count disagreement");
+    }
+    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        use std::sync::{Mutex, OnceLock};
+        static SEEN: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
+        let message = format!("[PHOENIX-V49-FETCH-PLAN] declared={} active={} plan={plan:?}",signature.len(),plan.len());
+        if let Ok(mut set) = SEEN.get_or_init(||Mutex::new(std::collections::BTreeSet::new())).lock() {
+            if set.len() < 128 && set.insert(message.clone()) { eprintln!("{message}"); }
+        }
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v49_signature_order_and_read_masks() {
+    let input = |name:&str, register, mask, read_mask| PhoenixV48SignatureInput {
+        semantic:name.into(),index:0,component_type:3,system_value:0,register,mask,read_mask,
+    };
+    let sig = vec![input("UV",7,3,3),input("UNUSED",2,15,0),input("POSITION",0,3,3),input("COLOR",4,15,15)];
+    let plan=phoenix_v49_signature_plan(&sig).unwrap();
+    let mapped:Vec<_>=plan.iter().map(|p|(p.semantic.as_str(),p.vgpr,p.components)).collect();
+    assert_eq!(mapped,[("POSITION",4,2),("COLOR",8,4),("UV",12,2)]);
+    let mut bad=sig.clone();bad[0].read_mask=8;
+    assert!(phoenix_v49_signature_plan(&bad).is_err());
+    let mut bad=sig.clone();bad[0].register=4;
+    assert!(phoenix_v49_signature_plan(&bad).is_err());
+    let mut bad=sig.clone();bad[0].system_value=6;
+    assert!(phoenix_v49_signature_plan(&bad).is_err());
+    let mut bad=sig.clone();bad[0].mask=5;bad[0].read_mask=1;
+    assert!(phoenix_v49_signature_plan(&bad).is_err());
+    // No read-mask information: retain every declared input, rather than
+    // assuming unread or shifting a later physical register down.
+    let mut all=sig.clone();for p in &mut all {p.read_mask=0;}
+    assert_eq!(phoenix_v49_signature_plan(&all).unwrap().len(),4);
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v49_kind6_metadata_is_not_a_vgpr_address() {
+    let sig=[PhoenixV48SignatureInput{semantic:"POSITION".into(),index:0,
+        component_type:3,system_value:0,register:3,mask:3,read_mask:3}];
+    let mut h=vec![0u8;0x308];
+    h[..4].copy_from_slice(b"FSSM");h[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    h[0x10..0x14].copy_from_slice(&6u32.to_le_bytes());h[0x1d8..0x1dc].copy_from_slice(&1u32.to_le_bytes());
+    // Unknown bytes in the old guessed VGPR field must not choose a VGPR.
+    h[0x138..0x13d].copy_from_slice(&[6,3,3,99,0]);
+    let plan=phoenix_v49_fetch_contract(&h,&sig).unwrap();assert_eq!(plan[0].vgpr,4);
+    h[0x138]=7;assert!(phoenix_v49_fetch_contract(&h,&sig).is_err());
+    h[0x138]=6;h[0x10]=5;assert!(phoenix_v49_fetch_contract(&h,&sig).is_err());
+    assert!(phoenix_v49_fetch_contract(&h[..100],&sig).is_err());
+}

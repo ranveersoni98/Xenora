@@ -287,6 +287,12 @@ impl PersistentSession {
         Ok(self)
     }
 
+    /// Install the ordinary startup files, including in replay mode.
+    pub fn with_startup_files(mut self, files: Vec<(String, Vec<u8>)>) -> Result<Self, FirstFailure> {
+        self.inner = self.inner.with_startup_files(files)?;
+        Ok(self)
+    }
+
     /// Run the guest until it consumes the stop request, then check that it
     /// finished the protocol with no open runtime handles.
     pub fn launch(self) -> Result<PersistentReport, FirstFailure> {

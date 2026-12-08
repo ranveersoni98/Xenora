@@ -189,6 +189,15 @@ impl RuntimeSession {
         Ok(self)
     }
 
+    /// Install owned file snapshots in this session's synthetic C: drive.
+    /// The drive validates the whole batch before making any file visible.
+    pub fn with_startup_files(self, files: Vec<(String, Vec<u8>)>) -> Result<Self, FirstFailure> {
+        self.state
+            .install_startup_files(files)
+            .map_err(|message| FirstFailure::new(FailurePhase::Config, "startup-files", message))?;
+        Ok(self)
+    }
+
     /// Compose the registry and run one application to its first observable
     /// exit. The session is consumed, so a later attempt needs a fresh one.
     pub fn launch(self) -> Result<StartupReport, FirstFailure> {

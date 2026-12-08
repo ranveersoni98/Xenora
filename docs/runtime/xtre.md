@@ -90,6 +90,19 @@ variables for that launch. A row with a name and an empty value supplies an
 empty guest variable. The launch captures the rows with the other program
 inputs. Selecting a different executable clears those inputs.
 
+Call `RuntimeSession::with_startup_files` or `PersistentSession::with_startup_files`
+with a `Vec<(String, Vec<u8>)>` before launch to install explicit binary
+snapshots. The host can obtain bytes for a known canonical guest path with
+`ServicesState::file_contents`. Input paths are relative to the synthetic `C:`
+root, with an optional drive-root prefix. Parent directories must already
+exist. Normalized duplicate names, existing drive entries, invalid names and
+exhausted limits fail with the `config` phase and `startup-files` code
+before any file from that batch becomes visible. A batch supplies at most
+16 MiB of bytes and shares the existing file count and storage budget with
+the rest of that drive. The new files receive the drive's normal timestamps
+and are writable by the receiving guest. A snapshot carries bytes alone.
+Each session owns its drive independently of the host filesystem.
+
 ## Observable milestones
 
 A successful report records these milestones in observed order:

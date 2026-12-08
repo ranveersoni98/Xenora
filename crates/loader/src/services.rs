@@ -142,8 +142,10 @@ mod xaudio2_source;
 mod xaudio2_voice;
 mod xg_linear;
 mod xg_linear_computer;
+mod xgamesave;
 mod xinput;
 mod xnetworking;
+mod xuser;
 mod xsystem_runtime;
 
 use crate::runtime::HResult;
@@ -684,6 +686,8 @@ pub struct ServicesState {
     providers212: Mutex<win32_compat_batch212::Providers212>,
     rpc213: Mutex<win32_compat_batch213::Rpc213>,
     xinput: Mutex<xinput::Slots>,
+    pub(crate) xusers: Mutex<xuser::XUsers>,
+    pub(crate) xgamesaves: Mutex<xgamesave::XGameSaves>,
     xinput_enabled: AtomicBool,
     winsock: Mutex<winsock::Winsock>,
     task_fixture: Mutex<task_fixture::TaskFixture>,
@@ -723,6 +727,20 @@ struct ConsoleState {
 }
 
 impl ServicesState {
+    /// Select the host root below which local XGameSave providers persist.
+    ///
+    /// The root is host configuration, never a guest path. It may be changed
+    /// only before any save provider, container or update exists. Returns
+    /// whether the root was installed.
+    pub fn set_save_root(&self, root: impl Into<std::path::PathBuf>) -> bool {
+        let mut saves = self.xgamesaves.lock().expect("XGameSave state");
+        if saves.has_open_objects() {
+            return false;
+        }
+        saves.root = root.into();
+        true
+    }
+
     pub(crate) fn threadpool(&self) -> &Mutex<threadpool::ThreadpoolState> {
         &self.threadpool
     }
@@ -890,6 +908,8 @@ impl ServicesState {
             providers212: Mutex::default(),
             rpc213: Mutex::default(),
             xinput: Mutex::default(),
+            xusers: Mutex::default(),
+            xgamesaves: Mutex::default(),
             xinput_enabled: AtomicBool::new(true),
             winsock: Mutex::default(),
             task_fixture: Mutex::default(),
@@ -1443,6 +1463,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_exception_data::register(registry);
     msvc_rtti::register(registry);
     crate::runtime_table::register(registry, &state);
+    xuser::register(registry, &state);
+    xgamesave::register(registry, &state);
     com_ext::register_object_methods(registry, &state);
     xaudio2::register(registry, &state);
     wasapi::register(registry, &state);

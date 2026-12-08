@@ -129,6 +129,86 @@ fn atomic_update_persists_enumerates_and_reopens() {
     assert_eq!(reopened.quota().unwrap().limit, DEFAULT_QUOTA_BYTES);
 }
 
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+fn write_v1_snapshot(root: &TempRoot) {
+    // Version 1 had no display-name field. This independently serialized
+    // snapshot keeps the migration honest instead of reusing the writer under
+    // test. `slot` hex-encodes to the storage path below.
+    let entries = {
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&4u16.to_le_bytes());
+        entries.extend_from_slice(&3u32.to_le_bytes());
+        entries.extend_from_slice(b"keep");
+        entries.extend_from_slice(b"abc");
+        entries
+    };
+    let mut header = Vec::new();
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.extend_from_slice(&7u64.to_le_bytes());
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    let checksum = !crc32_update(crc32_update(!0, &header), &entries);
+    let mut bytes = b"XNSAVE01".to_vec();
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes.extend_from_slice(&entries);
+    let directory = root.0.join("containers/736c6f74");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("container.xnsv"), bytes).unwrap();
+}
+
+#[test]
+fn display_names_persist_independently_and_version_one_snapshots_still_load() {
+    let root = TempRoot::new();
+    {
+        let provider = provider(&root);
+        let container = provider.create_container("slot").unwrap();
+        let mut update = container
+            .create_update_with_display_name("Campaign Save")
+            .unwrap();
+        update.write_blob("progress", b"one").unwrap();
+        update.submit().unwrap();
+        assert_eq!(container.info().unwrap().display_name, "Campaign Save");
+        assert!(
+            container
+                .create_update_with_display_name("bad\nname")
+                .is_err()
+        );
+    }
+    let reopened = provider(&root);
+    assert_eq!(
+        reopened
+            .create_container("slot")
+            .unwrap()
+            .info()
+            .unwrap()
+            .display_name,
+        "Campaign Save"
+    );
+
+    let legacy = TempRoot::new();
+    write_v1_snapshot(&legacy);
+    let provider = provider(&legacy);
+    let container = provider.create_container("slot").unwrap();
+    assert_eq!(container.read_blob("keep").unwrap(), b"abc");
+    let info = container.info().unwrap();
+    assert_eq!(info.display_name, "slot");
+    assert_eq!(info.generation, 7);
+}
+
 #[test]
 fn failed_validation_leaves_the_prior_snapshot_unchanged() {
     let root = TempRoot::new();

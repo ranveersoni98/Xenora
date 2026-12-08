@@ -73,23 +73,56 @@ overwritten by a later update.
 - total bytes written in one update: 16 MiB;
 - serialized container snapshot: 64 MiB;
 - blobs per container: 1024;
-- committed containers per provider: 1024.
+- committed containers per provider: 1024;
+- session keys: 1 to 60 bytes of ASCII letters, digits, `_` and `-`.
 
 The 64 MiB snapshot and object-count caps are Xenora host bounds. They are not
 represented as console limits. Quota accounting measures blob payload bytes, not
 filesystem block use or snapshot overhead.
 
-Container information reports the logical name as both `name` and
-`display_name`, a monotonically increasing snapshot generation, payload size,
-blob count and host file modification time. `needs_sync` is always false because
+Container information reports the logical `name`, a monotonically increasing
+snapshot generation, payload size, blob count and host file modification time.
+A version-2 snapshot can persist a custom `display_name`. Version-1 snapshots
+and containers without a custom display name use the logical name. `needs_sync` is always false because
 there is no cloud synchronization. Quota queries scan committed containers and
 report used and remaining payload bytes.
+
+## Sessions
+
+`SaveProvider::open_session` scopes one provider to a validated session key
+below a shared host root. Each session owns an isolated container namespace
+(`<root>/sessions/<session>/containers`) and an independent quota. The
+shared-root provider from `SaveProvider::open` and every other session keep
+separate namespaces, so equal container names in different sessions never
+interact. Session keys are validated before any host path is built and become
+exactly one directory name, so they cannot traverse or collide with the
+container encoding.
+
+`SaveProvider::list_sessions` reports the existing session keys below one
+shared root in deterministic order, failing closed on unexpected entries.
+`SaveProvider::delete_session` removes one session's whole namespace; the
+caller must ensure no provider for that session is still open, and a missing
+session reports `SessionNotFound`. Symlinked session directories, and a
+symlinked `sessions` directory itself, are refused.
+
+## Offline guest service
+
+Xenora registers a partial XUser and XGameSave service for synthetic guests.
+Set the persistence directory with `ServicesState::set_save_root` before the
+guest opens a provider. The service derives separate storage namespaces from
+the synthetic local user and the caller's service configuration ID. A
+configured root can be reopened in a later guest session. Sessions without
+an explicit root use a temporary namespace.
+
+The loader uses the existing offline completion helper for supported async
+calls. Only one process should own a root at a time. This branch exposes the
+root through the host API.
 
 ## Unsupported contracts
 
 The following remain explicit non-goals of this middleware slice:
 
-- guest `XGameSave`, Connected Storage or `xgameruntime` registration;
+- Connected Storage registration; the partial offline `xgameruntime.dll!XGameSave*` surface is separate and remains partial;
 - Xbox Live authentication, user identity, privilege elevation or entitlement;
 - cloud synchronization, conflict resolution, machine-provider distinctions or
   service-configured quota extensions;
@@ -107,6 +140,8 @@ cargo test --locked -p xenora-save
 cargo clippy --locked -j 4 -p xenora-save --all-targets -- -D warnings
 ```
 
+A separate loader witness (`cargo test --locked -p xenora-loader --test guest_xgamesave`) proves local XUser/XGameSave persistence across two fresh guest instances through both the ARM64 DBT path and the x86-64 interpreter entry path. Version-2 snapshots persist the public display name atomically with an update; version-1 snapshots remain readable and use the stable container name as the display string.
+
 The integration tests cover documented valid and invalid container names,
 deferred container publication, exact persistence across provider reopening,
 multi-blob updates, duplicate actions, missing deletes, size and quota rollback,
@@ -114,5 +149,10 @@ corruption fail-closed behavior, nested logical names, deletion with open
 handles, provider and container expiry, concurrent readers and serialized
 writers, distinct empty path segments, symlinked storage refusal, exhaustive
 single-bit corruption of every byte in a small snapshot, every truncated prefix
-of that snapshot, and 10,000 container-handle churn cycles. Evidence is local
-Apple Silicon host evidence only.
+of that snapshot, and 10,000 container-handle churn cycles.
+
+The session suite covers namespace and quota isolation between two sessions and
+the shared root, persistence across session reopening, deterministic session
+listing, invalid session-key refusal before any host path is built, namespace
+removal by session with a missing-session error, and symlinked session storage
+refusal. Evidence is local Apple Silicon host evidence only.

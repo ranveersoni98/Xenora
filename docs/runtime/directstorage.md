@@ -49,17 +49,32 @@ not completed retroactively.
 
 ## Phoenix guest CPU batches
 
-The experimental recovery service for the guest DirectStorage interfaces runs
-submitted CPU file and memory requests in the caller. Each drain reuses one
-input buffer, sized up to the largest accepted request in that drain and
-released when the drain returns. Compressed requests can also allocate a
-decoded buffer. Input and output are each capped at 16 MiB per transfer.
+The experimental guest DirectStorage service defaults to inline CPU file and
+memory transfer. An inline drain reuses one input buffer and releases it on
+return. Compressed requests can also allocate a decoded buffer. Input and
+output are each capped at 16 MiB per transfer.
 
 Short reads and invalid zlib streams leave the destination unchanged. A
 failure in one submit remains pending until the next status marker, whose
 result covers the transfers since the previous marker. The next marker
 starts a new interval. The tests exercise these boundaries with synthetic
-requests on the loader service. The guest CPU batch path is synchronous.
+requests on the loader service.
+
+Set `XENORA_DS_FILE_WORKERS` to an integer from 1 to 4 to use file workers
+with `XENORA_DSTORAGE_FACTORY_X=1`. The loader starts one pool per factory at
+the first file queue. Each worker accepts one pinned positioned read or zlib
+job at a time, with up to 16 MiB of input and 16 MiB of decoded output per
+worker. A worker retains compressed-input scratch until the pool closes.
+Entering 0 selects the default inline path. An invalid value fails file
+queue creation. Memory-source queues always use the guest executor.
+
+The executor dispatches groups of file jobs and publishes results in queue
+order, before each following status marker. Workers have no guest-memory
+access. Submit still waits for the batch, and staged cancellation and close
+retain the experimental service's existing behavior. Reads from the same
+backing share its lock. With `XENORA_DS_REQUEST_TRACE`, the drain reports the
+observed worker job and batch counts, fully read and decoded bytes, read and
+decode time summed across workers, and total elapsed drain time.
 
 ## Compression slice
 

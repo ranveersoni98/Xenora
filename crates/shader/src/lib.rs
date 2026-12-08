@@ -9271,22 +9271,45 @@ pub fn phoenix_v65_descriptor_contract(code:&[u8],allow_dynamic:bool)->Result<(s
 /// set the flag when the stage's root signature really binds a descriptor
 /// table; the flag is not a licence to treat a raw pointer as a descriptor.
 pub fn phoenix_v45_stage_extents(code:&[u8],allow_descriptors:bool)->Result<std::collections::BTreeMap<u8,u32>, &'static str>{
+    phoenix_v66_stage_pointers(code,allow_descriptors,false).map(|(extents,_)|extents)
+}
+
+/// PHOENIX_V66_DYNAMIC_SMEM: the V45 analysis plus register-offset `s_load`.
+///
+/// With `allow_dynamic`, `s_load_dword* s[d], s[b:b+1], sN offset:imm` is
+/// admitted only when `s[b:b+1]` still holds the stage's entry user-data pair
+/// at the load, i.e. it is a root pointer the host binds directly. Such a root
+/// is recorded with the full 64 KiB SMEM window and returned in the dynamic
+/// set; the host snapshots only the bytes that really belong to the guest
+/// resource. A base that was overwritten (a pointer loaded from memory or
+/// computed) is rejected with its provenance; it is never treated as a root.
+pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynamic:bool)
+    ->Result<(std::collections::BTreeMap<u8,u32>,std::collections::BTreeSet<u8>), &'static str>{
     if code.is_empty()||code.len()>1024*1024||code.len()%4!=0{return Err("V27 native shader length");}
     let code=phoenix_v47_graphics_extent(code)?;
     if code.is_empty(){return Err("V27 padding-only program");}
     let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"V27 decode")?;
     let mut extents=std::collections::BTreeMap::<u8,u32>::new();
+    let mut dynamic=std::collections::BTreeSet::<u8>::new();
+    // SGPRs still holding their entry user-data value.
+    let mut entry=[true;256];
     let mut ended=false;
     for item in decoded{
         if ended{return Err("V27 instruction after end program");}
         match item.instruction{
             Instruction::EndProgram=>ended=true,
+            Instruction::NativeScalarPointerLoadReg{base,offset,dwords,dst,soffset}=>{
+                if !allow_dynamic{return Err("V55 dynamic SMEM requires live bounded root region");}
+                if base%2!=0||usize::from(base)+2>106||offset%4!=0||!matches!(dwords,1|2|4|8|16)||usize::from(dst)+usize::from(dwords)>106||soffset>105{return Err("V66 invalid dynamic SMEM shape");}
+                if item.branch_target().is_some(){return Err("V66 dynamic SMEM in control flow");}
+                if !(entry[usize::from(base)]&&entry[usize::from(base)+1]){return Err("V66 dynamic SMEM base is a derived pointer, not an entry root");}
+                extents.insert(base,65536);dynamic.insert(base);
+            }
             Instruction::ScalarPointerLoad{base,offset,dwords,dst}=>{
                 if base%2!=0||usize::from(base)+2>106||offset%4!=0||!matches!(dwords,1|2|4|8|16)||usize::from(dst)+usize::from(dwords)>106{return Err("V27 invalid direct load");}
                 let end=offset.checked_add(u32::from(dwords)*4).filter(|n|*n<=65536).ok_or("V27 direct root extent exceeds 64 KiB")?;
                 extents.entry(base).and_modify(|n|*n=(*n).max(end)).or_insert(end);
             }
-            Instruction::NativeScalarPointerLoadReg{..}=>return Err("V55 dynamic SMEM requires live bounded root region"),
             // A descriptor quad is not a raw 64-bit pointer. Keep refusing a
             // mixed direct/descriptor program unless the caller has proved the
             // stage binds the descriptor table that supplies this quad.
@@ -9294,8 +9317,32 @@ pub fn phoenix_v45_stage_extents(code:&[u8],allow_descriptors:bool)->Result<std:
             Instruction::ScalarBufferLoad{..}=>{},
             _=>{}
         }
+        if item.branch_target().is_some(){entry=[false;256];continue;}
+        match phoenix_v56_sgpr_effect(item.instruction){
+            Some(Some((dst,n)))=>for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){entry[r]=false;},
+            Some(None)=>{},
+            None=>entry=[false;256],
+        }
     }
-    if !ended{return Err("V27 missing end program");}Ok(extents)
+    if !ended{return Err("V27 missing end program");}
+    // A static load from a dynamic root reads inside the same 64 KiB window.
+    Ok((extents,dynamic))
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v66_dynamic_smem_root_contract(){
+    let raw=|w:&[u32]|->Vec<u8>{w.iter().flat_map(|x|x.to_le_bytes()).collect()};
+    // s_lshl_b32 s14, s2, 4 ; s_load_dwordx4 s[0:3], s[16:17], s14 ; wait ; end
+    let ok=raw(&[0x8f0e8402,0xf4080008,0x1c000000,0xbf8cc07f,0xbf810000]);
+    assert!(phoenix_v45_stage_extents(&ok,false).is_err());
+    let (e,d)=phoenix_v66_stage_pointers(&ok,false,true).unwrap();
+    assert_eq!(e.get(&16),Some(&65536));assert!(d.contains(&16));
+    // Base overwritten by an earlier load: a derived pointer, never a root.
+    let derived=raw(&[0xf4040400,0xfa000000,0xbf8cc07f,0xf4080008,0x1c000000,0xbf8cc07f,0xbf810000]);
+    assert_eq!(phoenix_v66_stage_pointers(&derived,false,true).unwrap_err(),"V66 dynamic SMEM base is a derived pointer, not an entry root");
+    // The Wave64 gate admits the scalar load itself.
+    assert!(phoenix_v33b_graphics_code(&ok,false).is_ok());
 }
 #[cfg(test)]
 #[test]
@@ -9362,6 +9409,10 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             Instruction::VectorPackF16Vop3{src0,src1,..}|Instruction::VectorLdexpF16Vop3{src0,src1,..}|Instruction::VectorF16AluVop3{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
             Instruction::VectorF16TernaryVop3{src0,src1,src2,..}=>source_ok(src0)&&source_ok(src1)&&source_ok(src2),
             Instruction::ScalarPointerLoad{base,dst,dwords,..}=>base<104&&u16::from(dst)+u16::from(dwords)<=106,
+            // PHOENIX_V66_DYNAMIC_SMEM: SMEM is scalar and therefore uniform
+            // across the wave; a register offset does not make it lane-dependent.
+            // Provenance of the base and the offset is verified by later stages.
+            Instruction::NativeScalarPointerLoadReg{base,dst,dwords,soffset,..}=>base<104&&base%2==0&&soffset<=105&&u16::from(dst)+u16::from(dwords)<=106,
             Instruction::ScalarBufferLoad{..}|Instruction::WaitScalarLoad=>true,
             Instruction::Interpolate{..}|Instruction::ImageSampleLz{..}|Instruction::ImageSampleL{..}|Instruction::NativeImageSample2d{..}|Instruction::Export{..}=>true,
             // PHOENIX_V43_STAGE_ABI: V41 lowering, unchanged full EXEC.

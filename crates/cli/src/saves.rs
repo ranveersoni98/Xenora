@@ -9,13 +9,15 @@ use xenora_save::{DEFAULT_QUOTA_BYTES, SaveError, SaveProvider};
 const USAGE: &str = "\
 usage: xenora saves list [--root PATH] [--session KEY]
        xenora saves inspect [--root PATH] [--session KEY] --container NAME
-       xenora saves <backup|restore> [--root PATH] [--session KEY] --container NAME --file PATH
+       xenora saves backup [--root PATH] [--session KEY] --container NAME --file PATH [--previous]
+       xenora saves restore [--root PATH] [--session KEY] --container NAME --file PATH
        Supply --root PATH or set XENORA_SAVE_ROOT to an absolute path.";
 
 enum Action {
     List,
     Inspect(String),
     Backup(String, PathBuf),
+    BackupPrevious(String, PathBuf),
     Restore(String, PathBuf),
 }
 
@@ -31,12 +33,20 @@ impl Options {
         mut args: impl Iterator<Item = OsString>,
     ) -> Result<Self, &'static str> {
         let (mut root, mut session, mut container, mut file) = (None, None, None, None);
+        let mut previous = false;
         while let Some(flag) = args.next() {
             let slot = match flag.to_str() {
                 Some("--root") => &mut root,
                 Some("--session") => &mut session,
                 Some("--container") => &mut container,
                 Some("--file") => &mut file,
+                Some("--previous") => {
+                    if previous {
+                        return Err("duplicate save option");
+                    }
+                    previous = true;
+                    continue;
+                }
                 _ => return Err("unrecognized save option"),
             };
             let value = args.next().ok_or("missing save option value")?;
@@ -52,11 +62,12 @@ impl Options {
             .map(OsString::into_string)
             .transpose()
             .map_err(|_| "container name must be UTF-8")?;
-        let action = match (command, container, file) {
-            ("list", None, None) => Action::List,
-            ("inspect", Some(name), None) => Action::Inspect(name),
-            ("backup", Some(name), Some(path)) => Action::Backup(name, path.into()),
-            ("restore", Some(name), Some(path)) => Action::Restore(name, path.into()),
+        let action = match (command, container, file, previous) {
+            ("list", None, None, false) => Action::List,
+            ("inspect", Some(name), None, false) => Action::Inspect(name),
+            ("backup", Some(name), Some(path), false) => Action::Backup(name, path.into()),
+            ("backup", Some(name), Some(path), true) => Action::BackupPrevious(name, path.into()),
+            ("restore", Some(name), Some(path), false) => Action::Restore(name, path.into()),
             _ => return Err("invalid options for save command"),
         };
         let root = match root {
@@ -122,6 +133,10 @@ impl Options {
             Action::Backup(name, path) => {
                 provider.backup_container(&name, path)?;
                 println!("Backed up {name}");
+            }
+            Action::BackupPrevious(name, path) => {
+                provider.backup_previous_container(&name, path)?;
+                println!("Backed up the previous snapshot of {name}");
             }
             Action::Restore(name, path) => {
                 provider.restore_container(&name, path)?;

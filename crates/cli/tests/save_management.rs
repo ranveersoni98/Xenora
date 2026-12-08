@@ -183,3 +183,52 @@ fn invalid_options_and_corrupt_archives_leave_saves_untouched() {
     assert!(provider.enumerate_containers().unwrap().is_empty());
     assert!(!area.0.join("escape").exists());
 }
+
+#[test]
+fn previous_snapshot_export_round_trips_without_overwriting_saves() {
+    let area = TempDir::new();
+    let original = area.0.join("original root");
+    let restored = area.0.join("restored root");
+    let archive = area.0.join("previous.xnsv");
+
+    let provider = SaveProvider::open_session(&original, "local_1", DEFAULT_QUOTA_BYTES).unwrap();
+    let container = provider.create_container("chapter/progress").unwrap();
+    for bytes in [b"prior progress".as_slice(), b"latest progress".as_slice()] {
+        let mut update = container.create_update().unwrap();
+        update.write_blob("player", bytes).unwrap();
+        update.submit().unwrap();
+    }
+
+    let export = || {
+        saves("backup")
+            .arg("--root")
+            .arg(&original)
+            .args(["--session", "local_1", "--container", "chapter/progress"])
+            .arg("--previous")
+            .arg("--file")
+            .arg(&archive)
+            .output()
+            .unwrap()
+    };
+    assert!(stdout(export()).contains("previous snapshot"));
+    let saved = fs::read(&archive).unwrap();
+    assert_eq!(export().status.code(), Some(1));
+    assert_eq!(fs::read(&archive).unwrap(), saved);
+
+    stdout(run_file_command(
+        "restore",
+        &restored,
+        "chapter/recovered",
+        &archive,
+    ));
+    let recovery = SaveProvider::open_session(&restored, "local_1", DEFAULT_QUOTA_BYTES).unwrap();
+    assert_eq!(
+        recovery
+            .create_container("chapter/recovered")
+            .unwrap()
+            .read_blob("player")
+            .unwrap(),
+        b"prior progress"
+    );
+    assert_eq!(container.read_blob("player").unwrap(), b"latest progress");
+}

@@ -41,6 +41,8 @@ const SNAPSHOT_VERSION_V1: u32 = 1;
 const SNAPSHOT_VERSION: u32 = 2;
 const SNAPSHOT_HEADER_BYTES: usize = 36;
 const SNAPSHOT_FILE: &str = "container.xnsv";
+const PREVIOUS_FILE: &str = "previous.xnsv";
+const PENDING_PREVIOUS_FILE: &str = "previous-pending.xnsv";
 const NAMESPACE_LOCK_FILE: &str = ".xenora-save.lock";
 #[cfg(unix)]
 static TRANSFER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +67,8 @@ pub enum SaveError {
     SessionNotFound,
     Io(io::ErrorKind),
     PublicationNotSynced(io::ErrorKind),
+    HistoryNotFinalized(io::ErrorKind),
+    DeletionCleanupIncomplete(io::ErrorKind),
     PoisonedLock,
 }
 
@@ -96,6 +100,18 @@ impl fmt::Display for SaveError {
             Self::Io(kind) => write!(f, "save storage I/O error: {kind:?}"),
             Self::PublicationNotSynced(kind) => {
                 write!(f, "snapshot published, but directory sync failed: {kind:?}")
+            }
+            Self::HistoryNotFinalized(kind) => {
+                write!(
+                    f,
+                    "snapshot published, but prior history was not finalized: {kind:?}"
+                )
+            }
+            Self::DeletionCleanupIncomplete(kind) => {
+                write!(
+                    f,
+                    "active snapshot removed, but delete synchronization or cleanup failed: {kind:?}"
+                )
             }
             Self::PoisonedLock => f.write_str("save storage lock is poisoned"),
         }
@@ -535,10 +551,12 @@ fn publish_new_snapshot(destination: &Path, bytes: &[u8]) -> Result<()> {
     Err(SaveError::Io(io::ErrorKind::AlreadyExists))
 }
 
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    File::open(directory)?.sync_all()
+}
+
 fn sync_publication_directory(directory: &Path) -> Result<()> {
-    File::open(directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| SaveError::PublicationNotSynced(error.kind()))
+    sync_directory(directory).map_err(|error| SaveError::PublicationNotSynced(error.kind()))
 }
 
 fn sync_snapshot_ancestors(directory: &Path, root: &Path) -> Result<()> {
@@ -556,31 +574,104 @@ fn publish_new_snapshot(_destination: &Path, _bytes: &[u8]) -> Result<()> {
     Err(SaveError::Io(io::ErrorKind::Unsupported))
 }
 
-fn cleanup_stale_temporary_files(directory: &Path) -> Result<()> {
+fn cleanup_stale_temporary_files(directory: &Path) -> io::Result<()> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(io_error(error)),
+        Err(error) => return Err(error),
     };
     for entry in entries {
-        let entry = entry.map_err(io_error)?;
-        if entry.file_type().map_err(io_error)?.is_file() {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
             let name = entry.file_name();
             if name
                 .to_str()
                 .is_some_and(|text| text.starts_with(".container-") && text.ends_with(".tmp"))
             {
-                fs::remove_file(entry.path()).map_err(io_error)?;
+                fs::remove_file(entry.path())?;
             }
         }
     }
     Ok(())
 }
 
+fn remove_prior_snapshots(directory: &Path) -> io::Result<()> {
+    let mut removed = false;
+    for name in [PENDING_PREVIOUS_FILE, PREVIOUS_FILE] {
+        match fs::remove_file(directory.join(name)) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if removed {
+        // Make orphan cleanup durable before publishing a new active file.
+        sync_directory(directory)?;
+    }
+    Ok(())
+}
+
+fn pending_previous(directory: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    read_snapshot_file(&directory.join(PENDING_PREVIOUS_FILE), name, false)?
+        .map(|(bytes, _)| {
+            parse_snapshot(name, &bytes)?;
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+fn stage_snapshot(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).map_err(io_error)?;
+    let outcome = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if outcome.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    outcome.map_err(io_error)
+}
+
+fn stage_previous_snapshot(
+    directory: &Path,
+    name: &str,
+    current: &[u8],
+    sequence: u64,
+) -> Result<()> {
+    let pending = directory.join(PENDING_PREVIOUS_FILE);
+    // A matching pending file was staged without publishing its replacement.
+    // A distinct pending file is the logical previous version and must survive
+    // until this write replaces the current file.
+    if pending_previous(directory, name)?.is_some_and(|bytes| bytes.as_slice() != current) {
+        // The interrupted writer may have renamed the active file but failed
+        // to sync it. Stabilize it before replacing the finalized rollback.
+        sync_directory(directory).map_err(io_error)?;
+        fs::rename(&pending, directory.join(PREVIOUS_FILE)).map_err(io_error)?;
+        sync_directory(directory).map_err(io_error)?;
+    }
+    let staged = directory.join(format!(
+        ".container-previous-{}-{sequence}.tmp",
+        std::process::id()
+    ));
+    stage_snapshot(&staged, current)?;
+    if let Err(error) = fs::rename(&staged, pending) {
+        let _ = fs::remove_file(staged);
+        return Err(io_error(error));
+    }
+    sync_directory(directory).map_err(io_error)
+}
+
 fn remove_container_storage(root: &Path, name: &str) -> Result<()> {
     let directory = container_dir(root, name);
-    cleanup_stale_temporary_files(&directory)?;
     fs::remove_file(directory.join(SNAPSHOT_FILE)).map_err(io_error)?;
+    // Once the unlink succeeds, orphan history is invisible to prior export.
+    // Keep that removal durable before deleting the orphaned history.
+    sync_directory(&directory)
+        .and_then(|()| cleanup_stale_temporary_files(&directory))
+        .and_then(|()| remove_prior_snapshots(&directory))
+        .map_err(|error| SaveError::DeletionCleanupIncomplete(error.kind()))?;
 
     // Containers are independent names even when one name is a path prefix of
     // another. Remove only empty directories left by this exact container;
@@ -599,31 +690,77 @@ fn remove_container_storage(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn snapshot_bytes_match(path: &Path, snapshot: &[u8]) -> Result<bool> {
+    let mut file = File::open(path).map_err(io_error)?;
+    if file.metadata().map_err(io_error)?.len() != snapshot.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0; 4096];
+    for chunk in snapshot.chunks(buffer.len()) {
+        let bytes = &mut buffer[..chunk.len()];
+        file.read_exact(bytes).map_err(io_error)?;
+        if &*bytes != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn write_snapshot_atomic(
     root: &Path,
     name: &str,
-    snapshot: &Snapshot,
+    snapshot: Snapshot,
+    has_existing: bool,
     sequence: u64,
 ) -> Result<()> {
     reject_symlink_components(root, name)?;
     let directory = container_dir(root, name);
     fs::create_dir_all(&directory).map_err(io_error)?;
-    cleanup_stale_temporary_files(&directory)?;
-    let bytes = serialize_snapshot(snapshot)?;
+    cleanup_stale_temporary_files(&directory).map_err(io_error)?;
+    let generation_saturated = snapshot.generation == u64::MAX;
+    let bytes = serialize_snapshot(&snapshot)?;
+    drop(snapshot);
     let temporary = directory.join(format!(".container-{}-{sequence}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(io_error)?;
-    let outcome = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let outcome = outcome.and_then(|()| fs::rename(&temporary, directory.join(SNAPSHOT_FILE)));
+    stage_snapshot(&temporary, &bytes)?;
+    drop(bytes);
+    let active = directory.join(SNAPSHOT_FILE);
+    let outcome = (|| {
+        if has_existing {
+            // The namespace write lock still protects the same committed file.
+            // Re-read it now so quota scans and serialization do not retain its raw bytes.
+            let (current, _) =
+                read_snapshot_file(&active, name, false)?.ok_or(SaveError::ContainerNotFound)?;
+            if generation_saturated && snapshot_bytes_match(&temporary, &current)? {
+                // A byte-identical update cannot rotate the history.
+                pending_previous(&directory, name)?;
+                fs::remove_file(&temporary).map_err(io_error)?;
+                return Ok(false);
+            }
+            stage_previous_snapshot(&directory, name, &current, sequence)?;
+        } else {
+            remove_prior_snapshots(&directory).map_err(io_error)?;
+        }
+        fs::rename(&temporary, active).map_err(io_error)?;
+        Ok(true)
+    })();
     if outcome.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    outcome.map_err(io_error)?;
-    sync_snapshot_ancestors(&directory, root)
+    if !outcome? {
+        return Ok(());
+    }
+    sync_snapshot_ancestors(&directory, root)?;
+    if has_existing {
+        // The active snapshot is durable. A failure from here on must report
+        // that it was committed, even if the history still has its pending name.
+        fs::rename(
+            directory.join(PENDING_PREVIOUS_FILE),
+            directory.join(PREVIOUS_FILE),
+        )
+        .and_then(|()| sync_directory(&directory))
+        .map_err(|error| SaveError::HistoryNotFinalized(error.kind()))?;
+    }
+    Ok(())
 }
 
 fn scan_containers(root: &Path) -> Result<Vec<ContainerInfo>> {
@@ -714,25 +851,40 @@ impl ProviderInner {
     }
 
     #[cfg(unix)]
-    fn commit_guard(&self) -> Result<File> {
+    fn open_namespace_lock(&self, write: bool) -> Result<File> {
         use std::os::unix::fs::MetadataExt;
 
         // Open a separate descriptor for each operation. Retain the same
         // directory entry so every writer locks the same inode.
-        let guard = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        if write {
+            options.write(true).create(true).truncate(false).mode(0o600);
+        }
+        let guard = options
             .open(self.root.join(NAMESPACE_LOCK_FILE))
             .map_err(io_error)?;
         let metadata = guard.metadata().map_err(io_error)?;
         if !metadata.is_file() || metadata.nlink() != 1 {
             return Err(SaveError::Io(io::ErrorKind::InvalidInput));
         }
+        Ok(guard)
+    }
+
+    #[cfg(unix)]
+    fn commit_guard(&self) -> Result<File> {
+        let guard = self.open_namespace_lock(true)?;
         guard.lock().map_err(io_error)?;
+        self.active()?;
+        Ok(guard)
+    }
+
+    #[cfg(unix)]
+    fn prior_guard(&self) -> Result<File> {
+        let guard = self.open_namespace_lock(false)?;
+        guard.lock_shared().map_err(io_error)?;
         self.active()?;
         Ok(guard)
     }
@@ -740,6 +892,11 @@ impl ProviderInner {
     #[cfg(not(unix))]
     fn commit_guard(&self) -> Result<MutexGuard<'_, ()>> {
         self.commit_lock.lock().map_err(|_| SaveError::PoisonedLock)
+    }
+
+    #[cfg(not(unix))]
+    fn prior_guard(&self) -> Result<MutexGuard<'_, ()>> {
+        self.commit_guard()
     }
 
     fn open_guard(&self) -> Result<MutexGuard<'_, HashMap<String, usize>>> {
@@ -935,7 +1092,66 @@ impl SaveProvider {
         if !valid_container_name(name) {
             return Err(SaveError::InvalidContainerName);
         }
-        let destination = destination.as_ref();
+        let destination = self.backup_destination(destination.as_ref())?;
+        reject_symlink_components(&self.inner.root, name)?;
+        let (bytes, _) = read_snapshot_file(&snapshot_path(&self.inner.root, name), name, false)?
+            .ok_or(SaveError::ContainerNotFound)?;
+        parse_snapshot(name, &bytes)?;
+        publish_new_snapshot(&destination, &bytes)
+    }
+
+    /// Back up the preceding committed snapshot verbatim to a new private UNIX file.
+    /// Finalized rollback data can be read even when the active snapshot is
+    /// corrupt. Resolving pending history requires a valid active snapshot.
+    /// An existing container with no retained history returns an I/O NotFound error.
+    pub fn backup_previous_container(
+        &self,
+        name: &str,
+        destination: impl AsRef<Path>,
+    ) -> Result<()> {
+        self.check_active()?;
+        if !valid_container_name(name) {
+            return Err(SaveError::InvalidContainerName);
+        }
+        let destination = self.backup_destination(destination.as_ref())?;
+        let bytes = {
+            let _guard = self.inner.prior_guard()?;
+            reject_symlink_components(&self.inner.root, name)?;
+            let directory = container_dir(&self.inner.root, name);
+            let active = directory.join(SNAPSHOT_FILE);
+            match fs::symlink_metadata(&active) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => return Err(SaveError::CorruptContainer(name.to_owned())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(SaveError::ContainerNotFound);
+                }
+                Err(error) => return Err(io_error(error)),
+            }
+            let candidate = pending_previous(&directory, name)?
+                .map(|candidate| -> Result<_> {
+                    let (current, _) = read_snapshot_file(&active, name, false)?
+                        .ok_or(SaveError::ContainerNotFound)?;
+                    // A corrupt active file cannot establish whether the
+                    // pending candidate was staged before or after a commit.
+                    parse_snapshot(name, &current)?;
+                    Ok((current != candidate).then_some(candidate))
+                })
+                .transpose()?
+                .flatten();
+            if let Some(candidate) = candidate {
+                candidate
+            } else {
+                let (previous, _) =
+                    read_snapshot_file(&directory.join(PREVIOUS_FILE), name, false)?
+                        .ok_or(SaveError::Io(io::ErrorKind::NotFound))?;
+                parse_snapshot(name, &previous)?;
+                previous
+            }
+        };
+        publish_new_snapshot(&destination, &bytes)
+    }
+
+    fn backup_destination(&self, destination: &Path) -> Result<PathBuf> {
         validate_transfer_path(destination)?;
         let directory = destination
             .parent()
@@ -951,11 +1167,7 @@ impl SaveProvider {
         }
         let destination = directory.join(filename);
         require_absent(&destination)?;
-        reject_symlink_components(&self.inner.root, name)?;
-        let (bytes, _) = read_snapshot_file(&snapshot_path(&self.inner.root, name), name, false)?
-            .ok_or(SaveError::ContainerNotFound)?;
-        parse_snapshot(name, &bytes)?;
-        publish_new_snapshot(&destination, &bytes)
+        Ok(destination)
     }
 
     /// Publish an original snapshot under a new logical name in this namespace.
@@ -991,6 +1203,7 @@ impl SaveProvider {
             .expect("snapshot destination has a parent");
         fs::create_dir_all(directory).map_err(io_error)?;
         reject_symlink_components(&self.inner.root, name)?;
+        remove_prior_snapshots(directory).map_err(io_error)?;
         publish_new_snapshot(&destination, &bytes)?;
         // Publication already synchronized the snapshot's immediate parent.
         let parent = directory
@@ -1216,7 +1429,8 @@ impl SaveUpdate {
         self.container.check_active()?;
         let provider = &self.container.provider;
         let _guard = provider.commit_guard()?;
-        let existing = load_snapshot(&provider.root, &self.container.name)?;
+        let name = &self.container.name;
+        let existing = load_snapshot(&provider.root, name)?;
         let has_existing = existing.is_some();
         let mut snapshot = existing.map(|(snapshot, _)| snapshot).unwrap_or_default();
         if let Some(display_name) = &self.display_name {
@@ -1255,7 +1469,7 @@ impl SaveUpdate {
             return Err(SaveError::QuotaExceeded);
         }
         let sequence = provider.temporary_sequence.fetch_add(1, Ordering::SeqCst);
-        write_snapshot_atomic(&provider.root, &self.container.name, &snapshot, sequence)
+        write_snapshot_atomic(&provider.root, name, snapshot, has_existing, sequence)
     }
 
     pub fn close(self) {}
@@ -1265,6 +1479,33 @@ impl SaveUpdate {
 mod namespace_lock_tests {
     use super::*;
     use std::{fs::TryLockError, process::Command};
+
+    #[test]
+    fn failed_active_unlink_keeps_both_prior_files() {
+        let root = std::env::temp_dir().join(format!(
+            "xenora-delete-order-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let directory = container_dir(&root, "slot");
+        fs::create_dir_all(directory.join(SNAPSHOT_FILE)).unwrap();
+        let previous = directory.join(PREVIOUS_FILE);
+        let pending = directory.join(PENDING_PREVIOUS_FILE);
+        fs::write(&previous, b"previous").unwrap();
+        fs::write(&pending, b"pending").unwrap();
+
+        // A directory cannot be unlinked by remove_file on Unix.
+        let result = remove_container_storage(&root, "slot");
+        let retained_previous = fs::read(previous);
+        let retained_pending = fs::read(pending);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(result, Err(SaveError::Io(_))));
+        assert_eq!(retained_previous.unwrap(), b"previous");
+        assert_eq!(retained_pending.unwrap(), b"pending");
+    }
 
     #[test]
     fn namespace_guard_excludes_independent_process() {

@@ -3780,6 +3780,11 @@ before any file from that batch becomes visible. A batch supplies at most
 the rest of that drive. The new files receive the drive's normal timestamps
 and are writable by the receiving guest. A snapshot carries bytes alone.
 Each session owns its drive independently of the host filesystem.
+`xenora-pe-session --startup-file <guest-path> <host-path>` reads up to 256
+explicitly selected regular files into that same bounded drive before
+guest execution. Separately, an interactive `stop` line requests the
+same verified shutdown as closing stdin. Replay plans retain their numeric
+line format.
 
 `xenora::persistent_session` owns the authored persistent-session ABI shared
 by the CLI worker and XTRE. It registers `XenoraSessionNextInput`,

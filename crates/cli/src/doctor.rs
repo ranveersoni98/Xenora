@@ -4,6 +4,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[path = "doctor_devices.rs"]
+mod devices;
 #[path = "microsoft_game_config.rs"]
 mod microsoft_game_config;
 
@@ -53,6 +55,23 @@ pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
         "unavailable for this build target"
     };
     println!("Native Metal backend: {metal}");
+    let devices = devices::query();
+    if let Some(count) = devices.audio_count {
+        println!("CoreAudio devices: {count}");
+    } else {
+        println!("CoreAudio devices: unavailable");
+    }
+    let default_output = match devices.default_output {
+        Some(true) => "present",
+        Some(false) => "none",
+        None => "unavailable",
+    };
+    println!("CoreAudio default output: {default_output}");
+    if let Some(count) = devices.controller_count {
+        println!("GameController connected controllers: {count}");
+    } else {
+        println!("GameController connected controllers: unavailable");
+    }
 
     let pe_ok = check_requested(
         "PE headers",

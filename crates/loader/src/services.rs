@@ -1185,8 +1185,8 @@ impl ServicesState {
         self.process_barrier_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// How many guest handles are open: kernel objects, WinHTTP objects,
-    /// sockets and task queues, which are kept in four separate tables.
+    /// How many guest handles are open across the kernel object, WinHTTP,
+    /// socket, task queue, local user and save tables.
     pub fn open_handle_count(&self) -> usize {
         let objects = self
             .objects
@@ -1209,7 +1209,17 @@ impl ServicesState {
             .lock()
             .expect("GDK queue handle table")
             .open_count();
-        objects + internet + sockets + queues
+        let users = self
+            .xusers
+            .lock()
+            .expect("XUser state")
+            .active_runtime_resources();
+        let saves = self
+            .xgamesaves
+            .lock()
+            .expect("XGameSave state")
+            .active_runtime_resources();
+        objects + internet + sockets + queues + users + saves
     }
 
     /// A file on the synthetic `C:` drive, named as the guest names it.

@@ -53,6 +53,8 @@ _Static_assert(OFFSETOF(XGameSaveBlob, data) == 16, "blob data offset");
 
 IMPORT u32 XGameRuntimeInitialize(void);
 IMPORT void XGameRuntimeUninitialize(void);
+IMPORT u32 XTaskQueueCreate(u32 work_mode, u32 completion_mode, u64 *queue);
+IMPORT void XTaskQueueCloseHandle(u64 queue);
 IMPORT u32 XUserAddAsync(u64 options, XAsyncBlock *async);
 IMPORT u32 XUserAddResult(XAsyncBlock *async, u64 *user);
 IMPORT u32 XUserGetId(u64 user, u64 *id);
@@ -87,6 +89,7 @@ IMPORT u32 XGameSaveReadBlobDataAsync(u64 container, const char **names, u32 cou
 IMPORT u32 XGameSaveReadBlobDataResult(XAsyncBlock *async, u64 size, void *buffer, u32 *count);
 IMPORT u32 XGameSaveDeleteContainerAsync(u64 provider, const char *name, XAsyncBlock *async);
 IMPORT u32 XGameSaveDeleteContainerResult(XAsyncBlock *async);
+IMPORT u64 OpenHandleCount(void);
 IMPORT __declspec(noreturn) void ExitProcess(u32 status);
 
 static const char slot_name[] = "slot1";
@@ -143,19 +146,32 @@ static u64 open_provider(u64 user) {
 }
 
 void write_entry(void) {
+    // Use a manual queue for user sign-in so this handle-count witness does
+    // not initialize the runtime-owned process queue.
+    u64 queue = 0;
+    CHECK(XGameRuntimeInitialize() == 0, 42);
+    CHECK(XTaskQueueCreate(0, 0, &queue) == 0 && queue != 0, 43);
+    user_block.queue = queue;
     u64 user = open_user();
+    XTaskQueueCloseHandle(queue);
+    CHECK(OpenHandleCount() == 1, 44);
     u64 provider = open_provider(user);
     u64 container = 0, update = 0, quota_before = 0, quota_after = 0;
     CHECK(XGameSaveCreateContainer(provider, slot_name, &container) == 0 && container != 0, 30);
     CHECK(XGameSaveCreateUpdate(container, display_name, &update) == 0 && update != 0, 31);
+    CHECK(OpenHandleCount() == 4, 37);
     CHECK(XGameSaveSubmitBlobWrite(update, player_name, player_bytes, sizeof(player_bytes)) == 0, 32);
     CHECK(XGameSaveSubmitBlobWrite(update, inventory_name, inventory_bytes, sizeof(inventory_bytes)) == 0, 33);
     CHECK(XGameSaveGetRemainingQuota(provider, &quota_before) == 0, 34);
     CHECK(XGameSaveSubmitUpdate(update) == 0, 35);
+    CHECK(OpenHandleCount() == 3, 38);
     CHECK(XGameSaveGetRemainingQuota(provider, &quota_after) == 0 && quota_after < quota_before, 36);
     XGameSaveCloseContainer(container);
+    CHECK(OpenHandleCount() == 2, 39);
     XGameSaveCloseProvider(provider);
+    CHECK(OpenHandleCount() == 1, 40);
     XUserCloseHandle(user);
+    CHECK(OpenHandleCount() == 0, 41);
     XGameRuntimeUninitialize();
     ExitProcess(0);
 }

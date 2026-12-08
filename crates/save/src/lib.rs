@@ -514,7 +514,7 @@ fn scan_containers(root: &Path) -> Result<Vec<(String, Snapshot, SystemTime)>> {
     let mut out = Vec::new();
     let mut stack = vec![(base.clone(), String::new(), 0usize)];
     while let Some((directory, prefix, depth)) = stack.pop() {
-        if depth > MAX_NAME_DEPTH || out.len() >= MAX_CONTAINERS {
+        if depth > MAX_NAME_DEPTH {
             return Err(SaveError::TooManyContainers);
         }
         let entries = match fs::read_dir(&directory) {
@@ -538,6 +538,9 @@ fn scan_containers(root: &Path) -> Result<Vec<(String, Snapshot, SystemTime)>> {
                 };
                 stack.push((entry.path(), child, depth + 1));
             } else if file_type.is_file() && text == SNAPSHOT_FILE {
+                if out.len() >= MAX_CONTAINERS {
+                    return Err(SaveError::TooManyContainers);
+                }
                 let Some(name) = decode_encoded_container_name(&prefix) else {
                     return Err(SaveError::InvalidContainerName);
                 };
@@ -994,6 +997,9 @@ impl SaveUpdate {
             return Err(SaveError::ContainerTooLarge);
         }
         let all = scan_containers(&provider.root)?;
+        if !has_existing && all.len() >= MAX_CONTAINERS {
+            return Err(SaveError::TooManyContainers);
+        }
         let total_used: u64 = all
             .iter()
             .map(|(_, snapshot, _)| snapshot.data_bytes())

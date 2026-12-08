@@ -195,6 +195,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Enforce the committed-container limit before publishing a new offline save. Existing saves remain readable and writable at capacity. Session shutdown reports now count live local-user and save handles (#3014).
+
 - Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.
 
 ### Added
@@ -937,6 +939,7 @@ exact revision and known limitations.
 
 - Restore the offline guest XUser and XGameSave services on the Phoenix recovery branch. Hosts can choose a save root through `ServicesState`, and the restored service stores atomic per-user and per-configuration snapshots. Earlier snapshots remain readable (#3014).
 - Reuse one input buffer per submitted DirectStorage CPU drain. The loader regression covers short reads and invalid zlib leaving destinations unchanged, and an error reaching the next status marker across submits (#3013).
+- Offer bounded native file read and decode workers for guest DirectStorage CPU batches. The guest executor publishes in queue order and reports observed worker timing when tracing is enabled (#3013).
 
 
 - The macOS app now keeps its long-lived state in one `AppModel` owned by the app delegate, instead of `shared` singletons and properties of the `App` value. Its models use Swift Observation instead of `ObservableObject`, and the properties that notify views are the same as before. Each section of the main window now observes only its own model, so a frame-loop, fixture or HUD update no longer redraws the whole window. The runtime check now runs once per launch, where it used to create a runtime session whenever SwiftUI recreated the main view. The app target builds without compiler warnings: two deprecated C-string conversions were replaced, and two self-checks no longer change a local variable captured by a sendable closure. `docs/app/architecture.md` records the app's structure, its C and helper-process boundaries, main-thread costs, and what is left for the versioned runtime contract. On a local Apple M1 Max, 10 new tests passed with none skipped. In `scripts/build-app.sh --test`, 195 app tests passed and 6 opt-in tests were skipped. Independent acceptance is pending (#2448).

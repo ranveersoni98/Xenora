@@ -727,22 +727,29 @@ mod phoenix_storage_batch {
     }
     impl Transfer {
         fn cost(&self) -> usize { PENDING_REQUEST_BYTES }
-        fn execute(&self, m: &mut GuestMemory) -> Result<(), ()> {
-            m.validate_access(self.destination, self.output, "write").map_err(|_| ())?;
-            let mut input = Vec::new();
-            input.try_reserve_exact(self.input).map_err(|_| ())?;
+        fn execute(&self, m: &mut GuestMemory, input: &mut Vec<u8>) -> Result<(), ()> {
+            m.validate_access(self.destination, self.output, "write")
+                .map_err(|_| ())?;
+            input
+                .try_reserve_exact(self.input.saturating_sub(input.len()))
+                .map_err(|_| ())?;
             input.resize(self.input, 0);
             match &self.source {
-                Source::Memory(ptr) => m.read_bytes(*ptr, &mut input).map_err(|_| ())?,
-                Source::File(file, offset) => file.read_at(*offset, &mut input).map_err(|_| ())?,
+                Source::Memory(ptr) => m.read_bytes(*ptr, input).map_err(|_| ())?,
+                Source::File(file, offset) => file.read_at(*offset, input).map_err(|_| ())?,
             }
+            let decoded;
             let bytes = if self.zlib {
-                crate::zlib::decompress_zlib_exact(&input, self.output, MAX_COPY).map_err(|_| ())?
+                decoded = crate::zlib::decompress_zlib_exact(input, self.output, MAX_COPY)
+                    .map_err(|_| ())?;
+                decoded.as_slice()
             } else {
-                input
+                input.as_slice()
             };
-            if bytes.len() != self.output { return Err(()); }
-            m.write_bytes(self.destination, &bytes).map_err(|_| ())
+            if bytes.len() != self.output {
+                return Err(());
+            }
+            m.write_bytes(self.destination, bytes).map_err(|_| ())
         }
     }
     enum Command { Copy(Transfer), Marker(u64, usize) }
@@ -880,12 +887,15 @@ mod phoenix_storage_batch {
         let lane=f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
         let cmds=std::mem::take(&mut lane.commands);lane.bytes=0;
         let mut hr=std::mem::take(&mut lane.first_failure);
+        // Keep one input buffer for the drain. A later request reads its entire
+        // slice before publishing output, even after a short read or decode error.
+        let mut input = Vec::new();
         let (mut completed, mut failed, mut cancelled, mut output_bytes) = (0usize, 0usize, 0usize, 0u64);
         for cmd in cmds {
             match cmd {
                 Command::Copy(r)=>{
                     if abort { cancelled += 1; }
-                    else if !range_free(f,r.destination,r.output as u64) || r.execute(m).is_err() {
+                    else if !range_free(f,r.destination,r.output as u64) || r.execute(m, &mut input).is_err() {
                         failed += 1;
                         if hr == 0 { hr = FAIL; }
                         if failed <= 4 { eprintln!("[DS-TRANSFER-FAIL] queue={p:#x} output={} input={} zlib={} tag={:#x}",r.output,r.input,r.zlib,r.tag); }
@@ -1191,25 +1201,66 @@ mod phoenix_storage_batch_tests {
         m.write_bytes(scratch+0x100,&desc).unwrap();
         assert_eq!(run(&mut m,PRIVATE,"FactorySlot10",[factory,scratch+0x100,scratch,scratch+0x50]),Ok(0));
         let queue = m.read_u64(scratch+0x50).unwrap();
-        for (idx,(options,offset,len)) in [(0u64,0u64,plain.len()),(1,plain.len() as u64,packed.len())].into_iter().enumerate() {
-            let mut req = [0u8;72];
-            for (at,value) in [(0,options),(8,scratch+0x300+idx as u64*32),(32,file),(40,offset)] {
-                req[at..at+8].copy_from_slice(&value.to_le_bytes());
+        let requests = [
+            (1, plain.len() as u64, packed.len(), plain.as_slice()),
+            (0, (bytes.len() - 2) as u64, plain.len(), b"unchanged!!!".as_slice()),
+            (0, 0, plain.len(), plain.as_slice()),
+            (1, 0, plain.len(), b"unchanged!!!".as_slice()),
+            (1, plain.len() as u64, packed.len(), plain.as_slice()),
+        ];
+        for (index, &(options, offset, input_len, _)) in requests.iter().enumerate() {
+            let destination = scratch + 0x300 + index as u64 * 32;
+            m.write_bytes(destination, b"unchanged!!!").unwrap();
+            let mut request = [0u8; 72];
+            for (at, value) in [(0, options), (8, destination), (32, file), (40, offset)] {
+                request[at..at + 8].copy_from_slice(&value.to_le_bytes());
             }
-            req[24..28].copy_from_slice(&(plain.len() as u32).to_le_bytes());
-            req[48..52].copy_from_slice(&(len as u32).to_le_bytes());
-            m.write_bytes(scratch+0x180,&req).unwrap();
-            assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,scratch+0x180,0,0]),Ok(0));
+            request[24..28].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+            request[48..52].copy_from_slice(&(input_len as u32).to_le_bytes());
+            m.write_bytes(scratch + 0x180, &request).unwrap();
+            assert_eq!(
+                run(&mut m, PRIVATE, "QueueEnqueueRequest", [queue, scratch + 0x180, 0, 0]),
+                Ok(0)
+            );
         }
-        // Release the original file object before submission: the admitted
-        // backing must still be available to pending requests.
-        assert_eq!(run(&mut m,PRIVATE,"FileRelease",[file,0,0,0]),Ok(0));
-        assert_eq!(run(&mut m,PRIVATE,"QueueSubmit",[queue,0,0,0]),Ok(0));
-        for at in [scratch+0x300,scratch+0x320] {
-            let mut got = vec![0;plain.len()];
-            m.read_bytes(at,&mut got).unwrap();
-            assert_eq!(got.as_slice(),plain);
+        // Each transfer retains the file even when the guest releases its handle.
+        assert_eq!(run(&mut m, PRIVATE, "FileRelease", [file, 0, 0, 0]), Ok(0));
+        assert_eq!(run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
+        for (index, &(_, _, _, expected)) in requests.iter().enumerate() {
+            let mut actual = [0; 12];
+            m.read_bytes(scratch + 0x300 + index as u64 * 32, &mut actual).unwrap();
+            assert_eq!(actual, expected);
         }
+
+        // A failed command in an earlier submit is reported to one marker only.
+        m.write_u64(scratch + 0x500 + 40, scratch + 0x58).unwrap();
+        assert_eq!(
+            run(&mut m, PRIVATE, "FactorySlot5", [factory, 2, 0, scratch]),
+            Ok(0)
+        );
+        let status = m.read_u64(scratch + 0x58).unwrap();
+        for index in 0..2 {
+            assert_eq!(
+                run(&mut m, PRIVATE, "QueueEnqueueStatus", [queue, status, index, 0]),
+                Ok(0)
+            );
+            assert_eq!(
+                run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
+                Ok(0)
+            );
+        }
+        assert_eq!(run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
+        for (index, expected) in [(0, 0x80004005), (1, 0)] {
+            assert_eq!(
+                run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
+                Ok(1)
+            );
+            assert_eq!(
+                run(&mut m, PRIVATE, "StatusGetHResult", [status, index, 0, 0]),
+                Ok(expected)
+            );
+        }
+        assert_eq!(run(&mut m, PRIVATE, "StatusRelease", [status, 0, 0, 0]), Ok(0));
         assert_eq!(run(&mut m,PRIVATE,"QueueRelease",[queue,0,0,0]),Ok(0));
     }
 

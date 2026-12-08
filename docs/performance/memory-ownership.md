@@ -13,7 +13,9 @@ The performance integration branch starts at [`0f618439`](https://github.com/ran
 | Input, XAudio2, audio, streaming, package VFS, media, XTRE, saves, profiles, runtime services and CLI launch | [V67 runtime draft](https://github.com/ranveersoni98/Xenora/pull/3017), opened after the measurement baseline was refreshed. | Run targeted existing witnesses. A V67 integration commit and interface handoff are needed before touching these shared paths. |
 | `scripts/perf-lab.py`, `scripts/perf-guest-frames.py`, `scripts/perf-memory-stress.sh`, `docs/performance/` | V68 lab and evidence. Uses existing native build targets. | Run measurements and document ownership, results and limits. |
 
-The V66 pull request and Overdrive change different files. The V67 draft at `5f89923227de5220d7e17c3965a77ff8481a29ba` shares only `CHANGELOG.md` with Overdrive. A local `git merge-tree` check found no textual conflict. Runtime integration and post-integration measurements are still pending.
+The V66 pull request and Overdrive change different files. The V67 draft at `3ed44947a2b461e7889dd0162b7cedd155cd9c5f` shares only `CHANGELOG.md` with Overdrive. A local `git merge-tree` check found no textual conflict. Runtime integration and post-integration measurements are still pending.
+
+The [Metal scope request](https://github.com/ranveersoni98/Xenora/issues/2434#issuecomment-7534260125) covers direct initialization of an exact-size idle compute buffer. The hazard and residency claims cover the shared implementation path. The current lab measures allocation-stage cost and logical copy sizes while coordination is pending.
 
 ## Accounting boundaries
 

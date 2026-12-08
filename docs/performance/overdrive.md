@@ -159,6 +159,20 @@ Five alternating pairs compared the round change with `2c79a1c085d17dd7fe64c503a
 
 Crypto p50 improved in all five pairs for each mode. The branch-loop control recorded a flat paired cold p50 and 0.59% lower paired warm p50. Branch p99 varied widely. The native intrinsic matched the portable helper across 260 input pairs in all four operations. Twenty-five legacy vector tests, 23 AVX tests and one compiled PE crypto fixture passed. The pre-existing known-answer test verifies literal expected bytes through both engines independently of their shared round implementation.
 
+### ARM64 carry-less multiplication
+
+After the AES change, carry-less multiplication accounted for 246 of 2,181 sampled main-thread stack leaves in the same authored crypto loop. The shared helper now uses ARM64 `PMULL` when the required Rust AES and Advanced SIMD features are available. The operation returns the full polynomial product and retains the existing guest immediate selection and portable implementation. ARM64 release disassembly contains `pmull`. The direct native test covered all 4,096 pairs of monomial inputs and all 256 immediate values. Independently authored legacy vector, AVX and compiled PE fixtures exercised literal results and fault behavior. [Intel instruction reference](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=245) · [Arm polynomial intrinsics](https://arm-software.github.io/acle/neon_intrinsics/advsimd.html#polynomial-multiply) · [Rust intrinsic contract](https://doc.rust-lang.org/core/arch/aarch64/fn.vmull_p64.html)
+
+Two five-pair series compared this change with `b9f31ddcb304b3bf1e42570bcabc58e69f4c97b7` on the same fixtures, with 201 samples and ten warmups per group. Crypto p50 improved in all ten pairs for each mode. The busy host's one-minute load was 37.17–42.22 in the first series and 30.24–31.31 in the repeat. Both variants completed the same guest instructions and produced the same output. Some cold translations varied by four emitted bytes.
+
+| Authored crypto loop | First series paired p50 change | Repeat scalar p50 / p95 / p99 µs | Repeat ARM64 p50 / p95 / p99 µs | Repeat paired p50 change |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | −6.31% | 415.25 / 437.33 / 525.29 | 389.67 / 411.96 / 497.25 | −6.24% |
+| Cold DBT | −19.79% | 120.71 / 133.54 / 143.04 | 96.25 / 111.13 / 130.58 | −20.15% |
+| Warm DBT | −21.70% | 112.71 / 118.13 / 130.21 | 87.79 / 92.88 / 97.38 | −22.04% |
+
+Cold p99 rose 159.70% on the median paired ratio in the first series and fell 13.18% in the repeat. The branch control also showed large tail movement in the earlier series, while its warm median was flat in both. The repeat confirmed the median improvement under the lower background load. The first run's latency-tail variation remains unexplained.
+
 ## Hosted worker memory samples
 
 Two native M1 Max runs used identical original 4×3 guest input and verified 120 exact frames per configuration, including 90 timed frames. The memory report was collected in each separate Metal API and shader validation worker. The timed workers had validation and the ledger disabled. `8gib` used the explicit `--jit-cache-mib 1` setting. Both configurations executed the same guest and compiled the same quantity of native code.
@@ -201,6 +215,62 @@ The ARM64 release worker verified 240 exact frames across auto and the modeled 8
 
 The native ARM64 release binaries were checked with `file`, `lipo` and `otool -L`. The final DBT suite passed 123 active tests, with two manual tests ignored. All 14 pressure and memory stress tests passed, including repeated polling and reclamation with a pending native link. The targeted CPU differential, guest page stress and memory boundary suites passed 16 tests. Both formatting checks retain the same 2,467 baseline hunks.
 
+## Native release compiler settings
+
+A clean-build screen used the same `2c79a1c085d17dd7fe64c503a7602c2e7b263e2e` source, Rust 1.100.0 and LLVM 23.1.5. Both variants used the `aarch64-apple-darwin` benchmark profile, one codegen unit, disabled incremental compilation, two Cargo jobs and independent empty target directories. ThinLTO was the sole configured difference. The host one-minute load ranged from 31.73 to 54.25 at build boundaries. Each build ran once, so the elapsed comparison is a screen on this host.
+
+| Benchmark artifact | Fresh build wall seconds | ARM64 binary bytes |
+| --- | ---: | ---: |
+| Fat LTO | 174.26 | 1,245,632 |
+| ThinLTO | 192.98 | 1,339,424 |
+
+Fifteen alternating pairs, with 201 samples and ten warmups per group, passed guest output and work comparisons. The middle of the three paired warm median changes was −0.37% for add chain, +2.27% for checked memory, +0.13% for the CPU frame loop, −0.31% for branches and +10.23% for the crypto loop. The median of the checked-memory p99 measurements was 688 µs with Fat LTO and 3,679 µs with ThinLTO. Heavy background load limits conclusions about latency tails and fresh build cost. The workspace release profile uses Fat LTO.
+
+To reproduce, build from the same clean checkout twice, keeping the release settings fixed apart from `CARGO_PROFILE_BENCH_LTO`:
+
+```sh
+for mode in fat thin; do
+  CARGO_PROFILE_BENCH_LTO="$mode" CARGO_PROFILE_BENCH_CODEGEN_UNITS=1 CARGO_INCREMENTAL=0 \
+    /usr/bin/time -p cargo bench --locked --offline --target aarch64-apple-darwin \
+    -j 2 -p xenora-loader --bench dbt_bench --no-run \
+    --target-dir "artifacts/phoenix-v68/lto-$mode"
+done
+```
+
+Pass the two printed binaries to `perf-lab.py` from that checkout with `--rounds 3 --samples 201 --warmup 10 --workload add-chain --workload checked-memory --workload frame-loop --workload branch-loop --workload crypto-loop --build-label release-cgu1-fat-vs-thin`. Both checkout arguments point at the same frozen revision. Record the actual compiler settings alongside the common benchmark label.
+
+### Profile-guided benchmark build
+
+An instrumentation-based profile-guided optimization (PGO) experiment used the same frozen source revision and Fat LTO settings. Training ran the add chain, branch loop and checked-memory fixtures with 31 samples and five warmups each. The native LLVM 23.1.6 `llvm-profdata` merged three profiles with 13,464 functions. Instrumented build, training, merge and profile-use build took 247.76 s, 2.05 s, 0.43 s and 118.91 s respectively in this run. The profile-use binary was 1,335,984 bytes. The training binary was 22,208,928 bytes. [Rust instrumentation PGO](https://doc.rust-lang.org/rustc/profile-guided-optimization.html)
+
+Twelve alternating held-out pairs used 201 samples and ten warmups per group. Guest outputs and instruction counts agreed. Some cold blocks varied by four emitted bytes. One-minute host load ranged from 40.29 to 41.11. The percentages below are medians of the paired changes, with negative values indicating shorter execution.
+
+| Held-out authored workload | Interpreter p50 | Cold DBT p50 | Warm DBT p50 | Warm DBT p99 |
+| --- | ---: | ---: | ---: | ---: |
+| CPU frame loop | −35.26% | −13.30% | −13.25% | +38.01% |
+| Floating-point loop | −22.11% | −1.66% | −1.10% | −34.88% |
+| Crypto loop | −25.27% | −2.99% | −1.75% | −54.05% |
+| Indirect-call loop | −39.39% | −24.34% | −24.60% | −56.07% |
+
+PGO optimizes the compiled host Rust code. The guest translations produced the same fixture results. The result is a CPU benchmark experiment. The training set omits native rendering, presentation and runtime services, which would be needed before applying this profile to the shipping CLI.
+
+For reproduction, use the same Fat LTO benchmark command and two new target directories. Set `CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=$profile_dir/raw"` for the first build, where `profile_dir` is absolute. Run the printed binary with `XENORA_DBT_BENCH_WORKLOAD` set in turn to `add-chain`, `branch-loop` and `checked-memory`, `XENORA_DBT_BENCH_SAMPLES=31`, `XENORA_DBT_BENCH_WARMUP=5` and `LLVM_PROFILE_FILE="$profile_dir/raw/%m-%p.profraw"`.
+
+```sh
+llvm-profdata merge --failure-mode=any -o "$profile_dir/merged.profdata" "$profile_dir"/raw/*.profraw
+llvm-profdata show "$profile_dir/merged.profdata"
+```
+
+Build the benchmark again with `CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$profile_dir/merged.profdata"`. Compare the uninstrumented Fat LTO control and the profile-use binary with `perf-lab.py --rounds 3 --samples 201 --warmup 10 --workload frame-loop --workload fp-loop --workload crypto-loop --workload indirect-call-loop --build-label release-fat-lto-pgo-holdout`, supplying the same frozen checkout for each variant.
+
+## Sustained CPU and system thermal observations
+
+An exploratory run used the release-fat-LTO benchmark at `b9f31ddcb304b3bf1e42570bcabc58e69f4c97b7`. It completed 51 checked invocations over 120.33 wall seconds. Each invocation ran 1,001 samples per interpreter, cold DBT and warm DBT phase. The system had AC power. All 26 observations of Foundation's public system thermal category were nominal. Warm DBT p50/p95/p99 in the first 30 seconds were 477.0/513.2/1,101.3 µs and 476.8/535.6/1,251.8 µs in the last 30 seconds, taking the median reported percentile across the complete chunks in each window. One-minute load moved from 42.22 to 30.20 and used system swap from 7,614.75 to 7,582.75 MiB.
+
+The checked-in runner reproduced the screen across 121.85 wall seconds and 57 exact-work benchmark invocations. All 26 thermal readings were nominal on AC. Early warm DBT p50/p95/p99 were 474.8/517.3/1,120.8 µs and late values were 474.1/505.0/766.6 µs. One-minute load fell from 21.27 to 13.40 and system swap was 7,542.75 MiB at both endpoints. These windows characterize repeat measurements on a changing host workload.
+
+The elapsed window includes fresh launches, interpreter and DBT phases, fixture checks and orchestration. Foundation reports a sampled system category. Energy, physical fanless behavior and frequency limits require separate measurements. [Apple thermal-state contract](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum)
+
 ## Remaining bottlenecks
 
 1. **Guest-source verification.** The baseline CPU frame loop spent 444 µs selecting blocks of a 758 µs instrumented execution, versus 314 µs executing native blocks. It verified 54,311 source bytes. The cached-block comparison above addresses readable executable regions without changing guest-mapping interfaces. Further work should measure first-mapping lookup and the remaining bytewise path separately.
@@ -208,7 +278,21 @@ The native ARM64 release binaries were checked with `file`, `lipo` and `otool -L
 3. **Guest memory and staging.** Extend the worker memory report with backing identities beyond sparse XMem, dirty generations and in-flight ownership. Validate eviction and rehydration before adapting budgets to live pressure.
 4. **Cold pipeline setup, scheduling and service latency.** Separate device bring-up, pipeline cache warmness, queue interference, storage, audio deadlines and actual presents. This change contains functional input, storage and audio witnesses. Service throughput, energy per instruction, sustained fanless performance and practical Neo memory limits remain unmeasured.
 
+The [Metal scope request](https://github.com/ranveersoni98/Xenora/issues/2434#issuecomment-7534260125) records a measured candidate in the existing compute pool. Exact-size idle output reuse still initializes a temporary vector, then copies 16 KiB for 4,096 output words. The three allocation-phase medians were 6.58–6.90 µs. Correctness requires the original poison or zero contents and the same in-flight ownership rules. Implementation depends on agreement with the hazard and residency owners.
+
 The [external comparison](external-comparison.md) records the relevant third-party reports and their limitations. All Xenora measurements above use original fixtures. They establish local Apple Silicon behavior, with no commercial-title execution or Xbox hardware evidence.
+
+## Acceptance evidence and open gates
+
+| Gate | Local evidence | Open scope |
+| --- | --- | --- |
+| Baseline | Original CPU, Metal compute, offscreen frame, I/O, audio and thermal workloads with recorded commands and environment | Idle-host baselines for a broader set of workloads |
+| CPU | DBT source verification and invalidation regressions, shorter cold checked-memory time, and independent AES and carry-less multiply vectors | Scheduler and service mix attribution on representative guest workloads |
+| GPU | Exact native draw/readback witnesses, device allocation trace and logical copy accounting | Shared compute optimization, descriptor and residency policy, pipeline and render-pass changes after correctness coordination |
+| Memory | Per-worker report, sparse physical alias witness, hosted JIT budgets and modeled reclaim and recovery | General backing identity, in-flight rehydration, staging limits and physical memory pressure |
+| Hardware | Real M1 Max capability queries and modeled 8, 16 and 24 GiB JIT limits | Physical MacBook Neo, M5 Air and broader Apple Silicon measurements |
+| User and runtime | Documented opt-in metrics, exact guest frame transport, storage and audio witnesses, and system thermal observations | Physical input-to-display latency, realtime underruns and energy per completed unit of work |
+| Delivery | One signed draft with ARM64 release evidence and local merge simulations | Maintainer review, correctness dependency integration and post-integration measurements |
 
 ## Reproduction
 
@@ -282,5 +366,20 @@ XENORA_AUDIO_OUTPUT=coreaudio CARGO_BUILD_JOBS=2 cargo test --locked \
   --target aarch64-apple-darwin -p xenora-loader --test guest_audio_stream \
   guest_sustains_both_audio_apis_on_native_output -- --ignored --exact
 ```
+
+Run the opt-in sustained CPU screen with a native release-fat-LTO benchmark built from the supplied clean checkout. New benchmark invocations may start for 120 seconds. The final invocation has a 30-second timeout, followed by sampler cleanup and an endpoint reading.
+
+```sh
+mkdir -p artifacts/phoenix-v68
+xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=11.0 -fobjc-arc \
+  -Wall -Wextra -Werror -framework Foundation scripts/perf-host-thermal.m \
+  -o artifacts/phoenix-v68/perf-host-thermal
+/usr/bin/arch -arm64 /usr/bin/python3 scripts/perf-sustained.py \
+  --binary /path/to/release/dbt_bench --checkout /path/to/clean/checkout \
+  --thermal-sampler artifacts/phoenix-v68/perf-host-thermal \
+  --output artifacts/phoenix-v68/sustained-thermal
+```
+
+The runner captures executable hashes, the clean checkout revision and declared build mode. Preserve the actual build command with that evidence. The summary records the system power-source line and omits the battery identifier.
 
 Keep raw logs and Instruments captures under ignored `artifacts/`. These may contain local paths and host process details. The benchmark process runs only repository-authored workloads and uses temporary authored data. Exported comparisons can share the workload parameters, binary hashes and timing summaries above without shipping guest images or traces.

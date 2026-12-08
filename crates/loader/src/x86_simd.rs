@@ -345,9 +345,16 @@ fn aes_mul(mut a: u8, mut b: u8) -> u8 {
     product
 }
 
-/// Carry-less product of two qwords, computed bit by bit as the SDM operation
-/// section describes. The product of two 64-bit operands fits in 128 bits.
+/// The full polynomial product of two qwords, without reduction.
 pub(crate) fn carryless_product(a: u64, b: u64) -> u128 {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("neon")
+    {
+        // SAFETY: Rust's AES runtime feature includes PMULL, and NEON was checked.
+        return unsafe { carryless_product_arm64(a, b) };
+    }
+
     let mut product = 0u128;
     for index in 0..64 {
         if b >> index & 1 != 0 {
@@ -355,6 +362,14 @@ pub(crate) fn carryless_product(a: u64, b: u64) -> u128 {
         }
     }
     product
+}
+
+/// The caller must establish AArch64 Advanced SIMD and 64-bit PMULL support.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "aes,neon")]
+unsafe fn carryless_product_arm64(a: u64, b: u64) -> u128 {
+    // Arm ACLE vmull_p64 uses PMULL with two 64-bit polynomial operands.
+    core::arch::aarch64::vmull_p64(a, b)
 }
 
 /// SDM Vol. 2, Table 4-13: imm8[0] selects a qword of the first source and
@@ -896,7 +911,42 @@ pub(crate) fn execute_legacy(
 
 #[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
 mod tests {
-    use super::{Op, aes_round, aes_round_arm64, aes_round_portable};
+    use super::{
+        Op, aes_round, aes_round_arm64, aes_round_portable, carryless_multiply_selected,
+        carryless_product_arm64,
+    };
+
+    #[test]
+    fn arm64_pmull_matches_polynomial_products() {
+        if !std::arch::is_aarch64_feature_detected!("aes")
+            || !std::arch::is_aarch64_feature_detected!("neon")
+        {
+            eprintln!("Arm PMULL unavailable; intrinsic comparison skipped");
+            return;
+        }
+
+        // Multiplication adds the degrees of monomials, even above bit 63.
+        for a in 0..64 {
+            for b in 0..64 {
+                // SAFETY: both native features were checked before the loop.
+                let product = unsafe { carryless_product_arm64(1 << a, 1 << b) };
+                assert_eq!(product, 1u128 << (a + b), "degrees {a}, {b}");
+            }
+        }
+
+        let first = (1u128 << (64 + 11)) | (1 << 1);
+        let source = (1u128 << (64 + 27)) | (1 << 3);
+        for imm in 0..=255 {
+            let degree = match imm & 0x11 {
+                0x00 => 4,
+                0x01 => 14,
+                0x10 => 28,
+                _ => 38,
+            };
+            assert_eq!(carryless_multiply_selected(first, source, imm), 1 << degree);
+        }
+        eprintln!("verified Arm PMULL across 4096 monomial pairs and 256 immediates");
+    }
 
     #[test]
     fn arm64_aes_rounds_match_portable_rounds() {

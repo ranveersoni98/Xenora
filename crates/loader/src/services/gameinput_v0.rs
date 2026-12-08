@@ -266,8 +266,8 @@ fn current_reading(
     if filter == 0 {
         return Ok(INVALID);
     }
-    let Some(gamepad) = (filter & GAMEPAD != 0)
-        .then(|| host.first_xinput_controller())
+    let Some((timestamp, gamepad)) = (filter & GAMEPAD != 0)
+        .then(|| host.latest_xinput_controller())
         .flatten()
     else {
         return Ok(READING_NOT_FOUND);
@@ -294,7 +294,7 @@ fn current_reading(
         address,
         Reading {
             refs: 1,
-            timestamp: host.clock.performance_count() / 10,
+            timestamp,
             gamepad,
         },
     );

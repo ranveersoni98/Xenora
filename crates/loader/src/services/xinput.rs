@@ -81,10 +81,11 @@ pub struct XInputBatteryState {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Slot {
+struct Slot {
     connected: bool,
     packet_number: u32,
     state: XInputControllerState,
+    published_at_us: u64,
     vibration_sequence: u32,
     vibration_supported: bool,
     battery: Option<XInputBatteryState>,
@@ -92,7 +93,33 @@ pub(crate) struct Slot {
     right_motor: u16,
 }
 
-pub(crate) type Slots = [Slot; 4];
+pub(crate) struct Slots {
+    controllers: [Slot; 4],
+    // Oldest to newest host publication. Keep the four slot identities in
+    // order even when disconnected, so recency never needs a wrapping counter.
+    publication_order: [usize; 4],
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self {
+            controllers: [Slot::default(); 4],
+            publication_order: [0, 1, 2, 3],
+        }
+    }
+}
+
+impl Slots {
+    fn mark_published(&mut self, index: usize, timestamp: u64) {
+        self.controllers[index].published_at_us = timestamp;
+        let position = self
+            .publication_order
+            .iter()
+            .position(|&slot| slot == index)
+            .expect("publication order contains every controller slot");
+        self.publication_order[position..].rotate_left(1);
+    }
+}
 
 impl Slot {
     fn set(
@@ -100,7 +127,7 @@ impl Slot {
         next: Option<XInputControllerState>,
         vibration_supported: bool,
         battery: Option<XInputBatteryState>,
-    ) {
+    ) -> bool {
         match next {
             None => {
                 self.connected = false;
@@ -109,15 +136,18 @@ impl Slot {
                 self.right_motor = 0;
                 self.vibration_sequence = 0;
                 self.battery = None;
+                false
             }
             Some(state) => {
-                if !self.connected || self.state != state {
+                let changed = !self.connected || self.state != state;
+                if changed {
                     self.packet_number = self.packet_number.wrapping_add(1);
                     self.state = state;
                 }
                 self.connected = true;
                 self.vibration_supported = vibration_supported;
                 self.battery = battery;
+                changed
             }
         }
     }
@@ -128,14 +158,14 @@ impl Slot {
 }
 
 impl ServicesState {
-    /// Copy the lowest connected host-published slot for guest GameInput
+    /// Copy the most recently published connected gamepad for GameInput
     /// polling. Guest XInputEnable state applies only to XInput.
-    pub(super) fn first_xinput_controller(&self) -> Option<XInputControllerState> {
-        self.xinput
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|slot| slot.get().map(|(_, state)| state))
+    pub(super) fn latest_xinput_controller(&self) -> Option<(u64, XInputControllerState)> {
+        let slots = self.xinput.lock().unwrap();
+        slots.publication_order.iter().rev().find_map(|&index| {
+            let slot = &slots.controllers[index];
+            slot.connected.then_some((slot.published_at_us, slot.state))
+        })
     }
 
     /// Read the latest vibration command accepted for a slot. The sequence
@@ -144,7 +174,7 @@ impl ServicesState {
         if index >= XUSER_MAX_COUNT {
             return None;
         }
-        let slot = &self.xinput.lock().unwrap()[index as usize];
+        let slot = &self.xinput.lock().unwrap().controllers[index as usize];
         slot.connected.then_some((
             slot.vibration_sequence,
             slot.left_motor,
@@ -189,7 +219,11 @@ impl ServicesState {
         if index >= XUSER_MAX_COUNT {
             return false;
         }
-        self.xinput.lock().unwrap()[index as usize].set(state, vibration_supported, battery);
+        let mut slots = self.xinput.lock().unwrap();
+        let index = index as usize;
+        if slots.controllers[index].set(state, vibration_supported, battery) {
+            slots.mark_published(index, self.clock.performance_count() / 10);
+        }
         true
     }
 }
@@ -244,7 +278,7 @@ fn get_state(
     if index >= XUSER_MAX_COUNT || output == 0 || !memory.can_write(output, XINPUT_STATE_BYTES) {
         return ERROR_BAD_ARGUMENTS;
     }
-    let Some((packet, state)) = slots.lock().unwrap()[index as usize].get() else {
+    let Some((packet, state)) = slots.lock().unwrap().controllers[index as usize].get() else {
         return ERROR_DEVICE_NOT_CONNECTED;
     };
     // Microsoft documents neutral gamepad data while disabled but does not
@@ -273,7 +307,7 @@ fn set_state(slots: &Mutex<Slots>, index: u32, input: u64, memory: &mut GuestMem
         return ERROR_BAD_ARGUMENTS;
     }
     let mut slots = slots.lock().unwrap();
-    let slot = &mut slots[index as usize];
+    let slot = &mut slots.controllers[index as usize];
     if !slot.connected {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
@@ -303,9 +337,9 @@ fn get_keystroke(
     }
     let slots = slots.lock().unwrap();
     let connected = if index == XUSER_INDEX_ANY {
-        slots.iter().any(|slot| slot.connected)
+        slots.controllers.iter().any(|slot| slot.connected)
     } else {
-        slots[index as usize].connected
+        slots.controllers[index as usize].connected
     };
     if !connected {
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -351,7 +385,7 @@ fn get_audio_device_ids(
     let Ok(capture) = audio_id_plan(capture_buffer, capture_count, memory) else {
         return ERROR_BAD_ARGUMENTS;
     };
-    if !slots.lock().unwrap()[index as usize].connected {
+    if !slots.lock().unwrap().controllers[index as usize].connected {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     // Xenora has no headset endpoint. The documented empty result is an empty
@@ -384,7 +418,7 @@ fn get_dsound_audio_device_guids(
     {
         return ERROR_BAD_ARGUMENTS;
     }
-    if !slots.lock().unwrap()[index as usize].connected {
+    if !slots.lock().unwrap().controllers[index as usize].connected {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     // Xenora does not expose an XInput headset endpoint. GUID_NULL is the
@@ -414,7 +448,7 @@ fn get_battery_information(
     {
         return ERROR_BAD_ARGUMENTS;
     }
-    let slot = slots.lock().unwrap()[index as usize];
+    let slot = slots.lock().unwrap().controllers[index as usize];
     let connected = slot.connected;
     // Xenora does not expose an XInput headset and GameController exposes no
     // battery chemistry, so UNKNOWN remains the only honest battery type even
@@ -462,7 +496,7 @@ fn get_capabilities(
     }
     let vibration_supported = {
         let slots = slots.lock().unwrap();
-        let slot = &slots[index as usize];
+        let slot = &slots.controllers[index as usize];
         if slot.get().is_none() {
             return ERROR_DEVICE_NOT_CONNECTED;
         }

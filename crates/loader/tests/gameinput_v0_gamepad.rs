@@ -11,6 +11,7 @@ const INPUT_KIND: u64 = 0x0004_0000;
 const OUT: u64 = SCRATCH + 0x100;
 const STATE: u64 = SCRATCH + 0x120;
 const IID: u64 = SCRATCH + 0x150;
+const XINPUT_STATE: u64 = SCRATCH + 0x180;
 
 fn guest(clock: Arc<MockClock>) -> Guest {
     // Public v0 Win64 virtual calls. Each routine loads four arguments, reads
@@ -33,7 +34,11 @@ fn guest(clock: Arc<MockClock>) -> Guest {
         })
         .collect();
     Guest::with_state(
-        &[("gameinput.dll", "GameInputCreate")],
+        &[
+            ("gameinput.dll", "GameInputCreate"),
+            ("xinput1_4.dll", "XInputEnable"),
+            ("xinput1_4.dll", "XInputGetState"),
+        ],
         &routines,
         ServicesState::new(clock),
     )
@@ -72,19 +77,21 @@ fn gamepad_polling_uses_immutable_readings_across_changes_and_disconnect() {
         right_x: -16384,
         right_y: 0,
     };
-    assert!(guest.state.set_xinput_controller(2, Some(pad)));
+    clock.advance(770);
     assert!(
         guest
             .state
-            .set_xinput_controller(3, Some(XInputControllerState::default()))
+            .set_xinput_controller(2, Some(XInputControllerState::default()))
     );
-    clock.advance(770);
+    // The higher-index slot publishes last at the same clock tick.
+    assert!(guest.state.set_xinput_controller(3, Some(pad)));
+    clock.advance(450);
     assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND | 1, 0, OUT]), 0);
     let original = guest.u64_at(OUT);
     assert_eq!(vcall(&mut guest, 3, [original, 0, 0, 0]), INPUT_KIND);
     let timestamp = vcall(&mut guest, 5, [original, 0, 0, 0]);
     assert_eq!(timestamp, 77);
-    assert_eq!(timestamp, vcall(&mut guest, 3, [input, 0, 0, 0]));
+    assert_eq!(vcall(&mut guest, 3, [input, 0, 0, 0]), 122);
 
     guest.memory.write_u32(STATE + 28, 0xfeed_beef).unwrap();
     assert_eq!(vcall(&mut guest, 22, [original, STATE, 0, 0]), 1);
@@ -103,26 +110,57 @@ fn gamepad_polling_uses_immutable_readings_across_changes_and_disconnect() {
     assert_eq!(guest.u32_at(STATE + 28), 0xfeed_beef);
     assert_eq!(vcall(&mut guest, 22, [original, 0, 0, 0]), 0);
 
-    assert!(guest.state.set_xinput_controller(
-        2,
-        Some(XInputControllerState {
-            buttons: 0x1000,
-            ..pad
-        })
-    ));
-    clock.advance(450);
+    let updated = XInputControllerState {
+        buttons: 0x1000,
+        ..pad
+    };
+    assert!(guest.state.set_xinput_controller(2, Some(updated)));
+    clock.advance(780);
+    // Republishing either unchanged state must preserve both timestamp and
+    // order, even when the older slot's host metadata changes.
+    assert!(guest.state.set_xinput_controller(2, Some(updated)));
+    assert!(
+        guest
+            .state
+            .set_xinput_controller_with_vibration(3, Some(pad), true)
+    );
+    assert_eq!(guest.call("XInputGetState", &[2, XINPUT_STATE]), 0);
+    assert_eq!(guest.u32_at(XINPUT_STATE), 2);
+    assert_eq!(guest.call("XInputGetState", &[3, XINPUT_STATE]), 0);
+    assert_eq!(guest.u32_at(XINPUT_STATE), 1);
+    guest.call("XInputEnable", &[0]);
+    assert_eq!(guest.call("XInputGetState", &[2, XINPUT_STATE]), 0);
+    assert_eq!(guest.u64_at(XINPUT_STATE), 0);
+    assert_eq!(guest.u64_at(XINPUT_STATE + 8), 0);
+
     assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]), 0);
     let changed = guest.u64_at(OUT);
+    assert_eq!(vcall(&mut guest, 3, [input, 0, 0, 0]), 200);
     assert_eq!(vcall(&mut guest, 5, [changed, 0, 0, 0]), 122);
     assert_ne!(original, changed);
     assert_eq!(vcall(&mut guest, 22, [changed, STATE, 0, 0]), 1);
     assert_eq!(guest.u32_at(STATE), 0x0004);
+    guest.call("XInputEnable", &[1]);
+    assert_eq!(guest.call("XInputGetState", &[2, XINPUT_STATE]), 0);
+    assert_eq!(guest.u32_at(XINPUT_STATE), 2);
+    assert_eq!(guest.u16_at(XINPUT_STATE + 4), 0x1000);
 
     assert!(guest.state.set_xinput_controller(2, None));
     assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]), 0);
     let other = guest.u64_at(OUT);
     assert_eq!(vcall(&mut guest, 22, [other, STATE, 0, 0]), 1);
-    assert_eq!(read_words(&guest), [0; 7]);
+    assert_eq!(read_words(&guest), original_words);
+    assert_eq!(vcall(&mut guest, 5, [other, 0, 0, 0]), 77);
+
+    // Reconnection publishes even if the state matches the last connection.
+    clock.advance(100);
+    assert!(guest.state.set_xinput_controller(2, Some(updated)));
+    assert_eq!(vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]), 0);
+    let reconnected = guest.u64_at(OUT);
+    assert_eq!(vcall(&mut guest, 5, [reconnected, 0, 0, 0]), 210);
+    assert_eq!(vcall(&mut guest, 22, [reconnected, STATE, 0, 0]), 1);
+    assert_eq!(guest.u32_at(STATE), 0x0004);
+    assert!(guest.state.set_xinput_controller(2, None));
     assert!(guest.state.set_xinput_controller(3, None));
     assert_eq!(
         vcall(&mut guest, 4, [input, INPUT_KIND, 0, OUT]),
@@ -134,7 +172,7 @@ fn gamepad_polling_uses_immutable_readings_across_changes_and_disconnect() {
     assert_eq!(vcall(&mut guest, 22, [original, STATE, 0, 0]), 1);
     assert_eq!(read_words(&guest), original_words);
     assert_eq!(vcall(&mut guest, 5, [original, 0, 0, 0]), timestamp);
-    for reading in [original, changed, other] {
+    for reading in [original, changed, other, reconnected] {
         assert_eq!(vcall(&mut guest, 2, [reading, 0, 0, 0]), 0);
     }
 }

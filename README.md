@@ -57,6 +57,14 @@ open build/Xenora.app
 
 Select **Run trusted fixture** to verify the guest display using an original test program.
 
+Check the host build and optionally inspect a PE executable with `xenora doctor`.
+Use `--content PATH` and `--save-dir PATH` to check whether existing directories
+are readable. The command leaves the directories untouched.
+
+```sh
+cargo run --locked -p xenora -- doctor --pe fixtures/pe/delay-imports.exe
+```
+
 Play the original combined XAudio2 and WASAPI audio fixture on the default
 macOS output device:
 

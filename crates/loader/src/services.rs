@@ -729,15 +729,15 @@ struct ConsoleState {
 impl ServicesState {
     /// Select the host root below which local XGameSave providers persist.
     ///
-    /// The root is host configuration, never a guest path. It may be changed
-    /// only before any save provider, container or update exists. Returns
-    /// whether the root was installed.
+    /// This overrides the host's `XENORA_SAVE_ROOT` setting and never reads
+    /// the guest environment. The root may be changed only while no save
+    /// provider, container or update exists. Returns whether it was installed.
     pub fn set_save_root(&self, root: impl Into<std::path::PathBuf>) -> bool {
         let mut saves = self.xgamesaves.lock().expect("XGameSave state");
         if saves.has_open_objects() {
             return false;
         }
-        saves.root = root.into();
+        saves.root = Some(root.into());
         true
     }
 

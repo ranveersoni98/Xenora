@@ -65,6 +65,10 @@ are readable. The command leaves the directories untouched.
 cargo run --locked -p xenora -- doctor --pe fixtures/pe/delay-imports.exe
 ```
 
+Use `xenora saves list --root PATH` to find offline save namespaces. See the
+[save management commands](docs/runtime/save.md#save-management-command) for
+inspecting, backing up, and restoring one container.
+
 Play the original combined XAudio2 and WASAPI audio fixture on the default
 macOS output device:
 

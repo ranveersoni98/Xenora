@@ -3371,10 +3371,12 @@ define a complete blob character set. Container deletion is refused while a
 handle or update is open. The loader registers a partial offline
 `xgameruntime.dll` XGameSave surface backed by this model. It covers provider
 and container lifetime, blob updates and reads, enumeration, deletion, and
-quota. Hosts call `ServicesState::set_save_root` before opening a provider to
-select a persistent root. Separate namespaces isolate the local user and
-configuration. Version-2 snapshots store the display name atomically with
-the blob data. Version-1 snapshots remain readable.
+quota. Hosts call `ServicesState::set_save_root` before opening a provider, or
+set `XENORA_SAVE_ROOT` to an absolute path for the CLI and its worker
+processes. Separate namespaces isolate the local user and configuration.
+Version-2 snapshots store the display name atomically with the blob data.
+Version-1 snapshots remain readable. The `xenora saves` commands can inspect
+a namespace, back up a validated snapshot, and restore it under a new name.
 
 The fixture uses the opt-in synthetic Gaming Runtime lifecycle and checks
 the stored bytes across fresh guest instances. The host can run the

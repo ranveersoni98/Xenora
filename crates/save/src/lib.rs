@@ -14,7 +14,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -39,6 +41,8 @@ const SNAPSHOT_VERSION_V1: u32 = 1;
 const SNAPSHOT_VERSION: u32 = 2;
 const SNAPSHOT_HEADER_BYTES: usize = 36;
 const SNAPSHOT_FILE: &str = "container.xnsv";
+#[cfg(unix)]
+static TRANSFER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveError {
@@ -59,6 +63,7 @@ pub enum SaveError {
     InvalidSessionName,
     SessionNotFound,
     Io(io::ErrorKind),
+    PublicationNotSynced(io::ErrorKind),
     PoisonedLock,
 }
 
@@ -88,6 +93,9 @@ impl fmt::Display for SaveError {
             Self::InvalidSessionName => f.write_str("invalid save session key"),
             Self::SessionNotFound => f.write_str("save session does not exist"),
             Self::Io(kind) => write!(f, "save storage I/O error: {kind:?}"),
+            Self::PublicationNotSynced(kind) => {
+                write!(f, "snapshot published, but directory sync failed: {kind:?}")
+            }
             Self::PoisonedLock => f.write_str("save storage lock is poisoned"),
         }
     }
@@ -408,21 +416,133 @@ fn reject_symlink_components(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_snapshot(root: &Path, name: &str) -> Result<Option<(Snapshot, SystemTime)>> {
-    reject_symlink_components(root, name)?;
-    let path = snapshot_path(root, name);
-    let metadata = match fs::metadata(&path) {
+fn read_snapshot_file(
+    path: &Path,
+    name: &str,
+    strict_identity: bool,
+) -> Result<Option<(Vec<u8>, SystemTime)>> {
+    let corrupt = || SaveError::CorruptContainer(name.to_owned());
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(error)),
     };
     if !metadata.is_file() || metadata.len() > MAX_CONTAINER_BYTES {
-        return Err(SaveError::CorruptContainer(name.to_owned()));
+        return Err(corrupt());
     }
-    let bytes = fs::read(&path).map_err(io_error)?;
-    let snapshot = parse_snapshot(name, &bytes)?;
-    let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
-    Ok(Some((snapshot, modified)))
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    // A replacement FIFO must not block before descriptor validation.
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !strict_identity => {
+            return Ok(None);
+        }
+        Err(error) => return Err(io_error(error)),
+    };
+    let opened = file.metadata().map_err(io_error)?;
+    if !opened.is_file() || opened.len() > MAX_CONTAINER_BYTES {
+        return Err(corrupt());
+    }
+    // Live snapshots may be atomically replaced while opening. An explicit
+    // external archive must still be the same regular file checked above.
+    #[cfg(unix)]
+    if strict_identity {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(corrupt());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = strict_identity;
+    let mut file = file;
+    let length = opened.len() as usize;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| SaveError::Io(io::ErrorKind::OutOfMemory))?;
+    bytes.resize(length, 0);
+    file.read_exact(&mut bytes).map_err(io_error)?;
+    if file.read(&mut [0]).map_err(io_error)? != 0 {
+        return Err(corrupt());
+    }
+    let modified = opened.modified().unwrap_or(UNIX_EPOCH);
+    Ok(Some((bytes, modified)))
+}
+
+fn load_snapshot(root: &Path, name: &str) -> Result<Option<(Snapshot, SystemTime)>> {
+    reject_symlink_components(root, name)?;
+    read_snapshot_file(&snapshot_path(root, name), name, false)?
+        .map(|(bytes, modified)| parse_snapshot(name, &bytes).map(|snapshot| (snapshot, modified)))
+        .transpose()
+}
+
+fn validate_transfer_path(path: &Path) -> Result<()> {
+    if path.file_name().is_none()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(SaveError::Io(io::ErrorKind::InvalidInput));
+    }
+    Ok(())
+}
+
+fn require_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(SaveError::Io(io::ErrorKind::AlreadyExists)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+// A hard link into the same directory publishes the fully synced inode only if
+// the destination is still free. A racing producer cannot be replaced.
+#[cfg(unix)]
+fn publish_new_snapshot(destination: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = destination
+        .parent()
+        .expect("snapshot publication has a parent");
+    for _ in 0..32 {
+        let sequence = TRANSFER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(
+            ".save-transfer-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        if temporary == destination {
+            continue;
+        }
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(error)),
+        };
+        let outcome = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let outcome = outcome.and_then(|()| fs::hard_link(&temporary, destination));
+        let _ = fs::remove_file(&temporary);
+        outcome.map_err(io_error)?;
+        return sync_publication_directory(directory);
+    }
+    Err(SaveError::Io(io::ErrorKind::AlreadyExists))
+}
+
+fn sync_publication_directory(directory: &Path) -> Result<()> {
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| SaveError::PublicationNotSynced(error.kind()))
+}
+
+#[cfg(not(unix))]
+fn publish_new_snapshot(_destination: &Path, _bytes: &[u8]) -> Result<()> {
+    Err(SaveError::Io(io::ErrorKind::Unsupported))
 }
 
 fn cleanup_stale_temporary_files(directory: &Path) -> Result<()> {
@@ -501,7 +621,7 @@ fn write_snapshot_atomic(
     outcome
 }
 
-fn scan_containers(root: &Path) -> Result<Vec<(String, Snapshot, SystemTime)>> {
+fn scan_containers(root: &Path) -> Result<Vec<ContainerInfo>> {
     let base = containers_root(root);
     match fs::symlink_metadata(&base) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -544,17 +664,16 @@ fn scan_containers(root: &Path) -> Result<Vec<(String, Snapshot, SystemTime)>> {
                 let Some(name) = decode_encoded_container_name(&prefix) else {
                     return Err(SaveError::InvalidContainerName);
                 };
-                let bytes = fs::read(entry.path()).map_err(io_error)?;
+                let Some((bytes, modified)) = read_snapshot_file(&entry.path(), &name, false)?
+                else {
+                    continue;
+                };
                 let snapshot = parse_snapshot(&name, &bytes)?;
-                let modified = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(UNIX_EPOCH);
-                out.push((name, snapshot, modified));
+                out.push(container_info(&name, &snapshot, modified));
             }
         }
     }
-    out.sort_by(|left, right| left.0.cmp(&right.0));
+    out.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(out)
 }
 
@@ -609,6 +728,19 @@ impl SaveProvider {
     pub fn open(root: impl AsRef<Path>, quota_bytes: u64) -> Result<Self> {
         let root = root.as_ref();
         fs::create_dir_all(root).map_err(io_error)?;
+        Self::open_canonical(root, quota_bytes)
+    }
+
+    /// Open an existing provider directory without creating any directories.
+    pub fn open_existing(root: impl AsRef<Path>, quota_bytes: u64) -> Result<Self> {
+        let root = root.as_ref();
+        if !fs::symlink_metadata(root).map_err(io_error)?.is_dir() {
+            return Err(SaveError::Io(io::ErrorKind::NotADirectory));
+        }
+        Self::open_canonical(root, quota_bytes)
+    }
+
+    fn open_canonical(root: &Path, quota_bytes: u64) -> Result<Self> {
         let root = root.canonicalize().map_err(io_error)?;
         if !root.is_dir() {
             return Err(SaveError::Io(io::ErrorKind::NotADirectory));
@@ -636,10 +768,27 @@ impl SaveProvider {
     /// provider from [`SaveProvider::open`] and every other session keep
     /// separate namespaces. A symlinked session directory is refused.
     pub fn open_session(root: impl AsRef<Path>, session: &str, quota_bytes: u64) -> Result<Self> {
+        Self::open(Self::session_path(root.as_ref(), session)?, quota_bytes)
+    }
+
+    /// Open an existing session without creating a root, session, or containers.
+    pub fn open_existing_session(
+        root: impl AsRef<Path>,
+        session: &str,
+        quota_bytes: u64,
+    ) -> Result<Self> {
+        let base = Self::session_path(root.as_ref(), session)?;
+        Self::open_existing(base, quota_bytes).map_err(|error| match error {
+            SaveError::Io(io::ErrorKind::NotFound) => SaveError::SessionNotFound,
+            other => other,
+        })
+    }
+
+    fn session_path(root: &Path, session: &str) -> Result<PathBuf> {
         if !valid_session_name(session) {
             return Err(SaveError::InvalidSessionName);
         }
-        let sessions = root.as_ref().join(SESSIONS_DIRECTORY);
+        let sessions = root.join(SESSIONS_DIRECTORY);
         if let Ok(metadata) = fs::symlink_metadata(&sessions)
             && metadata.file_type().is_symlink()
         {
@@ -651,7 +800,7 @@ impl SaveProvider {
         {
             return Err(SaveError::InvalidSessionName);
         }
-        Self::open(&base, quota_bytes)
+        Ok(base)
     }
 
     /// Lists the session keys that exist below one shared host root, in
@@ -743,12 +892,78 @@ impl SaveProvider {
 
     pub fn enumerate_containers(&self) -> Result<Vec<ContainerInfo>> {
         self.check_active()?;
-        scan_containers(&self.inner.root).map(|items| {
-            items
-                .into_iter()
-                .map(|(name, snapshot, modified)| container_info(&name, &snapshot, modified))
-                .collect()
-        })
+        scan_containers(&self.inner.root)
+    }
+
+    /// Back up one committed snapshot verbatim to a new private UNIX file.
+    /// The chosen output must be outside this provider's live container tree.
+    pub fn backup_container(&self, name: &str, destination: impl AsRef<Path>) -> Result<()> {
+        self.check_active()?;
+        if !valid_container_name(name) {
+            return Err(SaveError::InvalidContainerName);
+        }
+        let destination = destination.as_ref();
+        validate_transfer_path(destination)?;
+        let directory = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = directory.canonicalize().map_err(io_error)?;
+        if directory.starts_with(containers_root(&self.inner.root)) {
+            return Err(SaveError::Io(io::ErrorKind::InvalidInput));
+        }
+        let destination = directory.join(destination.file_name().expect("validated archive name"));
+        require_absent(&destination)?;
+        reject_symlink_components(&self.inner.root, name)?;
+        let (bytes, _) = read_snapshot_file(&snapshot_path(&self.inner.root, name), name, false)?
+            .ok_or(SaveError::ContainerNotFound)?;
+        parse_snapshot(name, &bytes)?;
+        publish_new_snapshot(&destination, &bytes)
+    }
+
+    /// Publish an original snapshot under a new logical name in this namespace.
+    /// All archive validation and quota checks precede publication.
+    pub fn restore_container(&self, name: &str, archive: impl AsRef<Path>) -> Result<()> {
+        self.check_active()?;
+        if !valid_container_name(name) {
+            return Err(SaveError::InvalidContainerName);
+        }
+        let archive = archive.as_ref();
+        validate_transfer_path(archive)?;
+        let (bytes, _) = read_snapshot_file(archive, name, true)?
+            .ok_or(SaveError::Io(io::ErrorKind::NotFound))?;
+        let archive_size = parse_snapshot(name, &bytes)?.data_bytes();
+        let _commit = self.inner.commit_guard()?;
+        let open = self.inner.open_guard()?;
+        if open.contains_key(name) {
+            return Err(SaveError::ContainerInUse);
+        }
+        reject_symlink_components(&self.inner.root, name)?;
+        let destination = snapshot_path(&self.inner.root, name);
+        require_absent(&destination)?;
+        let containers = scan_containers(&self.inner.root)?;
+        if containers.len() >= MAX_CONTAINERS {
+            return Err(SaveError::TooManyContainers);
+        }
+        let used: u64 = containers.iter().map(|entry| entry.total_size).sum();
+        if used.saturating_add(archive_size) > self.inner.quota {
+            return Err(SaveError::QuotaExceeded);
+        }
+        let directory = destination
+            .parent()
+            .expect("snapshot destination has a parent");
+        fs::create_dir_all(directory).map_err(io_error)?;
+        reject_symlink_components(&self.inner.root, name)?;
+        publish_new_snapshot(&destination, &bytes)?;
+        // A restore may also create directories below the provider root.
+        for ancestor in directory
+            .ancestors()
+            .skip(1)
+            .take_while(|ancestor| ancestor.starts_with(&self.inner.root))
+        {
+            sync_publication_directory(ancestor)?;
+        }
+        Ok(())
     }
 
     pub fn delete_container(&self, name: &str) -> Result<()> {
@@ -770,7 +985,7 @@ impl SaveProvider {
         self.check_active()?;
         let used = scan_containers(&self.inner.root)?
             .iter()
-            .map(|(_, snapshot, _)| snapshot.data_bytes())
+            .map(|entry| entry.total_size)
             .sum();
         Ok(Quota {
             limit: self.inner.quota,
@@ -1000,10 +1215,7 @@ impl SaveUpdate {
         if !has_existing && all.len() >= MAX_CONTAINERS {
             return Err(SaveError::TooManyContainers);
         }
-        let total_used: u64 = all
-            .iter()
-            .map(|(_, snapshot, _)| snapshot.data_bytes())
-            .sum();
+        let total_used: u64 = all.iter().map(|entry| entry.total_size).sum();
         let other_usage = total_used.saturating_sub(old_container_bytes);
         if other_usage.saturating_add(new_container_bytes) > provider.quota {
             return Err(SaveError::QuotaExceeded);

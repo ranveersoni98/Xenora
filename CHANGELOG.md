@@ -185,7 +185,8 @@ exact revision and known limitations.
 
 - Add `xenora doctor` to report the build architecture and macOS release and check explicitly supplied PE headers and directory paths without opening a guest or writing to disk (#3015).
 - Let XTRE hosts seed ordinary and persistent sessions with a validated batch of in-memory file snapshots. A rejected batch publishes no files. The authored PE fixture checks byte-for-byte transfer and isolation between sessions (#1653).
-- Let guest GameInput v0 poll the first connected slot already published by the host. A returned gamepad reading retains its values through subsequent input and disconnects until the guest releases it (#3016).
+- Let guest GameInput v0 poll the most recently changed connected gamepad published by the host. A returned reading retains its values and publication timestamp through subsequent input and disconnects until the guest releases it (#3016).
+- Add `xenora saves` commands to list and inspect offline containers, back up a validated snapshot, and restore it under a new name. Backups and restores refuse existing destinations (#3024).
 
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 
@@ -937,7 +938,7 @@ exact revision and known limitations.
 
 ### Changed
 
-- Restore the offline guest XUser and XGameSave services on the Phoenix recovery branch. Hosts can choose a save root through `ServicesState`, and the restored service stores atomic per-user and per-configuration snapshots. Earlier snapshots remain readable (#3014).
+- Restore the offline guest XUser and XGameSave services on the Phoenix recovery branch. Hosts can choose a save root through `ServicesState` or the host `XENORA_SAVE_ROOT` environment setting. The restored service stores atomic per-user and per-configuration snapshots, and earlier snapshots remain readable (#3014).
 - Reuse one input buffer per submitted DirectStorage CPU drain. The loader regression covers short reads and invalid zlib leaving destinations unchanged, and an error reaching the next status marker across submits (#3013).
 - Offer bounded native file read and decode workers for guest DirectStorage CPU batches. The guest executor publishes in queue order and reports observed worker timing when tracing is enabled (#3013).
 - Add an opt-in asynchronous host storage factory. Native workers start reads and decoding at submission, and polling publishes ordered results and completion markers while enforcing worker and byte budgets (#3022).

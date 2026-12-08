@@ -41,6 +41,7 @@ pub use render::{
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
     IndexedPass, MetalBufferStream, MetalRenderFence, PreparedBlendAttachment, PreparedDepthFormat,
     PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, PhoenixV366DepthDraw,
+    MetalResourceStage, MetalTextureBinding, MetalSamplerBinding,
 };
 
 const MAX_THREADS_PER_GROUP: usize = 64;
@@ -2761,3 +2762,82 @@ impl NativeCompute {
 // PHOENIX_FIRST_LIGHT_V18
 
 // PHOENIX_FIRST_LIGHT_V21
+
+
+// PHOENIX_V37_4_NATIVE_BINDINGS
+/// Explicit buffer-only compute ABI for trusted MSL produced by a validated
+/// translator or an independently authored test. The extent is a contract:
+/// this API does not infer memory accesses from source code.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct MetalComputeBufferLayout {pub slot:u8,pub words:usize,pub writable:bool}
+
+/// A real prepared native compute pipeline. Retained with the compiling
+/// NativeCompute context's device, not a guest-visible D3D12 handle.
+pub struct PreparedComputeBindings {
+    pipeline:ComputePipeline,
+    device:Retained<ProtocolObject<dyn MTLDevice>>,
+    layouts:Vec<MetalComputeBufferLayout>,
+    group:[usize;3],
+}
+
+impl NativeCompute {
+    /// The caller must validate the shader's buffer ABI and access bounds.
+    /// Supports multidimensional workgroups and sparse explicit buffer slots.
+    pub fn prepare_compute_bindings(&self,source:&str,entry:&str,group:[usize;3],layouts:&[MetalComputeBufferLayout])->Result<PreparedComputeBindings,MetalError>{
+        validate_source(source,&[entry])?;
+        let fail=|s|MetalError::new("compute binding ABI",s);
+        if layouts.is_empty()||layouts.len()>31{return Err(fail("invalid buffer count"));}
+        let mut used=[false;31];let mut words=0usize;
+        for b in layouts {
+            if b.slot>30||b.words==0||used[usize::from(b.slot)]{return Err(fail("invalid or duplicate slot"));}
+            used[usize::from(b.slot)]=true;
+            words=words.checked_add(b.words).ok_or_else(||fail("buffer size overflow"))?;
+        }
+        if words>16*1024*1024{return Err(fail("buffer budget"));}
+        let product=group.into_iter().try_fold(1usize,|a,b|a.checked_mul(b)).filter(|&n|n>0).ok_or_else(||fail("invalid group"))?;
+        let limits=self.device.maxThreadsPerThreadgroup();
+        if group[0]>limits.width||group[1]>limits.height||group[2]>limits.depth{return Err(fail("group dimension exceeds device"));}
+        let (pipeline,_,_)=self.prepare_compute_pipeline(source,entry)?;
+        if product>pipeline.maxTotalThreadsPerThreadgroup(){return Err(fail("group exceeds pipeline capacity"));}
+        Ok(PreparedComputeBindings{pipeline,device:self.device.clone(),layouts:layouts.to_vec(),group})
+    }
+
+    /// Dispatch whole groups and return completed writable buffers by slot.
+    /// Every declared slot must be initialized with the exact declared size.
+    /// No guest memory is modified or success published before completion.
+    pub fn dispatch_compute_bindings(&self,prepared:&PreparedComputeBindings,groups:[usize;3],inputs:&[(u8,&[u32])])->Result<Vec<(u8,Vec<u32>)>,MetalError>{
+        let fail=|s|MetalError::new("compute binding dispatch",s);
+        if !std::ptr::eq(&*prepared.device,&*self.device){return Err(fail("pipeline belongs to another device"));}
+        let threads=groups.into_iter().chain(prepared.group).try_fold(1usize,|a,b|a.checked_mul(b)).filter(|&n|n>0&&n<=16*1024*1024).ok_or_else(||fail("dispatch budget"))?;
+        let _=threads;
+        if inputs.len()!=prepared.layouts.len(){return Err(fail("wrong binding count"));}
+        for b in &prepared.layouts {
+            let mut found=inputs.iter().filter(|(s,_)|*s==b.slot);
+            let (_,data)=found.next().ok_or_else(||fail("missing binding"))?;
+            if found.next().is_some()||data.len()!=b.words{return Err(fail("duplicate binding or extent mismatch"));}
+        }
+        autoreleasepool(|_|{
+            let mut buffers=Vec::with_capacity(inputs.len());
+            for &(slot,data) in inputs{buffers.push((slot,self.new_buffer(data)?));}
+            let cmd=self.queue.commandBuffer().ok_or_else(||fail("command buffer"))?;
+            let enc=cmd.computeCommandEncoder().ok_or_else(||fail("encoder"))?;
+            enc.setComputePipelineState(&prepared.pipeline);
+            for (slot,b) in &buffers {
+                // SAFETY: validated slots and retained initialized buffers.
+                unsafe{enc.setBuffer_offset_atIndex(Some(b),0,usize::from(*slot));}
+            }
+            let [width,height,depth]=groups;let [gw,gh,gd]=prepared.group;
+            unsafe{enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize{width,height,depth},MTLSize{width:gw,height:gh,depth:gd});}
+            enc.endEncoding();complete_command(&cmd)?;
+            let mut output=Vec::new();
+            for layout in prepared.layouts.iter().filter(|l|l.writable){
+                let (_,b)=buffers.iter().find(|(s,_)|*s==layout.slot).expect("validated binding");
+                // SAFETY: GPU completed and shared allocation contains exactly
+                // layout.words initialized u32 elements.
+                let data=unsafe{std::slice::from_raw_parts(b.contents().cast::<u32>().as_ptr(),layout.words)}.to_vec();
+                output.push((layout.slot,data));
+            }
+            Ok(output)
+        })
+    }
+}

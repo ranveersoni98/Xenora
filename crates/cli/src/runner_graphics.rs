@@ -266,6 +266,12 @@ fn install_metal_backend(
     // Explicit-ABI guest pipelines: the compiler receives the pipeline's
     // declared ABI, prepares the native Metal pipeline state, and the renderer
     // binds exactly the streams the caller supplies.
+
+    // PHOENIX_V40_WAVE_RUNNER: the same real device owned by the hosted runner.
+    let fragment_gpu = Arc::clone(&gpu);
+    graphics.set_phoenix_v40_fragment_backend(move |code, snapshot, vgprs, interpolated| {
+        phoenix_v40_native_fragment(&fragment_gpu, code, snapshot, vgprs, interpolated)
+    });
     let abi_compile_gpu = Arc::clone(&gpu);
     let abi_gpu = Arc::clone(&gpu);
     graphics.set_rdna2_abi_pipeline_backend(
@@ -286,6 +292,9 @@ fn install_metal_backend(
             })
         },
         move |draw: &AbiGeometryDraw<'_>| {
+            // PHOENIX_V39_PRODUCTION_DRAW: preserve the declared draw contract.
+            let expected = phoenix_v39_rgba_extent(draw.viewport, draw.vertex_count,
+                draw.instance_count, draw.initial_pixels, draw.texture.is_some(), draw.sampler.is_some())?;
             let vertex: Vec<MetalBufferStream<'_>> = draw
                 .vertex_buffers
                 .iter()
@@ -302,9 +311,9 @@ fn install_metal_backend(
                     bytes: &stream.bytes,
                 })
                 .collect();
-            if let Some(prepared) = draw
-                .prepared
+            let prepared = draw.prepared
                 .and_then(|any| any.downcast_ref::<PreparedRenderPipeline>())
+                .ok_or(GraphicsError::NativeMetalRequired)?;
             {
                 let uploaded = if let (Some(tex), Some(samp)) = (draw.texture, draw.sampler) {
                     let expanded;
@@ -348,7 +357,7 @@ fn install_metal_backend(
                 } else {
                     None
                 };
-                return abi_gpu
+                let pixels = abi_gpu
                     .render_with_prepared_pipeline(
                         prepared,
                         &vertex,
@@ -361,21 +370,9 @@ fn install_metal_backend(
                         draw.initial_pixels,
                         uploaded.as_ref().map(|(t, s)| (t, s)),
                     )
-                    .map_err(backend_error);
+                    .map_err(backend_error)?;
+                phoenix_v39_exact_pixels(pixels, expected)
             }
-            let entries = [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT];
-            abi_gpu
-                .render_geometry_rgba8(
-                    draw.msl,
-                    entries,
-                    &vertex,
-                    &constants,
-                    draw.vertex_count,
-                    [draw.viewport.0, draw.viewport.1],
-                    draw.clear_color,
-                    None,
-                )
-                .map_err(backend_error)
         },
     );
     // V36: compile the exact shader pair and use the prepared native cache.
@@ -618,6 +615,87 @@ fn render_sampled(
             .map_err(backend_error)
         }
     }
+}
+
+
+// PHOENIX_V39_PRODUCTION_DRAW
+/// The explicit-ABI adapter must not silently lose state in a legacy fallback.
+fn phoenix_v39_rgba_extent(extent: (usize, usize), vertices: u32, instances: u32,
+    initial: Option<&[u8]>, has_texture: bool, has_sampler: bool,
+) -> Result<usize, GraphicsError> {
+    if vertices == 0 || vertices % 3 != 0 || instances == 0 ||
+       extent.0 == 0 || extent.1 == 0 || has_texture != has_sampler {
+        return Err(GraphicsError::InvalidDescriptor);
+    }
+    let bytes = extent.0.checked_mul(extent.1).and_then(|n| n.checked_mul(4))
+        .ok_or(GraphicsError::InvalidDescriptor)?;
+    if initial.is_some_and(|p| p.len() != bytes) {
+        return Err(GraphicsError::InvalidDescriptor);
+    }
+    Ok(bytes)
+}
+
+fn phoenix_v39_exact_pixels(pixels: Vec<u8>, expected: usize) -> Result<Vec<u8>, GraphicsError> {
+    if pixels.len() != expected {
+        return Err(GraphicsError::BackendError(format!(
+            "native explicit-ABI readback: expected {expected} bytes, got {}", pixels.len())));
+    }
+    Ok(pixels)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v39_explicit_abi_contract() {
+    let initial = [0u8; 64];
+    assert_eq!(phoenix_v39_rgba_extent((4,4),3,2,Some(&initial),false,false).unwrap(),64);
+    assert!(phoenix_v39_rgba_extent((4,4),3,0,None,false,false).is_err());
+    assert!(phoenix_v39_rgba_extent((4,4),4,1,None,false,false).is_err());
+    assert!(phoenix_v39_rgba_extent((0,4),3,1,None,false,false).is_err());
+    assert!(phoenix_v39_rgba_extent((usize::MAX,2),3,1,None,false,false).is_err());
+    assert!(phoenix_v39_rgba_extent((4,4),3,1,Some(&initial[..63]),false,false).is_err());
+    assert!(phoenix_v39_rgba_extent((4,4),3,1,None,true,false).is_err());
+    assert!(phoenix_v39_rgba_extent((4,4),3,1,None,false,true).is_err());
+    assert_eq!(phoenix_v39_exact_pixels(initial.to_vec(),64).unwrap(),initial);
+    assert!(phoenix_v39_exact_pixels(vec![0;63],64).is_err());
+    assert!(phoenix_v39_exact_pixels(vec![0;65],64).is_err());
+}
+
+
+// PHOENIX_V40_WAVE_RUNNER
+/// Evaluate complete, pre-interpolated waves. All payloads come from the
+/// V38 snapshot and caller; no fake shader or implicit raster coverage.
+fn phoenix_v40_native_fragment(
+    gpu: &NativeCompute, code: &[u8], snapshot: &xenora_loader::cci::V38FragmentSnapshot,
+    vgprs: &[u32], interpolated: &[f32],
+) -> Result<Vec<[f32; 4]>, GraphicsError> {
+    use xenora_metal::MetalComputeBufferLayout;
+    use xenora_shader::phoenix_v36_wave::{compile_fragment_runtime, ENTRY};
+    let abi = snapshot.abi().map_err(backend_error)?;
+    let invocations = abi.runtime.base.invocations as usize;
+    if invocations == 0 || invocations % 64 != 0 {
+        return Err(GraphicsError::InvalidDescriptor);
+    }
+    let output_words = invocations.checked_mul(4).ok_or(GraphicsError::InvalidDescriptor)?;
+    let input = snapshot.packet(vgprs, interpolated).map_err(backend_error)?;
+    if input.len() != abi.packet_words().map_err(backend_error)? {
+        return Err(GraphicsError::InvalidDescriptor);
+    }
+    let source = compile_fragment_runtime(code, &abi).map_err(backend_error)?;
+    let layouts = [
+        MetalComputeBufferLayout { slot: 0, words: input.len(), writable: false },
+        MetalComputeBufferLayout { slot: 1, words: output_words, writable: true },
+    ];
+    let prepared = gpu.prepare_compute_bindings(&source, ENTRY, [64, 1, 1], &layouts)
+        .map_err(backend_error)?;
+    // A non-finite sentinel makes missing writes observable rather than black.
+    let output = vec![f32::NAN.to_bits(); output_words];
+    let groups = u32::try_from(invocations / 64).map_err(backend_error)?;
+    let result = gpu.dispatch_compute_bindings(&prepared, [groups as _, 1, 1],
+        &[(0, &input), (1, &output)]).map_err(backend_error)?;
+    if result.len() != 1 || result[0].0 != 1 || result[0].1.len() != output_words {
+        return Err(GraphicsError::BackendError("V40 unexpected Metal readback bindings".into()));
+    }
+    abi.read_colors(&result[0].1).map_err(backend_error)
 }
 
 fn backend_error(error: impl std::fmt::Display) -> GraphicsError {

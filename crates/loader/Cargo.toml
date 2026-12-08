@@ -10,6 +10,8 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+# Explicit authored CLI integration fixture.
+phoenix-v40-test-fixture = []
 # Runs the tests that need a native Metal device (scripts/test-gpu.sh); CI's virtual GPU lacks Apple family 7.
 gpu-tests = []
 # Opt-in host libxml2-backed XSD cache.

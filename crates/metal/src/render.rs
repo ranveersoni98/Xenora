@@ -42,6 +42,35 @@ pub struct MetalBufferStream<'a> {
     pub bytes: &'a [u8],
 }
 
+// PHOENIX_V37_4_NATIVE_BINDINGS
+/// Explicit shader-stage resource namespace. Texture and sampler slots are
+/// separate, and the same slot number can legally be used in both stages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum MetalResourceStage { Vertex, Fragment }
+
+#[derive(Clone, Copy)]
+pub struct MetalTextureBinding<'a> {
+    pub stage: MetalResourceStage,
+    pub slot: u8,
+    pub texture: &'a crate::texture_pipeline::MetalRgba8Texture,
+}
+#[derive(Clone, Copy)]
+pub struct MetalSamplerBinding<'a> {
+    pub stage: MetalResourceStage,
+    pub slot: u8,
+    pub sampler: &'a crate::sampler::MetalSampler,
+}
+
+fn phoenix_v374_slots<I>(actual:I, expected:&[u8], label:&str)->Result<(),MetalError>
+where I:IntoIterator<Item=u8> {
+    let mut actual:Vec<u8>=actual.into_iter().collect();
+    actual.sort_unstable();
+    if actual.iter().any(|&s|s>31)||actual.windows(2).any(|p|p[0]==p[1])||actual!=expected {
+        return Err(MetalError::new("multi-resource binding",format!("{label}: supplied {actual:?}, reflected {expected:?}")));
+    }
+    Ok(())
+}
+
 struct GeometryStreams<'a> {
     vertex: &'a [MetalBufferStream<'a>],
     constants: &'a [MetalBufferStream<'a>],
@@ -2140,6 +2169,8 @@ pub struct PreparedRenderPipeline {
     pub sample_count: u32,
     pub vertex_buffer_slots: Vec<u8>,
     pub fragment_buffer_slots: Vec<u8>,
+    pub vertex_texture_slots: Vec<u8>,
+    pub vertex_sampler_slots: Vec<u8>,
     pub fragment_texture_slots: Vec<u8>,
     pub fragment_sampler_slots: Vec<u8>,
 }
@@ -2299,6 +2330,8 @@ impl NativeCompute {
                 collect_binding_slots(&reflection.vertexBindings(), MTLBindingType::Buffer);
             let fragment_buffer_slots =
                 collect_binding_slots(&reflection.fragmentBindings(), MTLBindingType::Buffer);
+            let vertex_texture_slots=collect_binding_slots(&reflection.vertexBindings(),MTLBindingType::Texture);
+            let vertex_sampler_slots=collect_binding_slots(&reflection.vertexBindings(),MTLBindingType::Sampler);
             let fragment_texture_slots =
                 collect_binding_slots(&reflection.fragmentBindings(), MTLBindingType::Texture);
             let fragment_sampler_slots =
@@ -2311,6 +2344,8 @@ impl NativeCompute {
                 sample_count: desc.sample_count,
                 vertex_buffer_slots,
                 fragment_buffer_slots,
+                vertex_texture_slots,
+                vertex_sampler_slots,
                 fragment_texture_slots,
                 fragment_sampler_slots,
             })
@@ -2425,8 +2460,46 @@ impl NativeCompute {
         self.device.newDepthStencilStateWithDescriptor(&d).ok_or_else(||MetalError::new("V37.1 stencil","native state creation failed"))
     }
 
+    /// Draw independently authored, bounds-checked translated MSL with
+    /// multiple sampled resources. The caller must prove buffer extents and
+    /// texture initialization before calling. Returns native format bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_resource_bindings(
+        &self, prepared:&PreparedRenderPipeline,
+        vertex_buffers:&[MetalBufferStream<'_>], constant_buffers:&[MetalBufferStream<'_>],
+        indices:Option<(&[u32],u32)>, vertex_count:u32, instance_count:u32,
+        extent:[usize;2], clear:[u8;4], initial:Option<&[u8]>,
+        textures:&[MetalTextureBinding<'_>], samplers:&[MetalSamplerBinding<'_>],
+        fault_slot:Option<u8>, depth:Option<(&crate::resources::PhoenixV16Msaa,DepthState)>,
+        stencil:Option<([u32;7],u32)>,
+    )->Result<Vec<u8>,MetalError>{
+        self.render_prepared_bindings_impl(prepared,vertex_buffers,constant_buffers,indices,vertex_count,instance_count,extent,clear,initial,textures,samplers,fault_slot,true,depth,stencil)
+    }
+
+    // Preserve the original single-sampler API for existing callers.
     #[allow(clippy::too_many_arguments)]
     fn render_prepared_impl(
+        &self, prepared:&PreparedRenderPipeline,
+        vertex_buffers:&[MetalBufferStream<'_>], constant_buffers:&[MetalBufferStream<'_>],
+        indices:Option<(&[u32],u32)>, vertex_count:u32, instance_count:u32,
+        extent:[usize;2], clear:[u8;4], initial:Option<&[u8]>,
+        sampled:Option<(&crate::texture_pipeline::MetalRgba8Texture,&crate::sampler::MetalSampler)>,
+        fault_slot:Option<u8>, raw_format:bool,
+        depth:Option<(&crate::resources::PhoenixV16Msaa,DepthState)>,
+        stencil:Option<([u32;7],u32)>,
+    )->Result<Vec<u8>,MetalError>{
+        let mut textures=Vec::new();let mut samplers=Vec::new();
+        if let Some((texture,sampler))=sampled {
+            // A legacy caller may supply a pair to a pipeline that uses only
+            // one of the two objects. Do not bind unused objects.
+            if prepared.fragment_texture_slots.contains(&0){textures.push(MetalTextureBinding{stage:MetalResourceStage::Fragment,slot:0,texture});}
+            if prepared.fragment_sampler_slots.contains(&0){samplers.push(MetalSamplerBinding{stage:MetalResourceStage::Fragment,slot:0,sampler});}
+        }
+        self.render_prepared_bindings_impl(prepared,vertex_buffers,constant_buffers,indices,vertex_count,instance_count,extent,clear,initial,&textures,&samplers,fault_slot,raw_format,depth,stencil)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_prepared_bindings_impl(
         &self,
         prepared: &PreparedRenderPipeline,
         vertex_buffers: &[MetalBufferStream<'_>],
@@ -2437,10 +2510,8 @@ impl NativeCompute {
         [width, height]: [usize; 2],
         clear: [u8; 4],
         initial_pixels: Option<&[u8]>,
-        sampled: Option<(
-            &crate::texture_pipeline::MetalRgba8Texture,
-            &crate::sampler::MetalSampler,
-        )>,
+        textures: &[MetalTextureBinding<'_>],
+        samplers: &[MetalSamplerBinding<'_>],
         fault_slot: Option<u8>,
         raw_format: bool,
         depth:Option<(&crate::resources::PhoenixV16Msaa,DepthState)>,
@@ -2500,15 +2571,14 @@ impl NativeCompute {
                 ));
             }
         }
-        if (!prepared.fragment_texture_slots.is_empty()
-            || !prepared.fragment_sampler_slots.is_empty())
-            && sampled.is_none()
-        {
-            return Err(MetalError::new(
-                "render_with_prepared_pipeline",
-                "pipeline requires a bound texture and sampler",
-            ));
+        for (stage,ts,ss) in [
+            (MetalResourceStage::Vertex,&prepared.vertex_texture_slots,&prepared.vertex_sampler_slots),
+            (MetalResourceStage::Fragment,&prepared.fragment_texture_slots,&prepared.fragment_sampler_slots),
+        ] {
+            phoenix_v374_slots(textures.iter().filter(|b|b.stage==stage).map(|b|b.slot),ts,"textures")?;
+            phoenix_v374_slots(samplers.iter().filter(|b|b.stage==stage).map(|b|b.slot),ss,"samplers")?;
         }
+        if stencil_state.is_some()&&depth.is_none(){return Err(MetalError::new("multi-resource binding","stencil requires depth/stencil attachment"));}
 
         autoreleasepool(|_| {
             // SAFETY: The nonzero dimensions are bounded by MAX_PIXELS, and RGBA8Unorm is renderable.
@@ -2615,11 +2685,20 @@ impl NativeCompute {
                 unsafe { encoder.setFragmentBuffer_offset_atIndex(Some(&buffer), 0, usize::from(stream.slot)) };
                 retained_buffers.push(buffer);
             }
-            if let Some((tex, sampler)) = sampled {
-                // SAFETY: Texture and sampler slot 0 are used by the sampled ABI.
-                unsafe {
-                    encoder.setFragmentTexture_atIndex(Some(tex.raw()), 0);
-                    encoder.setFragmentSamplerState_atIndex(Some(sampler.raw()), 0);
+            // SAFETY: every binding matches a unique reflected slot. The
+            // caller retains texture and sampler objects through completion.
+            unsafe {
+                for b in textures {
+                    match b.stage {
+                        MetalResourceStage::Vertex=>encoder.setVertexTexture_atIndex(Some(b.texture.raw()),usize::from(b.slot)),
+                        MetalResourceStage::Fragment=>encoder.setFragmentTexture_atIndex(Some(b.texture.raw()),usize::from(b.slot)),
+                    }
+                }
+                for b in samplers {
+                    match b.stage {
+                        MetalResourceStage::Vertex=>encoder.setVertexSamplerState_atIndex(Some(b.sampler.raw()),usize::from(b.slot)),
+                        MetalResourceStage::Fragment=>encoder.setFragmentSamplerState_atIndex(Some(b.sampler.raw()),usize::from(b.slot)),
+                    }
                 }
             }
 

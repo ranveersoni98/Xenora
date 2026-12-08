@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use xenora::hosted_graphics::install_metal;
+use xenora::hosted_graphics::{install_metal, native_draw_completed, native_frame_presented};
 use xenora_loader::graphics::GraphicsBackendId;
 use xenora_loader::services::gaming_runtime::register_synthetic_lifecycle;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
@@ -37,6 +37,9 @@ fn authored_runtime_guest_renders_three_native_frames_and_releases_resources() {
     assert_eq!(outcome.execution.exit_reason, ExitReason::ProcessExit(0));
     assert_eq!(state.exit_status(), Some(0));
     assert_eq!(state.open_handle_count(), 0);
+    // PHOENIX_V39_PRODUCTION_DRAW: ensure the public evidence gates agree.
+    assert!(native_draw_completed(&state));
+    assert!(native_frame_presented(&state));
     let graphics = state.graphics.lock().unwrap();
     let frames = graphics.presented_frames_snapshot();
     assert_eq!(frames.len(), 3);

@@ -2229,3 +2229,173 @@ fn phoenix_v37_3_multi_resource_metadata_plan(){
     r.used[0].register=99;
     assert!(r.phoenix_v373_resource_plan().is_err());
 }
+
+
+// PHOENIX_V37_6_FRAGMENT_BINDINGS
+/// A caller-verified raw buffer view. This is not a typed RDNA descriptor
+/// decoder. The byte extent and raw semantics must be established from the
+/// live resource/view contract, not inferred from opaque descriptor words.
+#[derive(Clone,Debug)]
+pub struct V376RawView {
+    pub root_slot:u8,pub register:u32,pub table_offset_dwords:u32,
+    pub address:u64,pub bytes:u64,
+}
+#[derive(Clone,Debug)]
+pub struct V376WaveSnapshot {
+    pub layout:xenora_shader::phoenix_v36_wave::RuntimeWaveAbi,
+    pub resolved:V18ResolvedBindings,
+}
+impl V376WaveSnapshot {
+    pub fn packet(&self,vgprs:&[u32])->Result<Vec<u32>,String>{
+        let sgprs:Vec<_>=self.layout.base.scalar_words.iter().map(|&(_,v)|v).collect();
+        let regions:Vec<_>=self.layout.base.regions.iter().map(|r|r.words.as_slice()).collect();
+        self.layout.packet(vgprs,&sgprs,&regions)
+    }
+}
+fn v376_snapshot_region(regions:&mut Vec<xenora_shader::phoenix_v36_wave::Region>,memory:&crate::memory::GuestMemory,address:u64,bytes:u64)->Result<usize,String>{
+    if address==0||address%4!=0||bytes==0||bytes%4!=0||bytes>32768{return Err("V37.6 immutable snapshot extent".into());}
+    let end=address.checked_add(bytes).ok_or("V37.6 region overflow")?;
+    for (i,r) in regions.iter().enumerate(){
+        let stop=r.address.checked_add(r.words.len() as u64*4).ok_or("V37.6 existing region overflow")?;
+        if r.address==address&&stop==end{return Ok(i);}
+        if address<stop&&r.address<end{return Err("V37.6 overlapping snapshot regions".into());}
+    }
+    if regions.len()>=32||regions.iter().map(|r|r.words.len()).sum::<usize>()+bytes as usize/4>8192{return Err("V37.6 snapshot budget".into());}
+    if !memory.cxxviii_is_physical_span(address,bytes)&&memory.clxxvii_sparse_backing(address,bytes).is_none(){return Err("V37.6 resource backing not live".into());}
+    memory.validate_access(address,bytes as usize,"read").map_err(|_|"V37.6 resource not readable")?;
+    let mut raw=vec![0u8;bytes as usize];memory.read_bytes(address,&mut raw).map_err(|_|"V37.6 resource snapshot read")?;
+    let words=raw.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect();
+    let i=regions.len();regions.push(xenora_shader::phoenix_v36_wave::Region{address,words});Ok(i)
+}
+impl NativeRecordCensus {
+    /// Resolve actual mapped table/direct-root data and build a V37.5 packet
+    /// layout. Caller supplies recorded stage bindings, proven raw view
+    /// extents and vertex/fragment input registers. No implicit table pointer
+    /// encoding or fabricated descriptor; writable resources are unsupported.
+    #[allow(clippy::too_many_arguments)]
+    pub fn phoenix_v376_wave_snapshot(&self,roots:&[V14RootValue],tables:&[V14Table],samplers:&[V16StaticSampler],direct:&[V17DirectRoot],raw:&[V376RawView],memory:&crate::memory::GuestMemory,mut base:xenora_shader::phoenix_v36_wave::Abi,vgprs:Vec<u8>)->Result<V376WaveSnapshot,String>{
+        use xenora_shader::phoenix_v36_wave::{RuntimeRawBuffer,RuntimeWaveAbi};
+        if self.wave32||!base.regions.is_empty()||!base.scalar_words.is_empty()||raw.len()>32||direct.iter().any(|d|d.writable)||self.used.iter().any(|u|u.kind==3){return Err("V37.6 unsupported mutable resource or wave/layout mode".into());}
+        let resolved=self.phoenix_v373_resolve_resources(roots,tables,samplers,direct,memory)?;
+        base.scalar_words=resolved.sgprs.iter().enumerate().filter_map(|(i,v)|v.map(|w|(i as u8,w))).collect();
+        let mut regions=Vec::new();let mut raw_buffers=Vec::new();
+        for t in tables{v376_snapshot_region(&mut regions,memory,t.gpu_base,u64::from(t.dwords)*4)?;}
+        for d in &resolved.direct{v376_snapshot_region(&mut regions,memory,d.address,d.bytes)?;}
+        for view in raw{
+            let mut matches=resolved.tables.iter().filter(|d|d.metadata.root_slot==view.root_slot&&d.metadata.register==view.register&&d.metadata.table_offset_dwords==view.table_offset_dwords&&d.metadata.kind==0&&d.metadata.descriptor_words==4);
+            let desc=matches.next().ok_or("V37.6 raw view missing from resolved descriptors")?;
+            if matches.next().is_some(){return Err("V37.6 ambiguous raw view".into());}
+            let descriptor:[u32;4]=desc.words.as_slice().try_into().map_err(|_|"V37.6 descriptor width")?;
+            let address=u64::from(descriptor[0])|(u64::from(descriptor[1]&65535)<<32);
+            if address!=view.address{return Err("V37.6 raw view address mismatch".into());}
+            let region=v376_snapshot_region(&mut regions,memory,view.address,view.bytes)?;
+            raw_buffers.push(RuntimeRawBuffer{descriptor,region});
+        }
+        base.regions=regions;
+        let layout=RuntimeWaveAbi{base,vgprs,raw_buffers};layout.validate()?;
+        Ok(V376WaveSnapshot{layout,resolved})
+    }
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v37_6_live_snapshot_refresh(){
+    use xenora_shader::phoenix_v36_wave::Abi;
+    let mut m=crate::memory::GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
+    let record=NativeRecordCensus{slot:"VS",code_offset:0,code_size:4,wave32:false,root_count:1,resource_count:1,vgprs:8,
+        roots:vec![NativeRootBinding{kind:1,table_offset_dwords:0,words:2,register:0,user_data:8,root_slot:0}],
+        used:vec![NativeUsedBinding{kind:0,root_kind:1,table_offset_dwords:0,register:0,stride:0,descriptor_words:4,user_data:8,root_slot:0}]};
+    let roots=[V14RootValue{root_slot:0,table_offset_dwords:0,register:0,words:vec![base as u32,(base>>32)as u32]}];
+    let spans=[V17DirectRoot{root_slot:0,register:0,address:base,bytes:16,writable:false}];
+    m.write_bytes(base,&[1,0,0,0,2,0,0,0,3,0,0,0,4,0,0,0]).unwrap();
+    let x=record.phoenix_v376_wave_snapshot(&roots,&[],&[],&spans,&[],&m,Abi::register(64,0,0),vec![0]).unwrap();
+    assert_eq!(&x.packet(&[0;64]).unwrap()[66..],&[1,2,3,4]);
+    m.write_bytes(base,&9u32.to_le_bytes()).unwrap();
+    let y=record.phoenix_v376_wave_snapshot(&roots,&[],&[],&spans,&[],&m,Abi::register(64,0,0),vec![0]).unwrap();
+    assert_eq!(&y.packet(&[0;64]).unwrap()[66..],&[9,2,3,4]);assert_eq!(x.packet(&[0;64]).unwrap()[66],1);
+    let mut bad=spans.clone();bad[0].writable=true;assert!(record.phoenix_v376_wave_snapshot(&roots,&[],&[],&bad,&[],&m,Abi::register(64,0,0),vec![0]).is_err());
+}
+
+
+// PHOENIX_V38_AUTHORED_INTEGRATION
+/// An immutable, explicitly authored fragment input snapshot. Does not
+/// establish raster coverage, helper lanes or derivatives. Recreate after
+/// relevant resource updates. No implicit writable resource support.
+#[derive(Clone, Debug)]
+pub struct V38FragmentSnapshot {
+    pub wave: V376WaveSnapshot,
+    interpolants: Vec<(u8, u8)>,
+}
+
+impl V38FragmentSnapshot {
+    pub fn abi(&self) -> Result<xenora_shader::phoenix_v36_wave::FragmentWaveAbi, String> {
+        let abi = xenora_shader::phoenix_v36_wave::FragmentWaveAbi {
+            runtime: self.wave.layout.clone(),
+            interpolants: self.interpolants.clone(),
+        };
+        abi.validate()?;
+        Ok(abi)
+    }
+
+    pub fn packet(&self, vgprs: &[u32], interpolated: &[f32]) -> Result<Vec<u32>, String> {
+        self.abi()?.packet_from_runtime(self.wave.packet(vgprs)?, interpolated)
+    }
+}
+
+impl NativeRecordCensus {
+    /// Authored-stage bridge: resolve actual read-only resources before
+    /// assembling transport inputs. Reject other stages and unknown bindings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn phoenix_v38_fragment_snapshot(
+        &self, roots: &[V14RootValue], tables: &[V14Table],
+        samplers: &[V16StaticSampler], direct: &[V17DirectRoot], raw: &[V376RawView],
+        memory: &crate::memory::GuestMemory, base: xenora_shader::phoenix_v36_wave::Abi,
+        vgprs: Vec<u8>, interpolants: Vec<(u8, u8)>,
+    ) -> Result<V38FragmentSnapshot, String> {
+        if self.slot != "PS" { return Err("V38 expected pixel stage".into()); }
+        let wave = self.phoenix_v376_wave_snapshot(roots, tables, samplers, direct, raw, memory, base, vgprs)?;
+        let result = V38FragmentSnapshot { wave, interpolants };
+        result.abi()?;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v38_fragment_snapshot_refresh_and_reject() {
+    use xenora_shader::phoenix_v36_wave::Abi;
+    let mut m = crate::memory::GuestMemory::new();
+    m.wave48_configure_gpu_va(4).unwrap();
+    let addr = m.wave49_commit_gpu_va(0x200000).unwrap();
+    let mut r = NativeRecordCensus {
+        slot: "PS", code_offset: 0, code_size: 4, wave32: false,
+        root_count: 1, resource_count: 1, vgprs: 8,
+        roots: vec![NativeRootBinding { kind: 1, table_offset_dwords: 0, words: 2, register: 0, user_data: 8, root_slot: 0 }],
+        used: vec![NativeUsedBinding { kind: 0, root_kind: 1, table_offset_dwords: 0, register: 0, stride: 0, descriptor_words: 4, user_data: 8, root_slot: 0 }],
+    };
+    let roots = [V14RootValue { root_slot: 0, table_offset_dwords: 0, register: 0, words: vec![addr as u32, (addr >> 32) as u32] }];
+    let spans = [V17DirectRoot { root_slot: 0, register: 0, address: addr, bytes: 16, writable: false }];
+    let v = [0u32; 64];
+    let varying = [0.25f32; 64];
+    let capture = |rec: &NativeRecordCensus, mem: &crate::memory::GuestMemory| {
+        rec.phoenix_v38_fragment_snapshot(&roots, &[], &[], &spans, &[], mem, Abi::position(64, 0), vec![0], vec![(0, 0)])
+    };
+    m.write_bytes(addr, &[1,0,0,0,2,0,0,0,3,0,0,0,4,0,0,0]).unwrap();
+    let a = capture(&r, &m).unwrap();
+    let first = a.packet(&v, &varying).unwrap();
+    let prefix = a.wave.packet(&v).unwrap();
+    assert_eq!(&first[..prefix.len()], prefix.as_slice());
+    assert_eq!(&prefix[prefix.len()-4..], &[1,2,3,4]);
+    assert_eq!(first[prefix.len()], 0.25f32.to_bits());
+    assert_eq!(first.len(), a.abi().unwrap().packet_words().unwrap());
+    m.write_bytes(addr, &9u32.to_le_bytes()).unwrap();
+    let b = capture(&r, &m).unwrap();
+    assert_eq!(b.packet(&v, &varying).unwrap()[prefix.len()-4], 9);
+    assert_eq!(a.packet(&v, &varying).unwrap(), first);
+    assert!(a.packet(&v, &varying[..63]).is_err());
+    assert!(a.packet(&v[..63], &varying).is_err());
+    r.slot = "VS"; assert!(capture(&r, &m).is_err());
+    r.slot = "PS"; r.wave32 = true; assert!(capture(&r, &m).is_err());
+    r.wave32 = false;
+    let mut writable = spans.clone(); writable[0].writable = true;
+    assert!(r.phoenix_v38_fragment_snapshot(&roots, &[], &[], &writable, &[], &m, Abi::position(64,0), vec![0], vec![(0,0)]).is_err());
+}

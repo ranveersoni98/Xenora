@@ -377,6 +377,7 @@ enum Op {
     },
     Constant(u32),
     Interpolate(u8, u8),
+    ExportHalf(Value, bool),
     Binary(Binary, Value, Value),
     /// A VOP1 unary operation on the raw dword bits of one value. The result
     /// stays in a dword SSA slot and is reinterpreted with `as_type` by the
@@ -698,20 +699,7 @@ pub fn compile_graphics_with_abi(
         }
     } else {
         if has_sampling {
-            let mut declared = Vec::new();
-            for binding in &abi.texture_bindings {
-                if !declared.contains(&(binding.texture, binding.sampler_index)) {
-                    declared.push((binding.texture, binding.sampler_index));
-                    params.push(format!(
-                        "texture2d<float, access::sample> tex{texture} [[texture({texture})]]",
-                        texture = binding.texture
-                    ));
-                    params.push(format!(
-                        "sampler samp{sampler} [[sampler({sampler})]]",
-                        sampler = binding.sampler_index
-                    ));
-                }
-            }
+            params.extend(phoenix_v374_sample_parameters(&abi.texture_bindings));
         }
         for buffer in &abi.constant_buffers {
             params.push(format!(
@@ -1604,6 +1592,26 @@ fn lift(
                         Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
                 }
             }
+            // PHOENIX_V41_PACKED_EXPORT: lower the documented full RGBA
+            // packed binary16 color export in the ordinary graphics compiler.
+            Instruction::NativeCompressedExport { target, sources, done, valid_mask } => {
+                if stage != Stage::Pixel || target >= 4 || !valid_mask {
+                    return Err(error("invalid packed color export"));
+                }
+                if ir.colors[usize::from(target)].is_some() {
+                    return Err(error("export target is written more than once"));
+                }
+                let rg = read(sources[0])?;
+                let ba = read(sources[1])?;
+                let values = [
+                    ir.push(Some(offset), Op::ExportHalf(rg, false)),
+                    ir.push(Some(offset), Op::ExportHalf(rg, true)),
+                    ir.push(Some(offset), Op::ExportHalf(ba, false)),
+                    ir.push(Some(offset), Op::ExportHalf(ba, true)),
+                ];
+                ir.colors[usize::from(target)] = Some(Export { offset, values, done });
+                exporting = true;
+            }
             Instruction::Export {
                 target,
                 sources: [a, b, c, d],
@@ -1719,6 +1727,11 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!("const.f32 0x{bits:08x}"),
                 format!("as_type<float>(0x{bits:08x}u)"),
             ),
+            Op::ExportHalf(source, high) => {
+                let shift = if high {16} else {0};
+                (format!("unpack.export.f16 {source}, {shift}"),
+                 format!("float(as_type<half>(ushort((as_type<uint>({source}) >> {shift}u) & 0xffffu)))"))
+            }
             Op::Unary(operator, source) => (
                 format!("unary.{operator:?} {source}"),
                 format!(
@@ -1930,6 +1943,35 @@ mod tests {
         length: usize,
     ) -> Result<StageIr, CompileError> {
         super::lift(stage, decoded, length, &GraphicsAbi::synthetic(), true)
+    }
+
+
+    #[test]
+    fn phoenix_v41_packed_export_lifts_and_rejects() {
+        let make = |target, done, valid_mask| [
+            instruction(0, Instruction::MoveB32 {dst:8, src:VectorSource::Immediate(0x34003800)}),
+            instruction(8, Instruction::MoveB32 {dst:9, src:VectorSource::Immediate(0x3c003a00)}),
+            instruction(16, Instruction::NativeCompressedExport {target, sources:[8,9], done, valid_mask}),
+            instruction(24, Instruction::EndProgram),
+        ];
+        let program = make(0,true,true);
+        let p = lift(Stage::Pixel,&program,28).unwrap();
+        assert!(p.colors[0].as_ref().unwrap().done);
+        assert!(matches!(p.values[2].1, Op::ExportHalf(Value(0),false)));
+        assert!(matches!(p.values[3].1, Op::ExportHalf(Value(0),true)));
+        assert!(matches!(p.values[4].1, Op::ExportHalf(Value(1),false)));
+        assert!(matches!(p.values[5].1, Op::ExportHalf(Value(1),true)));
+        let mut ir=String::new(); let mut msl=String::new();
+        emit_values(&p,&mut ir,&mut msl);
+        assert!(msl.contains(">> 16u"));
+        assert!(msl.contains("as_type<half>(ushort("));
+        assert!(lift(Stage::Pixel,&make(4,true,true),28).is_err());
+        assert!(lift(Stage::Pixel,&make(0,true,false),28).is_err());
+        assert!(lift(Stage::Vertex,&program,28).is_err());
+        let mut duplicate=program.to_vec();
+        duplicate.insert(3,instruction(24,Instruction::NativeCompressedExport{target:0,sources:[8,9],done:true,valid_mask:true}));
+        duplicate[4].offset=32;
+        assert!(lift(Stage::Pixel,&duplicate,36).is_err());
     }
 
     const SAMPLE_OFFSET: usize = 8;
@@ -2672,3 +2714,22 @@ fn phoenix_v28_scalar_descriptor_overlap(){
 }
 
 // PHOENIX_FIRST_LIGHT_V28
+
+
+// PHOENIX_V37_4_NATIVE_BINDINGS
+// Textures and samplers occupy independent binding namespaces. A shader
+// may sample two textures with one sampler, or one texture with two samplers.
+fn phoenix_v374_sample_parameters(bindings:&[TextureBinding])->Vec<String>{
+    let textures:std::collections::BTreeSet<_>=bindings.iter().map(|b|b.texture).collect();
+    let samplers:std::collections::BTreeSet<_>=bindings.iter().map(|b|b.sampler_index).collect();
+    textures.into_iter().map(|texture|format!("texture2d<float, access::sample> tex{texture} [[texture({texture})]]"))
+        .chain(samplers.into_iter().map(|sampler|format!("sampler samp{sampler} [[sampler({sampler})]]"))).collect()
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v37_4_shared_sampler_and_texture_declarations(){
+    let bindings=[TextureBinding{resource:0,sampler:16,texture:1,sampler_index:2},TextureBinding{resource:8,sampler:16,texture:6,sampler_index:2},TextureBinding{resource:0,sampler:20,texture:1,sampler_index:3}];
+    let p=phoenix_v374_sample_parameters(&bindings);
+    assert_eq!(p.len(),4);
+    for tag in ["[[texture(1)]]","[[texture(6)]]","[[sampler(2)]]","[[sampler(3)]]"] {assert_eq!(p.iter().filter(|s|s.contains(tag)).count(),1);}
+}

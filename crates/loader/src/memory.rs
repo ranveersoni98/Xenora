@@ -6577,3 +6577,19 @@ mod phoenix_shared_physical_tests {
         assert!(m.read_u64(base).is_err());
     }
 }
+
+// PHOENIX_V40_1_AUTHORED_FIXTURE
+// Cargo enables this only for the CLI's dev dependency; normal builds retain
+// the existing crate-private GPU allocation API and no fixture constructor.
+#[cfg(feature = "phoenix-v40-test-fixture")]
+impl GuestMemory {
+    #[doc(hidden)]
+    pub fn phoenix_v40_fixture_memory() -> Result<(Self, u64), String> {
+        let mut memory = Self::new();
+        memory.wave48_configure_gpu_va(4)
+            .map_err(|error| format!("fixture GPU VA setup: {error:?}"))?;
+        let addr = memory.wave49_commit_gpu_va(0x200000)
+            .map_err(|error| format!("fixture GPU VA commit: {error:?}"))?;
+        Ok((memory, addr))
+    }
+}

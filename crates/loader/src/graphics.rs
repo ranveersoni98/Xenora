@@ -1974,6 +1974,14 @@ struct PhoenixV16MsaaEntry {device:GraphicsHandle,desc:PhoenixV16MsaaDesc,token:
 #[derive(Clone,Copy,Debug)]
 pub enum PhoenixV18Clear {Color([u8;4]),Depth{flags:u32,depth:f32,stencil:u8}}
 type PhoenixV18ClearBackend=Arc<dyn Fn(&PhoenixV16MsaaToken,PhoenixV18Clear)->Result<(),GraphicsError>+Send+Sync>;
+
+// PHOENIX_V40_WAVE_RUNNER
+/// Explicit, complete fragment waves with caller-established lane order and
+/// interpolation. Not a draw command, rasterizer, or presentation result.
+pub type PhoenixV40FragmentBackend = Arc<dyn Fn(
+    &[u8], &crate::cci::V38FragmentSnapshot, &[u32], &[f32],
+) -> Result<Vec<[f32; 4]>, GraphicsError> + Send + Sync>;
+
 pub struct GraphicsContext {
     phoenix_v16_msaa:HashMap<GraphicsHandle,PhoenixV16MsaaEntry>,
     phoenix_v16_msaa_factory:Option<PhoenixV16MsaaFactory>,
@@ -1990,6 +1998,7 @@ pub struct GraphicsContext {
     phoenix_v36_graphics_compiler: Option<PhoenixV366Compiler>,
     phoenix_v36_6_color_clear:Option<PhoenixV366ColorClear>,
     phoenix_v36_graphics_renderer: Option<PhoenixV36GraphicsRenderer>,
+    phoenix_v40_fragment_backend: Option<PhoenixV40FragmentBackend>,
     rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
     rdna2_geometry_renderer: Option<Rdna2GeometryRenderer>,
     next_id: u32,
@@ -2030,6 +2039,32 @@ impl Default for GraphicsContext {
 }
 
 impl GraphicsContext {
+
+    /// Install the host's real Metal evaluator. No change to draw accounting.
+    pub fn set_phoenix_v40_fragment_backend<F>(&mut self, backend: F)
+    where F: Fn(&[u8], &crate::cci::V38FragmentSnapshot, &[u32], &[f32])
+        -> Result<Vec<[f32; 4]>, GraphicsError> + Send + Sync + 'static,
+    {
+        self.phoenix_v40_fragment_backend = Some(Arc::new(backend));
+    }
+
+    /// Dispatch an explicitly supplied fragment wave using the immutable V38
+    /// snapshot. Callers must recapture after changing guest resource contents.
+    /// A successful evaluation is not a raster draw or a presented frame.
+    pub fn phoenix_v40_evaluate_fragment(
+        &self, code: &[u8], snapshot: &crate::cci::V38FragmentSnapshot,
+        vgprs: &[u32], interpolated: &[f32],
+    ) -> Result<Vec<[f32; 4]>, GraphicsError> {
+        let abi = snapshot.abi().map_err(GraphicsError::BackendError)?;
+        let expected = abi.runtime.base.invocations as usize;
+        let evaluate = self.phoenix_v40_fragment_backend.as_ref()
+            .ok_or(GraphicsError::NativeMetalRequired)?;
+        let colors = evaluate(code, snapshot, vgprs, interpolated)?;
+        if colors.len() != expected || colors.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(GraphicsError::BackendError("V40 invalid fragment output".into()));
+        }
+        Ok(colors)
+    }
     pub fn new() -> Self {
         Self {
             phoenix_v16_msaa:HashMap::new(),
@@ -2047,6 +2082,7 @@ impl GraphicsContext {
             phoenix_v36_graphics_compiler: None,
             phoenix_v36_6_color_clear:None,
             phoenix_v36_graphics_renderer: None,
+            phoenix_v40_fragment_backend: None,
             rdna2_abi_compiler: None,
             rdna2_geometry_renderer: None,
             next_id: 1,

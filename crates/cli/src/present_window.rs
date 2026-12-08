@@ -75,7 +75,7 @@ where
                     // SAFETY: main-thread AppKit call, initialized image,
                     // non-null argument retained by the application.
                     unsafe {app.setApplicationIconImage(Some(&image));}
-                    eprintln!("[PHOENIX-V33B-ICON] {}",path.display());break;
+                    break;
                 }
             }
         }

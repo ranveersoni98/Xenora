@@ -64,6 +64,23 @@ The namespace lock covers the current snapshot read, quota and count checks,
 and publication. Create-only restores and container deletes take the same
 lock. A concurrent reader sees a complete committed snapshot.
 
+A replacement preserves the previous snapshot's original bytes before
+publishing the new active file. Successful publication finalizes that
+previous version. An interrupted update can leave a pending recovery copy.
+When the active snapshot validates, Xenora can distinguish a pending copy
+of the still-active version from the predecessor of a committed replacement.
+If the active snapshot is corrupt and a pending copy makes the predecessor
+ambiguous, previous export fails. Ordinary guest reads continue to validate
+the active file.
+
+One prior snapshot is retained in steady state. During replacement or after
+an interruption, the container can hold up to two recovery copies, each
+bounded to 64 MiB. The logical quota counts active blob payloads. Recovery
+copies also use disk space. Deleting a container removes the active file
+before cleaning up its retained history. Errors after the unlink report that
+the active snapshot was removed. An interrupted cleanup can leave orphan
+recovery files, which are cleared before that name is reused.
+
 The original `XNSAVE01` snapshot format contains a version, generation, entry
 lengths and a CRC-32 over the version, generation, blob count, entry-byte length
 and entries. The checksum deliberately covers the generation and structural
@@ -122,9 +139,12 @@ XENORA_SAVE_ROOT="$HOME/Library/Application Support/Xenora/saves" \
   xenora run --experimental --pe application.exe --gdk-runtime synthetic
 ```
 
-The service derives separate storage namespaces from the synthetic local user
-and service configuration ID. The same host root can be reopened in a later
-guest session. An unset `XENORA_SAVE_ROOT` selects a temporary namespace. An
+The service derives a persistent namespace from the selected profile's key
+and the title's service configuration ID. A worker launched with the same
+host settings reopens that namespace. The built-in profile uses the legacy
+namespace. See [named local profiles](profiles.md#named-local-profiles-for-cli-runs)
+to create and select a profile. An unset `XENORA_SAVE_ROOT` selects a temporary
+namespace. An
 empty or relative value fails provider initialization. Hosts can override the
 environment with `ServicesState::set_save_root` before any save object exists.
 Guest environment values supplied through `--env` cannot select a host root.
@@ -146,7 +166,8 @@ xenora saves list
 xenora saves list --session "$SESSION"
 xenora saves inspect --session "$SESSION" --container chapter/progress
 xenora saves backup --session "$SESSION" --container chapter/progress --file progress.xnsv
-xenora saves restore --session "$SESSION" --container chapter/recovered --file progress.xnsv
+xenora saves backup --session "$SESSION" --container chapter/progress --file earlier.xnsv --previous
+xenora saves restore --session recovered --container chapter/recovered --file earlier.xnsv
 ```
 
 A backup contains one original Xenora snapshot. The command copies its exact
@@ -158,7 +179,10 @@ leave an empty storage directory, with no committed container.
 Backup and restore sync the file before atomic publication. Restore also syncs
 directories within the provider. A post-publication sync failure is reported
 separately because the new file may already be visible. Interrupted staging can
-leave a private temporary file, which the provider ignores.
+leave a private temporary file, which the provider ignores. Use
+`backup --previous` to export the retained snapshot. When a finalized
+predecessor is available for a corrupt active file, restore that archive
+into a clean namespace. A first commit has no predecessor.
 
 ## Unsupported contracts
 

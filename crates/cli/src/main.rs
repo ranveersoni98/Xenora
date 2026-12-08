@@ -4,6 +4,7 @@ mod demo;
 mod doctor;
 mod present;
 mod present_window;
+mod profiles;
 mod runner;
 mod saves;
 mod shaders;
@@ -20,6 +21,7 @@ fn main() -> ExitCode {
     let subcommand = std::env::args_os().nth(1);
     match subcommand.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("doctor") => doctor::command(std::env::args_os().skip(2)),
+        Some("profiles") => profiles::command(std::env::args_os().skip(2)),
         Some("saves") => saves::command(std::env::args_os().skip(2)),
         Some("info") => {
             println!(
@@ -134,7 +136,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: xenora <info|doctor|saves|demo|inspect|present|probe|run|imports|shaders>"
+                "usage: xenora <info|doctor|profiles|saves|demo|inspect|present|probe|run|imports|shaders>"
             );
             ExitCode::from(2)
         }

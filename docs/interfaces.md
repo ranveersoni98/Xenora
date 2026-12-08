@@ -3362,7 +3362,7 @@ and enforces a 16 MiB per-blob and per-update payload bound plus a default
 snapshot file replaced atomically. Its checksum covers the structural header
 fields as well as blob entries; failures leave the prior committed snapshot
 unchanged and corrupt snapshots fail closed. Concurrent commits for one
-provider are serialized.
+namespace are serialized across cooperating Unix processes.
 
 The host API additionally caps one serialized container at 64 MiB, each
 container at 1024 blobs and one provider at 1024 committed containers. Blob
@@ -3382,9 +3382,8 @@ The fixture uses the opt-in synthetic Gaming Runtime lifecycle and checks
 the stored bytes across fresh guest instances. The host can run the
 middleware suite with `cargo test --locked -p xenora-save` and the authored
 guest witness with `cargo test --locked -p xenora-loader --test guest_xgamesave`.
-Cloud synchronization, Connected Storage, console save formats and
-cross-process root coordination remain unsupported. See [Local save
-containers](runtime/save.md).
+Cloud synchronization, Connected Storage, and console save formats remain
+unsupported. See [Local save containers](runtime/save.md).
 
 ### Deterministic local user profiles
 
@@ -3396,9 +3395,11 @@ reports fixture locale/region metadata. Handle duplication, user comparison,
 independent closure and directory-wide expiry are race-free, with at most 256
 live handles.
 
-The loader exposes a partial guest XUser interface for the default synthetic
-user. It supports add and result, local and synthetic user identifiers,
-gamertag reads, handle duplication and closure. The built-in
+The loader exposes a partial guest XUser interface for one selected offline
+profile. It supports add and result, local and synthetic user identifiers,
+gamertag reads, handle duplication and closure. A named profile is provisioned
+through the existing host settings format and selected by
+`XENORA_LOCAL_PROFILE` and `XENORA_PROFILE_ROOT`. The built-in
 `XenoraLocal`/`en-US`/`US` values are deterministic defaults. Xbox Live
 authentication, real Microsoft account identity, account UI and privileges
 remain unsupported. Run the host suite with `cargo test --locked -p

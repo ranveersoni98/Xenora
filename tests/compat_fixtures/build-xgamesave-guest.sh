@@ -64,6 +64,9 @@ cat > kernel32.def <<'DEF'
 LIBRARY kernel32.dll
 EXPORTS
     ExitProcess
+    GetEnvironmentVariableA
+    GetStdHandle
+    WriteConsoleA
 DEF
 case "${2:-}" in
   "")
@@ -96,3 +99,10 @@ link /entry:read_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x6
   /out:"$out/xgamesave-read.exe" guest.obj xgameruntime.lib kernel32.lib "$@"
 link /entry:async_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
   /out:"$out/xgamesave-async.exe" guest.obj xgameruntime.lib kernel32.lib "$@"
+
+if [ "$check_handles" = 0 ]; then
+    link /entry:profile_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+      /out:"$out/xgamesave-profile.exe" guest.obj xgameruntime.lib kernel32.lib
+    link /entry:missing_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+      /out:"$out/xgamesave-missing.exe" guest.obj xgameruntime.lib kernel32.lib
+fi

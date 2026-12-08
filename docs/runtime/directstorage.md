@@ -27,9 +27,9 @@ performs automatic submission at half the queue capacity, following the public
 DirectStorage queue description. The scheduler is caller-driven and
 deterministic: `process_next` completes one already submitted command, chooses
 the highest-priority ready queue, breaks same-priority ties by submission
-sequence, and keeps FIFO order inside each queue. Real DirectStorage does not
-promise cross-request completion ordering; this FIFO order is a Xenora test
-model, not compatibility behavior.
+sequence, and publishes completed requests in FIFO order inside each queue.
+The public DirectStorage overview distinguishes ordered completion
+notifications from the order in which work starts.
 
 Queue markers cover:
 
@@ -37,15 +37,16 @@ Queue markers cover:
 - set a manual- or auto-reset `StreamEvent` shared with independent waiters;
 - complete one bounded status-array entry.
 
-A status entry cannot be reused while incomplete. A failed request records the
+A status entry cannot be reused while a queued marker owns it. A failed request records the
 first failure and failure count in its queue error record and signals the queue
 error event. Retrieval returns and clears that record and event. The status
 entry receives the first failure since the preceding status entry in the same
 queue. Cancellation uses the documented `(cancellation_tag & mask) == value`
 comparison for staged or not-yet-started submitted requests. Cancelled requests
 are removed without failure and do not poison later markers. Closing a queue
-discards all its outstanding work immediately; incomplete status entries are
-not completed retroactively.
+discards its outstanding queued work. Closing that queue or dropping its
+factory releases unpublished status reservations. A discarded slot stays
+incomplete and can be reserved by a later marker.
 
 ## Asynchronous host storage
 
@@ -55,14 +56,16 @@ decoding immediately. The owner calls `poll_next` to retrieve a completed
 buffer or publish a status, fence, or event without waiting for worker I/O.
 The opt-in factory's `process_next` performs the same nonblocking poll.
 
-The factory dispatches one request per queue at a time. Priority and
-submission order select among eligible queue heads and completed results.
-An earlier request always publishes before a later request or marker on its
-own queue. Completion timing across independent queues can vary. Queue
-capacity and factory byte charges include dispatched jobs. Cancellation and
-close discard outstanding results and release their charges when the owner
-polls and reaps them. Destroying the factory joins outstanding workers, so a
-blocked host file read can delay destruction.
+A single queue can use multiple workers for consecutive submitted requests
+until the next status, fence, or event marker. Priority and submission order
+select among eligible queues. The owner publishes only the earliest remaining
+request in each queue. A marker waits for all preceding flights to retire,
+and ready work from independent queues can still publish.
+
+Queue capacity and factory byte charges include dispatched jobs. Cancellation
+and close discard their pending results and release their charges when the
+owner polls and reaps them. Factory destruction joins outstanding workers.
+A blocked host file read can delay destruction.
 
 The pending byte budgets count declared request sizes. Asynchronous worker
 admission also reserves actual decoder output capacity. Each LZ4 frame job
@@ -93,12 +96,39 @@ Entering 0 selects the default inline path. An invalid value fails file
 queue creation. Memory-source queues always use the guest executor.
 
 The executor dispatches groups of file jobs and publishes results in queue
-order, before each following status marker. Workers have no guest-memory
-access. Submit still waits for the batch, and staged cancellation and close
-retain the experimental service's existing behavior. Reads from the same
+order, before each following status or event marker. Workers have no
+guest-memory access. Guest `Submit` waits for the batch. Cancellation
+removes staged copies, and closing a queue discards its unsubmitted work. Reads from the same
 backing share its lock. With `XENORA_DS_REQUEST_TRACE`, the drain reports the
 observed worker job and batch counts, fully read and decoded bytes, read and
 decode time summed across workers, and total elapsed drain time.
+
+### Guest Win32 event markers
+
+The experimental queue's `QueueSetEvent` entry (slot 12 in Xenora's table)
+accepts a live Win32 event handle with modify access. The queue retains the
+event object until the marker retires. Closing or recycling the original
+handle cannot redirect the signal. The executor publishes earlier copies
+and status entries before signaling the event and waking guest waiters.
+An event marker leaves the first failure available to the following status
+entry. Auto-reset events are consumed by a successful wait. Manual-reset
+events stay signaled until reset. Closing the queue discards unsubmitted
+event markers without signaling them.
+
+The original PE fixtures exercise `xenora run`. The memory fixture checks
+zero-time waits before submission, exact payload bytes, failed zlib input,
+both event reset modes, and queue closure. The file fixture runs two workers
+on plain and compressed reads from a synthetic guest file. It releases the
+file object and removes the path before submission, then checks the exact
+bytes, status, event, and worker trace. The existing factory and queue
+identity policy remains experimental. The public contract for event markers
+is described in [Microsoft's EnqueueSetEvent reference](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/dstorage/interfaces/idstoragequeuex1/methods/idstoragequeuex_enqueuesetevent).
+
+```sh
+cargo test --locked -p xenora --test guest_dstorage_events
+cargo test --locked -p xenora-loader --lib services::dstorage_identity::
+cargo test --locked -p xenora-streaming --test dstorage
+```
 
 ## Compression slice
 
@@ -119,9 +149,9 @@ matching the public console-facing compressed-input rule. LZ4 frame support is
 a Xenora host middleware addition, not a claim that it is a built-in Xbox
 DirectStorage compression format.
 
-GDeflate, Zstandard, GPU destinations, custom decompression callbacks, batch
-submission, decompression latency hiding and parallel hardware decoding are not
-implemented in this slice.
+The queue does not provide GDeflate or Zstandard request decoding, GPU
+destinations, custom decompression callbacks, a separate API for enqueuing
+descriptor arrays, or parallel hardware decoding.
 
 ## Bounds and evidence
 
@@ -159,7 +189,7 @@ by the reference `lz4` command-line program, while their plaintext is recreated
 arithmetically in the tests. Local execution evidence is recorded in
 CLAIM-DSTORAGE-HOST-M1.
 
-Remaining unsupported contracts are guest COM/API registration, authentic
-Xbox `IDStorage*X` interface layout, GPU buffer or texture destinations,
-background worker scheduling, real title assets, GDeflate/Zstandard, and any
-claim of compatibility with commercial software or console hardware.
+The host factory has a Rust API. Guest work uses a separate experimental
+service with synchronous submission. Authentic Xbox interface layout, GPU
+destinations, real title assets, and commercial or console compatibility
+remain unverified or unsupported.

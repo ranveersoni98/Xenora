@@ -710,6 +710,8 @@ mod phoenix_civ_tests {
 
 mod phoenix_storage_batch {
     use super::*;
+    use super::super::events::{EVENT_MODIFY_STATE, Waitable};
+    use super::super::{GuestObject, ServicesState};
     use crate::imports::Win64Args;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -958,7 +960,24 @@ mod phoenix_storage_batch {
             memory.write_bytes(self.destination, bytes).map_err(|_| ())
         }
     }
-    enum Command { Copy(Transfer), Marker(u64, usize) }
+    enum Command {
+        Copy(Transfer),
+        Marker(u64, usize),
+        SetEvent(Arc<Mutex<Waitable>>),
+    }
+
+    fn retain_event(service: &ServicesState, handle: u64) -> Result<Arc<Mutex<Waitable>>, ExitReason> {
+        let objects = service.objects.lock().expect("guest object state");
+        let Some(GuestObject::Waitable { state, access }) = objects.handles.get(&handle) else {
+            return Err(LIMIT);
+        };
+        if access & EVENT_MODIFY_STATE == 0
+            || !matches!(&*state.lock().expect("guest waitable state"), Waitable::Event { .. })
+        {
+            return Err(LIMIT);
+        }
+        Ok(Arc::clone(state))
+    }
     pub(super) struct Lane {
         refs: u32, identity: [u8;16], capacity: usize, memory_source: bool,
         auto: bool, closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
@@ -1162,7 +1181,13 @@ mod phoenix_storage_batch {
         }
     }
 
-    fn drain(f: &mut Factory, m: &mut GuestMemory, p: u64, abort: bool) -> Result<(), ExitReason> {
+    fn drain(
+        f: &mut Factory,
+        m: &mut GuestMemory,
+        p: u64,
+        abort: bool,
+        service: &ServicesState,
+    ) -> Result<(), ExitReason> {
         let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
         let file_lane = !lane.memory_source;
         let mut cmds = std::mem::take(&mut lane.commands);
@@ -1215,6 +1240,16 @@ mod phoenix_storage_batch {
                     marker(f, m, a, i, if abort { ABORT } else { hr })?;
                     hr = 0;
                 }
+                Command::SetEvent(event) if !abort => {
+                    let mut event = event.lock().expect("guest waitable state");
+                    let Waitable::Event { signaled, .. } = &mut *event else {
+                        unreachable!("only validated events can be enqueued");
+                    };
+                    *signaled = true;
+                    drop(event);
+                    service.hooks.signal();
+                }
+                Command::SetEvent(_) => {}
             }
         }
         if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some()
@@ -1243,9 +1278,16 @@ mod phoenix_storage_batch {
         }
         Ok(())
     }
-    fn auto(f:&mut Factory,m:&mut GuestMemory,p:u64)->Result<(),ExitReason>{
-        let lane=f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
-        if lane.auto && lane.commands.len()>=lane.capacity.div_ceil(2){drain(f,m,p,false)?;}
+    fn auto(
+        f: &mut Factory,
+        m: &mut GuestMemory,
+        p: u64,
+        service: &ServicesState,
+    ) -> Result<(), ExitReason> {
+        let lane = f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
+        if lane.auto && lane.commands.len() >= lane.capacity.div_ceil(2) {
+            drain(f, m, p, false, service)?;
+        }
         Ok(())
     }
     fn query_identity(f:&mut Factory,a:&Win64Args,m:&mut GuestMemory,identity:[u8;16],status:bool)->Result<u64,ExitReason>{
@@ -1285,8 +1327,8 @@ mod phoenix_storage_batch {
                 match slot {
                     0=>{let id=lane.identity;return query_identity(&mut f,a,m,id,false)},
                     1=>{lane.refs=lane.refs.checked_add(1).ok_or(LIMIT)?;return Ok(lane.refs as u64)},
-                    2=>{lane.refs=lane.refs.checked_sub(1).ok_or(LIMIT)?;let n=lane.refs;if n==0{drain(&mut f,m,p,true)?;f.storage_batch.queues.remove(&p);if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT)}}return Ok(n as u64)},
-                    8=>{lane.closed=true;drain(&mut f,m,p,true)?;return Ok(0)},
+                    2=>{lane.refs=lane.refs.checked_sub(1).ok_or(LIMIT)?;let n=lane.refs;if n==0{drain(&mut f,m,p,true,&service)?;f.storage_batch.queues.remove(&p);if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT)}}return Ok(n as u64)},
+                    8=>{lane.closed=true;drain(&mut f,m,p,true,&service)?;return Ok(0)},
                     _=>{}
                 }
                 if lane.closed{return Err(LIMIT)}
@@ -1349,7 +1391,7 @@ mod phoenix_storage_batch {
                         if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
                             eprintln!("[DS-REQUEST] memory={mem} zlib={zlib} offset={offset:#x} input={input} output={output}");
                         }
-                        auto(&mut f, m, p)?;
+                        auto(&mut f, m, p, &service)?;
                         Ok(0)
                     }
                     4=>{
@@ -1357,10 +1399,19 @@ mod phoenix_storage_batch {
                         let i=a.r8 as usize;let st=f.storage_batch.statuses.get_mut(&a.rdx).ok_or(LIMIT)?;
                         let entry=st.values.get_mut(i).ok_or(LIMIT)?;if *entry==PENDING{return Err(LIMIT)}
                         st.refs=st.refs.checked_add(1).ok_or(LIMIT)?;*entry=PENDING;
-                        f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.commands.push_back(Command::Marker(a.rdx,i));auto(&mut f,m,p)?;Ok(0)
+                        f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.commands.push_back(Command::Marker(a.rdx,i));auto(&mut f,m,p,&service)?;Ok(0)
                     }
-                    6=>{drain(&mut f,m,p,false)?;Ok(0)},
+                    6=>{drain(&mut f,m,p,false,&service)?;Ok(0)},
                     7=>{let mut removed=0;lane.commands.retain(|cmd|match cmd{Command::Copy(r) if r.tag&a.rdx==a.r8=>{removed+=r.cost();false},_=>true});lane.bytes-=removed;Ok(0)},
+                    12 => {
+                        if lane.commands.len() >= lane.capacity {
+                            return Err(LIMIT);
+                        }
+                        let event = retain_event(&service, a.rdx)?;
+                        lane.commands.push_back(Command::SetEvent(event));
+                        auto(&mut f, m, p, &service)?;
+                        Ok(0)
+                    }
                     _=>{eprintln!("[DS-BATCH] unsupported queue slot={slot}");Err(LIMIT)}
                 }
             });
@@ -1600,6 +1651,18 @@ mod phoenix_storage_batch_tests {
             Ok(0)
         );
         let status = m.read_u64(scratch + 0x58).unwrap();
+        let event = Arc::new(Mutex::new(super::super::events::Waitable::Event {
+            manual_reset: true,
+            signaled: false,
+        }));
+        state.objects.lock().unwrap().handles.insert(
+            0xfffc,
+            super::super::GuestObject::Waitable {
+                state: Arc::clone(&event),
+                access: super::super::events::EVENT_MODIFY_STATE,
+            },
+        );
+        assert_eq!(run(&mut m, PRIVATE, "QueueSetEvent", [queue, 0xfffc, 0, 0]), Ok(0));
         for index in 0..2 {
             assert_eq!(
                 run(&mut m, PRIVATE, "QueueEnqueueStatus", [queue, status, index, 0]),
@@ -1611,6 +1674,10 @@ mod phoenix_storage_batch_tests {
             );
         }
         assert_eq!(run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
+        assert!(matches!(
+            &*event.lock().unwrap(),
+            super::super::events::Waitable::Event { signaled: true, .. }
+        ));
         for (index, expected) in [(0, 0x80004005), (1, 0)] {
             assert_eq!(
                 run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
@@ -1623,6 +1690,135 @@ mod phoenix_storage_batch_tests {
         }
         assert_eq!(run(&mut m, PRIVATE, "StatusRelease", [status, 0, 0, 0]), Ok(0));
         assert_eq!(run(&mut m,PRIVATE,"QueueRelease",[queue,0,0,0]),Ok(0));
+    }
+
+    #[test]
+    fn phoenix_storage_batch_set_event_retains_object_and_obeys_queue_lifetime() {
+        use super::super::events::{EVENT_MODIFY_STATE, Waitable};
+        use super::super::{GuestObject, MockClock, ServicesState};
+
+        let service = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_impl(&mut registry, true, Arc::clone(&service));
+        let mut memory = GuestMemory::new();
+        let base = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let invoke = |m: &mut GuestMemory, dll: &str, name: &str, [rcx, rdx, r8, r9]: [u64; 4]| {
+            let handler = &registry.binding(dll, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: base + 0x300,
+                },
+                &mut CpuState::new(0, 0),
+                m,
+            )
+        };
+        let queue_method = |m: &mut GuestMemory, name: &str, queue, arg| {
+            invoke(m, PRIVATE, name, [queue, arg, 0, 0])
+        };
+        memory.write_bytes(base, &UNKNOWN).unwrap();
+        assert_eq!(
+            invoke(
+                &mut memory,
+                DLL,
+                "DStorageGetFactory",
+                [base, base + 0x40, 0, 0]
+            ),
+            Ok(0)
+        );
+        let factory = memory.read_u64(base + 0x40).unwrap();
+        let make_queue = |m: &mut GuestMemory, capacity: u16, options: u64| {
+            let mut desc = [0; 32];
+            desc[..8].copy_from_slice(&1u64.to_le_bytes());
+            desc[8..10].copy_from_slice(&capacity.to_le_bytes());
+            desc[24..].copy_from_slice(&options.to_le_bytes());
+            m.write_bytes(base + 0x80, &desc).unwrap();
+            assert_eq!(
+                invoke(
+                    m,
+                    PRIVATE,
+                    "FactorySlot10",
+                    [factory, base + 0x80, base, base + 0x50]
+                ),
+                Ok(0)
+            );
+            m.read_u64(base + 0x50).unwrap()
+        };
+        let insert = |handle, state, access| {
+            service
+                .objects
+                .lock()
+                .unwrap()
+                .handles
+                .insert(handle, GuestObject::Waitable { state, access });
+        };
+        let new_event = || {
+            Arc::new(Mutex::new(Waitable::Event {
+                manual_reset: false,
+                signaled: false,
+            }))
+        };
+        let signaled = |state: &Mutex<Waitable>| {
+            matches!(
+                &*state.lock().unwrap(),
+                Waitable::Event { signaled: true, .. }
+            )
+        };
+
+        let queue = make_queue(&mut memory, 1, 1);
+        let original = new_event();
+        let replacement = new_event();
+        let rightless = new_event();
+        insert(40, Arc::clone(&original), EVENT_MODIFY_STATE);
+        insert(44, Arc::clone(&rightless), 0);
+        insert(
+            48,
+            Arc::new(Mutex::new(Waitable::Thread {
+                id: 7,
+                exit_code: None,
+            })),
+            EVENT_MODIFY_STATE,
+        );
+        for invalid in [0, 44, 48, 52] {
+            assert_eq!(
+                queue_method(&mut memory, "QueueSetEvent", queue, invalid),
+                Err(LIMIT)
+            );
+        }
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert_eq!(
+            queue_method(&mut memory, "QueueSetEvent", queue, 40),
+            Err(LIMIT)
+        );
+        assert!(!signaled(&original));
+        service.objects.lock().unwrap().handles.remove(&40);
+        insert(40, Arc::clone(&replacement), EVENT_MODIFY_STATE);
+        assert_eq!(queue_method(&mut memory, "QueueCancel", queue, 0), Ok(0));
+        assert_eq!(queue_method(&mut memory, "QueueSubmit", queue, 0), Ok(0));
+        assert!(signaled(&original));
+        assert!(!signaled(&replacement));
+        assert!(!signaled(&rightless));
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert_eq!(queue_method(&mut memory, "QueueClose", queue, 0), Ok(0));
+        assert_eq!(
+            queue_method(&mut memory, "QueueSetEvent", queue, 40),
+            Err(LIMIT)
+        );
+        assert_eq!(queue_method(&mut memory, "QueueRelease", queue, 0), Ok(0));
+        assert!(!signaled(&replacement));
+
+        let queue = make_queue(&mut memory, 1, 1);
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert_eq!(queue_method(&mut memory, "QueueRelease", queue, 0), Ok(0));
+        assert!(!signaled(&replacement));
+
+        let queue = make_queue(&mut memory, 2, 0);
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert!(signaled(&replacement));
+        assert_eq!(queue_method(&mut memory, "QueueRelease", queue, 0), Ok(0));
     }
 
     #[test]

@@ -1597,7 +1597,11 @@ fn phoenix_v368_placed_shape(raw:&[u8;64],cv:&[u8;20],layout:u64)->Option<(u64,b
         // Color formats sized by the standard model below: optimized-clear
         // word must name the resource format, clear components finite, and
         // flags limited to RT/UAV plus the observed Xbox extension bits.
-        if flags&!0x300007!=0||flags&1==0||read32(cv,0)!=fmt{return None;}
+        // PHOENIX_V70_PLACED_FLAGS: Xbox extension flag bits 20-23 are
+        // opaque (observed 0x300000 on fmt10/42 descs, 0xC00000 on the
+        // fmt10 1280x720 and fmt62 descs in reruns #29); only the D3D12
+        // bits 0-2 are interpreted here.
+        if flags&!0xF00007!=0||flags&1==0||read32(cv,0)!=fmt{return None;}
         if (1..=4).any(|i|!f32::from_bits(read32(cv,4*i)).is_finite()){return None;}
     }
     let base:&[u8;56]=raw[..56].try_into().ok()?;

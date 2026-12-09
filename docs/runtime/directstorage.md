@@ -92,9 +92,12 @@ Set `XENORA_DS_FILE_WORKERS` to an integer from 1 to 4 to use file workers
 with `XENORA_DSTORAGE_FACTORY_X=1`. The loader starts one pool per factory at
 the first file queue. Each worker accepts one pinned positioned read or zlib
 job at a time, with up to 16 MiB of input and 16 MiB of decoded output per
-worker. A worker retains compressed-input scratch until the pool closes.
-Entering 0 selects the default inline path. An invalid value fails file
-queue creation. Memory-source queues always use the guest executor.
+worker. Each active worker slot reuses one input buffer across batches
+in the current drain. An exact plain read uses those bytes directly.
+A zlib job still returns a separate decoded buffer. The drain releases
+reusable input buffers when it returns. Entering 0 selects the default
+inline path. An invalid value fails file queue creation. Memory-source
+queues always use the guest executor.
 
 The executor dispatches groups of file jobs and publishes results in queue
 order, before each following status or event marker. Workers have no
@@ -103,6 +106,11 @@ removes staged copies, and closing a queue discards its unsubmitted work. Reads 
 backing share its lock. With `XENORA_DS_REQUEST_TRACE`, the drain reports the
 observed worker job and batch counts, fully read and decoded bytes, read and
 decode time summed across workers, and total elapsed drain time.
+`worker_input_growths` counts successful increases in input-buffer capacity.
+A growth can count even if a later read, decode, or guest write fails.
+The ordinary PE regression reads from an admitted native file and checks
+two capacity increases across four requests on two workers. An earlier
+successful write survives a later short read to the same destination.
 
 ### Guest queue inspection
 

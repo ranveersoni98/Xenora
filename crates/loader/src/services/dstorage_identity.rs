@@ -768,12 +768,14 @@ mod phoenix_storage_batch {
         input: usize,
         output: usize,
         zlib: bool,
+        scratch: Vec<u8>,
     }
 
     #[derive(Default)]
     struct IoStats {
         read_bytes: u64,
         decoded_bytes: u64,
+        input_growths: u64,
         read_time: Duration,
         decode_time: Duration,
     }
@@ -782,39 +784,52 @@ mod phoenix_storage_batch {
         fn add(&mut self, other: Self) {
             self.read_bytes += other.read_bytes;
             self.decoded_bytes += other.decoded_bytes;
+            self.input_growths += other.input_growths;
             self.read_time += other.read_time;
             self.decode_time += other.decode_time;
         }
     }
 
+    enum FileData {
+        Plain,
+        Decoded(Vec<u8>),
+    }
+
     struct FileResult {
-        data: Result<Vec<u8>, ()>,
+        scratch: Vec<u8>,
+        data: Result<FileData, ()>,
         io: IoStats,
     }
 
     impl FileJob {
-        fn run(self, scratch: &mut Vec<u8>) -> FileResult {
+        fn run(mut self) -> FileResult {
             let mut io = IoStats::default();
             let data = (|| {
-                reserve_input(scratch, self.input)?;
+                let previous_capacity = self.scratch.capacity();
+                reserve_input(&mut self.scratch, self.input)?;
+                io.input_growths = u64::from(self.scratch.capacity() > previous_capacity);
                 let start = Instant::now();
-                let result = self.source.read_at(self.offset, scratch).map_err(|_| ());
+                let result = self.source.read_at(self.offset, &mut self.scratch).map_err(|_| ());
                 io.read_time = start.elapsed();
                 result?;
                 io.read_bytes = self.input as u64;
                 if !self.zlib {
-                    return Ok(std::mem::take(scratch));
+                    return Ok(FileData::Plain);
                 }
                 let start = Instant::now();
-                let result = crate::zlib::decompress_zlib_exact(scratch, self.output, MAX_COPY)
+                let result = crate::zlib::decompress_zlib_exact(&self.scratch, self.output, MAX_COPY)
                     .map_err(|_| ());
                 io.decode_time = start.elapsed();
                 if let Ok(data) = &result {
                     io.decoded_bytes = data.len() as u64;
                 }
-                result
+                result.map(FileData::Decoded)
             })();
-            FileResult { data, io }
+            FileResult {
+                scratch: self.scratch,
+                data,
+                io,
+            }
         }
     }
 
@@ -833,9 +848,8 @@ mod phoenix_storage_batch {
             let thread = thread::Builder::new()
                 .name(format!("xenora-storage-{index}"))
                 .spawn(move || {
-                    let mut scratch = Vec::new();
                     while let Ok(job) = jobs.recv() {
-                        if send_results.send(job.run(&mut scratch)).is_err() {
+                        if send_results.send(job.run()).is_err() {
                             break;
                         }
                     }
@@ -847,7 +861,7 @@ mod phoenix_storage_batch {
             })
         }
 
-        fn submit(&self, transfer: &Transfer) -> Result<(), ()> {
+        fn submit(&self, transfer: &Transfer, scratch: Vec<u8>) -> Result<(), ()> {
             let Source::File(source, offset) = &transfer.source else {
                 return Err(());
             };
@@ -860,6 +874,7 @@ mod phoenix_storage_batch {
                     input: transfer.input,
                     output: transfer.output,
                     zlib: transfer.zlib,
+                    scratch,
                 })
                 .map_err(|_| ())
         }
@@ -884,24 +899,25 @@ mod phoenix_storage_batch {
                 .map(Self)
         }
 
-        fn read_batch(&self, transfers: &[Transfer]) -> Vec<Result<FileResult, ()>> {
+        fn read_batch(
+            &self,
+            transfers: &[Transfer],
+            inputs: &mut [Vec<u8>; MAX_FILE_WORKERS],
+        ) -> [Result<FileResult, ()>; MAX_FILE_WORKERS] {
             debug_assert!(transfers.len() <= self.0.len());
             // Start the whole group before waiting for any individual result.
             // Receives are ordered by request, independent of host scheduling.
-            let admissions = self
-                .0
-                .iter()
-                .zip(transfers)
-                .map(|(worker, transfer)| worker.submit(transfer))
-                .collect::<Vec<_>>();
-            self.0
-                .iter()
-                .zip(admissions)
-                .map(|(worker, admitted)| {
-                    admitted?;
-                    worker.results.recv().map_err(|_| ())
-                })
-                .collect()
+            let mut admitted = [false; MAX_FILE_WORKERS];
+            for (index, (worker, transfer)) in self.0.iter().zip(transfers).enumerate() {
+                let input = std::mem::take(&mut inputs[index]);
+                admitted[index] = worker.submit(transfer, input).is_ok();
+            }
+            std::array::from_fn(|index| {
+                if !admitted[index] {
+                    return Err(());
+                }
+                self.0[index].results.recv().map_err(|_| ())
+            })
         }
     }
 
@@ -1204,6 +1220,8 @@ mod phoenix_storage_batch {
         let mut stats = DrainStats::default();
         let start = Instant::now();
         let mut batch = Vec::new();
+        // Keep one reusable input per worker slot, only until this drain ends.
+        let mut worker_inputs = std::array::from_fn(|_| Vec::new());
         while let Some(cmd) = cmds.pop_front() {
             match cmd {
                 Command::Copy(_) if abort => stats.cancelled += 1,
@@ -1221,16 +1239,23 @@ mod phoenix_storage_batch {
                             batch.push(transfer);
                         }
                         stats.widest_batch = stats.widest_batch.max(batch.len());
-                        let results = workers.read_batch(&batch);
-                        for (transfer, result) in batch.drain(..).zip(results) {
+                        let results = workers.read_batch(&batch, &mut worker_inputs);
+                        for (index, (transfer, result)) in batch.drain(..).zip(results).enumerate() {
                             let result = result.and_then(|prepared| {
                                 stats.worker_jobs += 1;
                                 stats.io.add(prepared.io);
-                                let output = prepared.data?;
+                                // Retain the buffer even when the read, decode or guest write fails.
+                                let scratch = &mut worker_inputs[index];
+                                *scratch = prepared.scratch;
+                                let data = prepared.data?;
                                 if !range_free(f, transfer.destination, transfer.output as u64) {
                                     return Err(());
                                 }
-                                transfer.write_output(m, &output)
+                                let bytes = match &data {
+                                    FileData::Plain => scratch.as_slice(),
+                                    FileData::Decoded(bytes) => bytes.as_slice(),
+                                };
+                                transfer.write_output(m, bytes)
                             });
                             stats.completion(p, &transfer, result, &mut hr);
                         }
@@ -1265,7 +1290,7 @@ mod phoenix_storage_batch {
             eprintln!(
                 "[DS-DRAIN] queue={p:#x} completed={} failed={} cancelled={} output_bytes={} \
                  worker_jobs={} worker_batch={} worker_read_bytes={} worker_decoded_bytes={} \
-                 worker_read_ns={} worker_decode_ns={} drain_ns={} pending_hr={hr:#x}",
+                 worker_input_growths={} worker_read_ns={} worker_decode_ns={} drain_ns={} pending_hr={hr:#x}",
                 stats.completed,
                 stats.failed,
                 stats.cancelled,
@@ -1274,6 +1299,7 @@ mod phoenix_storage_batch {
                 stats.widest_batch,
                 stats.io.read_bytes,
                 stats.io.decoded_bytes,
+                stats.io.input_growths,
                 stats.io.read_time.as_nanos(),
                 stats.io.decode_time.as_nanos(),
                 start.elapsed().as_nanos()

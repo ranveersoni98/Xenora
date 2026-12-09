@@ -283,3 +283,65 @@ void query_entry(void) {
     CHECK(((u32 (*)(Object *))factory->vtable[2])(factory) == 0, 87);
     ExitProcess(0);
 }
+
+static const u16 reuse_path[] = {'C', ':', '\\', 'd', 's', '-', 'r', 'e', 'u', 's', 'e', '.', 'r', 'p', 'f', 0};
+static volatile u8 shared_output[] = {0xa5, 0xa5, 0xa5, 0xa5};
+static volatile u8 other_output[] = {0xa5, 0xa5, 0xa5, 0xa5};
+
+void reuse_entry(void) {
+    const u8 sentinel[] = {0xa5, 0xa5, 0xa5, 0xa5};
+    const u8 second[] = {0x4a, 0x55, 0x00, 0xd1};
+    const u8 third[] = {0x8e, 0xf3, 0x2d, 0xff};
+    Object *factory = 0, *queue = 0, *status = 0, *file = 0;
+    CHECK(DStorageGetFactory(iunknown, &factory) == 0 && factory, 90);
+    u32 (*open_file)(Object *, const u16 *, const u8 *, Object **) = (void *)factory->vtable[4];
+    u32 (*create_status)(Object *, u32, const char *, const u8 *, Object **) = (void *)factory->vtable[5];
+    u32 (*create_queue)(Object *, const QueueDesc *, const u8 *, Object **) = (void *)factory->vtable[10];
+    CHECK(open_file(factory, reuse_path, iunknown, &file) == 0 && file, 91);
+    CHECK(create_status(factory, 1, 0, iunknown, &status) == 0 && status, 92);
+    CHECK(create_queue(factory, &file_desc, iunknown, &queue) == 0 && queue, 93);
+
+    void (*enqueue)(Object *, const Request *) = (void *)queue->vtable[3];
+    void (*enqueue_status)(Object *, Object *, u32) = (void *)queue->vtable[4];
+    void (*submit)(Object *) = (void *)queue->vtable[6];
+    void (*close)(Object *) = (void *)queue->vtable[8];
+    void (*enqueue_event)(Object *, HANDLE) = (void *)queue->vtable[12];
+    _Bool (*is_complete)(Object *, u32) = (void *)status->vtable[3];
+    u32 (*get_hresult)(Object *, u32) = (void *)status->vtable[4];
+    HANDLE event = CreateEventW(0, 0, 0, 0);
+    CHECK(event, 94);
+
+    Request request = {
+        .destination = (u8 *)shared_output, .output_size = sizeof(shared_output),
+        .source = (const u8 *)file, .input_size = sizeof(shared_output),
+    };
+    enqueue(queue, &request);
+    request.file_offset = 4;
+    enqueue(queue, &request);
+    // This would overlap the last byte of the file, but cannot fill the request.
+    request.file_offset = 11;
+    enqueue(queue, &request);
+    request.file_offset = 8;
+    request.destination = (u8 *)other_output;
+    enqueue(queue, &request);
+    CHECK(((u32 (*)(Object *))file->vtable[2])(file) == 0, 95);
+
+    enqueue_status(queue, status, 0);
+    enqueue_event(queue, event);
+    CHECK(WaitForSingleObject(event, 0) == 258, 96);
+    CHECK(!is_complete(status, 0) && get_hresult(status, 0) == 0x8000000a, 97);
+    CHECK(matches(shared_output, sentinel) && matches(other_output, sentinel), 98);
+
+    submit(queue);
+    CHECK(WaitForSingleObject(event, 0) == 0, 99);
+    CHECK(matches(shared_output, second) && matches(other_output, third), 100);
+    CHECK(is_complete(status, 0) && get_hresult(status, 0) == 0x80004005, 101);
+    CHECK(WaitForSingleObject(event, 0) == 258, 102);
+
+    close(queue);
+    CHECK(((u32 (*)(Object *))queue->vtable[2])(queue) == 0, 103);
+    CHECK(((u32 (*)(Object *))status->vtable[2])(status) == 0, 104);
+    CHECK(((u32 (*)(Object *))factory->vtable[2])(factory) == 0, 105);
+    CHECK(CloseHandle(event), 106);
+    ExitProcess(0);
+}

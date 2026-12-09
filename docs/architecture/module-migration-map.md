@@ -37,6 +37,59 @@ after Phoenix integration.**
 | `crates/shader/src/phoenix_v36_wave.rs` | `wave_lifter.rs` | — |
 | `crates/shader/src/phoenix_v66_dynamic.rs` | `dynamic_descriptors.rs` | — |
 
+## Shared-state and coupling notes (V74.1 semantic review)
+
+Verified against the item maps and source, per top file:
+
+- `loader/services/d3d12_device.rs` — shared mutable state is per-device
+  COM object tables behind generation-checked handles; the 101 embedded
+  tests exercise service entry points, so any split must keep the
+  `Kind`/IID registry and handle generation in one module (`device/mod.rs`)
+  to avoid circular imports between heap, list, and resource code.
+- `loader/graphics.rs` — descriptor lifetime state is sequential and
+  cross-cutting (roots, heaps, fences); `lifetimes.rs` must stay downstream
+  of `resources.rs`, never the reverse.
+- `shader/src/lib.rs` — provenance types (`Value`, `AffineIndex`,
+  `MemoryFootprint`) are the shared vocabulary of every lifter; extract
+  `memory_provenance.rs` first or the split creates a cycle.
+- `loader/dbt.rs` — the unsafe boundary is the driver/callback pair
+  (39 `unsafe` occurrences); `fault_diagnostics.rs` is separable, the
+  emitter core is not.
+- `decoder/src/lib.rs` — pure functions over borrowed bytes with one
+  shared `word()` helper; the lowest-risk Phoenix-owned split (M→S once
+  delegated).
+- `ffi/src/lib.rs` — the only global shared state is the `SESSIONS` mutex
+  table; subsystem modules must receive `&mut Slot` slices, never lock the
+  table themselves (deadlock + callback reentrancy risk).
+- `save/src/lib.rs` — one lock file + snapshot protocol; deliberately not
+  split (see below).
+
+## Long-term audio subsystem organization (proposed, not implemented)
+
+```
+Guest XAudio2 / WASAPI (loader services, guest ABI)
+        |
+        v
+xenora-xaudio2  (engine/voices/mixer — guest semantics, host-independent)
+        |
+        v
+loader::services::xaudio2_audio  (shared quantum render + backend selection
+                                  policy: automatic/explicit/offline, diagnostics)
+        |
+        +--> xenora-audio ring (lock-free bounded queue, realtime-safe)
+        |         |
+        |         v
+        |    xenora-audio native (CoreAudio AudioUnit driver thread)
+        |
+        +--> offline capture (deterministic tests, take_guest_audio_samples)
+```
+
+Known duplication to consolidate in that future campaign: the FFI crate's
+session `AudioSubsystem` queue is a second, host-side PCM queue used by the
+native app path, independent of the loader ring. They serve different
+callers (guest-rendered vs app-submitted PCM), so unification means a shared
+ring type in `xenora-audio`, not merging the guest pipeline into FFI.
+
 ## Explicitly do not split
 
 - Generated files: `crates/isa/src/semantics_gen.rs` (24,285 lines),

@@ -21,7 +21,8 @@ permissions: {}
 jobs:
   check:
     if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: read
@@ -57,7 +58,8 @@ jobs:
 
   verify:
     if: github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/verified')
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     # issues: write posts the reply.
     permissions:
       contents: read

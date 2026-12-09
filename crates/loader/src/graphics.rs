@@ -977,7 +977,7 @@ impl RootSignature {
 #[derive(Clone, Copy, Debug)]
 enum Descriptor {
     // V23 non-owning structured buffer view, distinct from raw/typed SRVs.
-    PhoenixV23Structured {base:u64,width:u64,first:u64,count:u32,stride:u32},
+    PhoenixV23Structured {base:u64,width:u64,first:u64,count:u32,stride:u32,extension:u32},
     // A non-owning linear sRGB 1D view, never a normalized RGBA8 2D alias.
     PhoenixV22Srgb1d { address:u64, width:u32, bytes:u64 },
     #[allow(dead_code)]
@@ -5398,11 +5398,11 @@ impl GraphicsContext {
         memory.validate_access(base,usize::try_from(width).map_err(|_|GraphicsError::InvalidDescriptor)?,"read")?;
         Ok(())
     }
-    pub(crate) fn phoenix_v23_create_structured_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,base:u64,width:u64,first:u64,count:u32,stride:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
+    pub(crate) fn phoenix_v23_create_structured_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,base:u64,width:u64,first:u64,count:u32,stride:u32,extension:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
         if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
         Self::phoenix_v23_structured_range(base,width,first,count,stride).ok_or(GraphicsError::InvalidDescriptor)?;
         Self::phoenix_v23_validate_structured_backing(memory,base,width)?;
-        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV23Structured{base,width,first,count,stride},Some(device))
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV23Structured{base,width,first,count,stride,extension},Some(device))
     }
     /// Snapshot only the requested view; preserve count/stride and revalidate
     /// at use time. This does not assume any native T# descriptor encoding.
@@ -5410,7 +5410,7 @@ impl GraphicsContext {
         let (h,i)=self.decode_cpu_descriptor_handle(src.0).ok_or(GraphicsError::InvalidDescriptor)?;
         let heap=self.descriptor_heap(h)?;
         if heap.device!=device{return Err(GraphicsError::InvalidDescriptor);}
-        let Some(Descriptor::PhoenixV23Structured{base,width,first,count,stride})=heap.slots.get(i as usize) else{return Err(GraphicsError::InvalidDescriptor);};
+        let Some(Descriptor::PhoenixV23Structured{base,width,first,count,stride,extension:_})=heap.slots.get(i as usize) else{return Err(GraphicsError::InvalidDescriptor);};
         let (address,bytes)=Self::phoenix_v23_structured_range(base,width,first,count,stride).ok_or(GraphicsError::InvalidDescriptor)?;
         Self::phoenix_v23_validate_structured_backing(memory,base,width)?;
         let mut data=vec![0u8;bytes as usize];memory.read_bytes(address,&mut data)?;
@@ -11797,12 +11797,12 @@ fn phoenix_v23_structured_bounds_and_live_snapshot(){
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();let h=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(h).unwrap();
     let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
     assert_eq!(GraphicsContext::phoenix_v23_structured_range(base,2048,0,1,2048),Some((base,2048)));
-    g.phoenix_v23_create_structured_srv(d,&m,base,4096,1,1,2048,dst).unwrap();
+    g.phoenix_v23_create_structured_srv(d,&m,base,4096,1,1,2048,0,dst).unwrap();
     m.write_bytes(base+2048,&[1,2,3,4]).unwrap();let (count,stride,data)=g.phoenix_v23_structured_snapshot(d,&m,dst).unwrap();assert_eq!((count,stride,data.len()),(1,2048,2048));assert_eq!(&data[..4],&[1,2,3,4]);
     m.write_bytes(base+2048,&[5,6,7,8]).unwrap();assert_eq!(&g.phoenix_v23_structured_snapshot(d,&m,dst).unwrap().2[..4],&[5,6,7,8]);
     assert!(g.phoenix_v23_structured_snapshot(other,&m,dst).is_err());
-    for (first,count,stride) in [(2,1,2048),(0,0,2048),(0,1,2049),(0,1,3),(u64::MAX,1,2048)]{assert!(g.phoenix_v23_create_structured_srv(d,&m,base,4096,first,count,stride,dst).is_err());}
-    assert!(g.phoenix_v23_create_structured_srv(d,&m,base+0x200000,2048,0,1,2048,dst).is_err());
+    for (first,count,stride) in [(2,1,2048),(0,0,2048),(0,1,2049),(0,1,3),(u64::MAX,1,2048)]{assert!(g.phoenix_v23_create_structured_srv(d,&m,base,4096,first,count,stride,0,dst).is_err());}
+    assert!(g.phoenix_v23_create_structured_srv(d,&m,base+0x200000,2048,0,1,2048,0,dst).is_err());
 }
 #[cfg(test)]
 #[test]

@@ -3568,7 +3568,12 @@ fn cxliii_create_raw_srv_x(
             }
             let first=read64(&view_desc,16);let count=read32(&view_desc,24);
             let stride=read32(&view_desc,28);let base=read64(&view_desc,40);
-            if read32(&view_desc,8)!=5768||read32(&view_desc,32)!=0||read32(&view_desc,36)!=0
+            // PHOENIX_V70_V23_EXT: rerun #31 carries extension word 0x800100
+            // (count=6/stride=32 shape); record it in the descriptor rather
+            // than rejecting or silently dropping it. Semantics beyond the
+            // recorded byte range remain unmodeled.
+            let extension=read32(&view_desc,36);
+            if read32(&view_desc,8)!=5768||read32(&view_desc,32)!=0||!matches!(extension,0|0x800100)
                 ||read32(&resource_desc,48)!=0 {return Err("V23 structured SRV flags/mapping");}
             let (address,bytes)=crate::graphics::GraphicsContext::phoenix_v23_structured_range(base,width,first,count,stride)
                 .ok_or("V23 structured SRV range")?;
@@ -3582,9 +3587,9 @@ fn cxliii_create_raw_srv_x(
                 let Some(hi)=lo.checked_add(info.bytes as u64) else{return true;};
                 base<hi&&lo<end&&!(info.device_ptr==a.rcx&&info.dimension==ResourceDimension::Buffer&&lo<=base&&end<=hi)
             }))){return Err("V23 structured buffer conflicts with live resource");}
-            state.graphics.lock().unwrap().phoenix_v23_create_structured_srv(dev,m,base,width,first,count,stride,CpuDescriptorHandle(a.r9))
+            state.graphics.lock().unwrap().phoenix_v23_create_structured_srv(dev,m,base,width,first,count,stride,extension,CpuDescriptorHandle(a.r9))
                 .map_err(|_|"V23 structured view backing or destination rejected")?;
-            eprintln!("[PHOENIX-V23-STRUCTURED-SRV] base={base:#x} address={address:#x} bytes={bytes} stride={stride} count={count} slot={slot:?} guest_execution=unsupported");
+            eprintln!("[PHOENIX-V23-STRUCTURED-SRV] base={base:#x} address={address:#x} bytes={bytes} stride={stride} count={count} extension={extension:#x} slot={slot:?} guest_execution=unsupported");
             return Ok(());
         }
 

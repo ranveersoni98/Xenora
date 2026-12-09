@@ -236,7 +236,26 @@ The supervisor sends a fixed frame header and the received RGBA buffer directly 
 
 An isolated ARM64 release witness compiled both encoders from the `332c63cdf` baseline and the candidate. It compared each encoder with independently assembled wire bytes at each resolution. A `System` allocator wrapper counted allocation requests while each encoder wrote 1,024 frames into a preallocated sink, with seven alternating pairs. The counts were identical in every batch. Each baseline frame requested one staging allocation of 16,440 bytes at 64×64 or 262,200 bytes at 256×256. The candidate made zero encoder allocations, removing 16,384 or 262,144 copied pixel bytes, respectively. The witness measures the encoder and excludes Metal, supervisor input, pipe copies and presentation latency.
 
-Six encoder tests and four end-to-end live presentation tests passed. The latter include the 64×64 exact-pixel native Metal guest with API and shader validation enabled.
+Six encoder tests and four end-to-end live presentation tests passed. The latter include the 64×64 exact-pixel native Metal guest with API and shader validation enabled. The subsequent ARM64 release run verified 120 exact frames in the 4×3 guest, including 90 timed frames, under the modeled 8 GiB hosted profile with a 1 MiB JIT ceiling.
+
+## Native render-pass boundary experiment
+
+An authored Metal SDK probe renders two disjoint checkerboard draws into one private RGBA8Unorm color attachment. The split path clears and stores in the first encoder, then loads and stores in the second. The merged path clears once, issues both draws in the same encoder and stores once. Both use a single render command buffer and the same prebuilt pipeline and draw inputs. A separate blit after completion checks all pixels against a CPU reference, including the first draw and the clear border. The attachment seeds vary by pair so stale output cannot satisfy the reference. [Apple render-pass load and store actions](https://developer.apple.com/documentation/metal/setting-load-and-store-actions/) · [Metal GPU timestamps](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)
+
+Metal API and shader validation passed five exact pairs each at 64×64 and 17×31. The timing runs used validation off, three fresh processes per resolution, two checked warmup pairs per process and 101 timed pairs with alternating order. All 606 timed pairs passed and returned GPU timestamps. The M1 Max had 32 GiB RAM and used macOS 27.2.1 with the 27.2 SDK. It ran on AC with nominal thermal observations at both endpoints. One-minute load was 33.42–33.66. Each cell gives the median of the three per-process percentiles in microseconds.
+
+| Target and phase | Split p50 / p95 / p99 | Merged p50 / p95 / p99 |
+| --- | ---: | ---: |
+| 1024² CPU encode | 50.96 / 83.83 / 133.38 | 39.96 / 81.92 / 106.21 |
+| 1024² render GPU | 127.25 / 135.87 / 138.87 | 89.92 / 93.42 / 95.08 |
+| 1024² host commit to completion | 471.79 / 5,784.75 / 11,676.04 | 507.96 / 5,332.75 / 14,300.42 |
+| 1024² verification blit | 374.08 / 4,865.75 / 16,600.79 | 456.92 / 4,789.58 / 6,504.58 |
+| 2048² CPU encode | 67.79 / 125.71 / 343.46 | 56.21 / 92.92 / 120.62 |
+| 2048² render GPU | 274.17 / 276.75 / 278.50 | 227.42 / 229.21 / 230.25 |
+| 2048² host commit to completion | 1,091.29 / 6,669.88 / 16,087.83 | 1,197.12 / 5,597.62 / 9,448.88 |
+| 2048² verification blit | 689.50 / 8,284.38 / 17,339.50 | 831.42 / 6,160.50 / 11,848.46 |
+
+The three process medians of the paired render GPU change ranged from −30.25% to −29.81% at 1024² and −17.35% to −16.99% at 2048². Host-observed completion varied in both directions. The command-buffer timestamps include both draws and the complete render command buffer. The comparison removes one explicit attachment store/load boundary and one encoder. Physical bandwidth, guest pass merging across observable attachment uses, and display latency remain unmeasured. The shipping render path is unchanged pending the graphics correctness handoff. [Standalone probe](../../scripts/perf-metal-render-pass.m)
 
 ## Storage, audio and expanded Metal startup baselines
 
@@ -362,8 +381,8 @@ P-core intervals accounted for 7,781.045 ms and E-core intervals for 36.553 ms o
 | --- | --- | --- |
 | Baseline | Original CPU, Metal compute, offscreen frame, I/O, audio, thermal and scheduler workloads with recorded commands and environment | Idle-host baselines for a broader set of workloads |
 | CPU | DBT source verification and invalidation regressions, shorter cold checked-memory time, and independent AES and carry-less multiply vectors | Scheduler and service attribution across representative guest workloads |
-| GPU | Exact native draw/readback witnesses, device allocation trace and logical copy accounting | Shared compute optimization, descriptor and residency policy, pipeline and render-pass changes after correctness coordination |
-| Memory | Per-worker report, sparse physical alias witness, hosted JIT budgets and modeled reclaim and recovery | General backing identity, in-flight rehydration, staging limits and physical memory pressure |
+| GPU | Exact native draw/readback witnesses, device allocation trace, logical copy accounting and matched SDK render-pass timing | Shared compute optimization, descriptor and residency policy, pipeline and render-pass changes after correctness coordination |
+| Memory | Per-worker report, sparse physical alias and budget-refusal witnesses, hosted JIT budgets and modeled reclaim and recovery | General backing identity, in-flight rehydration, staging limits and physical memory pressure |
 | Hardware | Live M1 Max capability queries cross-checked against the native SDK and modeled 8, 16 and 24 GiB JIT limits | Physical MacBook Neo, M5 Air and broader Apple Silicon measurements |
 | User and runtime | Documented opt-in metrics, exact guest frame transport, storage and audio witnesses, and system thermal observations | Physical input-to-display latency, sustained realtime underruns and energy per completed unit of work |
 | Delivery | One signed draft with ARM64 release evidence and local merge simulations | Maintainer review, correctness dependency integration and post-integration measurements |
@@ -404,6 +423,26 @@ xcrun xctrace record --template 'Time Profiler' --time-limit 12s \
   --launch -- /path/to/baseline/dbt_bench
 ```
 
+
+Build and run the standalone native render-pass probe with Metal validation for correctness, then disable validation for timing. The executable emits JSON lines with both variants, exact-output results, render-command timestamps and separate readback timings. A missing GPU timestamp appears as a JSON null.
+
+```sh
+mkdir -p artifacts/phoenix-v68
+xcrun --sdk macosx clang -O2 -arch arm64 -fobjc-arc -mmacosx-version-min=11.0 \
+  -Wall -Wextra -Werror -framework Foundation -framework Metal \
+  scripts/perf-metal-render-pass.m -o artifacts/phoenix-v68/metal-render-pass
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 python3 -c \
+  'import subprocess,sys; subprocess.run(sys.argv[1:], check=True, timeout=180)' \
+  artifacts/phoenix-v68/metal-render-pass 64 64 5
+for round in 1 2 3; do
+  for extent in 1024 2048; do
+    MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 python3 -c \
+      'import subprocess,sys; subprocess.run(sys.argv[1:], check=True, timeout=180)' \
+      artifacts/phoenix-v68/metal-render-pass "$extent" "$extent" 101 \
+      > "artifacts/phoenix-v68/render-pass-$extent-$round.jsonl"
+  done
+done
+```
 
 To measure the exact-pixel M1 Max guest baselines and verify the host memory profiles:
 

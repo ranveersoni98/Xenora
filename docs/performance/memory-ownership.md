@@ -59,3 +59,14 @@ One process-wide macOS dispatch source records delivered memory-pressure notific
 Hosted slices sample at dispatcher entry. Long direct runs also limit native chains to check roughly every 16,384 guest instructions plus one translated block. A running host service can delay the next dispatcher boundary. Only rebuildable translations and their metadata are eligible for this reclaim. The Metal and guest-backing allocations have separate lifetimes and limits. Page advice makes retired pages eligible for reuse and does not guarantee an immediate footprint drop. Cache exhaustion can still trigger one retry in a fresh epoch. Sparse guest backing enforces its existing hard limit and refuses requests that cannot fit. Guest data, content dimensions and quality settings are unaffected by the cache profile.
 
 Run `sh scripts/perf-memory-stress.sh` for the synthetic cache and sparsity checks. It exercises warning and critical escalation, recovery hysteresis, code-page advice across ordinary recycling, native retranslation through `run` and `run_slice`, bounded cache exhaustion, alias accounting, refusal before writes and decommit failure. The observer registration and advice APIs ran natively. Pressure transitions in this harness are modeled, and no system-wide stress was induced. Runtime-wide Metal and I/O backing accounting and physical 8 GiB validation remain open.
+
+The sparse import integration test launches separate native subprocesses with `XENORA_XMEM_LOGICAL_MIB=64` and 16 or 32 MiB resident-payload caps. Each commits two adjacent 32 MiB guest ranges, verifies that untouched pages read as zero and rejects a further 64 KiB commitment. After filling to the resident limit, an over-budget write crosses from a populated page into an untouched one. Both the entire populated span and the untouched remainder retain their exact bytes. Decommit removes access and drops materialized payload. The same address recommits as zero-filled memory, accepts new authored contents and releases all backing. The fixture uses a single reusable 64 KiB verification buffer. These limits exercise the sparse guest allocator. Hosted JIT profiles, OS memory pressure, and eviction of live graphics data have separate validation scopes.
+
+Three fresh ARM64 test processes per cap produced the following `/usr/bin/time -lp` readings. The medians describe the whole debug test process, including the guest runtime and temporary allocator overhead.
+
+| Sparse payload cap | Median maximum resident set | Median peak footprint |
+| --- | ---: | ---: |
+| 16 MiB | 39,501,824 bytes | 23,560,744 bytes |
+| 32 MiB | 57,163,776 bytes | 41,124,392 bytes |
+
+Every process finished with zero sparse payload after release. Peak host residency and footprint can include pages and overhead outside the guest payload counter.

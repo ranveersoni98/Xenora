@@ -1849,7 +1849,10 @@ fn cxxviii_create_placed_resource_x(
         return Ok(OUT_OF_MEMORY);
     }
     let bytes = width as usize;
-    if !m.cxxviii_is_physical_span(a.rdx, width) {
+    // PHOENIX_V70_PLACED_BUFFER_SPARSE: wave49 demand-backed heaps are
+    // sparse-backed rather than physical spans (rerun #37 diagnostic);
+    // accept the same backing classes as the texture placement branches.
+    if !m.cxxviii_is_physical_span(a.rdx, width) && m.clxxvii_sparse_backing(a.rdx, width).is_none() {
         return Ok(INVALID);
     }
     let Some(device) = o.0.get(&a.rcx) else {

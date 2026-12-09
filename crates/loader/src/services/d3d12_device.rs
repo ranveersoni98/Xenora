@@ -1579,7 +1579,10 @@ pub(super) fn read16(data: &[u8], offset: usize) -> u16 {
 // Preserve the observed descriptor; native Xbox cache flags and GPU writes
 // into borrowed guest pages are not implemented by this admission path.
 const CXXVIII_MAX_PLACED: usize = 192 * 1024 * 1024;
-const CXXVIII_MAX_PLACED_TOTAL: usize = 256 * 1024 * 1024;
+// PHOENIX_V71_PLACED_BUDGET: guest warmup legitimately places >256 MiB
+// before any draw (rerun #41 diagnostic: 304 MiB at failure); the cap is a
+// runaway guard, and shadow allocation failure still fails cleanly.
+const CXXVIII_MAX_PLACED_TOTAL: usize = 4 * 1024 * 1024 * 1024;
 
 // V36.8: native resource metadata, not an assertion about console swizzle.
 fn phoenix_v368_placed_shape(raw:&[u8;64],cv:&[u8;20],layout:u64)->Option<(u64,bool)> {

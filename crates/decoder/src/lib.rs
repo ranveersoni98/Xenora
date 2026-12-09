@@ -268,6 +268,21 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return Ok((Instruction::NativeRcpF32{dst:((first>>17)&255)as u8,src},len));
     }
 
+    // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),
+    // v_readfirstlane_b32 dst, src. Same source-selector policy as the
+    // reciprocal form above; the destination is a VGPR.
+    if first&0xfe01_fe00==0x7e00_0400 {
+        let selector=first&511;
+        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
+            (VectorSource::Immediate(bits),4)
+        }else{
+            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_readfirstlane_b32","unsupported special source"));}
+            vector_src0(first,bytes,"v_readfirstlane_b32")?
+        };
+        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_readfirstlane_b32","DPP requires wave lowering"));}
+        return Ok((Instruction::NativeReadFirstLane{dst:((first>>17)&255)as u8,src},len));
+    }
+
     // PHOENIX_V55_OPERANDS: GFX10 2D implicit LOD, with either contiguous
     // VADDR or exactly one NSA extension word. Not an LZ sample.
     if matches!(first & !0xf00, 0xf0800008 | 0xf080000a) {
@@ -3552,6 +3567,29 @@ fn phoenix_v59_rcp_decode() {
     let n=decode(Architecture::Gfx1030,&raw(&[0x7e1854ff,0x40000000,0xbf810000])).unwrap();
     assert_eq!(n[0].byte_len,8);assert_eq!(n[1].offset,8);
     assert!(decode(Architecture::Gfx1030,&raw(&[0x7e1854ff])).is_err());
+}
+
+// PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2 (v_readfirstlane_b32), words
+// observed in guest pixel shaders (0x7e000501 family). Selectors use the
+// decoder's source convention (256+n = VGPRn, 0..105 = SGPRn).
+#[cfg(test)]
+#[test]
+fn phoenix_v70_readfirstlane_decode() {
+    let raw=|w:&[u32]|w.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+    // v_readfirstlane_b32 v0, v1
+    let n=decode(Architecture::Gfx1030,&raw(&[0x7e02_0501,0xbf810000])).unwrap();
+    assert_eq!(n[0].instruction,Instruction::NativeReadFirstLane{dst:1,src:VectorSource::Register(1)});
+    // guest word 0x7e000501: dst0, selector 257 -> v1
+    let n=decode(Architecture::Gfx1030,&raw(&[0x7e00_0501,0xbf810000])).unwrap();
+    assert_eq!(n[0].instruction,Instruction::NativeReadFirstLane{dst:0,src:VectorSource::Register(1)});
+    // v_readfirstlane_b32 v1, s6 (scalar selector)
+    let n=decode(Architecture::Gfx1030,&raw(&[0x7e02_0406,0xbf810000])).unwrap();
+    assert_eq!(n[0].instruction,Instruction::NativeReadFirstLane{dst:1,src:VectorSource::Scalar(6)});
+    // literal selector 255 consumes a second word
+    let n=decode(Architecture::Gfx1030,&raw(&[0x7e02_04ff,0x3f800000,0xbf810000])).unwrap();
+    assert_eq!(n[0].instruction,Instruction::NativeReadFirstLane{dst:1,src:VectorSource::Immediate(0x3f800000)});
+    assert_eq!(n[0].byte_len,8);assert_eq!(n[1].offset,8);
+    assert!(decode(Architecture::Gfx1030,&raw(&[0x7e02_04ff])).is_err());
 }
 
 #[cfg(test)]

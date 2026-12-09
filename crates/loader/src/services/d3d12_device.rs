@@ -217,7 +217,13 @@ pub(super) fn read_iid(memory: &GuestMemory, at: u64) -> Result<Option<[u8; 16]>
     Ok(Some(iid))
 }
 // CXXIII: allow bounded command-list pools beyond the original 512 objects.
-const PHOENIX_CXXIII_MAX_COM_OBJECTS: usize = 2048;
+// PHOENIX_V70_CAPACITY: a guest shader warmup legitimately creates several
+// thousand pipeline objects; 2048 was reached with live guest references
+// held, turning later CreatePipelineStateX calls into E_OUTOFMEMORY. This
+// is a host-side resource bound, not a guest contract: raise it well past
+// the observed warmup count. Guest Release frees entries through the
+// existing destroy paths, so live count tracks guest-held references.
+const PHOENIX_CXXIII_MAX_COM_OBJECTS: usize = 262144;
 
 pub(super) fn allocate(
     memory: &mut GuestMemory,
@@ -7301,6 +7307,10 @@ fn slot86_create_pipeline_state(
                 match crate::cci::phoenix_v3_extract_numeric_programs(blob,*expected) {
                     Ok(mut programs) if programs.len()==1=>{
                         let mut program=programs.pop().unwrap();
+                        // PHOENIX_V70_SLOT86_CAPTURE: record the numeric program
+                        // exactly as the compiler will see it (pre-relocation,
+                        // pre-fetch-link), deduplicated by content hash.
+                        crate::cci::phoenix_v70_capture_slot86(&program.code,program.record.slot,&program.record);
                         // Admit the numeric container for pair-wise V36 validation only.
                         // A handle is not allocated until actual native PSO preparation succeeds.
                         if !program.record.wave32 && std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v|v=="1") &&

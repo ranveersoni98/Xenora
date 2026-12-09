@@ -257,7 +257,7 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
     let mut ds_pending:Option<(u8,String)>=None;
     // A whole 64-lane group is a caller obligation. All lanes execute all
     // barriers, including lanes whose EXEC bit was cleared by CMPX.
-    let wave_ops=instructions.iter().any(|i|matches!(i,Instruction::DataShareSwizzle{..}|Instruction::NativeReadLane{..}|Instruction::NativeCmpxEqU32{..}|Instruction::NativeCndmaskImmediate{..} ) || matches!(i,Instruction::VectorCompare{..}|Instruction::VectorAlu{op:xenora_decoder::VectorAluOp::CndmaskB32,..}));
+    let wave_ops=instructions.iter().any(|i|matches!(i,Instruction::DataShareSwizzle{..}|Instruction::NativeReadLane{..}|Instruction::NativeReadFirstLane{..}|Instruction::NativeCmpxEqU32{..}|Instruction::NativeCndmaskImmediate{..} ) || matches!(i,Instruction::VectorCompare{..}|Instruction::VectorAlu{op:xenora_decoder::VectorAluOp::CndmaskB32,..}));
     if wave_ops {
         let signature="uint lane [[thread_index_in_threadgroup]]) {";
         if !out.contains(signature){return Err("wave kernel signature");}
@@ -376,6 +376,14 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                 let name=format!("phoenix_v16_read_{lane_read_id}");lane_read_id+=1;
                 writeln!(out,"phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); uint {name}=phoenix_v16_lanes[{lane}u]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
                 scalar[usize::from(dst)]=Some(name);pointer_words[usize::from(dst)]=None;continue;
+            }
+            // PHOENIX_V70_READFIRSTLANE: true lane-0 read via the lane
+            // scratch exchange, for any source (uniform or varying).
+            Instruction::NativeReadFirstLane{dst,src}=>{
+                let value=source(src,&known,&scalar)?;
+                let name=format!("phoenix_v70_rfl_{lane_read_id}");lane_read_id+=1;
+                writeln!(out,"phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); uint {name}=phoenix_v16_lanes[0u]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+                (dst,name)
             }
             Instruction::NativeCmpxEqU32{src}=>{
                 let value=source(VectorSource::Register(src),&known,&scalar)?;

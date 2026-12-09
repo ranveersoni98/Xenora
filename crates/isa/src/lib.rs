@@ -604,6 +604,9 @@ pub enum Instruction {
     NativeCompressedExport { target: u8, sources: [u8;2], done: bool, valid_mask: bool },
     NativeLogF32 { dst: u8, src: VectorSource },
     NativeRcpF32 { dst: u8, src: VectorSource }, // PHOENIX_V59_RCP
+    // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2, v_readfirstlane_b32.
+    // Destination VGPR receives the source value of lane 0 of the wave.
+    NativeReadFirstLane { dst: u8, src: VectorSource },
     VectorBinaryVop3 {
         op: VectorBinaryVop3Op,
         dst: u8,
@@ -1288,6 +1291,7 @@ impl Instruction {
             Self::NativeCompressedExport { .. } => "exp",
             Self::NativeLogF32 { .. } => "v_log_f32_e32",
             Self::NativeRcpF32 { .. } => "v_rcp_f32_e32",
+            Self::NativeReadFirstLane { .. } => "v_readfirstlane_b32_e32",
             Self::ScalarPointerLoad { dwords: 1, .. } => "s_load_dword",
             Self::ScalarPointerLoad { dwords: 2, .. } => "s_load_dwordx2",
             Self::ScalarPointerLoad { dwords: 4, .. } => "s_load_dwordx4",
@@ -1978,7 +1982,7 @@ impl fmt::Display for Instruction {
             Self::NativeSampleArrayL { dst,coord,resource,sampler,dmask } | Self::NativeGather4Lz { dst,coord,resource,sampler,dmask } => write!(formatter," v{dst}, v{coord}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeBufferLoad3 { dst,address,resource } => write!(formatter," v{dst}, v{address}, s{resource} offen"),
             Self::NativeCompressedExport { target,sources,done,valid_mask } => write!(formatter," mrt{target}, v{}, v{} compr done:{done} vm:{valid_mask}",sources[0],sources[1]),
-            Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } => write!(formatter," v{dst}, {src}"),
+            Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } | Self::NativeReadFirstLane { dst,src } => write!(formatter," v{dst}, {src}"),
             Self::ScalarPointerLoad { dst,base,offset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], {offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::VectorBinaryMixedVop3 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),
             Self::InterpolateMove { dst,parameter,attribute,component } => {

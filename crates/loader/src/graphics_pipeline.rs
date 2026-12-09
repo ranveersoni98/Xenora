@@ -405,6 +405,7 @@ impl PipelineSpec {
             scalar_constants,
             scalar_buffers: Vec::new(),
             texture_bindings,
+            descriptor_origin_slots: Vec::new(),
         };
 
         // The derived shader stages are validated by the compiler for the

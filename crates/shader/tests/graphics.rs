@@ -180,8 +180,19 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
 
     let mut reserved_dst = fixture.to_vec();
     reserved_dst[16] = 0; // VOP3 VDST, replace v12 with interpolation input v0.
+    // PHOENIX_V70_PIXEL_VGPR_LIVENESS: the fixture reads v0 only as the
+    // interpolation coordinate at offsets 0 and 8, so writing v0 at 16 is
+    // legal; compilation now fails at the export (offset 32), which reads
+    // the displaced v12. A write while v0 is still live is refused below.
     let error = compile_graphics(Gfx1030, VARYING_VS, &reserved_dst).unwrap_err();
-    assert_stage_error(&error, "pixel", 16, "pixel VGPRs 0 and 1 are reserved");
+    assert_stage_error(&error, "pixel", 32, "source VGPR is uninitialized or reserved");
+
+    // The same write scheduled before the interpolation reads is refused.
+    let mut early = reserved_dst[16..24].to_vec();
+    early.extend_from_slice(&fixture[..16]);
+    early.extend_from_slice(&fixture[24..]);
+    let error = compile_graphics(Gfx1030, VARYING_VS, &early).unwrap_err();
+    assert_stage_error(&error, "pixel", 0, "pixel VGPRs 0 and 1 are reserved");
 
     let mut reserved_src = fixture.to_vec();
     reserved_src[20] = 0; // Low byte of VOP3 SRC0, replace v8 with v0.
@@ -214,8 +225,10 @@ fn preserves_transform_operands_and_keeps_vertex_arithmetic_unfused() {
 
 #[test]
 fn refuses_unlinked_or_missing_exports() {
+    // PHOENIX_V70_LINKAGE: a vertex export the pixel stage does not consume
+    // is legal (subset linking); only unconsumed-to-unexported direction fails.
+    assert!(compile_graphics(Gfx1030, VARYING_VS, CONSTANT_PS).is_ok());
     for (vertex, pixel, expected) in [
-        (VARYING_VS, CONSTANT_PS, "PARAM0"),
         (CONSTANT_VS, VARYING_PS, "PARAM0"),
         (END, CONSTANT_PS, "POS0"),
         (CONSTANT_VS, END, "MRT0"),
@@ -234,9 +247,13 @@ fn refuses_invalid_export_sources_stage_and_placement() {
     duplicate.extend_from_slice(CONSTANT_VS);
     let mut trailing = CONSTANT_VS.to_vec();
     trailing.extend_from_slice(END);
+    // PHOENIX_V70_POST_EXPORT: ordinary computation after an export is
+    // legal RDNA (exports do not terminate the instruction stream; guest
+    // vertex shaders move scalar words into parameter exports after pos0).
     let mut misplaced_move = CONSTANT_VS[..8].to_vec();
     misplaced_move.extend_from_slice(&CONSTANT_PS[..4]);
     misplaced_move.extend_from_slice(END);
+    assert!(compile_graphics(Gfx1030, &misplaced_move, CONSTANT_PS).is_ok());
     for (vertex, expected_offset, message) in [
         (
             &uninitialized[..],
@@ -245,7 +262,6 @@ fn refuses_invalid_export_sources_stage_and_placement() {
         ),
         (&duplicate[..], 8, "export target is written more than once"),
         (&trailing[..], 12, "instruction follows program termination"),
-        (&misplaced_move[..], 8, "instruction is unsupported"),
         (&CONSTANT_VS[..8], 8, "missing program termination"),
         (CONSTANT_PS, 8, "export target is invalid for this stage"),
     ] {
@@ -259,9 +275,11 @@ fn refuses_unsupported_interpolation_and_graphics_resources() {
     for (index, replacement, expected_offset, expected) in [
         (0, 1, 0, "instruction is unsupported"),
         (1, 0x20, 0, "instruction is unsupported"),
-        (4, 2, 4, "matching second interpolation phase"),
-        (5, 1, 4, "matching second interpolation phase"),
-        (6, 0x25, 4, "matching second interpolation phase"),
+        // PHOENIX_V70_INTERPOLATION: coordinate 2 matches no phase arm;
+        // component/destination mutations mismatch the pending first phase.
+        (4, 2, 4, "instruction is unsupported"),
+        (5, 1, 4, "without matching first phase"),
+        (6, 0x25, 4, "without matching first phase"),
     ] {
         let mut pixel = VARYING_PS.to_vec();
         pixel[index] = replacement;
@@ -273,6 +291,215 @@ fn refuses_unsupported_interpolation_and_graphics_resources() {
     assert_stage_error(&error, "vertex", 0, "instruction is unsupported");
     let error = compile(Gfx1030, CONSTANT_VS).unwrap_err();
     assert!(matches!(error, CompileError::Verify { offset: 0, .. }));
+}
+
+#[test]
+fn compiles_nonadjacent_interpolation_phases_and_reused_pixel_vgpr() {
+    // PHOENIX_V70_INTERPOLATION: batched first phases with an independent
+    // scalar instruction between phases must compile exactly like the
+    // adjacent form. PHOENIX_V70_PIXEL_VGPR_LIVENESS: after the last
+    // interpolation coordinate read of v0, writing v0 is legal.
+    let p1_x: [u8; 4] = [0x00, 0x00, 0x08, 0xc8]; // v_interp_p1_f32_e32 v2, v0, attr0.x
+    let p2_x: [u8; 4] = [0x01, 0x00, 0x09, 0xc8]; // v_interp_p2_f32_e32 v2, v1, attr0.x
+    let p1_y: [u8; 4] = [0x00, 0x01, 0x0c, 0xc8]; // v_interp_p1_f32_e32 v3, v0, attr0.y
+    let p2_y: [u8; 4] = [0x01, 0x01, 0x0d, 0xc8]; // v_interp_p2_f32_e32 v3, v1, attr0.y
+    let nop: [u8; 4] = [0x00, 0x00, 0x80, 0xbf]; // s_nop 0
+    let mut ps = Vec::new();
+    ps.extend_from_slice(&p1_x);
+    ps.extend_from_slice(&nop);
+    ps.extend_from_slice(&p1_y);
+    ps.extend_from_slice(&p2_y);
+    ps.extend_from_slice(&p2_x);
+    // v_ceil_f32_e64 v0, v8 from the VOP3-unary fixture (VDST zeroed);
+    // v0's barycentric input is dead after the p1s. v8 is written by the
+    // p2_x result destination alias below via a move-free path: use v2.
+    let fixture = include_bytes!("../../../fixtures/rdna2/x9-vop3-unary-ps.bin");
+    let mut ceil = fixture[16..24].to_vec();
+    ceil[0] = 0; // VDST v12 -> v0
+    ceil[4] = 2; // SRC0 v8 -> v2 (known-good interpolated value)
+    ps.extend_from_slice(&ceil);
+    // exp mrt0, v0, v3, v0, v3 done vm; s_endpgm
+    ps.extend_from_slice(&0xf800_180fu32.to_le_bytes());
+    ps.extend_from_slice(&0x0300_0300u32.to_le_bytes());
+    ps.extend_from_slice(END);
+    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
+        .expect("nonadjacent interpolation phases and dead v0 reuse compile");
+    assert!(compiled.ir.contains("interpolate.center_perspective.f32 attr0[0]"));
+    assert!(compiled.ir.contains("interpolate.center_perspective.f32 attr0[1]"));
+
+    // Interpolation into v0 itself is legal once v0's barycentric read is
+    // the interpolation's own coordinate read (the 081-PS pattern).
+    let mut ps_v0 = Vec::new();
+    ps_v0.extend_from_slice(&[0x00, 0x00, 0x00, 0xc8]); // v_interp_p1 v0, v0, attr0.x
+    ps_v0.extend_from_slice(&[0x01, 0x00, 0x01, 0xc8]); // v_interp_p2 v0, v1, attr0.x
+    ps_v0.extend_from_slice(&0xf800_180fu32.to_le_bytes());
+    ps_v0.extend_from_slice(&0x0000_0000u32.to_le_bytes());
+    ps_v0.extend_from_slice(END);
+    assert!(compile_graphics(Gfx1030, VARYING_VS, &ps_v0).is_ok());
+
+    // A second phase whose first phase writes the same destination again
+    // is still refused, as is a dangling first phase at end of program.
+    let mut dangling = Vec::new();
+    dangling.extend_from_slice(&p1_x);
+    dangling.extend_from_slice(END);
+    let error = compile_graphics(Gfx1030, VARYING_VS, &dangling).unwrap_err();
+    assert_stage_error(&error, "pixel", 4, "first phase without second phase");
+}
+
+#[test]
+fn compiles_readfirstlane_of_uniform_source_and_refuses_varying_source() {
+    // PHOENIX_V70_READFIRSTLANE: the guest pattern converts a uniform
+    // scalar to a VGPR (v_cvt_i32_f32 v5, s0) and then broadcasts lane 0
+    // back (v_readfirstlane_b32 v6, v5). With a proven-uniform source the
+    // per-lane copy is exact; a varying source must be refused, not copied.
+    use xenora_shader::{
+        ConstantBuffer, GraphicsAbi, ScalarConstant, compile_graphics_with_abi,
+    };
+    let abi = GraphicsAbi {
+        indexed_cbvs: Vec::new(),
+        vertex_buffers: Vec::new(),
+        vertex_attributes: Vec::new(),
+        constant_buffers: vec![ConstantBuffer { slot: 4, size: 64 }],
+        scalar_constants: vec![ScalarConstant { sgpr: 0, slot: 4, word: 0 }],
+        scalar_buffers: Vec::new(),
+        texture_bindings: Vec::new(),
+        descriptor_origin_slots: Vec::new(),
+    };
+    let vs = |mid: &[u32]| -> Vec<u8> {
+        let mut words = vec![
+            0x7e0a_1000u32, // v_cvt_i32_f32_e32 v5, s0
+        ];
+        words.extend_from_slice(mid);
+        words.push(0xf800_08cf); // exp pos0 done …
+        words.push(0x0606_0606); // … sources v6,v6,v6,v6
+        words.push(0xbf81_0000);
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
+    let uniform = vs(&[0x7e0c_0505]); // v_readfirstlane_b32 v6, v5
+    let compiled = compile_graphics_with_abi(Gfx1030, &uniform, CONSTANT_PS, &abi)
+        .expect("readfirstlane of a scalar-derived VGPR compiles");
+    assert!(compiled.disassembly.contains("v_readfirstlane_b32_e32 v6, v5"));
+
+    // v_readfirstlane_b32 v6, v0: v0 is a varying vertex input here (never
+    // written in this program), so the lifter must refuse it -- and reading
+    // it at all is already an uninitialized-source error in this ABI.
+    let varying = vs(&[0x7e0c_0500]); // v_readfirstlane_b32 v6, v0 (selector 256)
+    let error = compile_graphics_with_abi(Gfx1030, &varying, CONSTANT_PS, &abi).unwrap_err();
+    assert!(format!("{error}").contains("not lane-uniform"), "{error}");
+}
+
+#[test]
+fn compiles_tagged_dynamic_sampler_sample() {
+    // PHOENIX_V70_DYNAMIC_SAMPLER (lift side): relocation rewrites the
+    // proven dynamic sampler load to a V58 timed-transfer tag at s0. The
+    // lifter must materialize that span at the tag, wait for it, and then
+    // sample through texture binding (resource s4, sampler s0).
+    use xenora_shader::{GraphicsAbi, TextureBinding, compile_graphics_with_abi};
+    let mut abi = GraphicsAbi::synthetic();
+    abi.texture_bindings = vec![TextureBinding {
+        resource: 4,
+        sampler: 0,
+        texture: 0,
+        sampler_index: 0,
+    }];
+    let words: [u32; 12] = [
+        0xc8080000, // v_interp_p1_f32_e32 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2_f32_e32 v2, v1, attr0.x
+        0xc80c0100, // v_interp_p1_f32_e32 v3, v0, attr0.y
+        0xc80d0101, // v_interp_p2_f32_e32 v3, v1, attr0.y
+        0xbf808200, // V58 tag: sampler descriptor materializes at s0 (4 words)
+        0xbf800000,
+        0xbf8cc07f, // s_waitcnt lgkmcnt(0)
+        0xf0800f08, 0x00010002, // image_sample v[0:3], v[2:3], s[4:11], s[0:3]
+        0xf8001c0f, 0x00000100, // packed export mrt0, v0, v1
+        0xbf810000,
+    ];
+    let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled = compile_graphics_with_abi(Gfx1030, VARYING_VS, &ps, &abi)
+        .expect("tagged dynamic sampler sample compiles");
+    assert!(compiled.msl.contains("samp0"));
+}
+
+#[test]
+fn compiles_cndmask_select_on_vector_compare() {
+    // PHOENIX_V70_CNDMASK: v_cmp_lg_f32 sets the lane predicate, then
+    // v_cndmask_b32 selects per lane (VCC ? src1 : src0). Encodings are the
+    // guest forms observed at 0xd8/0xe0 in a captured pixel shader.
+    let words: [u32; 11] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xc8100200, // v_interp_p1 v4, v0, attr0.z
+        0xc8110201, // v_interp_p2 v4, v1, attr0.z
+        0xc8180300, // v_interp_p1 v6, v0, attr0.w
+        0xc8190301, // v_interp_p2 v6, v1, attr0.w
+        0x7c0a0880, // v_cmp_lg_f32 vcc, 0, v4
+        0x02080c80, // v_cndmask_b32 v4, 0, v6
+        0xf800180f, // exp mrt0, v4, v4, v4, v4 done vm (word 0)
+        0x04040404, // exp sources
+        0xbf810000,
+    ];
+    let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
+        .expect("compare + cndmask select compiles");
+    assert!(compiled.ir.contains("select"), "{}", compiled.ir);
+}
+
+#[test]
+fn compiles_image_load_texel_read() {
+    // PHOENIX_V70_IMAGE_LOAD: authored fixture encoding
+    // (fixtures/rdna2/image-load.bin): image_load v[5:8], v[2:3], s[8:15]
+    // dmask:0xf. The load binds by resource SGPR with no sampler consumer.
+    use xenora_shader::{GraphicsAbi, TextureBinding, compile_graphics_with_abi};
+    let mut abi = GraphicsAbi::synthetic();
+    abi.texture_bindings = vec![TextureBinding {
+        resource: 8,
+        sampler: 255,
+        texture: 0,
+        sampler_index: 0,
+    }];
+    let words: [u32; 9] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xc80c0100, // v_interp_p1 v3, v0, attr0.y
+        0xc80d0101, // v_interp_p2 v3, v1, attr0.y
+        0xf0001f08, 0x00020502, // image_load v[5:8], v[2:3], s[8:15] dmask:0xf
+        0xf800180f, 0x08070605, // exp mrt0, v5, v6, v7, v8 done vm
+        0xbf810000,
+    ];
+    let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled = compile_graphics_with_abi(Gfx1030, VARYING_VS, &ps, &abi)
+        .expect("image_load texel read compiles");
+    assert!(compiled.ir.contains("image_load.2d tex0"), "{}", compiled.ir);
+    assert!(compiled.msl.contains("tex0.read(uint2"), "{}", compiled.msl);
+}
+
+#[test]
+fn compiles_exec_compare_masked_region_with_merge() {
+    // PHOENIX_V70_EXEC_REGION: cmpx_eq sets EXEC, BranchExecZero skips a
+    // straight-line block, and values written inside merge at the target
+    // with a per-lane select (never by executing both halves blindly).
+    let words: [u32; 11] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xc80c0100, // v_interp_p1 v3, v0, attr0.y
+        0xc80d0101, // v_interp_p2 v3, v1, attr0.y
+        0xc8100200, // v_interp_p1 v4, v0, attr0.z
+        0xc8110201, // v_interp_p2 v4, v1, attr0.z
+        0x7da40704, // v_cmpx_eq_u32_e32 v4, v3 (mixed)
+        0xbf880002, // s_cbranch_execz +2 (skip the next two instructions)
+        0xc8100300, // v_interp_p1 v4, v0, attr0.w
+        0xc8110301, // v_interp_p2 v4, v1, attr0.w
+        0xbf810000,
+    ];
+    // Append the export at the branch target (offset 0x28): rebuild with exp.
+    let mut words = words.to_vec();
+    words.insert(10, 0xf800180f);
+    words.insert(11, 0x04040404);
+    let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
+        .expect("EXEC-masked region compiles with merge");
+    assert!(compiled.ir.contains("cmpx.eq.u32"), "{}", compiled.ir);
+    assert!(compiled.ir.contains("select"), "{}", compiled.ir);
 }
 
 #[test]
@@ -317,6 +544,7 @@ fn compiles_explicit_vertex_abi_and_maps_textures() {
             texture: 2,
             sampler_index: 3,
         }],
+        descriptor_origin_slots: Vec::new(),
     };
     let compiled = compile_graphics_with_abi(
         Gfx1030,

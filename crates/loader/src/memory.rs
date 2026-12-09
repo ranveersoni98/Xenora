@@ -2120,12 +2120,18 @@ impl GuestMemory {
         if size > clxviii_dynamic_budget(allocation)
             .saturating_sub(allocated)
             || (matches!(allocation, AllocationKind::Heap(_))
+                // PHOENIX_V70_CAPACITY: guest shader warmups materialize
+                // thousands of live COM objects (each a small heap-region
+                // vtable allocation); the former 4096-region count bound
+                // stopped pipeline creation with AllocationFailed while
+                // the per-kind byte budget still has headroom. The byte
+                // budget above remains the binding host-storage limit.
                 && self
                     .regions
                     .iter()
                     .filter(|r| matches!(r.allocation, AllocationKind::Heap(_)))
                     .count()
-                    >= 4096)
+                    >= 262144)
         {
             return Err(MemoryError::AllocationFailed);
         }

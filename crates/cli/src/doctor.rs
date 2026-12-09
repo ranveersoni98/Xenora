@@ -213,6 +213,18 @@ fn gather(inputs: &Inputs) -> Report {
     ));
     facts.push(("target", Fact::Text(target_triple())));
     facts.push(("xenora_version", Fact::Text(XENORA_VERSION.to_owned())));
+    facts.push((
+        "build_revision",
+        Fact::Text(
+            option_env!("XENORA_BUILD_REVISION")
+                .unwrap_or("unknown")
+                .to_owned(),
+        ),
+    ));
+    facts.push((
+        "build_dirty",
+        Fact::Bool(option_env!("XENORA_BUILD_DIRTY") == Some("true")),
+    ));
     facts.push(("debug_assertions", Fact::Bool(cfg!(debug_assertions))));
     facts.push(("schema_version", Fact::Number(u64::from(SCHEMA_VERSION))));
 
@@ -318,6 +330,28 @@ fn gather(inputs: &Inputs) -> Report {
             "unavailable".to_owned()
         },
     ));
+
+    match storage_free_kib() {
+        Some(kib) => {
+            facts.push(("temp_volume_free_kib", Fact::Number(kib)));
+            checks.push(Check::new(
+                "host",
+                "Temporary volume free space",
+                if kib >= 1024 * 1024 {
+                    Status::Pass
+                } else {
+                    Status::Warn
+                },
+                format!("{kib} KiB available"),
+            ));
+        }
+        None => checks.push(Check::new(
+            "host",
+            "Temporary volume free space",
+            Status::Unknown,
+            "unavailable",
+        )),
+    }
 
     let temp_writable = temp_writable_probe();
     facts.push(("temp_dir_writable", Fact::Bool(temp_writable)));
@@ -441,6 +475,24 @@ fn gather(inputs: &Inputs) -> Report {
                 "unavailable for this build target",
             ));
         }
+    }
+    if let Some(working) = devices.metal_recommended_working_set_bytes {
+        facts.push(("metal_recommended_working_set_bytes", Fact::Number(working)));
+        checks.push(Check::new(
+            "metal",
+            "Metal recommended working set",
+            Status::Pass,
+            format!("{working} bytes"),
+        ));
+    }
+    if let Some(max_buffer) = devices.metal_max_buffer_length {
+        facts.push(("metal_max_buffer_length", Fact::Number(max_buffer)));
+        checks.push(Check::new(
+            "metal",
+            "Metal max buffer length",
+            Status::Pass,
+            format!("{max_buffer} bytes"),
+        ));
     }
 
     // Compiled-in subsystem inventory. Presence in the binary is a fact;
@@ -704,6 +756,32 @@ fn safe_label(text: &str) -> bool {
         && text.len() <= 64
         && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
         && !text.contains(['/', '\\', ':', '@'])
+}
+
+/// Free space on the temporary volume in KiB, parsed from `df -k` output.
+/// Only the numeric column is used; the path is passed to the subprocess
+/// but never appears in the report.
+fn storage_free_kib() -> Option<u64> {
+    let dir = std::env::temp_dir();
+    let output = std::process::Command::new("/bin/df")
+        .arg("-k")
+        .arg(&dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // df columns: Filesystem 1024-blocks Used Available Capacity Mounted-on
+        if fields.len() >= 4
+            && let Ok(kib) = fields[3].parse::<u64>()
+        {
+            return Some(kib);
+        }
+    }
+    None
 }
 
 fn temp_writable_probe() -> bool {

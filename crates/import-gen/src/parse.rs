@@ -18,10 +18,23 @@ pub struct ImportRecord {
     pub iat_rva: u64,
 }
 
+/// Maximum accepted probe CSV size in bytes.
+pub const MAX_CSV_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum accepted import records from one probe CSV.
+pub const MAX_RECORDS: usize = 1_000_000;
+
 /// Parse a CSV produced by `xenora probe`.
-/// Returns records sorted by (module_lc, symbol).
+/// Returns records sorted by (module_lc, symbol). Malformed rows are errors
+/// naming the 1-based line, never silently dropped.
 pub fn parse_csv(path: &str) -> Result<Vec<ImportRecord>, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if bytes.len() > MAX_CSV_BYTES {
+        return Err(format!(
+            "{path}: input exceeds the {MAX_CSV_BYTES}-byte bound"
+        ));
+    }
+    let content = String::from_utf8(bytes).map_err(|_| format!("{path}: input is not UTF-8"))?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
     let mut records = Vec::new();
     let mut kind_column = None;
     for (line_no, line) in content.lines().enumerate() {
@@ -39,7 +52,10 @@ pub fn parse_csv(path: &str) -> Result<Vec<ImportRecord>, String> {
         }
         let cols: Vec<&str> = split_csv_line(line);
         if cols.len() < 2 {
-            continue;
+            return Err(format!(
+                "{path}:{}: expected at least module and symbol columns",
+                line_no + 1
+            ));
         }
         let module = unquote(cols[0]).into_owned();
         let symbol = unquote(cols[1]).into_owned();
@@ -57,18 +73,33 @@ pub fn parse_csv(path: &str) -> Result<Vec<ImportRecord>, String> {
             },
         };
         let iat_rva = if cols.len() >= 3 {
-            u64::from_str_radix(unquote(cols[2]).trim_start_matches("0x"), 16).unwrap_or(0)
+            let field = unquote(cols[2]);
+            let field = field
+                .strip_prefix("0x")
+                .or_else(|| field.strip_prefix("0X"))
+                .unwrap_or(&field);
+            u64::from_str_radix(field, 16)
+                .map_err(|_| format!("{path}:{}: invalid iat_rva", line_no + 1))?
         } else {
             0
         };
-        if !module.is_empty() && !symbol.is_empty() {
-            records.push(ImportRecord {
-                module,
-                symbol,
-                ordinal,
-                iat_rva,
-            });
+        if module.is_empty() || symbol.is_empty() {
+            return Err(format!(
+                "{path}:{}: module and symbol must be non-empty",
+                line_no + 1
+            ));
         }
+        if records.len() >= MAX_RECORDS {
+            return Err(format!(
+                "{path}: record count exceeds the {MAX_RECORDS} bound"
+            ));
+        }
+        records.push(ImportRecord {
+            module,
+            symbol,
+            ordinal,
+            iat_rva,
+        });
     }
     records.sort();
     records.dedup();

@@ -181,6 +181,23 @@ Seven alternating fresh-process pairs used baseline `b1d5dba3e`, native Fat LTO,
 
 Five fresh pairs at one-minute load 24.70–25.63 repeated the add-chain and checked-memory cases. Cold paired p50 fell 0.41% and 0.96%, respectively. Checked-memory cold p99 rose from 1,803.00 to 2,629.96 µs. Separate one-pass decode timing was noisy in the repeat. The result supports reduced allocation churn and small median improvements on these cold workloads. It leaves broad throughput and tail-latency gains unestablished.
 
+### Link reuse across packed floating-point helpers
+
+The ARM64 translator keeps the verified link epoch across successful legacy `ADDPS` and `MULPS` instructions with register sources. Both forms still use the precise shared x86 arithmetic and its floating-point status handling. A prior code-writing store or a helper fault stops the chain. Memory-source forms continue through the conservative helper. The exact linked loop regression checks packed lane results, guest flags, instruction counts and link activity. The self-modifying guest regression executes the register helper after a write into linked code and verifies that the rewritten instruction runs on the next visit. The native floating-point suite checks unmasked exceptions and faulting memory operands.
+
+Seven alternating fresh-process pairs compared baseline `9c8e06416` with the candidate using the same ARM64 Fat LTO build, 201 timed samples and ten warmups per group. The M1 Max ran on battery with one-minute load from 20.53 to 19.51. All guest checks passed. Each timing cell gives the median of seven per-process percentiles in microseconds.
+
+| Workload and phase | Baseline p50 / p95 / p99 | Candidate p50 / p95 / p99 | Median paired p50 change |
+| --- | ---: | ---: | ---: |
+| Packed floating-point loop, cold | 254.79 / 278.96 / 420.54 | 204.62 / 229.83 / 297.00 | −19.68% |
+| Packed floating-point loop, warm | 243.04 / 258.38 / 627.21 | 195.25 / 207.79 / 247.08 | −19.93% |
+| CPU frame loop, cold | 561.42 / 617.54 / 3,039.12 | 463.42 / 499.62 / 1,442.67 | −17.55% |
+| CPU frame loop, warm | 541.67 / 601.17 / 2,853.29 | 444.08 / 475.04 / 1,195.38 | −17.76% |
+| Branch control, warm | 15.50 / 16.29 / 17.00 | 15.46 / 16.33 / 16.92 | 0.00% |
+| Crypto control, warm | 99.96 / 105.50 / 115.75 | 99.38 / 105.04 / 151.42 | −0.62% |
+
+The packed loop still retired 4,007 guest instructions and called 2,001 shared helpers. Warm dispatcher entries fell from 1,001 to three while followed links rose from zero to 998. The CPU frame loop retired 17,469 guest instructions and called 1,921 helpers in both builds. Its warm dispatcher entries fell from 5,821 to 3,845 while followed links rose from zero to 1,976. Five more pairs with native branch publication lowered warm paired medians 20.24% and 18.14%. Three pairs with linking disabled showed 0.27% and 0.13% warm changes, respectively, and identical dispatcher counts. The linked gains are for the authored CPU workloads. The crypto control's warm p99 rose in the main series. The subsequent ARM64 release verified 120 exact frames in the original offscreen Metal guest, including 90 timed frames under the modeled 8 GiB profile and 1 MiB JIT ceiling.
+
 ## ARM64 AES round execution
 
 A three-second native stack sample of the original crypto loop recorded 2,152 main-thread samples. The scalar AES substitution, mix and AES helper accounted for 906 top-of-stack samples. The runtime now uses ARM64 AES instructions for the four guest AES round variants when the feature is present. It applies the guest round key after the optional column mix, following the x86 order. The shared interpreter and DBT helper takes the same guest operands. The portable round handles targets without the feature. [Intel AES instruction definitions](https://www.intel.com/content/www/us/en/developer/articles/technical/advanced-encryption-standard-instructions-aes-ni.html) · [Arm AES intrinsics](https://arm-software.github.io/acle/neon_intrinsics/advsimd.html#aes) · [Rust feature detection](https://doc.rust-lang.org/std/arch/macro.is_aarch64_feature_detected.html)
@@ -265,6 +282,10 @@ Two ARM64 release decoder binaries used the original wire-format source and iden
 | 256×256 | 13.220 / 14.406 / 14.884 | 12.567 / 13.441 / 13.960 | −4.88% |
 
 Timing includes buffer append, message decode and SHA-256. It excludes process start, input generation, pipe I/O, rendering and display. The first size's p99 increased in this run. Six Swift decoder tests and the explicit native Metal-versus-reference guest presentation test passed. The native test ran with Metal API and shader validation enabled.
+
+### Visible drawable preflight
+
+The authored guest decoder and native renderer were assembled into a local opt-in timing prototype. The Swift test compiled for native ARM64, but its window never passed the visibility guard before launch. Core Graphics reported the connected display asleep and inactive, including after a short wake assertion. No presentation timestamps or latency samples were recorded. Measuring scripted input through Metal's reported presentation requires an awake display and visible app window. Physical HID and panel scanout are separate measurements. [Metal presentation timestamp](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime) · [Core Graphics display observations](https://developer.apple.com/documentation/coregraphics/quartz-display-services)
 
 ## Native render-pass boundary experiment
 
@@ -395,6 +416,10 @@ The checked-in runner reproduced the screen across 121.85 wall seconds and 57 ex
 
 The elapsed window includes fresh launches, interpreter and DBT phases, fixture checks and orchestration. Foundation reports a sampled system category. Energy, physical fanless behavior and frequency limits require separate measurements. [Apple thermal-state contract](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum)
 
+### Availability of native power metrics
+
+The installed Instruments **Power Profiler** template refused a local macOS recording while launching the authored ARM64 CPU frame loop. The recording ended with an unsupported-platform error and yielded no power readings. A direct, unprivileged `powermetrics` task-energy sample was refused with a superuser requirement. The local laptop reported battery power during these checks. CPU residency, throughput, and thermal category remain separately measured, and energy per guest step or frame remains open. [Power Profiler platform availability](https://developer.apple.com/documentation/xcode/measuring-your-app-s-power-use-with-power-profiler) · [Apple macOS energy tools](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/MonitoringEnergyUsage.html)
+
 ## Remaining bottlenecks
 
 1. **Guest-source verification.** The baseline CPU frame loop spent 444 µs selecting blocks of a 758 µs instrumented execution, versus 314 µs executing native blocks. It verified 54,311 source bytes. The cached-block comparison above addresses readable executable regions without changing guest-mapping interfaces. Further work should measure first-mapping lookup and the remaining bytewise path separately.
@@ -425,18 +450,22 @@ P-core intervals accounted for 7,781.045 ms and E-core intervals for 36.553 ms o
 | Gate | Local evidence | Open scope |
 | --- | --- | --- |
 | Baseline | Original CPU, Metal compute, offscreen frame, I/O, audio, thermal and scheduler workloads with recorded commands and environment | Idle-host baselines for a broader set of workloads |
-| CPU | DBT source verification and invalidation regressions, shorter cold checked-memory time, and independent AES and carry-less multiply vectors | Scheduler and service attribution across representative guest workloads |
+| CPU | DBT source verification and invalidation regressions, fewer dispatcher entries with exact packed-float link reuse, shorter cold checked-memory time, and independent AES and carry-less multiply vectors | Scheduler and service attribution across representative guest workloads |
 | GPU | Exact native draw/readback witnesses, device allocation trace, logical copy accounting and matched SDK render-pass and pipeline archive timing | Shared compute optimization, descriptor and residency policy, pipeline and render-pass changes after correctness coordination |
 | Memory | Per-worker report, sparse physical alias and budget-refusal witnesses, hosted JIT budgets and modeled reclaim and recovery | General backing identity, in-flight rehydration, staging limits and physical memory pressure |
 | Hardware | Live M1 Max capability queries cross-checked against the native SDK and modeled 8, 16 and 24 GiB JIT limits | Physical MacBook Neo, M5 Air and broader Apple Silicon measurements |
 | User and runtime | Documented opt-in metrics, exact guest frame transport, storage and audio witnesses, and system thermal observations | Physical input-to-display latency, sustained realtime underruns and energy per completed unit of work |
 | Delivery | One signed draft with ARM64 release evidence and local merge simulations | Maintainer review, correctness dependency integration and post-integration measurements |
 
+The prior draft revision's ARM64 fixture job passed. Its CPU and build job stopped in the generated metadata step, before compiling or running CPU tests. `generate_rdna2_meta.py --check` reported a missing RDNA2 snapshot. The same command reproduces that error on the clean recovery baseline and on the current draft. The local targeted results above come from separate native runs. [CPU and build job](https://github.com/ranveersoni98/Xenora/actions/runs/48197434125/job/147940775003) · [RDNA fixture job](https://github.com/ranveersoni98/Xenora/actions/runs/48197434125/job/147940774604)
+
 ## Reproduction
 
 For the immediate arithmetic comparison, use baseline `332c63cdf` and `--workload add-chain --workload branch-loop --workload checked-memory --workload frame-loop --rounds 7 --samples 201 --warmup 10 --profile`. Repeat the add chain and branch loop with `--rounds 5`.
 
 For the reused decode-buffer comparison, use baseline `b1d5dba3e`, seven pairs on `add-chain`, `checked-memory`, `frame-loop` and `crypto-loop`, then five pairs on the first two. Use the same warmup and sample settings.
+
+For link reuse across the packed helpers, use baseline `9c8e06416` and seven pairs on `fp-loop`, `frame-loop`, `branch-loop` and `crypto-loop`. Repeat `fp-loop` and `frame-loop` with `--linking native --rounds 5` and `--linking off --rounds 3`. Use the same warmup and sample settings.
 
 Build `dbt_bench` in each checkout, applying the same Rust build settings. Cargo’s `Executable` line identifies the binary to pass to the runner. Keep each binary separate so a later build cannot replace the earlier one.
 

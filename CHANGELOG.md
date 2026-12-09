@@ -183,6 +183,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Keep verified ARM64 dynamic binary translation links across successful register-only legacy packed single-precision addition and multiplication. Memory operands and fault paths keep their existing invalidation rules (#3012).
+- Under hosted JIT memory pressure, offer whole pages from older translation epochs for reuse while preserving current code that fits the lower limit. Retire the current epoch when no safe suffix can be reclaimed (#3012).
 - Reuse one bounded instruction-decode buffer across ARM64 translations. Only translations whose helpers embed decoded operand addresses retain an owned instruction array (#3012).
 - Lower small 64-bit guest register additions and subtractions to one ARM64 arithmetic instruction when guest flags are dead. Other operand forms and live-flags paths retain their existing handling (#3012).
 - Decode binary frame headers directly from the macOS app receive buffer. Verified frames retain their own pixels, with one fewer full-packet copy (#3012).

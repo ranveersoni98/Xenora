@@ -82,6 +82,7 @@ fn next_epoch() -> u64 {
 pub struct JitMemory {
     ptr: NonNull<u8>,
     capacity: usize,
+    page_size: usize,
     publication_limit: usize,
     used: usize,
     written_since_discard: usize,
@@ -122,6 +123,7 @@ impl JitMemory {
         Ok(Self {
             ptr: NonNull::new(ptr as *mut u8).unwrap(),
             capacity: aligned_capacity,
+            page_size: page_size as usize,
             publication_limit: aligned_capacity,
             used: 0,
             written_since_discard: 0,
@@ -303,6 +305,30 @@ impl JitMemory {
         self.used = 0;
     }
 
+    /// Offer pages written in earlier epochs beyond the current live prefix.
+    pub(crate) fn discard_inactive_suffix(&mut self) -> std::io::Result<usize> {
+        let start = self.used.next_multiple_of(self.page_size);
+        let end = self.written_since_discard.next_multiple_of(self.page_size);
+        if start >= end {
+            return Ok(0);
+        }
+
+        // SAFETY: Both offsets are within the page-aligned mapping. The first
+        // page starts after the last live byte, and older epochs have retired.
+        let result = unsafe {
+            libc::madvise(
+                self.ptr.as_ptr().add(start).cast(),
+                end - start,
+                libc::MADV_FREE,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.written_since_discard = self.used;
+        Ok(end - start)
+    }
+
     /// Retire the epoch and offer old code pages to the system for reuse.
     /// The caller must first retire every route into the retired epoch.
     pub(crate) fn discard_code(&mut self) -> std::io::Result<usize> {
@@ -396,6 +422,47 @@ mod tests {
 
         jit.set_publication_limit(capacity);
         assert!(jit.emit_block(&[NOP, NOP]).is_ok());
+    }
+
+    #[test]
+    fn dbt_pressure_advises_only_whole_inactive_suffix_pages() {
+        let mut jit = JitMemory::new(4 * 1024 * 1024).unwrap();
+        let page = jit.page_size;
+        jit.emit_block(&vec![NOP; (3 * page + 4) / size_of::<u32>()])
+            .unwrap();
+        jit.clear();
+        // Keep the partially used second page live.
+        jit.emit_block(&vec![NOP; page / size_of::<u32>()]).unwrap();
+        let (live, []) = jit.emit_linkable_block::<0>(&[NOP], []).unwrap();
+
+        // The earlier epoch touched pages 0 through 3. Only pages 2 and 3
+        // may be advised. The live block stays at offset one page.
+        assert_eq!(jit.discard_inactive_suffix().unwrap(), 2 * page);
+        // SAFETY: one page is inside the allocated region.
+        let expected = unsafe { jit.as_ptr().add(page) };
+        let entry = jit.entry_ptr(live).unwrap();
+        assert_eq!(entry, expected);
+        // SAFETY: this live entry still holds an aligned initialized word.
+        assert_eq!(unsafe { entry.cast::<u32>().read() }, NOP);
+        assert_eq!(jit.used(), page + 4);
+        assert_eq!(jit.discard_inactive_suffix().unwrap(), 0);
+
+        // The current epoch can publish new code into an advised page.
+        jit.emit_block(&vec![NOP; (page - 4) / size_of::<u32>()])
+            .unwrap();
+        let mut code = crate::arm64::Arm64Assembler::new();
+        code.movz_64(crate::arm64::X0, 7, 0);
+        code.ret();
+        let (replacement, []) = jit
+            .emit_linkable_block::<0>(code.instructions(), [])
+            .unwrap();
+        let entry = jit.entry_ptr(replacement).unwrap();
+        // SAFETY: Publication wrote a native A64 function that returns 7 in X0.
+        let run: unsafe extern "C" fn() -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(unsafe { run() }, 7);
+        assert_eq!(jit.discard_code().unwrap(), 2 * page + 8);
+        assert_eq!(jit.entry_ptr(live), Err(JitError::InvalidCodeHandle));
+        assert_eq!(jit.entry_ptr(replacement), Err(JitError::InvalidCodeHandle));
     }
 
     #[test]

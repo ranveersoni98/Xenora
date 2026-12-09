@@ -1127,7 +1127,15 @@ impl DbtEngine {
         };
 
         let mut advised_bytes = 0;
-        if adjustment.reclaim {
+        if adjustment.reclaim && self.jit.used() <= adjustment.publication_limit {
+            match self.jit.discard_inactive_suffix() {
+                Ok(bytes) => advised_bytes = bytes,
+                Err(error) => {
+                    eprintln!("[jit-cache] host declined inactive code-page discard: {error}")
+                }
+            }
+        }
+        if adjustment.reclaim && advised_bytes == 0 {
             #[cfg(test)]
             {
                 self.pressure_retires_pending_link |= !(*missed_slot).is_null();
@@ -2612,7 +2620,19 @@ impl Emitter<'_> {
         self.asm.mov_reg_64(X1, X19);
         self.asm
             .load_imm_64(X2, std::ptr::from_ref(insn) as usize as u64);
-        self.call_helper(execute_helper as *const () as u64);
+        let helper = if matches!(insn.op, Op::Addps | Op::Mulps)
+            && insn.encoding == Encoding::XmmRm
+            && insn.vex.is_none()
+            && !insn.lock
+            && matches!(insn.rm, Some(RmOperand::Reg(_)))
+        {
+            // Precise legacy packed arithmetic with a register source only
+            // reads and writes CPU state. It cannot change translated bytes.
+            execute_helper::<true> as *const ()
+        } else {
+            execute_helper::<false> as *const ()
+        };
+        self.call_helper(helper as u64);
         self.guard(insn, completed);
     }
 
@@ -4410,12 +4430,20 @@ extern "C" fn write_aligned_u256_helper(ctx: *mut BlockContext, addr: u64) {
 }
 
 /// Execute one decoded instruction through the shared semantics.
-extern "C" fn execute_helper(ctx: *mut BlockContext, cpu: *mut CpuState, insn: *const Insn) {
+extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
+    ctx: *mut BlockContext,
+    cpu: *mut CpuState,
+    insn: *const Insn,
+) {
     unsafe {
         (*ctx).helper_instructions += 1;
-        // The shared semantics may store anywhere, translated code included,
-        // without passing through `note_store`.
-        (*ctx).epoch = STOPPED_EPOCH;
+        if !PRESERVE_EPOCH {
+            // General shared semantics can store translated code without
+            // passing through `note_store`.
+            (*ctx).epoch = STOPPED_EPOCH;
+        }
+        // Preserving an epoch never re-enables a chain stopped by an earlier
+        // store. Fault and exit paths below always stop the chain.
         match x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn) {
             Ok(None) => {}
             Ok(Some(reason)) => record_exit(ctx, reason),
@@ -5675,6 +5703,89 @@ mod tests {
         assert_eq!(recovered.exit_reason, first.exit_reason);
         assert_eq!(recovered.final_state, first.final_state);
         assert_eq!(recovered.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
+        use crate::dbt_pressure::Pressure;
+
+        let (_, initial, mut memory) = fixture(&[0x04, 1, 0xF4]);
+        let mut engine = DbtEngine::new_with_native_branch_publication(4 * JIT_MIB).unwrap();
+        // A large prior epoch leaves written pages behind after ordinary
+        // recycling. Its padding is never entered.
+        engine
+            .jit
+            .emit_block(&vec![0xD503_201F; engine.jit.capacity() / size_of::<u32>()])
+            .unwrap();
+        engine.recycle_jit();
+        engine
+            .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        let cached = &engine.block_cache[&ENTRY];
+        let links = cached.links;
+        let code = cached.code;
+        assert!(!links.is_null());
+        // SAFETY: the link record belongs to the current epoch.
+        let handle = unsafe { (*links).target.native_block.unwrap() };
+        let operands = engine.decoded_blocks[0].as_ptr();
+        let used = engine.jit.used();
+
+        let initial_pressure = PressureSample::default();
+        engine.cache_pressure = Some(CachePressure::new(initial_pressure));
+        let warning = initial_pressure.record(Pressure::Warning);
+        let now = Instant::now();
+        // SAFETY: the current cached block owns this slot, just as on a
+        // dispatcher miss. The raw pointer is never dereferenced after retire.
+        let mut missed = unsafe { &raw mut (*links).slots[0] };
+        let live_slot = missed;
+        engine.apply_cache_pressure(warning, || now, &mut missed);
+
+        assert_eq!(missed, live_slot);
+        assert_eq!(engine.jit.publication_limit(), 2 * JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 1);
+        assert_eq!(engine.jit.used(), used);
+        assert_eq!(engine.jit.entry_ptr(handle), Ok(code));
+        assert_eq!(engine.block_cache[&ENTRY].links, links);
+        assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
+
+        // Poll the same pressure through run, so no host notification can
+        // interfere with the test.
+        engine.simulated_pressure = [(warning, now)].into();
+        let mut cpu = initial.clone();
+        cpu.set(Register::Rax, 41);
+        let hits = engine.metrics.cache_hits;
+        let outcome = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(outcome.exit_reason, ExitReason::Halt);
+        assert_eq!(outcome.instructions_executed, 2);
+        assert_eq!(outcome.final_state.get(Register::Rax), 42);
+        assert_eq!(engine.metrics.cache_hits, hits + 1);
+
+        // The prior suffix is gone. Escalation takes the full retirement
+        // path and must invalidate all routes into the old epoch.
+        let critical = warning.record(Pressure::Critical);
+        engine.apply_cache_pressure(critical, || now, &mut missed);
+        assert!(missed.is_null());
+        assert_eq!(engine.jit.publication_limit(), JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 2);
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert_eq!(
+            engine.jit.entry_ptr(handle),
+            Err(JitError::InvalidCodeHandle)
+        );
+
+        engine.simulated_pressure = [(critical, now)].into();
+        let mut cpu = initial;
+        cpu.set(Register::Rax, 41);
+        let rebuilt = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(rebuilt.exit_reason, outcome.exit_reason);
+        assert_eq!(rebuilt.instructions_executed, outcome.instructions_executed);
+        assert_eq!(rebuilt.final_state, outcome.final_state);
+        assert_eq!(
+            engine.jit.entry_ptr(handle),
+            Err(JitError::InvalidCodeHandle)
+        );
     }
 
     #[test]
@@ -7973,6 +8084,55 @@ mod tests {
     }
 
     #[test]
+    fn register_packed_float_helpers_keep_verified_loop_links() {
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut cpu = link_cpu();
+        cpu.gpr[Register::Rcx as usize] = 200;
+        cpu.gpr[Register::Rdx as usize] = ENTRY + 32;
+        cpu.xmm[1] = 0x3f80_0000_3f80_0000_3f80_0000_3f80_0000;
+        for (source, register_source) in [(0xc1, true), (0x02, false)] {
+            // ADDPS and MULPS read XMM1 or an aligned constant at [RDX].
+            // SUB ECX,1; JNZ back to ADDPS; HLT.
+            let mut code = vec![
+                0x0f, 0x58, source, 0x0f, 0x59, source, 0x83, 0xe9, 0x01, 0x75, 0xf5, 0xf4,
+            ];
+            code.resize(32, 0);
+            code.extend_from_slice(&cpu.xmm[1].to_le_bytes());
+
+            let expected = interpreted_with_cpu(cpu.clone(), &code, permissions, 10_000);
+            assert_eq!(expected.exit_reason, ExitReason::Halt);
+            assert_eq!(expected.instructions_executed, 801);
+            assert_eq!(expected.final_state.rip, ENTRY + 12);
+            assert_eq!(expected.final_state.gpr[Register::Rcx as usize], 0);
+            assert_eq!(
+                expected.final_state.xmm[0],
+                0x4348_0000_4348_0000_4348_0000_4348_0000
+            );
+            assert_eq!(expected.final_state.mxcsr, cpu.mxcsr);
+            assert_eq!(
+                expected.final_state.flags,
+                RFlags {
+                    zf: true,
+                    pf: true,
+                    ..RFlags::default()
+                }
+            );
+            for linking in [false, true] {
+                let (actual, engine) =
+                    translated_with_cpu(cpu.clone(), &code, permissions, 10_000, linking);
+                assert_eq!(actual, expected);
+                assert_eq!(engine.metrics.interpreter_fallbacks, 400);
+                let links = engine.link_metrics.links_followed;
+                if linking && register_source {
+                    assert!(links >= 190, "{links}");
+                } else {
+                    assert_eq!(links, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pushfq_and_popfq_run_on_the_dbt_shared_semantics() {
         let mut cpu = link_cpu();
         cpu.flags = RFlags {
@@ -8372,25 +8532,36 @@ mod tests {
         // C: mov [rdi], cl; sub rcx, 1; jnz B; hlt
         // Each pass rewrites B's immediate with the counter, then branches
         // back to B, which the dispatcher verified in the current epoch.
-        let b = ENTRY + 12;
-        let mut code = vec![0xB9, 4, 0, 0, 0, 0xBF];
-        code.extend_from_slice(&((b + 3) as u32).to_le_bytes());
-        code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC0, 0x01, 0xEB, 0x00]);
-        code.extend_from_slice(&[0x88, 0x0F, 0x48, 0x83, 0xE9, 0x01, 0x75]);
-        let next = ENTRY + code.len() as u64 + 1;
-        code.push(rel8(next, b));
-        code.push(0xF4);
+        for register_helper in [false, true] {
+            let b = ENTRY + 12;
+            let mut code = vec![0xB9, 4, 0, 0, 0, 0xBF];
+            code.extend_from_slice(&((b + 3) as u32).to_le_bytes());
+            code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC0, 0x01, 0xEB, 0x00]);
+            code.extend_from_slice(&[0x88, 0x0F]);
+            if register_helper {
+                // ADDPS XMM0,XMM0 follows the code-writing store in C.
+                code.extend_from_slice(&[0x0F, 0x58, 0xC0]);
+            }
+            code.extend_from_slice(&[0x48, 0x83, 0xE9, 0x01, 0x75]);
+            let next = ENTRY + code.len() as u64 + 1;
+            code.push(rel8(next, b));
+            code.push(0xF4);
 
-        let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
-        let engine = agree_three_ways(&code, rwx, 1_000);
-        let expected = interpreted(&code, rwx, 1_000);
-        // 1 + 4 + 3 + 2: every pass used the immediate the previous one wrote.
-        assert_eq!(expected.final_state.get(Register::Rax), 10);
-        assert!(
-            engine.link_metrics.targets_retired >= 2,
-            "{:?}",
-            engine.link_metrics
-        );
+            let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
+            let engine = agree_three_ways(&code, rwx, 1_000);
+            let expected = interpreted(&code, rwx, 1_000);
+            // 1 + 4 + 3 + 2: every pass used the immediate the previous one wrote.
+            assert_eq!(expected.final_state.get(Register::Rax), 10);
+            assert_eq!(
+                engine.metrics.interpreter_fallbacks,
+                if register_helper { 4 } else { 0 }
+            );
+            assert!(
+                engine.link_metrics.targets_retired >= 2,
+                "{:?}",
+                engine.link_metrics
+            );
+        }
     }
 
     #[test]

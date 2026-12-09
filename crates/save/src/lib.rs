@@ -1427,26 +1427,28 @@ impl SaveUpdate {
 
     pub fn submit(self) -> Result<()> {
         self.container.check_active()?;
-        let provider = &self.container.provider;
+        let provider = Arc::clone(&self.container.provider);
         let _guard = provider.commit_guard()?;
-        let name = &self.container.name;
-        let existing = load_snapshot(&provider.root, name)?;
+        let name = self.container.name.clone();
+        let existing = load_snapshot(&provider.root, &name)?;
         let has_existing = existing.is_some();
         let mut snapshot = existing.map(|(snapshot, _)| snapshot).unwrap_or_default();
         if let Some(display_name) = &self.display_name {
             snapshot.display_name = display_name.clone();
         } else if !has_existing {
-            snapshot.display_name = self.container.name.clone();
+            snapshot.display_name = name.clone();
         }
         snapshot.generation = snapshot.generation.saturating_add(1);
         let old_container_bytes = snapshot.data_bytes();
-        for (name, action) in &self.actions {
+        // Move staged bytes into the snapshot instead of cloning every blob a
+        // second time; serialization copies each payload exactly once.
+        for (name, action) in self.actions {
             match action {
                 BlobAction::Write(data) => {
-                    snapshot.blobs.insert(name.clone(), data.clone());
+                    snapshot.blobs.insert(name, data);
                 }
                 BlobAction::Delete => {
-                    if snapshot.blobs.remove(name).is_none() {
+                    if snapshot.blobs.remove(&name).is_none() {
                         return Err(SaveError::BlobNotFound);
                     }
                 }
@@ -1469,7 +1471,7 @@ impl SaveUpdate {
             return Err(SaveError::QuotaExceeded);
         }
         let sequence = provider.temporary_sequence.fetch_add(1, Ordering::SeqCst);
-        write_snapshot_atomic(&provider.root, name, snapshot, has_existing, sequence)
+        write_snapshot_atomic(&provider.root, &name, snapshot, has_existing, sequence)
     }
 
     pub fn close(self) {}

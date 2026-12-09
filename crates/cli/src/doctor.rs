@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//! `xenora doctor`: bounded, privacy-safe environment diagnostics.
+//!
+//! The default text output preserves the historical one-line summaries
+//! ("Build architecture:", "PE headers: skipped (unconfigured)", ...).
+//! `--json` and `--markdown` render the same report model for issue
+//! reports. Reports never include host paths supplied on the command line,
+//! usernames, hostnames, hardware serials, or environment dumps; every
+//! emitted string is either a static literal or validated numeric/label
+//! data. Exit codes: 0 = no FAIL check, 1 = at least one FAIL, 2 = usage.
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,7 +19,111 @@ mod devices;
 #[path = "microsoft_game_config.rs"]
 mod microsoft_game_config;
 
-const USAGE: &str = "usage: xenora doctor [--pe PATH [--microsoft-game-config PATH]] [--content PATH] [--save-dir PATH]";
+const USAGE: &str = "usage: xenora doctor [--json|--markdown] [--verbose] [--self-test] \
+[--output PATH] [--pe PATH [--microsoft-game-config PATH]] [--content PATH] [--save-dir PATH]";
+const SCHEMA_VERSION: u32 = 1;
+const XENORA_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Status {
+    Pass,
+    Warn,
+    Fail,
+    Skip,
+    Unknown,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+            Self::Skip => "SKIP",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Check {
+    section: &'static str,
+    name: &'static str,
+    status: Status,
+    detail: String,
+}
+
+impl Check {
+    fn new(
+        section: &'static str,
+        name: &'static str,
+        status: Status,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            section,
+            name,
+            status,
+            detail: detail.into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Fact {
+    Text(String),
+    Number(u64),
+    Bool(bool),
+}
+
+struct Report {
+    facts: Vec<(&'static str, Fact)>,
+    checks: Vec<Check>,
+}
+
+impl Report {
+    fn fact(&self, key: &str) -> Option<&Fact> {
+        self.facts
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value)
+    }
+
+    fn fact_text(&self, key: &str) -> String {
+        match self.fact(key) {
+            Some(Fact::Text(text)) => text.clone(),
+            Some(Fact::Number(value)) => value.to_string(),
+            Some(Fact::Bool(value)) => value.to_string(),
+            None => "unavailable".to_owned(),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize, usize, usize, usize) {
+        let mut counts = (0, 0, 0, 0, 0);
+        for check in &self.checks {
+            match check.status {
+                Status::Pass => counts.0 += 1,
+                Status::Warn => counts.1 += 1,
+                Status::Fail => counts.2 += 1,
+                Status::Skip => counts.3 += 1,
+                Status::Unknown => counts.4 += 1,
+            }
+        }
+        counts
+    }
+
+    fn exit_code(&self) -> ExitCode {
+        exit_code_for(&self.checks)
+    }
+}
+
+fn exit_code_for(checks: &[Check]) -> ExitCode {
+    if checks.iter().any(|check| check.status == Status::Fail) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
 
 #[derive(Default)]
 struct Inputs {
@@ -17,102 +131,508 @@ struct Inputs {
     microsoft_game_config: Option<PathBuf>,
     content: Option<PathBuf>,
     save_dir: Option<PathBuf>,
+    json: bool,
+    markdown: bool,
+    verbose: bool,
+    self_test: bool,
+    output: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Text,
+    Json,
+    Markdown,
 }
 
 pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
     let mut inputs = Inputs::default();
     while let Some(flag) = args.next() {
-        let path = match flag.to_str() {
-            Some("--pe") => &mut inputs.pe,
-            Some("--microsoft-game-config") => &mut inputs.microsoft_game_config,
-            Some("--content") => &mut inputs.content,
-            Some("--save-dir") => &mut inputs.save_dir,
+        match flag.to_str() {
+            Some("--json") if !inputs.json && !inputs.markdown => inputs.json = true,
+            Some("--markdown") if !inputs.markdown && !inputs.json => inputs.markdown = true,
+            Some("--verbose") if !inputs.verbose => inputs.verbose = true,
+            Some("--self-test") if !inputs.self_test => inputs.self_test = true,
+            Some("--pe")
+            | Some("--microsoft-game-config")
+            | Some("--content")
+            | Some("--save-dir")
+            | Some("--output") => {
+                let slot = match flag.to_str() {
+                    Some("--pe") => &mut inputs.pe,
+                    Some("--microsoft-game-config") => &mut inputs.microsoft_game_config,
+                    Some("--content") => &mut inputs.content,
+                    Some("--save-dir") => &mut inputs.save_dir,
+                    _ => &mut inputs.output,
+                };
+                let Some(value) = args.next() else {
+                    return usage_error();
+                };
+                if slot.is_some() || value.is_empty() || value.as_encoded_bytes().starts_with(b"--")
+                {
+                    return usage_error();
+                }
+                *slot = Some(PathBuf::from(value));
+            }
             _ => return usage_error(),
-        };
-        let Some(value) = args.next() else {
-            return usage_error();
-        };
-        if path.is_some() || value.is_empty() || value.as_encoded_bytes().starts_with(b"--") {
-            return usage_error();
         }
-        *path = Some(PathBuf::from(value));
     }
     if inputs.microsoft_game_config.is_some() && inputs.pe.is_none() {
         return usage_error();
     }
 
-    println!("Build architecture: {}", std::env::consts::ARCH);
-    #[cfg(target_os = "macos")]
-    println!(
-        "macOS release: {}",
-        macos_release().as_deref().unwrap_or("unavailable")
-    );
-    #[cfg(not(target_os = "macos"))]
-    println!("macOS release: unavailable for this build target");
-    let metal = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-        "included in build"
+    let report = gather(&inputs);
+    let mode = if inputs.json {
+        Mode::Json
+    } else if inputs.markdown {
+        Mode::Markdown
     } else {
-        "unavailable for this build target"
+        Mode::Text
     };
-    println!("Native Metal backend: {metal}");
-    let devices = devices::query();
-    if let Some(count) = devices.audio_count {
-        println!("CoreAudio devices: {count}");
-    } else {
-        println!("CoreAudio devices: unavailable");
+    let rendered = render(&report, mode, inputs.verbose);
+    match &inputs.output {
+        Some(path) => match std::fs::write(path, rendered) {
+            Ok(()) => println!("Doctor report written; review it before sharing."),
+            Err(_) => {
+                eprintln!("doctor: could not write the requested report file");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => print!("{rendered}"),
     }
+    report.exit_code()
+}
+
+fn gather(inputs: &Inputs) -> Report {
+    let mut facts: Vec<(&'static str, Fact)> = Vec::new();
+    let mut checks: Vec<Check> = Vec::new();
+
+    facts.push((
+        "build_architecture",
+        Fact::Text(std::env::consts::ARCH.to_owned()),
+    ));
+    facts.push(("target", Fact::Text(target_triple())));
+    facts.push(("xenora_version", Fact::Text(XENORA_VERSION.to_owned())));
+    facts.push((
+        "build_revision",
+        Fact::Text(
+            option_env!("XENORA_BUILD_REVISION")
+                .unwrap_or("unknown")
+                .to_owned(),
+        ),
+    ));
+    facts.push((
+        "build_dirty",
+        Fact::Bool(option_env!("XENORA_BUILD_DIRTY") == Some("true")),
+    ));
+    facts.push(("debug_assertions", Fact::Bool(cfg!(debug_assertions))));
+    facts.push(("schema_version", Fact::Number(u64::from(SCHEMA_VERSION))));
+
+    let macos_release = macos_release();
+    facts.push((
+        "macos_release",
+        Fact::Text(match &macos_release {
+            Some(release) => release.clone(),
+            None if cfg!(target_os = "macos") => "unavailable".to_owned(),
+            None => "unavailable for this build target".to_owned(),
+        }),
+    ));
+    checks.push(Check::new(
+        "host",
+        "macOS release",
+        if macos_release.is_some() {
+            Status::Pass
+        } else {
+            Status::Unknown
+        },
+        macos_release.as_deref().unwrap_or("unavailable"),
+    ));
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(brand) = sysctl_string("machdep.cpu.brand_string") {
+            facts.push(("cpu_brand", Fact::Text(brand)));
+        }
+        if let Some(memsize) = sysctl_u64("hw.memsize") {
+            facts.push(("physical_memory_bytes", Fact::Number(memsize)));
+            checks.push(Check::new(
+                "host",
+                "Physical memory",
+                Status::Pass,
+                format!("{memsize} bytes"),
+            ));
+        } else {
+            checks.push(Check::new(
+                "host",
+                "Physical memory",
+                Status::Unknown,
+                "unavailable",
+            ));
+        }
+        match sysctl_u64("sysctl.proc_translated") {
+            Some(0) => checks.push(Check::new(
+                "host",
+                "Rosetta translation",
+                Status::Pass,
+                "native execution",
+            )),
+            Some(_) => checks.push(Check::new(
+                "host",
+                "Rosetta translation",
+                Status::Warn,
+                "process is running under Rosetta translation",
+            )),
+            None => checks.push(Check::new(
+                "host",
+                "Rosetta translation",
+                Status::Unknown,
+                "unavailable",
+            )),
+        }
+        if let Some(perf) = sysctl_u64("hw.perflevel0.physicalcpu") {
+            facts.push(("performance_cores", Fact::Number(perf)));
+        }
+        if let Some(eff) = sysctl_u64("hw.perflevel1.physicalcpu") {
+            facts.push(("efficiency_cores", Fact::Number(eff)));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        checks.push(Check::new(
+            "host",
+            "Physical memory",
+            Status::Unknown,
+            "unavailable",
+        ));
+        checks.push(Check::new(
+            "host",
+            "Rosetta translation",
+            Status::Skip,
+            "not applicable to this build target",
+        ));
+    }
+
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    facts.push(("logical_cpu_cores", Fact::Number(cores as u64)));
+    checks.push(Check::new(
+        "host",
+        "Logical CPU cores",
+        if cores > 0 {
+            Status::Pass
+        } else {
+            Status::Unknown
+        },
+        if cores > 0 {
+            cores.to_string()
+        } else {
+            "unavailable".to_owned()
+        },
+    ));
+
+    match storage_free_kib() {
+        Some(kib) => {
+            facts.push(("temp_volume_free_kib", Fact::Number(kib)));
+            checks.push(Check::new(
+                "host",
+                "Temporary volume free space",
+                if kib >= 1024 * 1024 {
+                    Status::Pass
+                } else {
+                    Status::Warn
+                },
+                format!("{kib} KiB available"),
+            ));
+        }
+        None => checks.push(Check::new(
+            "host",
+            "Temporary volume free space",
+            Status::Unknown,
+            "unavailable",
+        )),
+    }
+
+    let temp_writable = temp_writable_probe();
+    facts.push(("temp_dir_writable", Fact::Bool(temp_writable)));
+    checks.push(Check::new(
+        "host",
+        "Temporary directory writable",
+        if temp_writable {
+            Status::Pass
+        } else {
+            Status::Fail
+        },
+        if temp_writable {
+            "writable"
+        } else {
+            "write probe failed"
+        },
+    ));
+
+    // Legacy device lines (kept verbatim in text mode).
+    let metal_included = cfg!(all(target_arch = "aarch64", target_os = "macos"));
+    facts.push((
+        "metal_backend",
+        Fact::Text(
+            if metal_included {
+                "included in build"
+            } else {
+                "unavailable for this build target"
+            }
+            .to_owned(),
+        ),
+    ));
+    checks.push(Check::new(
+        "metal",
+        "Native Metal backend",
+        if metal_included {
+            Status::Pass
+        } else {
+            Status::Unknown
+        },
+        if metal_included {
+            "included in build"
+        } else {
+            "unavailable for this build target"
+        },
+    ));
+
+    let devices = devices::query();
+    let audio_detail = devices
+        .audio_count
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "unavailable".to_owned());
+    facts.push(("coreaudio_device_count", Fact::Text(audio_detail.clone())));
+    checks.push(device_check(
+        "audio",
+        "CoreAudio devices",
+        devices.audio_count.map(|c| c.to_string()),
+        "count",
+    ));
     let default_output = match devices.default_output {
         Some(true) => "present",
         Some(false) => "none",
         None => "unavailable",
     };
-    println!("CoreAudio default output: {default_output}");
-    if let Some(count) = devices.controller_count {
-        println!("GameController connected controllers: {count}");
-    } else {
-        println!("GameController connected controllers: unavailable");
+    facts.push((
+        "coreaudio_default_output",
+        Fact::Text(default_output.to_owned()),
+    ));
+    checks.push(Check::new(
+        "audio",
+        "CoreAudio default output",
+        if devices.default_output.is_some() {
+            Status::Pass
+        } else {
+            Status::Unknown
+        },
+        default_output,
+    ));
+    facts.push((
+        "gamecontroller_count",
+        Fact::Text(
+            devices
+                .controller_count
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unavailable".to_owned()),
+        ),
+    ));
+    checks.push(device_check(
+        "input",
+        "GameController connected controllers",
+        devices.controller_count.map(|c| c.to_string()),
+        "count",
+    ));
+    match &devices.metal_default_device {
+        Some(Some(name)) => {
+            facts.push(("metal_default_device", Fact::Text(name.clone())));
+            checks.push(Check::new(
+                "metal",
+                "Metal default device",
+                Status::Pass,
+                name.clone(),
+            ));
+        }
+        Some(None) => {
+            facts.push((
+                "metal_default_device",
+                Fact::Text("none detected".to_owned()),
+            ));
+            checks.push(Check::new(
+                "metal",
+                "Metal default device",
+                Status::Warn,
+                "no Metal device detected",
+            ));
+        }
+        None => {
+            facts.push(("metal_default_device", Fact::Text("unavailable".to_owned())));
+            checks.push(Check::new(
+                "metal",
+                "Metal default device",
+                Status::Unknown,
+                "unavailable for this build target",
+            ));
+        }
+    }
+    if let Some(working) = devices.metal_recommended_working_set_bytes {
+        facts.push(("metal_recommended_working_set_bytes", Fact::Number(working)));
+        checks.push(Check::new(
+            "metal",
+            "Metal recommended working set",
+            Status::Pass,
+            format!("{working} bytes"),
+        ));
+    }
+    if let Some(max_buffer) = devices.metal_max_buffer_length {
+        facts.push(("metal_max_buffer_length", Fact::Number(max_buffer)));
+        checks.push(Check::new(
+            "metal",
+            "Metal max buffer length",
+            Status::Pass,
+            format!("{max_buffer} bytes"),
+        ));
     }
 
-    let pe_ok = check_requested(
+    // Audio backend selection mirrors the loader policy
+    // (crates/loader/src/services/xaudio2_audio.rs): explicit env values are
+    // honored verbatim, unset means automatic CoreAudio preference with
+    // offline-capture fallback. Doctor only reports the configured policy;
+    // it does not open a native stream outside --self-test.
+    let configured_backend = match std::env::var("XENORA_AUDIO_OUTPUT").as_deref() {
+        Ok("coreaudio") => "coreaudio",
+        Ok("offline") => "offline",
+        Ok(_) => "invalid",
+        Err(std::env::VarError::NotPresent) => "unset (automatic)",
+        Err(_) => "invalid",
+    };
+    facts.push((
+        "audio_backend_configured",
+        Fact::Text(configured_backend.to_owned()),
+    ));
+    checks.push(Check::new(
+        "audio",
+        "Configured audio backend",
+        if configured_backend == "invalid" {
+            Status::Fail
+        } else {
+            Status::Pass
+        },
+        if configured_backend == "invalid" {
+            "XENORA_AUDIO_OUTPUT must be offline or coreaudio"
+        } else {
+            configured_backend
+        },
+    ));
+    checks.push(Check::new(
+        "audio",
+        "Audio backend policy",
+        Status::Pass,
+        "Core Audio preferred by default on supported macOS; automatic failures fall back to offline capture with a diagnostic",
+    ));
+
+    // Compiled-in subsystem inventory. Presence in the binary is a fact;
+    // functional verification happens only under --self-test below.
+    for (name, detail) in [
+        ("Save storage (xenora-save)", "compiled in"),
+        ("Import metadata (xenora-import-gen)", "compiled in"),
+        ("Instruction decoder (xenora-decoder)", "compiled in"),
+        ("Guest runtime loader (xenora-loader)", "compiled in"),
+        ("Shader translation (xenora-shader)", "compiled in"),
+    ] {
+        checks.push(Check::new(
+            "subsystems",
+            name,
+            Status::Pass,
+            format!("{detail}; --self-test verifies behavior"),
+        ));
+    }
+
+    // Requested-input checks, preserving the historical labels and details.
+    let pe = requested_check(
+        "requested",
         "PE headers",
         inputs.pe.as_deref(),
         |path| xenora_loader::triage_file(path).is_ok_and(|report| report.is_amd64),
         "valid AMD64 PE32+",
         "expected a readable AMD64 PE32+ file",
     );
-    let content_ok = check_requested(
+    let pe_ok = pe.status != Status::Fail;
+    checks.push(pe);
+    checks.push(requested_check(
+        "requested",
         "Content directory",
         inputs.content.as_deref(),
         readable_directory,
         "readable",
         "expected a readable directory",
-    );
-    let save_ok = check_requested(
+    ));
+    checks.push(requested_check(
+        "requested",
         "Save directory",
         inputs.save_dir.as_deref(),
         readable_directory,
         "readable (write access unchecked)",
         "expected a readable directory",
-    );
-    let manifest_ok = match inputs.microsoft_game_config.as_deref() {
-        Some(_) if !pe_ok => {
-            println!("MicrosoftGame.config: requires readable AMD64 PE32+ input");
-            false
-        }
-        Some(path) => check_manifest(path, inputs.pe.as_deref().expect("manifest requires PE")),
-        None => {
-            println!("MicrosoftGame.config: skipped (unconfigured)");
-            true
-        }
-    };
-    if pe_ok && content_ok && save_ok && manifest_ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    ));
+    match inputs.microsoft_game_config.as_deref() {
+        Some(_) if !pe_ok => checks.push(Check::new(
+            "requested",
+            "MicrosoftGame.config",
+            Status::Fail,
+            "requires readable AMD64 PE32+ input",
+        )),
+        Some(path) => checks.push(check_manifest(
+            path,
+            inputs.pe.as_deref().expect("manifest requires PE"),
+        )),
+        None => checks.push(Check::new(
+            "requested",
+            "MicrosoftGame.config",
+            Status::Skip,
+            "skipped (unconfigured)",
+        )),
+    }
+
+    if inputs.self_test {
+        checks.extend(self_test_checks());
+    }
+    if inputs.verbose {
+        checks.extend(dev_tool_checks());
+    }
+
+    Report { facts, checks }
+}
+
+fn device_check(
+    section: &'static str,
+    name: &'static str,
+    value: Option<String>,
+    _unit: &'static str,
+) -> Check {
+    match value {
+        Some(detail) => Check::new(section, name, Status::Pass, detail),
+        None => Check::new(section, name, Status::Unknown, "unavailable"),
     }
 }
 
-fn check_manifest(path: &Path, pe: &Path) -> bool {
+fn requested_check(
+    section: &'static str,
+    name: &'static str,
+    path: Option<&Path>,
+    check: impl FnOnce(&Path) -> bool,
+    success: &'static str,
+    failure: &'static str,
+) -> Check {
+    match path {
+        None => Check::new(section, name, Status::Skip, "skipped (unconfigured)"),
+        Some(path) if check(path) => Check::new(section, name, Status::Pass, success),
+        Some(_) => Check::new(section, name, Status::Fail, failure),
+    }
+}
+
+fn check_manifest(path: &Path, pe: &Path) -> Check {
     let result = (|| {
         let basename = pe
             .file_name()
@@ -126,18 +646,437 @@ fn check_manifest(path: &Path, pe: &Path) -> bool {
         Ok::<_, &'static str>(target)
     })();
     match result {
-        Ok(target) => {
-            println!(
-                "MicrosoftGame.config: selected executable declaration matched (declared target: {})",
+        Ok(target) => Check::new(
+            "requested",
+            "MicrosoftGame.config",
+            Status::Pass,
+            format!(
+                "selected executable declaration matched (declared target: {})",
                 target.as_deref().unwrap_or("unspecified")
-            );
-            true
-        }
-        Err(reason) => {
-            println!("MicrosoftGame.config: {reason}");
-            false
+            ),
+        ),
+        Err(reason) => Check::new("requested", "MicrosoftGame.config", Status::Fail, reason),
+    }
+}
+
+fn self_test_checks() -> Vec<Check> {
+    let save_ok = self_test_save_roundtrip();
+    let import_ok = self_test_import_csv();
+    let decoder_ok = self_test_decoder();
+    vec![
+        Check::new(
+            "self-test",
+            "Save round-trip",
+            if save_ok { Status::Pass } else { Status::Fail },
+            if save_ok {
+                "committed bytes matched after reopen"
+            } else {
+                "round-trip failed"
+            },
+        ),
+        Check::new(
+            "self-test",
+            "Import CSV parse",
+            if import_ok {
+                Status::Pass
+            } else {
+                Status::Fail
+            },
+            if import_ok {
+                "authored fixture parsed"
+            } else {
+                "parse failed"
+            },
+        ),
+        Check::new(
+            "self-test",
+            "Decoder smoke",
+            if decoder_ok {
+                Status::Pass
+            } else {
+                Status::Fail
+            },
+            if decoder_ok {
+                "end-program word decoded"
+            } else {
+                "decode failed"
+            },
+        ),
+    ]
+}
+
+fn probe_dir(tag: &str) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("xenora-doctor-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok().map(|()| dir)
+}
+
+fn self_test_save_roundtrip() -> bool {
+    let Some(dir) = probe_dir("save") else {
+        return false;
+    };
+    let outcome = (|| {
+        let provider = xenora_save::SaveProvider::open(&dir, 1024 * 1024).ok()?;
+        let container = provider.create_container("doctor-self-test").ok()?;
+        let mut update = container.create_update().ok()?;
+        update.write_blob("probe", b"doctor").ok()?;
+        update.submit().ok()?;
+        drop(container);
+        provider.close();
+        let provider = xenora_save::SaveProvider::open(&dir, 1024 * 1024).ok()?;
+        let container = provider.create_container("doctor-self-test").ok()?;
+        let bytes = container.read_blob("probe").ok()?;
+        container.close();
+        provider.close();
+        Some(bytes == b"doctor")
+    })()
+    .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome
+}
+
+fn self_test_import_csv() -> bool {
+    let Some(dir) = probe_dir("imports") else {
+        return false;
+    };
+    let path = dir.join("imports.csv");
+    let outcome = std::fs::write(
+        &path,
+        "module,symbol_or_ordinal,iat_rva\n\"m.dll\",\"f\",0x10\n",
+    )
+    .is_ok()
+        && xenora_import_gen::parse_csv(path.to_str().unwrap_or_default())
+            .is_ok_and(|records| records.len() == 1 && records[0].module == "m.dll");
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome
+}
+
+fn self_test_decoder() -> bool {
+    // s_end_program (0xbf81_0000) from the public fixture corpus.
+    let bytes = 0xbf81_0000u32.to_le_bytes();
+    xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030, &bytes)
+        .is_ok_and(|instructions| instructions.len() == 1 && instructions[0].byte_len == 4)
+}
+
+fn dev_tool_checks() -> Vec<Check> {
+    let mut checks = Vec::new();
+    for (name, program, args) in [
+        ("rustc", "rustc", ["--version"].as_slice()),
+        ("cargo", "cargo", ["--version"].as_slice()),
+        ("git", "git", ["--version"].as_slice()),
+        ("clang", "clang", ["--version"].as_slice()),
+        ("xcodebuild", "xcodebuild", ["-version"].as_slice()),
+    ] {
+        let version = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| first_safe_line(&output.stdout));
+        checks.push(match version {
+            Some(version) => Check::new("development", name, Status::Pass, version),
+            None => Check::new("development", name, Status::Skip, "not available"),
+        });
+    }
+    checks
+}
+
+/// First line of a tool version banner, only when it is a short printable
+/// label containing no path separators or other report-unsafe characters.
+fn first_safe_line(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let line = text.lines().next()?.trim();
+    safe_label(line).then(|| line.to_owned())
+}
+
+fn safe_label(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        && !text.contains(['/', '\\', ':', '@'])
+}
+
+/// Free space on the temporary volume in KiB, parsed from `df -k` output.
+/// Only the numeric column is used; the path is passed to the subprocess
+/// but never appears in the report.
+fn storage_free_kib() -> Option<u64> {
+    let dir = std::env::temp_dir();
+    let output = std::process::Command::new("/bin/df")
+        .arg("-k")
+        .arg(&dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // df columns: Filesystem 1024-blocks Used Available Capacity Mounted-on
+        if fields.len() >= 4
+            && let Ok(kib) = fields[3].parse::<u64>()
+        {
+            return Some(kib);
         }
     }
+    None
+}
+
+fn temp_writable_probe() -> bool {
+    let path = std::env::temp_dir().join(format!("xenora-doctor-probe-{}", std::process::id()));
+    let written = std::fs::write(&path, b"x").is_ok();
+    if written {
+        let _ = std::fs::remove_file(&path);
+    }
+    written
+}
+
+fn target_triple() -> String {
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+}
+
+fn render(report: &Report, mode: Mode, verbose: bool) -> String {
+    match mode {
+        Mode::Json => render_json(report),
+        Mode::Markdown => render_markdown(report),
+        Mode::Text => render_text(report, verbose),
+    }
+}
+
+fn render_text(report: &Report, verbose: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Build architecture: {}\n",
+        report.fact_text("build_architecture")
+    ));
+    out.push_str(&format!(
+        "macOS release: {}\n",
+        report.fact_text("macos_release")
+    ));
+    out.push_str(&format!(
+        "Native Metal backend: {}\n",
+        report.fact_text("metal_backend")
+    ));
+    out.push_str(&format!(
+        "CoreAudio devices: {}\n",
+        report.fact_text("coreaudio_device_count")
+    ));
+    out.push_str(&format!(
+        "CoreAudio default output: {}\n",
+        report.fact_text("coreaudio_default_output")
+    ));
+    out.push_str(&format!(
+        "GameController connected controllers: {}\n",
+        report.fact_text("gamecontroller_count")
+    ));
+    for check in &report.checks {
+        if check.section == "requested" {
+            out.push_str(&format!("{}: {}\n", check.name, check.detail));
+        }
+    }
+    out.push_str(&format!(
+        "\nXenora {} (report schema {SCHEMA_VERSION}, target {})\n",
+        report.fact_text("xenora_version"),
+        report.fact_text("target")
+    ));
+    let mut current_section = "";
+    for check in &report.checks {
+        if matches!(check.section, "requested" | "metal" | "audio" | "input")
+            && !verbose
+            && !matches!(check.status, Status::Fail | Status::Warn)
+        {
+            // Metal/audio/input checks were already summarized above; the
+            // Metal default device line is added below when detected.
+            // FAIL/WARN checks always surface so their cause is never hidden.
+            continue;
+        }
+        if check.section != current_section {
+            current_section = check.section;
+            out.push_str(&format!("[{}]\n", check.section));
+        }
+        out.push_str(&format!(
+            "  [{}] {}: {}\n",
+            check.status.as_str(),
+            check.name,
+            check.detail
+        ));
+    }
+    if let Some(Fact::Text(name)) = report.fact("metal_default_device")
+        && name != "unavailable"
+        && name != "none detected"
+    {
+        out.push_str(&format!("Metal default device: {name}\n"));
+    }
+    let (pass, warn, fail, skip, unknown) = report.counts();
+    out.push_str(&format!(
+        "\nDoctor summary: {pass} pass, {warn} warn, {fail} fail, {skip} skip, {unknown} unknown\n"
+    ));
+    out.push_str("Exit codes: 0 = no FAIL check, 1 = a FAIL check, 2 = usage error.\n");
+    out.push_str("Review this report before sharing it in a public issue.\n");
+    out
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_json(report: &Report) -> String {
+    let (pass, warn, fail, skip, unknown) = report.counts();
+    let mut out = String::from("{\n");
+    out.push_str(&format!("  \"schema_version\": {SCHEMA_VERSION},\n"));
+    out.push_str(&format!(
+        "  \"xenora_version\": \"{}\",\n",
+        json_escape(&report.fact_text("xenora_version"))
+    ));
+    out.push_str(&format!(
+        "  \"target\": \"{}\",\n",
+        json_escape(&report.fact_text("target"))
+    ));
+    out.push_str(&format!(
+        "  \"debug_assertions\": {},\n",
+        matches!(report.fact("debug_assertions"), Some(Fact::Bool(true)))
+    ));
+    out.push_str("  \"facts\": {");
+    for (index, (key, value)) in report.facts.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let rendered = match value {
+            Fact::Text(text) => format!("\"{}\"", json_escape(text)),
+            Fact::Number(number) => number.to_string(),
+            Fact::Bool(flag) => flag.to_string(),
+        };
+        out.push_str(&format!("\"{}\": {rendered}", json_escape(key)));
+    }
+    out.push_str("},\n  \"checks\": [\n");
+    for (index, check) in report.checks.iter().enumerate() {
+        if index > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str(&format!(
+            "    {{\"section\": \"{}\", \"name\": \"{}\", \"status\": \"{}\", \"detail\": \"{}\"}}",
+            json_escape(check.section),
+            json_escape(check.name),
+            check.status.as_str(),
+            json_escape(&check.detail)
+        ));
+    }
+    out.push_str(&format!(
+        "\n  ],\n  \"summary\": {{\"pass\": {pass}, \"warn\": {warn}, \"fail\": {fail}, \"skip\": {skip}, \"unknown\": {unknown}}}\n}}\n"
+    ));
+    out
+}
+
+fn markdown_escape(text: &str) -> String {
+    text.replace('|', "/").replace('\n', " ")
+}
+
+fn render_markdown(report: &Report) -> String {
+    let (pass, warn, fail, skip, unknown) = report.counts();
+    let mut out = String::from("# Xenora Doctor report\n\n");
+    out.push_str(&format!(
+        "Xenora `{}` · target `{}` · report schema {SCHEMA_VERSION} · \
+         {pass} pass, {warn} warn, {fail} fail, {skip} skip, {unknown} unknown\n\n",
+        markdown_escape(&report.fact_text("xenora_version")),
+        markdown_escape(&report.fact_text("target")),
+    ));
+    out.push_str("> Review this report before sharing. It contains no paths, usernames, or save contents.\n\n");
+    let mut sections: Vec<&str> = Vec::new();
+    for check in &report.checks {
+        if !sections.contains(&check.section) {
+            sections.push(check.section);
+        }
+    }
+    for section in sections {
+        out.push_str(&format!(
+            "## {}\n\n| Check | Status | Detail |\n| --- | --- | --- |\n",
+            section
+        ));
+        for check in report
+            .checks
+            .iter()
+            .filter(|check| check.section == section)
+        {
+            out.push_str(&format!(
+                "| {} | {} | {} |\n",
+                markdown_escape(check.name),
+                check.status.as_str(),
+                markdown_escape(&check.detail)
+            ));
+        }
+        out.push('\n');
+    }
+    out.push('\n');
+    out
+}
+
+fn usage_error() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_release() -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    let release = std::str::from_utf8(&output.stdout).ok()?.trim();
+    // Only print the dotted numeric release, even if the command fails or
+    // returns unexpected output.
+    (output.status.success()
+        && !release.is_empty()
+        && release.len() <= 32
+        && release
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+    .then(|| release.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_release() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_string(key: &str) -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .arg("-n")
+        .arg(key)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    safe_label(text).then(|| text.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u64(key: &str) -> Option<u64> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .arg("-n")
+        .arg(key)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
 }
 
 #[cfg(target_os = "macos")]
@@ -181,46 +1120,84 @@ fn read_manifest(_path: &Path) -> Result<Vec<u8>, &'static str> {
     Err("manifest preflight requires native macOS file admission")
 }
 
-fn usage_error() -> ExitCode {
-    eprintln!("{USAGE}");
-    ExitCode::from(2)
-}
-
-fn check_requested(
-    label: &str,
-    path: Option<&Path>,
-    check: impl FnOnce(&Path) -> bool,
-    success: &str,
-    failure: &str,
-) -> bool {
-    let Some(path) = path else {
-        println!("{label}: skipped (unconfigured)");
-        return true;
-    };
-    let passed = check(path);
-    let status = if passed { success } else { failure };
-    println!("{label}: {status}");
-    passed
-}
-
 fn readable_directory(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok()
 }
 
-#[cfg(target_os = "macos")]
-fn macos_release() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()?;
-    let release = std::str::from_utf8(&output.stdout).ok()?.trim();
-    // Only print the dotted numeric release, even if the command fails or
-    // returns unexpected output.
-    (output.status.success()
-        && !release.is_empty()
-        && release.len() <= 32
-        && release
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
-    .then(|| release.to_owned())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(status: Status) -> Check {
+        Check::new("test", "probe", status, "detail")
+    }
+
+    #[test]
+    fn exit_code_fails_only_on_fail_checks() {
+        assert_eq!(exit_code_for(&[]), ExitCode::SUCCESS);
+        assert_eq!(
+            exit_code_for(&[
+                check(Status::Pass),
+                check(Status::Warn),
+                check(Status::Skip),
+                check(Status::Unknown)
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(exit_code_for(&[check(Status::Fail)]), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn json_escapes_quotes_and_controls() {
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn safe_labels_reject_paths_and_controls() {
+        assert!(safe_label("Apple M5"));
+        assert!(safe_label("rustc 1.100.0 (0ef1bc386 2026-11-09)"));
+        assert!(!safe_label("/usr/local/bin/rustc"));
+        assert!(!safe_label("user@host"));
+        assert!(!safe_label(""));
+        assert!(!safe_label(&"x".repeat(65)));
+    }
+
+    #[test]
+    fn rendered_reports_carry_schema_and_status_counts() {
+        let report = Report {
+            facts: vec![
+                ("build_architecture", Fact::Text("aarch64".to_owned())),
+                ("macos_release", Fact::Text("27.3".to_owned())),
+                ("metal_backend", Fact::Text("included in build".to_owned())),
+                ("coreaudio_device_count", Fact::Text("2".to_owned())),
+                ("coreaudio_default_output", Fact::Text("present".to_owned())),
+                ("gamecontroller_count", Fact::Text("0".to_owned())),
+                ("xenora_version", Fact::Text("0.0.0".to_owned())),
+                ("target", Fact::Text("aarch64-macos".to_owned())),
+                ("debug_assertions", Fact::Bool(true)),
+                ("metal_default_device", Fact::Text("unavailable".to_owned())),
+            ],
+            checks: vec![
+                Check::new(
+                    "requested",
+                    "PE headers",
+                    Status::Skip,
+                    "skipped (unconfigured)",
+                ),
+                Check::new("host", "Logical CPU cores", Status::Pass, "8"),
+            ],
+        };
+        let json = render_json(&report);
+        assert!(json.contains("\"schema_version\": 1"), "{json}");
+        assert!(json.contains("\"status\": \"SKIP\""), "{json}");
+        let markdown = render_markdown(&report);
+        assert!(markdown.contains("# Xenora Doctor report"), "{markdown}");
+        assert!(markdown.contains("| SKIP |"), "{markdown}");
+        let text = render_text(&report, false);
+        assert!(text.contains("Build architecture: aarch64"), "{text}");
+        assert!(
+            text.contains("PE headers: skipped (unconfigured)"),
+            "{text}"
+        );
+    }
 }

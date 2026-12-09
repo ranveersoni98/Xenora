@@ -44,8 +44,9 @@ directory, graphics context or Gaming Runtime state.
 
 Use `RuntimeSession::new_with_system_clock(config)` or
 `PersistentSession::new_with_system_clock(config, inputs)` to give the guest
-and scheduler the host's monotonic clock. For native audio, set
-`XENORA_AUDIO_OUTPUT=coreaudio` before launch. The default constructors still
+and scheduler the host's monotonic clock. Native Core Audio is selected automatically by default on supported
+macOS hosts (set `XENORA_AUDIO_OUTPUT=offline` for deterministic headless
+capture). The default constructors still
 use a deterministic clock, and the replay constructors use their replay
 clock and existing input protocol.
 

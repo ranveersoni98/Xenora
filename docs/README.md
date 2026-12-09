@@ -72,6 +72,7 @@ retired prototype's fixture and coverage record is in
 - [Guest graphics command path](runtime/guest-graphics.md) — The guest-callable graphics ABI, ordered resource destruction, and the path from a guest program to a rendered framebuffer.
 - [Guest frame pipeline](runtime/guest-frame.md) — A synthetic Direct3D 12-shaped ABI with upload, default and readback heaps, constant buffer views and command lists, on the software reference and native Metal.
 - [Console shader containers and the Slot 86 pipeline](runtime/console-pipeline.md) — Bounded DXBC/DXIL ingestion, the authored XDAT/XBCH/FSSM interpretation, pipeline-state validation, the explicit graphics ABI and the native Metal triangle draw with pixel readback.
+- [DXIL mesh, bindless and DXR research](runtime/dxil-mesh-dxr.md) — Bounded Shader Model 6.5 mesh execution, Shader Model 6.6 operations, bindless argument-buffer sampling evidence and a bounded forced-opaque RayQuery/Metal TLAS-BLAS witness. (Integrated from PR #3094; the linked page itself lands with that PR.)
 - [Live guest presentation](runtime/live-guest-presentation.md) — The `XPF1` Rust-to-Swift frame transport, pending-frame pacing, Metal surface and its three-texture upload ring, display latency, input forwarding, statistics and honest limits of showing an authored guest's frames as it renders them.
 - [MetalFX upscaling in the Guest Presentation window](app/metalfx-presentation.md) — Capability detection, the scaling decision and its visible fallbacks, scaler reuse, quality presets, versioned graphics settings, tests and preliminary GPU timings.
 - [MetalFX temporal upscaling](app/metalfx-temporal.md) — The versioned temporal input contract, history resets, the authored scene with real depth and motion vectors, and measured reconstruction results.
@@ -97,6 +98,12 @@ retired prototype's fixture and coverage record is in
 - [Host GameInput-style input model](runtime/gameinput-host.md) — Deterministic synthetic devices, timestamped snapshots, callback dispatch, bounds and explicit ABI/HID limits.
 - [Host audio/video synchronization core](runtime/media-sync.md) — Bounded timestamp queues, exact sample-clock conversion, hold/present/drop decisions, seeks and loops without a guest Media Foundation ABI.
 
+## Repository architecture (SKYFALL V74 audit)
+
+- [Current repository tree](architecture/current-repository-tree.md) — tracked-file structure generated from `git ls-files`.
+- [Oversized file audit](architecture/oversized-file-audit.md) — every file over 1,000 lines with item maps; machine-readable data in `oversized-inventory.json`.
+- [Proposed repository tree](architecture/proposed-repository-tree.md), [module migration map](architecture/module-migration-map.md), [dependency analysis](architecture/dependency-analysis.md), and [refactoring roadmap](architecture/refactoring-roadmap.md) — the read-only restructuring proposal for a future authorized campaign. No files have been moved.
+
 ## Testing, validation, and benchmarks
 
 - [Testing and acceptance index](testing/README.md) — Entry point for test procedures, evidence and review records.
@@ -114,6 +121,8 @@ retired prototype's fixture and coverage record is in
 - [Gate A: a compiled C program](testing/gate-a.md) — The two milestones, what the A1 and A2 tests check and what they do not show.
 - [Application fixture runner](../scripts/compat/README.md) — Run selected original fixture tests and compare their recorded outcomes.
 - [Mutation testing](testing/mutation.md) and [benchmark protocol](testing/benchmarks.md) — Test sensitivity, benchmark inputs, and timing requirements.
+- [SKYFALL V73 handoff](skyfall-v73-handoff.md) — Supporting-crate ownership ledger, Phoenix integration requests, and targeted verification evidence for save, import generation, FFI, decoder validation, and media clocks.
+- [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) — What the supporting-crate campaign examined, which external references were not inspected, and the provenance of each fix.
 
 ## Research and engineering decisions
 

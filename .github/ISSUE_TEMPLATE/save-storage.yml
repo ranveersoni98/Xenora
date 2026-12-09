@@ -1,0 +1,44 @@
+name: Save or storage problem
+description: Save containers are lost, corrupt, rejected, or behave unexpectedly.
+title: "save: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never attach save contents.** Describe structure, sizes and error messages only. Xenora saves are local host-side containers for synthetic/authorized data; no account, cloud sync or entitlement behavior is implemented.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Which operation failed (create, update/commit, read, enumerate, delete, backup/restore, session/quota) and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Exact API calls or CLI commands, container/blob names (invented names are fine), payload sizes, and quota if relevant. Note whether it reproduces every attempt.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+      description: Include the exact error kind/message you received (error text does not contain save contents).
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Xenora Doctor report
+      description: Paste the output of `xenora doctor --markdown --self-test` after reviewing it. The self-test includes a save round-trip check.
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation
+      options:
+        - label: I did not attach any save contents, credentials or private paths.
+          required: true

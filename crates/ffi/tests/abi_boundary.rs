@@ -466,6 +466,54 @@ fn vibration_poll_validates_pointer_and_slot() {
 }
 
 #[test]
+fn audio_reinit_resets_counters_queue_and_playback_controls() {
+    let session = create();
+    assert_eq!(
+        xenora_session_audio_init(session, 48_000, 2, XENORA_AUDIO_FORMAT_PCM_S16LE),
+        XENORA_OK
+    );
+    let pcm = [1u8, 0, 2, 0, 3, 0, 4, 0];
+    assert_eq!(
+        unsafe { xenora_session_audio_submit(session, pcm.as_ptr(), pcm.len() as u64) },
+        XENORA_OK
+    );
+    assert_eq!(xenora_session_audio_set_volume(session, 0.25, 1), XENORA_OK);
+    let (mut queued, mut underruns, mut total) = (0u32, 0u32, 0u64);
+    assert_eq!(
+        unsafe { xenora_session_audio_status(session, &mut queued, &mut underruns, &mut total) },
+        XENORA_OK
+    );
+    assert_eq!((queued, total), (8, 8));
+
+    // Re-initialization starts a fresh stream: counters, queue and the
+    // mute/volume controls all return to their initial values.
+    assert_eq!(
+        xenora_session_audio_init(session, 44_100, 1, XENORA_AUDIO_FORMAT_PCM_S16LE),
+        XENORA_OK
+    );
+    (queued, underruns, total) = (9, 9, 9);
+    assert_eq!(
+        unsafe { xenora_session_audio_status(session, &mut queued, &mut underruns, &mut total) },
+        XENORA_OK
+    );
+    assert_eq!((queued, underruns, total), (0, 0, 0));
+
+    assert_eq!(
+        unsafe { xenora_session_audio_submit(session, pcm.as_ptr(), 4) },
+        XENORA_OK
+    );
+    let mut out = [0u8; 4];
+    let mut supplied = 0u64;
+    assert_eq!(
+        unsafe { xenora_session_audio_render(session, out.as_mut_ptr(), 4, &mut supplied) },
+        XENORA_OK
+    );
+    assert_eq!(supplied, 4);
+    assert_eq!(out, [1, 0, 2, 0], "re-init must clear the previous mute");
+    assert_eq!(xenora_session_destroy(session), XENORA_OK);
+}
+
+#[test]
 fn rapid_create_destroy_churn_keeps_generations_distinct() {
     let mut previous = 0u64;
     for _ in 0..256 {

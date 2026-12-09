@@ -6754,6 +6754,23 @@ fn phoenix_v70_sw256bd_allocation_bounded() {
     odd[24..28].copy_from_slice(&721u32.to_le_bytes());
     let expect_odd=(161u64*91*256).div_ceil(65536)*65536;
     assert_eq!(phoenix_v11_shape(&odd),Some((expect_odd,65536)));
+    // Cross-check against the differential-tested xenora-texture tile model
+    // (SW_256B_S shares the 256-byte tile geometry): the loader sizing must
+    // equal the crate's tiled byte length padded to the 64 KiB model.
+    use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
+    for (w,h,fmt,bpp) in [(1280u64,720u64,42u32,4u32),(1279,719,42,4),(256,256,61,1),
+                          (255,129,56,2),(640,480,10,8),(333,77,1,16),(1,1,42,4),(17,9,48,2)] {
+        let mut x=d;
+        x[16..20].copy_from_slice(&(w as u32).to_le_bytes());
+        x[24..28].copy_from_slice(&(h as u32).to_le_bytes());
+        x[32..36].copy_from_slice(&fmt.to_le_bytes());
+        let layout=TiledSurfaceLayout::new(TiledSurfaceDesc{
+            width:w as usize,height:h as usize,
+            element:ElementLayout::from_bytes(bpp as usize).unwrap(),
+            swizzle:SwizzleMode::Micro256BS,pipe_bank_xor:0}).unwrap();
+        let expect=(layout.tiled_byte_len() as u64).div_ceil(65536)*65536;
+        assert_eq!(phoenix_v11_shape(&x),Some((expect,65536)),"w={w} h={h} fmt={fmt}");
+    }
 }
 
 #[cfg(test)]

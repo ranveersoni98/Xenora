@@ -114,6 +114,8 @@ retired prototype's fixture and coverage record is in
 - [Gate A: a compiled C program](testing/gate-a.md) — The two milestones, what the A1 and A2 tests check and what they do not show.
 - [Application fixture runner](../scripts/compat/README.md) — Run selected original fixture tests and compare their recorded outcomes.
 - [Mutation testing](testing/mutation.md) and [benchmark protocol](testing/benchmarks.md) — Test sensitivity, benchmark inputs, and timing requirements.
+- [SKYFALL V73 handoff](skyfall-v73-handoff.md) — Supporting-crate ownership ledger, Phoenix integration requests, and targeted verification evidence for save, import generation, FFI, decoder validation, and media clocks.
+- [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) — What the supporting-crate campaign examined, which external references were not inspected, and the provenance of each fix.
 
 ## Research and engineering decisions
 

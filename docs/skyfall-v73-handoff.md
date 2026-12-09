@@ -1,0 +1,97 @@
+# SKYFALL V73 handoff for Phoenix V72.5
+
+SKYFALL V73 is the supporting-crate campaign that runs alongside Phoenix
+V72.5. It owns save, import-generation, foreign-function-interface (FFI),
+decoder *validation*, media-clock, and auxiliary-crate audit work. It does
+not edit the shader compiler, Metal backend, texture, loader-service, or CPU
+production paths that Phoenix owns.
+
+## Base revision
+
+- Branch: `feat/skyfall-v73-supporting-crates`, created in an independent
+  worktree from `19d57bdbf` ("Merge pull request #3060"), the verified
+  post-merge integration revision on `fix/wave101-109-recovery`. PR #3060
+  merged the Phoenix V70 head `a6e165072` into that integration branch on
+  2026-12-09; it is **not** an ancestor of `origin/main` (`1fce920e7`) at the
+  time of writing, so SKYFALL bases on the integration branch, not `main`.
+- Local worktree: `Xenora-skyfall` (the Phoenix worktree was left untouched).
+
+## Ownership ledger
+
+| Area | Package / path | SKYFALL action | Phoenix boundary |
+| --- | --- | --- | --- |
+| Save | `xenora-save` (`crates/save`) | Primary owner: submit-path copy elimination, stress/reopen/cross-provider tests | No loader-side save integration edits |
+| Import generation | `xenora-import-gen` (`crates/import-gen`) | Primary owner except `src/typed.rs` (see below): escaping, CSV bounds/errors, atomic write + check mode | Open PR #3045 touches `crates/import-gen/src/typed.rs`; SKYFALL did not edit that file |
+| FFI | `xenora-ffi` (`crates/ffi`) | Primary owner: audio re-init reset fix, C layout witness, boundary tests | No shared ABI redesign; header symbols unchanged |
+| Decoder | `xenora-decoder` / `xenora-isa` | Validation only: new `tests/skyfall_decoder.rs`, no production edits | Phoenix owns decoder/ISA/shader production code |
+| Media | `xenora-media` (`crates/media`) | Library-local tests: rational-oracle clock, tolerance boundary, seek-while-paused | Audio/presentation adapters remain Phoenix's |
+| Auxiliary crates | `xenora-frame`, `xenora-profile`, `xenora-package-vfs`, `xenora-gameinput`, `xenora-xaudio2` | Baseline audit only; all suites pass, no edits justified | Audio-adjacent crates stay with Phoenix |
+
+Shared files were not edited: `Cargo.toml`/`Cargo.lock`, `crates/cli`,
+`crates/loader`, `crates/shader`, `crates/metal`, `crates/texture`,
+`crates/isa` production sources, and `crates/import-gen/src/typed.rs`.
+
+## Status matrix
+
+| Crate | Implemented by SKYFALL | Explicitly deferred / not claimed |
+| --- | --- | --- |
+| Save | Blob bytes move (not clone) into the snapshot on `submit`; 300-update churn, cross-provider merge, Unicode display name, empty/1 MiB payload, duplicate-action tests | No fault-injection seam added: interruption states are already covered by crafted pending/previous files in `tests/save.rs`. Cloud/Xbox Live save remains unsupported, as documented in the crate |
+| Import-gen | Generated Rust escapes untrusted module/symbol text and one-lines notes; `abs` dispatch uses `wrapping_abs` (C `abs(INT_MIN)` is undefined behavior and must not panic the host); `isprint` matches the C-locale printable set; CSV input bounded (64 MiB, 1M records) with line-numbered errors and BOM tolerance; outputs written atomically per file; `stale_files` + `xenora_import_gen::check` check-only mode | `typed.rs` runtime-table generation untouched (PR #3045 overlap). No generic success stubs added; unresolved imports still fail explicitly |
+| FFI | `xenora_session_audio_init` now resets submitted-byte total, volume, and mute together with queue/underruns; independent C witness compares `sizeof`/`offsetof` of all six wire structs between `xenora.h` and the Rust `#[repr(C)]` types | Witness covers the host C ABI only, not any guest convention. No callback-registration API exists in this crate to exercise |
+| Decoder | Property tests: fixture boundaries tile exactly, every truncated prefix errors as `Truncated` with the available count, end offsets report zero available, unsupported opcode and branch-into-literal report exact offsets | No production decoder changes. The 15 ignored LLVM-oracle tests remain ignored and are not counted as passes |
+| Media | Independent rational-oracle tests at 44.1 kHz and 48 kHz, exact lateness-tolerance boundary, chunked-vs-single advance equivalence, seek-while-paused semantics, end-of-stream frame validation | No lifecycle API added (no consumer). Open question below on loop counts after seek |
+
+## Integration requests for Phoenix
+
+1. **`crates/cli` check mode (optional):** `xenora_import_gen::check(csv, out_dir)`
+   now provides the library-level check-only regeneration. Wiring it into
+   `xenora imports` is a CLI-owned follow-up; SKYFALL did not edit the CLI.
+2. **`typed.rs` coordination:** PR #3045 already modifies
+   `crates/import-gen/src/typed.rs`. SKYFALL's import-gen changes avoid that
+   file, so no merge conflict is expected from this branch.
+3. **Media loop semantics (question, no change made):** `seek_units` does not
+   reset `completed_loops`, so after a finite loop is exhausted, seeking and
+   finishing input again ends the stream instead of looping. SKYFALL
+   characterized the unambiguous seek behavior in tests and left this policy
+   decision to the media owner.
+4. **Decoder production fixes:** none requested. All new decoder property
+   tests pass against current production code; no discrepancy reproducer was
+   found, so there is nothing to hand over.
+
+## Verification (targeted, native ARM64, `CARGO_BUILD_JOBS=2`)
+
+- `xenora-save`: 40 passed (2 unit, 30 `save`, 4 `sessions`, 4 `skyfall_save`).
+  The 300-update churn test took about 6.9 s in an unoptimized build on the
+  development machine (300 provider opens plus fsync-heavy commits) and
+  leaves exactly the active and rollback snapshots under the root.
+- `xenora-import-gen`: 60 passed (44 unit, 1 binary, 3 demangle, 6 pipeline,
+  6 `skyfall_import_gen`).
+- `xenora-media`: 21 passed (16 `sync`, 5 `skyfall_media`).
+- `xenora-decoder`: 6 new `skyfall_decoder` tests passed; pre-existing suite
+  unchanged (21 unit, 30 passed + 15 ignored LLVM-oracle, 3 graphics,
+  2 semantic forms).
+- `xenora-ffi`: `abi_boundary` 14 passed (including the new audio re-init
+  test) and `skyfall_abi_witness` 1 passed (compiles and runs an original C
+  program against `xenora.h` with the host `cc`).
+- Auxiliary audit: `xenora-frame`, `xenora-profile`, `xenora-package-vfs`,
+  `xenora-gameinput`, `xenora-xaudio2` — 130 passed, 0 failed; no changes
+  were justified.
+
+Pre-existing tooling state on the base revision (not introduced or fixed by
+SKYFALL, and not hidden): `cargo fmt --all` under Rust 1.100.0 would reformat
+200+ files that SKYFALL does not own, and `cargo clippy -p xenora-decoder`
+reports pre-existing `collapsible_if` errors in Phoenix-owned decoder code
+(which also blocks a clean clippy run of `xenora-ffi`, a dependent). SKYFALL
+verified `cargo clippy -D warnings` clean for `xenora-save`,
+`xenora-import-gen`, and `xenora-media`, and `rustfmt --check` clean for its
+new test files; no unrelated formatting was committed.
+
+No full-workspace test, release build, GPU test, or game execution is claimed
+for this branch. The save submit change removes one full copy of each staged
+blob per commit; no before/after speedup is claimed because no matched
+benchmark was run.
+
+## Research record
+
+See [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) for what
+was actually examined, what was not, and the provenance of each change.

@@ -1811,7 +1811,10 @@ fn cxxviii_create_placed_resource_x(
         Some("dimension")
     } else if read64(&raw, 8) != 0 {
         Some("alignment")
-    } else if width == 0 || width % 65536 != 0 {
+    } else if width == 0 {
+        // PHOENIX_V70_PLACED_BUFFER_SIZE: placed buffer sizes need not be
+        // 64 KiB multiples (guest: 460800-byte UAV buffer, rerun #35); the
+        // heap offset alignment above is what placement requires.
         Some("width")
     } else if read32(&raw, 24) != 1 {
         Some("height")
@@ -1825,7 +1828,9 @@ fn cxxviii_create_placed_resource_x(
         Some("sample")
     } else if read32(&raw, 44) != 1 {
         Some("layout")
-    } else if flags != 0x20004 {
+    } else if flags&!0x20007!=0 || flags&4==0 {
+        // PHOENIX_V70_PLACED_BUFFER_FLAGS: plain UAV (0x4) observed beside
+        // the previously admitted 0x20004 shape.
         Some("flags")
     } else if raw[56..].iter().any(|&b| b != 0) {
         Some("extension-tail")

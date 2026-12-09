@@ -2685,11 +2685,13 @@ fn vop3_f32_legacy(
     bytes: &[u8],
 ) -> Result<(Instruction, u8), DecodeErrorKind> {
     let mnemonic = op.assembly_name();
-    // OP_SEL (first bits 11-14), CLAMP (15), OMOD (second bits 27-28), and the
-    // unused SRC2 modifier bit are outside the bounded form.
-    if first & 0xf800 != 0 || second & 0x1800_0000 != 0 {
-        return Err(unsupported(mnemonic, "expected no OP_SEL, CLAMP or OMOD"));
+    // OP_SEL (first bits 11-14) is outside the bounded form; CLAMP (15)
+    // and OMOD (second bits 27-28) are transported (PHOENIX_V71_OMOD).
+    if first & 0x7800 != 0 {
+        return Err(unsupported(mnemonic, "expected no OP_SEL"));
     }
+    let omod = ((second >> 27) & 3) as u8;
+    let clamp = (first >> 15) & 1 != 0;
     // PHOENIX_V59_LEGACY: unused SRC2 is encoded as zero or inline zero.
     if !matches!((second >> 18) & 0x1ff, 0|128) {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
@@ -2737,6 +2739,8 @@ fn vop3_f32_legacy(
             src1,
             abs,
             neg,
+            omod,
+            clamp,
         },
         len,
     ))

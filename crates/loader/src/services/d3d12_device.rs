@@ -1871,6 +1871,7 @@ fn cxxviii_create_placed_resource_x(
             .filter_map(|x| x.resource.as_ref().map(|r| r.bytes))
             .sum();
     if total.saturating_add(bytes) > CXXVIII_MAX_PLACED_TOTAL {
+        eprintln!("[phoenix-cxxix] placed rejected reason=total-budget total={total} bytes={bytes} base={:#x}", a.rdx);
         return Ok(OUT_OF_MEMORY);
     }
     // A distinct view overlapping an existing borrowed buffer would require
@@ -1901,6 +1902,7 @@ fn cxxviii_create_placed_resource_x(
     };
     let mut g = state.graphics.lock().unwrap();
     let Ok(h) = g.create_committed_resource(dev, desc, ResourceStates::COMMON, Some(a.rdx)) else {
+        eprintln!("[phoenix-cxxix] placed rejected reason=create-committed base={:#x} width={width}", a.rdx);
         return Ok(OUT_OF_MEMORY);
     };
     match allocate(m, &mut o, Kind::Resource, h, Some(a.rcx), &vt) {

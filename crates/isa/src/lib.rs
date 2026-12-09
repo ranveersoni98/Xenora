@@ -648,6 +648,9 @@ pub enum Instruction {
         src1: VectorSource,
         abs: u8,
         neg: u8,
+        // PHOENIX_V71_OMOD: output modifiers (see NativeBinaryF32Vop3).
+        omod: u8,
+        clamp: bool,
     },
     /// VOP3 binary16 arithmetic with the default modifier fields
     /// (`V_ADD_F16`, `V_SUB_F16`, `V_SUBREV_F16`, `V_MUL_F16` in their `_e64`

@@ -980,11 +980,17 @@ fn emit_instruction(
         VectorIntegerMixedVop3 { .. } => {
             return Err("mixed integer ternary source form is not lowered in this ABI".into());
         }
-        VectorFloatAluVop3 { op, dst, src0, src1, abs, neg } => {
+        VectorFloatAluVop3 { op, dst, src0, src1, abs, neg, omod, clamp } => {
             let a = apply_float_modifiers(&read_source(src0)?, abs & 1, neg & 1);
             let b = apply_float_modifiers(&read_source(src1)?, abs & 2, neg & 2);
             writeln!(out, "if(active) {{ uint a={a}; uint b={b};").unwrap();
-            let value = vector_alu_expression(op.base(), "a", "b")?;
+            let mut value = vector_alu_expression(op.base(), "a", "b")?;
+            if omod != 0 {
+                value = format!("({value} * {}f)", [0.0f32, 2.0, 4.0, 0.5][omod as usize]);
+            }
+            if clamp {
+                value = format!("(isnan({value}) ? 0.0f : clamp({value}, 0.0f, 1.0f))");
+            }
             writeln!(out, "v[{dst}]={value}; vvalid[{dst}]=true; }}").unwrap();
         }
         VectorF16AluVop3 { op, dst, src0, src1 } => {

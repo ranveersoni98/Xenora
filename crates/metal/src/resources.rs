@@ -1202,12 +1202,17 @@ impl NativeCompute {
     pub fn phoenix_v370_place_typed(&self,width:usize,height:usize,samples:usize,depth:bool,bytes:usize,alias:Option<&PhoenixV16Msaa>,format:u32,mip_levels:usize)->Result<PhoenixV16Msaa,MetalError>{
         // PHOENIX_V70_PLACED_FMT10: single-sample R16G16B16A16_FLOAT (DXGI 10)
         // placed color textures, observed from the guest warmup.
+        // PHOENIX_V70_FMT26_STORAGE: DXGI 26 is R11G11B10_FLOAT (verified
+        // against Microsoft dxgiformat.h; 67 is R9G9B9E5_SHAREDEXP). Metal
+        // has no R11G11B10 equivalent, so fmt26 placements keep their raw
+        // 4-byte texels in R32Uint storage; float unpack on sampling is a
+        // separate classified gap. Format identity stays 26 in the loader.
         if !matches!((depth,samples,format),(true,_,20)|(false,1,10|26|42|65|87)|(false,2|4|8,28)){return Err(MetalError::new("V37.0 placement","format/sample mismatch"));}
 
         if width==0||height==0||!matches!(samples,1|2|4|8)||mip_levels==0||mip_levels>16||(samples>1&&mip_levels!=1)||bytes==0||bytes>128*1024*1024||width.checked_mul(height).and_then(|p|p.checked_mul(samples)).and_then(|p|p.checked_mul(if depth{8}else if format==65{1}else if format==10{8}else{4})).is_none_or(|p|p>bytes){return Err(MetalError::new("MSAA placement","invalid shape or budget"));}
         let device=self.device();if !device.supportsTextureSampleCount(samples){return Err(MetalError::new("MSAA placement","unsupported sample count"));}
         let desc=MTLTextureDescriptor::new();desc.setTextureType(if samples==1{objc2_metal::MTLTextureType::Type2D}else{objc2_metal::MTLTextureType::Type2DMultisample});
-        desc.setPixelFormat(if depth{MTLPixelFormat::Depth32Float_Stencil8}else if format==65{MTLPixelFormat::R8Unorm}else if format==87{MTLPixelFormat::BGRA8Unorm}else if format==10{MTLPixelFormat::RGBA16Float}else if format==42{MTLPixelFormat::R32Uint}else if format==26{MTLPixelFormat::RGB9E5Float}else{MTLPixelFormat::RGBA8Unorm});
+        desc.setPixelFormat(if depth{MTLPixelFormat::Depth32Float_Stencil8}else if format==65{MTLPixelFormat::R8Unorm}else if format==87{MTLPixelFormat::BGRA8Unorm}else if format==10{MTLPixelFormat::RGBA16Float}else if format==42{MTLPixelFormat::R32Uint}else if format==26{MTLPixelFormat::R32Uint}else{MTLPixelFormat::RGBA8Unorm});
         // SAFETY: positive, bounded dimensions and supported sample count.
         unsafe{desc.setWidth(width);desc.setHeight(height);desc.setSampleCount(samples);desc.setMipmapLevelCount(mip_levels);}
         desc.setStorageMode(MTLStorageMode::Private);desc.setResourceOptions(MTLResourceOptions::StorageModePrivate);desc.setUsage(MTLTextureUsage::RenderTarget|MTLTextureUsage::ShaderRead);

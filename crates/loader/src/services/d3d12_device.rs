@@ -4389,7 +4389,9 @@ fn rtv_method(
                             // PHOENIX_V70_SRV_FMT42: R32_UINT (42) admitted for
                             // the guest's observed SW_256B_D placed texture;
                             // rerun #22 stopped at CreateSrv on this whitelist.
-                            if format != 28 && format != 71 && format != 10 && format != 42 {
+                            // PHOENIX_V70_SRV_FMT26: R11G11B10_FLOAT (26) likewise for
+                            // the guest's mipmapped SW_256B_D texture (rerun #26).
+                            if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 {
                                 return Err("unsupported Texture2D SRV format");
                             }
                         } else if buffer {
@@ -4424,8 +4426,8 @@ fn rtv_method(
                         {
                             return Err("invalid SRV minimum LOD clamp");
                         }
-                        // PHOENIX_V70_SRV_FMT42: see null-SRV whitelist above.
-                        if format != 28 && format != 71 && format != 10 && format != 42 {
+                        // PHOENIX_V70_SRV_FMT42/26: see null-SRV whitelist above.
+                        if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }
@@ -6738,7 +6740,7 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
     // Format classes are explicit; never guess an unknown format's byte size.
     let (bw,bh,bpb):(u64,u64,u64)=match fmt {
         1..=4=>(1,1,16),5..=8=>(1,1,12),9..=22=>(1,1,8),
-        23..=47|67|87..=93=>(1,1,4),48..=59|85|86|115=>(1,1,2),
+        23..=32|39..=47|67|87..=93=>(1,1,4),33..=38=>(1,1,8),48..=59|85|86|115=>(1,1,2),
         60..=65=>(1,1,1),70..=72|79..=81=>(4,4,8),
         73..=78|82..=84|94..=99=>(4,4,16),_=>return None,
     };
@@ -6779,7 +6781,7 @@ fn phoenix_v70_sw256bd_shape(raw:&[u8;56])->Option<(u64,u64)>{
         || w==0 || w>16384 || h==0 || h>16384 {return None;}
     if align!=0 && align!=65536 {return None;}
     let bpb:u64=match fmt {
-        1..=4=>16,5..=8=>12,9..=22=>8,23..=47|67|87..=93=>4,
+        1..=4=>16,5..=8=>12,9..=22=>8,23..=32|39..=47|67|87..=93=>4,33..=38=>8,
         48..=59|85|86|115=>2,60..=65=>1,_=>return None,
     };
     if !bpb.is_power_of_two() {return None;}
@@ -6818,6 +6820,30 @@ fn phoenix_v367_a8_allocation(desc:&[u8;72], enabled:bool)->Option<(u64,u64)> {
         return None;
     }
     phoenix_v11_shape(raw)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v70_dxgi_format_mapping_distinct() {
+    use crate::graphics::TextureFormat;
+    assert!(matches!(TextureFormat::from_dxgi(10), Some(TextureFormat::Rgba16Float)));
+    assert!(matches!(TextureFormat::from_dxgi(26), Some(TextureFormat::R11G11B10Float)));
+    assert!(matches!(TextureFormat::from_dxgi(28), Some(TextureFormat::Rgba8Unorm)));
+    assert!(matches!(TextureFormat::from_dxgi(42), Some(TextureFormat::R32Uint)));
+    assert!(matches!(TextureFormat::from_dxgi(61), Some(TextureFormat::R8Unorm)));
+    assert!(matches!(TextureFormat::from_dxgi(71), Some(TextureFormat::Bc1Unorm)));
+    assert!(TextureFormat::from_dxgi(24).is_none(), "R10G10B10A2_UNORM must not alias R16G16B16A16_FLOAT");
+    assert!(TextureFormat::from_dxgi(67).is_none(), "R9G9B9E5_SHAREDEXP must not alias R11G11B10_FLOAT");
+    assert_eq!(TextureFormat::R11G11B10Float.level_size(1280, 720), 1280 * 720 * 4);
+    assert_eq!(TextureFormat::Rgba16Float.level_size(1280, 720), 1280 * 720 * 8);
+    // Allocation table: DXGI 33 (R16G16_TYPELESS) is 8 bytes per texel.
+    let mut d = [0u8; 56];
+    for (o, v) in [(0, 3u32), (16, 32), (24, 32), (32, 33), (36, 1)] {
+        d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[28..30].copy_from_slice(&1u16.to_le_bytes());
+    d[30..32].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(phoenix_v11_shape(&d), Some((65536, 65536)));
 }
 
 #[cfg(test)]

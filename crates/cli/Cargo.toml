@@ -19,6 +19,8 @@ xenora-loader = { path = "../loader" }
 xenora-profile = { path = "../profile" }
 xenora-save = { path = "../save" }
 xenora-import-gen = { path = "../import-gen" }
+xenora-input = { path = "../input" }
+xenora-media = { path = "../media" }
 xenora-texture = { path = "../texture" }
 sha2 = "0.10"
 

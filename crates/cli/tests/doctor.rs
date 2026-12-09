@@ -368,3 +368,54 @@ fn doctor_refuses_oversized_and_nonregular_manifest_files() {
     }
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn doctor_self_test_is_a_repeatable_supporting_systems_witness() {
+    // IRONHEART V1 (§30/§31): the opt-in self-test exercises the production
+    // CLI path across save, import metadata, decoder, media clock, input
+    // routing, filesystem, configuration, profile and cache roots. Running
+    // it three times back-to-back is a bounded stability check: every run
+    // must produce the same nine passing probes with no leftover probe
+    // directories and no paths in the report.
+    let probes = [
+        "Save round-trip",
+        "Import CSV parse",
+        "Decoder smoke",
+        "Media timestamp conversion",
+        "Input state transition",
+        "Filesystem round-trip",
+        "Configuration validation",
+        "Profile fixture isolation",
+        "Cache roots",
+    ];
+    for run in 0..3 {
+        let summary = report(
+            doctor()
+                .arg("--self-test")
+                .arg("--json")
+                .output()
+                .expect("launch Xenora"),
+            0,
+        );
+        for probe in probes {
+            let needle = format!("\"name\": \"{probe}\", \"status\": \"PASS\"");
+            assert!(
+                summary.contains(&needle),
+                "run {run}: missing {needle}\n{summary}"
+            );
+        }
+        assert!(!summary.contains("xenora-doctor-"), "run {run}: {summary}");
+        assert!(!summary.contains("private-"), "run {run}: {summary}");
+    }
+    let leftovers: Vec<_> = fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("xenora-doctor-"))
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "probe leftovers: {leftovers:?}");
+}

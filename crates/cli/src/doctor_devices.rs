@@ -15,6 +15,18 @@ pub(super) struct DeviceStatus {
     pub(super) metal_recommended_working_set_bytes: Option<u64>,
     /// `-[MTLDevice maxBufferLength]` in bytes, when queried.
     pub(super) metal_max_buffer_length: Option<u64>,
+    /// `-[MTLDevice hasUnifiedMemory]`, only when the device answers the
+    /// selector. Detection is not a shader-execution test.
+    pub(super) metal_has_unified_memory: Option<bool>,
+    /// `-[MTLDevice isLowPower]`, only when the device answers the selector.
+    pub(super) metal_is_low_power: Option<bool>,
+    /// `-[MTLDevice supportsRaytracing]`, only when the device answers the
+    /// selector. Reporting support is not evidence any raytracing pipeline
+    /// executed; that remains Phoenix-owned runtime verification.
+    pub(super) metal_supports_raytracing: Option<bool>,
+    /// Raw `-[MTLDevice argumentBuffersSupport]` enum value (0 = unsupported,
+    /// 1 = tier 1, 2 = tier 2 in the public SDK), only when answered.
+    pub(super) metal_argument_buffers_support: Option<u64>,
 }
 
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
@@ -86,38 +98,75 @@ mod macos {
     }
 
     pub(super) fn query() -> DeviceStatus {
-        let (name, working_set, max_buffer) = metal_device_facts();
+        let facts = metal_device_facts();
         DeviceStatus {
             audio_count: audio_device_count(),
             default_output: default_output_present(),
             controller_count: connected_controller_count(),
-            metal_default_device: Some(name),
-            metal_recommended_working_set_bytes: working_set,
-            metal_max_buffer_length: max_buffer,
+            metal_default_device: Some(facts.name),
+            metal_recommended_working_set_bytes: facts.working_set,
+            metal_max_buffer_length: facts.max_buffer,
+            metal_has_unified_memory: facts.has_unified_memory,
+            metal_is_low_power: facts.is_low_power,
+            metal_supports_raytracing: facts.supports_raytracing,
+            metal_argument_buffers_support: facts.argument_buffers_support,
         }
     }
 
-    fn metal_device_facts() -> (Option<String>, Option<u64>, Option<u64>) {
+    #[derive(Default)]
+    struct MetalFacts {
+        name: Option<String>,
+        working_set: Option<u64>,
+        max_buffer: Option<u64>,
+        has_unified_memory: Option<bool>,
+        is_low_power: Option<bool>,
+        supports_raytracing: Option<bool>,
+        argument_buffers_support: Option<u64>,
+    }
+
+    /// Query an optional MTLDevice property. The selector is sent only when
+    /// `respondsToSelector:` confirms the device implements it, so a device
+    /// or OS without the property reports `None` instead of raising an
+    /// unrecognized-selector exception.
+    macro_rules! metal_prop {
+        ($device:expr, $name:ident, $ty:ty) => {{
+            let responds: bool = unsafe {
+                msg_send![&*$device, respondsToSelector: objc2::sel!($name)]
+            };
+            if responds {
+                let value: $ty = unsafe { msg_send![&*$device, $name] };
+                Some(value)
+            } else {
+                None
+            }
+        }};
+    }
+
+    fn metal_device_facts() -> MetalFacts {
         autoreleasepool(|_| {
             // SAFETY: MTLCreateSystemDefaultDevice follows the Create rule; the
             // retained device is released by dropping the Retained wrapper.
             let raw = unsafe { MTLCreateSystemDefaultDevice() };
             if raw.is_null() {
-                return (None, None, None);
+                return MetalFacts::default();
             }
             // SAFETY: raw is a +1 retained MTLDevice from the Create rule.
             let Some(device) = (unsafe { Retained::<AnyObject>::from_raw(raw.cast()) }) else {
-                return (None, None, None);
+                return MetalFacts::default();
             };
             let name = metal_device_name(&device);
             // MTLDevice.h properties; both return NSUInteger byte counts.
             let working_set: usize = unsafe { msg_send![&*device, recommendedMaxWorkingSetSize] };
             let max_buffer: usize = unsafe { msg_send![&*device, maxBufferLength] };
-            (
+            MetalFacts {
                 name,
-                (working_set > 0).then_some(working_set as u64),
-                (max_buffer > 0).then_some(max_buffer as u64),
-            )
+                working_set: (working_set > 0).then_some(working_set as u64),
+                max_buffer: (max_buffer > 0).then_some(max_buffer as u64),
+                has_unified_memory: metal_prop!(device, hasUnifiedMemory, bool),
+                is_low_power: metal_prop!(device, isLowPower, bool),
+                supports_raytracing: metal_prop!(device, supportsRaytracing, bool),
+                argument_buffers_support: metal_prop!(device, argumentBuffersSupport, u64),
+            }
         })
     }
 

@@ -101,6 +101,8 @@ link /entry:async_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x
   /out:"$out/xgamesave-async.exe" guest.obj xgameruntime.lib kernel32.lib "$@"
 
 if [ "$check_handles" = 0 ]; then
+    link /entry:reject_async_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+      /out:"$out/xgamesave-reject-async.exe" guest.obj xgameruntime.lib kernel32.lib
     link /entry:profile_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
       /out:"$out/xgamesave-profile.exe" guest.obj xgameruntime.lib kernel32.lib
     link /entry:missing_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \

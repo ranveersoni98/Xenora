@@ -329,6 +329,47 @@ void async_entry(void) {
 }
 
 #if !XENORA_SAVE_HANDLE_WITNESS
+static XAsyncBlock bad_queue = {.queue = 0xdeadbeef};
+static XAsyncBlock bad_callback = {.callback = 1};
+static XAsyncBlock nonexec_callback = {.callback = (u64)player_bytes};
+
+void reject_async_entry(void) {
+    u64 user = open_user();
+    u64 provider = open_provider(user);
+    u64 container = 0, update = 0;
+    XAsyncBlock *const malformed[] = {0, &bad_queue, &bad_callback, &nonexec_callback};
+    const char *const after_rejection[] = {"after-null", "after-queue", "after-address", "after-data"};
+    CHECK(XGameSaveCreateContainer(provider, slot_name, &container) == 0 && container != 0, 120);
+    CHECK(XGameSaveCreateUpdate(container, "Uncommitted changes", &update) == 0 && update != 0, 121);
+    CHECK(XGameSaveSubmitBlobWrite(update, player_name, inventory_bytes, sizeof(inventory_bytes)) == 0, 122);
+    CHECK(XGameSaveSubmitBlobDelete(update, inventory_name) == 0, 123);
+
+    for (u32 i = 0; i < sizeof(malformed) / sizeof(malformed[0]); ++i) {
+        u32 rejected = XGameSaveSubmitUpdateAsync(update, malformed[i]);
+        // Check the handle before checking the HRESULT: rejecting start must
+        // leave its existing staged actions owned by this live update.
+        CHECK(XGameSaveSubmitBlobWrite(update, after_rejection[i], player_bytes, sizeof(player_bytes)) == 0, 124 + i);
+        CHECK(rejected == E_INVALIDARG, 128 + i);
+    }
+    XGameSaveCloseUpdate(update);
+    XGameSaveCloseContainer(container);
+
+    for (u32 i = 0; i < sizeof(malformed) / sizeof(malformed[0]); ++i) {
+        CHECK(XGameSaveDeleteContainerAsync(provider, slot_name, malformed[i]) == E_INVALIDARG, 132 + i);
+        CHECK(XGameSaveInitializeProviderAsync(user, config, 0, malformed[i]) == E_INVALIDARG, 136 + i);
+        if (malformed[i] != 0) {
+            u64 unexpected_provider = 0;
+            CHECK(XGameSaveInitializeProviderResult(malformed[i], &unexpected_provider) == E_INVALIDARG &&
+                  unexpected_provider == 0, 140 + i);
+        }
+    }
+
+    XGameSaveCloseProvider(provider);
+    XUserCloseHandle(user);
+    XGameRuntimeUninitialize();
+    ExitProcess(0);
+}
+
 void profile_entry(void) {
     u64 user = 0, id = 0, local = 0, used = 0, small_used = 0;
     char gamertag[97];

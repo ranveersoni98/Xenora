@@ -6654,6 +6654,9 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
             return Some((bytes,a));
         }
     }
+    if samples==1 && layout==0x102 && dim==3 {
+        return phoenix_v70_sw256bd_shape(raw);
+    }
     if samples==1 && matches!(layout,0x101|0x105|0x109) {
         return super::xg_linear_computer::compute_surface_allocation(raw);
     }
@@ -6682,6 +6685,37 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
     }
     Some((size.checked_add(a-1)? & !(a-1),a))
 }
+// PHOENIX_V70_SW256BD: layout word 0x102 is 0x100 | swizzle mode 2 in the
+// console layout-word rule (public XCL/Leonida models of the console layout
+// library agree: 0x100 | AddrLib mode; mode 2 = SW_256B_D). Sizing uses the
+// same documented 256-byte tile geometry as the in-repo AddrLib-differential
+// tiling model (xenora-texture TiledSurfaceLayout): elements per tile from
+// the byte-per-element size, split ceil/floor across x/y, edge tiles padded.
+// Bounded to the observed guest shape class: 2D, single sample, one mip,
+// uncompressed formats; alignment follows the existing conservative 64 KiB
+// model. Allocation metadata only: no 256B_D detile/element-offset claim.
+fn phoenix_v70_sw256bd_shape(raw:&[u8;56])->Option<(u64,u64)>{
+    let align=read64(raw,8); let w=read64(raw,16);
+    let h=u64::from(read32(raw,24)); let d=u64::from(read16(raw,28));
+    let mips=u32::from(read16(raw,30)); let fmt=read32(raw,32);
+    let samples=u64::from(read32(raw,36)); let quality=read32(raw,40);
+    if read32(raw,0)!=3 || samples!=1 || quality!=0 || mips!=1 || d==0
+        || w==0 || w>16384 || h==0 || h>16384 {return None;}
+    if align!=0 && align!=65536 {return None;}
+    let bpb:u64=match fmt {
+        1..=4=>16,5..=8=>12,9..=22=>8,23..=47|67|87..=93=>4,
+        48..=59|85|86|115=>2,60..=65=>1,_=>return None,
+    };
+    if !bpb.is_power_of_two() {return None;}
+    let elem_bits=8-bpb.trailing_zeros();
+    let x_bits=elem_bits.div_ceil(2);
+    let y_bits=elem_bits/2;
+    let tiles_x=w.div_ceil(1u64<<x_bits);
+    let tiles_y=h.div_ceil(1u64<<y_bits);
+    let size=tiles_x.checked_mul(tiles_y)?.checked_mul(256)?.checked_mul(d)?;
+    Some((size.checked_add(65535)? & !65535,65536))
+}
+
 // PHOENIX-V36.7: only the observed ordinary single-sample A8 RT
 // extension shape. The final word's meaning is not established. This
 // admits allocation metadata, not a resource or a native texture.
@@ -6694,6 +6728,32 @@ fn phoenix_v367_a8_allocation(desc:&[u8;72], enabled:bool)->Option<(u64,u64)> {
         return None;
     }
     phoenix_v11_shape(raw)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v70_sw256bd_allocation_bounded() {
+    let mut d=[0u8;56];
+    for (o,v) in [(0,3u32),(16,1280),(24,720),(32,42),(36,1),(44,0x102)] {
+        d[o..o+4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[28..30].copy_from_slice(&1u16.to_le_bytes());
+    d[30..32].copy_from_slice(&1u16.to_le_bytes());
+    // R32_UINT 1280x720: 8x8-element tiles, 160x90 tiles of 256 B, padded to 64 KiB.
+    let expect = (160u64*90*256).div_ceil(65536)*65536;
+    assert_eq!(phoenix_v11_shape(&d),Some((expect,65536)));
+    for (offset,value) in [(36,2u32),(30,2),(44,0x103),(32,73),(0,2)] {
+        let mut bad=d;
+        if offset==30 { bad[offset..offset+2].copy_from_slice(&u16::to_le_bytes(value as u16)); }
+        else { bad[offset..offset+4].copy_from_slice(&value.to_le_bytes()); }
+        assert_eq!(phoenix_v11_shape(&bad),None,"offset {offset} value {value}");
+    }
+    // Odd extents pad to whole tiles: 1281x721 -> 161x91 tiles.
+    let mut odd=d;
+    odd[16..20].copy_from_slice(&1281u32.to_le_bytes());
+    odd[24..28].copy_from_slice(&721u32.to_le_bytes());
+    let expect_odd=(161u64*91*256).div_ceil(65536)*65536;
+    assert_eq!(phoenix_v11_shape(&odd),Some((expect_odd,65536)));
 }
 
 #[cfg(test)]
@@ -6775,7 +6835,7 @@ fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut Gu
         let Some((size,align))=shape else {
             let mut fail=[0u8;16];fail[..8].copy_from_slice(&u64::MAX.to_le_bytes());
             m.write_bytes(out,&fail).map_err(ExitReason::MemoryFault)?;
-            eprintln!("[PHOENIX-V11-ALLOC2] rejected index={i} dim={} fmt={} samples={} layout={} flags={:#x} size={}x{} tail={:02x?}",read32(raw,0),read32(raw,32),read32(raw,36),read32(raw,44),read32(raw,48),read32(raw,16),read32(raw,24),&desc[56..68]);
+            eprintln!("[PHOENIX-V11-ALLOC2] rejected index={i} dim={} fmt={} samples={} layout={} flags={:#x} size={}x{} mips={} depth={} align={} tail={:02x?}",read32(raw,0),read32(raw,32),read32(raw,36),read32(raw,44),read32(raw,48),read32(raw,16),read32(raw,24),read16(raw,30),read16(raw,28),read64(raw,8),&desc[56..68]);
             return Ok(out);
         };
         if align==0 || !align.is_power_of_two(){return Err(FAULT);}

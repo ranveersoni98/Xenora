@@ -114,8 +114,8 @@ impl Manifest {
             .filter(|e| e.classification.is_generatable())
     }
 
-    /// Write the manifest as CSV for `xenora imports sync` integration.
-    pub fn write_csv(&self, path: &str) -> Result<(), String> {
+    /// Render the manifest as CSV text for `xenora imports sync` integration.
+    pub fn to_csv_string(&self) -> String {
         let mut out = String::from("module,symbol,iat_rva,tier,emission,import_kind\n");
         for e in &self.entries {
             let kind = if e.ordinal.is_some() {
@@ -132,7 +132,13 @@ impl Manifest {
                 e.emission()
             ));
         }
-        std::fs::write(path, out).map_err(|e| format!("write manifest CSV {path}: {e}"))
+        out
+    }
+
+    /// Write the manifest as CSV for `xenora imports sync` integration.
+    pub fn write_csv(&self, path: &str) -> Result<(), String> {
+        std::fs::write(path, self.to_csv_string())
+            .map_err(|e| format!("write manifest CSV {path}: {e}"))
     }
 
     /// Human-readable Markdown summary.

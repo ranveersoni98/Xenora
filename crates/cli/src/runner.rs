@@ -1796,6 +1796,12 @@ fn run_program_inner(
             if u32::from(code) != status {
                 eprintln!("guest exit status {status} ({status:#x}); host exit code {code}");
             }
+            // PHOENIX_V70_DIAGNOSTICS: final per-category rejection totals
+            // at session shutdown (totals advance even when detailed
+            // deduped lines were suppressed during the run).
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                xenora_loader::graphics::phoenix_v70_diag_totals();
+            }
             reporter.guest_exit(status);
             Ok(ExitCode::from(code))
         }

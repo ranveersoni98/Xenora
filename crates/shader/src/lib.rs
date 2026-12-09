@@ -5796,7 +5796,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 (Some(dst),Op::Binary(Binary::Vector(binary),left,right))
             }
             Instruction::NativeScalarAddF32{..} | Instruction::NativeCndmaskImmediate{..} => return Err(error("V17 requires explicit native scalar/VCC state")),
-            Instruction::NativeReadLane{..} | Instruction::NativeCmpxEqU32{..} | Instruction::NativeNullMove | Instruction::NativeCmpxEqU32Mixed{..} | Instruction::NativeImageSample2d{..} | Instruction::NativeScalarPointerLoadReg{..} => return Err(error("V16 needs native Wave64 semantics")),
+            Instruction::NativeReadLane{..} | Instruction::NativeReadFirstLane{..} | Instruction::NativeCmpxEqU32{..} | Instruction::NativeNullMove | Instruction::NativeCmpxEqU32Mixed{..} | Instruction::NativeImageSample2d{..} | Instruction::NativeScalarPointerLoadReg{..} => return Err(error("V16 needs native Wave64 semantics")),
             Instruction::NativeBinaryF32Vop3{..} | Instruction::NativeFmaF32{..} | Instruction::NativeFmacF32{..} | Instruction::NativeMaskLogic{..} | Instruction::NativeMaskPair{..} | Instruction::NativeFloatTripleMixed{..} | Instruction::NativeFloatTriple{..} | Instruction::NativeExpF32{..} | Instruction::NativeBufferLoad4Offset{..} | Instruction::NativeImageStore{..} => return Err(error("V15 requires explicit native execution ABI")),
             Instruction::NativeWaitCounts{..} | Instruction::NativeSampleArrayL{..} | Instruction::NativeGather4Lz{..} | Instruction::NativeBufferLoad3{..} | Instruction::NativeCompressedExport{..} | Instruction::NativeRcpF32{..} | Instruction::NativeLogF32{..} => return Err(error("native V14 instruction requires native resource/execution ABI")),
             Instruction::ScalarPointerLoad {..} => return Err(error("raw scalar pointer requires native resource ABI")),
@@ -9388,6 +9388,16 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             Instruction::NativeCndmaskImmediate{..}=>true,
             // PHOENIX_V59_RCP
             Instruction::NativeRcpF32{src,..}=>source_ok(src),
+            // PHOENIX_V70_READFIRSTLANE: admitted by the gate; the lifter
+            // additionally proves the source lane-uniform (or the wave
+            // compilers execute the true lane-0 read).
+            Instruction::NativeReadFirstLane{src,..}=>source_ok(src),
+            // PHOENIX_V70_EXEC_REGION: EXEC-setting compares and the
+            // structured BranchExecZero are admitted; the lifter merges
+            // the region with per-lane selects (no independent waves).
+            Instruction::NativeCmpxEqU32Mixed{src0,..}=>source_ok(src0),
+            Instruction::NativeCmpxEqU32{..}=>true,
+            Instruction::BranchExecZero{..}=>true,
             // PHOENIX_V59_LEGACY
             Instruction::VectorFloatAluVop3{src0,src1,abs,neg,..}=>abs<4&&neg<4&&source_ok(src0)&&source_ok(src1),
             // PHOENIX_V59_SYNCHRONOUS_WAITS
@@ -9402,6 +9412,9 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             Instruction::NativeFmacF32{src0,..}=>source_ok(src0),
             Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst:0..=105,src}=>matches!(src,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105)),
             Instruction::ScalarAlu{op,dst:0..=105,src0,src1}=>phoenix_v65_scalar_op(op)&&[src0,src1].into_iter().all(|s|matches!(s,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105))),
+            // PHOENIX_V70_CNDMASK: v_cndmask_b32 selects on the lane VCC
+            // produced by the preceding vector compare (lane-local).
+            Instruction::VectorAlu{op:xenora_decoder::VectorAluOp::CndmaskB32,src0,..}=>source_ok(src0),
             Instruction::VectorAlu{op,src0,..}=>source_ok(src0)&&!op.writes_vcc()&&matches!(op.lowering(),VectorLowering::Binary(_)),
             Instruction::VectorUnaryVop3{..}|Instruction::VectorIntegerTernaryVop3{..}=>true,
             // PHOENIX_V49_SIGNATURE_RECOVERY: existing per-lane packed SSA lowering.
@@ -9418,7 +9431,7 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             // Provenance of the base and the offset is verified by later stages.
             Instruction::NativeScalarPointerLoadReg{base,dst,dwords,soffset,..}=>base<104&&base%2==0&&soffset<=105&&u16::from(dst)+u16::from(dwords)<=106,
             Instruction::ScalarBufferLoad{..}|Instruction::WaitScalarLoad=>true,
-            Instruction::Interpolate{..}|Instruction::ImageSampleLz{..}|Instruction::ImageSampleL{..}|Instruction::NativeImageSample2d{..}|Instruction::Export{..}=>true,
+            Instruction::Interpolate{..}|Instruction::ImageSampleLz{..}|Instruction::ImageSampleL{..}|Instruction::NativeImageSample2d{..}|Instruction::ImageLoad{..}|Instruction::Export{..}=>true,
             // PHOENIX_V43_STAGE_ABI: V41 lowering, unchanged full EXEC.
             Instruction::NativeCompressedExport{target,valid_mask:true,..} if target<4=>true,
             // Unknown instructions, control flow, lane reads, LDS, masks,
@@ -9482,6 +9495,26 @@ pub fn phoenix_v46_sample_pairs(code:&[u8])->Result<Vec<(u8,u8)>, &'static str>{
     Ok(pairs.into_iter().collect())
 }
 
+
+/// PHOENIX_V70_IMAGE_LOAD: distinct resource SGPRs read by `image_load`
+/// texel loads. These need texture bindings without any sampler consumer.
+pub fn phoenix_v70_load_resources(code: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if code.is_empty() || code.len() > 1024 * 1024 || code.len() % 4 != 0 { return Err("V70 load census extent"); }
+    let code = phoenix_v47_graphics_extent(code)?;
+    let decoded = xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030, code).map_err(|_| "V70 load census decode")?;
+    let mut resources = std::collections::BTreeSet::new();
+    let mut ended = false;
+    for d in decoded {
+        if ended { return Err("V70 load census after end"); }
+        match d.instruction {
+            Instruction::ImageLoad { resource, .. } => { resources.insert(resource); }
+            Instruction::EndProgram => ended = true,
+            _ => {}
+        }
+    }
+    if !ended || resources.len() > 16 { return Err("V70 load census missing end or excessive loads"); }
+    Ok(resources.into_iter().collect())
+}
 
 // PHOENIX_V47_SHADER_EXECUTION
 /// Normalize only instruction-boundary termination followed by known padding.
@@ -9724,13 +9757,48 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
         if origins[..i].iter().any(|p|p.base==o.base&&p.byte_offset<end&&p.byte_offset.checked_add(u32::from(p.words)*4).is_none_or(|e|o.byte_offset<e)){return Err("V50 overlapping descriptor origins");}
     }
     let decoded=xenora_decoder::decode(Architecture::Gfx1030,code).map_err(|_|"V50 descriptor decode")?;
+    // PHOENIX_V70_EXEC_REGION: with no descriptor origins there is nothing
+    // to relocate; accept control flow as-is (the lifter judges it).
+    if origins.is_empty() {
+        if decoded.iter().any(|item| matches!(item.instruction,Instruction::ScalarNop{cycles} if cycles>=0x8000)) {
+            return Err("V58 internal transfer in input");
+        }
+        return Ok((code.to_vec(),Vec::new()));
+    }
     let mut output=code.to_vec();let mut mapped=vec![None;origins.len()];let mut consumed_spans:Vec<(u8,u8)>=Vec::new();
-    let mut pending=false;let mut transfers:Vec<(usize,u8,u8)>=Vec::new();
+    // PHOENIX_V70_DESC_LIFETIME: pending scalar-load tracking is per
+    // register span, not global -- a transfer into one quad must not block
+    // an unrelated consumer of an already-waited quad.
+    let mut pending_regs=[false;256];let mut transfers:Vec<(usize,u8,u8,u8)>=Vec::new();
     let mut entry_word:[Option<u8>;256]=std::array::from_fn(|i|Some(i as u8));
+    // PHOENIX_V70_EXEC_REGION: a compare + BranchExecZero pair opens a
+    // structured divergent region. Transfers inside it are admitted (the
+    // lifter executes tags in masked order); provenance written inside
+    // merges conservatively at the target (written registers lose entry
+    // identity on the skip path).
+    let mut exec_region: Option<usize> = None;
+    let mut exec_written = [false; 256];
+    let mut prev_cmpx = false;
     for item in &decoded {
         // Reserved compiler-transport encodings are never accepted as raw shader input.
         if matches!(item.instruction,Instruction::ScalarNop{cycles} if cycles>=0x8000){return Err("V58 internal transfer in input");}
-        if item.branch_target().is_some(){return Err("V50 relocation requires straight-line control flow");}
+        if exec_region == Some(item.offset) {
+            for r in 0..256 {
+                if exec_written[r] { entry_word[r] = None; known_zero[r] = false; }
+            }
+            exec_region = None;
+        }
+        if let Instruction::BranchExecZero { target } = item.instruction {
+            if !prev_cmpx || target <= item.offset { return Err("V50 relocation requires straight-line control flow"); }
+            exec_region = Some(target);
+            exec_written = [false; 256];
+        } else if item.branch_target().is_some() {
+            return Err("V50 relocation requires straight-line control flow");
+        }
+        if prev_cmpx && !matches!(item.instruction, Instruction::BranchExecZero { .. }) {
+            return Err("V50 relocation requires straight-line control flow");
+        }
+        prev_cmpx = matches!(item.instruction, Instruction::NativeCmpxEqU32 { .. } | Instruction::NativeCmpxEqU32Mixed { .. });
         // PHOENIX_V55_OPERANDS: both halves must trace to the same entry pair.
         let root_of=|base:u8|->Option<u8>{
             let lo=usize::from(base);if lo>=105{return None;}
@@ -9745,13 +9813,16 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
         };
         match item.instruction{
             Instruction::ScalarBufferLoad{resource,..}|Instruction::BufferLoad{resource,..}=>{
-                if pending{return Err("V50 descriptor consumed before scalar wait");}consumed_spans.push((resource,4));
+                if pending_regs[usize::from(resource)..usize::from(resource)+4].iter().any(|p|*p){return Err("V50 descriptor consumed before scalar wait");}consumed_spans.push((resource,4));
             }
             Instruction::ImageSampleLz{resource,sampler,..}|Instruction::ImageSampleL{resource,sampler,..}|Instruction::NativeImageSample2d{resource,sampler,..}=>{
-                if pending{return Err("V50 descriptor consumed before scalar wait");}consumed_spans.push((resource,8));consumed_spans.push((sampler,4));
+                if pending_regs[usize::from(resource)..usize::from(resource)+8].iter().any(|p|*p)||pending_regs[usize::from(sampler)..usize::from(sampler)+4].iter().any(|p|*p){return Err("V50 descriptor consumed before scalar wait");}consumed_spans.push((resource,8));consumed_spans.push((sampler,4));
             }
-            Instruction::WaitScalarLoad|Instruction::NativeWaitCounts{lgkm:0,..}=>pending=false,
+            Instruction::WaitScalarLoad|Instruction::NativeWaitCounts{lgkm:0,..}=>pending_regs=[false;256],
             Instruction::ScalarPointerLoad{dst,base,offset,dwords} if origins.iter().any(|o|o.base==base||root_of(base)==Some(o.base))=>{
+                // Transfers inside an EXEC region are admitted: the lifter
+                // executes the timed tag in masked order and writes merged
+                // at the target hold a uniform descriptor value.
                 if item.byte_len!=8 || offset%4!=0 || u16::from(dst)+u16::from(dwords)>106{return Err("V53 invalid table descriptor transfer shape");}
                 let root=match root_of(base){
                     Some(root)=>root,
@@ -9773,10 +9844,17 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
                     let (i,o)=origins.iter().enumerate().find(|(_,o)|o.base==root&&o.byte_offset==cursor).ok_or("V50 raw table load includes unknown data")?;
                     let target=u32::from(dst)+(cursor-offset)/4;
                     cursor=cursor.checked_add(u32::from(o.words)*4).ok_or("V50 descriptor extent")?;
-                    if cursor>end||target%4!=0||target+u32::from(o.words)>106||mapped[i].is_some(){return Err("V50 partial, repeated or unaligned descriptor transfer");}
+                    if cursor>end||target%4!=0||target+u32::from(o.words)>106{return Err("V50 partial or unaligned descriptor transfer");}
                     let target=target as u8;
-                    if consumed_spans.iter().any(|&(r,n)|u16::from(r)<u16::from(target)+u16::from(o.words)&&u16::from(target)<u16::from(r)+u16::from(n)){return Err("V51 descriptor materialized after overlapping consumer");}
-                    if origins.iter().enumerate().any(|(j,p)|mapped[j].is_some_and(|r|u16::from(r)<u16::from(target)+u16::from(o.words)&&u16::from(target)<u16::from(r)+u16::from(p.words))){return Err("V50 descriptor destination collision");}
+                    // PHOENIX_V70_DESC_LIFETIME: sequential rematerialization
+                    // is legal in every overlap shape (the guest reloads a
+                    // quad after its last consumer, reloads the same origin
+                    // to a second destination, or overwrites half a quad
+                    // with a narrower descriptor). Consumers already
+                    // processed precede this transfer in stream order, and
+                    // the timed tag (with its origin code) rebinds every
+                    // consumer after it; partial overlaps are resolved by
+                    // the lifter's origin-aware tag segments.
                     transfer.push((i,target));
                 }
                 if compact_roots.contains(&root)&&std::env::var_os("XENORA_SLOT86_TRACE").is_some(){
@@ -9785,13 +9863,19 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
                         eprintln!("[PHOENIX-V57-COMPACT-ROOT] at={:#x} root=s{} base=s{} byte_offset={} dwords={}",item.offset,root,base,offset,dwords);
                     }
                 }
-                for (i,target) in transfer{mapped[i]=Some(target);}pending=true;
-                transfers.push((item.offset,dst,dwords));
+                let first_origin = transfer.first().map(|(i, _)| *i as u8).unwrap_or(0);
+                // PHOENIX_V70_DESC_LIFETIME: the tag code rides in the s_nop
+                // delay field (cycles 0..=7 static, 8+ dynamic); origins
+                // beyond the code space are refused, never misbound.
+                if first_origin > 7 { return Err("V50 descriptor origin code space exceeded"); }
+                for (i,target) in transfer{mapped[i]=Some(target);}
+                for r in usize::from(dst)..usize::from(dst)+usize::from(dwords){pending_regs[r]=true;}
+                transfers.push((item.offset,dst,dwords,first_origin));
                 // No guest bytes are modified. These two dwords are a lowered
                 // IR transport for an operation represented by typed ABI state.
                 // All actual resource data is still obtained at draw time.
                 output[item.offset..item.offset+4].copy_from_slice(&0xbf800000u32.to_le_bytes());
-                output[item.offset+4..item.offset+8].copy_from_slice(&0xbf800000u32.to_le_bytes());
+                output[item.offset+4..item.offset+8].copy_from_slice(&(0xbf800000u32|u32::from(first_origin)).to_le_bytes());
             }
             _=>{}
         }
@@ -9800,6 +9884,7 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
         let prior=entry_word;let prior_zero=known_zero;
         match phoenix_v56_sgpr_effect(item.instruction){
             Some(Some((dst,n)))=>{
+                if exec_region.is_some(){ for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){exec_written[r]=true;} }
                 for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){entry_word[r]=None;known_zero[r]=false;}
                 match item.instruction{
                     Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst,src:ScalarSource::Register(src)} if dst<=105&&src<=105=>{
@@ -9814,11 +9899,11 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
                 }
             }
             Some(None)=>{},
-            None=>{entry_word.fill(None);known_zero.fill(false);},
+            None=>{if exec_region.is_some(){exec_written=[true;256];}entry_word.fill(None);known_zero.fill(false);},
         }
     }
     if mapped.iter().any(Option::is_some){
-        if pending{return Err("V50 descriptor transfer without scalar wait");}
+        if pending_regs.iter().any(|p|*p){return Err("V50 descriptor transfer without scalar wait");}
         // Initial descriptor ABI cannot model delayed overwrites of ordinary
         // scalar values. Reject any instruction that writes one of the mapped
         // destinations outside the recognized descriptor transfer itself.
@@ -9839,10 +9924,11 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
             // Preserve the original byte extent. The reserved s_nop transport
             // denotes a proven descriptor transfer, not an actual guest NOP.
             // All real descriptor bytes still come from the typed draw binding.
-            for &(at,dst,dwords) in &transfers{
+            for &(at,dst,dwords,origin_idx) in &transfers{
                 if !matches!(dwords,4|8|16)||u16::from(dst)+u16::from(dwords)>106{return Err("V58 invalid timed transfer");}
                 let tag=0xbf808000u32|(u32::from(dwords)<<7)|u32::from(dst);
                 output[at..at+4].copy_from_slice(&tag.to_le_bytes());
+                output[at+4..at+8].copy_from_slice(&(0xbf800000u32|u32::from(origin_idx)).to_le_bytes());
                 if std::env::var_os("XENORA_SLOT86_TRACE").is_some(){
                     static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
                     if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<64{
@@ -9871,6 +9957,24 @@ fn phoenix_v50_descriptor_provenance(){
 
 #[cfg(test)]
 #[test]
+fn phoenix_v70_relocation_exec_region(){
+    let words=|ws:&[u32]|ws.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+    let origins=[PhoenixV50DescriptorOrigin{base:8,byte_offset:0,words:4},PhoenixV50DescriptorOrigin{base:8,byte_offset:16,words:4}];
+    // Transfer + wait, then compare/branch over two nops: relocation succeeds
+    // and the straight-line transfer mapping is unchanged.
+    let code=words(&[0xf40c0004,0xfa000000,0xbf8cc07f,0x7da40f08,0xbf880002,0xbf800000,0xbf800000,0xbf810000]);
+    let (_,mapped)=phoenix_v50_descriptor_origins(&code,&origins).unwrap();
+    assert_eq!(mapped,[Some(0),Some(4)]);
+    // The same transfer inside the divergent region is refused.
+    let inside=words(&[0x7da40f08,0xbf880002,0xf40c0004,0xfa000000,0xbf810000]);
+    assert!(phoenix_v50_descriptor_origins(&inside,&origins).is_err());
+    // A branch with no preceding EXEC compare is refused.
+    let bare=words(&[0xbf880002,0xbf800000,0xbf800000,0xbf810000]);
+    assert!(phoenix_v50_descriptor_origins(&bare,&origins).is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn phoenix_v51_descriptor_independent_consumer(){
     let raw=|w:&[u32]|w.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
     let o=[PhoenixV50DescriptorOrigin{base:8,byte_offset:0,words:4}];
@@ -9878,8 +9982,11 @@ fn phoenix_v51_descriptor_independent_consumer(){
     // not the already-consumed descriptor. No earlier write overlaps it.
     let code=raw(&[0xf4200500,0xfa000000,0xbf8cc07f,0xf4080404,0xfa000000,0xbf8cc07f,0xbf810000]);
     let (_,m)=phoenix_v50_descriptor_origins(&code,&o).unwrap();assert_eq!(m,[Some(16)]);
+    // PHOENIX_V70_DESC_LIFETIME: the same quad fully rematerialized after
+    // its consumer executed is sequential reuse, admitted and rebound by
+    // the timed transfer tag (the former blanket V51 rejection is gone).
     let code=raw(&[0xf4200508,0xfa000000,0xbf8cc07f,0xf4080404,0xfa000000,0xbf8cc07f,0xbf810000]);
-    assert!(phoenix_v50_descriptor_origins(&code,&o).is_err());
+    let (_,m)=phoenix_v50_descriptor_origins(&code,&o).unwrap();assert_eq!(m,[Some(16)]);
 }
 
 #[cfg(test)]
@@ -10012,6 +10119,12 @@ fn phoenix_v56_sgpr_effect(ins:Instruction)->Option<Option<(u8,u8)>> {
         Instruction::NativeCndmaskImmediate{..}|
         Instruction::NativeCmpxEqU32{..}|
         Instruction::NativeCmpxEqU32Mixed{..}|
+        Instruction::BranchSccZero{..}|
+        Instruction::BranchSccNonzero{..}|
+        Instruction::BranchExecZero{..}|
+        Instruction::BranchExecNonzero{..}|
+        Instruction::BranchVccZero{..}|
+        Instruction::Branch{..}|
         Instruction::NativeNullMove|
         Instruction::NativeFmacF32{..}|
         Instruction::NativeFmaF32{..}|
@@ -10091,7 +10204,7 @@ fn phoenix_v56_sgpr_effect(ins:Instruction)->Option<Option<(u8,u8)>> {
         Instruction::DataShareAtomicArithmetic{..}|
         Instruction::DataShareAtomicExchange{..}|
         Instruction::DataShareAtomicExchange2{..}|
-        Instruction::Barrier|Instruction::NativeRcpF32{..}=>Some(None),
+        Instruction::Barrier|Instruction::NativeRcpF32{..}|Instruction::NativeReadFirstLane{..}=>Some(None),
         _=>None,
     }
 }

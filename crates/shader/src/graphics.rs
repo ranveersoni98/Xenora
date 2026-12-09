@@ -1062,6 +1062,9 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         }
         Instruction::NativeRcpF32 { src, .. }
         | Instruction::NativeReadFirstLane { src, .. } => phoenix_v70_source_reads(src, &mut out),
+        Instruction::NativeCmpVop3Mixed { src0, src1, .. } => {
+            phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out);
+        }
         Instruction::VectorCompare { src0, src1, .. } => {
             phoenix_v70_source_reads(src0, &mut out); out.push(src1);
         }
@@ -1106,13 +1109,14 @@ fn phoenix_v70_vgpr_write_span(instruction: Instruction) -> Option<(u8, u16)> {
         ImageSampleLz { dst, dmask, .. } | ImageSampleL { dst, dmask, .. }
         | ImageLoad { dst, dmask, .. }
         | NativeImageSample2d { dst, dmask, .. } => (dst, dmask.count_ones() as u16),
-        Export { .. } | NativeCompressedExport { .. } | VectorCompare { .. }
+        Export { .. } | NativeCompressedExport { .. } | VectorCompare { .. } | NativeCmpVop3Mixed { .. }
         | ScalarUnary { .. } | ScalarAlu { .. }
         | ScalarPointerLoad { .. } | ScalarBufferLoad { .. }
         | NativeScalarPointerLoadReg { .. }
         | NativeMaskLogic { .. } | NativeMaskPair { .. }
         | ScalarNop { .. } | VectorNop | InstructionPrefetch { .. }
         | WaitLoad | WaitStore | WaitScalarLoad | NativeWaitCounts { .. }
+        | BranchVccZero { .. } | BranchVccNonzero { .. } | BranchExecZero { .. }
         | EndProgram => return None,
         _ => (0, 256),
     })
@@ -1123,6 +1127,9 @@ fn phoenix_v70_vgpr_write_span(instruction: Instruction) -> Option<(u8, u16)> {
 /// merged at the branch target with a per-lane select on the predicate.
 struct ExecFrame {
     predicate: Value,
+    /// PHOENIX_V70_CMP_MIXED: BranchVccNonzero executes its block when the
+    /// predicate is zero, so the merge select operands swap.
+    invert: bool,
     target: usize,
     saved: [Option<Value>; 256],
     written: [bool; 256],
@@ -1259,6 +1266,8 @@ fn lift(
     let mut uniform_vgpr = [false; 256];
     // PHOENIX_V70_EXEC_REGION state (see ExecFrame).
     let mut exec_predicate: Option<Value> = None;
+    // PHOENIX_V70_CMP_MIXED: SGPR pair of the most recent mixed VOP3 compare.
+    let mut last_cmp_sdst: Option<u8> = None;
     let mut exec_frames: Vec<ExecFrame> = Vec::new();
     let mut instructions = decoded.iter();
     let mut exporting = false;
@@ -1277,7 +1286,12 @@ fn lift(
             for r in 0..256 {
                 if frame.written[r] {
                     if let (Some(new_value), Some(old_value)) = (registers[r], frame.saved[r]) {
-                        registers[r] = Some(ir.push(Some(offset), Op::LaneSelect(frame.predicate, old_value, new_value)));
+                        let merged = if frame.invert {
+                            Op::LaneSelect(frame.predicate, new_value, old_value)
+                        } else {
+                            Op::LaneSelect(frame.predicate, old_value, new_value)
+                        };
+                        registers[r] = Some(ir.push(Some(offset), merged));
                     }
                     if let Some(parent) = exec_frames.last_mut() {
                         parent.written[r] = true;
@@ -1384,11 +1398,70 @@ fn lift(
                 if target <= offset {
                     return Err(error("V70 BranchExecZero target must be forward"));
                 }
-                exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256] });
+                exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert: false });
             }
             // AND(original EXEC, WQM(original EXEC)) == original EXEC.
             // Only a proven restore is legal in this per-fragment backend.
             // SCC is not observed by the accepted straight-line subset.
+            // PHOENIX_V70_CMP_MIXED: VOP3 compare with scalar/vector mixed
+            // sources writing a mask pair. The lifter records the per-lane
+            // predicate (lane_vcc); a following MaskLogic AND into VCC and
+            // BranchVccZero consume it at full EXEC.
+            Instruction::NativeCmpVop3Mixed{op,sdst,src0,src1,abs,neg}=>{
+                use xenora_decoder::VectorCompareVop3Op;
+                let base_op = match op {
+                    VectorCompareVop3Op::CmpLtF32 => xenora_decoder::VectorCompareOp::CmpLtF32,
+                    VectorCompareVop3Op::CmpGtF32 => xenora_decoder::VectorCompareOp::CmpGtF32,
+                    VectorCompareVop3Op::CmpLgF32 => xenora_decoder::VectorCompareOp::CmpLgF32,
+                    _ => return Err(error("V70 mixed VOP3 compare op is outside the f32 predicate subset")),
+                };
+                let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {
+                    Ok(match src {
+                        VectorSource::Register(r) => registers[usize::from(r)]
+                            .ok_or_else(|| error("source VGPR is uninitialized or reserved"))?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r <= 105 => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] { return Err(error("V70 mixed compare reads pending scalar")); }
+                            if let Some(v) = scalar_computed[r] { v }
+                            else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
+                            else if let Some((slot, word)) = scalar_values[r] {
+                                if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
+                                else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                            } else { return Err(error("V70 mixed compare reads unbound scalar")); }
+                        }
+                        _ => return Err(error("V70 mixed compare unsupported source")),
+                    })
+                };
+                let a0 = resolve(src0, &mut ir)?;
+                let a = ir.push(Some(offset), Op::F32SourceModifier(a0, abs & 1 != 0, neg & 1 != 0));
+                let b0 = resolve(src1, &mut ir)?;
+                let b = ir.push(Some(offset), Op::F32SourceModifier(b0, abs & 2 != 0, neg & 2 != 0));
+                lane_vcc = Some(ir.push(Some(offset), Op::F32Predicate(base_op, a, b)));
+                last_cmp_sdst = Some(sdst);
+            }
+            // PHOENIX_V70_CMP_MIXED: vcc = exec & cmp_mask at full EXEC is
+            // the compare predicate itself (the guest's masklogic into VCC).
+            Instruction::NativeMaskLogic{dst:106,src0,src1,op:0} if !exporting=>{
+                if synthetic||stage!=Stage::Pixel||!exec_frames.is_empty()||exec_expanded||exec_predicate.is_some() {
+                    return Err(error("V70 masklogic-to-VCC outside full-EXEC pixel context"));
+                }
+                let other = if src0==126 {src1} else if src1==126 {src0} else { return Err(error("V70 masklogic-to-VCC lacks EXEC operand")); };
+                if Some(other) != last_cmp_sdst {
+                    return Err(error("V70 masklogic-to-VCC source is not the mixed compare destination"));
+                }
+                if lane_vcc.is_none() {
+                    return Err(error("V70 masklogic-to-VCC without a compare predicate"));
+                }
+            }
+            Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } => {
+                let invert = matches!(instruction, Instruction::BranchVccNonzero { .. });
+                let predicate = lane_vcc.ok_or_else(|| error("V70 branch-on-VCC without a preceding compare"))?;
+                if target <= offset {
+                    return Err(error(if invert { "V70 BranchVccNonzero target must be forward" } else { "V70 BranchVccZero target must be forward" }));
+                }
+                exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
+            }
             Instruction::NativeMaskLogic{dst:126,src0,src1,op:0} if !exporting=>{
                 if synthetic||stage!=Stage::Pixel{return Err(error("V53 mask restoration requires pixel ABI"));}
                 let saved=if src0==126 {src1} else if src1==126 {src0} else {return Err(error("V53 AND does not restore EXEC"));};

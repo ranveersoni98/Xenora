@@ -1090,7 +1090,7 @@ impl Op {
             } => {
                 // `execnz` is the only nonzero-taken test: for it a nonzero mask
                 // selects the taken path instead of the fall-through.
-                let (nonzero, zero) = if test == "execnz" || test == "scc1" {
+                let (nonzero, zero) = if test == "execnz" || test == "scc1" || test == "vccnz" {
                     (name(taken), name(fallthrough))
                 } else {
                     (name(fallthrough), name(taken))
@@ -5796,7 +5796,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 (Some(dst),Op::Binary(Binary::Vector(binary),left,right))
             }
             Instruction::NativeScalarAddF32{..} | Instruction::NativeCndmaskImmediate{..} => return Err(error("V17 requires explicit native scalar/VCC state")),
-            Instruction::NativeReadLane{..} | Instruction::NativeReadFirstLane{..} | Instruction::NativeCmpxEqU32{..} | Instruction::NativeNullMove | Instruction::NativeCmpxEqU32Mixed{..} | Instruction::NativeImageSample2d{..} | Instruction::NativeScalarPointerLoadReg{..} => return Err(error("V16 needs native Wave64 semantics")),
+            Instruction::NativeReadLane{..} | Instruction::NativeReadFirstLane{..} | Instruction::NativeCmpVop3Mixed{..} | Instruction::NativeCmpxEqU32{..} | Instruction::NativeNullMove | Instruction::NativeCmpxEqU32Mixed{..} | Instruction::NativeImageSample2d{..} | Instruction::NativeScalarPointerLoadReg{..} => return Err(error("V16 needs native Wave64 semantics")),
             Instruction::NativeBinaryF32Vop3{..} | Instruction::NativeFmaF32{..} | Instruction::NativeFmacF32{..} | Instruction::NativeMaskLogic{..} | Instruction::NativeMaskPair{..} | Instruction::NativeFloatTripleMixed{..} | Instruction::NativeFloatTriple{..} | Instruction::NativeExpF32{..} | Instruction::NativeBufferLoad4Offset{..} | Instruction::NativeImageStore{..} => return Err(error("V15 requires explicit native execution ABI")),
             Instruction::NativeWaitCounts{..} | Instruction::NativeSampleArrayL{..} | Instruction::NativeGather4Lz{..} | Instruction::NativeBufferLoad3{..} | Instruction::NativeCompressedExport{..} | Instruction::NativeRcpF32{..} | Instruction::NativeLogF32{..} => return Err(error("native V14 instruction requires native resource/execution ABI")),
             Instruction::ScalarPointerLoad {..} => return Err(error("raw scalar pointer requires native resource ABI")),
@@ -6548,10 +6548,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             | Instruction::BranchExecZero { .. }
             | Instruction::BranchExecNonzero { .. }
             | Instruction::BranchVccZero { .. }
+            | Instruction::BranchVccNonzero { .. }
             | Instruction::WaitLoad
             | Instruction::EndProgram => {
                 let scc1=matches!(instruction.instruction,Instruction::BranchSccNonzero{..});
-                let control=if scc1 {SoppControlOp::BranchSccZero}else{instruction.instruction.sopp_control().expect("decoded SOPP control")};
+                let vccnz=matches!(instruction.instruction,Instruction::BranchVccNonzero{..});
+                let control=if scc1 {SoppControlOp::BranchSccZero}else if vccnz {SoppControlOp::BranchVccZero}else{instruction.instruction.sopp_control().expect("decoded SOPP control")};
                 match control {
                     SoppControlOp::WaitLoad => {
                         if let Some(writes) = pending_load.take() {
@@ -6578,7 +6580,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     op => {
                         let target = instruction.branch_target().expect("decoded SOPP branch");
                         let runtime = match (op, lane_vcc, scc) {
-                            (SoppControlOp::BranchVccZero, Some(mask), _) => Some(("vccz", mask)),
+                            (SoppControlOp::BranchVccZero, Some(mask), _) => Some((if vccnz {"vccnz"}else{"vccz"}, mask)),
                             (SoppControlOp::BranchSccZero, _, Scc::Runtime(value)) => {
                                 Some((if scc1 {"scc1"}else{"scc0"}, value))
                             }
@@ -6625,7 +6627,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                                             "conditional branch reads uninitialized VCC_LO",
                                         ));
                                     };
-                                    bits == 0
+                                    if vccnz { bits != 0 } else { bits == 0 }
                                 }
                                 SoppControlOp::BranchExecZero => exec == 0,
                                 SoppControlOp::BranchExecNonzero => exec != 0,
@@ -9396,8 +9398,11 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             // structured BranchExecZero are admitted; the lifter merges
             // the region with per-lane selects (no independent waves).
             Instruction::NativeCmpxEqU32Mixed{src0,..}=>source_ok(src0),
+            Instruction::NativeCmpVop3Mixed{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
             Instruction::NativeCmpxEqU32{..}=>true,
             Instruction::BranchExecZero{..}=>true,
+            Instruction::BranchVccZero{..}=>true,
+            Instruction::BranchVccNonzero{..}=>true,
             // PHOENIX_V59_LEGACY
             Instruction::VectorFloatAluVop3{src0,src1,abs,neg,..}=>abs<4&&neg<4&&source_ok(src0)&&source_ok(src1),
             // PHOENIX_V59_SYNCHRONOUS_WAITS
@@ -9779,6 +9784,12 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
     let mut exec_region: Option<usize> = None;
     let mut exec_written = [false; 256];
     let mut prev_cmpx = false;
+    // PHOENIX_V70_CMP_MIXED: a mixed VOP3 compare, optionally followed by a
+    // masklogic-to-VCC, opens the same structured region shape as the
+    // EXEC compare + BranchExecZero pair (the graphics lifter executes
+    // both); provenance written inside merges conservatively at the target.
+    let mut prev_mixed_cmp = false;
+    let mut prev_vcc_masklogic = false;
     for item in &decoded {
         // Reserved compiler-transport encodings are never accepted as raw shader input.
         if matches!(item.instruction,Instruction::ScalarNop{cycles} if cycles>=0x8000){return Err("V58 internal transfer in input");}
@@ -9788,9 +9799,13 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
             }
             exec_region = None;
         }
+        let is_vcc_masklogic = matches!(item.instruction, Instruction::NativeMaskLogic { dst: 106, .. });
         if let Instruction::BranchExecZero { target } = item.instruction {
             if !prev_cmpx || target <= item.offset { return Err("V50 relocation requires straight-line control flow"); }
             exec_region = Some(target);
+            exec_written = [false; 256];
+        } else if matches!(item.instruction, Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } if (prev_mixed_cmp || prev_vcc_masklogic) && target > item.offset) {
+            exec_region = Some(item.branch_target().expect("decoded VCC branch target"));
             exec_written = [false; 256];
         } else if item.branch_target().is_some() {
             return Err("V50 relocation requires straight-line control flow");
@@ -9798,7 +9813,15 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
         if prev_cmpx && !matches!(item.instruction, Instruction::BranchExecZero { .. }) {
             return Err("V50 relocation requires straight-line control flow");
         }
+        if prev_mixed_cmp && !is_vcc_masklogic && !matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }) {
+            return Err("V50 relocation requires straight-line control flow");
+        }
+        if prev_vcc_masklogic && !matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }) {
+            return Err("V50 relocation requires straight-line control flow");
+        }
         prev_cmpx = matches!(item.instruction, Instruction::NativeCmpxEqU32 { .. } | Instruction::NativeCmpxEqU32Mixed { .. });
+        prev_vcc_masklogic = is_vcc_masklogic && prev_mixed_cmp;
+        prev_mixed_cmp = matches!(item.instruction, Instruction::NativeCmpVop3Mixed { .. });
         // PHOENIX_V55_OPERANDS: both halves must trace to the same entry pair.
         let root_of=|base:u8|->Option<u8>{
             let lo=usize::from(base);if lo>=105{return None;}
@@ -10081,6 +10104,7 @@ fn phoenix_v56_sgpr_effect(ins:Instruction)->Option<Option<(u8,u8)>> {
         Instruction::ScalarAlu{dst,..}|Instruction::ScalarImmediate{dst,..}=>Some(Some((dst,1))),
         Instruction::VectorCarryVop3{sdst,..}|Instruction::VectorCompareVop3{sdst,..}|
         Instruction::VectorCompareVop3Pair{sdst,..}=>Some(Some((sdst,2))),
+        Instruction::NativeCmpVop3Mixed{sdst,..}=>Some(Some((sdst,2))),
         Instruction::ScalarNop{..}|
         Instruction::VectorNop|
         Instruction::InstructionPrefetch{..}|
@@ -10124,6 +10148,7 @@ fn phoenix_v56_sgpr_effect(ins:Instruction)->Option<Option<(u8,u8)>> {
         Instruction::BranchExecZero{..}|
         Instruction::BranchExecNonzero{..}|
         Instruction::BranchVccZero{..}|
+        Instruction::BranchVccNonzero{..}|
         Instruction::Branch{..}|
         Instruction::NativeNullMove|
         Instruction::NativeFmacF32{..}|

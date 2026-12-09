@@ -56,3 +56,5 @@ link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/dstorage-events.exe" guest.obj kernel32.lib xcrdapi.lib
 link /entry:file_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/dstorage-file-events.exe" guest.obj kernel32.lib xcrdapi.lib
+link /entry:query_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/dstorage-query.exe" guest.obj kernel32.lib xcrdapi.lib

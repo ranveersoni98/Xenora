@@ -980,8 +980,15 @@ mod phoenix_storage_batch {
     }
     pub(super) struct Lane {
         refs: u32, identity: [u8;16], capacity: usize, memory_source: bool,
-        auto: bool, closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
+        priority: i8, name: u64, options: u64,
+        closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
     }
+    impl Lane {
+        fn auto_threshold(&self) -> Option<usize> {
+            (self.options == 0).then(|| self.capacity.div_ceil(2))
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct State {
         statuses: BTreeMap<u64, Status>,
@@ -1131,7 +1138,7 @@ mod phoenix_storage_batch {
         eprintln!("[DS-LIMIT] queue guest heap allocation failed");
         return Ok(E_OUTOFMEMORY);
     };
-        f.storage_batch.queues.insert(p,Lane{refs:1,identity,capacity:cap,memory_source:q(&b,0)==1,auto:options==0,closed:false,commands:VecDeque::new(),bytes:0,first_failure:0});
+        f.storage_batch.queues.insert(p,Lane{refs:1,identity,capacity:cap,memory_source:q(&b,0)==1,priority,name:q(&b,16),options,closed:false,commands:VecDeque::new(),bytes:0,first_failure:0});
         eprintln!("[DS-BATCH] queue={p:#x} source={} cap={cap} priority={priority} options={options:#x}",q(&b,0));Ok(0)
     }
     fn drop_status(f:&mut Factory,m:&mut GuestMemory,p:u64)->Result<u64,ExitReason>{
@@ -1278,6 +1285,39 @@ mod phoenix_storage_batch {
         }
         Ok(())
     }
+    fn query(
+        f: &Factory,
+        lane: &Lane,
+        memory: &mut GuestMemory,
+        output: u64,
+        extended: bool,
+    ) -> Result<u64, ExitReason> {
+        let mut info = [0u8; 40];
+        info[0] = u8::from(lane.memory_source);
+        info[8..10].copy_from_slice(&(lane.capacity as u16).to_le_bytes());
+        info[10] = lane.priority as u8;
+        info[16..24].copy_from_slice(&lane.name.to_le_bytes());
+        let counts = if extended {
+            info[24..32].copy_from_slice(&lane.options.to_le_bytes());
+            32
+        } else {
+            24
+        };
+        let depth = lane.commands.len();
+        let empty = (lane.capacity - 1).saturating_sub(depth) as u16;
+        let until_auto = lane.auto_threshold().unwrap_or(0).saturating_sub(depth) as u16;
+        info[counts..counts + 2].copy_from_slice(&empty.to_le_bytes());
+        info[counts + 2..counts + 4].copy_from_slice(&until_auto.to_le_bytes());
+        let info = &info[..counts + 8];
+        if !range_free(f, output, info.len() as u64) {
+            return Err(LIMIT);
+        }
+        memory.validate_access(output, info.len(), "write")
+            .map_err(ExitReason::MemoryFault)?;
+        memory.write_bytes(output, info).map_err(ExitReason::MemoryFault)?;
+        Ok(0)
+    }
+
     fn auto(
         f: &mut Factory,
         m: &mut GuestMemory,
@@ -1285,7 +1325,7 @@ mod phoenix_storage_batch {
         service: &ServicesState,
     ) -> Result<(), ExitReason> {
         let lane = f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
-        if lane.auto && lane.commands.len() >= lane.capacity.div_ceil(2) {
+        if lane.auto_threshold().is_some_and(|threshold| lane.commands.len() >= threshold) {
             drain(f, m, p, false, service)?;
         }
         Ok(())
@@ -1322,6 +1362,13 @@ mod phoenix_storage_batch {
             let service=Arc::clone(state);
             reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
                 let mut f=shared.lock().expect("storage factory");
+                if matches!(slot, 11 | 13) {
+                    let lane = f.storage_batch.queues.get(&a.rcx).ok_or(LIMIT)?;
+                    if lane.closed {
+                        return Err(LIMIT);
+                    }
+                    return query(&f, lane, m, a.rdx, slot == 13);
+                }
                 let lane=f.storage_batch.queues.get_mut(&a.rcx).ok_or(LIMIT)?;
                 let p=a.rcx;
                 match slot {
@@ -1505,6 +1552,96 @@ mod phoenix_storage_batch_tests {
         );
     }
 
+
+    #[test]
+    fn guest_queue_query_checks_the_whole_output_and_legacy_file_descriptor() {
+        use crate::memory::MemoryPermissions;
+
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(super::super::ServicesState::new(Arc::new(
+            super::super::MockClock::new(0),
+        )));
+        register_impl(&mut registry, true, state);
+        let mut memory = GuestMemory::new();
+        let base = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let invoke = |memory: &mut GuestMemory, module: &str, method: &str, [rcx, rdx, r8, r9]: [u64; 4]| {
+            let handler = &registry.binding(module, method).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: base + 0x300,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+
+        memory.write_bytes(base, &UNKNOWN).unwrap();
+        assert_eq!(
+            invoke(
+                &mut memory,
+                DLL,
+                "DStorageGetFactory",
+                [base, base + 32, 0, 0]
+            ),
+            Ok(0)
+        );
+        let factory = memory.read_u64(base + 32).unwrap();
+        let descriptor = base + 64;
+        memory.write_u16(descriptor + 8, 8).unwrap();
+        memory.write_bytes(descriptor + 10, &[1]).unwrap();
+        // This would disable auto-submit in a DESC1, but legacy creation does not read it.
+        memory.write_u64(descriptor + 24, 1).unwrap();
+        assert_eq!(
+            invoke(
+                &mut memory,
+                PRIVATE,
+                "FactorySlot3",
+                [factory, descriptor, base, base + 40]
+            ),
+            Ok(0)
+        );
+        let queue = memory.read_u64(base + 40).unwrap();
+        let vtable = memory.read_u64(queue).unwrap();
+        assert_eq!(
+            invoke(&mut memory, PRIVATE, "QueueQuery1", [queue, queue, 0, 0]),
+            Err(LIMIT)
+        );
+        assert_eq!(memory.read_u64(queue).unwrap(), vtable);
+
+        let guarded = 0x20000;
+        memory
+            .map_region_with_data(guarded, 16, MemoryPermissions::READ_WRITE, &[0x5a; 16])
+            .unwrap();
+        memory
+            .map_region(guarded + 16, 24, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        assert!(matches!(
+            invoke(&mut memory, PRIVATE, "QueueQuery1", [queue, guarded, 0, 0]),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        let mut prefix = [0; 16];
+        memory.read_bytes(guarded, &mut prefix).unwrap();
+        assert_eq!(prefix, [0x5a; 16]);
+
+        let output = base + 128;
+        assert_eq!(
+            invoke(&mut memory, PRIVATE, "QueueQuery1", [queue, output, 0, 0]),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), 0);
+        assert_eq!(memory.read_u16(output + 8).unwrap(), 8);
+        assert_eq!(memory.read_u64(output + 24).unwrap(), 0);
+        assert_eq!(memory.read_u16(output + 32).unwrap(), 7);
+        assert_eq!(memory.read_u16(output + 34).unwrap(), 4);
+        assert_eq!(
+            invoke(&mut memory, PRIVATE, "QueueRelease", [queue, 0, 0, 0]),
+            Ok(0)
+        );
+    }
 
     #[test]
     fn phoenix_v2_large_queue_metadata() {

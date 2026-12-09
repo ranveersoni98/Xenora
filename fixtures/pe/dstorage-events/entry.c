@@ -200,3 +200,86 @@ void file_entry(void) {
     CHECK(CloseHandle(event), 60);
     ExitProcess(0);
 }
+
+typedef void (*QueueQuery)(Object *, void *);
+
+static void check_query(Object *queue, const QueueDesc *creation, u8 empty, u8 until_auto, u32 code) {
+    for (u32 extended = 0; extended <= 1; ++extended) {
+        QueueQuery query = (void *)queue->vtable[extended ? 13 : 11];
+        _Alignas(8) volatile u8 bytes[56];
+        const u32 counts = extended ? 32 : 24;
+        const u32 size = counts + 8;
+        const u64 name = (u64)creation->name;
+        for (u32 i = 0; i < sizeof(bytes); ++i) bytes[i] = 0xa5;
+        query(queue, (void *)&bytes[8]);
+        for (u32 i = 0; i < sizeof(bytes); ++i) {
+            u8 expected = 0xa5;
+            if (i >= 8 && i < size + 8) {
+                const u32 at = i - 8;
+                expected = 0;
+                if (at == 0) expected = (u8)creation->source;
+                if (at == 8) expected = (u8)creation->capacity;
+                if (at == 10) expected = (u8)creation->priority;
+                if (at >= 16 && at < 24) expected = (u8)(name >> ((at - 16) * 8));
+                if (extended && at == 24) expected = (u8)creation->options;
+                if (at == counts) expected = empty;
+                if (at == counts + 2) expected = until_auto;
+            }
+            CHECK(bytes[i] == expected, code + extended);
+        }
+    }
+}
+
+static const QueueDesc auto_desc = {
+    .source = 1, .capacity = 5, .priority = -1, .name = "auto",
+};
+static const QueueDesc manual_desc = {
+    .source = 1, .capacity = 2, .priority = 2, .name = "manual", .options = 1,
+};
+static const Request tagged = {
+    .options = 1ull << 22, .destination = (u8 *)copy_output, .output_size = sizeof(copy_output),
+    .source = payload, .input_size = sizeof(payload), .tag = 7,
+};
+
+void query_entry(void) {
+    const u8 zero[sizeof(payload)] = {0};
+    Object *factory = 0, *automatic = 0, *manual = 0;
+    CHECK(DStorageGetFactory(iunknown, &factory) == 0 && factory, 61);
+    u32 (*create_queue)(Object *, const QueueDesc *, const u8 *, Object **) =
+        (void *)factory->vtable[10];
+    CHECK(create_queue(factory, &auto_desc, iunknown, &automatic) == 0 && automatic, 62);
+    CHECK(create_queue(factory, &manual_desc, iunknown, &manual) == 0 && manual, 63);
+    void (*enqueue)(Object *, const Request *) = (void *)automatic->vtable[3];
+    void (*submit)(Object *) = (void *)automatic->vtable[6];
+    void (*cancel)(Object *, u64, u64) = (void *)automatic->vtable[7];
+    u32 (*release)(Object *) = (void *)automatic->vtable[2];
+
+    check_query(automatic, &auto_desc, 4, 3, 64);
+    enqueue(automatic, &tagged);
+    enqueue(automatic, &copy);
+    check_query(automatic, &auto_desc, 2, 1, 66);
+    cancel(automatic, ~(u64)0, tagged.tag);
+    check_query(automatic, &auto_desc, 3, 2, 68);
+    enqueue(automatic, &copy);
+    CHECK(matches(copy_output, zero), 70);
+    enqueue(automatic, &copy);
+    CHECK(matches(copy_output, payload), 71);
+    check_query(automatic, &auto_desc, 4, 3, 72);
+    enqueue(automatic, &copy);
+    submit(automatic);
+    check_query(automatic, &auto_desc, 4, 3, 74);
+
+    check_query(manual, &manual_desc, 1, 0, 76);
+    enqueue(manual, &tagged);
+    check_query(manual, &manual_desc, 0, 0, 78);
+    enqueue(manual, &copy);
+    check_query(manual, &manual_desc, 0, 0, 80);
+    cancel(manual, ~(u64)0, tagged.tag);
+    check_query(manual, &manual_desc, 0, 0, 82);
+    submit(manual);
+    check_query(manual, &manual_desc, 1, 0, 84);
+
+    CHECK(release(automatic) == 0 && release(manual) == 0, 86);
+    CHECK(((u32 (*)(Object *))factory->vtable[2])(factory) == 0, 87);
+    ExitProcess(0);
+}

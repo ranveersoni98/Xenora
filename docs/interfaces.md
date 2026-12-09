@@ -3337,7 +3337,21 @@ has no COM or guest registration, no GPU destination and no authentic Xbox
 in
 [DirectStorage-style host streaming](runtime/directstorage.md).
 
-The crate also decodes the public tiled GDeflate container on the CPU. The original scalar implementation validates the container and tile table, independent 64 KiB pages, 32-lane packet scheduling, stored/static/dynamic Huffman blocks and DEFLATE64 length and distance extensions. Input is limited to 128 MiB and output to 64 MiB. Test vectors are independently authored plaintext compressed out-of-tree by the public Microsoft/NVIDIA reference compressor. Focused negative stress covers exhaustive short prefixes, deterministic byte corruption and 10,000 repeated decode cycles. This is not guest registration, GPU decompression, an authentic Xbox ABI or commercial-title compatibility; GDeflate integration with the DirectStorage host queue remains a separate task.
+The host queue accepts `Compression::GDeflate` and decodes the public tiled
+container on the CPU. The scalar decoder validates the container and tile
+table, the independent 64 KiB pages, 32-lane packet scheduling, Huffman
+blocks, and DEFLATE64 length and distance extensions. Input is limited to
+128 MiB and output to 64 MiB. The worker reserves the codec's full output
+bound and publishes only an exact-size result. Test vectors contain
+independently authored plaintext compressed with the public reference
+compressor. Negative tests cover short prefixes, corruption, and repeated
+decodes. GDeflate is exposed through the host queue. The guest DirectStorage
+request options use their separate console-oriented format.
+
+The experimental guest table also reports admitted queue descriptors,
+empty slots, and auto-submit counts through `QueueQuery` and `QueueQuery1`.
+The [guest queue inspection contract](runtime/directstorage.md#guest-queue-inspection)
+describes the reserved slot, current admission and supported fields.
 
 The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
 successful CPU decode. The separate `metal-codecs` feature runs exact archive

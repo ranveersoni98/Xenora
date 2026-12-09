@@ -104,6 +104,25 @@ backing share its lock. With `XENORA_DS_REQUEST_TRACE`, the drain reports the
 observed worker job and batch counts, fully read and decoded bytes, read and
 decode time summed across workers, and total elapsed drain time.
 
+### Guest queue inspection
+
+The experimental guest table exposes `QueueQuery` and `QueueQuery1` at
+its existing slots 11 and 13. Both return the admitted source type, capacity,
+priority and original guest name pointer. The extended record also returns
+the queue's auto-submit option. The name pointer remains a guest value and
+the query never reads its target. The returned empty-slot count reserves one
+slot as described by the public query contract. The experimental queue's
+existing admission still permits entries up to its configured capacity.
+For automatic queues, `RequestCountUntilAutoSubmit` counts toward the
+queue's existing rounded-up half-capacity trigger. Xenora reports zero in
+that field for queues with automatic submission disabled.
+
+The ordinary authored PE verifies both record sizes and their surrounding
+bytes, checks the counts after cancellation and submission, and exercises
+automatic and manual queues. The slot assignments describe Xenora's
+experimental table. The record layouts are derived from public declarations
+and standard Win64 alignment. [Queue info](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/dstorage/structs/dstorage_queue_info) · [Extended queue info](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/dstorage/structs/dstorage_queue_info1)
+
 ### Guest Win32 event markers
 
 The experimental queue's `QueueSetEvent` entry (slot 12 in Xenora's table)

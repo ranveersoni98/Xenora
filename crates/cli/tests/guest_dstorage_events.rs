@@ -80,3 +80,12 @@ fn guest_dstorage_file_events_follow_a_two_worker_batch() {
         "missing two-worker file drain in stderr:\n{stderr}",
     );
 }
+
+#[test]
+fn guest_dstorage_queries_report_queue_state_and_exact_layouts() {
+    let scratch = build_fixture("guest-dstorage-query");
+    let run = fixture_command(&scratch, "dstorage-query.exe")
+        .output()
+        .unwrap();
+    assert_success(&run, "ordinary queue query PE invocation");
+}

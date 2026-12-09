@@ -390,7 +390,7 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                 writeln!(out,"phoenix_v16_exec=phoenix_v16_exec && ({value}==0u);").unwrap();wave_masked=true;continue;
             }
             // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
-            Instruction::NativeFmaF32{dst,sources,abs,neg}=>{
+            Instruction::NativeFmaF32{dst,sources,abs,neg,omod,clamp}=>{
                 let mut args=Vec::with_capacity(3);
                 for (i,src) in sources.into_iter().enumerate(){
                     let mut a=source(src,&known,&scalar)?;
@@ -398,11 +398,23 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                     if neg&(1<<i)!=0{a=format!("({a}^0x80000000u)");}
                     args.push(format!("as_type<float>({a})"));
                 }
-                (dst,format!("as_type<uint>(fma({},{},{}))",args[0],args[1],args[2]))
+                let mut e=format!("fma({},{},{})",args[0],args[1],args[2]);
+                if omod!=0{e=format!("({e} * {}f)",[0.0f32,2.0,4.0,0.5][omod as usize]);}
+                if clamp{e=format!("(isnan({e}) ? 0.0f : clamp({e}, 0.0f, 1.0f))");}
+                (dst,format!("as_type<uint>({e})"))
             }
-            Instruction::NativeFmacF32{dst,src0,src1}=>{
-                let a=source(src0,&known,&scalar)?;let b=source(src1,&known,&scalar)?;let c=source(VectorSource::Register(dst),&known,&scalar)?;
-                (dst,format!("as_type<uint>(fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c})))"))
+            Instruction::NativeFmacF32{dst,src0,src1,abs,neg,omod,clamp}=>{
+                let mut a=source(src0,&known,&scalar)?;let mut b=source(src1,&known,&scalar)?;let mut c=source(VectorSource::Register(dst),&known,&scalar)?;
+                if abs&1!=0{a=format!("({a}&0x7fffffffu)");}
+                if neg&1!=0{a=format!("({a}^0x80000000u)");}
+                if abs&2!=0{b=format!("({b}&0x7fffffffu)");}
+                if neg&2!=0{b=format!("({b}^0x80000000u)");}
+                if abs&4!=0{c=format!("({c}&0x7fffffffu)");}
+                if neg&4!=0{c=format!("({c}^0x80000000u)");}
+                let mut e=format!("fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))");
+                if omod!=0{e=format!("({e} * {}f)",[0.0f32,2.0,4.0,0.5][omod as usize]);}
+                if clamp{e=format!("(isnan({e}) ? 0.0f : clamp({e}, 0.0f, 1.0f))");}
+                (dst,format!("as_type<uint>({e})"))
             }
             Instruction::NativeFloatTriple{dst,sources,mode}=>{
                 let a=source(VectorSource::Register(sources[0]),&known,&scalar)?;let b=source(VectorSource::Register(sources[1]),&known,&scalar)?;let c=source(VectorSource::Register(sources[2]),&known,&scalar)?;

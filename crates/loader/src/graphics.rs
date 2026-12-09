@@ -1010,6 +1010,11 @@ enum Descriptor {
     },
     /// Resource-backed raw buffer view.
     /// Shader execution requires a compatible buffer binding.
+    /// PHOENIX_V71_STRUCTURED_SRV: resource-backed structured buffer view
+    /// (UNKNOWN format, nonzero stride) created by CreateSrv over a placed
+    /// buffer. Range-validated at creation; draw-time execution remains
+    /// unsupported (same status as RawBufferSrv today).
+    StructuredBufferSrv { resource: GraphicsHandle, first: u64, count: u32, stride: u32 },
     RawBufferSrv {
         resource: GraphicsHandle,
         _offset: u64,
@@ -5566,6 +5571,37 @@ impl GraphicsContext {
 
     /// `CreateConstantBufferView` into a `CBV_SRV_UAV` heap slot.
     /// Create a validated raw buffer SRV over existing storage.
+    pub(crate) fn create_structured_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        first: u64,
+        count: u32,
+        stride: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if count == 0 || stride == 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let start = first.checked_mul(u64::from(stride)).ok_or(GraphicsError::InvalidDescriptor)?;
+        let bytes = u64::from(count).checked_mul(u64::from(stride)).ok_or(GraphicsError::InvalidDescriptor)?;
+        if start.checked_add(bytes).is_none_or(|end| end > res.desc.width) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::StructuredBufferSrv { resource, first, count, stride },
+            Some(device),
+        )
+    }
+
     pub(crate) fn create_raw_buffer_shader_resource_view(
         &mut self,
         resource: GraphicsHandle,

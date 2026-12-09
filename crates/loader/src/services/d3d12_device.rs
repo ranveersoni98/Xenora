@@ -4439,6 +4439,32 @@ fn rtv_method(
                         } else {
                             return Err("unsupported null SRV dimension");
                         }
+                    } else if buffer {
+                        // PHOENIX_V71_STRUCTURED_SRV: structured buffer view
+                        // (UNKNOWN format, nonzero stride) over a placed
+                        // buffer resource; range validated in graphics.
+                        // fields[] follows the Xbox SRV layout (first u64,
+                        // count, stride) as in the RawSrvX trace.
+                        if format != 0 || fields[3] == 0 || fields[2] == 0 {
+                            return Err("unsupported resource-backed buffer SRV form");
+                        }
+                        let first = u64::from(fields[0]) | (u64::from(fields[1]) << 32);
+                        let res = o.0.get(&a.rdx).ok_or("unknown SRV resource")?;
+                        let info = res
+                            .resource
+                            .as_ref()
+                            .ok_or("SRV object is not a resource")?;
+                        if info.device_ptr != a.rcx {
+                            return Err("resource belongs to another device");
+                        }
+                        if info.dimension != ResourceDimension::Buffer {
+                            return Err("structured SRV resource is not a buffer");
+                        }
+                        state.graphics.lock().unwrap()
+                            .create_structured_buffer_shader_resource_view(
+                                res.handle, first, fields[2], fields[3], CpuDescriptorHandle(a.r9))
+                            .map_err(|_| "structured SRV range or destination rejected")?;
+                        return Ok(());
                     } else {
                         // Resource-backed views remain restricted to the
                         // single-slice Texture2D subset the renderer executes.

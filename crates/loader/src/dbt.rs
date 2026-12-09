@@ -14,9 +14,15 @@ use crate::dbt_cache::{
     CacheBenchmarkSnapshot, CacheError, CacheIdentity, CachedTranslation,
     PersistentTranslationCache,
 };
+use crate::dbt_pressure::{
+    CachePressure, MemoryProfile, PressureSample, current_pressure, watch_host_pressure,
+};
 use crate::jit::{JitBlock, JitBranchSite, JitError, JitMemory};
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
-use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
+use crate::memory_ledger;
+use crate::x86_decode::{
+    Encoding, Insn, MAX_INSTRUCTION_LEN, MemOperand, RegOperand, RmOperand, Segment, decode,
+};
 use crate::x86_exec;
 use crate::x86_table::{FORMS, Op, lane_binary_rule};
 use std::cmp::Reverse;
@@ -284,6 +290,9 @@ fn guest_fault_context(cpu: &CpuState, memory: &GuestMemory) -> String {
 
 // A native code cache is separate from guest XMem and is not a process RSS cap.
 const JIT_MIB: usize = 1024 * 1024;
+// Run slices already provide frequent safe points. Bound native chains in
+// longer hosted runs too, so pressure is observed without polling per block.
+const PRESSURE_POLL_INSTRUCTIONS: usize = 16_384;
 
 fn hosted_jit_capacity(ram: Option<u64>, override_mib: Option<&str>) -> usize {
     // One 256th of physical memory, bounded to 8-128 MiB by default.
@@ -291,10 +300,23 @@ fn hosted_jit_capacity(ram: Option<u64>, override_mib: Option<&str>) -> usize {
         .map(|bytes| (bytes / 256 / JIT_MIB as u64).clamp(8, 128) as usize)
         .unwrap_or(16);
     let mib = override_mib
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=256).contains(value))
+        .and_then(crate::dbt_pressure::normalized_jit_override)
         .unwrap_or(default);
     mib * JIT_MIB
+}
+
+fn profiled_jit_capacity(
+    profile: MemoryProfile,
+    ram: Option<u64>,
+    override_mib: Option<&str>,
+) -> usize {
+    let ram = profile.effective_ram(ram);
+    let requested = hosted_jit_capacity(ram, override_mib);
+    if profile == MemoryProfile::Auto {
+        requested
+    } else {
+        requested.min(hosted_jit_capacity(ram, None))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -386,10 +408,17 @@ pub struct DbtProfileSnapshot {
     pub translated_guest_instructions: u64,
     pub guest_memory_helper_calls: u64,
     pub verified_cache_bytes: u64,
-    /// Native bytes currently committed in the W^X code cache.
+    /// Occupied byte range of the W^X code cache, including alignment padding.
+    /// This does not describe physical memory residency.
     pub code_cache_used_bytes: usize,
     /// Aligned capacity of that code cache.
     pub code_cache_capacity_bytes: usize,
+    /// Maximum native code bytes admitted in the current pressure tier.
+    pub code_cache_publication_limit_bytes: usize,
+    /// Byte payload of the guest source copies stored in the lookup caches.
+    pub cached_source_bytes: usize,
+    /// Byte payload owned by published shared-semantics translations.
+    pub retained_instruction_bytes: usize,
     /// `code_cache_used_bytes * 1_000_000 / code_cache_capacity_bytes`, or
     /// zero when capacity is zero.
     pub code_cache_utilization_ppm: u64,
@@ -643,6 +672,27 @@ struct BlockLinks {
     branch_words: [Option<usize>; 2],
 }
 
+impl BlockLinks {
+    fn vacant() -> Self {
+        Self {
+            target: LinkTarget {
+                verified_epoch: RETIRED_EPOCH,
+                start: 0,
+                body: 0,
+                native_block: None,
+                body_word: 0,
+            },
+            slots: std::array::from_fn(|_| LinkSlot {
+                target: 0,
+                rip: 0,
+                branch_site: None,
+            }),
+            native_branch_publication: false,
+            branch_words: [None; 2],
+        }
+    }
+}
+
 /// Owner of every [`BlockLinks`]. Emitted code embeds their host addresses and
 /// slots point at them, so each lives at a fixed address until the engine,
 /// with its code cache, is dropped. They are allocated in chunks, so
@@ -659,31 +709,7 @@ const LINK_CHUNK: usize = 64;
 impl LinkArena {
     fn allocate(&mut self, start: u64, native_branch_publication: bool) -> *mut BlockLinks {
         if self.chunks.is_empty() || self.used == LINK_CHUNK {
-            let chunk: Box<[BlockLinks]> = (0..LINK_CHUNK)
-                .map(|_| BlockLinks {
-                    target: LinkTarget {
-                        verified_epoch: RETIRED_EPOCH,
-                        start: 0,
-                        body: 0,
-                        native_block: None,
-                        body_word: 0,
-                    },
-                    slots: [
-                        LinkSlot {
-                            target: 0,
-                            rip: 0,
-                            branch_site: None,
-                        },
-                        LinkSlot {
-                            target: 0,
-                            rip: 0,
-                            branch_site: None,
-                        },
-                    ],
-                    native_branch_publication: false,
-                    branch_words: [None; 2],
-                })
-                .collect();
+            let chunk: Box<[BlockLinks]> = (0..LINK_CHUNK).map(|_| BlockLinks::vacant()).collect();
             self.chunks.push(Box::into_raw(chunk));
             self.used = 0;
         }
@@ -697,6 +723,40 @@ impl LinkArena {
             self.used += 1;
             links
         }
+    }
+
+    /// Resolve a publication attempt. An error from the emitter comes before
+    /// any native bytes are published, so no code can hold this tail record.
+    /// Once the emitter succeeds, keep the record even if a later step fails.
+    fn finish_publication<T>(
+        &mut self,
+        links: *mut BlockLinks,
+        publication: Result<T, JitError>,
+    ) -> Result<T, ExitReason> {
+        publication.map_err(|_| {
+            if !links.is_null() {
+                let chunk = *self.chunks.last().expect("unpublished link chunk");
+                let index = self.used - 1;
+                // SAFETY: Allocation handed out this final slot and the
+                // failed emitter did not publish code referring to it.
+                unsafe {
+                    assert_eq!(links, chunk.cast::<BlockLinks>().add(index));
+                    if index == 0 {
+                        let chunk = self.chunks.pop().expect("tail link chunk");
+                        drop(Box::from_raw(chunk));
+                        self.used = if self.chunks.is_empty() {
+                            0
+                        } else {
+                            LINK_CHUNK
+                        };
+                    } else {
+                        *links = BlockLinks::vacant();
+                        self.used = index;
+                    }
+                }
+            }
+            ExitReason::JitCacheExhausted
+        })
     }
 }
 
@@ -767,7 +827,6 @@ struct CachedBlock {
 
 /// One decoded basic block and exactly the guest bytes its decoder consumed.
 struct DecodedBlock {
-    insns: Box<[Insn]>,
     next_rip: u64,
     source: Box<[u8]>,
 }
@@ -782,6 +841,8 @@ struct EmittedWords {
     body: usize,
     /// Whether every emitted word is free of host pointers and direct links.
     portable: bool,
+    /// Exact-length storage whose instruction addresses are used by helpers.
+    helper_insns: Option<Box<[Insn]>>,
 }
 
 /// A block the dispatcher selected: its entry point, link records and the
@@ -796,6 +857,25 @@ struct SelectedBlock {
 
 impl CachedBlock {
     fn is_current(&self, memory: &GuestMemory) -> bool {
+        // Use the same first mapping that instruction fetch would select.
+        // If it covers the entire span, read_bytes checks the guard bit and
+        // copies directly from that mapping without allocating.
+        const MAX_SOURCE_LEN: usize = MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN;
+        let len = self.source.len();
+        if (1..=MAX_SOURCE_LEN).contains(&len)
+            && let Some(end) = self.start.checked_add(len as u64)
+            && let Some(region) = memory.committed_region_info(self.start)
+            && end <= region.end
+            && region.permissions.read
+            && region.permissions.execute
+        {
+            let mut bytes = [0; MAX_SOURCE_LEN];
+            let bytes = &mut bytes[..len];
+            if memory.read_bytes(self.start, bytes).is_ok() {
+                return bytes == self.source.as_ref();
+            }
+        }
+
         self.source.iter().enumerate().all(|(offset, &byte)| {
             let address = self.start.wrapping_add(offset as u64);
             matches!(memory.fetch_instruction_byte(address), Ok(current) if current == byte)
@@ -841,6 +921,14 @@ pub struct DbtEngine {
     jit: JitMemory,
     recycle_jit_on_exhaustion: bool,
     jit_recycles: u64,
+    cache_pressure: Option<CachePressure>,
+    report_memory: bool,
+    #[cfg(test)]
+    simulated_pressure: std::collections::VecDeque<(PressureSample, Instant)>,
+    #[cfg(test)]
+    pressure_polls: usize,
+    #[cfg(test)]
+    pressure_retires_pending_link: bool,
     block_cache: HashMap<u64, CachedBlock>,
     limited_block_cache: HashMap<(u64, usize), CachedBlock>,
     assembler: Arm64Assembler,
@@ -848,7 +936,10 @@ pub struct DbtEngine {
     /// is always zero between translations; keeping only the capacity avoids
     /// one vector allocation per cold block.
     fault_guard_scratch: Vec<usize>,
-    /// Decoded instructions that emitted helper calls point into.
+    /// Reused during cold decoding. Emitted code cannot borrow this storage.
+    decode_scratch: Vec<Insn>,
+    /// Kept through the JIT epoch because emitted shared-semantics calls
+    /// hold pointers into these boxed slices.
     decoded_blocks: Vec<Box<[Insn]>>,
     links: LinkArena,
     /// Current verification epoch; see the type documentation.
@@ -891,10 +982,19 @@ impl DbtEngine {
             jit: JitMemory::new(capacity)?,
             recycle_jit_on_exhaustion: false,
             jit_recycles: 0,
+            cache_pressure: None,
+            report_memory: false,
+            #[cfg(test)]
+            simulated_pressure: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            pressure_polls: 0,
+            #[cfg(test)]
+            pressure_retires_pending_link: false,
             block_cache: HashMap::new(),
             limited_block_cache: HashMap::new(),
             assembler: Arm64Assembler::new(),
             fault_guard_scratch: Vec::new(),
+            decode_scratch: Vec::new(),
             decoded_blocks: Vec::new(),
             links: LinkArena::default(),
             epoch: RETIRED_EPOCH,
@@ -920,14 +1020,39 @@ impl DbtEngine {
 
     /// Hosted PE execution uses a bounded cache that can be recycled at dispatcher boundaries.
     pub(crate) fn new_hosted() -> Result<Self, JitError> {
-        let override_mib = std::env::var("XENORA_JIT_CACHE_MIB").ok();
-        let capacity = hosted_jit_capacity(hosted_ram_bytes(), override_mib.as_deref());
+        let host_ram = hosted_ram_bytes();
+        let profile = std::env::var_os("XENORA_MEMORY_PROFILE");
+        let profile = MemoryProfile::parse(profile.as_deref())?;
+        let override_mib = std::env::var_os("XENORA_JIT_CACHE_MIB");
+        let capacity = profiled_jit_capacity(
+            profile,
+            host_ram,
+            override_mib.as_deref().and_then(std::ffi::OsStr::to_str),
+        );
         let mut engine = Self::new(capacity)?;
         engine.set_jit_recycling(true);
+        engine.report_memory = memory_ledger::is_active();
+        if watch_host_pressure() {
+            engine.cache_pressure = Some(CachePressure::new(current_pressure()));
+        }
+        if engine.report_memory {
+            memory_ledger::record_hosted_jit_policy(
+                profile,
+                host_ram,
+                override_mib.as_deref(),
+                engine.jit.capacity(),
+                engine.cache_pressure.is_some(),
+            );
+        }
         if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            let observer = if engine.cache_pressure.is_some() {
+                "initialized"
+            } else {
+                "unavailable"
+            };
             eprintln!(
-                "[jit-cache] capacity_bytes={} recycling=enabled",
-                engine.jit.capacity()
+                "[jit-cache] capacity_bytes={} recycling=enabled memory_profile={profile:?} host_ram_bytes={host_ram:?} pressure_observer={observer}",
+                engine.jit.capacity(),
             );
         }
         Ok(engine)
@@ -947,6 +1072,19 @@ impl DbtEngine {
     /// code and every host pointer embedded in it become unreachable together.
     fn recycle_jit(&mut self) {
         let used = self.jit.used();
+        self.retire_translations();
+        self.jit.clear();
+        if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            eprintln!(
+                "[jit-cache] recycled={} previous_used_bytes={} capacity_bytes={}",
+                self.jit_recycles,
+                used,
+                self.jit.capacity()
+            );
+        }
+    }
+
+    fn retire_translations(&mut self) {
         self.advance_epoch();
         self.block_cache.clear();
         self.limited_block_cache.clear();
@@ -957,14 +1095,68 @@ impl DbtEngine {
         self.code_pages = CodePages::default();
         self.code_start = u64::MAX;
         self.code_end = 0;
-        self.jit.clear();
         self.jit_recycles = self.jit_recycles.saturating_add(1);
+    }
+
+    fn poll_cache_pressure(&mut self, missed_slot: &mut *mut LinkSlot) {
+        #[cfg(test)]
+        if let Some(&(sample, now)) = self.simulated_pressure.front() {
+            if self.simulated_pressure.len() > 1 {
+                self.simulated_pressure.pop_front();
+            }
+            self.pressure_polls += 1;
+            self.apply_cache_pressure(sample, || now, missed_slot);
+            return;
+        }
+        self.apply_cache_pressure(current_pressure(), Instant::now, missed_slot);
+    }
+
+    /// Called at dispatcher boundaries with no active native block.
+    fn apply_cache_pressure(
+        &mut self,
+        sample: PressureSample,
+        clock: impl FnOnce() -> Instant,
+        missed_slot: &mut *mut LinkSlot,
+    ) {
+        let Some(adjustment) = self
+            .cache_pressure
+            .as_mut()
+            .and_then(|policy| policy.adjust(sample, self.jit.capacity(), clock))
+        else {
+            return;
+        };
+
+        let mut advised_bytes = 0;
+        if adjustment.reclaim && self.jit.used() <= adjustment.publication_limit {
+            match self.jit.discard_inactive_suffix() {
+                Ok(bytes) => advised_bytes = bytes,
+                Err(error) => {
+                    eprintln!("[jit-cache] host declined inactive code-page discard: {error}")
+                }
+            }
+        }
+        if adjustment.reclaim && advised_bytes == 0 {
+            #[cfg(test)]
+            {
+                self.pressure_retires_pending_link |= !(*missed_slot).is_null();
+            }
+            *missed_slot = std::ptr::null_mut();
+            self.retire_translations();
+            self.block_cache.shrink_to_fit();
+            self.limited_block_cache.shrink_to_fit();
+            self.assembler = Arm64Assembler::new();
+            self.fault_guard_scratch = Vec::new();
+            self.decoded_blocks = Vec::new();
+            match self.jit.discard_code() {
+                Ok(bytes) => advised_bytes = bytes,
+                Err(error) => eprintln!("[jit-cache] host declined code-page discard: {error}"),
+            }
+        }
+        self.jit.set_publication_limit(adjustment.publication_limit);
         if std::env::var_os("XENORA_JIT_TRACE").is_some() {
             eprintln!(
-                "[jit-cache] recycled={} previous_used_bytes={} capacity_bytes={}",
-                self.jit_recycles,
-                used,
-                self.jit.capacity()
+                "[jit-cache] pressure={:?} publication_limit_bytes={} discard_advised_bytes={advised_bytes}",
+                adjustment.pressure, adjustment.publication_limit,
             );
         }
     }
@@ -1056,13 +1248,14 @@ impl DbtEngine {
                 source,
             )
             .map_err(|_| CacheError::TranslationValidation)?;
-        let decoded = decode_block(&source_memory, start_rip, block_limit)
+        let mut insns = Vec::new();
+        let decoded = decode_block(&source_memory, start_rip, block_limit, &mut insns)
             .map_err(|_| CacheError::TranslationValidation)?;
         if decoded.source.as_ref() != source {
             return Err(CacheError::TranslationValidation);
         }
         if block_limit == MAX_BLOCK_INSTRUCTIONS
-            && static_successors(&decoded.insns, decoded.next_rip).1 > 0
+            && static_successors(&insns, decoded.next_rip).1 > 0
         {
             return Err(CacheError::TranslationValidation);
         }
@@ -1071,7 +1264,7 @@ impl DbtEngine {
         let emitted = emit_translation_words(
             &mut asm,
             &mut fault_guards,
-            &decoded.insns,
+            &insns,
             decoded.next_rip,
             block_limit,
             None,
@@ -1140,6 +1333,18 @@ impl DbtEngine {
             verified_cache_bytes: p.verified_cache_bytes,
             code_cache_used_bytes: used,
             code_cache_capacity_bytes: capacity,
+            code_cache_publication_limit_bytes: self.jit.publication_limit(),
+            cached_source_bytes: self
+                .block_cache
+                .values()
+                .chain(self.limited_block_cache.values())
+                .map(|block| block.source.len())
+                .sum(),
+            retained_instruction_bytes: self
+                .decoded_blocks
+                .iter()
+                .map(|block| std::mem::size_of_val(block.as_ref()))
+                .sum(),
             code_cache_utilization_ppm: ratio(u128::from(used as u64), capacity as u64),
             emitted_native_bytes_per_guest_instruction_ppm: ratio(
                 u128::from(self.metrics.native_bytes_emitted as u64),
@@ -1218,8 +1423,14 @@ impl DbtEngine {
                 exit_reason: ExitReason::ProcessExit(status),
             };
         }
+        if self.report_memory {
+            memory_ledger::sample(self, memory, false);
+        }
         let result = self.execute(cpu, memory, max_instructions, exact);
         if let ExitReason::ProcessExit(status) = result.exit_reason {
+            if self.report_memory {
+                memory_ledger::sample(self, memory, true);
+            }
             self.exited = Some(status);
         }
         result
@@ -1240,8 +1451,14 @@ impl DbtEngine {
         // The slot a block's exit stub could not follow, for the block the
         // dispatcher selects next.
         let mut missed_slot: *mut LinkSlot = std::ptr::null_mut();
+        let monitor_pressure = self.cache_pressure.is_some();
+        let mut next_pressure_poll = 0usize;
 
         while instructions_count < max_instructions {
+            if monitor_pressure && instructions_count >= next_pressure_poll {
+                self.poll_cache_pressure(&mut missed_slot);
+                next_pressure_poll = instructions_count.saturating_add(PRESSURE_POLL_INSTRUCTIONS);
+            }
             // Check if current RIP is an attached import registry trampoline
             if let Some(registry) = &self.import_registry
                 && registry.is_service_trampoline(cpu.rip)
@@ -1358,11 +1575,15 @@ impl DbtEngine {
             // only with a whole block of budget left for `run`, and with any
             // budget left for a slice.
             let remaining = max_instructions - instructions_count;
-            let headroom = match (self.links_enabled() && phoenix_xciii.is_none(), exact) {
+            let mut headroom = match (self.links_enabled() && phoenix_xciii.is_none(), exact) {
                 (false, _) => 0,
                 (true, true) => remaining.saturating_sub(MAX_BLOCK_INSTRUCTIONS),
                 (true, false) => remaining - 1,
-            } as u64;
+            };
+            if monitor_pressure {
+                headroom = headroom.min(next_pressure_poll.saturating_sub(instructions_count));
+            }
+            let headroom = headroom as u64;
             let mut ctx = BlockContext {
                 memory_ptr: memory as *mut GuestMemory,
                 faulted: 0,
@@ -1643,20 +1864,17 @@ impl DbtEngine {
         // Decode the whole block first: lowering needs to know whether a later
         // instruction observes the flags an earlier one produces.
         let decode_started = self.profiling.then(Instant::now);
-        let decoded_block = decode_block(memory, start_rip, block_limit)?;
+        let decoded_block = decode_block(memory, start_rip, block_limit, &mut self.decode_scratch)?;
         if let Some(started) = decode_started {
             self.profile.decode_ns += started.elapsed().as_nanos();
         }
         let DecodedBlock {
-            insns,
             next_rip: rip,
             source,
         } = decoded_block;
+        let insns = self.decode_scratch.as_slice();
 
         let codegen_started = self.profiling.then(Instant::now);
-        // Emitted code holds pointers into `insns` for helper calls, so the
-        // decoded block lives as long as the engine's code cache.
-
         // Reuse the emission buffer across cold block translations.
         let asm = &mut self.assembler;
         asm.clear();
@@ -1679,7 +1897,7 @@ impl DbtEngine {
         let emitted_words = emit_translation_words(
             asm,
             &mut self.fault_guard_scratch,
-            &insns,
+            insns,
             rip,
             block_limit,
             link_ref,
@@ -1687,50 +1905,48 @@ impl DbtEngine {
         if let Some(started) = codegen_started {
             self.profile.codegen_ns += started.elapsed().as_nanos();
         }
-        let EmittedWords { body, portable } = emitted_words;
+        let EmittedWords {
+            body,
+            portable,
+            helper_insns,
+        } = emitted_words;
 
         let native_bytes = asm.instructions().len() * 4;
         let publish_started = self.profiling.then(Instant::now);
         let emitted = if self.native_branch_publication && !links.is_null() {
             // SAFETY: this freshly allocated record has no published target.
-            let records = unsafe { &mut *links };
-            let block = match records.branch_words {
-                [Some(first), Some(second)] => {
-                    let (block, [a, b]) = self
-                        .jit
-                        .emit_linkable_block(asm.instructions(), [first, second])
-                        .map_err(|_| ExitReason::JitCacheExhausted)?;
-                    records.slots[0].branch_site = Some(a);
-                    records.slots[1].branch_site = Some(b);
-                    block
-                }
-                [Some(word), None] => {
-                    let (block, [site]) = self
-                        .jit
-                        .emit_linkable_block(asm.instructions(), [word])
-                        .map_err(|_| ExitReason::JitCacheExhausted)?;
-                    records.slots[0].branch_site = Some(site);
-                    block
-                }
-                [None, None] => {
-                    let (block, []) = self
-                        .jit
-                        .emit_linkable_block::<0>(asm.instructions(), [])
-                        .map_err(|_| ExitReason::JitCacheExhausted)?;
-                    block
-                }
-                [None, Some(_)] => return Err(ExitReason::JitCacheExhausted),
+            let branch_words = unsafe { (*links).branch_words };
+            let publication = match branch_words {
+                [Some(first), Some(second)] => self
+                    .jit
+                    .emit_linkable_block(asm.instructions(), [first, second])
+                    .map(|(block, [a, b])| (block, [Some(a), Some(b)])),
+                [Some(word), None] => self
+                    .jit
+                    .emit_linkable_block(asm.instructions(), [word])
+                    .map(|(block, [site])| (block, [Some(site), None])),
+                [None, None] => self
+                    .jit
+                    .emit_linkable_block::<0>(asm.instructions(), [])
+                    .map(|(block, [])| (block, [None, None])),
+                [None, Some(_)] => Err(JitError::InvalidBranchSite),
             };
+            let (block, [first, second]) = self.links.finish_publication(links, publication)?;
+            // SAFETY: Successful publication kept the link record in the arena.
+            let records = unsafe { &mut *links };
+            records.slots[0].branch_site = first;
+            records.slots[1].branch_site = second;
             records.target.native_block = Some(block);
             records.target.body_word = body;
-            self.jit
-                .entry_ptr(block)
-                .map_err(|_| ExitReason::JitCacheExhausted)?
+            self.jit.entry_ptr(block)
         } else {
-            self.jit
-                .emit_block(asm.instructions())
-                .map_err(|_| ExitReason::JitCacheExhausted)?
+            let publication = self.jit.emit_block(asm.instructions());
+            Ok(self.links.finish_publication(links, publication)?)
         };
+        // Once the bytes are published, their helper operands must stay live
+        // through the code epoch, even if a later validation or cache step fails.
+        self.decoded_blocks.extend(helper_insns);
+        let emitted = emitted.map_err(|_| ExitReason::JitCacheExhausted)?;
         if let Some(started) = publish_started {
             self.profile.jit_publish_ns += started.elapsed().as_nanos();
         }
@@ -1738,7 +1954,6 @@ impl DbtEngine {
         self.metrics.native_bytes_emitted += native_bytes;
         self.profile.translations += 1;
         self.profile.translated_guest_instructions += insns.len() as u64;
-        self.decoded_blocks.push(insns);
         // Stores into these bytes must end a chain from now on.
         self.code_start = self.code_start.min(start_rip);
         self.code_end = self.code_end.max(rip);
@@ -1795,14 +2010,22 @@ fn decode_block(
     memory: &GuestMemory,
     start_rip: u64,
     block_limit: usize,
+    decoded: &mut Vec<Insn>,
 ) -> Result<DecodedBlock, ExitReason> {
-    let mut decoded = Vec::with_capacity(block_limit);
-    let mut fetched = Vec::with_capacity(block_limit * 8);
+    debug_assert!(block_limit <= MAX_BLOCK_INSTRUCTIONS);
+    decoded.clear();
+    decoded.reserve_exact(block_limit);
+    // Capture on the stack and allocate only the final source slice.
+    let mut fetched = [0; MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN];
+    let mut fetched_len = 0;
     let mut rip = start_rip;
     while decoded.len() < block_limit {
         let insn = decode(rip, |address| {
             let byte = memory.fetch_instruction_byte(address)?;
-            fetched.push(byte);
+            if let Some(slot) = fetched.get_mut(fetched_len) {
+                *slot = byte;
+            }
+            fetched_len += 1;
             Ok(byte)
         })
         .map_err(ExitReason::from)?;
@@ -1816,8 +2039,10 @@ fn decode_block(
         }
     }
     let expected_source_len = rip.wrapping_sub(start_rip) as usize;
-    let source = if fetched.len() == expected_source_len {
-        fetched.into_boxed_slice()
+    let source = if fetched_len == expected_source_len
+        && let Some(bytes) = fetched.get(..fetched_len)
+    {
+        Box::from(bytes)
     } else {
         // Keep the contract exact if a decoder form ever consumes bytes
         // outside its reported length.
@@ -1827,7 +2052,6 @@ fn decode_block(
             .map_err(ExitReason::MemoryFault)?
     };
     Ok(DecodedBlock {
-        insns: decoded.into_boxed_slice(),
         next_rip: rip,
         source,
     })
@@ -1868,12 +2092,16 @@ fn emit_translation_words(
         portable: true,
     };
     debug_assert!(emitter.fault_guards.is_empty());
+    let mut helper_insns: Option<Box<[Insn]>> = None;
     let live = flags_live_after(insns);
     for (index, insn) in insns.iter().enumerate() {
         if is_native(insn) {
             emitter.lower(insn, index, live[index]);
         } else {
-            emitter.call_semantics(insn, index);
+            // Only a shared helper embeds an instruction address. Give it
+            // an owned copy instead of exposing the decoder's reusable scratch.
+            let owned = helper_insns.get_or_insert_with(|| Box::from(insns));
+            emitter.call_semantics(&owned[index], index);
         }
     }
     let Emitter {
@@ -1921,7 +2149,11 @@ fn emit_translation_words(
     asm.ldr_uoff_64(X21, SP, 32);
     asm.ldp_post_64(X29, X30, SP, 48);
     asm.ret();
-    EmittedWords { body, portable }
+    EmittedWords {
+        body,
+        portable,
+        helper_insns,
+    }
 }
 
 /// Guest addresses a block's last instruction passes control to that are
@@ -2347,9 +2579,9 @@ fn may_leave_block(insn: &Insn) -> bool {
 /// writes them. The others need not be stored. Every flag is live at the end
 /// of the block, so the guest state at every block boundary, fault and budget
 /// stop is unchanged.
-fn flags_live_after(insns: &[Insn]) -> Vec<u8> {
+fn flags_live_after(insns: &[Insn]) -> [u8; MAX_BLOCK_INSTRUCTIONS] {
     let mut live = ALL_FLAGS;
-    let mut after = vec![ALL_FLAGS; insns.len()];
+    let mut after = [ALL_FLAGS; MAX_BLOCK_INSTRUCTIONS];
     for (index, insn) in insns.iter().enumerate().rev() {
         after[index] = live;
         live = if may_leave_block(insn) {
@@ -2388,7 +2620,19 @@ impl Emitter<'_> {
         self.asm.mov_reg_64(X1, X19);
         self.asm
             .load_imm_64(X2, std::ptr::from_ref(insn) as usize as u64);
-        self.call_helper(execute_helper as *const () as u64);
+        let helper = if matches!(insn.op, Op::Addps | Op::Mulps)
+            && insn.encoding == Encoding::XmmRm
+            && insn.vex.is_none()
+            && !insn.lock
+            && matches!(insn.rm, Some(RmOperand::Reg(_)))
+        {
+            // Precise legacy packed arithmetic with a register source only
+            // reads and writes CPU state. It cannot change translated bytes.
+            execute_helper::<true> as *const ()
+        } else {
+            execute_helper::<false> as *const ()
+        };
+        self.call_helper(helper as u64);
         self.guard(insn, completed);
     }
 
@@ -2697,6 +2941,26 @@ impl Emitter<'_> {
     fn alu(&mut self, insn: &Insn, completed: usize, live: u8) {
         let flags = live & insn.op.flags_written() != 0;
         let wide = insn.size == 8;
+        // The decoder sign-extends x86 immediates. A value in the unsigned
+        // 12-bit range can use ARM64 immediate arithmetic without setting NZCV
+        // when the guest flags are dead.
+        if wide && !flags && insn.imm <= 0x0fff && matches!(insn.op, Op::Add | Op::Sub) {
+            let destination = match (insn.encoding, insn.rm) {
+                (Encoding::AccImm, _) => Some(insn.reg),
+                (Encoding::RmImm, Some(RmOperand::Reg(reg))) => Some(reg),
+                _ => None,
+            };
+            if let Some(reg) = destination {
+                self.load_reg(X9, reg);
+                if insn.op == Op::Add {
+                    self.asm.add_imm_64(X11, X9, insn.imm as u16);
+                } else {
+                    self.asm.sub_imm_64(X11, X9, insn.imm as u16);
+                }
+                self.store_reg(reg, insn.size, X11);
+                return;
+            }
+        }
         let writes = !matches!(insn.op, Op::Cmp | Op::Test);
         match insn.encoding {
             Encoding::RegRm => {
@@ -4166,12 +4430,20 @@ extern "C" fn write_aligned_u256_helper(ctx: *mut BlockContext, addr: u64) {
 }
 
 /// Execute one decoded instruction through the shared semantics.
-extern "C" fn execute_helper(ctx: *mut BlockContext, cpu: *mut CpuState, insn: *const Insn) {
+extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
+    ctx: *mut BlockContext,
+    cpu: *mut CpuState,
+    insn: *const Insn,
+) {
     unsafe {
         (*ctx).helper_instructions += 1;
-        // The shared semantics may store anywhere, translated code included,
-        // without passing through `note_store`.
-        (*ctx).epoch = STOPPED_EPOCH;
+        if !PRESERVE_EPOCH {
+            // General shared semantics can store translated code without
+            // passing through `note_store`.
+            (*ctx).epoch = STOPPED_EPOCH;
+        }
+        // Preserving an epoch never re-enables a chain stopped by an earlier
+        // store. Fault and exit paths below always stop the chain.
         match x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn) {
             Ok(None) => {}
             Ok(Some(reason)) => record_exit(ctx, reason),
@@ -4360,6 +4632,137 @@ mod tests {
         let result = engine.run(&mut cpu, memory, limit);
         assert_eq!(result.exit_reason, ExitReason::Halt);
         cpu.get(Register::Rax)
+    }
+
+    #[test]
+    fn decode_block_captures_only_the_complete_instructions_in_its_budget() {
+        let mov_rax = [0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut code = mov_rax.repeat(MAX_BLOCK_INSTRUCTIONS);
+        code.extend_from_slice(&mov_rax[..4]);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+
+        let mut insns = Vec::new();
+        for limit in [1, MAX_BLOCK_INSTRUCTIONS] {
+            let block = decode_block(&memory, ENTRY, limit, &mut insns).unwrap();
+            let len = limit * mov_rax.len();
+            assert_eq!(insns.len(), limit);
+            assert_eq!(block.next_rip, ENTRY + len as u64);
+            assert_eq!(block.source.as_ref(), &code[..len]);
+        }
+
+        let partial = ENTRY + (MAX_BLOCK_INSTRUCTIONS * mov_rax.len()) as u64;
+        assert!(matches!(
+            decode_block(&memory, partial, 1, &mut insns),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address)))
+                if address == ENTRY + code.len() as u64
+        ));
+    }
+
+    #[test]
+    fn cached_block_rechecks_execute_and_guard_on_byte_identical_mappings() {
+        let code = mov_eax(7);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, 0x1000, MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+
+        let execute_only = MemoryPermissions {
+            read: false,
+            ..MemoryPermissions::READ_EXECUTE
+        };
+        let end = ENTRY + 0x1000;
+        memory
+            .protect_committed_range(ENTRY, end, execute_only)
+            .unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+        assert_eq!(engine.metrics.cache_hits, 2);
+
+        for (permissions, guard, required) in [
+            (MemoryPermissions::READ_EXECUTE, true, "guard"),
+            (MemoryPermissions::READ_ONLY, false, "execute"),
+        ] {
+            memory
+                .protect_committed_range_with_guard(ENTRY, end, permissions, guard)
+                .unwrap();
+            let mut cpu = CpuState::new(ENTRY, 0);
+            let result = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                    address: ENTRY,
+                    required,
+                })
+            );
+        }
+        assert_eq!(engine.metrics.cache_hits, 2);
+    }
+
+    #[test]
+    fn cached_block_rechecks_execute_after_first_overlapping_mapping_ends() {
+        use crate::memory::PROCESS_HEAP;
+
+        const BASE: u64 = 0x0000_0003_0000_0000;
+        let code = mov_eax(7);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, 2, MemoryPermissions::READ_EXECUTE, &code[..2])
+            .unwrap();
+        memory
+            .map_region_with_data(
+                BASE + 2,
+                code.len() - 2,
+                MemoryPermissions::READ_EXECUTE,
+                &code[2..],
+            )
+            .unwrap();
+
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        for _ in 0..2 {
+            let mut cpu = CpuState::new(BASE, 0);
+            let result = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(cpu.get(Register::Rax), 7);
+        }
+        assert_eq!(engine.metrics.cache_hits, 1);
+
+        // Growing an empty heap block at a shared base leaves the first mapping
+        // in place. The heap supplies the byte-identical tail without execute
+        // permission.
+        let mut overlap = GuestMemory::new();
+        overlap
+            .map_region(ENTRY, 1, MemoryPermissions::NO_ACCESS)
+            .unwrap();
+        overlap
+            .map_region_with_data(BASE, 2, MemoryPermissions::READ_EXECUTE, &code[..2])
+            .unwrap();
+        assert_eq!(overlap.map_heap_allocation(PROCESS_HEAP, 0), Ok(BASE));
+        assert_eq!(
+            overlap.resize_heap_allocation(PROCESS_HEAP, BASE, code.len(), true),
+            Ok(BASE)
+        );
+        overlap.write_bytes(BASE + 2, &code[2..]).unwrap();
+        let mut bytes = [0; 6];
+        overlap.read_bytes(BASE, &mut bytes).unwrap();
+        assert_eq!(bytes, code);
+
+        let mut cpu = CpuState::new(BASE, 0);
+        let result = engine.run(&mut cpu, &mut overlap, 16);
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: BASE + 2,
+                required: "execute",
+            })
+        );
+        assert_eq!(engine.metrics.cache_hits, 1);
     }
 
     #[test]
@@ -5202,6 +5605,298 @@ mod tests {
     }
 
     #[test]
+    fn dbt_pressure_explicit_profile_caps_host_and_override() {
+        use std::ffi::OsStr;
+        for (requested, capacity_mib) in [("8gib", 32), ("16gib", 64), ("24gib", 96)] {
+            let profile = MemoryProfile::parse(Some(OsStr::new(requested))).unwrap();
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(32 << 30), Some("256")),
+                capacity_mib * JIT_MIB
+            );
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(6 << 30), None),
+                24 * JIT_MIB
+            );
+            assert_eq!(profiled_jit_capacity(profile, None, None), 16 * JIT_MIB);
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(32 << 30), Some("1")),
+                JIT_MIB
+            );
+        }
+        assert_eq!(
+            MemoryProfile::parse(Some(OsStr::new("8gb"))),
+            Err(JitError::InvalidMemoryProfile)
+        );
+        assert_eq!(
+            profiled_jit_capacity(MemoryProfile::Auto, Some(48 << 30), Some("256")),
+            256 * JIT_MIB
+        );
+    }
+
+    #[test]
+    fn dbt_pressure_retires_and_rebuilds_linked_native_guest_code() {
+        use crate::dbt_pressure::Pressure;
+        use std::time::Duration;
+
+        let code = counted_loop(10_000);
+        let (_, initial, mut memory) = fixture(&code);
+        let budget = 60_000;
+        let expected = interpreted_with_cpu(
+            initial.clone(),
+            &code,
+            MemoryPermissions::READ_EXECUTE,
+            budget,
+        );
+        assert_eq!(expected.final_state.get(Register::Rax), 30_000);
+        let mut engine = DbtEngine::new_with_native_branch_publication(4 * JIT_MIB).unwrap();
+        let initial_pressure = PressureSample::default();
+        let now = Instant::now();
+        engine.cache_pressure = Some(CachePressure::new(initial_pressure));
+        let warning = initial_pressure.record(Pressure::Warning);
+        engine.simulated_pressure = [(initial_pressure, now), (warning, now)].into();
+
+        let mut cpu = initial.clone();
+        let first = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(first.final_state, expected.final_state);
+        assert!(engine.link_metrics.links_followed > 0);
+        assert!(engine.native_branch_publications() > 0);
+        assert!(
+            engine.pressure_polls > 1,
+            "long linked chains need safe points"
+        );
+        assert!(engine.pressure_retires_pending_link);
+        assert_eq!(engine.jit_recycles(), 1);
+
+        let mut cpu = initial.clone();
+        let rebuilt = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(
+            engine.profile().code_cache_publication_limit_bytes,
+            2 * JIT_MIB
+        );
+        assert_eq!(engine.jit_recycles(), 1);
+        assert_eq!(rebuilt.exit_reason, first.exit_reason);
+        assert_eq!(rebuilt.final_state, first.final_state);
+        assert_eq!(rebuilt.instructions_executed, first.instructions_executed);
+
+        let critical = warning.record(Pressure::Critical);
+        let mut cpu = initial.clone();
+        engine.simulated_pressure = [(critical, now)].into();
+        let stopped = engine.run_slice(&mut cpu, &mut memory, 5);
+        assert_eq!(stopped.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(engine.profile().code_cache_publication_limit_bytes, JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 2);
+
+        let normal = critical.record(Pressure::Normal);
+        engine.simulated_pressure = [(normal, now)].into();
+        let _ = engine.run_slice(&mut cpu, &mut memory, 5);
+        assert_eq!(engine.profile().code_cache_publication_limit_bytes, JIT_MIB);
+
+        let mut cpu = initial;
+        engine.simulated_pressure = [(normal, now + Duration::from_secs(30))].into();
+        let recovered = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(engine.jit_recycles(), 2);
+        assert_eq!(
+            engine.profile().code_cache_publication_limit_bytes,
+            4 * JIT_MIB
+        );
+        assert_eq!(recovered.exit_reason, first.exit_reason);
+        assert_eq!(recovered.final_state, first.final_state);
+        assert_eq!(recovered.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
+        use crate::dbt_pressure::Pressure;
+
+        let (_, initial, mut memory) = fixture(&[0x04, 1, 0xF4]);
+        let mut engine = DbtEngine::new_with_native_branch_publication(4 * JIT_MIB).unwrap();
+        // A large prior epoch leaves written pages behind after ordinary
+        // recycling. Its padding is never entered.
+        engine
+            .jit
+            .emit_block(&vec![0xD503_201F; engine.jit.capacity() / size_of::<u32>()])
+            .unwrap();
+        engine.recycle_jit();
+        engine
+            .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        let cached = &engine.block_cache[&ENTRY];
+        let links = cached.links;
+        let code = cached.code;
+        assert!(!links.is_null());
+        // SAFETY: the link record belongs to the current epoch.
+        let handle = unsafe { (*links).target.native_block.unwrap() };
+        let operands = engine.decoded_blocks[0].as_ptr();
+        let used = engine.jit.used();
+
+        let initial_pressure = PressureSample::default();
+        engine.cache_pressure = Some(CachePressure::new(initial_pressure));
+        let warning = initial_pressure.record(Pressure::Warning);
+        let now = Instant::now();
+        // SAFETY: the current cached block owns this slot, just as on a
+        // dispatcher miss. The raw pointer is never dereferenced after retire.
+        let mut missed = unsafe { &raw mut (*links).slots[0] };
+        let live_slot = missed;
+        engine.apply_cache_pressure(warning, || now, &mut missed);
+
+        assert_eq!(missed, live_slot);
+        assert_eq!(engine.jit.publication_limit(), 2 * JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 1);
+        assert_eq!(engine.jit.used(), used);
+        assert_eq!(engine.jit.entry_ptr(handle), Ok(code));
+        assert_eq!(engine.block_cache[&ENTRY].links, links);
+        assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
+
+        // Poll the same pressure through run, so no host notification can
+        // interfere with the test.
+        engine.simulated_pressure = [(warning, now)].into();
+        let mut cpu = initial.clone();
+        cpu.set(Register::Rax, 41);
+        let hits = engine.metrics.cache_hits;
+        let outcome = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(outcome.exit_reason, ExitReason::Halt);
+        assert_eq!(outcome.instructions_executed, 2);
+        assert_eq!(outcome.final_state.get(Register::Rax), 42);
+        assert_eq!(engine.metrics.cache_hits, hits + 1);
+
+        // The prior suffix is gone. Escalation takes the full retirement
+        // path and must invalidate all routes into the old epoch.
+        let critical = warning.record(Pressure::Critical);
+        engine.apply_cache_pressure(critical, || now, &mut missed);
+        assert!(missed.is_null());
+        assert_eq!(engine.jit.publication_limit(), JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 2);
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert_eq!(
+            engine.jit.entry_ptr(handle),
+            Err(JitError::InvalidCodeHandle)
+        );
+
+        engine.simulated_pressure = [(critical, now)].into();
+        let mut cpu = initial;
+        cpu.set(Register::Rax, 41);
+        let rebuilt = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(rebuilt.exit_reason, outcome.exit_reason);
+        assert_eq!(rebuilt.instructions_executed, outcome.instructions_executed);
+        assert_eq!(rebuilt.final_state, outcome.final_state);
+        assert_eq!(
+            engine.jit.entry_ptr(handle),
+            Err(JitError::InvalidCodeHandle)
+        );
+    }
+
+    #[test]
+    fn decode_scratch_survives_retry_without_overwriting_helper_operands() {
+        let code = [
+            0xB8, 7, 0, 0, 0, 0xF4, // mov eax, 7; hlt
+            0x04, 1, 0xF4, // shared ADD AL, 1; hlt
+            0x90, 0x48, 0xB8, 1, // nop; truncated mov rax, imm64
+        ];
+        let helper = ENTRY + 6;
+        let retry = ENTRY + 9;
+        let tail = ENTRY + code.len() as u64;
+        let (mut engine, _, mut memory) = fixture(&code);
+        engine
+            .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        let scratch = engine.decode_scratch.as_ptr();
+        assert!(engine.decoded_blocks.is_empty());
+
+        let code_used = engine.jit.used();
+        engine.jit.set_publication_limit(code_used);
+        assert!(matches!(
+            engine.select_block(helper, &memory, MAX_BLOCK_INSTRUCTIONS),
+            Err(ExitReason::JitCacheExhausted)
+        ));
+        assert!(engine.decoded_blocks.is_empty());
+        assert_eq!(engine.jit.used(), code_used);
+        engine.jit.set_publication_limit(engine.jit.capacity());
+        engine
+            .select_block(helper, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+        assert_eq!(engine.decoded_blocks.len(), 1);
+        let operands = engine.decoded_blocks[0].as_ptr();
+        assert_ne!(operands, scratch);
+
+        assert!(matches!(
+            engine.select_block(retry, &memory, MAX_BLOCK_INSTRUCTIONS),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address))) if address == tail
+        ));
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+        assert_eq!(engine.decode_scratch.len(), 1);
+
+        let remainder = [0, 0, 0, 0, 0, 0, 0, 0xF4];
+        memory
+            .map_region_with_data(
+                tail,
+                remainder.len(),
+                MemoryPermissions::READ_EXECUTE,
+                &remainder,
+            )
+            .unwrap();
+        let mut cpu = CpuState::new(retry, 0);
+        let result = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 3);
+        assert_eq!(result.final_state.get(Register::Rax), 1);
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+
+        let mut cpu = CpuState::new(helper, 0);
+        cpu.set(Register::Rax, 41);
+        let hits = engine.metrics.cache_hits;
+        let result = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(result.final_state.get(Register::Rax), 42);
+        assert_eq!(engine.metrics.cache_hits, hits + 1);
+        assert_eq!(engine.decoded_blocks.len(), 1);
+        assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
+    }
+
+    #[test]
+    fn only_shared_semantics_blocks_keep_decoded_instructions() {
+        // A linkable native block with a checked read, followed by a block whose
+        // 8-bit ADD calls the shared semantics with an instruction pointer.
+        let code = [
+            0x48, 0x8B, 0x05, 0x05, 0, 0, 0, // mov rax, [rip + 5]
+            0xEB, 0x00, // jmp to the next instruction
+            0x04, 0x01, // add al, 1
+            0xF4, // hlt
+            41, 0, 0, 0, 0, 0, 0, 0, // data
+        ];
+        let (mut engine, initial, mut memory) = fixture(&code);
+        let expected =
+            interpreted_with_cpu(initial.clone(), &code, MemoryPermissions::READ_EXECUTE, 100);
+        assert_eq!(expected.exit_reason, ExitReason::Halt);
+        assert_eq!(expected.final_state.get(Register::Rax), 42);
+        for _ in 0..2 {
+            let mut cpu = initial.clone();
+            let actual = engine.run(&mut cpu, &mut memory, 100);
+            assert_eq!(actual.exit_reason, expected.exit_reason);
+            assert_eq!(actual.final_state, expected.final_state);
+            assert_eq!(actual.instructions_executed, 4);
+            let profile = engine.profile();
+            assert_eq!(profile.cached_source_bytes, 12);
+            assert_eq!(profile.retained_instruction_bytes, 2 * size_of::<Insn>());
+        }
+        assert_eq!(engine.metrics.blocks_compiled, 2);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+
+        engine.recycle_jit();
+        assert_eq!(engine.profile().retained_instruction_bytes, 0);
+        assert_eq!(engine.profile().cached_source_bytes, 0);
+        let mut cpu = initial;
+        let actual = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(actual.exit_reason, expected.exit_reason);
+        assert_eq!(actual.final_state, expected.final_state);
+        assert_eq!(actual.instructions_executed, 4);
+    }
+
+    #[test]
     fn wave55_recycle_discards_link_targets_and_recompiles() {
         let code = counted_loop(200);
         let (mut engine, mut cpu, mut memory) = fixture(&code);
@@ -5221,6 +5916,65 @@ mod tests {
         assert_eq!(second.exit_reason, ExitReason::Halt);
         assert_eq!(second.final_state, first.final_state);
         assert_eq!(second.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn failed_publications_release_only_unpublished_link_records() {
+        // Each block ends at a conditional jump with two distinct static
+        // successors. Outgoing links exercise the native branch emitter.
+        const BLOCK: [u8; 9] = [0xB8, 7, 0, 0, 0, 0x74, 1, 0x90, 0xF4];
+        let code = BLOCK.repeat(LINK_CHUNK + 1);
+        for native in [false, true] {
+            let (mut engine, mut cpu, mut memory) = fixture(&code);
+            engine.native_branch_publication = native;
+            let hard_limit = engine.jit.capacity();
+            for published in [0, 1, LINK_CHUNK] {
+                engine.jit.set_publication_limit(hard_limit);
+                for index in 0..published {
+                    let address = ENTRY + (index * BLOCK.len()) as u64;
+                    assert!(
+                        engine
+                            .select_block(address, &memory, MAX_BLOCK_INSTRUCTIONS)
+                            .is_ok()
+                    );
+                }
+                let chunks = engine.links.chunks.len();
+                let used = engine.links.used;
+                let jit_used = engine.jit.used();
+                let existing = engine.block_cache.get(&ENTRY).map(|block| block.links);
+                let failed_address = ENTRY + (published * BLOCK.len()) as u64;
+                engine.jit.set_publication_limit(jit_used);
+                for _ in 0..=LINK_CHUNK {
+                    assert!(matches!(
+                        engine.select_block(failed_address, &memory, MAX_BLOCK_INSTRUCTIONS),
+                        Err(ExitReason::JitCacheExhausted)
+                    ));
+                    assert_eq!(
+                        (engine.links.chunks.len(), engine.links.used),
+                        (chunks, used)
+                    );
+                    assert_eq!(engine.jit.used(), jit_used);
+                    assert!(!engine.block_cache.contains_key(&failed_address));
+                    assert_eq!(
+                        engine.block_cache.get(&ENTRY).map(|block| block.links),
+                        existing
+                    );
+                }
+            }
+
+            engine.jit.set_publication_limit(hard_limit);
+            cpu.rip = ENTRY + (LINK_CHUNK * BLOCK.len()) as u64;
+            let budget = MAX_BLOCK_INSTRUCTIONS * 2;
+            let result = engine.run(&mut cpu, &mut memory, budget);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(result.final_state.get(Register::Rax), 7);
+            let mut first = CpuState::new(ENTRY, 0);
+            let cache_hits = engine.metrics.cache_hits;
+            let result = engine.run(&mut first, &mut memory, budget);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(result.final_state.get(Register::Rax), 7);
+            assert!(engine.metrics.cache_hits > cache_hits);
+        }
     }
 
     #[test]
@@ -7096,8 +7850,10 @@ mod tests {
 
     /// mov ecx, count; xor eax, eax; L: add rax, 3; sub rcx, 1; jnz L; hlt.
     /// 2 + 3 * count + 1 instructions.
-    fn counted_loop(count: u8) -> Vec<u8> {
-        let mut code = vec![0xB9, count, 0, 0, 0, 0x31, 0xC0];
+    fn counted_loop(count: u32) -> Vec<u8> {
+        let mut code = vec![0xB9];
+        code.extend_from_slice(&count.to_le_bytes());
+        code.extend_from_slice(&[0x31, 0xC0]);
         let head = ENTRY + code.len() as u64;
         code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x03, 0x48, 0x83, 0xE9, 0x01, 0x75]);
         let next = ENTRY + code.len() as u64 + 1;
@@ -7325,6 +8081,55 @@ mod tests {
         // Followed links skip the dispatcher, so it entered native code far
         // fewer times than blocks ran.
         assert!(engine.metrics.dbt_dispatches < 20, "{:?}", engine.metrics);
+    }
+
+    #[test]
+    fn register_packed_float_helpers_keep_verified_loop_links() {
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut cpu = link_cpu();
+        cpu.gpr[Register::Rcx as usize] = 200;
+        cpu.gpr[Register::Rdx as usize] = ENTRY + 32;
+        cpu.xmm[1] = 0x3f80_0000_3f80_0000_3f80_0000_3f80_0000;
+        for (source, register_source) in [(0xc1, true), (0x02, false)] {
+            // ADDPS and MULPS read XMM1 or an aligned constant at [RDX].
+            // SUB ECX,1; JNZ back to ADDPS; HLT.
+            let mut code = vec![
+                0x0f, 0x58, source, 0x0f, 0x59, source, 0x83, 0xe9, 0x01, 0x75, 0xf5, 0xf4,
+            ];
+            code.resize(32, 0);
+            code.extend_from_slice(&cpu.xmm[1].to_le_bytes());
+
+            let expected = interpreted_with_cpu(cpu.clone(), &code, permissions, 10_000);
+            assert_eq!(expected.exit_reason, ExitReason::Halt);
+            assert_eq!(expected.instructions_executed, 801);
+            assert_eq!(expected.final_state.rip, ENTRY + 12);
+            assert_eq!(expected.final_state.gpr[Register::Rcx as usize], 0);
+            assert_eq!(
+                expected.final_state.xmm[0],
+                0x4348_0000_4348_0000_4348_0000_4348_0000
+            );
+            assert_eq!(expected.final_state.mxcsr, cpu.mxcsr);
+            assert_eq!(
+                expected.final_state.flags,
+                RFlags {
+                    zf: true,
+                    pf: true,
+                    ..RFlags::default()
+                }
+            );
+            for linking in [false, true] {
+                let (actual, engine) =
+                    translated_with_cpu(cpu.clone(), &code, permissions, 10_000, linking);
+                assert_eq!(actual, expected);
+                assert_eq!(engine.metrics.interpreter_fallbacks, 400);
+                let links = engine.link_metrics.links_followed;
+                if linking && register_source {
+                    assert!(links >= 190, "{links}");
+                } else {
+                    assert_eq!(links, 0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -7727,25 +8532,36 @@ mod tests {
         // C: mov [rdi], cl; sub rcx, 1; jnz B; hlt
         // Each pass rewrites B's immediate with the counter, then branches
         // back to B, which the dispatcher verified in the current epoch.
-        let b = ENTRY + 12;
-        let mut code = vec![0xB9, 4, 0, 0, 0, 0xBF];
-        code.extend_from_slice(&((b + 3) as u32).to_le_bytes());
-        code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC0, 0x01, 0xEB, 0x00]);
-        code.extend_from_slice(&[0x88, 0x0F, 0x48, 0x83, 0xE9, 0x01, 0x75]);
-        let next = ENTRY + code.len() as u64 + 1;
-        code.push(rel8(next, b));
-        code.push(0xF4);
+        for register_helper in [false, true] {
+            let b = ENTRY + 12;
+            let mut code = vec![0xB9, 4, 0, 0, 0, 0xBF];
+            code.extend_from_slice(&((b + 3) as u32).to_le_bytes());
+            code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC0, 0x01, 0xEB, 0x00]);
+            code.extend_from_slice(&[0x88, 0x0F]);
+            if register_helper {
+                // ADDPS XMM0,XMM0 follows the code-writing store in C.
+                code.extend_from_slice(&[0x0F, 0x58, 0xC0]);
+            }
+            code.extend_from_slice(&[0x48, 0x83, 0xE9, 0x01, 0x75]);
+            let next = ENTRY + code.len() as u64 + 1;
+            code.push(rel8(next, b));
+            code.push(0xF4);
 
-        let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
-        let engine = agree_three_ways(&code, rwx, 1_000);
-        let expected = interpreted(&code, rwx, 1_000);
-        // 1 + 4 + 3 + 2: every pass used the immediate the previous one wrote.
-        assert_eq!(expected.final_state.get(Register::Rax), 10);
-        assert!(
-            engine.link_metrics.targets_retired >= 2,
-            "{:?}",
-            engine.link_metrics
-        );
+            let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
+            let engine = agree_three_ways(&code, rwx, 1_000);
+            let expected = interpreted(&code, rwx, 1_000);
+            // 1 + 4 + 3 + 2: every pass used the immediate the previous one wrote.
+            assert_eq!(expected.final_state.get(Register::Rax), 10);
+            assert_eq!(
+                engine.metrics.interpreter_fallbacks,
+                if register_helper { 4 } else { 0 }
+            );
+            assert!(
+                engine.link_metrics.targets_retired >= 2,
+                "{:?}",
+                engine.link_metrics
+            );
+        }
     }
 
     #[test]

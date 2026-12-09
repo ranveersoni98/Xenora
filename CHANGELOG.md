@@ -181,6 +181,23 @@ exact revision and known limitations.
 
 - Added a live standalone RTS0 root-signature creation path for guest graphics and generalized its bounded descriptor-table runtime. `xenora_graphics.dll!XenoraCreateRootSignatureRts0` reads an aligned, bounded RTS0 payload from guest memory, decodes it through the shared root-signature codec, rejects malformed trailing or gapped bytes, and admits root signatures whose pixel-visible `t0` SRV and `s0` sampler bindings are unambiguous. Tables may use multi-descriptor SRV/sampler ranges with explicit or `APPEND` offsets and additional unused non-pixel tables; execution validates that each whole declared table fits the bound 64-descriptor heap and resolves register zero through the declared offset. Cross-device descriptor heaps, views and root signatures are rejected. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags remain explicit errors. Loader tests cover RTS0 creation validation, appended-range resolution, heap-capacity rejection, cross-device rejection and end-to-end textured execution; Metal reflection now validates the fixed translated texture/sampler binding contract, but arbitrary guest root-signature reflection is not yet implemented.
 
+### Changed
+
+- Keep verified ARM64 dynamic binary translation links across successful register-only legacy packed single-precision addition and multiplication. Memory operands and fault paths keep their existing invalidation rules (#3012).
+- Under hosted JIT memory pressure, offer whole pages from older translation epochs for reuse while preserving current code that fits the lower limit. Retire the current epoch when no safe suffix can be reclaimed (#3012).
+- Reuse one bounded instruction-decode buffer across ARM64 translations. Only translations whose helpers embed decoded operand addresses retain an owned instruction array (#3012).
+- Lower small 64-bit guest register additions and subtractions to one ARM64 arithmetic instruction when guest flags are dead. Other operand forms and live-flags paths retain their existing handling (#3012).
+- Decode binary frame headers directly from the macOS app receive buffer. Verified frames retain their own pixels, with one fewer full-packet copy (#3012).
+- Stream the validated RGBA buffer directly to the hosted binary presentation consumer, eliminating one supervisor packet allocation and pixel copy per frame (#3012).
+- Use ARM64 polynomial multiplication for guest carry-less multiply when supported. All instruction selectors and independently authored guest vectors passed. Both loaded-host repetitions improved the crypto loop median (#3012).
+- Execute the four guest AES round instructions with ARM64 AES intrinsics when available. The authored crypto loop passed exact-output checks and ran faster through both the interpreter and DBT on an Apple M1 Max (#3012).
+- Write hosted PE frame replies directly from the validated RGBA slice. This removes one worker allocation and full-pixel copy per accepted frame (#3012).
+- Capture cold DBT source bytes in bounded stack storage during decode and allocate their exact retained length once. The checked-memory fixture improved in five paired cold runs on a loaded M1 Max (#3012).
+- Compare warm DBT source bytes in one checked bounded read when the first guest mapping covers the block and grants read and execute access. Execute-only code and split mappings still use bytewise verification. The change passed local permission and native-link regressions and reduced warm time in the authored add-chain, checked-memory and CPU frame loops (#3012).
+- Add hosted JIT memory profiles for modeled 8, 16 and 24 GiB limits. macOS pressure notifications lower native-code publication limits and make retired code pages eligible for reuse. Focused native tests exercise modeled pressure and recovery on Apple M1 Max. Physical low-memory validation remains open (#3012).
+
+- Drop decoded instruction arrays after publishing native-only ARM64 translations and compute flag liveness without a per-block heap allocation. The opt-in DBT benchmark reports guest source and retained decoded payload. Two authored workloads showed lower peak process footprint on a loaded Apple M1 Max. Their CPU timing does not establish a general throughput gain ([Overdrive report](docs/performance/overdrive.md), #3012).
+
 ### Added
 
 - Add `xenora doctor` to report the build architecture and macOS release and check explicitly supplied PE headers and directory paths without opening a guest or writing to disk (#3015).
@@ -202,6 +219,24 @@ exact revision and known limitations.
 
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 
+- Report the effective hosted JIT memory policy in the opt-in worker ledger, including detected RAM, the applied override decision, actual mapped capacity and pressure observer registration (#3012).
+
+- Measure native compute pipeline creation with and without a prepared Metal binary archive. The standalone SDK probe verifies strict hits, a controlled miss and exact GPU output (#3012).
+
+- Benchmark one versus two render encoders for the same two Metal draws. The standalone SDK probe verifies every pixel and reports render, completion and readback separately (#3012).
+
+- Extend the authored sparse-memory stress harness to check 64 MiB logical commitments at 16 and 32 MiB materialized payload caps, refusal without partial writes, zeroed recommit and release (#3012).
+
+- Document the native CoreAudio ring snapshots and measured HAL client intervals for the authored XAudio2 and WASAPI witness (#3012).
+
+- Add a native SDK Metal I/O benchmark that measures prepared-file encoding, completion and host readback with exact authored bytes and matched queue settings (#3012).
+
+- Report the active Metal device’s argument-buffer tier, BC texture compression support, and threadgroup dimension and memory limits in the opt-in hosted worker ledger (#3012).
+
+- Add a native sustained CPU benchmark runner with public macOS thermal-state sampling, correctness checks and shareable host summaries (#3012).
+
+- Add an opt-in hosted PE worker memory report with macOS task footprint, resident memory and system compression/swap, guest virtual ranges and sparse XMem backing, JIT cache usage, and readings from the worker’s actual Metal device. It also tracks live CPU graphics resource payload. The counters have separate accounting scopes and the report marks unavailable readings explicitly (#3012).
+
 - Propagate a failed native or validation submission to the caller and refuse to re-execute the command list until it is reset, so partially applied work is never silently repeated. Fence waits that fail before submission remain retryable. A failed submission keeps its resources in flight until reset. Tests: `graphics_failed_submission`.
 
 - Expand the guest graphics ABI with `XenoraReserveGpuAddress`, `XenoraMapGpuAddress`, `XenoraUnmapGpuAddress`, `XenoraReleaseGpuAddress` and `XenoraTranslateGpuAddress`, plus the descriptor, reset and destroy exports above. All take Win64 arguments, validate writable outputs before writing and return their documented HRESULT. A guest-ABI unit test drives reserve, map, translate, rejection, unmap and release against independently authored guest memory. The runtime inventory is regenerated.
@@ -216,6 +251,8 @@ exact revision and known limitations.
 - Enforce the committed-container limit before publishing a new offline save. Existing saves remain readable and writable at capacity. Session shutdown reports now count live local-user and save handles (#3014).
 
 - Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.
+
+- Release unpublished link metadata when the ARM64 JIT cannot publish a block. Repeated cache-limit failures no longer grow the link arena, and previously published translations keep their links (#3012).
 
 ### Added
 

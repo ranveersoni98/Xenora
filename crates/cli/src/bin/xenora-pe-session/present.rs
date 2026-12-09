@@ -81,16 +81,15 @@ pub(super) fn write_message(mut writer: impl Write, message: &Message) -> io::Re
                     "frame RGBA byte count does not match its dimensions",
                 ));
             }
-            let mut payload = Vec::with_capacity(FRAME_HEADER + expected);
-            payload.extend_from_slice(&sequence.to_le_bytes());
-            payload.extend_from_slice(&width.to_le_bytes());
-            payload.extend_from_slice(&height.to_le_bytes());
-            payload.extend_from_slice(&presented_ns.to_le_bytes());
-            payload.extend_from_slice(sha256);
-            payload.extend_from_slice(rgba);
-            write_framed(&mut writer, TAG_FRAME, &payload)
+            let mut header = [0; FRAME_HEADER];
+            header[0..8].copy_from_slice(&sequence.to_le_bytes());
+            header[8..12].copy_from_slice(&width.to_le_bytes());
+            header[12..16].copy_from_slice(&height.to_le_bytes());
+            header[16..24].copy_from_slice(&presented_ns.to_le_bytes());
+            header[24..].copy_from_slice(sha256);
+            write_framed(&mut writer, TAG_FRAME, &[&header, rgba])
         }
-        Message::Done { frames } => write_framed(&mut writer, TAG_DONE, &frames.to_le_bytes()),
+        Message::Done { frames } => write_framed(&mut writer, TAG_DONE, &[&frames.to_le_bytes()]),
     }
 }
 
@@ -155,13 +154,16 @@ pub(super) fn frame_len(width: u32, height: u32) -> io::Result<usize> {
         .ok_or_else(|| invalid("frame byte count overflows"))
 }
 
-fn write_framed(writer: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > MAX_MESSAGE_BYTES {
+fn write_framed(writer: &mut impl Write, tag: u8, parts: &[&[u8]]) -> io::Result<()> {
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    if length > MAX_MESSAGE_BYTES {
         return Err(invalid("presentation message exceeds the bounded size"));
     }
     writer.write_all(&[tag])?;
-    writer.write_all(&(payload.len() as u32).to_le_bytes())?;
-    writer.write_all(payload)?;
+    writer.write_all(&(length as u32).to_le_bytes())?;
+    for part in parts {
+        writer.write_all(part)?;
+    }
     writer.flush()
 }
 
@@ -188,6 +190,8 @@ fn invalid(message: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+
     use super::{
         MAGIC, MAX_MESSAGE_BYTES, Message, frame_len, read_message, write_magic, write_message,
     };
@@ -290,6 +294,49 @@ mod tests {
     }
 
     #[test]
+    fn writes_the_original_pixels_through_short_writes() {
+        struct ShortWriter<'a> {
+            rgba: &'a [u8],
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+
+        impl Write for ShortWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                const RGBA_START: usize = 1 + 4 + 56;
+                if let Some(offset) = self.bytes.len().checked_sub(RGBA_START) {
+                    assert!(std::ptr::eq(bytes, &self.rgba[offset..]));
+                }
+                let count = bytes.len().min(7);
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let message = frame(17, 4, 3, 900);
+        let Message::Frame { rgba, .. } = &message else {
+            unreachable!();
+        };
+        let mut writer = ShortWriter {
+            rgba,
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        write_message(&mut writer, &message).unwrap();
+        assert_eq!(&writer.bytes[..5], &[b'F', 104, 0, 0, 0]);
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(
+            read_message(writer.bytes.as_slice()).unwrap(),
+            Some(message)
+        );
+    }
+
+    #[test]
     fn write_refuses_a_frame_whose_bytes_do_not_match_its_dimensions() {
         let message = Message::Frame {
             sequence: 1,
@@ -299,7 +346,10 @@ mod tests {
             sha256: [0; 32],
             rgba: vec![0; 3],
         };
-        let error = write_message(Vec::new(), &message).unwrap_err();
+        let mut bytes = Vec::new();
+        let error = write_message(&mut bytes, &message).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("RGBA byte count"), "{error}");
+        assert!(bytes.is_empty());
     }
 }

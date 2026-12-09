@@ -2,7 +2,10 @@
 //! SKYFALL V73 media boundary tests. Expected clock positions are computed
 //! with test-local rational arithmetic, not by calling the implementation.
 
-use xenora_media::{AvSynchronizer, MEDIA_UNITS_PER_SECOND as UNITS, SyncAction, TimestampedFrame};
+use xenora_media::{
+    AvSynchronizer, LoopMode, MEDIA_UNITS_PER_SECOND as UNITS, SyncAction, SyncConfig,
+    TimestampedFrame,
+};
 
 /// Independent oracle: floor(samples * units_per_second / sample_rate).
 fn oracle_units(samples: u128, sample_rate: u32) -> u64 {
@@ -115,6 +118,47 @@ fn seek_while_paused_discards_queue_and_resume_starts_at_seek_point() {
             frame_id: 2,
             late_by_units: 0,
         }
+    );
+}
+
+#[test]
+fn seek_after_loop_exhaustion_restores_the_loop_budget() {
+    // IRONHEART V1: resolves the SKYFALL V73 open question. A seek abandons
+    // the current pass, so replaying after a seek must loop again rather
+    // than reporting end-of-stream from the exhausted previous pass.
+    let config = SyncConfig {
+        loop_mode: LoopMode::Count(1),
+        ..SyncConfig::default()
+    };
+    let sync = AvSynchronizer::new(48_000, UNITS, config).unwrap();
+    for pass in 0..2 {
+        sync.push_frame(frame(1, 0, UNITS)).unwrap();
+        sync.finish_input().unwrap();
+        sync.advance_audio_samples(48_000).unwrap();
+        assert!(matches!(
+            sync.evaluate().unwrap(),
+            SyncAction::Present { frame_id: 1, .. }
+        ));
+        let after = sync.evaluate().unwrap();
+        if pass == 0 {
+            assert_eq!(after, SyncAction::LoopRestarted { completed_loops: 1 });
+        } else {
+            assert_eq!(after, SyncAction::EndOfStream);
+        }
+    }
+    // The finite loop budget is now exhausted. Seeking to the start begins
+    // a new playback pass with a fresh budget.
+    sync.seek_units(0).unwrap();
+    sync.push_frame(frame(1, 0, UNITS)).unwrap();
+    sync.finish_input().unwrap();
+    sync.advance_audio_samples(48_000).unwrap();
+    assert!(matches!(
+        sync.evaluate().unwrap(),
+        SyncAction::Present { frame_id: 1, .. }
+    ));
+    assert_eq!(
+        sync.evaluate().unwrap(),
+        SyncAction::LoopRestarted { completed_loops: 1 }
     );
 }
 

@@ -173,6 +173,30 @@ prevents publication. Once a file is published, it remains available if the
 output stream closes before receiving `done`. Pass that export to a later
 worker with `--startup-file` when an authored guest needs to resume from it.
 
+### Record a replay plan
+
+Add `--record-replay PATH` to an interactive CLI session to save its numeric
+inputs as a replay plan. Recording enables the deterministic guest clock.
+An input enters the plan after the worker produces a frame, returns to its
+input boundary, and the launcher flushes that frame to its output.
+The plan contains at most 64 decimal lines. A clean stop before any inputs
+produces an empty plan. `--record-replay` and `--replay` apply to separate runs.
+
+```sh
+printf '10\n21\n10\nstop\n' | xenora-pe-session --experimental \
+    --pe authored-session.exe --record-replay ./session.txt
+xenora-pe-session --experimental --pe authored-session.exe --replay ./session.txt
+```
+
+Use the same executable, package, startup data, environment, arguments, and
+graphics backend for playback. The plan contains only the acknowledged
+numeric inputs. The destination must be new, in an existing directory.
+After a clean worker exit, the launcher publishes any requested guest-file
+export, then the recording, then writes `done`. Each file has an independent
+publication step. A later write or publication failure leaves earlier
+published files available. Filesystem operations use ordinary host I/O and
+can delay shutdown on a slow filesystem.
+
 ## Xenora.app
 
 Open **Authored PE Session** in the main window. Select the authored EXE,

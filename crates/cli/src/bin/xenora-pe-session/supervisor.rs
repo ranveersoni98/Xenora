@@ -10,6 +10,7 @@ use xenora::guest_file_export::{GuestExport, SupervisorExport};
 use super::Options;
 use super::host_output::{self, HostOutput, Report};
 use super::input;
+use super::recording::ReplayRecording;
 use super::wire::{self, MAX_FRAMES, Reply, Request};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -291,6 +292,11 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
         .map(input::read_replay)
         .transpose()
         .map_err(Failure::Session)?;
+    let mut recording = options
+        .record_replay
+        .as_deref()
+        .map(ReplayRecording::stage)
+        .transpose()?;
     let deadline = Instant::now() + options.phase_limit;
     let started = Instant::now();
     let mut worker = WorkerProcess::start(options)?;
@@ -310,7 +316,7 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
     loop {
         let request = worker.wait_for_input(&mut requests, options.phase_limit)?;
         let deadline = Instant::now() + options.phase_limit;
-        if matches!(request, Request::Stop) {
+        let Request::Input(input) = request else {
             worker.send_request(request, deadline, "shutdown")?;
             worker.finish(deadline)?;
             if let Some(export) = worker.export.take() {
@@ -320,9 +326,16 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
                 }
                 export.publish()?;
             }
+            if let Some(recording) = recording.take() {
+                host_output::check_connection()?;
+                if Instant::now() >= deadline {
+                    return Err(Failure::Deadline("shutdown"));
+                }
+                recording.publish()?;
+            }
             output.publish(Report::Done(frames), deadline, "shutdown")?;
             return Ok(());
-        }
+        };
         if frames == MAX_FRAMES {
             return Err(Failure::Session(format!(
                 "session accepts at most {MAX_FRAMES} inputs"
@@ -358,6 +371,9 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
             deadline,
             "frame",
         )?;
+        if let Some(recording) = &mut recording {
+            recording.accept(input);
+        }
     }
 }
 

@@ -195,6 +195,8 @@ exact revision and known limitations.
 - Report the CoreAudio device count, default output availability, and controllers visible to GameController in `xenora doctor` (#3035).
 - Expose the main translation engine's observed CPU counters through opt-in ordinary and persistent XTRE launch reports (#3036).
 - Accept GDeflate in host storage requests through the bounded CPU decoder and reserve its output capacity before asynchronous dispatch (#3022).
+- Report the admitted descriptor, available slots, and auto-submit threshold through the experimental guest DirectStorage queue query methods (#3038).
+- Record verified interactive PE-session inputs with `--record-replay` and publish the replay plan after a clean worker exit (#3039).
 
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 

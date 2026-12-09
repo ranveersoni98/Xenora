@@ -370,6 +370,12 @@ impl AvSynchronizer {
 
     /// Seeks the master clock and discards queued not-yet-presented frames.
     /// The caller is responsible for feeding replacement frames after the seek.
+    ///
+    /// A seek abandons the current playback pass, so the completed-loop
+    /// count resets with the clock: replaying after a seek receives the
+    /// configured loop budget again instead of ending immediately once a
+    /// previous pass exhausted it (the SKYFALL V73 open policy question,
+    /// resolved here in favor of seek-restarts-playback semantics).
     pub fn seek_units(&self, position_units: u64) -> Result<()> {
         let mut state = self.inner.lock()?;
         if position_units > state.duration_units {
@@ -380,6 +386,7 @@ impl AvSynchronizer {
         state.last_frame_end = None;
         state.input_finished = false;
         state.last_presented = None;
+        state.completed_loops = 0;
         Ok(())
     }
 

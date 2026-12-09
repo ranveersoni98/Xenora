@@ -18,8 +18,13 @@ from log_analyzer import analyze, redact  # noqa: E402
 SCHEMA_VERSION = 1
 DOCTOR_FACT_ALLOWLIST = (
     "xenora_version", "target", "build_architecture", "macos_release",
-    "cpu_brand", "physical_memory_bytes", "logical_cpu_cores",
-    "metal_backend", "metal_default_device",
+    "macos_build", "cpu_brand", "physical_memory_bytes", "logical_cpu_cores",
+    "performance_cores", "efficiency_cores", "swap_used_mib",
+    "memory_pressure_level", "metal_backend", "metal_default_device",
+    "metal_has_unified_memory", "metal_is_low_power",
+    "metal_supports_raytracing", "metal_argument_buffers_support",
+    "metal_recommended_working_set_bytes", "metal_max_buffer_length",
+    "audio_backend_configured", "audio_interpolation_configured",
 )
 
 

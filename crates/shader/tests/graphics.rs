@@ -194,15 +194,13 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     let error = compile_graphics(Gfx1030, VARYING_VS, &early).unwrap_err();
     assert_stage_error(&error, "pixel", 0, "pixel VGPRs 0 and 1 are reserved");
 
+    // PHOENIX_V70_BARYCENTRIC: reading v0 as a source is now legal: the
+    // lifter seeds VGPR0 with the hardware barycentric I input.
     let mut reserved_src = fixture.to_vec();
     reserved_src[20] = 0; // Low byte of VOP3 SRC0, replace v8 with v0.
-    let error = compile_graphics(Gfx1030, VARYING_VS, &reserved_src).unwrap_err();
-    assert_stage_error(
-        &error,
-        "pixel",
-        16,
-        "source VGPR is uninitialized or reserved",
-    );
+    let barycentric_src = compile_graphics(Gfx1030, VARYING_VS, &reserved_src).unwrap();
+    assert!(barycentric_src.ir.contains("barycentric.f32 0"));
+    assert!(barycentric_src.msl.contains("[[barycentric_coord]]"));
 }
 
 #[test]

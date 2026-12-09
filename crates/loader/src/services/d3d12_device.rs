@@ -1591,7 +1591,10 @@ fn phoenix_v368_placed_shape(raw:&[u8;64],cv:&[u8;20],layout:u64)->Option<(u64,b
     if read32(raw,0)!=3||read64(raw,8)!=0||read16(raw,28)!=1||read16(raw,30)!=1||read32(raw,36)!=1||read32(raw,40)!=0||read32(raw,44)!=0||!matches!(layout,3|6)||raw[56..60].iter().any(|&b|b!=0){return None;}
     if !(1..=4096).contains(&read64(raw,16))||!(1..=4096).contains(&read32(raw,24)){return None;}
     if depth {
-        if flags!=2||read32(cv,0)!=20{return None;}
+        // PHOENIX_V70_DEPTH_FLAGS: guest depth descs carry opaque Xbox
+        // bits 23+26 (observed 0x04800002, rerun #33); interpret only the
+        // D3D12 depth-stencil bit like the color branch's extension mask.
+        if flags&!0x04F00007!=0||flags&2==0||read32(cv,0)!=20{return None;}
         let z=f32::from_bits(read32(cv,4));if !z.is_finite()||!(0.0..=1.0).contains(&z){return None;}
     }else{
         // Color formats sized by the standard model below: optimized-clear

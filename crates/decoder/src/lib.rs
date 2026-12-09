@@ -283,6 +283,32 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return Ok((Instruction::NativeSqrtF32{dst:((first>>17)&255)as u8,src},len));
     }
 
+    // PHOENIX_V70_FMAC_VOP3: GFX10 VOP3A v_fmac_f32 (opcode 299,
+    // bits 16-25 = 0x12b; RDNA2 meta V_FMAC_F32 bits 0xd52b0000):
+    // vdst = vdst + vsrc0 * vsrc1, no modifiers, SRC2 unused. Maps to the
+    // existing NativeFmacF32 contract (graphics lifter already executes
+    // the accumulator form). Bounded: modifier bits in dword0 [15:8]
+    // clear, SRC0 scalar/VGPR/fp32-inline, SRC1 a VGPR, SRC2 field zero.
+    if first&0xffff_0000==0xd52b_0000 {
+        if (first>>8)&0xff!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifiers are outside the bounded contract"));}
+        let second=word(bytes,8)?;
+        let sel0=second&0x1ff;
+        let src0=if let Some(bits)=phoenix_v13_fp32_inline(sel0){
+            VectorSource::Immediate(bits)
+        }else if sel0<=105 {
+            VectorSource::Scalar(sel0 as u8)
+        }else if (256..=511).contains(&sel0) {
+            VectorSource::Register(sel0 as u8)
+        }else{
+            return Err(unsupported("v_fmac_f32","unsupported SRC0 selector"));
+        };
+        let sel1=(second>>9)&0x1ff;
+        if !(256..=511).contains(&sel1) {return Err(unsupported("v_fmac_f32","SRC1 must be a VGPR"));}
+        if (second>>18)&0x1ff!=0 {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
+        if second>>27!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifier bits must be clear"));}
+        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1:(sel1-256)as u8},8));
+    }
+
     // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),
     // v_readfirstlane_b32 dst, src. Same source-selector policy as the
     // reciprocal form above; the destination is a VGPR.

@@ -604,6 +604,9 @@ pub enum Instruction {
     NativeCompressedExport { target: u8, sources: [u8;2], done: bool, valid_mask: bool },
     NativeLogF32 { dst: u8, src: VectorSource },
     NativeRcpF32 { dst: u8, src: VectorSource }, // PHOENIX_V59_RCP
+    // PHOENIX_V70_SQRT: GFX10 VOP1 opcode 51 (bits 9-16), v_sqrt_f32
+    // (LLVM V_SQRT_F32 = 0x33). Mirrors the NativeRcpF32 contract.
+    NativeSqrtF32 { dst: u8, src: VectorSource },
     // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2, v_readfirstlane_b32.
     // Destination VGPR receives the source value of lane 0 of the wave.
     NativeReadFirstLane { dst: u8, src: VectorSource },
@@ -1016,6 +1019,13 @@ pub enum Instruction {
         resource: u8,
         /// Data mask selecting R, G, B and A components as in image_sample_lz.
         dmask: u8,
+        /// PHOENIX_V70_DIM5_ARRAY: third coordinate VGPR (array index) for
+        /// DIM=5 (SQ_RSRC_IMG_2D_ARRAY) loads; `None` for plain 2D.
+        array_coord: Option<u8>,
+        /// PHOENIX_V70_DIM5_ARRAY: TFE bit set; one fail-flag VGPR follows
+        /// the data destinations at dst+popcount(dmask) (AMD ISA: written
+        /// on fetch NACK; executors model it as out-of-bounds ? 1 : 0).
+        tfe: bool,
     },
     /// MIMG image_load_mip 2D RGBA8 typed texel read at an explicit integer mip.
     ImageLoadMip {
@@ -1298,6 +1308,7 @@ impl Instruction {
             Self::NativeCompressedExport { .. } => "exp",
             Self::NativeLogF32 { .. } => "v_log_f32_e32",
             Self::NativeRcpF32 { .. } => "v_rcp_f32_e32",
+            Self::NativeSqrtF32 { .. } => "v_sqrt_f32_e32",
             Self::NativeReadFirstLane { .. } => "v_readfirstlane_b32_e32",
             Self::NativeCmpVop3Mixed { op, .. } => op.assembly_name(),
             Self::ScalarPointerLoad { dwords: 1, .. } => "s_load_dword",
@@ -1991,7 +2002,7 @@ impl fmt::Display for Instruction {
             Self::NativeSampleArrayL { dst,coord,resource,sampler,dmask } | Self::NativeGather4Lz { dst,coord,resource,sampler,dmask } => write!(formatter," v{dst}, v{coord}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeBufferLoad3 { dst,address,resource } => write!(formatter," v{dst}, v{address}, s{resource} offen"),
             Self::NativeCompressedExport { target,sources,done,valid_mask } => write!(formatter," mrt{target}, v{}, v{} compr done:{done} vm:{valid_mask}",sources[0],sources[1]),
-            Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } | Self::NativeReadFirstLane { dst,src } => write!(formatter," v{dst}, {src}"),
+            Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } | Self::NativeSqrtF32 { dst,src } | Self::NativeReadFirstLane { dst,src } => write!(formatter," v{dst}, {src}"),
             Self::NativeCmpVop3Mixed { sdst,src0,src1,.. } => write!(formatter," s{sdst}, {src0}, {src1}"),
             Self::ScalarPointerLoad { dst,base,offset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], {offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::VectorBinaryMixedVop3 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),
@@ -2359,6 +2370,7 @@ impl fmt::Display for Instruction {
                 coord,
                 resource,
                 dmask,
+                ..
             }
             | Self::ImageLoadMip {
                 dst,

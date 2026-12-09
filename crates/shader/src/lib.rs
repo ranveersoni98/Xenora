@@ -5798,7 +5798,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             Instruction::NativeScalarAddF32{..} | Instruction::NativeCndmaskImmediate{..} => return Err(error("V17 requires explicit native scalar/VCC state")),
             Instruction::NativeReadLane{..} | Instruction::NativeReadFirstLane{..} | Instruction::NativeCmpVop3Mixed{..} | Instruction::NativeCmpxEqU32{..} | Instruction::NativeNullMove | Instruction::NativeCmpxEqU32Mixed{..} | Instruction::NativeImageSample2d{..} | Instruction::NativeScalarPointerLoadReg{..} => return Err(error("V16 needs native Wave64 semantics")),
             Instruction::NativeBinaryF32Vop3{..} | Instruction::NativeFmaF32{..} | Instruction::NativeFmacF32{..} | Instruction::NativeMaskLogic{..} | Instruction::NativeMaskPair{..} | Instruction::NativeFloatTripleMixed{..} | Instruction::NativeFloatTriple{..} | Instruction::NativeExpF32{..} | Instruction::NativeBufferLoad4Offset{..} | Instruction::NativeImageStore{..} => return Err(error("V15 requires explicit native execution ABI")),
-            Instruction::NativeWaitCounts{..} | Instruction::NativeSampleArrayL{..} | Instruction::NativeGather4Lz{..} | Instruction::NativeBufferLoad3{..} | Instruction::NativeCompressedExport{..} | Instruction::NativeRcpF32{..} | Instruction::NativeLogF32{..} => return Err(error("native V14 instruction requires native resource/execution ABI")),
+            Instruction::NativeWaitCounts{..} | Instruction::NativeSampleArrayL{..} | Instruction::NativeGather4Lz{..} | Instruction::NativeBufferLoad3{..} | Instruction::NativeCompressedExport{..} | Instruction::NativeSqrtF32{..} | Instruction::NativeRcpF32{..} | Instruction::NativeLogF32{..} => return Err(error("native V14 instruction requires native resource/execution ABI")),
             Instruction::ScalarPointerLoad {..} => return Err(error("raw scalar pointer requires native resource ABI")),
             Instruction::InterpolateMove {..} => return Err(error("interpolation move requires primitive parameter ABI")),
             Instruction::VectorBinaryVop3 {
@@ -6951,6 +6951,13 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             | Instruction::ImageLoadMip {
                 dst, coord, dmask, ..
             } => {
+                // PHOENIX_V70_DIM5_ARRAY: the wave/lib lifter has no
+                // texture-array form yet; the graphics lifter executes
+                // DIM5 loads. Reject precisely instead of misreading the
+                // array index as a mip level.
+                if matches!(instruction.instruction, Instruction::ImageLoad { array_coord: Some(_), .. }) {
+                    return Err(error("DIM5 2D-array image_load is outside the wave lifter subset"));
+                }
                 if image_store_pending {
                     return Err(error("image load before the typed-store wait"));
                 }
@@ -9390,6 +9397,7 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             Instruction::NativeCndmaskImmediate{..}=>true,
             // PHOENIX_V59_RCP
             Instruction::NativeRcpF32{src,..}=>source_ok(src),
+            Instruction::NativeSqrtF32{src,..}=>source_ok(src),
             // PHOENIX_V70_READFIRSTLANE: admitted by the gate; the lifter
             // additionally proves the source lane-uniform (or the wave
             // compilers execute the true lane-0 read).
@@ -10229,7 +10237,7 @@ fn phoenix_v56_sgpr_effect(ins:Instruction)->Option<Option<(u8,u8)>> {
         Instruction::DataShareAtomicArithmetic{..}|
         Instruction::DataShareAtomicExchange{..}|
         Instruction::DataShareAtomicExchange2{..}|
-        Instruction::Barrier|Instruction::NativeRcpF32{..}|Instruction::NativeReadFirstLane{..}=>Some(None),
+        Instruction::Barrier|Instruction::NativeRcpF32{..}|Instruction::NativeSqrtF32{..}|Instruction::NativeReadFirstLane{..}=>Some(None),
         _=>None,
     }
 }

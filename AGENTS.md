@@ -74,10 +74,6 @@ A coding agent claims in the name of the person it works for and follows the sam
 - Review terminology whenever editing documentation. Use concise, precise explanations and preserve evidence scope.
 - Update `docs/README.md` whenever you add, remove, rename or substantially reorganize documentation.
 
-## Subagent reasoning
-
-**Every spawned subagent must use LOW reasoning effort.** Explicitly select LOW and verify the resolved configuration. Never use Medium, High or Extra High. If LOW cannot be guaranteed, proceed without that subagent. The lead agent may use the user-selected reasoning setting.
-
 ## Checkout commands
 
 - Format: `cargo fmt --all -- --check`

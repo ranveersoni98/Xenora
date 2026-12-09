@@ -5196,7 +5196,13 @@ impl GraphicsContext {
                     "SRV dimension other than Texture2D",
                 ));
             }
-            if desc.most_detailed_mip != 0 || !(desc.mip_levels == 1 || desc.mip_levels == u32::MAX) {
+            // PHOENIX_V70_PLACED_SRV_MIPS: mipmapped placements (rerun #27:
+            // fmt26 five-mip chain) take whole-resource views; the range
+            // must start at mip 0 and fit inside the placed level count.
+            // Descriptor::Srv records the starting level; sampling levels
+            // beyond 0 on placed resources remains unsupported downstream.
+            if desc.most_detailed_mip != 0 || desc.mip_levels == 0
+                || (desc.mip_levels != u32::MAX && desc.mip_levels > entry.desc.mip_levels) {
                 return Err(GraphicsError::Unsupported(
                     "SRV mip range outside the resource",
                 ));

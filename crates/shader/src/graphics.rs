@@ -442,6 +442,9 @@ enum Op {
     F16Fma(Value, Value, Value),
     F32Reciprocal(Value), // PHOENIX_V59_RCP
     F32Sqrt(Value), // PHOENIX_V70_SQRT
+    /// PHOENIX_V71_OMOD: VOP3 CLAMP output modifier (applied after OMOD):
+    /// clamp to [0,1] with NaN -> 0, matching AMD float clamp semantics.
+    F32ClampUnit(Value),
     // PHOENIX_V59_LANE_MASK: full EXEC, lane-local predicate only.
     F32Predicate(xenora_decoder::VectorCompareOp,Value,Value),
     LaneSelect(Value,Value,Value),
@@ -1102,6 +1105,107 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         | Instruction::InstructionPrefetch { .. }
         | Instruction::WaitLoad | Instruction::WaitStore | Instruction::WaitScalarLoad
         | Instruction::NativeWaitCounts { .. } | Instruction::EndProgram => {}
+        // PHOENIX_V71_LIVENESS_COMPLETE: every remaining variant has a
+        // modeled read set; the catch-all poison (pixel_last_read = MAX)
+        // must never fire for decoded programs, or v0/v1 writes after
+        // their last real read are refused wholesale.
+        Instruction::NativeScalarAddF32 { .. } | Instruction::NativeCndmaskImmediate { .. }
+        | Instruction::NativeNullMove | Instruction::ScalarCompare { .. }
+        | Instruction::ScalarBitTest { .. } | Instruction::ScalarImmediate { .. }
+        | Instruction::ScalarImmediateCompare { .. } | Instruction::Barrier
+        | Instruction::Branch { .. } | Instruction::BranchSccZero { .. }
+        | Instruction::BranchSccNonzero { .. } | Instruction::BranchExecZero { .. }
+        | Instruction::BranchExecNonzero { .. } | Instruction::BranchVccZero { .. }
+        | Instruction::BranchVccNonzero { .. } => {}
+        Instruction::VectorAluVop3 { src0, src1, .. } => out.extend([src0, src1]),
+        Instruction::VectorSwap { dst, src, .. } => out.extend([src, dst]),
+        Instruction::NativeReadLane { src, .. } => out.push(src),
+        Instruction::NativeCmpxEqU32 { src, .. } => out.push(src),
+        Instruction::NativeCmpxEqU32Mixed { src0, src1, .. } => {
+            phoenix_v70_source_reads(src0, &mut out); out.push(src1);
+        }
+        Instruction::NativeExpF32 { src, .. } | Instruction::NativeLogF32 { src, .. } => phoenix_v70_source_reads(src, &mut out),
+        Instruction::VectorBinaryVop3 { src0, src1, .. } | Instruction::VectorCndmaskVop3 { src0, src1, .. }
+        | Instruction::VectorCarryVop3 { src0, src1, .. } => out.extend([src0, src1]),
+        Instruction::VectorTernaryVop3 { src0, src1, src2, .. } => {
+            phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out); phoenix_v70_source_reads(src2, &mut out);
+        }
+        Instruction::VectorCompareVop3 { src0, src1, .. } | Instruction::VectorCompareVop3Pair { src0, src1, .. } => out.extend([src0, src1]),
+        Instruction::BufferStore { index, .. } | Instruction::TypedBufferLoad { index, .. }
+        | Instruction::TypedBufferStore { index, .. } | Instruction::BufferAtomicAdd { index, .. }
+        | Instruction::BufferAtomicCmpSwap { index, .. } => out.push(index),
+        Instruction::FlatLoadDword { addr, .. } | Instruction::FlatLoadDwordx4 { addr, .. }
+        | Instruction::GlobalLoadDword { addr, .. } | Instruction::GlobalLoadDwordx4 { addr, .. } => {
+            out.push(addr); out.push(addr.wrapping_add(1));
+        }
+        Instruction::FlatStoreDword { addr, data, .. } | Instruction::GlobalStoreDword { addr, data, .. } => {
+            out.push(addr); out.push(addr.wrapping_add(1)); out.push(data);
+        }
+        Instruction::FlatStoreDwordx4 { addr, data, .. } | Instruction::GlobalStoreDwordx4 { addr, data, .. } => {
+            out.push(addr); out.push(addr.wrapping_add(1));
+            out.extend_from_slice(&[data, data.wrapping_add(1), data.wrapping_add(2), data.wrapping_add(3)]);
+        }
+        Instruction::ScratchLoadUbyte { addr, .. } | Instruction::ScratchLoadSbyte { addr, .. }
+        | Instruction::ScratchLoadUshort { addr, .. } | Instruction::ScratchLoadSshort { addr, .. }
+        | Instruction::ScratchLoadDword { addr, .. } | Instruction::ScratchLoadDwordx2 { addr, .. }
+        | Instruction::ScratchLoadDwordx3 { addr, .. } | Instruction::ScratchLoadDwordx4 { addr, .. } => {
+            out.push(addr); out.push(addr.wrapping_add(1));
+        }
+        Instruction::ScratchStoreByte { addr, data, .. } | Instruction::ScratchStoreShort { addr, data, .. }
+        | Instruction::ScratchStoreDword { addr, data, .. } => {
+            out.push(addr); out.push(addr.wrapping_add(1)); out.push(data);
+        }
+        Instruction::ScratchStoreDwordx2 { addr, data, .. } => {
+            out.push(addr); out.push(addr.wrapping_add(1)); out.extend_from_slice(&[data, data.wrapping_add(1)]);
+        }
+        Instruction::ScratchStoreDwordx3 { addr, data, .. } => {
+            out.push(addr); out.push(addr.wrapping_add(1));
+            out.extend_from_slice(&[data, data.wrapping_add(1), data.wrapping_add(2)]);
+        }
+        Instruction::ScratchStoreDwordx4 { addr, data, .. } => {
+            out.push(addr); out.push(addr.wrapping_add(1));
+            out.extend_from_slice(&[data, data.wrapping_add(1), data.wrapping_add(2), data.wrapping_add(3)]);
+        }
+        Instruction::NativeBufferLoad4Offset { address, .. } | Instruction::NativeBufferLoad3 { address, .. } => out.push(address),
+        Instruction::NativeImageStore { data, coords, dmask, .. } => {
+            out.extend(coords);
+            for i in 0..dmask.count_ones() { out.push(data.wrapping_add(i as u8)); }
+        }
+        Instruction::NativeSampleArrayL { coord, .. } => out.extend([coord, coord.wrapping_add(1), coord.wrapping_add(2)]),
+        Instruction::NativeGather4Lz { coord, .. } => out.extend([coord, coord.wrapping_add(1)]),
+        Instruction::ImageLoadMip { coord, .. } => out.extend([coord, coord.wrapping_add(1), coord.wrapping_add(2)]),
+        Instruction::ImageStore { data, coord, dmask, .. } => {
+            out.extend([coord, coord.wrapping_add(1)]);
+            for i in 0..dmask.count_ones() { out.push(data.wrapping_add(i as u8)); }
+        }
+        Instruction::ImageStoreMip { data, coord, dmask, .. } => {
+            out.extend([coord, coord.wrapping_add(1), coord.wrapping_add(2)]);
+            for i in 0..dmask.count_ones() { out.push(data.wrapping_add(i as u8)); }
+        }
+        Instruction::ImageGetResInfo { coord, .. } => out.push(coord),
+        Instruction::ImageSampleB { coord, .. } => out.extend([coord, coord.wrapping_add(1), coord.wrapping_add(2)]),
+        Instruction::ImageSampleD { coord, .. } => out.extend([coord, coord.wrapping_add(1), coord.wrapping_add(2), coord.wrapping_add(3), coord.wrapping_add(4), coord.wrapping_add(5)]),
+        Instruction::ImageGather4 { coord, .. } => out.extend([coord, coord.wrapping_add(1)]),
+        Instruction::DataShareSwizzle { data, .. } => out.push(data),
+        Instruction::DataShareWriteAddTid { data0, .. } => out.push(data0),
+        Instruction::DataShareReadAddTid { .. } => {}
+        Instruction::DataShareWrite { addr, data0, .. } | Instruction::DataSharePermute { addr, data0, .. }
+        | Instruction::DataShareWriteNarrow { addr, data0, .. } | Instruction::DataShareWriteD16High { addr, data0, .. }
+        | Instruction::DataShareWriteWide { addr, data0, .. } | Instruction::DataShareAtomicAdd { addr, data0, .. }
+        | Instruction::DataShareAtomicAddReturn { addr, data0, .. } | Instruction::DataShareAtomicAddF32 { addr, data0, .. }
+        | Instruction::DataShareAtomicBitwise { addr, data0, .. } | Instruction::DataShareAtomicMinMax { addr, data0, .. }
+        | Instruction::DataShareAtomicArithmetic { addr, data0, .. } => { out.push(addr); out.push(data0); }
+        Instruction::DataShareWrite2 { addr, data0, data1, .. } | Instruction::DataShareWrite2Wide { addr, data0, data1, .. } => {
+            out.extend([addr, data0, data1]);
+        }
+        Instruction::DataShareRead { addr, .. } | Instruction::DataShareReadNarrow { addr, .. }
+        | Instruction::DataShareReadD16 { addr, .. } | Instruction::DataShareReadWide { addr, .. }
+        | Instruction::DataShareRead2 { addr, .. } | Instruction::DataShareRead2Wide { addr, .. } => out.push(addr),
+        Instruction::DataShareAtomicExchange { addr, data0, data1, .. } => {
+            out.push(addr); out.push(data0);
+            if let Some(d1) = data1 { out.push(d1); }
+        }
+        Instruction::DataShareAtomicExchange2 { addr, data0, data1, .. } => out.extend([addr, data0, data1]),
         _ => return (out, false),
     }
     (out, true)
@@ -2320,7 +2424,7 @@ fn lift(
             }
 
             // PHOENIX_V62_MIXED_F32: lane-local arithmetic, ordinary sources only.
-            Instruction::NativeBinaryF32Vop3{op,dst,src0,src1,abs,neg} =>{
+            Instruction::NativeBinaryF32Vop3{op,dst,src0,src1,abs,neg,omod,clamp} =>{
                 if pixel_reserved(dst){return Err(error("V62 reserved pixel VGPR"));}
                 if abs>=4||neg>=4{return Err(error("V62 invalid modifiers"));}
                 let base=op.base();
@@ -2345,9 +2449,15 @@ fn lift(
                 let a=ir.push(Some(offset),Op::F32SourceModifier(operands[0],abs&1!=0,neg&1!=0));
                 let b=ir.push(Some(offset),Op::F32SourceModifier(operands[1],abs&2!=0,neg&2!=0));
                 let (a,b)=if base.swaps_sources(){(b,a)}else{(a,b)};
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerBinary(operation,a,b)));
+                let mut value=ir.push(Some(offset),Op::IntegerBinary(operation,a,b));
+                if omod!=0{
+                    let scale=ir.push(Some(offset),Op::Constant([0.0f32,2.0,4.0,0.5][omod as usize].to_bits()));
+                    value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulF32,value,scale));
+                }
+                if clamp{value=ir.push(Some(offset),Op::F32ClampUnit(value));}
+                registers[usize::from(dst)]=Some(value);
             }
-            Instruction::NativeFmaF32{dst,sources,abs,neg} =>{
+            Instruction::NativeFmaF32{dst,sources,abs,neg,omod,clamp} =>{
                 if synthetic || pixel_reserved(dst){return Err(error("V50 FMA requires explicit ABI and nonreserved destination"));}
                 let mut operands=Vec::with_capacity(3);
                 for source in sources{
@@ -2365,9 +2475,15 @@ fn lift(
                         _=>return Err(error("V50 FMA unsupported source")),
                     };operands.push(value);
                 }
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Fma(operands[0],operands[1],operands[2],abs,neg)));
+                let mut value=ir.push(Some(offset),Op::F32Fma(operands[0],operands[1],operands[2],abs,neg));
+                if omod!=0{
+                    let scale=ir.push(Some(offset),Op::Constant([0.0f32,2.0,4.0,0.5][omod as usize].to_bits()));
+                    value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulF32,value,scale));
+                }
+                if clamp{value=ir.push(Some(offset),Op::F32ClampUnit(value));}
+                registers[usize::from(dst)]=Some(value);
             }
-            Instruction::NativeFmacF32{dst,src0,src1} =>{
+            Instruction::NativeFmacF32{dst,src0,src1,abs,neg,omod,clamp} =>{
                 if synthetic || pixel_reserved(dst){return Err(error("V50 FMAC requires explicit ABI and nonreserved destination"));}
                 let a=match src0{
                     VectorSource::Register(r)=>read(r)?,
@@ -2394,7 +2510,13 @@ fn lift(
                     _=>return Err(error("V50 FMAC unsupported source")),
                 };
                 let c=read(dst)?;
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Fma(a,b,c,0,0)));
+                let mut value=ir.push(Some(offset),Op::F32Fma(a,b,c,abs,neg));
+                if omod!=0{
+                    let scale=ir.push(Some(offset),Op::Constant([0.0f32,2.0,4.0,0.5][omod as usize].to_bits()));
+                    value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulF32,value,scale));
+                }
+                if clamp{value=ir.push(Some(offset),Op::F32ClampUnit(value));}
+                registers[usize::from(dst)]=Some(value);
             }
             Instruction::NativeFloatTriple{dst,sources,mode} =>{
                 if synthetic||pixel_reserved(dst)||mode>2{return Err(error("V51 triple ABI"));}
@@ -2940,6 +3062,7 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             }
             Op::F32Reciprocal(a)=>(format!("rcp.f32 {a}"),format!("(1.0f / {a})")),
             Op::F32Sqrt(a)=>(format!("sqrt.f32 {a}"),format!("sqrt({a})")),
+            Op::F32ClampUnit(a)=>(format!("clamp.unit.f32 {a}"),format!("(isnan({a}) ? 0.0f : clamp({a}, 0.0f, 1.0f))")),
             Op::F32Predicate(op,a,b)=>{
                 let test=match op{
                     xenora_decoder::VectorCompareOp::CmpLtF32=>format!("({a} < {b})"),
@@ -4036,12 +4159,12 @@ fn phoenix_v49_fragment_float_arithmetic_explicit_only() {
 fn phoenix_v50_explicit_fma_is_fused(){
     let n=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
     let nodes=[n(0,Instruction::MoveB32{dst:2,src:VectorSource::Immediate(0x3f800000)}),
-        n(4,Instruction::NativeFmaF32{dst:3,sources:[VectorSource::Register(2),VectorSource::Immediate(0x40000000),VectorSource::Immediate(0x40400000)],abs:0,neg:0}),
+        n(4,Instruction::NativeFmaF32{dst:3,sources:[VectorSource::Register(2),VectorSource::Immediate(0x40000000),VectorSource::Immediate(0x40400000)],abs:0,neg:0,omod:0,clamp:false}),
         n(8,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[3;4]}),n(12,Instruction::EndProgram)];
     let ir=lift(Stage::Pixel,&nodes,16,&GraphicsAbi::default(),false).unwrap();
     let mut text=String::new();let mut msl=String::new();emit_values(&ir,&mut text,&mut msl);
     assert!(msl.contains("fma("));assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::F32Fma(..))));
-    let mut bad=nodes;bad[1].instruction=Instruction::NativeFmaF32{dst:3,sources:[VectorSource::Scalar(50);3],abs:0,neg:0};
+    let mut bad=nodes;bad[1].instruction=Instruction::NativeFmaF32{dst:3,sources:[VectorSource::Scalar(50);3],abs:0,neg:0,omod:0,clamp:false};
     assert!(lift(Stage::Pixel,&bad,16,&GraphicsAbi::default(),false).is_err());
 }
 
@@ -4188,7 +4311,7 @@ fn phoenix_v60_indexed_cbv_lift(){
 fn phoenix_v62_mixed_f32_lift(){
     let n=|offset,instruction|DecodedInstruction{offset,byte_len:4,instruction};
     let nodes=[n(0,Instruction::MoveB32{dst:4,src:VectorSource::Immediate(0xc0000000)}),
-        n(4,Instruction::NativeBinaryF32Vop3{op:xenora_decoder::VectorAluVop3Op::SubF32,dst:5,src0:VectorSource::Immediate(0x3f800000),src1:VectorSource::Register(4),abs:2,neg:0}),
+        n(4,Instruction::NativeBinaryF32Vop3{op:xenora_decoder::VectorAluVop3Op::SubF32,dst:5,src0:VectorSource::Immediate(0x3f800000),src1:VectorSource::Register(4),abs:2,neg:0,omod:0,clamp:false}),
         n(8,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[5;4]}),n(12,Instruction::EndProgram)];
     let ir=lift(Stage::Pixel,&nodes,16,&GraphicsAbi::default(),false).unwrap();
     assert!(ir.values.iter().any(|(_,o)|matches!(o,Op::F32SourceModifier(_,true,false))));

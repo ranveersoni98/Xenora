@@ -239,9 +239,12 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         if !(first&0xff00==0&&second>>18==128&&x>=256&&y>=256){
             let op=VectorAluVop3Op::from_word(first).ok_or_else(||unsupported("vop3_f32","opcode"))?;
             let abs=((first>>8)&7)as u8;let neg=((second>>29)&7)as u8;
-            if first&0xf800!=0||second&0x18000000!=0||abs&4!=0||neg&4!=0||!matches!((second>>18)&511,0|128)||x==255&&y==255{
+            // PHOENIX_V71_OMOD: OP_SEL (first bits 11-14) still refused;
+            // CLAMP (bit 15) and OMOD (second bits 27-28) are transported.
+            if first&0x7800!=0||abs&4!=0||neg&4!=0||!matches!((second>>18)&511,0|128)||x==255&&y==255{
                 return Err(unsupported(op.assembly_name(),"unsupported V62 output or unused-source modifiers"));
             }
+            let omod=((second>>27)&3)as u8;let clamp=(first>>15)&1!=0;
             let mut len=8;
             let source=|r:u32,len:&mut u8|->Result<VectorSource,DecodeErrorKind>{Ok(match r{
                 0..=105=>VectorSource::Scalar(r as u8),
@@ -252,7 +255,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 _=>return Err(unsupported(op.assembly_name(),"unsupported V62 source selector")),
             })};
             let src0=source(x,&mut len)?;let src1=source(y,&mut len)?;
-            return Ok((Instruction::NativeBinaryF32Vop3{op,dst:first as u8,src0,src1,abs,neg},len));
+            return Ok((Instruction::NativeBinaryF32Vop3{op,dst:first as u8,src0,src1,abs,neg,omod,clamp},len));
         }
     }
 
@@ -306,7 +309,12 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let src0=fmac_src(second&0x1ff)?;
         let src1=fmac_src((second>>9)&0x1ff)?;
         if (second>>18)&0x1ff!=0 {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
-        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1},8));
+        // PHOENIX_V71_OMOD: OMOD is dword1 bits 27-28 (0 none, 1 mul:2,
+        // 2 mul:4, 3 div:2; LLVM SIOutMods), CLAMP is dword0 bit 15,
+        // applied after OMOD. ABS/NEG source modifiers ride along.
+        let abs=((first>>8)&7)as u8; let neg=((second>>29)&7)as u8;
+        let omod=((second>>27)&3)as u8; let clamp=(first>>15)&1!=0;
+        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1,abs,neg,omod,clamp},8));
     }
 
     // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),
@@ -412,9 +420,12 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     // PHOENIX_V50_SHADER_RESOURCE_RECOVERY: GFX10 V_FMA_F32 opcode 0x14b.
     if first & 0xffff_0000 == 0xd54b_0000 {
         let second=word(bytes,8)?;
-        if first&0xf800!=0 || second&0x1800_0000!=0 {
-            return Err(unsupported("v_fma_f32","OP_SEL, CLAMP or OMOD needs explicit lowering"));
+        if first&0x7800!=0 {
+            return Err(unsupported("v_fma_f32","OP_SEL needs explicit lowering"));
         }
+        // PHOENIX_V71_OMOD: transported to the lifter (see FMAC note).
+        let omod=((second>>27)&3)as u8;
+        let clamp=(first>>15)&1!=0;
         let selectors=[second&511,(second>>9)&511,(second>>18)&511];
         let mut sources=[VectorSource::Immediate(0);3];
         let mut length=8;
@@ -428,7 +439,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 _=>VectorSource::Immediate(phoenix_v13_fp32_inline(selector).ok_or_else(||unsupported("v_fma_f32","unsupported special source"))?),
             };
         }
-        return Ok((Instruction::NativeFmaF32{dst:first as u8,sources,abs:((first>>8)&7)as u8,neg:((second>>29)&7)as u8},length));
+        return Ok((Instruction::NativeFmaF32{dst:first as u8,sources,abs:((first>>8)&7)as u8,neg:((second>>29)&7)as u8,omod,clamp},length));
     }
 
 
@@ -3412,7 +3423,7 @@ fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,De
     };
     if first&0xfe00_0000==0x5600_0000 {
         let (src0,len)=fp_src(first,"v_fmac_f32")?;
-        return Ok(Some((Instruction::NativeFmacF32{dst:((first>>17)&255)as u8,src0,src1:VectorSource::Register(((first>>9)&255)as u8)},len)));
+        return Ok(Some((Instruction::NativeFmacF32{dst:((first>>17)&255)as u8,src0,src1:VectorSource::Register(((first>>9)&255)as u8),abs:0,neg:0,omod:0,clamp:false},len)));
     }
     let mode=match first&0xffff_ff00 {0xd5510000=>Some(0),0xd5540000=>Some(1),0xd5570000=>Some(2),_=>None};
     if let Some(mode)=mode {
@@ -3443,7 +3454,7 @@ fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,De
 #[test]
 fn phoenix_v15_decode_forms(){
     let d=|w:&[u32]|decode(Architecture::Gfx1030,&w.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
-    assert_eq!(d(&[0x560402ff,0x3e800000])[0].instruction,Instruction::NativeFmacF32{dst:2,src0:VectorSource::Immediate(0x3e800000),src1:VectorSource::Register(1)});
+    assert_eq!(d(&[0x560402ff,0x3e800000])[0].instruction,Instruction::NativeFmacF32{dst:2,src0:VectorSource::Immediate(0x3e800000),src1:VectorSource::Register(1),abs:0,neg:0,omod:0,clamp:false});
     assert_eq!(d(&[0xd5510014,0x040a0300])[0].instruction,Instruction::NativeFloatTriple{dst:20,sources:[0,1,2],mode:0});
     assert_eq!(d(&[0xd5540009,0x041e0d05])[0].instruction,Instruction::NativeFloatTriple{dst:9,sources:[5,6,7],mode:1});
     assert_eq!(d(&[0xd5570009,0x041e0d05])[0].instruction,Instruction::NativeFloatTriple{dst:9,sources:[5,6,7],mode:2});
@@ -3572,11 +3583,12 @@ fn phoenix_v50_wide_smem_and_fma_decode(){
         assert_eq!(d[1].offset,8);
     }
     let d=decode(Architecture::Gfx1030,&code(&[0xd54b0108,0x20000000|256|(257<<9)|(258<<18),0xbf810000])).unwrap();
-    assert_eq!(d[0].instruction,Instruction::NativeFmaF32{dst:8,sources:[VectorSource::Register(0),VectorSource::Register(1),VectorSource::Register(2)],abs:1,neg:1});
+    assert_eq!(d[0].instruction,Instruction::NativeFmaF32{dst:8,sources:[VectorSource::Register(0),VectorSource::Register(1),VectorSource::Register(2)],abs:1,neg:1,omod:0,clamp:false});
     let literal=decode(Architecture::Gfx1030,&code(&[0xd54b0008,256|(1<<9)|(255<<18),0x3f800000,0xbf810000])).unwrap();
     assert_eq!(literal[0].byte_len,12);assert_eq!(literal[1].offset,12);
     assert!(decode(Architecture::Gfx1030,&code(&[0xf4300001,0xfa000000])).is_err());
-    assert!(decode(Architecture::Gfx1030,&code(&[0xd54b8000,0])).is_err());
+    // PHOENIX_V71_OMOD: CLAMP bit (first bit 15) is now transported.
+    assert!(matches!(decode(Architecture::Gfx1030,&code(&[0xd54b8000,0,0xbf810000])).unwrap()[0].instruction,Instruction::NativeFmaF32{clamp:true,omod:0,..}));
     assert!(decode(Architecture::Gfx1030,&code(&[0xd54b0000])).is_err());
 }
 
@@ -3715,12 +3727,13 @@ fn phoenix_v59_masks_decode(){
 fn phoenix_v62_mixed_f32_decode(){
     let raw=|w:&[u32]|w.iter().flat_map(|v|v.to_le_bytes()).collect::<Vec<_>>();
     let n=decode(Architecture::Gfx1030,&raw(&[0xd5040205,0x000208f2,0xbf810000])).unwrap();
-    assert_eq!(n[0].instruction,Instruction::NativeBinaryF32Vop3{op:VectorAluVop3Op::SubF32,dst:5,src0:VectorSource::Immediate(0x3f800000),src1:VectorSource::Register(4),abs:2,neg:0});
+    assert_eq!(n[0].instruction,Instruction::NativeBinaryF32Vop3{op:VectorAluVop3Op::SubF32,dst:5,src0:VectorSource::Immediate(0x3f800000),src1:VectorSource::Register(4),abs:2,neg:0,omod:0,clamp:false});
     assert_eq!(n[1].offset,8);
     let n=decode(Architecture::Gfx1030,&raw(&[0xd5040007,0x00002080,0xbf810000])).unwrap();
     assert!(matches!(n[0].instruction,Instruction::NativeBinaryF32Vop3{src0:VectorSource::Immediate(0),src1:VectorSource::Scalar(16),..}));
-    assert!(decode(Architecture::Gfx1030,&raw(&[0xd5048007,0x00002080])).is_err());
-    assert!(decode(Architecture::Gfx1030,&raw(&[0xd5040007,0x08002080])).is_err());
+    // PHOENIX_V71_OMOD: CLAMP bit (first bit 15) is now transported.
+    assert!(matches!(decode(Architecture::Gfx1030,&raw(&[0xd5048007,0x00002080,0xbf810000])).unwrap()[0].instruction,Instruction::NativeBinaryF32Vop3{clamp:true,omod:0,..}));
+    assert!(matches!(decode(Architecture::Gfx1030,&raw(&[0xd5040007,0x08002080,0xbf810000])).unwrap()[0].instruction,Instruction::NativeBinaryF32Vop3{omod:1,clamp:false,..}));
 }
 
 #[cfg(test)]

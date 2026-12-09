@@ -583,11 +583,11 @@ pub enum Instruction {
     NativeImageSample2d { dst: u8, coords: [u8;2], resource: u8, sampler: u8, dmask: u8 },
     NativeScalarPointerLoadReg { dst: u8, base: u8, offset: u32, soffset: u8, dwords: u8 },
     NativeNullMove,
-    NativeFmacF32 { dst: u8, src0: VectorSource, src1: VectorSource },
+    NativeFmacF32 { dst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8, omod: u8, clamp: bool },
     // PHOENIX_V50_SHADER_RESOURCE_RECOVERY: VOP3 FP32 FMA, distinct addend.
-    NativeFmaF32 { dst: u8, sources: [VectorSource;3], abs: u8, neg: u8 },
+    NativeFmaF32 { dst: u8, sources: [VectorSource;3], abs: u8, neg: u8, omod: u8, clamp: bool },
     // PHOENIX_V62_MIXED_F32
-    NativeBinaryF32Vop3 { op: VectorAluVop3Op, dst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8 },
+    NativeBinaryF32Vop3 { op: VectorAluVop3Op, dst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8, omod: u8, clamp: bool },
     // PHOENIX_V51_MASK_RESOURCE
     NativeMaskPair { dst: u8, src: u8, wqm: bool },
     // PHOENIX_V53_EXEC_RESTORE
@@ -1988,8 +1988,8 @@ impl fmt::Display for Instruction {
             Self::NativeImageSample2d { dst,coords,resource,sampler,dmask } => write!(formatter," v{dst}, {coords:?}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeScalarPointerLoadReg { dst,base,offset,soffset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], s{soffset} offset:{offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::NativeNullMove => write!(formatter," null, 0"),
-            Self::NativeFmacF32 { dst,src0,src1 } => write!(formatter," v{dst}, {src0}, {src1}"),
-            Self::NativeFmaF32 { dst,sources,abs,neg } => write!(formatter," v{dst}, {}, {}, {} abs:{abs:#x} neg:{neg:#x}",sources[0],sources[1],sources[2]),
+            Self::NativeFmacF32 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),
+            Self::NativeFmaF32 { dst,sources,abs,neg,.. } => write!(formatter," v{dst}, {}, {}, {} abs:{abs:#x} neg:{neg:#x}",sources[0],sources[1],sources[2]),
             Self::NativeBinaryF32Vop3 { dst,src0,src1,abs,neg,.. } => write!(formatter," v{dst}, {src0}, {src1} abs:{abs:#x} neg:{neg:#x}"),
             Self::NativeMaskPair { dst,src,.. } => write!(formatter," s[{dst}:{}], s[{src}:{}]",u16::from(dst)+1,u16::from(src)+1),
             Self::NativeMaskLogic { dst,src0,src1,.. } => write!(formatter," s[{dst}:{}], s[{src0}:{}], s[{src1}:{}]",u16::from(dst)+1,u16::from(src0)+1,u16::from(src1)+1),

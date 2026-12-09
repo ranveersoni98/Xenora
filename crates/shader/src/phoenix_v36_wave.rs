@@ -1040,11 +1040,14 @@ fn emit_instruction(
             let value=match mode{0=>format!("fmin(fmin({a},{b}),{c})"),1=>format!("fmax(fmax({a},{b}),{c})"),2=>format!("fmax(fmin({a},{b}),fmin(fmax({a},{b}),{c}))"),_=>return Err("V51 triple mode".into())};
             writeln!(out,"if(active) {{ v[{dst}]=as_type<uint>({value}); vvalid[{dst}]=true; }}").unwrap();
         }
-        NativeFmaF32{dst,sources,abs,neg}=>{
+        NativeFmaF32{dst,sources,abs,neg,omod,clamp}=>{
             let a=apply_float_modifiers(&read_source(sources[0])?,abs&1,neg&1);
             let b=apply_float_modifiers(&read_source(sources[1])?,abs&2,neg&2);
             let c=apply_float_modifiers(&read_source(sources[2])?,abs&4,neg&4);
-            writeln!(out,"if(active) {{ v[{dst}]=as_type<uint>(fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))); vvalid[{dst}]=true; }}").unwrap();
+            let mut e=format!("fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))");
+            if omod!=0{e=format!("({e} * {}f)",[0.0f32,2.0,4.0,0.5][omod as usize]);}
+            if clamp{e=format!("(isnan({e}) ? 0.0f : clamp({e}, 0.0f, 1.0f))");}
+            writeln!(out,"if(active) {{ v[{dst}]=as_type<uint>({e}); vvalid[{dst}]=true; }}").unwrap();
         }
         VectorTernaryVop3 { op, dst, src0, src1, src2, abs, neg } => {
             let a = apply_float_modifiers(&read_source(src0)?, abs & 1, neg & 1);

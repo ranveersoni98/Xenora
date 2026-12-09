@@ -1060,7 +1060,7 @@ fn lift(
         let write=match instruction {
             Instruction::ScalarUnary{dst,..}|Instruction::ScalarAlu{dst,..}=>Some((dst,1)),
             Instruction::NativeMaskLogic{dst,..}=>Some((dst,2)),
-            Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..}=>Some((dst,dwords)),
+            Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..}|Instruction::NativeScalarPointerLoadReg{dst,dwords,..}=>Some((dst,dwords)),
             _=>None,
         };
         if let Some((dst,n))=write{for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(106){saved_exec[r/2]=false;}}
@@ -1860,6 +1860,34 @@ fn lift(
                 for i in 0..n{scalar_immediate[d+i]=None;scalar_computed[d+i]=None;scalar_values[d+i]=Some((binding.slot,byte_offset/4+i as u32));scalar_from_buffer[d+i]=true;scalar_pending[d+i]=true;}
             }
             Instruction::ScalarPointerLoad {..} => return Err(error("raw pointer load after export")),
+            // PHOENIX_V66_DYNAMIC_SMEM: register-offset load through an entry
+            // root pointer. The host binds the live root as a 64 KiB window
+            // holding only the guest resource's real bytes; each destination
+            // SGPR becomes `window[base + soffset + offset + 4i]`, evaluated
+            // with the runtime value of `soffset`. No pointer chasing.
+            Instruction::NativeScalarPointerLoadReg{dst,base,offset:byte_offset,soffset,dwords} if !exporting => {
+                let b=usize::from(base);let d=usize::from(dst);let n=usize::from(dwords);
+                if synthetic||b%2!=0||b+2>106||d+n>106||soffset>105||byte_offset%4!=0||!matches!(dwords,1|2|4|8|16){return Err(error("invalid V66 dynamic scalar pointer load"));}
+                if scalar_values[b..b+2].iter().any(Option::is_some)||scalar_immediate[b..b+2].iter().any(Option::is_some)||scalar_computed[b..b+2].iter().any(Option::is_some)||scalar_pending[b..b+2].iter().any(|v|*v){return Err(error("V66 dynamic pointer has been overwritten"));}
+                let binding=abi.scalar_buffers.iter().find(|binding|binding.sgpr==base).ok_or_else(||error("V66 dynamic pointer has no explicit ABI binding"))?;
+                let buffer=abi.constant_buffers.iter().find(|buffer|buffer.slot==binding.slot).ok_or(CompileError::GraphicsAbi{reason:"V66 dynamic pointer buffer missing"})?;
+                if buffer.size!=65536{return Err(error("V66 dynamic pointer requires a 64 KiB root window"));}
+                let r=usize::from(soffset);
+                if scalar_pending[r]{return Err(error("V66 dynamic pointer offset pending"));}
+                let address=if let Some(v)=scalar_computed[r]{v}
+                    else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
+                    else if let Some((slot,word))=scalar_values[r]{
+                        if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
+                        else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                    }else{return Err(error("V66 dynamic pointer offset unbound"));};
+                if scalar_pending[d..d+n].iter().any(|p|*p){return Err(error("overlapping pending scalar load"));}
+                for i in 0..n{
+                    let displacement=byte_offset.checked_add(i as u32*4).ok_or_else(||error("V66 displacement overflow"))?;
+                    scalar_computed[d+i]=Some(ir.push(Some(offset),Op::DynamicCbvWord{slot:binding.slot,byte_offset:address,displacement}));
+                    scalar_values[d+i]=None;scalar_immediate[d+i]=None;scalar_from_buffer[d+i]=false;scalar_pending[d+i]=true;
+                }
+            }
+            Instruction::NativeScalarPointerLoadReg {..} => return Err(error("dynamic pointer load after export")),
             Instruction::Interpolate {
                 phase: InterpolationPhase::First,
                 dst,
@@ -3508,4 +3536,25 @@ fn phoenix_v65_scalar_ssa_and_dynamic_cbv(){
     assert!(lift(Stage::Pixel,&bad,28,&abi,false).is_err());
     let mut bad=nodes;bad[1].instruction=Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst:2,src:ScalarSource::Register(14)};
     assert!(lift(Stage::Pixel,&bad,28,&abi,false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v66_dynamic_root_pointer_lift(){
+    use xenora_decoder::{ScalarAluOp,ScalarSource};
+    let abi=GraphicsAbi{constant_buffers:vec![ConstantBuffer{slot:1,size:65536},ConstantBuffer{slot:2,size:4}],scalar_buffers:vec![ScalarBuffer{sgpr:16,slot:1}],scalar_constants:vec![ScalarConstant{sgpr:2,slot:2,word:0}],..GraphicsAbi::default()};
+    let n=|offset,byte_len,instruction|DecodedInstruction{offset,byte_len,instruction};
+    let nodes=[n(0,4,Instruction::ScalarAlu{op:ScalarAluOp::LshlB32,dst:14,src0:ScalarSource::Register(2),src1:ScalarSource::Immediate(4)}),
+        n(4,8,Instruction::NativeScalarPointerLoadReg{dst:0,base:16,offset:8,soffset:14,dwords:4}),
+        n(12,4,Instruction::WaitScalarLoad),n(16,4,Instruction::MoveB32{dst:6,src:VectorSource::Scalar(3)}),
+        n(20,8,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[6;4]}),n(28,4,Instruction::EndProgram)];
+    let ir=lift(Stage::Pixel,&nodes,32,&abi,false).unwrap();
+    let words:Vec<u32>=ir.values.iter().filter_map(|(_,op)|match op{Op::DynamicCbvWord{slot:1,displacement,..}=>Some(*displacement),_=>None}).collect();
+    assert_eq!(words,[8,12,16,20]);
+    // Reading the result before s_waitcnt is rejected.
+    let mut bad=nodes;bad[2].instruction=Instruction::VectorNop;assert!(lift(Stage::Pixel,&bad,32,&abi,false).is_err());
+    // A static-extent (non-window) binding is not a dynamic root.
+    let mut small=abi.clone();small.constant_buffers[0].size=256;assert!(lift(Stage::Pixel,&nodes,32,&small,false).is_err());
+    // An unbound base pair is never treated as a root.
+    let mut unbound=abi;unbound.scalar_buffers[0].sgpr=20;assert!(lift(Stage::Pixel,&nodes,32,&unbound,false).is_err());
 }

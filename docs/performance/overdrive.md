@@ -166,6 +166,21 @@ All candidate and baseline runs passed the original fixture checks. The add chai
 
 JIT emission also returns an unused link record to the arena when publication fails before executable code is written. A targeted regression forced 65 failures at each of three arena occupancies, in ordinary and native-branch modes. It checked the metadata and code cursors after each refusal, then resumed guest execution and reused the first cached translation. The broader filtered native loader run passed 143 tests with two manual tests skipped.
 
+### Reused instruction decode storage
+
+The ARM64 translator reuses one bounded instruction buffer across cold blocks. Only a block whose shared-semantics helper embeds an instruction address receives an exact-length owned operand array. That array stays alive through its JIT epoch. Already-published helper operands stay independent of scratch reuse, failed decodes and later translation. Portable emitted words and the cache identity are unchanged. The add-chain workload compiles 626 native-only blocks, which now share one decode allocation. The checked-memory fixture compiles 501 blocks without retained instruction arrays. These counts describe the code path and its allocations. System allocator calls and footprint changes were outside this experiment. The native regression verifies both decode and publication failure before retry, then executes the previously cached helper with exact results.
+
+Seven alternating fresh-process pairs used baseline `b1d5dba3e`, native Fat LTO, ten warmups and 201 samples. One-minute load fell from 27.57 to 25.24. All four original guest checks passed in both variants. Each timing cell gives the median of seven per-process percentiles in microseconds.
+
+| Workload, cold DBT | Baseline p50 / p95 / p99 | Reused buffer p50 / p95 / p99 | Median paired p50 change |
+| --- | ---: | ---: | ---: |
+| Add chain | 958.83 / 1,069.04 / 1,237.38 | 946.67 / 1,062.21 / 1,232.38 | −1.16% |
+| Checked memory | 1,020.54 / 1,133.58 / 1,312.38 | 1,004.04 / 1,129.00 / 1,311.75 | −1.13% |
+| CPU frame loop | 486.42 / 519.08 / 584.04 | 489.25 / 521.38 / 596.54 | +0.59% |
+| Crypto loop | 97.25 / 110.71 / 121.71 | 96.88 / 112.00 / 122.42 | −0.04% |
+
+Five fresh pairs at one-minute load 24.70–25.63 repeated the add-chain and checked-memory cases. Cold paired p50 fell 0.41% and 0.96%, respectively. Checked-memory cold p99 rose from 1,803.00 to 2,629.96 µs. Separate one-pass decode timing was noisy in the repeat. The result supports reduced allocation churn and small median improvements on these cold workloads. It leaves broad throughput and tail-latency gains unestablished.
+
 ## ARM64 AES round execution
 
 A three-second native stack sample of the original crypto loop recorded 2,152 main-thread samples. The scalar AES substitution, mix and AES helper accounted for 906 top-of-stack samples. The runtime now uses ARM64 AES instructions for the four guest AES round variants when the feature is present. It applies the guest round key after the optional column mix, following the x86 order. The shared interpreter and DBT helper takes the same guest operands. The portable round handles targets without the feature. [Intel AES instruction definitions](https://www.intel.com/content/www/us/en/developer/articles/technical/advanced-encryption-standard-instructions-aes-ni.html) · [Arm AES intrinsics](https://arm-software.github.io/acle/neon_intrinsics/advsimd.html#aes) · [Rust feature detection](https://doc.rust-lang.org/std/arch/macro.is_aarch64_feature_detected.html)
@@ -238,6 +253,19 @@ An isolated ARM64 release witness compiled both encoders from the `332c63cdf` ba
 
 Six encoder tests and four end-to-end live presentation tests passed. The latter include the 64×64 exact-pixel native Metal guest with API and shader validation enabled. The subsequent ARM64 release run verified 120 exact frames in the 4×3 guest, including 90 timed frames, under the modeled 8 GiB hosted profile with a 1 MiB JIT ceiling.
 
+### macOS app receive-buffer decoding
+
+The macOS app validates the XPF1 frame header directly in its receive buffer. It copies only the validated RGBA range into independent storage for the displayed frame. SHA-256 verification, sequence, dimensions and framing are unchanged. The eliminated Foundation copy contained the 56-byte header and pixels, saving 16,440 bytes at 64×64 and 262,200 bytes at 256×256 per decoded frame. A focused regression retains an early frame as coalesced packets cross the receive-buffer compaction threshold, then finishes a fragmented frame and verifies both sets of pixels. [Foundation subdata copy](https://developer.apple.com/documentation/foundation/data/subdata(in:))
+
+Two ARM64 release decoder binaries used the original wire-format source and identical 64 KiB input chunks. An independent Python generator produced 96 frames per stream and four rotating pixel patterns. Every decoded frame's bytes, digest, sequence, dimensions and timestamp were checked. Each size used seven alternating fresh-process pairs, three warmups per process and 31 timed streams. The one-minute load ranged from 33.39 to 35.34 on the M1 Max. Each table cell gives the median of the seven per-process percentiles in milliseconds for one complete 96-frame stream.
+
+| Resolution | Baseline p50 / p95 / p99 | Updated receiver p50 / p95 / p99 | Median paired p50 change |
+| --- | ---: | ---: | ---: |
+| 64×64 | 0.908 / 1.006 / 1.044 | 0.865 / 0.981 / 1.088 | −5.12% |
+| 256×256 | 13.220 / 14.406 / 14.884 | 12.567 / 13.441 / 13.960 | −4.88% |
+
+Timing includes buffer append, message decode and SHA-256. It excludes process start, input generation, pipe I/O, rendering and display. The first size's p99 increased in this run. Six Swift decoder tests and the explicit native Metal-versus-reference guest presentation test passed. The native test ran with Metal API and shader validation enabled.
+
 ## Native render-pass boundary experiment
 
 An authored Metal SDK probe renders two disjoint checkerboard draws into one private RGBA8Unorm color attachment. The split path clears and stores in the first encoder, then loads and stores in the second. The merged path clears once, issues both draws in the same encoder and stores once. Both use a single render command buffer and the same prebuilt pipeline and draw inputs. A separate blit after completion checks all pixels against a CPU reference, including the first draw and the clear border. The attachment seeds vary by pair so stale output cannot satisfy the reference. [Apple render-pass load and store actions](https://developer.apple.com/documentation/metal/setting-load-and-store-actions/) · [Metal GPU timestamps](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)
@@ -256,6 +284,23 @@ Metal API and shader validation passed five exact pairs each at 64×64 and 17×3
 | 2048² verification blit | 689.50 / 8,284.38 / 17,339.50 | 831.42 / 6,160.50 / 11,848.46 |
 
 The three process medians of the paired render GPU change ranged from −30.25% to −29.81% at 1024² and −17.35% to −16.99% at 2048². Host-observed completion varied in both directions. The command-buffer timestamps include both draws and the complete render command buffer. The comparison removes one explicit attachment store/load boundary and one encoder. Physical bandwidth, guest pass merging across observable attachment uses, and display latency remain unmeasured. The shipping render path is unchanged pending the graphics correctness handoff. [Standalone probe](../../scripts/perf-metal-render-pass.m)
+
+## Native compute pipeline binary archives
+
+The standalone Metal SDK probe compiles 16 original compute pipeline descriptors, serializes a device-built binary archive and loads it in a fresh process. The comparison uses the same source and descriptors and creates the same 16 pipelines without attaching an archive. Archive runs require `MTLPipelineOptionFailOnBinaryArchiveMiss` for all 16 descriptors. An intentionally omitted seventeenth function fails with strict lookup and compiles from source after strict mode is disabled. Every measured process reads back and verifies all 8,192 output words. [Apple device-built archives](https://developer.apple.com/documentation/metal/creating-binary-archives-from-device-built-pipeline-state-objects) · [Strict archive lookup](https://developer.apple.com/documentation/metal/mtlpipelineoption/failonbinaryarchivemiss)
+
+The archive and its strict lookup passed Metal API validation. The no-archive baseline passed both API and shader validation. A trial enabling Shader Validation with the archive missed its first expected function. Apple documents that live shader instrumentation is incompatible with binary archives, and the probe now rejects that combination explicitly. The nine measured pairs used fresh processes in alternating order and both validation layers off. The archive was prepared once before either variant, so the system Metal cache could be warm for both. One-minute load was 41.19 on the M1 Max. The 175,232-byte archive took 6.24 ms to add the descriptors and 82.87 ms to serialize in this one preparation.
+
+| Phase | No explicit archive | Strict archive |
+| --- | ---: | ---: |
+| Source-library creation, process median | 1.102 ms | 1.271 ms |
+| Archive load, process median | — | 0.341 ms |
+| Pipeline creation p50 / p95 / p99 across 144 descriptors | 24.83 / 3,222.96 / 6,103.75 µs | 20.67 / 176.25 / 223.04 µs |
+| First pipeline creation, process median | 3.626 ms | 0.189 ms |
+| All 16 pipeline creations, process median | 4.026 ms | 0.532 ms |
+| Archive load plus 16 pipeline creations, process median | 4.026 ms | 0.882 ms |
+
+The pipeline phase including archive load was shorter in all nine pairs. The probe measures source-library creation, archive load and pipeline creation separately. Descriptor construction and GPU verification stay outside the pipeline creation timer. The results characterize this device, compiler and fixture. Startup with a cleared driver cache, archives across devices and OS releases, and shipping Xenora pipeline caching remain open. [Shader Validation scope](https://developer.apple.com/documentation/xcode/validating-your-apps-metal-shader-usage) · [Standalone archive probe](../../scripts/perf-metal-pipeline-archive.m)
 
 ## Storage, audio and expanded Metal startup baselines
 
@@ -381,7 +426,7 @@ P-core intervals accounted for 7,781.045 ms and E-core intervals for 36.553 ms o
 | --- | --- | --- |
 | Baseline | Original CPU, Metal compute, offscreen frame, I/O, audio, thermal and scheduler workloads with recorded commands and environment | Idle-host baselines for a broader set of workloads |
 | CPU | DBT source verification and invalidation regressions, shorter cold checked-memory time, and independent AES and carry-less multiply vectors | Scheduler and service attribution across representative guest workloads |
-| GPU | Exact native draw/readback witnesses, device allocation trace, logical copy accounting and matched SDK render-pass timing | Shared compute optimization, descriptor and residency policy, pipeline and render-pass changes after correctness coordination |
+| GPU | Exact native draw/readback witnesses, device allocation trace, logical copy accounting and matched SDK render-pass and pipeline archive timing | Shared compute optimization, descriptor and residency policy, pipeline and render-pass changes after correctness coordination |
 | Memory | Per-worker report, sparse physical alias and budget-refusal witnesses, hosted JIT budgets and modeled reclaim and recovery | General backing identity, in-flight rehydration, staging limits and physical memory pressure |
 | Hardware | Live M1 Max capability queries cross-checked against the native SDK and modeled 8, 16 and 24 GiB JIT limits | Physical MacBook Neo, M5 Air and broader Apple Silicon measurements |
 | User and runtime | Documented opt-in metrics, exact guest frame transport, storage and audio witnesses, and system thermal observations | Physical input-to-display latency, sustained realtime underruns and energy per completed unit of work |
@@ -390,6 +435,8 @@ P-core intervals accounted for 7,781.045 ms and E-core intervals for 36.553 ms o
 ## Reproduction
 
 For the immediate arithmetic comparison, use baseline `332c63cdf` and `--workload add-chain --workload branch-loop --workload checked-memory --workload frame-loop --rounds 7 --samples 201 --warmup 10 --profile`. Repeat the add chain and branch loop with `--rounds 5`.
+
+For the reused decode-buffer comparison, use baseline `b1d5dba3e`, seven pairs on `add-chain`, `checked-memory`, `frame-loop` and `crypto-loop`, then five pairs on the first two. Use the same warmup and sample settings.
 
 Build `dbt_bench` in each checkout, applying the same Rust build settings. Cargo’s `Executable` line identifies the binary to pass to the runner. Keep each binary separate so a later build cannot replace the earlier one.
 
@@ -442,6 +489,38 @@ for round in 1 2 3; do
       > "artifacts/phoenix-v68/render-pass-$extent-$round.jsonl"
   done
 done
+```
+
+Build the pipeline archive probe, validate the ordinary pipeline path and run explicit archive timing on the same host. Put the archive in a new directory so prior results are kept separate.
+
+```sh
+mkdir -p artifacts/phoenix-v68
+archive_run=$(mktemp -d "$PWD/artifacts/phoenix-v68/pso.XXXXXX")
+xcrun --sdk macosx clang -O2 -arch arm64 -fobjc-arc -mmacosx-version-min=11.0 \
+  -Wall -Wextra -Werror -framework Foundation -framework Metal \
+  scripts/perf-metal-pipeline-archive.m -o "$archive_run/probe"
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "$archive_run/probe" baseline
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=0 "$archive_run/probe" prepare "$archive_run/api.metallib"
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=0 "$archive_run/probe" archive "$archive_run/api.metallib"
+(
+  export MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0
+  "$archive_run/probe" prepare "$archive_run/timed.metallib" > "$archive_run/prepare.json"
+  for round in 1 2 3 4 5 6 7 8 9; do
+    if [ "$((round % 2))" -eq 1 ]; then
+      modes='baseline archive'
+    else
+      modes='archive baseline'
+    fi
+    for mode in $modes; do
+      if [ "$mode" = archive ]; then
+        set -- archive "$archive_run/timed.metallib"
+      else
+        set -- baseline
+      fi
+      "$archive_run/probe" "$@" > "$archive_run/$round-$mode.json" || exit 1
+    done
+  done
+)
 ```
 
 To measure the exact-pixel M1 Max guest baselines and verify the host memory profiles:

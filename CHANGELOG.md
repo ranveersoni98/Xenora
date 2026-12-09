@@ -183,7 +183,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- Reuse one bounded instruction-decode buffer across ARM64 translations. Only translations whose helpers embed decoded operand addresses retain an owned instruction array (#3012).
 - Lower small 64-bit guest register additions and subtractions to one ARM64 arithmetic instruction when guest flags are dead. Other operand forms and live-flags paths retain their existing handling (#3012).
+- Decode binary frame headers directly from the macOS app receive buffer. Verified frames retain their own pixels, with one fewer full-packet copy (#3012).
 - Stream the validated RGBA buffer directly to the hosted binary presentation consumer, eliminating one supervisor packet allocation and pixel copy per frame (#3012).
 - Use ARM64 polynomial multiplication for guest carry-less multiply when supported. All instruction selectors and independently authored guest vectors passed. Both loaded-host repetitions improved the crypto loop median (#3012).
 - Execute the four guest AES round instructions with ARM64 AES intrinsics when available. The authored crypto loop passed exact-output checks and ran faster through both the interpreter and DBT on an Apple M1 Max (#3012).
@@ -196,6 +198,10 @@ exact revision and known limitations.
 
 ### Added
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
+
+- Report the effective hosted JIT memory policy in the opt-in worker ledger, including detected RAM, the applied override decision, actual mapped capacity and pressure observer registration (#3012).
+
+- Measure native compute pipeline creation with and without a prepared Metal binary archive. The standalone SDK probe verifies strict hits, a controlled miss and exact GPU output (#3012).
 
 - Benchmark one versus two render encoders for the same two Metal draws. The standalone SDK probe verifies every pixel and reports render, completion and readback separately (#3012).
 

@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::marker::PhantomData;
@@ -11,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::dbt::DbtEngine;
-use crate::dbt_pressure::observed_pressure;
+use crate::dbt_pressure::{MIB, MemoryProfile, normalized_jit_override, observed_pressure};
 use crate::host_memory::HostMemorySnapshot;
 use crate::memory::GuestMemory;
 
@@ -120,6 +121,31 @@ pub fn sample_first_completed_frame() {
     });
 }
 
+/// Record the initial hosted engine policy once for the current worker.
+pub(crate) fn record_hosted_jit_policy(
+    profile: MemoryProfile,
+    detected_ram: Option<u64>,
+    requested_override: Option<&OsStr>,
+    mapping_capacity: usize,
+    observer_registered: bool,
+) {
+    LEDGER.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(ledger) = slot.as_mut()
+        {
+            ledger.jit_policy.get_or_insert_with(|| {
+                HostedJitPolicy::new(
+                    profile,
+                    detected_ram,
+                    requested_override,
+                    mapping_capacity,
+                    observer_registered,
+                )
+            });
+        }
+    });
+}
+
 pub(crate) fn sample(engine: &DbtEngine, memory: &GuestMemory, process_exit: bool) {
     LEDGER.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
@@ -149,12 +175,50 @@ struct Ledger {
     last_sample: Option<Instant>,
     sample_boundaries: u64,
     guest_boundaries: u64,
+    jit_policy: Option<HostedJitPolicy>,
     metrics: BTreeMap<&'static str, Reading>,
     metal_probe: Option<Box<dyn Fn() -> Option<MetalMemoryReading>>>,
     graphics_payload_probe: Option<Box<dyn Fn() -> Option<u64>>>,
     first_completed_frame_seen: bool,
     metal: Option<MetalMemoryReading>,
     pressure: &'static str,
+}
+
+struct HostedJitPolicy {
+    profile: MemoryProfile,
+    detected_ram: Option<u64>,
+    normalized_override_mib: Option<usize>,
+    override_status: &'static str,
+    mapping_capacity: usize,
+    observer_registered: bool,
+}
+
+impl HostedJitPolicy {
+    fn new(
+        profile: MemoryProfile,
+        detected_ram: Option<u64>,
+        requested_override: Option<&OsStr>,
+        mapping_capacity: usize,
+        observer_registered: bool,
+    ) -> Self {
+        let normalized_override_mib = requested_override
+            .and_then(OsStr::to_str)
+            .and_then(normalized_jit_override);
+        let override_status = match normalized_override_mib {
+            Some(mib) if mib * MIB > mapping_capacity => "clamped",
+            Some(_) => "applied",
+            None if requested_override.is_some() => "ignored_invalid",
+            None => "unset",
+        };
+        Self {
+            profile,
+            detected_ram,
+            normalized_override_mib,
+            override_status,
+            mapping_capacity,
+            observer_registered,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -183,6 +247,7 @@ impl Ledger {
             last_sample: None,
             sample_boundaries: 1,
             guest_boundaries: 0,
+            jit_policy: None,
             metrics: BTreeMap::new(),
             metal_probe: None,
             graphics_payload_probe: None,
@@ -344,6 +409,29 @@ impl Ledger {
         } else {
             out.push_str("null");
         }
+        out.push_str(",\"jit_policy\":");
+        if let Some(policy) = &self.jit_policy {
+            let _ = write!(
+                out,
+                "{{\"requested_profile\":\"{}\",\"detected_ram_bytes\":",
+                policy.profile.name()
+            );
+            number(&mut out, policy.detected_ram);
+            out.push_str(",\"effective_ram_bytes\":");
+            number(&mut out, policy.profile.effective_ram(policy.detected_ram));
+            out.push_str(",\"normalized_override_mib\":");
+            number(
+                &mut out,
+                policy.normalized_override_mib.map(|mib| mib as u64),
+            );
+            let _ = write!(
+                out,
+                ",\"override_status\":\"{}\",\"hard_mapping_capacity_bytes\":{},\"pressure_observer_registered\":{}}}",
+                policy.override_status, policy.mapping_capacity, policy.observer_registered
+            );
+        } else {
+            out.push_str("null");
+        }
         out.push_str(",\"readings\":{");
         for (index, (name, value)) in self.metrics.iter().enumerate() {
             if index != 0 {
@@ -370,6 +458,59 @@ impl Ledger {
 mod tests {
     use super::*;
     use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn memory_ledger_keeps_only_the_initial_hosted_jit_policy_in_its_scope() {
+        let mut ledger = Ledger::new();
+        // Directly constructed engines have no hosted policy to report.
+        assert!(ledger.json().contains("\"jit_policy\":null"));
+        LEDGER.with(|cell| assert!(cell.borrow_mut().replace(ledger).is_none()));
+
+        record_hosted_jit_policy(
+            MemoryProfile::GiB8,
+            None,
+            Some(OsStr::new("256")),
+            16 * MIB,
+            false,
+        );
+        record_hosted_jit_policy(MemoryProfile::Auto, Some(32 << 30), None, 128 * MIB, true);
+        ledger = LEDGER.with(|cell| cell.borrow_mut().take().unwrap());
+
+        let report = ledger.json();
+        assert!(report.contains(concat!(
+            "\"jit_policy\":{\"requested_profile\":\"8gib\",",
+            "\"detected_ram_bytes\":null,\"effective_ram_bytes\":null,",
+            "\"normalized_override_mib\":256,\"override_status\":\"clamped\",",
+            "\"hard_mapping_capacity_bytes\":16777216,\"pressure_observer_registered\":false}"
+        )));
+        assert!(Ledger::new().json().contains("\"jit_policy\":null"));
+    }
+
+    #[test]
+    fn memory_ledger_reports_normalized_jit_overrides_without_raw_input() {
+        let mut ledger = Ledger::new();
+        let raw = "invalid/private/path";
+        for (requested, capacity, normalized, status) in [
+            (None, 64 * MIB, None, "unset"),
+            (Some(raw), 64 * MIB, None, "ignored_invalid"),
+            (Some("01"), MIB, Some(1), "applied"),
+        ] {
+            let policy = HostedJitPolicy::new(
+                MemoryProfile::GiB16,
+                Some(32 << 30),
+                requested.map(OsStr::new),
+                capacity,
+                true,
+            );
+            assert_eq!(policy.normalized_override_mib, normalized);
+            assert_eq!(policy.override_status, status);
+            ledger.jit_policy = Some(policy);
+            let report = ledger.json();
+            assert!(report.contains("\"detected_ram_bytes\":34359738368"));
+            assert!(report.contains("\"effective_ram_bytes\":17179869184"));
+            assert!(!report.contains(raw));
+        }
+    }
 
     #[test]
     fn memory_ledger_distinguishes_unavailable_readings_from_zero() {

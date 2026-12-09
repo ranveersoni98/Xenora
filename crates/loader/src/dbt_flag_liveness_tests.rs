@@ -42,8 +42,9 @@ fn live_masks(code: &[u8]) -> Vec<u8> {
     memory
         .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, code)
         .unwrap();
-    let block = decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS).unwrap();
-    flags_live_after(&block.insns)[..block.insns.len()].to_vec()
+    let mut insns = Vec::new();
+    decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS, &mut insns).unwrap();
+    flags_live_after(&insns)[..insns.len()].to_vec()
 }
 
 #[test]
@@ -169,12 +170,13 @@ fn dead_flags_allow_64_bit_add_sub_immediates() {
     memory
         .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
         .unwrap();
-    let block = decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS).unwrap();
+    let mut insns = Vec::new();
+    let block = decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS, &mut insns).unwrap();
     let mut asm = Arm64Assembler::new();
     emit_translation_words(
         &mut asm,
         &mut Vec::new(),
-        &block.insns,
+        &insns,
         block.next_rip,
         MAX_BLOCK_INSTRUCTIONS,
         None,

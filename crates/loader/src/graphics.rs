@@ -454,6 +454,8 @@ pub enum TextureFormat {
     R8Unorm,
     R32Uint,
     Bc1Unorm,
+    /// PHOENIX_V70_FMT10: DXGI R10G10B10A2_UNORM, packed 4-byte texels.
+    Rgb10A2Unorm,
 }
 
 impl TextureFormat {
@@ -465,6 +467,7 @@ impl TextureFormat {
             61 => Some(Self::R8Unorm),
             DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
+            10 => Some(Self::Rgb10A2Unorm),
             _ => None,
         }
     }
@@ -472,7 +475,7 @@ impl TextureFormat {
     /// Bytes of one level of `width` × `height` texels.
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
-            Self::Rgba8Unorm | Self::R32Uint => width as usize * height as usize * 4,
+            Self::Rgba8Unorm | Self::R32Uint | Self::Rgb10A2Unorm => width as usize * height as usize * 4,
             Self::R8Unorm => width as usize * height as usize,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
@@ -4037,6 +4040,8 @@ impl GraphicsContext {
                 TextureFormat::R8Unorm => 61,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+                    TextureFormat::Rgb10A2Unorm => 10,
+                TextureFormat::Rgb10A2Unorm => 10,
             })
             .unwrap_or(0);
         // CXXVIII: fail cleanly when the software shadow cannot be allocated.
@@ -4822,6 +4827,8 @@ impl GraphicsContext {
                     TextureFormat::R8Unorm => 61,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                     TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+                    TextureFormat::Rgb10A2Unorm => 10,
+                TextureFormat::Rgb10A2Unorm => 10,
                 },
             },
         );
@@ -7559,12 +7566,12 @@ impl GraphicsContext {
                     let (w, h) = (dst_res.desc.width as u32, dst_res.desc.height);
                     let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
                     let min_row_bytes = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint => lw as usize * 4,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::Rgb10A2Unorm => lw as usize * 4,
                         TextureFormat::R8Unorm => lw as usize,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::Rgb10A2Unorm => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -8854,6 +8861,25 @@ impl GraphicsContext {
         format: TextureFormat,
         level: u32,
     ) -> Result<(TextureFormat, u32, u32, Vec<u8>), GraphicsError> {
+        // PHOENIX_V70_PLACED_FMT10: placed resources retained by the V16/V36.8
+        // placement path live in phoenix_v16_msaa, not resources; read their
+        // single level directly from the placed guest VA range.
+        if !self.resources.contains_key(&resource) {
+            if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+                if entry.desc.samples != 1 || level != 0 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                let w = u32::try_from(entry.desc.width).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                let h = u32::try_from(entry.desc.height).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                let size = format.level_size(w, h);
+                if size > entry.desc.bytes as usize {
+                    return Err(GraphicsError::IndexOutOfRange);
+                }
+                let mut bytes = vec![0u8; size];
+                memory.read_bytes(entry.desc.base, &mut bytes).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                return Ok((format, w, h, bytes));
+            }
+        }
         let texture = self.resources.get(&resource)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
         if texture.desc.dimension != ResourceDimension::Texture2D
@@ -9722,6 +9748,21 @@ impl GraphicsContext {
     }
 }
 
+/// PHOENIX_V70_FMT10: unpack packed R10G10B10A2 texels to RGBA8 bytes
+/// (10-bit channels renormalized to 8 bits; the 2-bit alpha expands by 85).
+pub fn decode_rgb10a2_rgba8(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for px in bytes.as_chunks::<4>().0 {
+        let v = u32::from_le_bytes(*px);
+        let r = ((v & 0x3ff) * 255 + 511) / 1023;
+        let g = (((v >> 10) & 0x3ff) * 255 + 511) / 1023;
+        let b = (((v >> 20) & 0x3ff) * 255 + 511) / 1023;
+        let a = ((v >> 30) & 3) * 85;
+        out.extend_from_slice(&[r as u8, g as u8, b as u8, a as u8]);
+    }
+    out
+}
+
 /// Row-major RGBA8 texels of a bound texture level.
 fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     let (width, height) = (texture.width as usize, texture.height as usize);
@@ -9731,6 +9772,7 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     match texture.format {
         TextureFormat::Rgba8Unorm => Ok(texture.bytes.to_vec()),
         TextureFormat::R8Unorm => Ok(texture.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect()),
+        TextureFormat::Rgb10A2Unorm => Ok(decode_rgb10a2_rgba8(texture.bytes)),
         // The software reference renders RGBA8 only. An integer texel cannot be
         // reinterpreted as colour without inventing a conversion, so sampling a
         // R32_UINT view through this path is an explicit unsupported operation.

@@ -1585,13 +1585,19 @@ const CXXVIII_MAX_PLACED_TOTAL: usize = 256 * 1024 * 1024;
 fn phoenix_v368_placed_shape(raw:&[u8;64],cv:&[u8;20],layout:u64)->Option<(u64,bool)> {
     let fmt=read32(raw,32);let flags=read32(raw,48);
     let depth=matches!(fmt,19|20);
-    if read32(raw,0)!=3||read64(raw,8)!=0||read16(raw,28)!=1||read16(raw,30)!=1||read32(raw,36)!=1||read32(raw,40)!=0||read32(raw,44)!=0||layout!=6||raw[56..].iter().any(|&b|b!=0){return None;}
+    // PHOENIX_V70_PLACED_GENERAL: initial-state/layout values observed from
+    // the guest are 3 and 6; extension word 56 must be zero (word 60 may
+    // carry the same opaque extension byte as allocation-info descs).
+    if read32(raw,0)!=3||read64(raw,8)!=0||read16(raw,28)!=1||read16(raw,30)!=1||read32(raw,36)!=1||read32(raw,40)!=0||read32(raw,44)!=0||!matches!(layout,3|6)||raw[56..60].iter().any(|&b|b!=0){return None;}
     if !(1..=4096).contains(&read64(raw,16))||!(1..=4096).contains(&read32(raw,24)){return None;}
     if depth {
         if flags!=2||read32(cv,0)!=20{return None;}
         let z=f32::from_bits(read32(cv,4));if !z.is_finite()||!(0.0..=1.0).contains(&z){return None;}
     }else{
-        if !matches!(fmt,65|87)||flags!=0x00300001||read32(cv,0)!=fmt{return None;}
+        // Color formats sized by the standard model below: optimized-clear
+        // word must name the resource format, clear components finite, and
+        // flags limited to RT/UAV plus the observed Xbox extension bits.
+        if flags&!0x300007!=0||flags&1==0||read32(cv,0)!=fmt{return None;}
         if (1..=4).any(|i|!f32::from_bits(read32(cv,4*i)).is_finite()){return None;}
     }
     let base:&[u8;56]=raw[..56].try_into().ok()?;
@@ -1606,7 +1612,17 @@ fn phoenix_v36_8_placed_shape(){
     for (o,v) in [(0,3u32),(16,3840),(24,2160),(28,0x10001),(32,65),(36,1),(48,0x00300001)]{r[o..o+4].copy_from_slice(&v.to_le_bytes());}
     cv[..4].copy_from_slice(&65u32.to_le_bytes());
     assert_eq!(phoenix_v368_placed_shape(&r,&cv,6),Some((8323072,false)));
-    assert!(phoenix_v368_placed_shape(&r,&cv,3).is_none());
+    // PHOENIX_V70_PLACED_GENERAL: layout 3 is the other observed initial
+    // state; unobserved layouts still reject.
+    assert_eq!(phoenix_v368_placed_shape(&r,&cv,3),Some((8323072,false)));
+    assert!(phoenix_v368_placed_shape(&r,&cv,0).is_none());
+    assert!(phoenix_v368_placed_shape(&r,&cv,4).is_none());
+    // Guest color desc class: fmt10, flags 0x300005, extension byte at 63.
+    let mut g=r;
+    for (o,v) in [(32,10u32),(48,0x300005)]{g[o..o+4].copy_from_slice(&v.to_le_bytes());}
+    g[63]=1;
+    let mut gcv=cv;gcv[..4].copy_from_slice(&10u32.to_le_bytes());
+    assert_eq!(phoenix_v368_placed_shape(&g,&gcv,3),Some((66387968,false)));
     cv[..4].copy_from_slice(&28u32.to_le_bytes());assert!(phoenix_v368_placed_shape(&r,&cv,6).is_none());
     cv[..4].copy_from_slice(&20u32.to_le_bytes());r[32..36].copy_from_slice(&19u32.to_le_bytes());r[48..52].copy_from_slice(&2u32.to_le_bytes());
     assert!(phoenix_v368_placed_shape(&r,&cv,6).is_some_and(|(_,z)|z));
@@ -1713,7 +1729,7 @@ fn cxxviii_create_placed_resource_x(
 
     // V36.8: retain a real native one-sample texture, with independent host
     // layout. The optimized clear is validated metadata, not a GPU clear.
-    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&read32(&raw,0)==3&&read32(&raw,36)==1&&matches!(read32(&raw,32),19|20|65|87)&&clear!=0 {
+    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&read32(&raw,0)==3&&read32(&raw,36)==1&&clear!=0 {
         let mut cv=[0u8;20];m.read_bytes(clear,&mut cv).map_err(ExitReason::MemoryFault)?;
         let Some((size,depth))=phoenix_v368_placed_shape(&raw,&cv,a.r9)else{
             eprintln!("[PHOENIX-V36.8-PLACED-REJECT] desc={raw:02x?} clear={cv:02x?} layout={:#x}",a.r9);return Ok(UNSUPPORTED);};
@@ -4300,7 +4316,7 @@ fn rtv_method(
                             {
                                 return Err("invalid SRV minimum LOD clamp");
                             }
-                            if format != 28 && format != 71 {
+                            if format != 28 && format != 71 && format != 10 {
                                 return Err("unsupported Texture2D SRV format");
                             }
                         } else if buffer {
@@ -4335,7 +4351,7 @@ fn rtv_method(
                         {
                             return Err("invalid SRV minimum LOD clamp");
                         }
-                        if format != 28 && format != 71 {
+                        if format != 28 && format != 71 && format != 10 {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }
@@ -6740,7 +6756,17 @@ fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut Gu
             }
             phoenix_v11_shape(raw)
         }else{
-            let admitted=phoenix_v367_a8_allocation(&desc,std::env::var_os("XENORA_PHOENIX_V36_7_ALLOC2").is_some_and(|v|v=="1"));
+            // PHOENIX_V70_ALLOC2_EXT: a nonzero DESC1 extension word does not
+            // by itself change the standard allocation size. Try the narrow
+            // observed A8 pattern first, then the standard shape model for
+            // ordinary formats. Sampler-feedback formats (189/190) stay
+            // rejected: their mip-region sizing is not modeled here.
+            // Word 56 set remains a rejection (existing contract); words at
+            // 60/64 in the observed guest desc (0x01000000 / 1) do not by
+            // themselves change standard allocation sizing.
+            let word60_only = desc[56..60].iter().all(|b|*b==0);
+            let admitted=phoenix_v367_a8_allocation(&desc,std::env::var_os("XENORA_PHOENIX_V36_7_ALLOC2").is_some_and(|v|v=="1"))
+                .or_else(|| if !word60_only || matches!(read32(raw,32),189|190) { None } else { phoenix_v11_shape(raw) });
             if let Some((size,align))=admitted {
                 eprintln!("[PHOENIX-V37.0-ALLOC2-RT] index={i} size={size} alignment={align} opaque extension=1; allocation metadata only");
             }
@@ -6749,7 +6775,7 @@ fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut Gu
         let Some((size,align))=shape else {
             let mut fail=[0u8;16];fail[..8].copy_from_slice(&u64::MAX.to_le_bytes());
             m.write_bytes(out,&fail).map_err(ExitReason::MemoryFault)?;
-            eprintln!("[PHOENIX-V11-ALLOC2] rejected index={i} dim={} fmt={} samples={} tail={:02x?}",read32(raw,0),read32(raw,32),read32(raw,36),&desc[56..68]);
+            eprintln!("[PHOENIX-V11-ALLOC2] rejected index={i} dim={} fmt={} samples={} layout={} flags={:#x} size={}x{} tail={:02x?}",read32(raw,0),read32(raw,32),read32(raw,36),read32(raw,44),read32(raw,48),read32(raw,16),read32(raw,24),&desc[56..68]);
             return Ok(out);
         };
         if align==0 || !align.is_power_of_two(){return Err(FAULT);}
@@ -12468,6 +12494,26 @@ mod phoenix_iv_tests {
         m.write_bytes(0x10400+72+56,&1u32.to_le_bytes()).unwrap();
         assert_eq!(call(&r,PRIVATE,"GetResourceAllocationInfo2X",&mut m,[dev,0x10600,1,2]),0x10600);
         assert_eq!(m.read_u64(0x10600).unwrap(),u64::MAX);
+        // PHOENIX_V70_ALLOC2_EXT: an ordinary TEXTURE2D desc whose only
+        // nonzero extension byte is at offset 63 (word 60) is sized by the
+        // standard model instead of returning the failure sentinel the
+        // guest asserts on.
+        let mut e=[0u8;72];
+        for (o,v) in [(0,3u32),(16,256),(24,256),(28,0x10001),(32,10),(36,1)] {e[o..o+4].copy_from_slice(&v.to_le_bytes());}
+        e[63]=1;
+        m.write_bytes(0x10400,&e).unwrap();
+        assert_eq!(call(&r,PRIVATE,"GetResourceAllocationInfo2X",&mut m,[0x10600,dev,1,1]),0x10600);
+        assert_eq!(m.read_u64(0x10600).unwrap(),524288);
+        assert_eq!(m.read_u64(0x10608).unwrap(),65536);
+        // The observed guest desc: 2560x1440, fmt10, words 60/64 set.
+        let mut g=e;
+        g[16..20].copy_from_slice(&2560u32.to_le_bytes());
+        g[24..28].copy_from_slice(&1440u32.to_le_bytes());
+        g[64..68].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10400,&g).unwrap();
+        assert_eq!(call(&r,PRIVATE,"GetResourceAllocationInfo2X",&mut m,[0x10600,dev,1,1]),0x10600);
+        assert_eq!(m.read_u64(0x10600).unwrap(),2560u64*1440*8);
+        assert_eq!(m.read_u64(0x10608).unwrap(),65536);
     }
 
     #[test]

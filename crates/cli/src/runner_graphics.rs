@@ -338,6 +338,13 @@ fn install_metal_backend(
                     let expanded;
                     let upload_bytes = match tex.format {
                         TextureFormat::Rgba8Unorm => tex.bytes,
+                        TextureFormat::Rgb10A2Unorm => {
+                            if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            expanded = xenora_loader::graphics::decode_rgb10a2_rgba8(tex.bytes);
+                            expanded.as_slice()
+                        }
                         TextureFormat::R8Unorm => {
                             if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
                                 return Err(GraphicsError::InvalidDescriptor);
@@ -447,6 +454,8 @@ fn install_metal_backend(
             let bytes=match tex.format {
                 TextureFormat::Rgba8Unorm=>tex.bytes,
                 TextureFormat::R8Unorm=>{expanded=tex.bytes.iter().flat_map(|&r|[r,0,0,255]).collect::<Vec<_>>();expanded.as_slice()},
+                // PHOENIX_V70_FMT10: unpack R10G10B10A2 to the RGBA8 upload format.
+                TextureFormat::Rgb10A2Unorm=>{expanded=xenora_loader::graphics::decode_rgb10a2_rgba8(tex.bytes);expanded.as_slice()},
                 _=>return Err(GraphicsError::Unsupported("V46 sampled format")),
             };
             let desc=Rgba8TextureDesc::new(tex.width as usize,tex.height as usize,1).map_err(backend_error)?;
@@ -658,13 +667,19 @@ fn render_sampled(
     let width = draw.texture.width as usize;
     let height = draw.texture.height as usize;
     match draw.texture.format {
-        TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm => {
+        TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm | TextureFormat::Rgb10A2Unorm => {
             let expanded;
             let bytes = if draw.texture.format == TextureFormat::R8Unorm {
                 if draw.texture.bytes.len() != draw.texture.format.level_size(draw.texture.width, draw.texture.height) {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
                 expanded = draw.texture.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect::<Vec<u8>>();
+                expanded.as_slice()
+            } else if draw.texture.format == TextureFormat::Rgb10A2Unorm {
+                if draw.texture.bytes.len() != draw.texture.format.level_size(draw.texture.width, draw.texture.height) {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                expanded = xenora_loader::graphics::decode_rgb10a2_rgba8(draw.texture.bytes);
                 expanded.as_slice()
             } else { draw.texture.bytes };
             let desc = Rgba8TextureDesc::new(width, height, 1).map_err(backend_error)?;

@@ -97,6 +97,12 @@ retired prototype's fixture and coverage record is in
 - [Host GameInput-style input model](runtime/gameinput-host.md) — Deterministic synthetic devices, timestamped snapshots, callback dispatch, bounds and explicit ABI/HID limits.
 - [Host audio/video synchronization core](runtime/media-sync.md) — Bounded timestamp queues, exact sample-clock conversion, hold/present/drop decisions, seeks and loops without a guest Media Foundation ABI.
 
+## Repository architecture (SKYFALL V74 audit)
+
+- [Current repository tree](architecture/current-repository-tree.md) — tracked-file structure generated from `git ls-files`.
+- [Oversized file audit](architecture/oversized-file-audit.md) — every file over 1,000 lines with item maps; machine-readable data in `oversized-inventory.json`.
+- [Proposed repository tree](architecture/proposed-repository-tree.md), [module migration map](architecture/module-migration-map.md), [dependency analysis](architecture/dependency-analysis.md), and [refactoring roadmap](architecture/refactoring-roadmap.md) — the read-only restructuring proposal for a future authorized campaign. No files have been moved.
+
 ## Testing, validation, and benchmarks
 
 - [Testing and acceptance index](testing/README.md) — Entry point for test procedures, evidence and review records.

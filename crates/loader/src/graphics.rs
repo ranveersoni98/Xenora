@@ -1981,7 +1981,7 @@ struct ProvisionedDxil {
 
 pub type PhoenixV16MsaaToken=Arc<dyn std::any::Any+Send+Sync>;
 #[derive(Clone,Copy,Debug)]
-pub struct PhoenixV16MsaaDesc {pub base:u64,pub bytes:u64,pub width:usize,pub height:usize,pub samples:usize,pub depth:bool,pub clear:[u8;20]}
+pub struct PhoenixV16MsaaDesc {pub base:u64,pub bytes:u64,pub width:usize,pub height:usize,pub samples:usize,pub mip_levels:u32,pub depth:bool,pub clear:[u8;20]}
 type PhoenixV16MsaaFactory=Arc<dyn Fn(PhoenixV16MsaaDesc,Option<&PhoenixV16MsaaToken>)->Result<PhoenixV16MsaaToken,GraphicsError>+Send+Sync>;
 struct PhoenixV16MsaaEntry {device:GraphicsHandle,desc:PhoenixV16MsaaDesc,token:PhoenixV16MsaaToken,state:ResourceStates,phoenix_v368_clear_mask:u32}
 #[derive(Clone,Copy,Debug)]
@@ -2138,7 +2138,7 @@ impl GraphicsContext {
     pub(crate) fn create_phoenix_v16_msaa(&mut self,device:GraphicsHandle,desc:PhoenixV16MsaaDesc)->Result<GraphicsHandle,GraphicsError>{
         if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
         let end=desc.base.checked_add(desc.bytes).ok_or(GraphicsError::InvalidGpuAddress)?;
-        if desc.base==0||desc.bytes==0||desc.bytes>128*1024*1024||desc.base%65536!=0||!matches!(desc.samples,1|2|4|8)||desc.width==0||desc.height==0{return Err(GraphicsError::InvalidDescriptor);}
+        if desc.base==0||desc.bytes==0||desc.bytes>128*1024*1024||desc.base%65536!=0||!matches!(desc.samples,1|2|4|8)||desc.mip_levels==0||desc.mip_levels>16||(desc.samples>1&&desc.mip_levels!=1)||desc.width==0||desc.height==0{return Err(GraphicsError::InvalidDescriptor);}
         if self.phoenix_v16_msaa.len()>=128{return Err(GraphicsError::Unsupported("MSAA resource budget"));}
         let mut alias=None;let mut budget=0u64;let mut spans=std::collections::HashSet::new();
         for x in self.phoenix_v16_msaa.values(){
@@ -11657,7 +11657,7 @@ mod phoenix_v6_texture_tests {
 #[test]
 fn phoenix_v16_msaa_lifetime_and_alias_identity(){
     let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,depth:false,clear:[0;20]};
+    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
     assert!(g.create_phoenix_v16_msaa(dev,desc).is_err());
     g.set_phoenix_v16_msaa_factory(|_,alias|Ok(alias.cloned().unwrap_or_else(||Arc::new(123u32))));
     let a=g.create_phoenix_v16_msaa(dev,desc).unwrap();let b=g.create_phoenix_v16_msaa(dev,PhoenixV16MsaaDesc{depth:true,..desc}).unwrap();
@@ -11672,7 +11672,7 @@ fn phoenix_v16_msaa_lifetime_and_alias_identity(){
 #[test]
 fn phoenix_v17_msaa_srv_lifetime(){
     let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();let other=g.create_device().unwrap();
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,depth:false,clear:[0;20]};
+    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
     g.set_phoenix_v16_msaa_factory(|_,alias|Ok(alias.cloned().unwrap_or_else(||Arc::new(123u32))));
     let r=g.create_phoenix_v16_msaa(dev,desc).unwrap();let heap=g.create_descriptor_heap(dev,0,2,true).unwrap();let dest=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
     let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let foreign_dest=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
@@ -11688,7 +11688,7 @@ fn phoenix_v17_msaa_srv_lifetime(){
 fn phoenix_v18_attachment_view_validation(){
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
     g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,depth:false,clear:[0;20]};
+    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
     let h=g.create_phoenix_v16_msaa(d,desc).unwrap();assert!(g.phoenix_v18_validate_attachment(d,h,false,28).is_ok());assert!(g.phoenix_v18_validate_attachment(other,h,false,28).is_err());assert!(g.phoenix_v18_validate_attachment(d,h,true,20).is_err());
     let z=g.create_phoenix_v16_msaa(d,PhoenixV16MsaaDesc{base:desc.base+desc.bytes,depth:true,..desc}).unwrap();assert!(g.phoenix_v18_validate_attachment(d,z,true,20).is_ok());assert!(g.phoenix_v18_validate_attachment(d,z,true,19).is_err());assert_eq!(g.resource_state(z).unwrap(),ResourceStates(0xc0));
 }
@@ -12512,7 +12512,7 @@ fn phoenix_v36_9_alpha_view_lifetime(){
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
     g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
     let mut clear=[0u8;20];clear[..4].copy_from_slice(&65u32.to_le_bytes());
-    let desc=PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,depth:false,clear};
+    let desc=PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,mip_levels:1,depth:false,clear};
     let h=g.create_phoenix_v16_msaa(d,desc).unwrap();
     let heap=g.create_descriptor_heap(d,0,2,true).unwrap();let dest=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
     let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let foreign_dest=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
@@ -12533,7 +12533,7 @@ fn phoenix_v37_0_bgra_view_lifetime(){
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
     g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
     let mut clear=[0u8;20];clear[..4].copy_from_slice(&87u32.to_le_bytes());
-    let h=g.create_phoenix_v16_msaa(d,PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,depth:false,clear}).unwrap();
+    let h=g.create_phoenix_v16_msaa(d,PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,mip_levels:1,depth:false,clear}).unwrap();
     let heap=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
     let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let fd=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
     assert!(g.phoenix_v370_create_color_srv(h,87,fd).is_err());assert!(g.phoenix_v370_create_color_srv(h,65,dst).is_err());

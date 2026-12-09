@@ -161,7 +161,7 @@ fn install_metal_backend(
     graphics.set_phoenix_v16_msaa_factory(move |d,alias|{
         let previous=match alias {Some(t)=>Some(t.as_ref().downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::Unsupported("MSAA token type"))?),None=>None};
         let fmt=if d.depth{20}else if d.samples>1{28}else{u32::from_le_bytes(d.clear[..4].try_into().unwrap())};
-        let result=msaa_gpu.phoenix_v370_place_typed(d.width,d.height,d.samples,d.depth,usize::try_from(d.bytes).map_err(|_|GraphicsError::InvalidDescriptor)?,previous,fmt).map_err(backend_error)?;
+        let result=msaa_gpu.phoenix_v370_place_typed(d.width,d.height,d.samples,d.depth,usize::try_from(d.bytes).map_err(|_|GraphicsError::InvalidDescriptor)?,previous,fmt,d.mip_levels as usize).map_err(backend_error)?;
         Ok(Arc::new(result) as xenora_loader::graphics::PhoenixV16MsaaToken)
     });
     let clear_gpu=Arc::clone(&gpu);

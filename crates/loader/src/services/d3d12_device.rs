@@ -1708,7 +1708,7 @@ fn cxxviii_create_placed_resource_x(
                     let mut cv=[0u8;20];m.read_bytes(clear,&mut cv).map_err(ExitReason::MemoryFault)?;
                     let Some(dev)=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device&&d.references<u32::MAX)else{return Ok(INVALID);};
                     let dev=dev.handle;let vt=o.2.clone();if vt.len()<12{return Err(FAULT);}
-                    let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:usize::try_from(width).map_err(|_|FAULT)?,height:read32(&raw,24)as usize,samples:4,depth:fmt==19,clear:cv};
+                    let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:usize::try_from(width).map_err(|_|FAULT)?,height:read32(&raw,24)as usize,samples:4,mip_levels:1,depth:fmt==19,clear:cv};
                     let mut g=state.graphics.lock().unwrap();
                     let h=match g.create_phoenix_v16_msaa(dev,desc){Ok(h)=>h,Err(e)=>{eprintln!("[PHOENIX-V16-MSAA] native placement refused: {e:?}");return Ok(UNSUPPORTED);}};
                     raw[4..8].fill(0);raw[52..56].fill(0);
@@ -1739,24 +1739,30 @@ fn cxxviii_create_placed_resource_x(
     // optimized clear is present; no clear is performed. Guest-backing
     // bytes are console-tiled; detile-on-upload for sampled reads remains
     // a separate classified gap.
-    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&clear==0&&read32(&raw,0)==3&&read32(&raw,36)==1&&read16(&raw,30)==1&&read32(&raw,44)==0x102&&matches!(a.r9,3|6)&&(1..=4096).contains(&width)&&(1..=4096).contains(&u64::from(read32(&raw,24)))&&flags&!0x300007==0&&flags&4!=0&&raw[56..60].iter().all(|&b|b==0) {
+    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&clear==0&&read32(&raw,0)==3&&read32(&raw,36)==1&&read32(&raw,44)==0x102&&matches!(a.r9,3|6)&&(1..=4096).contains(&width)&&(1..=4096).contains(&u64::from(read32(&raw,24)))&&flags&!0x300007==0&&flags&4!=0&&raw[56..60].iter().all(|&b|b==0) {
         let base56:&[u8;56]=raw[..56].try_into().unwrap();
         if let Some((size,align))=phoenix_v11_shape(base56).filter(|(size,align)|*align==65536&&*size>0&&*size<=128*1024*1024) {
             if a.rdx%65536!=0||overlaps(a.rdx,size)||(!m.cxxviii_is_physical_span(a.rdx,size)&&m.clxxvii_sparse_backing(a.rdx,size).is_none()){return Ok(INVALID);}
             let Some(dev)=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device&&d.references<u32::MAX)else{return Ok(INVALID);};
             let dev=dev.handle;let vt=o.2.clone();if vt.len()<12{return Err(FAULT);}
             let format=read32(&raw,32);let height=read32(&raw,24);
+            // PHOENIX_V70_PLACED_256BD_MIPS: rerun #25 placed an fmt26
+            // five-mip chain; resolve the level count as the allocation
+            // model does (0 = full chain) and create a mipmapped texture.
+            let mips_field=u32::from(read16(&raw,30));
+            let natural=64-width.max(u64::from(height)).leading_zeros();
+            let levels=if mips_field==0{natural}else{mips_field};
             let mut cv=[0u8;20];cv[..4].copy_from_slice(&format.to_le_bytes());
-            let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,depth:false,clear:cv};
+            let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,mip_levels:levels,depth:false,clear:cv};
             let mut g=state.graphics.lock().unwrap();
             let h=match g.create_phoenix_v16_msaa(dev,desc){Ok(h)=>h,Err(e)=>{eprintln!("[PHOENIX-V70-PLACED-256BD-REJECT] native={e:?}");return Ok(UNSUPPORTED);}};
             raw[4..8].fill(0);raw[52..56].fill(0);
             match allocate(m,&mut o,Kind::Resource,h,Some(a.rcx),&vt){
                 Ok(Some(ptr))=>{
                     let obj=o.0.get_mut(&ptr).ok_or(FAULT)?;obj.cxxviii_placed_desc=Some(raw);
-                    obj.resource=Some(ResourceInfo{bytes:size as usize,upload:None,dimension:ResourceDimension::Texture2D,width,height,mip_levels:1,format,initial_state:0xc0,flags,device_ptr:a.rcx,maps:0});
+                    obj.resource=Some(ResourceInfo{bytes:size as usize,upload:None,dimension:ResourceDimension::Texture2D,width,height,mip_levels:u16::try_from(levels).unwrap_or(u16::MAX),format,initial_state:0xc0,flags,device_ptr:a.rcx,maps:0});
                     if let Err(e)=m.write_u64(out,ptr){g.destroy_resource(h).map_err(|_|FAULT)?;o.0.remove(&ptr);o.0.get_mut(&a.rcx).ok_or(FAULT)?.references-=1;m.release_heap_allocation(PROCESS_HEAP,ptr);return Err(ExitReason::MemoryFault(e));}
-                    eprintln!("[PHOENIX-V70-PLACED-256BD] object={ptr:#x} dxgi={format} bytes={size} samples=1 layout=0x102 native=true; no optimized clear");return Ok(0);
+                    eprintln!("[PHOENIX-V70-PLACED-256BD] object={ptr:#x} dxgi={format} bytes={size} samples=1 mips={levels} layout=0x102 native=true; no optimized clear");return Ok(0);
                 }
                 other=>{g.destroy_resource(h).map_err(|_|FAULT)?;return match other{Err(e)=>Err(e),_=>Ok(OUT_OF_MEMORY)};}
             }
@@ -1773,7 +1779,7 @@ fn cxxviii_create_placed_resource_x(
         let Some(dev)=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device&&d.references<u32::MAX)else{return Ok(INVALID);};
         let dev=dev.handle;let vt=o.2.clone();if vt.len()<12{return Err(FAULT);}
         let format=read32(&raw,32);let height=read32(&raw,24);
-        let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,depth,clear:cv};
+        let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,mip_levels:1,depth,clear:cv};
         let mut g=state.graphics.lock().unwrap();
         let h=match g.create_phoenix_v16_msaa(dev,desc){Ok(h)=>h,Err(e)=>{eprintln!("[PHOENIX-V36.8-PLACED-REJECT] native={e:?}");return Ok(UNSUPPORTED);}};
         raw[4..8].fill(0);raw[52..56].fill(0);

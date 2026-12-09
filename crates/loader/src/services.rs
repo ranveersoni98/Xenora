@@ -2066,6 +2066,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 }
                 (0x20003000, 0x183, 0x22004)
                 | (0x20003000, 0x283, 0x2404)
+                | (0x20003000, 0x283, 0x2004)
                 | (0x20403000, 0x181, 4) => {
                     // Wave 52: the last tuple is a bounded reserve+commit
                     // software compatibility mode. All three use the same

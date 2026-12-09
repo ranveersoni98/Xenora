@@ -24,20 +24,69 @@ pub struct GeneratedFiles {
 }
 
 impl GeneratedFiles {
-    /// Write all files into `out_dir`, creating it if needed.
+    /// Write all files into `out_dir`, creating it if needed. Each file is
+    /// staged beside its destination and renamed, so an interrupted write
+    /// never leaves a torn generated file behind.
     pub fn write_all(&self, out_dir: &str) -> Result<(), String> {
         std::fs::create_dir_all(out_dir).map_err(|e| format!("create dir {out_dir}: {e}"))?;
-        write_file(out_dir, "generated_crt.rs", &self.crt_rs)?;
-        write_file(out_dir, "generated_stubs.rs", &self.stubs_rs)?;
-        write_file(out_dir, "generated_tests.rs", &self.tests_rs)?;
-        write_file(out_dir, "generated_manifest.md", &self.manifest_md)?;
+        for (name, content) in self.files() {
+            write_file_atomic(out_dir, name, content)?;
+        }
         Ok(())
+    }
+
+    /// Names of outputs that are missing or differ from freshly generated
+    /// content, without modifying anything. This is the check-only mode used
+    /// to prove committed artifacts are reproducible.
+    pub fn stale_files(&self, out_dir: &str) -> Result<Vec<String>, String> {
+        let mut stale = Vec::new();
+        for (name, content) in self.files() {
+            let path = format!("{out_dir}/{name}");
+            match std::fs::read_to_string(&path) {
+                Ok(existing) if existing == content => {}
+                Ok(_) => stale.push(name.to_owned()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    stale.push(name.to_owned());
+                }
+                Err(error) => return Err(format!("read {path}: {error}")),
+            }
+        }
+        Ok(stale)
+    }
+
+    fn files(&self) -> [(&'static str, &str); 4] {
+        [
+            ("generated_crt.rs", &self.crt_rs),
+            ("generated_stubs.rs", &self.stubs_rs),
+            ("generated_tests.rs", &self.tests_rs),
+            ("generated_manifest.md", &self.manifest_md),
+        ]
     }
 }
 
-fn write_file(dir: &str, name: &str, content: &str) -> Result<(), String> {
+fn write_file_atomic(dir: &str, name: &str, content: &str) -> Result<(), String> {
     let path = format!("{dir}/{name}");
-    std::fs::write(&path, content).map_err(|e| format!("write {path}: {e}"))
+    let temporary = format!("{dir}/.{name}.tmp-{}", std::process::id());
+    let outcome = std::fs::write(&temporary, content)
+        .and_then(|()| std::fs::rename(&temporary, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        });
+    outcome.map_err(|e| format!("write {path}: {e}"))
+}
+
+/// A Rust string literal for generated code. Module and symbol text comes
+/// from untrusted PE/CSV input, so it must never reach generated source as a
+/// raw interpolation.
+fn rust_literal(text: &str) -> String {
+    format!("{text:?}")
+}
+
+/// One-line text safe to place after `//` in generated source.
+fn comment_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect()
 }
 
 fn unique_entries(manifest: &Manifest) -> impl Iterator<Item = &crate::manifest::ManifestEntry> {
@@ -142,16 +191,16 @@ fn gen_crt_native_registration(module: &str, symbol: &str, _libc_sym: &str, note
     // {note}
     // Source: ISO C / POSIX public specification.
     registry.register_with_status(
-        "{module}", "{symbol}",
+        {module}, {symbol},
         ServiceStatus::{status},
         |args: &Win64Args, _cpu: &mut CpuState, mem: &mut GuestMemory| -> Result<u64, ExitReason> {{
             {dispatch}
         }},
     );
 "#,
-        module = module,
-        symbol = symbol,
-        note = note,
+        module = rust_literal(module),
+        symbol = rust_literal(symbol),
+        note = comment_text(note),
         dispatch = dispatch,
     )
 }
@@ -162,13 +211,16 @@ fn gen_crt_wrapper_registration(module: &str, symbol: &str, _libc_sym: &str, not
         r#"
     // {note}
     registry.register_with_status(
-        "{module}", "{symbol}",
+        {module}, {symbol},
         ServiceStatus::Stub,
         |args: &Win64Args, _cpu: &mut CpuState, mem: &mut GuestMemory| -> Result<u64, ExitReason> {{
             Err(ExitReason::IllegalInstruction(0xFE))
         }},
     );
 "#,
+        module = rust_literal(module),
+        symbol = rust_literal(symbol),
+        note = comment_text(note),
     )
 }
 
@@ -180,13 +232,16 @@ fn gen_runtime_helper_registration(module: &str, symbol: &str, note: &str) -> St
         r#"
     // {note}
     registry.register_with_status(
-        "{module}", "{symbol}",
+        {module}, {symbol},
         ServiceStatus::Stub,
         |args: &Win64Args, _cpu: &mut CpuState, mem: &mut GuestMemory| -> Result<u64, ExitReason> {{
             {body}
         }},
     );
 "#,
+        module = rust_literal(module),
+        symbol = rust_literal(symbol),
+        note = comment_text(note),
     )
 }
 
@@ -219,16 +274,16 @@ pub fn register_generated_stubs(registry: &mut ImportRegistry) {
     // {note}
     // STUB: Fails explicitly with unsupported status instead of fabricating success.
     registry.register_with_status(
-        "{module}", "{symbol}",
+        {module}, {symbol},
         ServiceStatus::Stub,
         |_args: &Win64Args, _cpu: &mut CpuState, _mem: &mut GuestMemory| -> Result<u64, ExitReason> {{
             Err(ExitReason::IllegalInstruction(0xFE)) // 0xFE = Unsupported Host Service Call
         }},
     );
 "#,
-                module = entry.module,
-                symbol = entry.symbol,
-                note = note,
+                module = rust_literal(&entry.module),
+                symbol = rust_literal(&entry.symbol),
+                note = comment_text(note),
             ));
         }
     }
@@ -342,8 +397,10 @@ fn symbol_to_ident_lower(sym: &str) -> String {
 pub(crate) fn crt_dispatch_expr(symbol: &str) -> Option<String> {
     Some(match symbol {
         // abs(int) -> int
+        // wrapping_abs: C abs(INT_MIN) is undefined behavior; the host must
+        // never panic on a guest-supplied value.
         "abs" | "labs" => r#"let x = args.rcx as i32;
-            Ok(x.abs() as u64)"#
+            Ok(x.wrapping_abs() as u64)"#
             .to_string(),
         "llabs" => r#"let x = args.rcx as i64;
             Ok(x.unsigned_abs())"#
@@ -358,7 +415,7 @@ pub(crate) fn crt_dispatch_expr(symbol: &str) -> Option<String> {
                 "islower" => "(c.is_ascii_lowercase())",
                 "isupper" => "(c.is_ascii_uppercase())",
                 "isspace" => "(c.is_ascii_whitespace())",
-                "isprint" => "(!c.is_ascii_control())",
+                "isprint" => "(c.is_ascii_graphic() || c == ' ')",
                 "iscntrl" => "(c.is_ascii_control())",
                 "ispunct" => "(c.is_ascii_punctuation())",
                 "isxdigit" => "(c.is_ascii_hexdigit())",

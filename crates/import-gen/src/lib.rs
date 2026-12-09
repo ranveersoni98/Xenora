@@ -56,3 +56,13 @@ pub fn run(csv_path: &str, out_dir: &str) -> Result<Manifest, String> {
     manifest.write_csv(&format!("{out_dir}/generated_manifest.csv"))?;
     Ok(manifest)
 }
+
+/// Check-only entry point: regenerate in memory and report output files that
+/// are missing or stale under `out_dir`, without modifying anything.
+pub fn check(csv_path: &str, out_dir: &str) -> Result<Vec<String>, String> {
+    let records = parse_csv(csv_path)?;
+    let db = SymbolDb::builtin();
+    let manifest = Manifest::build(&records, &db);
+    let files = generate(&manifest, &db);
+    files.stale_files(out_dir)
+}

@@ -106,6 +106,45 @@ class BisectorTest(unittest.TestCase):
         self.assertEqual(regression_bisector.classify(2), "skip")
 
 
+class IronheartDiagnosticsTest(unittest.TestCase):
+    """IRONHEART V1 (§18): expanded categories and secret redaction."""
+
+    def test_new_categories_classify_specific_failures(self):
+        lines = [
+            "InvalidConfig: queue capacity must be 1..=32\n",
+            "PeError::InvalidHeaderSize for image\n",
+            "initialization failed: device unavailable\n",
+            "CoreAudio output could not be opened\n",
+            "save commit failed: No space left on device\n",
+            "deadlock detected in scheduler\n",
+            "operation cancelled by caller E_ABORT\n",
+            "shutdown incomplete: output still closing\n",
+            "stale resource handle rejected\n",
+            "DBT translation error at block\n",
+        ]
+        summary = log_analyzer.analyze(iter(lines))
+        for category in (
+            "configuration", "image_admission", "initialization", "audio",
+            "io_error", "synchronization", "cancellation", "shutdown",
+            "resource_lifetime", "cpu_execution",
+        ):
+            self.assertEqual(summary["categories"][category]["count"], 1, category)
+
+    def test_secret_values_never_reach_examples_or_markdown(self):
+        lines = [
+            "thread 'main' panicked at mod.rs:1:1 token=supersecretvalue123\n",
+            "Authorization: Bearer abcdefghij0123456789 failed downstream\n",
+            "password=hunter2hunter2 in config dump MemoryFault(UnmappedAddress(0))\n",
+        ]
+        summary = log_analyzer.analyze(iter(lines))
+        rendered = log_analyzer.render_markdown(summary)
+        blob = rendered + str(summary["top_repeated_failures"])
+        for secret in ("supersecretvalue123", "abcdefghij0123456789", "hunter2hunter2"):
+            self.assertNotIn(secret, blob)
+        self.assertIn("[REDACTED]", blob)
+        self.assertNotIn("supersecretvalue123", log_analyzer.redact(lines[0]))
+
+
 class BenchTest(unittest.TestCase):
     def test_measure_records_samples_and_failures(self):
         result = bench.measure(f"{sys.executable} -c \"pass\"", repeats=2, timeout=30)

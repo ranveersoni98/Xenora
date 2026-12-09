@@ -2320,6 +2320,7 @@ fn reference_op(instruction: Instruction) -> Op {
             src1,
             abs,
             neg,
+            ..
         } => {
             assert!(matches!(op, VectorFloatAluVop3Op::MulLegacyF32));
             let source = |source| match source {

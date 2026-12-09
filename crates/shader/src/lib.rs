@@ -5911,7 +5911,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 src1,
                 abs,
                 neg,
+                omod,
+                clamp,
             } => {
+                // PHOENIX_V71_OMOD: output modifiers are lowered by the
+                // graphics lifter; the wave lifter stays bounded.
+                if omod != 0 || clamp {
+                    return Err(error("VOP3 output modifiers are outside the wave lifter subset"));
+                }
                 let left = read_vector(src0, &mut operations, &mut facts)?;
                 let right = read_vector(src1, &mut operations, &mut facts)?;
                 let left = float_source_modifier(

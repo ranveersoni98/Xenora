@@ -2319,7 +2319,7 @@ fn lift(
             }
             // PHOENIX_V59_LEGACY: route the existing typed DX9 multiply
             // through the established legacy semantics, not ordinary fmul.
-            Instruction::VectorFloatAluVop3{dst,src0,src1,abs,neg,..} if abs<4&&neg<4 =>{
+            Instruction::VectorFloatAluVop3{dst,src0,src1,abs,neg,omod,clamp,..} if abs<4&&neg<4 =>{
                 if pixel_reserved(dst){return Err(error("reserved pixel VGPR"));}
                 let mut operands=Vec::with_capacity(2);
                 for src in [src0,src1]{
@@ -2338,7 +2338,13 @@ fn lift(
                 }
                 let a=ir.push(Some(offset),Op::F32SourceModifier(operands[0],abs&1!=0,neg&1!=0));
                 let b=ir.push(Some(offset),Op::F32SourceModifier(operands[1],abs&2!=0,neg&2!=0));
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulLegacyF32,a,b)));
+                let mut value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulLegacyF32,a,b));
+                if omod!=0{
+                    let scale=ir.push(Some(offset),Op::Constant([0.0f32,2.0,4.0,0.5][omod as usize].to_bits()));
+                    value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulF32,value,scale));
+                }
+                if clamp{value=ir.push(Some(offset),Op::F32ClampUnit(value));}
+                registers[usize::from(dst)]=Some(value);
             }
             Instruction::NativeSqrtF32{dst,src} =>{
                 if synthetic || pixel_reserved(dst){return Err(error("V70 sqrt requires explicit ABI and nonreserved destination"));}

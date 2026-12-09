@@ -13,13 +13,9 @@ pub(super) enum Request {
     Stop,
 }
 
-pub(super) enum Reply {
+pub(super) enum Reply<Rgba = Vec<u8>> {
     Ready,
-    Frame {
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    },
+    Frame { width: u32, height: u32, rgba: Rgba },
     Done,
 }
 
@@ -74,7 +70,7 @@ pub(super) fn read_reply(mut reader: impl Read) -> io::Result<Option<Reply>> {
     Ok(Some(reply))
 }
 
-pub(super) fn write_reply(mut writer: impl Write, reply: &Reply) -> io::Result<()> {
+pub(super) fn write_reply(mut writer: impl Write, reply: &Reply<&[u8]>) -> io::Result<()> {
     match reply {
         Reply::Ready => writer.write_all(b"R")?,
         Reply::Frame {

@@ -1739,7 +1739,7 @@ fn cxxviii_create_placed_resource_x(
     // optimized clear is present; no clear is performed. Guest-backing
     // bytes are console-tiled; detile-on-upload for sampled reads remains
     // a separate classified gap.
-    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&clear==0&&read32(&raw,0)==3&&read32(&raw,36)==1&&read32(&raw,44)==0x102&&matches!(a.r9,3|6)&&(1..=4096).contains(&width)&&(1..=4096).contains(&u64::from(read32(&raw,24)))&&flags&!0x300007==0&&flags&4!=0&&raw[56..60].iter().all(|&b|b==0) {
+    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&clear==0&&read32(&raw,0)==3&&read32(&raw,36)==1&&read16(&raw,30)==1&&read32(&raw,44)==0x102&&matches!(a.r9,3|6)&&(1..=4096).contains(&width)&&(1..=4096).contains(&u64::from(read32(&raw,24)))&&flags&!0x300007==0&&flags&4!=0&&raw[56..60].iter().all(|&b|b==0) {
         let base56:&[u8;56]=raw[..56].try_into().unwrap();
         if let Some((size,align))=phoenix_v11_shape(base56).filter(|(size,align)|*align==65536&&*size>0&&*size<=128*1024*1024) {
             if a.rdx%65536!=0||overlaps(a.rdx,size)||(!m.cxxviii_is_physical_span(a.rdx,size)&&m.clxxvii_sparse_backing(a.rdx,size).is_none()){return Ok(INVALID);}
@@ -6759,15 +6759,17 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
 // same documented 256-byte tile geometry as the in-repo AddrLib-differential
 // tiling model (xenora-texture TiledSurfaceLayout): elements per tile from
 // the byte-per-element size, split ceil/floor across x/y, edge tiles padded.
-// Bounded to the observed guest shape class: 2D, single sample, one mip,
-// uncompressed formats; alignment follows the existing conservative 64 KiB
-// model. Allocation metadata only: no 256B_D detile/element-offset claim.
+// Bounded to the observed guest shape class: 2D, single sample,
+// uncompressed formats, mip chains sized per level for levels larger than
+// one tile (sub-tile tail packing is not modeled); alignment follows the
+// existing conservative 64 KiB model. Allocation metadata only: no
+// 256B_D detile/element-offset claim.
 fn phoenix_v70_sw256bd_shape(raw:&[u8;56])->Option<(u64,u64)>{
     let align=read64(raw,8); let w=read64(raw,16);
     let h=u64::from(read32(raw,24)); let d=u64::from(read16(raw,28));
     let mips=u32::from(read16(raw,30)); let fmt=read32(raw,32);
     let samples=u64::from(read32(raw,36)); let quality=read32(raw,40);
-    if read32(raw,0)!=3 || samples!=1 || quality!=0 || mips!=1 || d==0
+    if read32(raw,0)!=3 || samples!=1 || quality!=0 || mips>32 || d==0
         || w==0 || w>16384 || h==0 || h>16384 {return None;}
     if align!=0 && align!=65536 {return None;}
     let bpb:u64=match fmt {
@@ -6778,9 +6780,23 @@ fn phoenix_v70_sw256bd_shape(raw:&[u8;56])->Option<(u64,u64)>{
     let elem_bits=8-bpb.trailing_zeros();
     let x_bits=elem_bits.div_ceil(2);
     let y_bits=elem_bits/2;
-    let tiles_x=w.div_ceil(1u64<<x_bits);
-    let tiles_y=h.div_ceil(1u64<<y_bits);
-    let size=tiles_x.checked_mul(tiles_y)?.checked_mul(256)?.checked_mul(d)?;
+    // PHOENIX_V70_SW256BD_MIPS: mip chains size per level with the same
+    // tile geometry (rerun #24: fmt26 R11G11B10_FLOAT 1280x720, 5 mips,
+    // rejected while mips==1 was required). Every level here is far larger
+    // than one tile, so no sub-tile tail packing arises; levels shrink to
+    // a single tile minimum through the same ceil formula.
+    let natural=64-w.max(h).leading_zeros();
+    let levels=if mips==0 {natural}else{mips};
+    if levels==0 || levels>natural {return None;}
+    let mut size=0u64;
+    for level in 0..levels {
+        let lw=(w>>level).max(1);
+        let lh=(h>>level).max(1);
+        let tiles_x=lw.div_ceil(1u64<<x_bits);
+        let tiles_y=lh.div_ceil(1u64<<y_bits);
+        size=size.checked_add(tiles_x.checked_mul(tiles_y)?.checked_mul(256)?)?;
+    }
+    let size=size.checked_mul(d)?;
     Some((size.checked_add(65535)? & !65535,65536))
 }
 
@@ -6810,7 +6826,7 @@ fn phoenix_v70_sw256bd_allocation_bounded() {
     // R32_UINT 1280x720: 8x8-element tiles, 160x90 tiles of 256 B, padded to 64 KiB.
     let expect = (160u64*90*256).div_ceil(65536)*65536;
     assert_eq!(phoenix_v11_shape(&d),Some((expect,65536)));
-    for (offset,value) in [(36,2u32),(30,2),(44,0x103),(32,73),(0,2)] {
+    for (offset,value) in [(36,2u32),(30,99),(44,0x103),(32,73),(0,2)] {
         let mut bad=d;
         if offset==30 { bad[offset..offset+2].copy_from_slice(&u16::to_le_bytes(value as u16)); }
         else { bad[offset..offset+4].copy_from_slice(&value.to_le_bytes()); }
@@ -6822,6 +6838,15 @@ fn phoenix_v70_sw256bd_allocation_bounded() {
     odd[24..28].copy_from_slice(&721u32.to_le_bytes());
     let expect_odd=(161u64*91*256).div_ceil(65536)*65536;
     assert_eq!(phoenix_v11_shape(&odd),Some((expect_odd,65536)));
+    // Mip chain (rerun #24 shape): fmt26 1280x720, 5 mips, per-level tiles.
+    {
+        let mut chain=d;
+        chain[32..36].copy_from_slice(&26u32.to_le_bytes());
+        chain[30..32].copy_from_slice(&5u16.to_le_bytes());
+        let per_level=[160u64*90,80*45,40*23,20*12,10*6];
+        let expect=(per_level.iter().sum::<u64>()*256).div_ceil(65536)*65536;
+        assert_eq!(phoenix_v11_shape(&chain),Some((expect,65536)));
+    }
     // Cross-check against the differential-tested xenora-texture tile model
     // (SW_256B_S shares the 256-byte tile geometry): the loader sizing must
     // equal the crate's tiled byte length padded to the 64 KiB model.

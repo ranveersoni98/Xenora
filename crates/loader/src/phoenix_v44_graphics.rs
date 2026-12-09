@@ -1050,7 +1050,7 @@ impl GraphicsContext {
                 // black texture is substituted for unknown/missing views.
                 _=>return Err(GraphicsError::Unsupported("V46 unsupported sampled view")),
             };
-            if !matches!(format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::Rgb10A2Unorm)||width==0||height==0||width>4096||height>4096||bytes.len()!=format.level_size(width,height){return Err(GraphicsError::InvalidDescriptor);}
+            if !matches!(format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::Rgba16Float)||width==0||height==0||width>4096||height>4096||bytes.len()!=format.level_size(width,height){return Err(GraphicsError::InvalidDescriptor);}
             total=total.checked_add(bytes.len()).filter(|v|*v<=128*1024*1024).ok_or(GraphicsError::InvalidDescriptor)?;
             out.push((b.texture,b.sampler,format,width,height,bytes,sampler));
         }

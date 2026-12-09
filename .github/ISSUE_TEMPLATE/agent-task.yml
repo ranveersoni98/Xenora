@@ -1,7 +1,7 @@
 name: Agent task
-description: A self-contained work item that a contributor or coding agent can claim with /claim.
+description: "A self-contained work item that a contributor or coding agent can claim with /claim."
 title: "task: "
-labels: [agent:ready]
+labels: ["agent:ready"]
 body:
   - type: dropdown
     id: area
@@ -43,7 +43,7 @@ body:
     id: files
     attributes:
       label: Files
-      description: Paths the task may edit, one per line: exact paths, directories ending in "/", or globs with * and **. Two claimed tasks never overlap.
+      description: "Paths the task may edit, one per line: exact paths, directories ending in '/', or globs with * and **. Two claimed tasks never overlap."
       render: text
     validations:
       required: true

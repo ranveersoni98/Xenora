@@ -1,0 +1,55 @@
+name: Compatibility report
+description: An authorized application or fixture behaves differently than expected.
+title: "compat: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Xenora is a research project verified against independently authored synthetic fixtures; commercial application support is not claimed. Use synthetic or authorized inputs only — **do not upload proprietary executables, game assets, firmware, keys, or captures you do not have the right to share.** Describe behavior in words and attach only legally distributable material.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What did you run (describe the input category, not proprietary contents), and how did Xenora's behavior differ from what you expected?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Error messages, exit codes, first divergence point, and which stage stopped (startup, import binding, execution, presentation, shutdown).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Exact commands and any minimal, legally distributable input. Note whether the problem is reproducible every time.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Xenora Doctor report
+      description: Run `xenora doctor --markdown`, review the output, remove anything you consider sensitive, and paste it here. If Xenora does not build or run at all, use the "Build or installation failure" template instead.
+    validations:
+      required: true
+  - type: input
+    id: last-working
+    attributes:
+      label: Last known working version
+      description: Revision or release where this behaved correctly, if known. Otherwise write "unknown".
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation
+      options:
+        - label: Everything above is synthetic, public, or content I am authorized to share; no proprietary executables, assets, credentials or private data are included.
+          required: true

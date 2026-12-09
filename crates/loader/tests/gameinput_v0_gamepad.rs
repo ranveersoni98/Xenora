@@ -12,12 +12,19 @@ const OUT: u64 = SCRATCH + 0x100;
 const STATE: u64 = SCRATCH + 0x120;
 const IID: u64 = SCRATCH + 0x150;
 const XINPUT_STATE: u64 = SCRATCH + 0x180;
+const NEXT_READING_ROUTINE: usize = 23;
+const PREVIOUS_READING_ROUTINE: usize = 24;
+const READING_NOT_FOUND: u64 = 0x838a0003;
+const REFERENCE_TOO_OLD: u64 = 0x838a0004;
+const DEVICE_DISCONNECTED: u64 = 0x838a0001;
 
 fn guest(clock: Arc<MockClock>) -> Guest {
     // Public v0 Win64 virtual calls. Each routine loads four arguments, reads
     // the guest object's vtable and calls a literal slot before halting.
     let routines: Vec<_> = (0..=22u32)
-        .map(|slot| {
+        .map(|slot| (slot, false))
+        .chain([(5, true), (6, true)])
+        .map(|(slot, history)| {
             let mut code = vec![0x49, 0xbb]; // mov r11, imm64
             code.extend_from_slice(&SCRATCH.to_le_bytes());
             code.extend_from_slice(&[
@@ -25,10 +32,25 @@ fn guest(clock: Arc<MockClock>) -> Guest {
                 0x49, 0x8b, 0x53, 8, // mov rdx,[r11+8]
                 0x4d, 0x8b, 0x43, 16, // mov r8,[r11+16]
                 0x4d, 0x8b, 0x4b, 24, // mov r9,[r11+24]
+            ]);
+            if history {
+                // Microsoft GameInput v0 header at 4a3150cbe27d: slots 5/6 take This in rcx,
+                // referenceReading in rdx, inputKind in r8, device in r9 and
+                // reading** on the stack after the 32-byte caller home area.
+                code.extend_from_slice(&[
+                    0x4d, 0x8b, 0x53, 32, // mov r10,[r11+32]
+                    0x48, 0x83, 0xec, 0x30, // sub rsp,0x30
+                    0x4c, 0x89, 0x54, 0x24, 0x20, // mov [rsp+0x20],r10
+                ]);
+            }
+            code.extend_from_slice(&[
                 0x48, 0x8b, 0x01, // mov rax,[rcx]
                 0xff, 0x90, // call [rax+disp32]
             ]);
             code.extend_from_slice(&(8 * slot).to_le_bytes());
+            if history {
+                code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x30]); // add rsp,0x30
+            }
             code.push(0xf4); // hlt
             code
         })
@@ -45,7 +67,11 @@ fn guest(clock: Arc<MockClock>) -> Guest {
 }
 
 fn run_vcall(g: &mut Guest, slot: usize, args: [u64; 4]) -> (u64, ExitReason) {
-    for (index, arg) in args.into_iter().enumerate() {
+    run_guest_call(g, slot, &args)
+}
+
+fn run_guest_call(g: &mut Guest, slot: usize, args: &[u64]) -> (u64, ExitReason) {
+    for (index, &arg) in args.iter().enumerate() {
         g.memory.write_u64(SCRATCH + 8 * index as u64, arg).unwrap();
     }
     let (cpu, exit) = g.execute(routine(slot), 1_000);
@@ -444,4 +470,273 @@ fn retained_disconnected_device_cap_recovers_after_release() {
         assert_eq!(vcall(&mut guest, 2, [device, 0, 0, 0]), 0);
     }
     assert_eq!(vcall(&mut guest, 2, [input, 0, 0, 0]), 0);
+}
+
+fn history_reading(
+    guest: &mut Guest,
+    routine_index: usize,
+    input: u64,
+    anchor: u64,
+    kind: u64,
+    device: u64,
+) -> Result<u64, u64> {
+    guest.memory.write_u64(OUT, 1).unwrap();
+    let (result, exit) = run_guest_call(guest, routine_index, &[input, anchor, kind, device, OUT]);
+    assert_eq!(exit, ExitReason::Halt, "history routine {routine_index}");
+    let out = guest.u64_at(OUT);
+    if result == 0 {
+        assert_ne!(out, 0);
+        Ok(out)
+    } else {
+        assert_eq!(out, 0);
+        Err(result)
+    }
+}
+
+fn current_gamepad(guest: &mut Guest, input: u64, device: u64) -> u64 {
+    assert_eq!(vcall(guest, 4, [input, INPUT_KIND, device, OUT]), 0);
+    let reading = guest.u64_at(OUT);
+    assert_ne!(reading, 0);
+    reading
+}
+
+fn assert_gamepad_reading(guest: &mut Guest, reading: u64, timestamp: u64, buttons: u32) {
+    assert_eq!(vcall(guest, 5, [reading, 0, 0, 0]), timestamp);
+    assert_eq!(vcall(guest, 22, [reading, STATE, 0, 0]), 1);
+    assert_eq!(guest.u32_at(STATE), buttons);
+}
+
+#[test]
+fn gamepad_history_walks_nearest_publications_in_both_directions() {
+    let clock = Arc::new(MockClock::new(0));
+    let mut guest = guest(Arc::clone(&clock));
+    assert_eq!(guest.call("GameInputCreate", &[OUT]), 0);
+    let input = guest.u64_at(OUT);
+    let pad = |buttons| XInputControllerState {
+        buttons,
+        ..XInputControllerState::default()
+    };
+
+    clock.advance(100);
+    assert!(guest.state.set_xinput_controller(3, Some(pad(0x1000))));
+    let first = current_gamepad(&mut guest, input, 0);
+    vcall(&mut guest, 6, [first, OUT, 0, 0]);
+    let first_device = guest.u64_at(OUT);
+
+    // Three changes occur between the two current polls. The first two share
+    // a tick with the anchor but alternate slots and precede the final change.
+    assert!(guest.state.set_xinput_controller(0, Some(pad(0x2000))));
+    assert!(guest.state.set_xinput_controller(3, Some(pad(0x4000))));
+    clock.advance(200);
+    assert!(guest.state.set_xinput_controller(0, Some(pad(0x8000))));
+    clock.advance(50);
+    assert!(guest.state.set_xinput_controller(3, Some(pad(0x4000))));
+    assert!(
+        guest
+            .state
+            .set_xinput_controller_with_vibration(0, Some(pad(0x8000)), true)
+    );
+    let last = current_gamepad(&mut guest, input, 0);
+    assert_gamepad_reading(&mut guest, last, 30, 0x0020);
+    vcall(&mut guest, 6, [last, OUT, 0, 0]);
+    let second_device = guest.u64_at(OUT);
+
+    let next = |guest: &mut Guest, anchor, device| {
+        history_reading(
+            guest,
+            NEXT_READING_ROUTINE,
+            input,
+            anchor,
+            INPUT_KIND | 1,
+            device,
+        )
+    };
+    let previous = |guest: &mut Guest, anchor, device| {
+        history_reading(
+            guest,
+            PREVIOUS_READING_ROUTINE,
+            input,
+            anchor,
+            INPUT_KIND,
+            device,
+        )
+    };
+    assert_eq!(previous(&mut guest, first, 0), Err(READING_NOT_FOUND));
+    let after_first = next(&mut guest, first, 0).unwrap();
+    assert_gamepad_reading(&mut guest, after_first, 10, 0x0008);
+    let after_second = next(&mut guest, after_first, 0).unwrap();
+    assert_gamepad_reading(&mut guest, after_second, 10, 0x0010);
+    let after_third = next(&mut guest, after_second, 0).unwrap();
+    assert_gamepad_reading(&mut guest, after_third, 30, 0x0020);
+    assert_eq!(next(&mut guest, after_third, 0), Err(READING_NOT_FOUND));
+
+    let before_last = previous(&mut guest, last, 0).unwrap();
+    assert_gamepad_reading(&mut guest, before_last, 10, 0x0010);
+    let before_third = previous(&mut guest, before_last, 0).unwrap();
+    assert_gamepad_reading(&mut guest, before_third, 10, 0x0008);
+    let before_second = previous(&mut guest, before_third, 0).unwrap();
+    assert_gamepad_reading(&mut guest, before_second, 10, 0x0004);
+    assert_eq!(
+        previous(&mut guest, before_second, 0),
+        Err(READING_NOT_FOUND)
+    );
+
+    let filtered_next = next(&mut guest, first, first_device).unwrap();
+    assert_gamepad_reading(&mut guest, filtered_next, 10, 0x0010);
+    assert_eq!(
+        next(&mut guest, filtered_next, first_device),
+        Err(READING_NOT_FOUND)
+    );
+    let filtered_previous = previous(&mut guest, last, second_device).unwrap();
+    assert_gamepad_reading(&mut guest, filtered_previous, 10, 0x0008);
+    assert_eq!(
+        history_reading(&mut guest, NEXT_READING_ROUTINE, input, first, 1, 0),
+        Err(READING_NOT_FOUND)
+    );
+    assert_eq!(
+        run_guest_call(
+            &mut guest,
+            NEXT_READING_ROUTINE,
+            &[input, first, INPUT_KIND, 0, 0]
+        ),
+        (0x80004003, ExitReason::Halt)
+    );
+
+    let vtable = guest.u64_at(first);
+    assert_eq!(
+        run_guest_call(
+            &mut guest,
+            NEXT_READING_ROUTINE,
+            &[input, first, INPUT_KIND, 0, first],
+        )
+        .1,
+        support::RUNTIME_LIMIT
+    );
+    assert_eq!(guest.u64_at(first), vtable);
+    assert!(matches!(
+        run_guest_call(
+            &mut guest,
+            PREVIOUS_READING_ROUTINE,
+            &[input, last, INPUT_KIND, 0, 1],
+        )
+        .1,
+        ExitReason::MemoryFault(_)
+    ));
+
+    assert!(guest.state.set_xinput_controller(3, None));
+    assert_eq!(
+        next(&mut guest, last, first_device),
+        Err(DEVICE_DISCONNECTED)
+    );
+    assert_eq!(vcall(&mut guest, 4, [first_device, 0, 0, 0]), 0);
+    assert_gamepad_reading(&mut guest, first, 10, 0x0004);
+
+    clock.advance(50);
+    assert!(guest.state.set_xinput_controller(3, Some(pad(0x1000))));
+    assert_eq!(
+        previous(&mut guest, last, first_device),
+        Err(DEVICE_DISCONNECTED)
+    );
+    let reconnected = next(&mut guest, last, 0).unwrap();
+    assert_gamepad_reading(&mut guest, reconnected, 40, 0x0004);
+    vcall(&mut guest, 6, [reconnected, OUT, 0, 0]);
+    let replacement_device = guest.u64_at(OUT);
+    assert_ne!(replacement_device, first_device);
+    let replacement_reading = next(&mut guest, last, replacement_device).unwrap();
+    assert_gamepad_reading(&mut guest, replacement_reading, 40, 0x0004);
+    assert_eq!(
+        previous(&mut guest, replacement_reading, replacement_device),
+        Err(READING_NOT_FOUND)
+    );
+
+    for reading in [
+        first,
+        after_first,
+        after_second,
+        after_third,
+        last,
+        before_last,
+        before_third,
+        before_second,
+        filtered_next,
+        filtered_previous,
+        reconnected,
+        replacement_reading,
+    ] {
+        assert_eq!(vcall(&mut guest, 2, [reading, 0, 0, 0]), 0);
+    }
+    for object in [first_device, second_device, replacement_device, input] {
+        assert_eq!(vcall(&mut guest, 2, [object, 0, 0, 0]), 0);
+    }
+}
+
+#[test]
+fn gamepad_history_limits_entries_per_slot_and_ages_out_references() {
+    let clock = Arc::new(MockClock::new(0));
+    let mut guest = guest(Arc::clone(&clock));
+    assert_eq!(guest.call("GameInputCreate", &[OUT]), 0);
+    let input = guest.u64_at(OUT);
+    let neutral = XInputControllerState::default();
+    assert!(guest.state.set_xinput_controller(1, Some(neutral)));
+    let quiet_slot = current_gamepad(&mut guest, input, 0);
+    assert!(guest.state.set_xinput_controller(0, Some(neutral)));
+    let crowded_slot = current_gamepad(&mut guest, input, 0);
+    vcall(&mut guest, 6, [crowded_slot, OUT, 0, 0]);
+    let crowded_device = guest.u64_at(OUT);
+
+    // Only slot 0 exceeds the synthetic 128-publication retention limit.
+    // The slot 1 anchor remains in history although its publication is older.
+    for index in 1..=128 {
+        clock.advance(10);
+        let pad = XInputControllerState {
+            buttons: if index % 2 == 0 { 0x2000 } else { 0x1000 },
+            ..neutral
+        };
+        assert!(guest.state.set_xinput_controller(0, Some(pad)));
+    }
+    let next = |guest: &mut Guest, anchor| {
+        history_reading(
+            guest,
+            NEXT_READING_ROUTINE,
+            input,
+            anchor,
+            INPUT_KIND,
+            crowded_device,
+        )
+    };
+    assert_eq!(next(&mut guest, crowded_slot), Err(REFERENCE_TOO_OLD));
+    let oldest_retained = next(&mut guest, quiet_slot).unwrap();
+    assert_gamepad_reading(&mut guest, oldest_retained, 1, 0x0004);
+    let fresh = current_gamepad(&mut guest, input, crowded_device);
+    assert_gamepad_reading(&mut guest, fresh, 128, 0x0008);
+    assert_eq!(next(&mut guest, fresh), Err(READING_NOT_FOUND));
+
+    // The quiet-slot anchor is still recent just before the half-second cutoff.
+    clock.advance(5_000_000 - 1_280 - 10);
+    let recent = next(&mut guest, quiet_slot).unwrap();
+    assert_gamepad_reading(&mut guest, recent, 1, 0x0004);
+    clock.advance(20);
+    assert_eq!(next(&mut guest, quiet_slot), Err(REFERENCE_TOO_OLD));
+    assert_gamepad_reading(&mut guest, oldest_retained, 1, 0x0004);
+
+    // Latest polling still works even after the history window has moved past
+    // every publication of this slot. Held readings remain immutable.
+    clock.advance(1_280);
+    assert_eq!(next(&mut guest, fresh), Err(REFERENCE_TOO_OLD));
+    let still_current = current_gamepad(&mut guest, input, crowded_device);
+    assert_gamepad_reading(&mut guest, still_current, 128, 0x0008);
+    assert_gamepad_reading(&mut guest, quiet_slot, 0, 0);
+    for reading in [
+        quiet_slot,
+        crowded_slot,
+        oldest_retained,
+        fresh,
+        recent,
+        still_current,
+    ] {
+        assert_eq!(vcall(&mut guest, 2, [reading, 0, 0, 0]), 0);
+    }
+    for object in [crowded_device, input] {
+        assert_eq!(vcall(&mut guest, 2, [object, 0, 0, 0]), 0);
+    }
 }

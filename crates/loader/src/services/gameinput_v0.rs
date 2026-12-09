@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Public GameInput v0 interface and bounded current gamepad readings.
+//! Public GameInput v0 interface and bounded gamepad readings.
 //! See microsoftconnect/GameInput include/v0/GameInput.h.
-use super::xinput::XInputConnection;
+use super::xinput::{XInputConnection, XInputHistoryError, XInputPublication};
 use super::{ServicesState, XInputControllerState};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -35,6 +35,7 @@ const OOM: u64 = 0x8007000e;
 const DISCONNECTED: u64 = 0x838a0001;
 const DEVICE_NOT_FOUND: u64 = 0x838a0002;
 const READING_NOT_FOUND: u64 = 0x838a0003;
+const REFERENCE_TOO_OLD: u64 = 0x838a0004;
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xfe);
 const NAMES: [&str; 22] = [
     "InputQueryInterface",
@@ -130,8 +131,7 @@ struct Device {
 
 struct Reading {
     refs: u32,
-    timestamp: u64,
-    gamepad: XInputControllerState,
+    publication: XInputPublication,
     device: u64,
 }
 
@@ -424,7 +424,7 @@ fn register_readings(
                     Ok(u64::from(refs))
                 }
                 3 => Ok(u64::from(GAMEPAD)),
-                5 => Ok(s.readings[&address].timestamp),
+                5 => Ok(s.readings[&address].publication.timestamp),
                 6 => {
                     let device = s.readings[&address].device;
                     return_device(&mut s, m, device, a.rdx)
@@ -435,7 +435,7 @@ fn register_readings(
                     }
                     s.validate_output(m, a.rdx, GAMEPAD_STATE_BYTES)?;
                     let reading = &s.readings[&address];
-                    m.write_bytes(a.rdx, &gamepad_bytes(reading.gamepad))
+                    m.write_bytes(a.rdx, &gamepad_bytes(reading.publication.gamepad))
                         .map_err(fault)?;
                     Ok(1)
                 }
@@ -465,17 +465,8 @@ fn current_reading(
         return Ok(POINTER);
     }
     s.clear_output(m, p)?;
-    let connection = if device == 0 {
-        None
-    } else {
-        let Some(device) = s
-            .devices
-            .get(&device)
-            .filter(|device| device.guest_refs != 0)
-        else {
-            return Ok(DISCONNECTED);
-        };
-        Some(device.connection)
+    let Ok(connection) = device_filter(s, device) else {
+        return Ok(DISCONNECTED);
     };
     let publication = host.xinput_publication(connection);
     if connection.is_some() && publication.is_none() {
@@ -487,6 +478,60 @@ fn current_reading(
     let Some(publication) = publication.filter(|_| filter & GAMEPAD != 0) else {
         return Ok(READING_NOT_FOUND);
     };
+    publish_reading(s, m, p, publication, entries)
+}
+
+fn device_filter(s: &InputState, device: u64) -> Result<Option<XInputConnection>, ()> {
+    if device == 0 {
+        return Ok(None);
+    }
+    s.devices
+        .get(&device)
+        .filter(|device| device.guest_refs != 0)
+        .map(|device| Some(device.connection))
+        .ok_or(())
+}
+
+fn adjacent_reading(
+    s: &mut InputState,
+    host: &ServicesState,
+    m: &mut GuestMemory,
+    args: &crate::imports::Win64Args,
+    next: bool,
+    entries: &Vtables,
+) -> Result<u64, ExitReason> {
+    let output = args.get(4, m).map_err(fault)?;
+    if output == 0 {
+        return Ok(POINTER);
+    }
+    s.clear_output(m, output)?;
+    let Some(reference) = s.readings.get(&args.rdx) else {
+        return Ok(INVALID);
+    };
+    let filter = args.r8 as u32;
+    if filter == 0 {
+        return Ok(INVALID);
+    }
+    let Ok(connection) = device_filter(s, args.r9) else {
+        return Ok(DISCONNECTED);
+    };
+    match host.xinput_adjacent_publication(reference.publication, connection, next) {
+        Err(XInputHistoryError::Disconnected) => Ok(DISCONNECTED),
+        Err(XInputHistoryError::ReferenceTooOld) => Ok(REFERENCE_TOO_OLD),
+        Ok(Some(publication)) if filter & GAMEPAD != 0 => {
+            publish_reading(s, m, output, publication, entries)
+        }
+        Ok(_) => Ok(READING_NOT_FOUND),
+    }
+}
+
+fn publish_reading(
+    s: &mut InputState,
+    m: &mut GuestMemory,
+    p: u64,
+    publication: XInputPublication,
+    entries: &Vtables,
+) -> Result<u64, ExitReason> {
     if s.readings.len() >= MAX_LIVE_READINGS {
         return Ok(OOM);
     }
@@ -514,8 +559,7 @@ fn current_reading(
         address,
         Reading {
             refs: 1,
-            timestamp: publication.timestamp,
-            gamepad: publication.gamepad,
+            publication,
             device,
         },
     );
@@ -567,18 +611,14 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                 }
                 3 => Ok(host.clock.performance_count() / 10),
                 4 => current_reading(&mut s, &host, m, a.r9, a.rdx as u32, a.r8, &vtables),
-                5..=7 => {
-                    let p = if slot == 5 || slot == 6 {
-                        a.get(4, m).map_err(fault)?
-                    } else {
-                        a.r9
-                    };
+                5 | 6 => adjacent_reading(&mut s, &host, m, a, slot == 5, &vtables),
+                7 => {
+                    let p = a.r9;
                     if p == 0 {
                         return Ok(POINTER);
                     }
                     s.clear_output(m, p)?;
-                    let device = if slot == 7 { a.r8 } else { a.r9 };
-                    if device != 0 {
+                    if a.r8 != 0 {
                         return Ok(DISCONNECTED);
                     }
                     Ok(INVALID)

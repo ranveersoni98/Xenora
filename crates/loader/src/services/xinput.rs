@@ -10,6 +10,7 @@ use super::ServicesState;
 use crate::import_table::ImportName;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::GuestMemory;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 const ERROR_BAD_ARGUMENTS: u32 = 160;
@@ -17,6 +18,8 @@ const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 const ERROR_EMPTY: u32 = 4306;
 const XUSER_MAX_COUNT: u32 = 4;
 const XUSER_INDEX_ANY: u32 = 0xff;
+const READING_HISTORY_PER_SLOT: usize = 128;
+const READING_HISTORY_MICROS: u64 = 500_000;
 const XINPUT_STATE_BYTES: usize = 16;
 const XINPUT_KEYSTROKE_BYTES: usize = 8;
 const XINPUT_CAPABILITIES_BYTES: usize = 20;
@@ -87,6 +90,7 @@ struct Slot {
     packet_number: u32,
     state: XInputControllerState,
     published_at_us: u64,
+    publication_ordinal: u64,
     vibration_sequence: u32,
     vibration_supported: bool,
     battery: Option<XInputBatteryState>,
@@ -101,26 +105,24 @@ pub(super) struct XInputConnection {
     generation: u64,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct XInputPublication {
     pub connection: XInputConnection,
     pub timestamp: u64,
     pub gamepad: XInputControllerState,
+    ordinal: u64,
 }
 
+pub(super) enum XInputHistoryError {
+    Disconnected,
+    ReferenceTooOld,
+}
+
+#[derive(Default)]
 pub(crate) struct Slots {
     controllers: [Slot; 4],
-    // Oldest to newest host publication. Keep the four slot identities in
-    // order even when disconnected, so recency never needs a wrapping counter.
-    publication_order: [usize; 4],
-}
-
-impl Default for Slots {
-    fn default() -> Self {
-        Self {
-            controllers: [Slot::default(); 4],
-            publication_order: [0, 1, 2, 3],
-        }
-    }
+    history: [VecDeque<XInputPublication>; 4],
+    last_ordinal: u64,
 }
 
 impl Slots {
@@ -133,17 +135,29 @@ impl Slots {
             },
             timestamp: slot.published_at_us,
             gamepad: slot.state,
+            ordinal: slot.publication_ordinal,
         })
     }
 
-    fn mark_published(&mut self, index: usize, timestamp: u64) {
+    fn mark_published(&mut self, index: usize, timestamp: u64, ordinal: u64) {
+        self.last_ordinal = ordinal;
         self.controllers[index].published_at_us = timestamp;
-        let position = self
-            .publication_order
-            .iter()
-            .position(|&slot| slot == index)
-            .expect("publication order contains every controller slot");
-        self.publication_order[position..].rotate_left(1);
+        self.controllers[index].publication_ordinal = ordinal;
+        let publication = self
+            .publication(index)
+            .expect("a published slot is connected");
+        let history = &mut self.history[index];
+        let cutoff = timestamp.saturating_sub(READING_HISTORY_MICROS);
+        while history
+            .front()
+            .is_some_and(|entry| entry.timestamp < cutoff)
+        {
+            history.pop_front();
+        }
+        if history.len() == READING_HISTORY_PER_SLOT {
+            history.pop_front();
+        }
+        history.push_back(publication);
     }
 }
 
@@ -153,7 +167,8 @@ impl Slot {
         next: Option<XInputControllerState>,
         vibration_supported: bool,
         battery: Option<XInputBatteryState>,
-    ) -> bool {
+        changed: bool,
+    ) {
         match next {
             None => {
                 self.connected = false;
@@ -162,10 +177,8 @@ impl Slot {
                 self.right_motor = 0;
                 self.vibration_sequence = 0;
                 self.battery = None;
-                false
             }
             Some(state) => {
-                let changed = !self.connected || self.state != state;
                 if changed {
                     self.packet_number = self.packet_number.wrapping_add(1);
                     self.state = state;
@@ -173,7 +186,6 @@ impl Slot {
                 self.connected = true;
                 self.vibration_supported = vibration_supported;
                 self.battery = battery;
-                changed
             }
         }
     }
@@ -196,11 +208,48 @@ impl ServicesState {
                 .publication(connection.slot)
                 .filter(|publication| publication.connection == connection);
         }
-        slots
-            .publication_order
-            .iter()
-            .rev()
-            .find_map(|&index| slots.publication(index))
+        (0..slots.controllers.len())
+            .filter_map(|index| slots.publication(index))
+            .max_by_key(|publication| publication.ordinal)
+    }
+
+    pub(super) fn xinput_adjacent_publication(
+        &self,
+        reference: XInputPublication,
+        connection: Option<XInputConnection>,
+        next: bool,
+    ) -> Result<Option<XInputPublication>, XInputHistoryError> {
+        let slots = self.xinput.lock().unwrap();
+        if let Some(connection) = connection
+            && slots
+                .publication(connection.slot)
+                .is_none_or(|current| current.connection != connection)
+        {
+            return Err(XInputHistoryError::Disconnected);
+        }
+
+        let cutoff = (self.clock.performance_count() / 10).saturating_sub(READING_HISTORY_MICROS);
+        if reference.timestamp < cutoff
+            || !slots.history[reference.connection.slot]
+                .iter()
+                .any(|entry| entry.ordinal == reference.ordinal)
+        {
+            return Err(XInputHistoryError::ReferenceTooOld);
+        }
+
+        let candidates = slots.history.iter().flatten().copied().filter(|entry| {
+            entry.timestamp >= cutoff
+                && connection.is_none_or(|connection| entry.connection == connection)
+        });
+        Ok(if next {
+            candidates
+                .filter(|entry| entry.ordinal > reference.ordinal)
+                .min_by_key(|entry| entry.ordinal)
+        } else {
+            candidates
+                .filter(|entry| entry.ordinal < reference.ordinal)
+                .max_by_key(|entry| entry.ordinal)
+        })
     }
 
     /// Read the latest vibration command accepted for a slot. The sequence
@@ -256,6 +305,16 @@ impl ServicesState {
         }
         let mut slots = self.xinput.lock().unwrap();
         let index = index as usize;
+        let slot = &slots.controllers[index];
+        let changed = state.is_some_and(|state| !slot.connected || slot.state != state);
+        let ordinal = if changed {
+            let Some(ordinal) = slots.last_ordinal.checked_add(1) else {
+                return false;
+            };
+            ordinal
+        } else {
+            slots.last_ordinal
+        };
         let slot = &mut slots.controllers[index];
         if state.is_some() && !slot.connected {
             let Some(generation) = slot.connection_generation.checked_add(1) else {
@@ -263,8 +322,9 @@ impl ServicesState {
             };
             slot.connection_generation = generation;
         }
-        if slot.set(state, vibration_supported, battery) {
-            slots.mark_published(index, self.clock.performance_count() / 10);
+        slot.set(state, vibration_supported, battery, changed);
+        if changed {
+            slots.mark_published(index, self.clock.performance_count() / 10, ordinal);
         }
         true
     }

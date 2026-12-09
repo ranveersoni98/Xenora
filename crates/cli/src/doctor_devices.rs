@@ -7,6 +7,10 @@ pub(super) struct DeviceStatus {
     pub(super) audio_count: Option<u32>,
     pub(super) default_output: Option<bool>,
     pub(super) controller_count: Option<usize>,
+    /// Name of the system-default Metal device, as reported by Metal itself.
+    /// `Some(None)` means the query ran and found no device; `None` means the
+    /// query was unavailable on this build target.
+    pub(super) metal_default_device: Option<Option<String>>,
 }
 
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
@@ -71,12 +75,51 @@ mod macos {
     #[link(name = "GameController", kind = "framework")]
     unsafe extern "C" {}
 
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        // MTLCreateSystemDefaultDevice returns a retained (+1) MTLDevice or null.
+        fn MTLCreateSystemDefaultDevice() -> *mut c_void;
+    }
+
     pub(super) fn query() -> DeviceStatus {
         DeviceStatus {
             audio_count: audio_device_count(),
             default_output: default_output_present(),
             controller_count: connected_controller_count(),
+            metal_default_device: Some(metal_default_device_name()),
         }
+    }
+
+    fn metal_default_device_name() -> Option<String> {
+        autoreleasepool(|_| {
+            // SAFETY: MTLCreateSystemDefaultDevice follows the Create rule; the
+            // retained device is released by dropping the Retained wrapper.
+            let raw = unsafe { MTLCreateSystemDefaultDevice() };
+            if raw.is_null() {
+                return None;
+            }
+            // SAFETY: raw is a +1 retained MTLDevice from the Create rule.
+            let device = unsafe { Retained::<AnyObject>::from_raw(raw.cast()) }?;
+            let name: Option<Retained<AnyObject>> = unsafe { msg_send![&*device, name] };
+            let name = name?;
+            // SAFETY: -[NSString UTF8String] returns a NUL-terminated pointer
+            // owned by the string, which outlives this copy.
+            let utf8: *const std::ffi::c_char = unsafe { msg_send![&*name, UTF8String] };
+            if utf8.is_null() {
+                return None;
+            }
+            let text = unsafe { std::ffi::CStr::from_ptr(utf8) }
+                .to_str()
+                .ok()?
+                .to_owned();
+            // Only a short printable label without separators is reportable;
+            // anything else stays unreported rather than leaking through.
+            (!text.is_empty()
+                && text.len() <= 64
+                && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                && !text.contains(['/', '\\', ':']))
+            .then_some(text)
+        })
     }
 
     fn audio_device_count() -> Option<u32> {

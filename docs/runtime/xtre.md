@@ -42,6 +42,13 @@ startup, and reports the first failure or a `StartupReport`. A second session
 cannot observe the first session's handles, task queues, command line, storage
 directory, graphics context or Gaming Runtime state.
 
+Use `RuntimeSession::new_with_system_clock(config)` or
+`PersistentSession::new_with_system_clock(config, inputs)` to give the guest
+and scheduler the host's monotonic clock. For native audio, set
+`XENORA_AUDIO_OUTPUT=coreaudio` before launch. The default constructors still
+use a deterministic clock, and the replay constructors use their replay
+clock and existing input protocol.
+
 For a single-image launch, XTRE retains the validated executable for the
 existing `CreateProcess` and CRT spawn services. The same file is visible in
 the session's synthetic drive when it fits the drive's limits. The guest can

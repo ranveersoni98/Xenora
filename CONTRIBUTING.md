@@ -41,6 +41,13 @@ For an instruction or compiler change, cite the applicable ISA section, state th
 
 For a performance change, provide reproducible before-and-after results using equivalent inputs, hardware and settings. For a new dependency, explain why it is needed, verify its license and native ARM64 compatibility, and record its provenance.
 
+Before opening an issue, run `cargo run --locked -p xenora -- doctor --markdown`
+(add `--self-test` for subsystem checks, `--json` for automation) and paste the
+reviewed output into the matching issue template. Doctor reports contain no
+paths, usernames, hostnames, hardware serials, or save contents by design;
+still remove anything else you consider sensitive, and never attach save
+contents or proprietary material to an issue.
+
 ## macOS contributor previews
 
 Use native Apple Silicon, Python 3.12 or later and the toolchain required by

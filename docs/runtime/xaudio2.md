@@ -7,14 +7,21 @@ runtime renders audio independently of voice state queries. It produces signed
 float stereo at 48 kHz from validated original guest buffers. XAudio2 and the
 bounded Windows Audio Session API (WASAPI) render client share the output.
 
-By default the output is headless. It keeps the most recent two seconds of
-interleaved stereo PCM, accessible to the harness through
-`ServicesState::take_guest_audio_samples`. Set `XENORA_AUDIO_OUTPUT=coreaudio`
-when launching a scheduled guest to request the macOS default audio device.
-Set `XENORA_AUDIO_INTERPOLATION=cubic` to select bounded four-point
-interpolation for source samples. The default is linear. An invalid selection
-or a device initialization failure is reported. The
-native endpoint is opt-in, so ordinary test runs leave the device closed.
+Native Core Audio output is the automatic default on supported macOS hosts:
+when a scheduled guest first needs audio and no override is set, Xenora opens
+the default output device and delivers the same mixed PCM to it. An automatic
+device-open failure falls back to the bounded offline capture and is recorded
+in `GuestAudioDiagnostics::coreaudio_fallback` (with the failure counted) —
+playback is never reported as delivered when it was not. The output always
+keeps the most recent two seconds of interleaved stereo PCM, accessible to
+the harness through `ServicesState::take_guest_audio_samples`.
+`XENORA_AUDIO_OUTPUT=coreaudio` remains available as an explicit request (an
+open failure is then an error, not a fallback), and
+`XENORA_AUDIO_OUTPUT=offline` selects deterministic headless capture for
+tests. Any other value is an invalid-argument error. Set
+`XENORA_AUDIO_INTERPOLATION=cubic` to select bounded four-point
+interpolation for source samples. The default is linear. An invalid
+interpolation selection is reported as an error.
 XTRE hosts can select a monotonic clock with either session type's
 `new_with_system_clock` constructor before running a scheduled guest.
 
@@ -265,9 +272,10 @@ Reproduce the focused tests with:
 ```sh
 cargo test --locked -j 4 -p xenora-xaudio2 -p xenora-audio
 cargo test --locked -j 4 -p xenora-loader --test guest_xaudio2 --test guest_xaudio2_callbacks --test guest_xaudio2_fractional_clock --test guest_xaudio2_pcm_prefix --test xaudio2_services --test guest_wasapi --test wasapi_services --test guest_audio_stream
-XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -j 4 -p xenora-loader --test guest_xaudio2_callbacks guest_xaudio2_samples_reach_native_output -- --ignored
-XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -j 4 -p xenora-loader --test guest_audio_stream guest_sustains_both_audio_apis_on_native_output -- --ignored
-XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -j 2 -p xenora-xtre --test native_audio -- --ignored --test-threads=1
+cargo test --locked -j 4 -p xenora-loader --test guest_xaudio2_callbacks guest_xaudio2_samples_reach_native_output -- --ignored
+cargo test --locked -j 4 -p xenora-loader --test guest_audio_stream guest_sustains_both_audio_apis_on_native_output -- --ignored
+cargo test --locked -j 2 -p xenora-xtre --test native_audio -- --ignored --test-threads=1
+XENORA_AUDIO_OUTPUT=offline cargo test --locked -j 4 -p xenora-loader --test guest_audio_stream
 cargo test --locked -j 4 -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored
 ```
 

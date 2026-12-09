@@ -6,33 +6,80 @@ body:
   - type: markdown
     attributes:
       value: |
-        Use synthetic or authorized inputs only. For vulnerabilities, follow SECURITY.md. Remove personal paths, credentials and private data from logs.
+        Use synthetic or authorized inputs only. For vulnerabilities, follow SECURITY.md. Remove personal paths, credentials and private data from logs, and never attach save contents or proprietary executables/assets.
+
+        Diagnose your environment with `xenora doctor` before building or filing an issue. It reports the Xenora version and target, macOS release, CPU brand and core counts, physical memory, Rosetta status, the detected Metal device, CoreAudio devices and default output, connected GameController controllers, and which supporting subsystems are compiled in (save, import generation, decoder, loader, shader translation). Use `--content PATH` and `--save-dir PATH` to check whether existing directories are readable; the command leaves them untouched. With `--pe`, add `--microsoft-game-config PATH` to check whether the supplied manifest declares the selected PE basename and report its declared device family. Guest admission and execution are separate from this preflight.
+
+        Before filing: run `xenora doctor --markdown`, review the report, and paste it below. If Xenora does not build or start at all, use the "Build or installation failure" template instead.
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected subsystem
+      options:
+        - CPU execution / DBT
+        - Graphics / Metal / shaders
+        - Audio / media timing
+        - Save / storage
+        - Imports / runtime services
+        - CLI / Doctor / tooling
+        - Other
+    validations:
+      required: true
   - type: textarea
     id: description
     attributes:
       label: Description
-      description: What went wrong? Identify the affected subsystem and expected behavior.
+      description: What went wrong, in one or two sentences?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead — error messages, exit codes, and the first point of divergence if known.
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: Reproduction steps
-      description: Include exact commands and a minimal, legally distributable input if applicable.
+      description: Exact commands and a minimal, legally distributable input if applicable.
+    validations:
+      required: true
+  - type: dropdown
+    id: reproducible
+    attributes:
+      label: Is this reproducible?
+      options:
+        - Yes, every time
+        - Intermittently
+        - Once so far
+        - Not sure
     validations:
       required: true
   - type: textarea
-    id: environment
+    id: doctor
     attributes:
-      label: Environment
-      description: Commit, macOS, Apple GPU, RAM, Rust, Xcode and relevant tool versions. Include sanitized doctor output if available.
+      label: Xenora Doctor report
+      description: Paste the output of `xenora doctor --markdown` (add `--self-test` for subsystem problems) after reviewing and removing anything sensitive. The report contains no paths, usernames, or save contents by design.
     validations:
       required: true
-  - type: textarea
-    id: output
+  - type: input
+    id: revision
     attributes:
-      label: Actual output and diagnostics
-      description: Include expected versus actual results, validation-layer messages and relevant logs.
+      label: Xenora revision
+      description: Branch and short commit you tested (`git rev-parse --short HEAD`), if known.
+  - type: input
+    id: last-working
+    attributes:
+      label: Last known working version
+      description: Revision where this worked correctly, if known. Otherwise write "unknown".
   - type: checkboxes
     id: confirmation
     attributes:

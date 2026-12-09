@@ -32,6 +32,9 @@ pub struct GuestAudioDiagnostics {
     pub failures: u64,
     /// The native ring's real delivery/drop statistics, when open.
     pub native: Option<AudioDiagnostics>,
+    /// Why automatic CoreAudio selection fell back to offline capture, when
+    /// it did. Explicit `coreaudio` requests never fall back silently.
+    pub coreaudio_fallback: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -43,6 +46,8 @@ pub(crate) struct GuestAudioOutput {
     drain_deadline: Option<Instant>,
     native_failure: Option<&'static str>,
     native_finishing: bool,
+    native_automatic: bool,
+    native_fallback: Option<&'static str>,
     device_state: Option<bool>,
     diagnostics: GuestAudioDiagnostics,
 }
@@ -52,15 +57,16 @@ impl GuestAudioOutput {
         let requested = match self.device_state {
             Some(requested) => requested,
             None => {
-                let requested = match std::env::var("XENORA_AUDIO_OUTPUT").as_deref() {
-                    Ok("coreaudio") => true,
-                    Ok("offline") | Err(std::env::VarError::NotPresent) => false,
-                    _ => {
+                let (requested, automatic) = match std::env::var("XENORA_AUDIO_OUTPUT") {
+                    Ok(value) => resolve_backend(Some(&value))?,
+                    Err(std::env::VarError::NotPresent) => resolve_backend(None)?,
+                    Err(_) => {
                         return Err(Error::InvalidArg(
                             "XENORA_AUDIO_OUTPUT must be offline or coreaudio",
                         ));
                     }
                 };
+                self.native_automatic = automatic;
                 self.device_state = Some(requested);
                 requested
             }
@@ -74,17 +80,33 @@ impl GuestAudioOutput {
                 ));
             }
             if self.native.is_none() {
-                match RealtimeAudio::try_open_paused() {
-                    Ok(native) => self.native = Some(native),
-                    Err(_) => {
-                        return Err(
-                            self.latch_native_failure("CoreAudio output could not be opened")
-                        );
-                    }
-                }
+                let result = RealtimeAudio::try_open_paused();
+                self.accept_open_result(result)?;
             }
         }
         Ok(())
+    }
+
+    /// Apply a native-open outcome under the selection policy: an explicit
+    /// CoreAudio request fails loudly, while an automatic selection falls
+    /// back to offline capture with the reason recorded in diagnostics.
+    fn accept_open_result(
+        &mut self,
+        result: Result<RealtimeAudio, xenora_audio::AudioError>,
+    ) -> Result<(), Error> {
+        match result {
+            Ok(native) => {
+                self.native = Some(native);
+                Ok(())
+            }
+            Err(_) if self.native_automatic => {
+                self.device_state = Some(false);
+                self.native_fallback = Some("CoreAudio output unavailable; using offline capture");
+                self.diagnostics.failures = self.diagnostics.failures.saturating_add(1);
+                Ok(())
+            }
+            Err(_) => Err(self.latch_native_failure("CoreAudio output could not be opened")),
+        }
     }
 
     fn submit(&mut self, pcm: &[f32]) -> Result<(), Error> {
@@ -208,6 +230,7 @@ impl GuestAudioOutput {
         if let Some(native) = &self.native {
             diagnostics.native = Some(native.diagnostics());
         }
+        diagnostics.coreaudio_fallback = self.native_fallback;
         diagnostics
     }
 }
@@ -443,6 +466,25 @@ impl XAudio2 {
     }
 }
 
+/// Backend selection policy for `XENORA_AUDIO_OUTPUT`.
+/// Returns `(native_requested, automatic)`:
+/// - unset: prefer native CoreAudio automatically (`(true, true)`); if the
+///   device cannot be opened, fall back to offline capture with a recorded
+///   diagnostic instead of failing the guest.
+/// - `"coreaudio"`: explicit native request; open failures are errors.
+/// - `"offline"`: explicit headless capture (deterministic tests).
+/// - anything else: invalid argument.
+fn resolve_backend(value: Option<&str>) -> Result<(bool, bool), Error> {
+    match value {
+        None => Ok((true, true)),
+        Some("coreaudio") => Ok((true, false)),
+        Some("offline") => Ok((false, false)),
+        Some(_) => Err(Error::InvalidArg(
+            "XENORA_AUDIO_OUTPUT must be offline or coreaudio",
+        )),
+    }
+}
+
 fn drain_expired(deadline: &mut Option<Instant>, now: Instant) -> bool {
     now >= *deadline.get_or_insert_with(|| now + NATIVE_DRAIN_TIMEOUT)
 }
@@ -480,6 +522,55 @@ mod tests {
             &mut deadline,
             start + NATIVE_DRAIN_TIMEOUT * 2
         ));
+    }
+
+    #[test]
+    fn backend_selection_prefers_coreaudio_automatically_when_unset() {
+        assert_eq!(resolve_backend(None).unwrap(), (true, true));
+        assert_eq!(resolve_backend(Some("coreaudio")).unwrap(), (true, false));
+        assert_eq!(resolve_backend(Some("offline")).unwrap(), (false, false));
+        assert!(matches!(
+            resolve_backend(Some("bogus")),
+            Err(Error::InvalidArg(_))
+        ));
+    }
+
+    #[test]
+    fn automatic_open_failure_falls_back_to_offline_capture_with_diagnostic() {
+        let mut output = GuestAudioOutput {
+            device_state: Some(true),
+            native_automatic: true,
+            ..Default::default()
+        };
+        output
+            .accept_open_result(Err(xenora_audio::AudioError::DeviceUnavailable))
+            .unwrap();
+        assert_eq!(output.device_state, Some(false));
+        assert!(output.native.is_none());
+        let diagnostics = output.diagnostics();
+        assert_eq!(diagnostics.failures, 1);
+        assert_eq!(
+            diagnostics.coreaudio_fallback,
+            Some("CoreAudio output unavailable; using offline capture")
+        );
+        // Offline readiness afterwards must not retry the native device.
+        assert!(output.ensure_ready().is_ok());
+    }
+
+    #[test]
+    fn explicit_open_failure_is_an_error_not_a_fallback() {
+        let mut output = GuestAudioOutput {
+            device_state: Some(true),
+            native_automatic: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            output.accept_open_result(Err(xenora_audio::AudioError::DeviceUnavailable)),
+            Err(Error::DeviceInvalidated(
+                "CoreAudio output could not be opened"
+            ))
+        ));
+        assert_eq!(output.diagnostics().coreaudio_fallback, None);
     }
 
     #[test]

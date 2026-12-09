@@ -40,6 +40,8 @@ Xenora is an independent, open-source compatibility research project built prima
 | GPU | Partial RDNA 2 → Metal shader translation |
 | Graphics | Offscreen rendering, blending, depth and indexed draws |
 | Textures | Block-compressed texture upload, readback and partial decoding |
+| Supporting libraries | Durable local save containers, deterministic import generation, deterministic media clocks, package VFS |
+| Diagnostics | `xenora doctor` host/Metal/device report with text, JSON and Markdown modes |
 | Integration | Persistent synthetic applications and native macOS app |
 
 The next major goals are broader CPU and GPU coverage, authentic Xbox startup compatibility and reproducible application execution. See the [changelog](CHANGELOG.md) for ongoing development.
@@ -57,21 +59,19 @@ open build/Xenora.app
 
 Select **Run trusted fixture** to verify the guest display using an original test program.
 
-Check the host build and optionally inspect a PE executable with `xenora doctor`.
-On Apple Silicon, it reports the CoreAudio device count, whether CoreAudio has
-a default output, and how many controllers are visible to GameController.
-The audio count includes input and virtual devices. The controller count
-describes the devices visible at the time of the check. It cannot establish
-accessory permissions or input delivery.
-Use `--content PATH` and `--save-dir PATH` to check whether existing directories
-are readable. The command leaves the directories untouched. With `--pe`,
-add `--microsoft-game-config PATH` to check whether the supplied manifest
-declares the selected PE basename and report its declared device family.
-The manifest preflight checks PE headers and the selected declaration.
-Guest admission and execution are separate.
+Output modes: plain text by default, `--json` for machine-readable output
+(schema version 1), `--markdown` for direct pasting into a GitHub issue,
+`--verbose` to add development-tool versions (rustc, cargo, git, clang,
+Xcode), `--output PATH` to write the report to a file instead of stdout, and
+`--self-test` to run bounded save/import/decoder smoke checks. Doctor never
+prints the paths you pass to it, usernames, hostnames, hardware serials, or
+save contents, so its output is safe to review and share. Exit codes:
+`0` = no failed check, `1` = a check failed, `2` = usage error.
 
 ```sh
 cargo run --locked -p xenora -- doctor --pe fixtures/pe/delay-imports.exe
+cargo run --locked -p xenora -- doctor --self-test
+cargo run --locked -p xenora -- doctor --markdown --output doctor-report.md
 ```
 
 Use `xenora profiles create` to configure the offline user and save ownership
@@ -85,7 +85,7 @@ Play the original combined XAudio2 and WASAPI audio fixture on the default
 macOS output device:
 
 ```sh
-XENORA_AUDIO_OUTPUT=coreaudio cargo run --locked -p xenora -- \
+cargo run --locked -p xenora -- \
     run --experimental --pe fixtures/pe/audio-stream/audio-stream.exe --max-steps 2000000
 ```
 
@@ -122,6 +122,19 @@ scripts/test-gpu.sh
 
 See [Contributing](CONTRIBUTING.md) for toolchain requirements and verification, and [Interface contracts](docs/interfaces.md) for technical details.
 
+## Current limitations
+
+- Commercial or authentic Xbox application execution is **unsupported**. Verified results use independently authored synthetic fixtures and shaders; they are not evidence that any particular title runs.
+- Xbox startup, proprietary console containers, cloud saves, account/entitlement services, and DRM-protected content are out of scope and unsupported.
+- CPU execution, RDNA 2 translation, and guest runtime services are bounded subsets; unsupported instructions and services fail explicitly rather than reporting fabricated success.
+- Results recorded on the development host (Apple M5, macOS 27.3 in `docs/progress.md`) do not transfer automatically to other Apple Silicon generations; `xenora doctor` reports what your machine actually detected.
+
+## Reporting issues
+
+1. Run `cargo run --locked -p xenora -- doctor --markdown` (add `--self-test` for save/import/decoder problems, or `--output doctor-report.md` to save it to a file).
+2. Review the generated report before sharing it. Doctor output contains no paths, usernames, hostnames, hardware serials, or save contents by design, but remove anything else you consider sensitive.
+3. Open the matching [issue template](https://github.com/ranveersoni98/Xenora/issues/new/choose): bug report, build/installation failure (use this when Xenora does not build, so Doctor cannot run), compatibility, performance, or save/storage.
+4. Fill in expected vs actual behavior, exact reproduction steps with synthetic or authorized inputs only, whether the problem is reproducible, and the last known working revision if you know one. Never attach proprietary executables, game assets, save contents, credentials, or confidential material.
 
 ## Contributors
 

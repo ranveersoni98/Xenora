@@ -1523,6 +1523,9 @@ pub extern "C" fn xenora_session_audio_init(
         slot.audio.format = format;
         slot.audio.queue.clear();
         slot.audio.underruns = 0;
+        slot.audio.total_submitted_bytes = 0;
+        slot.audio.volume = 1.0;
+        slot.audio.muted = false;
         XENORA_OK
     })
 }

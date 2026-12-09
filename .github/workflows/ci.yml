@@ -12,6 +12,12 @@ concurrency:
   group: native-rust-${{ github.ref }}
   cancel-in-progress: true
 
+# Fail a step when any command in a pipeline fails, not only the last one,
+# so a masked compiler/tool failure cannot pass as success.
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
 jobs:
   native-rust:
     name: ARM64 CPU and build checks

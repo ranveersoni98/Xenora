@@ -1,0 +1,35 @@
+name: Performance problem
+description: Xenora is slower, uses more memory, or takes longer to start than expected.
+title: "perf: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Performance claims need a reproducible measurement. Say how you measured (command, repetition count, build profile) — a single wall-clock run on a loaded machine is not enough to establish a regression.
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload
+      description: Exact command(s) and input category (synthetic/authorized only). Include build profile (debug/release) and relevant flags.
+    validations:
+      required: true
+  - type: textarea
+    id: measurement
+    attributes:
+      label: Measurement
+      description: Observed time/memory, number of repetitions, and the comparison baseline or previous revision if this is a regression.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Xenora Doctor report
+      description: Paste the output of `xenora doctor --markdown` after reviewing it. Hardware differences matter for performance reports.
+    validations:
+      required: true
+  - type: input
+    id: last-working
+    attributes:
+      label: Last known faster version
+      description: Revision where performance was acceptable, if known. Otherwise write "unknown".

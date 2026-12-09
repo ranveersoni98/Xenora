@@ -35,6 +35,8 @@ static TEMP_ROOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const PAGE_READWRITE: u32 = 0x04;
 const MAX_NAMES: usize = 1024;
 const MAX_NAME_BYTES: usize = 256;
+const ASYNC_BLOCK_SIZE: usize = 56;
+const ASYNC_CALLBACK_OFFSET: u64 = 16;
 
 pub(crate) struct XGameSaves {
     // None records an explicitly selected but invalid environment value.
@@ -47,7 +49,7 @@ pub(crate) struct XGameSaves {
 }
 
 enum AsyncValue {
-    Provider(u64),
+    Provider(Result<u64, u64>),
     Quota(i64),
     Read {
         names: Vec<Vec<u8>>,
@@ -280,6 +282,39 @@ fn open_provider(
     Ok(Ok(handle))
 }
 
+// Reject malformed completion inputs before creating a provider or changing saves.
+// This does not reserve the shared XAsync operation or completion queue slot.
+fn preflight_async_block(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    block: u64,
+) -> Result<u64, ExitReason> {
+    if block == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    memory
+        .check_write(block, ASYNC_BLOCK_SIZE)
+        .map_err(ExitReason::MemoryFault)?;
+    let queue = memory.read_u64(block).map_err(ExitReason::MemoryFault)?;
+    if queue != 0
+        && !state
+            .gdk_queues
+            .lock()
+            .expect("GDK queue handle table")
+            .contains(queue)
+    {
+        return Ok(E_INVALIDARG);
+    }
+    // The full-block check above also rules out address overflow here.
+    let callback = memory
+        .read_u64(block + ASYNC_CALLBACK_OFFSET)
+        .map_err(ExitReason::MemoryFault)?;
+    if callback != 0 && memory.fetch_instruction_byte(callback).is_err() {
+        return Ok(E_INVALIDARG);
+    }
+    Ok(0)
+}
+
 fn complete_with_value(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -287,33 +322,39 @@ fn complete_with_value(
     result: u64,
     value: AsyncValue,
 ) -> Result<u64, ExitReason> {
-    if block == 0 {
-        return Ok(E_INVALIDARG);
-    }
-    let completion = super::xasync::complete_native_offline(state, memory, block, result)?;
-    if completion == 0 {
+    let completion = super::xasync::complete_native_offline(state, memory, block, result);
+    if matches!(completion, Ok(0)) {
         state
             .xgamesaves
             .lock()
             .expect("XGameSave state")
             .async_values
             .insert(block, value);
+    } else if let AsyncValue::Provider(Ok(handle)) = value {
+        state
+            .xgamesaves
+            .lock()
+            .expect("XGameSave state")
+            .providers
+            .remove(&handle);
     }
-    Ok(completion)
+    completion
 }
 
 fn take_async<T>(
     state: &ServicesState,
     block: u64,
-    select: impl FnOnce(AsyncValue) -> Option<T>,
+    select: impl FnOnce(AsyncValue) -> Result<T, AsyncValue>,
 ) -> Option<T> {
-    let value = state
-        .xgamesaves
-        .lock()
-        .expect("XGameSave state")
-        .async_values
-        .remove(&block)?;
-    select(value)
+    let mut saves = state.xgamesaves.lock().expect("XGameSave state");
+    let value = saves.async_values.remove(&block)?;
+    match select(value) {
+        Ok(result) => Some(result),
+        Err(value) => {
+            saves.async_values.insert(block, value);
+            None
+        }
+    }
 }
 
 fn allocate_guest(memory: &mut GuestMemory, bytes: usize) -> Option<u64> {
@@ -628,8 +669,8 @@ fn write_blob_pack(
 
 fn async_status_result(state: &ServicesState, block: u64) -> u64 {
     match take_async(state, block, |value| match value {
-        AsyncValue::Status(result) => Some(result),
-        _ => None,
+        AsyncValue::Status(result) => Ok(result),
+        other => Err(other),
     }) {
         Some(result) => result,
         None => E_INVALIDARG,
@@ -646,6 +687,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             if args.r9 == 0 {
                 return Ok(E_INVALIDARG);
             }
+            memory
+                .check_write(args.r9, 8)
+                .map_err(ExitReason::MemoryFault)?;
             match open_provider(&init, memory, args.rcx, args.rdx)? {
                 Ok(handle) => {
                     write_u64(memory, args.r9, handle)?;
@@ -663,11 +707,18 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         ServiceStatus::Partial,
         move |args, _cpu, memory| {
             let block = args.r9;
-            let (result, value) = match open_provider(&init_async, memory, args.rcx, args.rdx)? {
-                Ok(handle) => (0, AsyncValue::Provider(handle)),
-                Err(error) => (error, AsyncValue::Status(error)),
-            };
-            complete_with_value(&init_async, memory, block, result, value)
+            let admission = preflight_async_block(&init_async, memory, block)?;
+            if admission != 0 {
+                return Ok(admission);
+            }
+            let result = open_provider(&init_async, memory, args.rcx, args.rdx)?;
+            complete_with_value(
+                &init_async,
+                memory,
+                block,
+                result.err().unwrap_or(0),
+                AsyncValue::Provider(result),
+            )
         },
     );
 
@@ -680,18 +731,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             if args.rdx == 0 {
                 return Ok(E_INVALIDARG);
             }
-            match take_async(&init_result, args.rcx, |value| match value {
-                AsyncValue::Provider(handle) => Some(Ok(handle)),
-                AsyncValue::Status(error) => Some(Err(error)),
-                _ => None,
-            }) {
-                Some(Ok(handle)) => {
-                    write_u64(memory, args.rdx, handle)?;
-                    Ok(0)
+            let mut saves = init_result.xgamesaves.lock().expect("XGameSave state");
+            let result = match saves.async_values.get(&args.rcx) {
+                Some(AsyncValue::Provider(Ok(handle))) => {
+                    write_u64(memory, args.rdx, *handle)?;
+                    0
                 }
-                Some(Err(error)) => Ok(error),
-                None => Ok(E_INVALIDARG),
-            }
+                Some(AsyncValue::Provider(Err(error))) => *error,
+                _ => return Ok(E_INVALIDARG),
+            };
+            saves.async_values.remove(&args.rcx);
+            Ok(result)
         },
     );
 
@@ -785,6 +835,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         ServiceStatus::Partial,
         move |args, _cpu, memory| {
             let block = args.r8;
+            let admission = preflight_async_block(&delete_async, memory, block)?;
+            if admission != 0 {
+                return Ok(admission);
+            }
             let result = match cstring(memory, args.rdx, MAX_NAME_BYTES + 1) {
                 Ok(name) => {
                     let saves = delete_async.xgamesaves.lock().expect("XGameSave state");
@@ -862,9 +916,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 return Ok(E_INVALIDARG);
             }
             match take_async(&quota_result, args.rcx, |value| match value {
-                AsyncValue::Quota(quota) => Some(Ok(quota)),
-                AsyncValue::Status(error) => Some(Err(error)),
-                _ => None,
+                AsyncValue::Quota(quota) => Ok(Ok(quota)),
+                AsyncValue::Status(error) => Ok(Err(error)),
+                other => Err(other),
             }) {
                 Some(Ok(quota)) => {
                     write_u64(memory, args.rdx, quota as u64)?;
@@ -1009,6 +1063,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         "XGameSaveSubmitUpdateAsync",
         ServiceStatus::Partial,
         move |args, _cpu, memory| {
+            let admission = preflight_async_block(&submit_async, memory, args.rdx)?;
+            if admission != 0 {
+                return Ok(admission);
+            }
             let update = submit_async
                 .xgamesaves
                 .lock()
@@ -1101,9 +1159,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 return Ok(E_INVALIDARG);
             }
             match take_async(&read_result, args.rcx, |value| match value {
-                AsyncValue::Read { names, data } => Some(Ok((names, data))),
-                AsyncValue::Status(error) => Some(Err(error)),
-                _ => None,
+                AsyncValue::Read { names, data } => Ok(Ok((names, data))),
+                AsyncValue::Status(error) => Ok(Err(error)),
+                other => Err(other),
             }) {
                 Some(Ok((names, data))) => {
                     let count = names.len() as u32;
@@ -1162,4 +1220,102 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             enum_blobs_start(&enum_blobs_prefix, args, memory, true)
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::services::MockClock;
+    use std::sync::Arc;
+
+    #[test]
+    fn failed_native_completion_releases_the_unpublished_provider() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let block = allocate_guest(&mut memory, ASYNC_BLOCK_SIZE).unwrap();
+        assert_eq!(
+            super::super::xasync::complete_native_offline(&state, &mut memory, block, 0),
+            Ok(0)
+        );
+        let root = std::env::temp_dir().join(format!(
+            "xenora-save-provider-rollback-{}-{}",
+            std::process::id(),
+            TEMP_ROOT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        for (attempt, rejected_block) in [block, 1].into_iter().enumerate() {
+            let provider = SaveProvider::open_with_default_quota(&root).unwrap();
+            state
+                .xgamesaves
+                .lock()
+                .unwrap()
+                .providers
+                .insert(FIRST_SAVE_HANDLE, provider);
+            let completion = complete_with_value(
+                &state,
+                &mut memory,
+                rejected_block,
+                0,
+                AsyncValue::Provider(Ok(FIRST_SAVE_HANDLE)),
+            );
+            if attempt == 0 {
+                assert_eq!(completion, Ok(E_INVALIDARG));
+            } else {
+                assert!(matches!(completion, Err(ExitReason::MemoryFault(_))));
+            }
+            let saves = state.xgamesaves.lock().unwrap();
+            assert!(!saves.providers.contains_key(&FIRST_SAVE_HANDLE));
+            assert!(saves.async_values.is_empty());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provider_result_can_be_retrieved_after_a_faulting_output_write() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        let output = allocate_guest(&mut memory, 8).unwrap();
+        let block = 0x1234;
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        let result = &registry
+            .binding(MODULE, "XGameSaveInitializeProviderResult")
+            .unwrap()
+            .handler;
+        let mut cpu = CpuState::new(0, 0);
+        state
+            .xgamesaves
+            .lock()
+            .unwrap()
+            .async_values
+            .insert(block, AsyncValue::Provider(Ok(FIRST_SAVE_HANDLE)));
+        let mut args = Win64Args {
+            rcx: block,
+            rdx: 1,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        assert!(matches!(
+            result(&args, &mut cpu, &mut memory),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        // A different result function must also leave the provider available.
+        assert_eq!(async_status_result(&state, block), E_INVALIDARG);
+        args.rdx = output;
+        assert_eq!(result(&args, &mut cpu, &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(output).unwrap(), FIRST_SAVE_HANDLE);
+        assert_eq!(result(&args, &mut cpu, &mut memory), Ok(E_INVALIDARG));
+
+        state
+            .xgamesaves
+            .lock()
+            .unwrap()
+            .async_values
+            .insert(block, AsyncValue::Provider(Err(E_HANDLE)));
+        // A failed operation returns its typed error without writing the output.
+        args.rdx = 1;
+        assert_eq!(result(&args, &mut cpu, &mut memory), Ok(E_HANDLE));
+        assert_eq!(result(&args, &mut cpu, &mut memory), Ok(E_INVALIDARG));
+    }
 }

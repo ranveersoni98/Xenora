@@ -210,6 +210,7 @@ exact revision and known limitations.
 - Report the real worker exit status or signal when an authored PE session fails before replying during startup, a frame, or shutdown (#3027).
 - Preserve the first XTRE package entry failure through module teardown and report the recorded detach outcome when shutdown fails after successful entry (#3034).
 - Match guest file exports to the synthetic drive's Unicode lowercase names so differently cased paths can select the same file (#3037).
+- Reject null or inaccessible async save blocks, unknown explicit queues, and invalid callback addresses before updating or deleting an offline container. Release unpublished provider handles when native completion setup fails and preserve a provider result after an output fault (#3041).
 - Enforce the committed-container limit before publishing a new offline save. Existing saves remain readable and writable at capacity. Session shutdown reports now count live local-user and save handles (#3014).
 
 - Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.
@@ -955,6 +956,7 @@ exact revision and known limitations.
 - Restore the offline guest XUser and XGameSave services on the Phoenix recovery branch. Hosts can choose a save root through `ServicesState` or the host `XENORA_SAVE_ROOT` environment setting. The restored service stores atomic per-user and per-configuration snapshots, and earlier snapshots remain readable (#3014).
 - Reuse one input buffer per submitted DirectStorage CPU drain. The loader regression covers short reads and invalid zlib leaving destinations unchanged, and an error reaching the next status marker across submits (#3013).
 - Offer bounded native file read and decode workers for guest DirectStorage CPU batches. The guest executor publishes in queue order and reports observed worker timing when tracing is enabled (#3013).
+- Reuse one input buffer per active guest DirectStorage file worker within a submitted drain and report observed input capacity increases in its opt-in trace (#3040).
 - Add an opt-in asynchronous host storage factory. One submitted queue can use multiple native workers up to the next marker. Polling still publishes payloads and markers in order. Discarding queued status markers releases their slots without reporting completion (#3022).
 - Signal Win32 events in queue order through the experimental guest DirectStorage CPU path. The queue keeps the event object alive until its marker retires and leaves failures available to the next status entry (#3030).
 

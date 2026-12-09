@@ -150,7 +150,18 @@ environment with `ServicesState::set_save_root` before any save object exists.
 Guest environment values supplied through `--env` cannot select a host root.
 
 The loader uses the existing offline completion helper for supported async
-calls. Guest updates use the same namespace lock as the save-management CLI.
+calls. Provider open, container deletion, and update submission first check
+the complete writable `XAsyncBlock`, any explicit queue handle, and any
+completion callback entry point. A rejected preflight leaves a staged
+update available and avoids save mutation. A native completion failure
+releases an unpublished provider handle. If writing the provider result
+faults, the typed result stays available for a retry.
+
+Shared operation-table and callback-queue admission still happens after the
+save operation. A rejection at that stage can follow a committed change.
+The pending XAsync ownership work tracks moving that admission ahead of
+the save operation. Guest updates use the same namespace lock as the
+save-management CLI. [XAsync coordination](https://github.com/ranveersoni98/Xenora/issues/2706#issuecomment-7535519930)
 
 ## Save management command
 

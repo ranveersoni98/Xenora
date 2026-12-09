@@ -92,6 +92,22 @@ fn offline_saves_persist_across_ordinary_cli_workers() {
 }
 
 #[test]
+fn rejected_async_save_starts_leave_committed_bytes_unchanged() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("saves");
+    assert_status(&run("xgamesave-write.exe", &scratch.0, &root), 0);
+    // The writer uses the legacy fixture session and container "slot1".
+    let snapshot = root
+        .join("sessions/u1-eGVub3JhLXhnYW1lc2F2ZS1maXh0dXJl/containers/736c6f7431/container.xnsv");
+    let committed = fs::read(&snapshot).unwrap();
+
+    assert_status(&run("xgamesave-reject-async.exe", &scratch.0, &root), 0);
+    assert_eq!(fs::read(snapshot).unwrap(), committed);
+    // The original reader checks both blob names, their lengths and exact bytes.
+    assert_status(&run("xgamesave-read.exe", &scratch.0, &root), 0);
+}
+
+#[test]
 fn invalid_host_save_root_refuses_the_provider() {
     let scratch = Scratch::new();
     for invalid in ["", "relative-saves"] {

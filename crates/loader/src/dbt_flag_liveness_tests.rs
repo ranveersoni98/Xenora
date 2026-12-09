@@ -150,6 +150,48 @@ fn agree_at_every_budget(code: &[u8], instructions: usize) {
 }
 
 #[test]
+fn dead_flags_allow_64_bit_add_sub_immediates() {
+    let code = program(&[
+        // mov rax, i64::MAX
+        &[0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F],
+        &[0x48, 0x83, 0xC0, 1],            // add rax, 1 (sign-extended imm8)
+        &[0x48, 0x2D, 0xFF, 0x0F, 0, 0],   // sub rax, 4095 (accumulator form)
+        &[0x49, 0x83, 0xC0, 0xFF],         // add r8, -1
+        &[0x83, 0xE8, 1],                  // sub eax, 1 (zero-extends the result)
+        &[0x48, 0x81, 0xC1, 0, 0x10, 0, 0], // add rcx, 4096 (outside imm12)
+        &[0x48, 0x83, 0xC0, 1],            // add rax, 1 (live flags at HLT)
+    ]);
+    let masks = live_masks(&code);
+    assert_eq!(&masks[1..6], &[0; 5]);
+    assert_eq!(masks[6], ALL);
+
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+        .unwrap();
+    let block = decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS).unwrap();
+    let mut asm = Arm64Assembler::new();
+    emit_translation_words(
+        &mut asm,
+        &mut Vec::new(),
+        &block.insns,
+        block.next_rip,
+        MAX_BLOCK_INSTRUCTIONS,
+        None,
+    );
+    // ARM64 ADD/SUB (immediate), without S, for X11, X9 and the two imm12s.
+    let immediates: Vec<_> = asm
+        .instructions()
+        .iter()
+        .copied()
+        .filter(|word| matches!(word & 0xFFC0_0000, 0x9100_0000 | 0xD100_0000))
+        .collect();
+    assert_eq!(immediates, [0x9100_052B, 0xD13F_FD2B]);
+
+    agree_at_every_budget(&code, 8);
+}
+
+#[test]
 fn every_setcc_condition_agrees_with_the_interpreter() {
     for cc in 0..16u8 {
         for (left, right) in PAIRS {

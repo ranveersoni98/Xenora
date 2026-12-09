@@ -673,6 +673,27 @@ struct BlockLinks {
     branch_words: [Option<usize>; 2],
 }
 
+impl BlockLinks {
+    fn vacant() -> Self {
+        Self {
+            target: LinkTarget {
+                verified_epoch: RETIRED_EPOCH,
+                start: 0,
+                body: 0,
+                native_block: None,
+                body_word: 0,
+            },
+            slots: std::array::from_fn(|_| LinkSlot {
+                target: 0,
+                rip: 0,
+                branch_site: None,
+            }),
+            native_branch_publication: false,
+            branch_words: [None; 2],
+        }
+    }
+}
+
 /// Owner of every [`BlockLinks`]. Emitted code embeds their host addresses and
 /// slots point at them, so each lives at a fixed address until the engine,
 /// with its code cache, is dropped. They are allocated in chunks, so
@@ -689,31 +710,7 @@ const LINK_CHUNK: usize = 64;
 impl LinkArena {
     fn allocate(&mut self, start: u64, native_branch_publication: bool) -> *mut BlockLinks {
         if self.chunks.is_empty() || self.used == LINK_CHUNK {
-            let chunk: Box<[BlockLinks]> = (0..LINK_CHUNK)
-                .map(|_| BlockLinks {
-                    target: LinkTarget {
-                        verified_epoch: RETIRED_EPOCH,
-                        start: 0,
-                        body: 0,
-                        native_block: None,
-                        body_word: 0,
-                    },
-                    slots: [
-                        LinkSlot {
-                            target: 0,
-                            rip: 0,
-                            branch_site: None,
-                        },
-                        LinkSlot {
-                            target: 0,
-                            rip: 0,
-                            branch_site: None,
-                        },
-                    ],
-                    native_branch_publication: false,
-                    branch_words: [None; 2],
-                })
-                .collect();
+            let chunk: Box<[BlockLinks]> = (0..LINK_CHUNK).map(|_| BlockLinks::vacant()).collect();
             self.chunks.push(Box::into_raw(chunk));
             self.used = 0;
         }
@@ -727,6 +724,40 @@ impl LinkArena {
             self.used += 1;
             links
         }
+    }
+
+    /// Resolve a publication attempt. An error from the emitter comes before
+    /// any native bytes are published, so no code can hold this tail record.
+    /// Once the emitter succeeds, keep the record even if a later step fails.
+    fn finish_publication<T>(
+        &mut self,
+        links: *mut BlockLinks,
+        publication: Result<T, JitError>,
+    ) -> Result<T, ExitReason> {
+        publication.map_err(|_| {
+            if !links.is_null() {
+                let chunk = *self.chunks.last().expect("unpublished link chunk");
+                let index = self.used - 1;
+                // SAFETY: Allocation handed out this final slot and the
+                // failed emitter did not publish code referring to it.
+                unsafe {
+                    assert_eq!(links, chunk.cast::<BlockLinks>().add(index));
+                    if index == 0 {
+                        let chunk = self.chunks.pop().expect("tail link chunk");
+                        drop(Box::from_raw(chunk));
+                        self.used = if self.chunks.is_empty() {
+                            0
+                        } else {
+                            LINK_CHUNK
+                        };
+                    } else {
+                        *links = BlockLinks::vacant();
+                        self.used = index;
+                    }
+                }
+            }
+            ExitReason::JitCacheExhausted
+        })
     }
 }
 
@@ -1861,43 +1892,35 @@ impl DbtEngine {
         let publish_started = self.profiling.then(Instant::now);
         let emitted = if self.native_branch_publication && !links.is_null() {
             // SAFETY: this freshly allocated record has no published target.
-            let records = unsafe { &mut *links };
-            let block = match records.branch_words {
-                [Some(first), Some(second)] => {
-                    let (block, [a, b]) = self
-                        .jit
-                        .emit_linkable_block(asm.instructions(), [first, second])
-                        .map_err(|_| ExitReason::JitCacheExhausted)?;
-                    records.slots[0].branch_site = Some(a);
-                    records.slots[1].branch_site = Some(b);
-                    block
-                }
-                [Some(word), None] => {
-                    let (block, [site]) = self
-                        .jit
-                        .emit_linkable_block(asm.instructions(), [word])
-                        .map_err(|_| ExitReason::JitCacheExhausted)?;
-                    records.slots[0].branch_site = Some(site);
-                    block
-                }
-                [None, None] => {
-                    let (block, []) = self
-                        .jit
-                        .emit_linkable_block::<0>(asm.instructions(), [])
-                        .map_err(|_| ExitReason::JitCacheExhausted)?;
-                    block
-                }
-                [None, Some(_)] => return Err(ExitReason::JitCacheExhausted),
+            let branch_words = unsafe { (*links).branch_words };
+            let publication = match branch_words {
+                [Some(first), Some(second)] => self
+                    .jit
+                    .emit_linkable_block(asm.instructions(), [first, second])
+                    .map(|(block, [a, b])| (block, [Some(a), Some(b)])),
+                [Some(word), None] => self
+                    .jit
+                    .emit_linkable_block(asm.instructions(), [word])
+                    .map(|(block, [site])| (block, [Some(site), None])),
+                [None, None] => self
+                    .jit
+                    .emit_linkable_block::<0>(asm.instructions(), [])
+                    .map(|(block, [])| (block, [None, None])),
+                [None, Some(_)] => Err(JitError::InvalidBranchSite),
             };
+            let (block, [first, second]) = self.links.finish_publication(links, publication)?;
+            // SAFETY: Successful publication kept the link record in the arena.
+            let records = unsafe { &mut *links };
+            records.slots[0].branch_site = first;
+            records.slots[1].branch_site = second;
             records.target.native_block = Some(block);
             records.target.body_word = body;
             self.jit
                 .entry_ptr(block)
                 .map_err(|_| ExitReason::JitCacheExhausted)?
         } else {
-            self.jit
-                .emit_block(asm.instructions())
-                .map_err(|_| ExitReason::JitCacheExhausted)?
+            let publication = self.jit.emit_block(asm.instructions());
+            self.links.finish_publication(links, publication)?
         };
         if let Some(started) = publish_started {
             self.profile.jit_publish_ns += started.elapsed().as_nanos();
@@ -2883,6 +2906,26 @@ impl Emitter<'_> {
     fn alu(&mut self, insn: &Insn, completed: usize, live: u8) {
         let flags = live & insn.op.flags_written() != 0;
         let wide = insn.size == 8;
+        // The decoder sign-extends x86 immediates. A value in the unsigned
+        // 12-bit range can use ARM64 immediate arithmetic without setting NZCV
+        // when the guest flags are dead.
+        if wide && !flags && insn.imm <= 0x0fff && matches!(insn.op, Op::Add | Op::Sub) {
+            let destination = match (insn.encoding, insn.rm) {
+                (Encoding::AccImm, _) => Some(insn.reg),
+                (Encoding::RmImm, Some(RmOperand::Reg(reg))) => Some(reg),
+                _ => None,
+            };
+            if let Some(reg) = destination {
+                self.load_reg(X9, reg);
+                if insn.op == Op::Add {
+                    self.asm.add_imm_64(X11, X9, insn.imm as u16);
+                } else {
+                    self.asm.sub_imm_64(X11, X9, insn.imm as u16);
+                }
+                self.store_reg(reg, insn.size, X11);
+                return;
+            }
+        }
         let writes = !matches!(insn.op, Op::Cmp | Op::Test);
         match insn.encoding {
             Encoding::RegRm => {
@@ -5677,6 +5720,65 @@ mod tests {
         assert_eq!(second.exit_reason, ExitReason::Halt);
         assert_eq!(second.final_state, first.final_state);
         assert_eq!(second.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn failed_publications_release_only_unpublished_link_records() {
+        // Each block ends at a conditional jump with two distinct static
+        // successors. Outgoing links exercise the native branch emitter.
+        const BLOCK: [u8; 9] = [0xB8, 7, 0, 0, 0, 0x74, 1, 0x90, 0xF4];
+        let code = BLOCK.repeat(LINK_CHUNK + 1);
+        for native in [false, true] {
+            let (mut engine, mut cpu, mut memory) = fixture(&code);
+            engine.native_branch_publication = native;
+            let hard_limit = engine.jit.capacity();
+            for published in [0, 1, LINK_CHUNK] {
+                engine.jit.set_publication_limit(hard_limit);
+                for index in 0..published {
+                    let address = ENTRY + (index * BLOCK.len()) as u64;
+                    assert!(
+                        engine
+                            .select_block(address, &memory, MAX_BLOCK_INSTRUCTIONS)
+                            .is_ok()
+                    );
+                }
+                let chunks = engine.links.chunks.len();
+                let used = engine.links.used;
+                let jit_used = engine.jit.used();
+                let existing = engine.block_cache.get(&ENTRY).map(|block| block.links);
+                let failed_address = ENTRY + (published * BLOCK.len()) as u64;
+                engine.jit.set_publication_limit(jit_used);
+                for _ in 0..=LINK_CHUNK {
+                    assert!(matches!(
+                        engine.select_block(failed_address, &memory, MAX_BLOCK_INSTRUCTIONS),
+                        Err(ExitReason::JitCacheExhausted)
+                    ));
+                    assert_eq!(
+                        (engine.links.chunks.len(), engine.links.used),
+                        (chunks, used)
+                    );
+                    assert_eq!(engine.jit.used(), jit_used);
+                    assert!(!engine.block_cache.contains_key(&failed_address));
+                    assert_eq!(
+                        engine.block_cache.get(&ENTRY).map(|block| block.links),
+                        existing
+                    );
+                }
+            }
+
+            engine.jit.set_publication_limit(hard_limit);
+            cpu.rip = ENTRY + (LINK_CHUNK * BLOCK.len()) as u64;
+            let budget = MAX_BLOCK_INSTRUCTIONS * 2;
+            let result = engine.run(&mut cpu, &mut memory, budget);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(result.final_state.get(Register::Rax), 7);
+            let mut first = CpuState::new(ENTRY, 0);
+            let cache_hits = engine.metrics.cache_hits;
+            let result = engine.run(&mut first, &mut memory, budget);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(result.final_state.get(Register::Rax), 7);
+            assert!(engine.metrics.cache_hits > cache_hits);
+        }
     }
 
     #[test]

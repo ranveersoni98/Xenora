@@ -145,6 +145,27 @@ Checked memory improved in all five pairs for these rows. Cold p50 moved by +0.2
 
 An Instruments Allocations recording stalled after launch and produced no usable allocation counts. The source change removes growth of the temporary source vector. The change in allocation calls and bytes was not measured.
 
+## ARM64 immediate arithmetic and JIT publication
+
+For register-only 64-bit x86 ADD and SUB with a decoded immediate from 0 to 4,095 and dead guest flags, the translator emits one ARM64 arithmetic word where it previously loaded the immediate into a temporary register and used register arithmetic. The guest register load and store are unchanged. The portable cache identity is versioned for the new native output. The regression checks exact ARM64 words and compares both DBT modes with the interpreter at every guest-instruction budget. It includes a flag-observable boundary, negative and out-of-range immediates, and 32-bit operands. [Arm immediate arithmetic](https://developer.arm.com/community/arm-community-blogs/b/tools-software-ides-posts/posts/getting-started-with-vixl)
+
+Seven alternating fresh-process pairs compared the candidate with `332c63cdf8c9cdaeb81dae3cec91aea88f183b67`, using identical ARM64 fat LTO build settings, 201 timed samples and ten warmups per group. One-minute load fell from 52.96 to 47.04. Each table cell gives the median of the seven measured percentiles in microseconds.
+
+| Workload and phase | Baseline p50 / p95 / p99 | Candidate p50 / p95 / p99 | Median paired p50 change |
+| --- | ---: | ---: | ---: |
+| Add chain, cold | 1,057.67 / 1,238.92 / 2,719.46 | 970.46 / 1,067.21 / 2,330.17 | −8.44% |
+| Add chain, warm | 50.21 / 66.25 / 131.88 | 47.04 / 61.21 / 81.58 | −6.39% |
+| Branch loop, cold | 20.83 / 31.96 / 40.96 | 21.08 / 30.38 / 39.00 | +0.97% |
+| Branch loop, warm | 13.71 / 14.38 / 14.83 | 13.75 / 14.33 / 14.71 | +0.30% |
+| Checked memory, cold | 1,055.21 / 2,164.29 / 4,348.00 | 1,040.79 / 2,471.17 / 4,962.38 | −1.39% |
+| Checked memory, warm | 108.08 / 164.25 / 1,122.04 | 108.67 / 163.96 / 769.58 | −0.04% |
+| CPU frame loop, cold | 494.67 / 1,046.33 / 2,918.88 | 494.96 / 912.04 / 2,326.33 | +0.16% |
+| CPU frame loop, warm | 477.04 / 1,158.29 / 2,595.83 | 479.25 / 1,090.58 / 2,586.00 | +0.31% |
+
+All candidate and baseline runs passed the original fixture checks. The add chain retained the same 10,002 retired guest instructions, 626 compiled blocks and zero interpreter fallbacks. Emitted code fell from 305,168 to 267,672 bytes, a saving of 37,496 bytes or 12.29%. The branch and checked-memory controls emitted the same code sizes. The CPU frame loop emitted 12 fewer bytes. In five more pairs at a one-minute load of 44.15 to 41.82, add-chain cold and warm paired medians fell 8.47% and 5.77%. The repeat's cold p99 was 2,921.29 to 4,011.25 µs and warm p99 was 83.04 to 215.96 µs. The branch control's repeat warm paired median was 0.30% lower. Median gains apply to the add-chain fixture, with variable latency tails and no general frame-throughput claim.
+
+JIT emission also returns an unused link record to the arena when publication fails before executable code is written. A targeted regression forced 65 failures at each of three arena occupancies, in ordinary and native-branch modes. It checked the metadata and code cursors after each refusal, then resumed guest execution and reused the first cached translation. The broader filtered native loader run passed 143 tests with two manual tests skipped.
+
 ## ARM64 AES round execution
 
 A three-second native stack sample of the original crypto loop recorded 2,152 main-thread samples. The scalar AES substitution, mix and AES helper accounted for 906 top-of-stack samples. The runtime now uses ARM64 AES instructions for the four guest AES round variants when the feature is present. It applies the guest round key after the optional column mix, following the x86 order. The shared interpreter and DBT helper takes the same guest operands. The portable round handles targets without the feature. [Intel AES instruction definitions](https://www.intel.com/content/www/us/en/developer/articles/technical/advanced-encryption-standard-instructions-aes-ni.html) · [Arm AES intrinsics](https://arm-software.github.io/acle/neon_intrinsics/advsimd.html#aes) · [Rust feature detection](https://doc.rust-lang.org/std/arch/macro.is_aarch64_feature_detected.html)
@@ -208,6 +229,14 @@ The 4×3 guest issues one offscreen draw and requests guest readback. The render
 The worker writes the published RGBA slice directly from the validated frame, saving one worker allocation and 48 copied bytes at 4×3 or 16,384 bytes at 64×64. The wire bounds allow up to 262,144 payload bytes per accepted frame. The lab records separate logical readback and worker-pipe bytes. The timing window ends at the frame callback before the worker writes the pipe. [Metal render path](../../crates/metal/src/render.rs) · [Guest renderer](../../crates/loader/src/graphics.rs) · [Worker encoder](../../crates/cli/src/bin/xenora-pe-session/wire.rs)
 
 The ARM64 release worker verified 240 exact frames across auto and the modeled 8 GiB configuration with a 1 MiB JIT ceiling, including 180 timed frames. The validation workers each measured a 144-byte peak of live CPU graphics resource payload and zero after release. That peak is the 96-byte resource shadow and 48-byte render-target shadow. Each profile reported 4,320 logical native texture readback bytes and 4,320 pipe payload bytes for its 90 timed frames, plus 810 header bytes. The exact-pixel 64×64 transport, output disconnect, full-pipe deadline, and native Metal guest-worker tests also passed. The transport change has quantified byte savings. Frame timings end before worker pipe serialization.
+
+### Host-facing binary frame encoding
+
+The supervisor sends a fixed frame header and the received RGBA buffer directly to the host. This removes a second staging vector and full-pixel copy downstream of the worker pipe. Wire fields, bounds, acknowledgements and pipe deadlines are unchanged. The worker-pipe copy saving above applies at a separate transport boundary. [Host encoder](../../crates/cli/src/bin/xenora-pe-session/present.rs)
+
+An isolated ARM64 release witness compiled both encoders from the `332c63cdf` baseline and the candidate. It compared each encoder with independently assembled wire bytes at each resolution. A `System` allocator wrapper counted allocation requests while each encoder wrote 1,024 frames into a preallocated sink, with seven alternating pairs. The counts were identical in every batch. Each baseline frame requested one staging allocation of 16,440 bytes at 64×64 or 262,200 bytes at 256×256. The candidate made zero encoder allocations, removing 16,384 or 262,144 copied pixel bytes, respectively. The witness measures the encoder and excludes Metal, supervisor input, pipe copies and presentation latency.
+
+Six encoder tests and four end-to-end live presentation tests passed. The latter include the 64×64 exact-pixel native Metal guest with API and shader validation enabled.
 
 ## Storage, audio and expanded Metal startup baselines
 
@@ -340,6 +369,8 @@ P-core intervals accounted for 7,781.045 ms and E-core intervals for 36.553 ms o
 | Delivery | One signed draft with ARM64 release evidence and local merge simulations | Maintainer review, correctness dependency integration and post-integration measurements |
 
 ## Reproduction
+
+For the immediate arithmetic comparison, use baseline `332c63cdf` and `--workload add-chain --workload branch-loop --workload checked-memory --workload frame-loop --rounds 7 --samples 201 --warmup 10 --profile`. Repeat the add chain and branch loop with `--rounds 5`.
 
 Build `dbt_bench` in each checkout, applying the same Rust build settings. Cargo’s `Executable` line identifies the binary to pass to the runner. Keep each binary separate so a later build cannot replace the earlier one.
 

@@ -25,7 +25,7 @@ Each successful poll owns an immutable `IGameInputReading` until its final
 `Release`, including across disconnect or release of the factory interface.
 It exposes COM identity, input kind, publication time in microseconds on the
 same clock as `GetCurrentTimestamp`, and the public v0 gamepad state.
-Polling an unchanged snapshot can return a distinct reading object. Buttons are
+Looking up the same snapshot more than once can return distinct reading objects. Buttons are
 remapped to the v0 enum, triggers are normalized to [0, 1], and each signed
 axis maps both endpoints to [-1, 1]. The Guide bit has no v0 gamepad-state
 counterpart. Each reading retains its device. `GetDevice` gives the caller a
@@ -37,13 +37,27 @@ valid and report zero status. A later connection of the same slot gets a new
 identity. A physical replacement without a published disconnect is outside
 this identity model.
 
-Up to 128 readings and 128 devices can be live at once. Device information,
-history, sequence numbers, readings for other input kinds, and host-generated
-callbacks remain unsupported in the guest service. The host model below
-remains separate from this polling path.
+`GetNextReading` and `GetPreviousReading` walk the published snapshots in
+arrival order, including state changes between guest polls. The history covers
+up to 500,000 microseconds and 128 publications per XInput slot. The same kind
+and optional device filters apply to both directions. An explicit device
+filter applies to one connection, so a reconnect cannot return its former
+connection's history. Without a device filter, recent snapshots can still
+identify a disconnected device. A valid reference outside the retained history yields
+`GAMEINPUT_E_REFERENCE_READING_TOO_OLD`. Poll `GetCurrentReading` to resample.
+A retained reference with no matching adjacent snapshot returns
+`GAMEINPUT_E_READING_NOT_FOUND`. Current polling still returns the latest
+connected state when its publication is older than the history window.
+
+Up to 128 reading objects and 128 device objects can be live at once. The
+history stores snapshots independently of those references. Device information,
+timestamp-based lookup, sequence numbers, readings for other input kinds,
+and host-generated callbacks remain unsupported in the guest service.
 
 Public ABI references include Microsoft's [v0 header](https://github.com/microsoftconnect/GameInput/blob/4a3150cbe27d5fa7bad98dbacd79a40152e4b05e/include/v0/GameInput.h),
 [GetCurrentReading](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinput/methods/igameinput_getcurrentreading),
+[GetNextReading](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinput/methods/igameinput_getnextreading?view=gdk-2510),
+[GetPreviousReading](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinput/methods/igameinput_getpreviousreading?view=gdk-2604),
 [GetTimestamp](https://learn.microsoft.com/en-us/xbox/gdk/docs/reference/input/gameinput/interfaces/igameinputreading/methods/igameinputreading_gettimestamp),
 [GetDevice](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinputreading/methods/igameinputreading_getdevice),
 and [GameInputGamepadState](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/structs/gameinputgamepadstate).

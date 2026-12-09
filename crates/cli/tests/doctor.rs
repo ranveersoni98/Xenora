@@ -112,6 +112,90 @@ fn doctor_checks_inputs_without_disclosing_paths_or_creating_files() {
 }
 
 #[test]
+fn doctor_json_mode_is_versioned_and_never_echoes_private_paths() {
+    let temp =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("doctor-json-{}", std::process::id()));
+    fs::create_dir_all(&temp).unwrap();
+    let fixture = temp.join("private-fixture.exe");
+    let authored =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pe/delay-imports.exe");
+    fs::copy(authored, &fixture).unwrap();
+
+    let summary = report(
+        doctor()
+            .arg("--json")
+            .arg("--pe")
+            .arg(&fixture)
+            .output()
+            .expect("launch Xenora"),
+        0,
+    );
+    assert!(summary.contains("\"schema_version\": 1"), "{summary}");
+    assert!(summary.contains("\"status\": \"PASS\""), "{summary}");
+    assert!(summary.contains("\"name\": \"PE headers\""), "{summary}");
+    assert!(
+        !summary.contains("private-"),
+        "JSON must not echo input paths: {summary}"
+    );
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn doctor_markdown_mode_groups_sections_once() {
+    let summary = report(
+        doctor().arg("--markdown").output().expect("launch Xenora"),
+        0,
+    );
+    assert!(summary.contains("# Xenora Doctor report"), "{summary}");
+    assert_eq!(summary.matches("## metal").count(), 1, "{summary}");
+    assert!(summary.contains("| PASS |"), "{summary}");
+}
+
+#[test]
+fn doctor_self_test_verifies_supporting_libraries() {
+    let summary = report(
+        doctor().arg("--self-test").output().expect("launch Xenora"),
+        0,
+    );
+    for name in ["Save round-trip", "Import CSV parse", "Decoder smoke"] {
+        assert!(summary.contains(&format!("[PASS] {name}:")), "{summary}");
+    }
+}
+
+#[test]
+fn doctor_output_writes_the_report_to_the_requested_file_only() {
+    let temp =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("doctor-out-{}", std::process::id()));
+    fs::create_dir_all(&temp).unwrap();
+    let target = temp.join("report.txt");
+    let summary = report(
+        doctor()
+            .arg("--output")
+            .arg(&target)
+            .output()
+            .expect("launch Xenora"),
+        0,
+    );
+    assert!(
+        !summary.contains("Build architecture:"),
+        "stdout stays a confirmation: {summary}"
+    );
+    let written = fs::read_to_string(&target).expect("report file written");
+    assert!(written.contains("Build architecture:"), "{written}");
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn doctor_rejects_conflicting_output_modes() {
+    let output = doctor()
+        .args(["--json", "--markdown"])
+        .output()
+        .expect("launch Xenora");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+#[test]
 fn doctor_rejects_bad_syntax_without_echoing_arguments() {
     for args in [
         &["--private-argument"][..],

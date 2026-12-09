@@ -5197,12 +5197,17 @@ impl GraphicsContext {
                 ));
             }
             // PHOENIX_V70_PLACED_SRV_MIPS: mipmapped placements (rerun #27:
-            // fmt26 five-mip chain) take whole-resource views; the range
-            // must start at mip 0 and fit inside the placed level count.
-            // Descriptor::Srv records the starting level; sampling levels
-            // beyond 0 on placed resources remains unsupported downstream.
-            if desc.most_detailed_mip != 0 || desc.mip_levels == 0
-                || (desc.mip_levels != u32::MAX && desc.mip_levels > entry.desc.mip_levels) {
+            // fmt26 five-mip chain) take whole-resource and per-mip views
+            // (rerun #28 creates SRVs starting at mip 1); the range must
+            // fit inside the placed level count. Descriptor::Srv records
+            // the starting level; sampling levels beyond 0 on placed
+            // resources remains unsupported downstream.
+            let mip_end_ok = desc.mip_levels == u32::MAX
+                || desc.most_detailed_mip.checked_add(desc.mip_levels)
+                    .is_some_and(|end| end <= entry.desc.mip_levels);
+            if desc.mip_levels == 0
+                || desc.most_detailed_mip >= entry.desc.mip_levels
+                || !mip_end_ok {
                 return Err(GraphicsError::Unsupported(
                     "SRV mip range outside the resource",
                 ));

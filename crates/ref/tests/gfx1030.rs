@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use xenora_ref::{DecodedInstruction, Op, ReferenceError, Source, VectorAlu, decode, execute};
+use xenora_ref::{CompareSource, DecodedInstruction, Op, ReferenceError, Source, VectorAlu, decode, execute};
 
 const ADD: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 const WAIT_READ: [u8; 4] = [0x70, 0x3f, 0x8c, 0xbf];
@@ -45,6 +45,24 @@ fn decodes_high_vop2_operands_and_integer_immediates() {
                 op: Op::CompareEqual(Source::Register(8), Source::Immediate(0x1234_5678)),
             },
         ])
+    );
+}
+
+#[test]
+fn decodes_v_readfirstlane_b32() {
+    // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2. Selector 257 is VGPR1.
+    let code = bytes(&[0x7e00_0501, 0xbf81_0000]);
+    assert_eq!(
+        decode(&code),
+        Ok(vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 4,
+            op: Op::ReadFirstLane(0, CompareSource::Vector(1)),
+        }, DecodedInstruction {
+            offset: 4,
+            byte_len: 4,
+            op: Op::End,
+        }])
     );
 }
 

@@ -217,7 +217,13 @@ pub(super) fn read_iid(memory: &GuestMemory, at: u64) -> Result<Option<[u8; 16]>
     Ok(Some(iid))
 }
 // CXXIII: allow bounded command-list pools beyond the original 512 objects.
-const PHOENIX_CXXIII_MAX_COM_OBJECTS: usize = 2048;
+// PHOENIX_V70_CAPACITY: a guest shader warmup legitimately creates several
+// thousand pipeline objects; 2048 was reached with live guest references
+// held, turning later CreatePipelineStateX calls into E_OUTOFMEMORY. This
+// is a host-side resource bound, not a guest contract: raise it well past
+// the observed warmup count. Guest Release frees entries through the
+// existing destroy paths, so live count tracks guest-held references.
+const PHOENIX_CXXIII_MAX_COM_OBJECTS: usize = 262144;
 
 pub(super) fn allocate(
     memory: &mut GuestMemory,
@@ -1573,19 +1579,35 @@ pub(super) fn read16(data: &[u8], offset: usize) -> u16 {
 // Preserve the observed descriptor; native Xbox cache flags and GPU writes
 // into borrowed guest pages are not implemented by this admission path.
 const CXXVIII_MAX_PLACED: usize = 192 * 1024 * 1024;
-const CXXVIII_MAX_PLACED_TOTAL: usize = 256 * 1024 * 1024;
+// PHOENIX_V71_PLACED_BUDGET: guest warmup legitimately places >256 MiB
+// before any draw (rerun #41 diagnostic: 304 MiB at failure); the cap is a
+// runaway guard, and shadow allocation failure still fails cleanly.
+const CXXVIII_MAX_PLACED_TOTAL: usize = 4 * 1024 * 1024 * 1024;
 
 // V36.8: native resource metadata, not an assertion about console swizzle.
 fn phoenix_v368_placed_shape(raw:&[u8;64],cv:&[u8;20],layout:u64)->Option<(u64,bool)> {
     let fmt=read32(raw,32);let flags=read32(raw,48);
     let depth=matches!(fmt,19|20);
-    if read32(raw,0)!=3||read64(raw,8)!=0||read16(raw,28)!=1||read16(raw,30)!=1||read32(raw,36)!=1||read32(raw,40)!=0||read32(raw,44)!=0||layout!=6||raw[56..].iter().any(|&b|b!=0){return None;}
+    // PHOENIX_V70_PLACED_GENERAL: initial-state/layout values observed from
+    // the guest are 3 and 6; extension word 56 must be zero (word 60 may
+    // carry the same opaque extension byte as allocation-info descs).
+    if read32(raw,0)!=3||read64(raw,8)!=0||read16(raw,28)!=1||read16(raw,30)!=1||read32(raw,36)!=1||read32(raw,40)!=0||read32(raw,44)!=0||!matches!(layout,3|6)||raw[56..60].iter().any(|&b|b!=0){return None;}
     if !(1..=4096).contains(&read64(raw,16))||!(1..=4096).contains(&read32(raw,24)){return None;}
     if depth {
-        if flags!=2||read32(cv,0)!=20{return None;}
+        // PHOENIX_V70_DEPTH_FLAGS: guest depth descs carry opaque Xbox
+        // bits 23+26 (observed 0x04800002, rerun #33); interpret only the
+        // D3D12 depth-stencil bit like the color branch's extension mask.
+        if flags&!0x04F00007!=0||flags&2==0||read32(cv,0)!=20{return None;}
         let z=f32::from_bits(read32(cv,4));if !z.is_finite()||!(0.0..=1.0).contains(&z){return None;}
     }else{
-        if !matches!(fmt,65|87)||flags!=0x00300001||read32(cv,0)!=fmt{return None;}
+        // Color formats sized by the standard model below: optimized-clear
+        // word must name the resource format, clear components finite, and
+        // flags limited to RT/UAV plus the observed Xbox extension bits.
+        // PHOENIX_V70_PLACED_FLAGS: Xbox extension flag bits 20-23 are
+        // opaque (observed 0x300000 on fmt10/42 descs, 0xC00000 on the
+        // fmt10 1280x720 and fmt62 descs in reruns #29); only the D3D12
+        // bits 0-2 are interpreted here.
+        if flags&!0xF00007!=0||flags&1==0||read32(cv,0)!=fmt{return None;}
         if (1..=4).any(|i|!f32::from_bits(read32(cv,4*i)).is_finite()){return None;}
     }
     let base:&[u8;56]=raw[..56].try_into().ok()?;
@@ -1600,7 +1622,17 @@ fn phoenix_v36_8_placed_shape(){
     for (o,v) in [(0,3u32),(16,3840),(24,2160),(28,0x10001),(32,65),(36,1),(48,0x00300001)]{r[o..o+4].copy_from_slice(&v.to_le_bytes());}
     cv[..4].copy_from_slice(&65u32.to_le_bytes());
     assert_eq!(phoenix_v368_placed_shape(&r,&cv,6),Some((8323072,false)));
-    assert!(phoenix_v368_placed_shape(&r,&cv,3).is_none());
+    // PHOENIX_V70_PLACED_GENERAL: layout 3 is the other observed initial
+    // state; unobserved layouts still reject.
+    assert_eq!(phoenix_v368_placed_shape(&r,&cv,3),Some((8323072,false)));
+    assert!(phoenix_v368_placed_shape(&r,&cv,0).is_none());
+    assert!(phoenix_v368_placed_shape(&r,&cv,4).is_none());
+    // Guest color desc class: fmt10, flags 0x300005, extension byte at 63.
+    let mut g=r;
+    for (o,v) in [(32,10u32),(48,0x300005)]{g[o..o+4].copy_from_slice(&v.to_le_bytes());}
+    g[63]=1;
+    let mut gcv=cv;gcv[..4].copy_from_slice(&10u32.to_le_bytes());
+    assert_eq!(phoenix_v368_placed_shape(&g,&gcv,3),Some((66387968,false)));
     cv[..4].copy_from_slice(&28u32.to_le_bytes());assert!(phoenix_v368_placed_shape(&r,&cv,6).is_none());
     cv[..4].copy_from_slice(&20u32.to_le_bytes());r[32..36].copy_from_slice(&19u32.to_le_bytes());r[48..52].copy_from_slice(&2u32.to_le_bytes());
     assert!(phoenix_v368_placed_shape(&r,&cv,6).is_some_and(|(_,z)|z));
@@ -1686,7 +1718,7 @@ fn cxxviii_create_placed_resource_x(
                     let mut cv=[0u8;20];m.read_bytes(clear,&mut cv).map_err(ExitReason::MemoryFault)?;
                     let Some(dev)=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device&&d.references<u32::MAX)else{return Ok(INVALID);};
                     let dev=dev.handle;let vt=o.2.clone();if vt.len()<12{return Err(FAULT);}
-                    let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:usize::try_from(width).map_err(|_|FAULT)?,height:read32(&raw,24)as usize,samples:4,depth:fmt==19,clear:cv};
+                    let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:usize::try_from(width).map_err(|_|FAULT)?,height:read32(&raw,24)as usize,samples:4,mip_levels:1,depth:fmt==19,clear:cv};
                     let mut g=state.graphics.lock().unwrap();
                     let h=match g.create_phoenix_v16_msaa(dev,desc){Ok(h)=>h,Err(e)=>{eprintln!("[PHOENIX-V16-MSAA] native placement refused: {e:?}");return Ok(UNSUPPORTED);}};
                     raw[4..8].fill(0);raw[52..56].fill(0);
@@ -1705,9 +1737,51 @@ fn cxxviii_create_placed_resource_x(
         return Ok(UNSUPPORTED);
     }
 
+    // PHOENIX_V70_PLACED_256BD: the guest's SW_256B_D (layout 0x102) UAV
+    // texture is placed with NO optimized clear value (clear == 0), so the
+    // V36.8 branch below cannot admit it; rerun #21 asserts in the guest
+    // after this rejection. Admit the bounded observed shape class through
+    // phoenix_v11_shape sizing: 2D, single sample, one mip (enforced by the
+    // SW_256B_D shape), layout word 0x102, UAV-class flags (observed
+    // 0x300004), initial layout 3 (or 6, the other guest-observed value),
+    // word 56 zero. The format rides in clear[0..4] because the placement
+    // factory selects single-sample formats from that word when no
+    // optimized clear is present; no clear is performed. Guest-backing
+    // bytes are console-tiled; detile-on-upload for sampled reads remains
+    // a separate classified gap.
+    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&clear==0&&read32(&raw,0)==3&&read32(&raw,36)==1&&read32(&raw,44)==0x102&&matches!(a.r9,3|6)&&(1..=4096).contains(&width)&&(1..=4096).contains(&u64::from(read32(&raw,24)))&&flags&!0x300007==0&&flags&4!=0&&raw[56..60].iter().all(|&b|b==0) {
+        let base56:&[u8;56]=raw[..56].try_into().unwrap();
+        if let Some((size,align))=phoenix_v11_shape(base56).filter(|(size,align)|*align==65536&&*size>0&&*size<=128*1024*1024) {
+            if a.rdx%65536!=0||overlaps(a.rdx,size)||(!m.cxxviii_is_physical_span(a.rdx,size)&&m.clxxvii_sparse_backing(a.rdx,size).is_none()){return Ok(INVALID);}
+            let Some(dev)=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device&&d.references<u32::MAX)else{return Ok(INVALID);};
+            let dev=dev.handle;let vt=o.2.clone();if vt.len()<12{return Err(FAULT);}
+            let format=read32(&raw,32);let height=read32(&raw,24);
+            // PHOENIX_V70_PLACED_256BD_MIPS: rerun #25 placed an fmt26
+            // five-mip chain; resolve the level count as the allocation
+            // model does (0 = full chain) and create a mipmapped texture.
+            let mips_field=u32::from(read16(&raw,30));
+            let natural=64-width.max(u64::from(height)).leading_zeros();
+            let levels=if mips_field==0{natural}else{mips_field};
+            let mut cv=[0u8;20];cv[..4].copy_from_slice(&format.to_le_bytes());
+            let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,mip_levels:levels,depth:false,clear:cv};
+            let mut g=state.graphics.lock().unwrap();
+            let h=match g.create_phoenix_v16_msaa(dev,desc){Ok(h)=>h,Err(e)=>{eprintln!("[PHOENIX-V70-PLACED-256BD-REJECT] native={e:?}");return Ok(UNSUPPORTED);}};
+            raw[4..8].fill(0);raw[52..56].fill(0);
+            match allocate(m,&mut o,Kind::Resource,h,Some(a.rcx),&vt){
+                Ok(Some(ptr))=>{
+                    let obj=o.0.get_mut(&ptr).ok_or(FAULT)?;obj.cxxviii_placed_desc=Some(raw);
+                    obj.resource=Some(ResourceInfo{bytes:size as usize,upload:None,dimension:ResourceDimension::Texture2D,width,height,mip_levels:u16::try_from(levels).unwrap_or(u16::MAX),format,initial_state:0xc0,flags,device_ptr:a.rcx,maps:0});
+                    if let Err(e)=m.write_u64(out,ptr){g.destroy_resource(h).map_err(|_|FAULT)?;o.0.remove(&ptr);o.0.get_mut(&a.rcx).ok_or(FAULT)?.references-=1;m.release_heap_allocation(PROCESS_HEAP,ptr);return Err(ExitReason::MemoryFault(e));}
+                    eprintln!("[PHOENIX-V70-PLACED-256BD] object={ptr:#x} dxgi={format} bytes={size} samples=1 mips={levels} layout=0x102 native=true; no optimized clear");return Ok(0);
+                }
+                other=>{g.destroy_resource(h).map_err(|_|FAULT)?;return match other{Err(e)=>Err(e),_=>Ok(OUT_OF_MEMORY)};}
+            }
+        }
+    }
+
     // V36.8: retain a real native one-sample texture, with independent host
     // layout. The optimized clear is validated metadata, not a GPU clear.
-    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&read32(&raw,0)==3&&read32(&raw,36)==1&&matches!(read32(&raw,32),19|20|65|87)&&clear!=0 {
+    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&read32(&raw,0)==3&&read32(&raw,36)==1&&clear!=0 {
         let mut cv=[0u8;20];m.read_bytes(clear,&mut cv).map_err(ExitReason::MemoryFault)?;
         let Some((size,depth))=phoenix_v368_placed_shape(&raw,&cv,a.r9)else{
             eprintln!("[PHOENIX-V36.8-PLACED-REJECT] desc={raw:02x?} clear={cv:02x?} layout={:#x}",a.r9);return Ok(UNSUPPORTED);};
@@ -1715,7 +1789,7 @@ fn cxxviii_create_placed_resource_x(
         let Some(dev)=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device&&d.references<u32::MAX)else{return Ok(INVALID);};
         let dev=dev.handle;let vt=o.2.clone();if vt.len()<12{return Err(FAULT);}
         let format=read32(&raw,32);let height=read32(&raw,24);
-        let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,depth,clear:cv};
+        let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,mip_levels:1,depth,clear:cv};
         let mut g=state.graphics.lock().unwrap();
         let h=match g.create_phoenix_v16_msaa(dev,desc){Ok(h)=>h,Err(e)=>{eprintln!("[PHOENIX-V36.8-PLACED-REJECT] native={e:?}");return Ok(UNSUPPORTED);}};
         raw[4..8].fill(0);raw[52..56].fill(0);
@@ -1740,7 +1814,10 @@ fn cxxviii_create_placed_resource_x(
         Some("dimension")
     } else if read64(&raw, 8) != 0 {
         Some("alignment")
-    } else if width == 0 || width % 65536 != 0 {
+    } else if width == 0 {
+        // PHOENIX_V70_PLACED_BUFFER_SIZE: placed buffer sizes need not be
+        // 64 KiB multiples (guest: 460800-byte UAV buffer, rerun #35); the
+        // heap offset alignment above is what placement requires.
         Some("width")
     } else if read32(&raw, 24) != 1 {
         Some("height")
@@ -1754,7 +1831,9 @@ fn cxxviii_create_placed_resource_x(
         Some("sample")
     } else if read32(&raw, 44) != 1 {
         Some("layout")
-    } else if flags != 0x20004 {
+    } else if flags&!0x20007!=0 || flags&4==0 {
+        // PHOENIX_V70_PLACED_BUFFER_FLAGS: plain UAV (0x4) observed beside
+        // the previously admitted 0x20004 shape.
         Some("flags")
     } else if raw[56..].iter().any(|&b| b != 0) {
         Some("extension-tail")
@@ -1773,7 +1852,10 @@ fn cxxviii_create_placed_resource_x(
         return Ok(OUT_OF_MEMORY);
     }
     let bytes = width as usize;
-    if !m.cxxviii_is_physical_span(a.rdx, width) {
+    // PHOENIX_V70_PLACED_BUFFER_SPARSE: wave49 demand-backed heaps are
+    // sparse-backed rather than physical spans (rerun #37 diagnostic);
+    // accept the same backing classes as the texture placement branches.
+    if !m.cxxviii_is_physical_span(a.rdx, width) && m.clxxvii_sparse_backing(a.rdx, width).is_none() {
         return Ok(INVALID);
     }
     let Some(device) = o.0.get(&a.rcx) else {
@@ -1792,6 +1874,7 @@ fn cxxviii_create_placed_resource_x(
             .filter_map(|x| x.resource.as_ref().map(|r| r.bytes))
             .sum();
     if total.saturating_add(bytes) > CXXVIII_MAX_PLACED_TOTAL {
+        eprintln!("[phoenix-cxxix] placed rejected reason=total-budget total={total} bytes={bytes} base={:#x}", a.rdx);
         return Ok(OUT_OF_MEMORY);
     }
     // A distinct view overlapping an existing borrowed buffer would require
@@ -1822,6 +1905,7 @@ fn cxxviii_create_placed_resource_x(
     };
     let mut g = state.graphics.lock().unwrap();
     let Ok(h) = g.create_committed_resource(dev, desc, ResourceStates::COMMON, Some(a.rdx)) else {
+        eprintln!("[phoenix-cxxix] placed rejected reason=create-committed base={:#x} width={width}", a.rdx);
         return Ok(OUT_OF_MEMORY);
     };
     match allocate(m, &mut o, Kind::Resource, h, Some(a.rcx), &vt) {
@@ -3353,6 +3437,34 @@ fn cxliii_create_raw_srv_x(
             );
         }
 
+        // PHOENIX_V70_RAWNULL_SRV: the guest creates a placeholder RawSrvX
+        // for an R9G9B9E5 (DXGI 67) 1280x720 layout-0x102 texture with view
+        // base 0 and no backing resource anywhere in the session (rerun
+        // #23). That is a null descriptor: install an unbound Texture2D SRV
+        // (reads return zero on the executing path's null handling) instead
+        // of rejecting the whole call. Bounded to the observed shape.
+        if super::xg_linear_computer::experimental_xg_enabled()
+            && read32(&resource_desc,0)==3 && read32(&resource_desc,32)==67
+            && read32(&resource_desc,36)==1 && read32(&resource_desc,40)==0
+            && read32(&resource_desc,44)==0x102
+            && read16(&resource_desc,28)==1 && read16(&resource_desc,30)==1
+            && (1..=16384).contains(&read64(&resource_desc,16))
+            && (1..=16384).contains(&u64::from(read32(&resource_desc,24)))
+            && read32(&view_desc,0)==67 && read32(&view_desc,4)==4
+            && read32(&view_desc,8)==5768 && read32(&view_desc,16)==0
+            && read32(&view_desc,20)==1 && read32(&view_desc,24)==0
+            && read32(&view_desc,28)==0 && read32(&view_desc,32)==0
+            && read32(&view_desc,36)==0 && read64(&view_desc,40)==0 {
+            let o=objects.lock().unwrap();
+            let slot=decode_view_heap_slot(&o,state,a.rcx,a.r9).ok_or("V70 null RawSrvX destination")?;
+            drop(o);
+            state.graphics.lock().unwrap().create_null_shader_resource_view(
+                crate::graphics::SrvDimension::Texture2D,67,CpuDescriptorHandle(a.r9))
+                .map_err(|_|"V70 null RawSrvX descriptor rejected")?;
+            eprintln!("[PHOENIX-V70-RAWNULL-SRV] format=67 base=0 null=true slot={slot:?} execution=unsupported");
+            return Ok(());
+        }
+
         // PHOENIX_GRAPHICS_BATCH_V6: bounded R8/RGBA8 borrowed texture admission.
         // Do not interpret Texture2D union members as buffer fields.
         if matches!(read32(&resource_desc, 0), 3 | 4) {
@@ -3472,7 +3584,12 @@ fn cxliii_create_raw_srv_x(
             }
             let first=read64(&view_desc,16);let count=read32(&view_desc,24);
             let stride=read32(&view_desc,28);let base=read64(&view_desc,40);
-            if read32(&view_desc,8)!=5768||read32(&view_desc,32)!=0||read32(&view_desc,36)!=0
+            // PHOENIX_V70_V23_EXT: rerun #31 carries extension word 0x800100
+            // (count=6/stride=32 shape); record it in the descriptor rather
+            // than rejecting or silently dropping it. Semantics beyond the
+            // recorded byte range remain unmodeled.
+            let extension=read32(&view_desc,36);
+            if read32(&view_desc,8)!=5768||read32(&view_desc,32)!=0||!matches!(extension,0|0x800100)
                 ||read32(&resource_desc,48)!=0 {return Err("V23 structured SRV flags/mapping");}
             let (address,bytes)=crate::graphics::GraphicsContext::phoenix_v23_structured_range(base,width,first,count,stride)
                 .ok_or("V23 structured SRV range")?;
@@ -3486,9 +3603,9 @@ fn cxliii_create_raw_srv_x(
                 let Some(hi)=lo.checked_add(info.bytes as u64) else{return true;};
                 base<hi&&lo<end&&!(info.device_ptr==a.rcx&&info.dimension==ResourceDimension::Buffer&&lo<=base&&end<=hi)
             }))){return Err("V23 structured buffer conflicts with live resource");}
-            state.graphics.lock().unwrap().phoenix_v23_create_structured_srv(dev,m,base,width,first,count,stride,CpuDescriptorHandle(a.r9))
+            state.graphics.lock().unwrap().phoenix_v23_create_structured_srv(dev,m,base,width,first,count,stride,extension,CpuDescriptorHandle(a.r9))
                 .map_err(|_|"V23 structured view backing or destination rejected")?;
-            eprintln!("[PHOENIX-V23-STRUCTURED-SRV] base={base:#x} address={address:#x} bytes={bytes} stride={stride} count={count} slot={slot:?} guest_execution=unsupported");
+            eprintln!("[PHOENIX-V23-STRUCTURED-SRV] base={base:#x} address={address:#x} bytes={bytes} stride={stride} count={count} extension={extension:#x} slot={slot:?} guest_execution=unsupported");
             return Ok(());
         }
 
@@ -4294,7 +4411,16 @@ fn rtv_method(
                             {
                                 return Err("invalid SRV minimum LOD clamp");
                             }
-                            if format != 28 && format != 71 {
+                            // PHOENIX_V70_SRV_FMT42: R32_UINT (42) admitted for
+                            // the guest's observed SW_256B_D placed texture;
+                            // rerun #22 stopped at CreateSrv on this whitelist.
+                            // PHOENIX_V70_SRV_FMT26: R11G11B10_FLOAT (26) likewise for
+                            // the guest's mipmapped SW_256B_D texture (rerun #26).
+                            // PHOENIX_V70_SRV_FMT62: R8_UINT (62) for the
+                            // guest's placed 640x360 texture (rerun #30).
+                            // PHOENIX_V70_SRV_FMT21: typeless depth-companion
+                            // SRV (21) over the placed fmt19 depth texture.
+                            if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 {
                                 return Err("unsupported Texture2D SRV format");
                             }
                         } else if buffer {
@@ -4313,6 +4439,32 @@ fn rtv_method(
                         } else {
                             return Err("unsupported null SRV dimension");
                         }
+                    } else if buffer {
+                        // PHOENIX_V71_STRUCTURED_SRV: structured buffer view
+                        // (UNKNOWN format, nonzero stride) over a placed
+                        // buffer resource; range validated in graphics.
+                        // fields[] follows the Xbox SRV layout (first u64,
+                        // count, stride) as in the RawSrvX trace.
+                        if format != 0 || fields[3] == 0 || fields[2] == 0 {
+                            return Err("unsupported resource-backed buffer SRV form");
+                        }
+                        let first = u64::from(fields[0]) | (u64::from(fields[1]) << 32);
+                        let res = o.0.get(&a.rdx).ok_or("unknown SRV resource")?;
+                        let info = res
+                            .resource
+                            .as_ref()
+                            .ok_or("SRV object is not a resource")?;
+                        if info.device_ptr != a.rcx {
+                            return Err("resource belongs to another device");
+                        }
+                        if info.dimension != ResourceDimension::Buffer {
+                            return Err("structured SRV resource is not a buffer");
+                        }
+                        state.graphics.lock().unwrap()
+                            .create_structured_buffer_shader_resource_view(
+                                res.handle, first, fields[2], fields[3], CpuDescriptorHandle(a.r9))
+                            .map_err(|_| "structured SRV range or destination rejected")?;
+                        return Ok(());
                     } else {
                         // Resource-backed views remain restricted to the
                         // single-slice Texture2D subset the renderer executes.
@@ -4329,7 +4481,8 @@ fn rtv_method(
                         {
                             return Err("invalid SRV minimum LOD clamp");
                         }
-                        if format != 28 && format != 71 {
+                        // PHOENIX_V70_SRV_FMT42/26: see null-SRV whitelist above.
+                        if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }
@@ -6632,6 +6785,9 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
             return Some((bytes,a));
         }
     }
+    if samples==1 && layout==0x102 && dim==3 {
+        return phoenix_v70_sw256bd_shape(raw);
+    }
     if samples==1 && matches!(layout,0x101|0x105|0x109) {
         return super::xg_linear_computer::compute_surface_allocation(raw);
     }
@@ -6639,7 +6795,7 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
     // Format classes are explicit; never guess an unknown format's byte size.
     let (bw,bh,bpb):(u64,u64,u64)=match fmt {
         1..=4=>(1,1,16),5..=8=>(1,1,12),9..=22=>(1,1,8),
-        23..=47|67|87..=93=>(1,1,4),48..=59|85|86|115=>(1,1,2),
+        23..=32|39..=47|67|87..=93=>(1,1,4),33..=38=>(1,1,8),48..=59|85|86|115=>(1,1,2),
         60..=65=>(1,1,1),70..=72|79..=81=>(4,4,8),
         73..=78|82..=84|94..=99=>(4,4,16),_=>return None,
     };
@@ -6660,6 +6816,53 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
     }
     Some((size.checked_add(a-1)? & !(a-1),a))
 }
+// PHOENIX_V70_SW256BD: layout word 0x102 is 0x100 | swizzle mode 2 in the
+// console layout-word rule (public XCL/Leonida models of the console layout
+// library agree: 0x100 | AddrLib mode; mode 2 = SW_256B_D). Sizing uses the
+// same documented 256-byte tile geometry as the in-repo AddrLib-differential
+// tiling model (xenora-texture TiledSurfaceLayout): elements per tile from
+// the byte-per-element size, split ceil/floor across x/y, edge tiles padded.
+// Bounded to the observed guest shape class: 2D, single sample,
+// uncompressed formats, mip chains sized per level for levels larger than
+// one tile (sub-tile tail packing is not modeled); alignment follows the
+// existing conservative 64 KiB model. Allocation metadata only: no
+// 256B_D detile/element-offset claim.
+fn phoenix_v70_sw256bd_shape(raw:&[u8;56])->Option<(u64,u64)>{
+    let align=read64(raw,8); let w=read64(raw,16);
+    let h=u64::from(read32(raw,24)); let d=u64::from(read16(raw,28));
+    let mips=u32::from(read16(raw,30)); let fmt=read32(raw,32);
+    let samples=u64::from(read32(raw,36)); let quality=read32(raw,40);
+    if read32(raw,0)!=3 || samples!=1 || quality!=0 || mips>32 || d==0
+        || w==0 || w>16384 || h==0 || h>16384 {return None;}
+    if align!=0 && align!=65536 {return None;}
+    let bpb:u64=match fmt {
+        1..=4=>16,5..=8=>12,9..=22=>8,23..=32|39..=47|67|87..=93=>4,33..=38=>8,
+        48..=59|85|86|115=>2,60..=65=>1,_=>return None,
+    };
+    if !bpb.is_power_of_two() {return None;}
+    let elem_bits=8-bpb.trailing_zeros();
+    let x_bits=elem_bits.div_ceil(2);
+    let y_bits=elem_bits/2;
+    // PHOENIX_V70_SW256BD_MIPS: mip chains size per level with the same
+    // tile geometry (rerun #24: fmt26 R11G11B10_FLOAT 1280x720, 5 mips,
+    // rejected while mips==1 was required). Every level here is far larger
+    // than one tile, so no sub-tile tail packing arises; levels shrink to
+    // a single tile minimum through the same ceil formula.
+    let natural=64-w.max(h).leading_zeros();
+    let levels=if mips==0 {natural}else{mips};
+    if levels==0 || levels>natural {return None;}
+    let mut size=0u64;
+    for level in 0..levels {
+        let lw=(w>>level).max(1);
+        let lh=(h>>level).max(1);
+        let tiles_x=lw.div_ceil(1u64<<x_bits);
+        let tiles_y=lh.div_ceil(1u64<<y_bits);
+        size=size.checked_add(tiles_x.checked_mul(tiles_y)?.checked_mul(256)?)?;
+    }
+    let size=size.checked_mul(d)?;
+    Some((size.checked_add(65535)? & !65535,65536))
+}
+
 // PHOENIX-V36.7: only the observed ordinary single-sample A8 RT
 // extension shape. The final word's meaning is not established. This
 // admits allocation metadata, not a resource or a native texture.
@@ -6672,6 +6875,86 @@ fn phoenix_v367_a8_allocation(desc:&[u8;72], enabled:bool)->Option<(u64,u64)> {
         return None;
     }
     phoenix_v11_shape(raw)
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v70_dxgi_format_mapping_distinct() {
+    use crate::graphics::TextureFormat;
+    assert!(matches!(TextureFormat::from_dxgi(10), Some(TextureFormat::Rgba16Float)));
+    assert!(matches!(TextureFormat::from_dxgi(26), Some(TextureFormat::R11G11B10Float)));
+    assert!(matches!(TextureFormat::from_dxgi(28), Some(TextureFormat::Rgba8Unorm)));
+    assert!(matches!(TextureFormat::from_dxgi(42), Some(TextureFormat::R32Uint)));
+    assert!(matches!(TextureFormat::from_dxgi(61), Some(TextureFormat::R8Unorm)));
+    assert!(matches!(TextureFormat::from_dxgi(62), Some(TextureFormat::R8Uint)));
+    assert!(matches!(TextureFormat::from_dxgi(21), Some(TextureFormat::R32FloatX8X24Typeless)));
+    assert_eq!(TextureFormat::R32FloatX8X24Typeless.level_size(2560, 1440), 2560 * 1440 * 8);
+    assert_eq!(TextureFormat::R8Uint.level_size(640, 360), 640 * 360);
+    assert!(matches!(TextureFormat::from_dxgi(71), Some(TextureFormat::Bc1Unorm)));
+    assert!(TextureFormat::from_dxgi(24).is_none(), "R10G10B10A2_UNORM must not alias R16G16B16A16_FLOAT");
+    assert!(TextureFormat::from_dxgi(67).is_none(), "R9G9B9E5_SHAREDEXP must not alias R11G11B10_FLOAT");
+    assert_eq!(TextureFormat::R11G11B10Float.level_size(1280, 720), 1280 * 720 * 4);
+    assert_eq!(TextureFormat::Rgba16Float.level_size(1280, 720), 1280 * 720 * 8);
+    // Allocation table: DXGI 33 (R16G16_TYPELESS) is 8 bytes per texel.
+    let mut d = [0u8; 56];
+    for (o, v) in [(0, 3u32), (16, 32), (24, 32), (32, 33), (36, 1)] {
+        d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[28..30].copy_from_slice(&1u16.to_le_bytes());
+    d[30..32].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(phoenix_v11_shape(&d), Some((65536, 65536)));
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v70_sw256bd_allocation_bounded() {
+    let mut d=[0u8;56];
+    for (o,v) in [(0,3u32),(16,1280),(24,720),(32,42),(36,1),(44,0x102)] {
+        d[o..o+4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[28..30].copy_from_slice(&1u16.to_le_bytes());
+    d[30..32].copy_from_slice(&1u16.to_le_bytes());
+    // R32_UINT 1280x720: 8x8-element tiles, 160x90 tiles of 256 B, padded to 64 KiB.
+    let expect = (160u64*90*256).div_ceil(65536)*65536;
+    assert_eq!(phoenix_v11_shape(&d),Some((expect,65536)));
+    for (offset,value) in [(36,2u32),(30,99),(44,0x103),(32,73),(0,2)] {
+        let mut bad=d;
+        if offset==30 { bad[offset..offset+2].copy_from_slice(&u16::to_le_bytes(value as u16)); }
+        else { bad[offset..offset+4].copy_from_slice(&value.to_le_bytes()); }
+        assert_eq!(phoenix_v11_shape(&bad),None,"offset {offset} value {value}");
+    }
+    // Odd extents pad to whole tiles: 1281x721 -> 161x91 tiles.
+    let mut odd=d;
+    odd[16..20].copy_from_slice(&1281u32.to_le_bytes());
+    odd[24..28].copy_from_slice(&721u32.to_le_bytes());
+    let expect_odd=(161u64*91*256).div_ceil(65536)*65536;
+    assert_eq!(phoenix_v11_shape(&odd),Some((expect_odd,65536)));
+    // Mip chain (rerun #24 shape): fmt26 1280x720, 5 mips, per-level tiles.
+    {
+        let mut chain=d;
+        chain[32..36].copy_from_slice(&26u32.to_le_bytes());
+        chain[30..32].copy_from_slice(&5u16.to_le_bytes());
+        let per_level=[160u64*90,80*45,40*23,20*12,10*6];
+        let expect=(per_level.iter().sum::<u64>()*256).div_ceil(65536)*65536;
+        assert_eq!(phoenix_v11_shape(&chain),Some((expect,65536)));
+    }
+    // Cross-check against the differential-tested xenora-texture tile model
+    // (SW_256B_S shares the 256-byte tile geometry): the loader sizing must
+    // equal the crate's tiled byte length padded to the 64 KiB model.
+    use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
+    for (w,h,fmt,bpp) in [(1280u64,720u64,42u32,4u32),(1279,719,42,4),(256,256,61,1),
+                          (255,129,56,2),(640,480,10,8),(333,77,1,16),(1,1,42,4),(17,9,48,2)] {
+        let mut x=d;
+        x[16..20].copy_from_slice(&(w as u32).to_le_bytes());
+        x[24..28].copy_from_slice(&(h as u32).to_le_bytes());
+        x[32..36].copy_from_slice(&fmt.to_le_bytes());
+        let layout=TiledSurfaceLayout::new(TiledSurfaceDesc{
+            width:w as usize,height:h as usize,
+            element:ElementLayout::from_bytes(bpp as usize).unwrap(),
+            swizzle:SwizzleMode::Micro256BS,pipe_bank_xor:0}).unwrap();
+        let expect=(layout.tiled_byte_len() as u64).div_ceil(65536)*65536;
+        assert_eq!(phoenix_v11_shape(&x),Some((expect,65536)),"w={w} h={h} fmt={fmt}");
+    }
 }
 
 #[cfg(test)]
@@ -6734,7 +7017,17 @@ fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut Gu
             }
             phoenix_v11_shape(raw)
         }else{
-            let admitted=phoenix_v367_a8_allocation(&desc,std::env::var_os("XENORA_PHOENIX_V36_7_ALLOC2").is_some_and(|v|v=="1"));
+            // PHOENIX_V70_ALLOC2_EXT: a nonzero DESC1 extension word does not
+            // by itself change the standard allocation size. Try the narrow
+            // observed A8 pattern first, then the standard shape model for
+            // ordinary formats. Sampler-feedback formats (189/190) stay
+            // rejected: their mip-region sizing is not modeled here.
+            // Word 56 set remains a rejection (existing contract); words at
+            // 60/64 in the observed guest desc (0x01000000 / 1) do not by
+            // themselves change standard allocation sizing.
+            let word60_only = desc[56..60].iter().all(|b|*b==0);
+            let admitted=phoenix_v367_a8_allocation(&desc,std::env::var_os("XENORA_PHOENIX_V36_7_ALLOC2").is_some_and(|v|v=="1"))
+                .or_else(|| if !word60_only || matches!(read32(raw,32),189|190) { None } else { phoenix_v11_shape(raw) });
             if let Some((size,align))=admitted {
                 eprintln!("[PHOENIX-V37.0-ALLOC2-RT] index={i} size={size} alignment={align} opaque extension=1; allocation metadata only");
             }
@@ -6743,7 +7036,7 @@ fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut Gu
         let Some((size,align))=shape else {
             let mut fail=[0u8;16];fail[..8].copy_from_slice(&u64::MAX.to_le_bytes());
             m.write_bytes(out,&fail).map_err(ExitReason::MemoryFault)?;
-            eprintln!("[PHOENIX-V11-ALLOC2] rejected index={i} dim={} fmt={} samples={} tail={:02x?}",read32(raw,0),read32(raw,32),read32(raw,36),&desc[56..68]);
+            eprintln!("[PHOENIX-V11-ALLOC2] rejected index={i} dim={} fmt={} samples={} layout={} flags={:#x} size={}x{} mips={} depth={} align={} tail={:02x?}",read32(raw,0),read32(raw,32),read32(raw,36),read32(raw,44),read32(raw,48),read32(raw,16),read32(raw,24),read16(raw,30),read16(raw,28),read64(raw,8),&desc[56..68]);
             return Ok(out);
         };
         if align==0 || !align.is_power_of_two(){return Err(FAULT);}
@@ -7301,6 +7594,10 @@ fn slot86_create_pipeline_state(
                 match crate::cci::phoenix_v3_extract_numeric_programs(blob,*expected) {
                     Ok(mut programs) if programs.len()==1=>{
                         let mut program=programs.pop().unwrap();
+                        // PHOENIX_V70_SLOT86_CAPTURE: record the numeric program
+                        // exactly as the compiler will see it (pre-relocation,
+                        // pre-fetch-link), deduplicated by content hash.
+                        crate::cci::phoenix_v70_capture_slot86(&program.code,program.record.slot,&program.record);
                         // Admit the numeric container for pair-wise V36 validation only.
                         // A handle is not allocated until actual native PSO preparation succeeds.
                         if !program.record.wave32 && std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v|v=="1") &&
@@ -12458,6 +12755,26 @@ mod phoenix_iv_tests {
         m.write_bytes(0x10400+72+56,&1u32.to_le_bytes()).unwrap();
         assert_eq!(call(&r,PRIVATE,"GetResourceAllocationInfo2X",&mut m,[dev,0x10600,1,2]),0x10600);
         assert_eq!(m.read_u64(0x10600).unwrap(),u64::MAX);
+        // PHOENIX_V70_ALLOC2_EXT: an ordinary TEXTURE2D desc whose only
+        // nonzero extension byte is at offset 63 (word 60) is sized by the
+        // standard model instead of returning the failure sentinel the
+        // guest asserts on.
+        let mut e=[0u8;72];
+        for (o,v) in [(0,3u32),(16,256),(24,256),(28,0x10001),(32,10),(36,1)] {e[o..o+4].copy_from_slice(&v.to_le_bytes());}
+        e[63]=1;
+        m.write_bytes(0x10400,&e).unwrap();
+        assert_eq!(call(&r,PRIVATE,"GetResourceAllocationInfo2X",&mut m,[0x10600,dev,1,1]),0x10600);
+        assert_eq!(m.read_u64(0x10600).unwrap(),524288);
+        assert_eq!(m.read_u64(0x10608).unwrap(),65536);
+        // The observed guest desc: 2560x1440, fmt10, words 60/64 set.
+        let mut g=e;
+        g[16..20].copy_from_slice(&2560u32.to_le_bytes());
+        g[24..28].copy_from_slice(&1440u32.to_le_bytes());
+        g[64..68].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10400,&g).unwrap();
+        assert_eq!(call(&r,PRIVATE,"GetResourceAllocationInfo2X",&mut m,[0x10600,dev,1,1]),0x10600);
+        assert_eq!(m.read_u64(0x10600).unwrap(),2560u64*1440*8);
+        assert_eq!(m.read_u64(0x10608).unwrap(),65536);
     }
 
     #[test]

@@ -440,6 +440,9 @@ pub enum Op {
     /// VOP1 32-bit integer or bit form: VDST and SRC0 (VGPR, SGPR, `vcc_lo`,
     /// inline integer or literal). Writes neither VCC nor SCC.
     VectorUnary(VectorUnary, u8, CompareSource),
+    /// PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2, `v_readfirstlane_b32`.
+    /// VDST receives the SRC0 value of lane 0 of the wave in every lane.
+    ReadFirstLane(u8, CompareSource),
     /// VOP1 `v_swap_b32` (opcode 101): exchanges VDST and the SRC0 VGPR.
     Swap(u8, u8),
     /// DS indexed dword write. `offset` is the combined byte offset.
@@ -4375,6 +4378,15 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     decode_vector_source(*lo, *packed, tail, offset, "unsupported VOP2 source")?;
                 (Op::VectorInteger(kind, dst, src0, vsrc1), length)
             }
+            // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2 (bits 9-16).
+            [lo, packed, upper, tag @ 0x7e..=0x7f, tail @ ..]
+                if (packed >> 1) | ((upper & 1) << 7) == 2 =>
+            {
+                let dst = (upper >> 1) | ((tag & 1) << 7);
+                let (src0, length) =
+                    decode_vector_source(*lo, *packed, tail, offset, "unsupported VOP1 source")?;
+                (Op::ReadFirstLane(dst, src0), length)
+            }
             // VOP1 integer forms (bits 31-25 = 0b0111111): VDST bits 17-24,
             // OP 9-16, SRC0 0-8.
             [lo, packed, upper, tag @ 0x7e..=0x7f, tail @ ..]
@@ -5585,7 +5597,8 @@ impl OutputProof {
             | Op::PackedDot(_, dst, ..)
             | Op::PackedF16(_, dst, ..)
             | Op::PackedF16Fma(dst, ..)
-            | Op::VectorUnary(_, dst, ..) => (dst, None),
+            | Op::VectorUnary(_, dst, ..)
+            | Op::ReadFirstLane(dst, ..) => (dst, None),
             _ => return Ok(()),
         };
         self.registers[usize::from(dst)] = if exec == u32::MAX { proven } else { None };
@@ -5775,6 +5788,7 @@ fn execute_wave(
                     | Op::PackedF16(..)
                     | Op::PackedF16Fma(..)
                     | Op::VectorUnary(..)
+                    | Op::ReadFirstLane(..)
                     | Op::Swap(..)
                     | Op::VectorIntegerTernary(..)
             )
@@ -6050,6 +6064,7 @@ fn execute_wave(
                 | Op::VectorInteger(_, dst, ..)
                 | Op::VectorFloat(_, dst, ..)
                 | Op::VectorUnary(_, dst, _)
+                | Op::ReadFirstLane(dst, _)
                 | Op::Packed(_, dst, ..)
                 | Op::PackedMad(_, dst, ..)
                 | Op::PackedDot(_, dst, ..)
@@ -7448,6 +7463,19 @@ fn execute_wave(
                         select,
                     )
                     .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
+                    results[lane] = Some((dst, value));
+                }
+            }
+            // PHOENIX_V70_READFIRSTLANE: every active lane receives the
+            // lane-0 value of the source (uniform sources therefore copy
+            // identically; varying sources take lane 0's register).
+            Op::ReadFirstLane(dst, src0) => {
+                let value = match src0 {
+                    CompareSource::Vector(register) => read(0, register)?,
+                    CompareSource::Scalar(register) => read_scalar(Source::Register(register))?,
+                    CompareSource::Immediate(bits) => bits,
+                };
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     results[lane] = Some((dst, value));
                 }
             }

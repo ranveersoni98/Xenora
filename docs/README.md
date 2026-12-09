@@ -25,6 +25,7 @@ retired prototype's fixture and coverage record is in
 - [Bounded GPU workload resource budget](interfaces.md#bounded-gpu-workload-resource-budget) — Current guest, submission, compilation and staging caps, their rejection behavior and the unimplemented indirect-work rule.
 - [Apple GPU evidence](research/apple-gpu.md) and [host lab record](research/host-lab.md) — Observed behavior and historical floating-point results.
 - [Metal acceleration-structure boundaries](research/metal-acceleration-structures.md) — Public build/refit/copy lifetime, scratch ownership, synchronization and deterministic fixture requirements.
+- [Phoenix V70 reference comparison](phoenix-v70-reference-comparison.md) — Bounded, license-checked comparison against public compatibility-layer repositories; evidence class U, no code adopted.
 
 ## RDNA 2 decoding and shader translation
 

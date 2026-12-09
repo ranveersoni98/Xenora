@@ -36,6 +36,15 @@ impl MemoryProfile {
         }
     }
 
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GiB8 => "8gib",
+            Self::GiB16 => "16gib",
+            Self::GiB24 => "24gib",
+        }
+    }
+
     pub(crate) fn effective_ram(self, physical: Option<u64>) -> Option<u64> {
         let cap = match self {
             Self::Auto => return physical,
@@ -45,6 +54,11 @@ impl MemoryProfile {
         };
         physical.map(|bytes| bytes.min(cap << 30))
     }
+}
+
+/// The existing accepted range of the hosted JIT override in MiB.
+pub(crate) fn normalized_jit_override(value: &str) -> Option<usize> {
+    value.parse().ok().filter(|value| (1..=256).contains(value))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

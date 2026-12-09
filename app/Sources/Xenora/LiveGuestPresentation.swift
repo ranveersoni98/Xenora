@@ -138,8 +138,7 @@ enum LiveGuestProtocolError: LocalizedError, Equatable {
 ///
 /// One instance owns one supervisor's stdout. It verifies the magic, the frame
 /// dimensions, the sequence, and every frame's SHA-256 before a caller may draw
-/// it. Partial input is retained; nothing is allocated past the bounded message
-/// size.
+/// it. Partial input is retained, and each payload length is checked before decoding.
 struct LiveGuestStreamDecoder {
     static let magic: [UInt8] = Array("XPF1".utf8)
     static let maxDimension = 256
@@ -186,20 +185,20 @@ struct LiveGuestStreamDecoder {
             throw LiveGuestProtocolError.oversizedMessage(length)
         }
         guard available >= 5 + length else { return nil }
-        let payload = buffer.subdata(in: offset + 5..<offset + 5 + length)
-        offset += 5 + length
+        let payloadStart = offset + 5
+        offset = payloadStart + length
 
         switch tag {
         case UInt8(ascii: "R"):
-            guard payload.isEmpty else { throw LiveGuestProtocolError.invalidFrameHeader }
+            guard length == 0 else { throw LiveGuestProtocolError.invalidFrameHeader }
             guard !done else { throw LiveGuestProtocolError.messageAfterDone }
             sawReady = true
             return .ready
         case UInt8(ascii: "D"):
-            guard payload.count == 8 else { throw LiveGuestProtocolError.invalidFrameHeader }
+            guard length == 8 else { throw LiveGuestProtocolError.invalidFrameHeader }
             guard sawReady else { throw LiveGuestProtocolError.doneWithoutReady }
             guard !done else { throw LiveGuestProtocolError.messageAfterDone }
-            let frames = readUInt64LE(payload, 0)
+            let frames = readUInt64LE(buffer, payloadStart)
             let expected = expectedSequence - 1
             guard frames == expected else {
                 throw LiveGuestProtocolError.doneFrameCountMismatch(
@@ -210,7 +209,7 @@ struct LiveGuestStreamDecoder {
         case UInt8(ascii: "F"):
             guard !done else { throw LiveGuestProtocolError.messageAfterDone }
             guard sawReady else { throw LiveGuestProtocolError.doneWithoutReady }
-            let frame = try decodeFrame(payload)
+            let frame = try decodeFrame(start: payloadStart, length: length)
             expectedSequence += 1
             return .frame(frame)
         default:
@@ -218,28 +217,30 @@ struct LiveGuestStreamDecoder {
         }
     }
 
-    private func decodeFrame(_ payload: Data) throws -> LiveGuestFrame {
-        guard payload.count >= Self.frameHeader else {
+    private func decodeFrame(start: Int, length: Int) throws -> LiveGuestFrame {
+        guard length >= Self.frameHeader else {
             throw LiveGuestProtocolError.invalidFrameHeader
         }
-        let sequence = readUInt64LE(payload, 0)
+        let sequence = readUInt64LE(buffer, start)
         guard sequence == expectedSequence else {
             throw LiveGuestProtocolError.unexpectedSequence(
                 expected: expectedSequence, received: sequence)
         }
-        let width = Int(readUInt32LE(payload, 8))
-        let height = Int(readUInt32LE(payload, 12))
+        let width = Int(readUInt32LE(buffer, start + 8))
+        let height = Int(readUInt32LE(buffer, start + 12))
         guard (1...Self.maxDimension).contains(width),
               (1...Self.maxDimension).contains(height) else {
             throw LiveGuestProtocolError.invalidFrameHeader
         }
-        let presented = readUInt64LE(payload, 16)
-        let digest = [UInt8](payload[24..<Self.frameHeader])
+        let presented = readUInt64LE(buffer, start + 16)
+        let pixelsStart = start + Self.frameHeader
+        let digest = [UInt8](buffer[start + 24..<pixelsStart])
         let expectedBytes = width * height * 4
-        guard payload.count == Self.frameHeader + expectedBytes else {
+        guard length == Self.frameHeader + expectedBytes else {
             throw LiveGuestProtocolError.frameByteCountMismatch
         }
-        let pixels = payload.subdata(in: Self.frameHeader..<payload.count)
+        // Keep only the frame's pixels in owned storage so they outlive buffer compaction.
+        let pixels = buffer.subdata(in: pixelsStart..<start + length)
         let computed = [UInt8](SHA256.hash(data: pixels))
         guard computed == digest else {
             throw LiveGuestProtocolError.frameDigestMismatch(sequence: sequence)

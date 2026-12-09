@@ -300,8 +300,7 @@ fn hosted_jit_capacity(ram: Option<u64>, override_mib: Option<&str>) -> usize {
         .map(|bytes| (bytes / 256 / JIT_MIB as u64).clamp(8, 128) as usize)
         .unwrap_or(16);
     let mib = override_mib
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=256).contains(value))
+        .and_then(crate::dbt_pressure::normalized_jit_override)
         .unwrap_or(default);
     mib * JIT_MIB
 }
@@ -828,7 +827,6 @@ struct CachedBlock {
 
 /// One decoded basic block and exactly the guest bytes its decoder consumed.
 struct DecodedBlock {
-    insns: Box<[Insn]>,
     next_rip: u64,
     source: Box<[u8]>,
 }
@@ -843,8 +841,8 @@ struct EmittedWords {
     body: usize,
     /// Whether every emitted word is free of host pointers and direct links.
     portable: bool,
-    /// At least one helper call takes the address of a decoded instruction.
-    borrows_instructions: bool,
+    /// Exact-length storage whose instruction addresses are used by helpers.
+    helper_insns: Option<Box<[Insn]>>,
 }
 
 /// A block the dispatcher selected: its entry point, link records and the
@@ -938,6 +936,8 @@ pub struct DbtEngine {
     /// is always zero between translations; keeping only the capacity avoids
     /// one vector allocation per cold block.
     fault_guard_scratch: Vec<usize>,
+    /// Reused during cold decoding. Emitted code cannot borrow this storage.
+    decode_scratch: Vec<Insn>,
     /// Kept through the JIT epoch because emitted shared-semantics calls
     /// hold pointers into these boxed slices.
     decoded_blocks: Vec<Box<[Insn]>>,
@@ -994,6 +994,7 @@ impl DbtEngine {
             limited_block_cache: HashMap::new(),
             assembler: Arm64Assembler::new(),
             fault_guard_scratch: Vec::new(),
+            decode_scratch: Vec::new(),
             decoded_blocks: Vec::new(),
             links: LinkArena::default(),
             epoch: RETIRED_EPOCH,
@@ -1022,13 +1023,26 @@ impl DbtEngine {
         let host_ram = hosted_ram_bytes();
         let profile = std::env::var_os("XENORA_MEMORY_PROFILE");
         let profile = MemoryProfile::parse(profile.as_deref())?;
-        let override_mib = std::env::var("XENORA_JIT_CACHE_MIB").ok();
-        let capacity = profiled_jit_capacity(profile, host_ram, override_mib.as_deref());
+        let override_mib = std::env::var_os("XENORA_JIT_CACHE_MIB");
+        let capacity = profiled_jit_capacity(
+            profile,
+            host_ram,
+            override_mib.as_deref().and_then(std::ffi::OsStr::to_str),
+        );
         let mut engine = Self::new(capacity)?;
         engine.set_jit_recycling(true);
         engine.report_memory = memory_ledger::is_active();
         if watch_host_pressure() {
             engine.cache_pressure = Some(CachePressure::new(current_pressure()));
+        }
+        if engine.report_memory {
+            memory_ledger::record_hosted_jit_policy(
+                profile,
+                host_ram,
+                override_mib.as_deref(),
+                engine.jit.capacity(),
+                engine.cache_pressure.is_some(),
+            );
         }
         if std::env::var_os("XENORA_JIT_TRACE").is_some() {
             let observer = if engine.cache_pressure.is_some() {
@@ -1226,13 +1240,14 @@ impl DbtEngine {
                 source,
             )
             .map_err(|_| CacheError::TranslationValidation)?;
-        let decoded = decode_block(&source_memory, start_rip, block_limit)
+        let mut insns = Vec::new();
+        let decoded = decode_block(&source_memory, start_rip, block_limit, &mut insns)
             .map_err(|_| CacheError::TranslationValidation)?;
         if decoded.source.as_ref() != source {
             return Err(CacheError::TranslationValidation);
         }
         if block_limit == MAX_BLOCK_INSTRUCTIONS
-            && static_successors(&decoded.insns, decoded.next_rip).1 > 0
+            && static_successors(&insns, decoded.next_rip).1 > 0
         {
             return Err(CacheError::TranslationValidation);
         }
@@ -1241,7 +1256,7 @@ impl DbtEngine {
         let emitted = emit_translation_words(
             &mut asm,
             &mut fault_guards,
-            &decoded.insns,
+            &insns,
             decoded.next_rip,
             block_limit,
             None,
@@ -1841,15 +1856,15 @@ impl DbtEngine {
         // Decode the whole block first: lowering needs to know whether a later
         // instruction observes the flags an earlier one produces.
         let decode_started = self.profiling.then(Instant::now);
-        let decoded_block = decode_block(memory, start_rip, block_limit)?;
+        let decoded_block = decode_block(memory, start_rip, block_limit, &mut self.decode_scratch)?;
         if let Some(started) = decode_started {
             self.profile.decode_ns += started.elapsed().as_nanos();
         }
         let DecodedBlock {
-            insns,
             next_rip: rip,
             source,
         } = decoded_block;
+        let insns = self.decode_scratch.as_slice();
 
         let codegen_started = self.profiling.then(Instant::now);
         // Reuse the emission buffer across cold block translations.
@@ -1874,7 +1889,7 @@ impl DbtEngine {
         let emitted_words = emit_translation_words(
             asm,
             &mut self.fault_guard_scratch,
-            &insns,
+            insns,
             rip,
             block_limit,
             link_ref,
@@ -1885,7 +1900,7 @@ impl DbtEngine {
         let EmittedWords {
             body,
             portable,
-            borrows_instructions,
+            helper_insns,
         } = emitted_words;
 
         let native_bytes = asm.instructions().len() * 4;
@@ -1915,13 +1930,15 @@ impl DbtEngine {
             records.slots[1].branch_site = second;
             records.target.native_block = Some(block);
             records.target.body_word = body;
-            self.jit
-                .entry_ptr(block)
-                .map_err(|_| ExitReason::JitCacheExhausted)?
+            self.jit.entry_ptr(block)
         } else {
             let publication = self.jit.emit_block(asm.instructions());
-            self.links.finish_publication(links, publication)?
+            Ok(self.links.finish_publication(links, publication)?)
         };
+        // Once the bytes are published, their helper operands must stay live
+        // through the code epoch, even if a later validation or cache step fails.
+        self.decoded_blocks.extend(helper_insns);
+        let emitted = emitted.map_err(|_| ExitReason::JitCacheExhausted)?;
         if let Some(started) = publish_started {
             self.profile.jit_publish_ns += started.elapsed().as_nanos();
         }
@@ -1929,10 +1946,6 @@ impl DbtEngine {
         self.metrics.native_bytes_emitted += native_bytes;
         self.profile.translations += 1;
         self.profile.translated_guest_instructions += insns.len() as u64;
-        if borrows_instructions {
-            // Moving the Box preserves the pointers encoded in native code.
-            self.decoded_blocks.push(insns);
-        }
         // Stores into these bytes must end a chain from now on.
         self.code_start = self.code_start.min(start_rip);
         self.code_end = self.code_end.max(rip);
@@ -1989,8 +2002,11 @@ fn decode_block(
     memory: &GuestMemory,
     start_rip: u64,
     block_limit: usize,
+    decoded: &mut Vec<Insn>,
 ) -> Result<DecodedBlock, ExitReason> {
-    let mut decoded = Vec::with_capacity(block_limit);
+    debug_assert!(block_limit <= MAX_BLOCK_INSTRUCTIONS);
+    decoded.clear();
+    decoded.reserve_exact(block_limit);
     // Capture on the stack and allocate only the final source slice.
     let mut fetched = [0; MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN];
     let mut fetched_len = 0;
@@ -2028,7 +2044,6 @@ fn decode_block(
             .map_err(ExitReason::MemoryFault)?
     };
     Ok(DecodedBlock {
-        insns: decoded.into_boxed_slice(),
         next_rip: rip,
         source,
     })
@@ -2067,22 +2082,24 @@ fn emit_translation_words(
         asm,
         fault_guards: guards,
         portable: true,
-        borrows_instructions: false,
     };
     debug_assert!(emitter.fault_guards.is_empty());
+    let mut helper_insns: Option<Box<[Insn]>> = None;
     let live = flags_live_after(insns);
     for (index, insn) in insns.iter().enumerate() {
         if is_native(insn) {
             emitter.lower(insn, index, live[index]);
         } else {
-            emitter.call_semantics(insn, index);
+            // Only a shared helper embeds an instruction address. Give it
+            // an owned copy instead of exposing the decoder's reusable scratch.
+            let owned = helper_insns.get_or_insert_with(|| Box::from(insns));
+            emitter.call_semantics(&owned[index], index);
         }
     }
     let Emitter {
         asm,
         fault_guards: mut guards,
         portable,
-        borrows_instructions,
     } = emitter;
     let mut portable = portable;
 
@@ -2127,7 +2144,7 @@ fn emit_translation_words(
     EmittedWords {
         body,
         portable,
-        borrows_instructions,
+        helper_insns,
     }
 }
 
@@ -2576,7 +2593,6 @@ struct Emitter<'a> {
     /// False as soon as a host address, helper pointer or decoded-instruction
     /// pointer is emitted. Only portable blocks may enter the on-disk cache.
     portable: bool,
-    borrows_instructions: bool,
 }
 
 impl Emitter<'_> {
@@ -2593,7 +2609,6 @@ impl Emitter<'_> {
 
     /// Execute through the shared semantics.
     fn call_semantics(&mut self, insn: &Insn, completed: usize) {
-        self.borrows_instructions = true;
         self.asm.mov_reg_64(X1, X19);
         self.asm
             .load_imm_64(X2, std::ptr::from_ref(insn) as usize as u64);
@@ -4601,17 +4616,18 @@ mod tests {
             .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
             .unwrap();
 
+        let mut insns = Vec::new();
         for limit in [1, MAX_BLOCK_INSTRUCTIONS] {
-            let block = decode_block(&memory, ENTRY, limit).unwrap();
+            let block = decode_block(&memory, ENTRY, limit, &mut insns).unwrap();
             let len = limit * mov_rax.len();
-            assert_eq!(block.insns.len(), limit);
+            assert_eq!(insns.len(), limit);
             assert_eq!(block.next_rip, ENTRY + len as u64);
             assert_eq!(block.source.as_ref(), &code[..len]);
         }
 
         let partial = ENTRY + (MAX_BLOCK_INSTRUCTIONS * mov_rax.len()) as u64;
         assert!(matches!(
-            decode_block(&memory, partial, 1),
+            decode_block(&memory, partial, 1, &mut insns),
             Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address)))
                 if address == ENTRY + code.len() as u64
         ));
@@ -5659,6 +5675,75 @@ mod tests {
         assert_eq!(recovered.exit_reason, first.exit_reason);
         assert_eq!(recovered.final_state, first.final_state);
         assert_eq!(recovered.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn decode_scratch_survives_retry_without_overwriting_helper_operands() {
+        let code = [
+            0xB8, 7, 0, 0, 0, 0xF4, // mov eax, 7; hlt
+            0x04, 1, 0xF4, // shared ADD AL, 1; hlt
+            0x90, 0x48, 0xB8, 1, // nop; truncated mov rax, imm64
+        ];
+        let helper = ENTRY + 6;
+        let retry = ENTRY + 9;
+        let tail = ENTRY + code.len() as u64;
+        let (mut engine, _, mut memory) = fixture(&code);
+        engine
+            .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        let scratch = engine.decode_scratch.as_ptr();
+        assert!(engine.decoded_blocks.is_empty());
+
+        let code_used = engine.jit.used();
+        engine.jit.set_publication_limit(code_used);
+        assert!(matches!(
+            engine.select_block(helper, &memory, MAX_BLOCK_INSTRUCTIONS),
+            Err(ExitReason::JitCacheExhausted)
+        ));
+        assert!(engine.decoded_blocks.is_empty());
+        assert_eq!(engine.jit.used(), code_used);
+        engine.jit.set_publication_limit(engine.jit.capacity());
+        engine
+            .select_block(helper, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+        assert_eq!(engine.decoded_blocks.len(), 1);
+        let operands = engine.decoded_blocks[0].as_ptr();
+        assert_ne!(operands, scratch);
+
+        assert!(matches!(
+            engine.select_block(retry, &memory, MAX_BLOCK_INSTRUCTIONS),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address))) if address == tail
+        ));
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+        assert_eq!(engine.decode_scratch.len(), 1);
+
+        let remainder = [0, 0, 0, 0, 0, 0, 0, 0xF4];
+        memory
+            .map_region_with_data(
+                tail,
+                remainder.len(),
+                MemoryPermissions::READ_EXECUTE,
+                &remainder,
+            )
+            .unwrap();
+        let mut cpu = CpuState::new(retry, 0);
+        let result = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 3);
+        assert_eq!(result.final_state.get(Register::Rax), 1);
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+
+        let mut cpu = CpuState::new(helper, 0);
+        cpu.set(Register::Rax, 41);
+        let hits = engine.metrics.cache_hits;
+        let result = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(result.final_state.get(Register::Rax), 42);
+        assert_eq!(engine.metrics.cache_hits, hits + 1);
+        assert_eq!(engine.decoded_blocks.len(), 1);
+        assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
     }
 
     #[test]

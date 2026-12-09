@@ -79,6 +79,42 @@ struct LiveGuestStreamDecoderTests {
         bytes.removeAll()
     }
 
+    @Test func coalescedFramesKeepTheirPixelsAcrossCompactionAndFragmentation() throws {
+        let side = LiveGuestStreamDecoder.maxDimension
+        let frameBytes = side * side * 4
+        let firstPixels = Data(repeating: 0x31, count: frameBytes)
+        var input = stream(message(tag: "R", payload: Data()))
+        // Pass the compaction threshold while leaving the sixth message incomplete.
+        for sequence in 1...5 {
+            input.append(encodeFrame(sequence: UInt64(sequence), width: side, height: side,
+                                     presented: UInt64(sequence),
+                                     rgba: Data(repeating: UInt8(0x30 + sequence), count: frameBytes)))
+        }
+        let lastPixels = Data([1, 2, 3, 255])
+        let last = encodeFrame(sequence: 6, width: 1, height: 1, presented: 6, rgba: lastPixels)
+        let split = last.count - 2
+        input.append(last.prefix(split))
+
+        var decoder = LiveGuestStreamDecoder()
+        let messages = try decoder.append(input)
+        try #require(messages.count == 6)
+        #expect(messages[0] == .ready)
+        guard case .frame(let first) = messages[1] else { Issue.record("missing first frame"); return }
+        #expect(decoder.nextSequence == 6)
+
+        let remainder = Data(last.suffix(from: split))
+            + message(tag: "D", payload: Data([6, 0, 0, 0, 0, 0, 0, 0]))
+        let final = try decoder.append(remainder)
+        #expect(final == [
+            .frame(LiveGuestFrame(sequence: 6, width: 1, height: 1, presentedNanoseconds: 6,
+                                  rgba: lastPixels, sha256: Array(SHA256.hash(data: lastPixels)))),
+            .done(frames: 6),
+        ])
+        #expect(try decoder.append(Data()).isEmpty)
+        #expect(first.rgba == firstPixels)
+        #expect(first.sha256 == Array(SHA256.hash(data: firstPixels)))
+    }
+
     @Test func aFrameWhoseBytesDoNotMatchItsDigestIsRejected() throws {
         var payload = encodeFrame(sequence: 1, width: 4, height: 3, presented: 0,
                                   rgba: pixels(width: 4, height: 3, seed: 4))

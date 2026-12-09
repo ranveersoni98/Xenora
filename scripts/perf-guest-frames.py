@@ -295,6 +295,22 @@ def benchmark(options):
         ):
             if not readings.get(key, {}).get("available_samples"):
                 raise ValueError(f"native validation worker did not observe {key}")
+        policy = ledgers[0]["jit_policy"]
+        mapping = readings["jit_mapping_capacity_bytes"]["first"]
+        if (
+            policy is None or policy["requested_profile"] != options.memory_profile
+            or policy["hard_mapping_capacity_bytes"] != mapping
+            or policy["normalized_override_mib"] != options.jit_cache_mib
+        ):
+            raise ValueError("worker did not observe the expected hosted JIT policy")
+        if options.jit_cache_mib is None:
+            override_status = "unset"
+        elif mapping < options.jit_cache_mib * 1024 * 1024:
+            override_status = "clamped"
+        else:
+            override_status = "applied"
+        if policy["override_status"] != override_status:
+            raise ValueError("worker did not observe the expected JIT override decision")
         # Authored session holds two 3x4 f32 vertex sets and one RGBA target.
         expected_graphics_bytes = 2 * 3 * 4 * 4 + FRAME_RGBA_BYTES
         graphics = readings.get("graphics_live_resource_vec_payload_bytes", {})

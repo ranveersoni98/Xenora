@@ -452,6 +452,8 @@ impl GpuDescriptorHandle {
 pub enum TextureFormat {
     Rgba8Unorm,
     R8Unorm,
+    /// DXGI R8_UINT (62), 1 byte per texel (integer, not normalized).
+    R8Uint,
     R32Uint,
     Bc1Unorm,
     /// DXGI R16G16B16A16_FLOAT (10), 8 bytes per texel (four half floats).
@@ -469,6 +471,7 @@ impl TextureFormat {
         match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Some(Self::Rgba8Unorm),
             61 => Some(Self::R8Unorm),
+            62 => Some(Self::R8Uint),
             DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
             10 => Some(Self::Rgba16Float),
@@ -482,7 +485,7 @@ impl TextureFormat {
         match self {
             Self::Rgba8Unorm | Self::R32Uint | Self::R11G11B10Float => width as usize * height as usize * 4,
             Self::Rgba16Float => width as usize * height as usize * 8,
-            Self::R8Unorm => width as usize * height as usize,
+            Self::R8Unorm | Self::R8Uint => width as usize * height as usize,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
     }
@@ -4044,6 +4047,7 @@ impl GraphicsContext {
             .map(|format| match format {
                 TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
                 TextureFormat::R8Unorm => 61,
+                TextureFormat::R8Uint => 62,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
                     TextureFormat::Rgba16Float => 10,
@@ -4832,6 +4836,7 @@ impl GraphicsContext {
                 dxgi_format: match format {
                     TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
                     TextureFormat::R8Unorm => 61,
+                TextureFormat::R8Uint => 62,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                     TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
                     TextureFormat::Rgba16Float => 10,
@@ -7644,11 +7649,11 @@ impl GraphicsContext {
                     let min_row_bytes = match format {
                         TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R11G11B10Float => lw as usize * 4,
                         TextureFormat::Rgba16Float => lw as usize * 8,
-                        TextureFormat::R8Unorm => lw as usize,
+                        TextureFormat::R8Unorm | TextureFormat::R8Uint => lw as usize,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::Rgba16Float | TextureFormat::R11G11B10Float => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::Rgba16Float | TextureFormat::R11G11B10Float => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -9892,6 +9897,9 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
         // the RGBA8 software reference does not invent that conversion here.
         TextureFormat::R11G11B10Float => Err(GraphicsError::Unsupported(
             "packed-float (R11G11B10_FLOAT) texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R8Uint => Err(GraphicsError::Unsupported(
+            "integer (R8_UINT) texture sampling in the RGBA8 reference renderer",
         )),
         TextureFormat::Bc1Unorm => {
             let blocks_wide = width.div_ceil(4);

@@ -2873,6 +2873,14 @@ fn lift(
                         cursor += 4;
                         continue;
                     }
+                    // PHOENIX_V71_V58_TEXSPAN: sibling fast path for 8-word
+                    // texture transfers whose SGPR quad also carries a
+                    // sampler binding (sequential rematerialization); the
+                    // origin code resolved above is authoritative.
+                    if cursor == dst && words == 8 && code_slot.is_some_and(|slot| abi.texture_bindings.iter().any(|b| usize::from(b.resource) == cursor && b.texture == slot)) {
+                        cursor += 8;
+                        continue;
+                    }
                     let cb=abi.scalar_buffers.iter().any(|b|usize::from(b.sgpr)==cursor);
                     let tex=abi.texture_bindings.iter().any(|b|usize::from(b.resource)==cursor);
                     let samp=abi.texture_bindings.iter().any(|b|usize::from(b.sampler)==cursor);

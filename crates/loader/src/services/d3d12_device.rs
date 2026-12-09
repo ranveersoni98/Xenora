@@ -4352,7 +4352,10 @@ fn rtv_method(
                             {
                                 return Err("invalid SRV minimum LOD clamp");
                             }
-                            if format != 28 && format != 71 && format != 10 {
+                            // PHOENIX_V70_SRV_FMT42: R32_UINT (42) admitted for
+                            // the guest's observed SW_256B_D placed texture;
+                            // rerun #22 stopped at CreateSrv on this whitelist.
+                            if format != 28 && format != 71 && format != 10 && format != 42 {
                                 return Err("unsupported Texture2D SRV format");
                             }
                         } else if buffer {
@@ -4387,7 +4390,8 @@ fn rtv_method(
                         {
                             return Err("invalid SRV minimum LOD clamp");
                         }
-                        if format != 28 && format != 71 && format != 10 {
+                        // PHOENIX_V70_SRV_FMT42: see null-SRV whitelist above.
+                        if format != 28 && format != 71 && format != 10 && format != 42 {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }

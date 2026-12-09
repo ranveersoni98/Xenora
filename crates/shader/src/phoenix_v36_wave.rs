@@ -211,7 +211,8 @@ fn branch_target(instruction: &Instruction) -> Option<usize> {
         | Instruction::BranchSccNonzero { target }
         | Instruction::BranchExecZero { target }
         | Instruction::BranchExecNonzero { target }
-        | Instruction::BranchVccZero { target } => Some(*target),
+        | Instruction::BranchVccZero { target }
+        | Instruction::BranchVccNonzero { target } => Some(*target),
         _ => None,
     }
 }
@@ -863,10 +864,11 @@ fn emit_instruction(
             .unwrap();
             return Ok(());
         }
-        BranchVccZero { target } => {
+        BranchVccZero { target } | BranchVccNonzero { target } => {
+            let op = if matches!(d.instruction, BranchVccZero { .. }) { "==" } else { "!=" };
             writeln!(
                 out,
-                "if(!svalid[106]||!svalid[107]) fault=true; pc=(((s[106]|s[107])==0u)?{}u:{next}u); break; }}",
+                "if(!svalid[106]||!svalid[107]) fault=true; pc=(((s[106]|s[107]){op}0u)?{}u:{next}u); break; }}",
                 index_of(nodes, target)?
             )
             .unwrap();
@@ -978,11 +980,17 @@ fn emit_instruction(
         VectorIntegerMixedVop3 { .. } => {
             return Err("mixed integer ternary source form is not lowered in this ABI".into());
         }
-        VectorFloatAluVop3 { op, dst, src0, src1, abs, neg } => {
+        VectorFloatAluVop3 { op, dst, src0, src1, abs, neg, omod, clamp } => {
             let a = apply_float_modifiers(&read_source(src0)?, abs & 1, neg & 1);
             let b = apply_float_modifiers(&read_source(src1)?, abs & 2, neg & 2);
             writeln!(out, "if(active) {{ uint a={a}; uint b={b};").unwrap();
-            let value = vector_alu_expression(op.base(), "a", "b")?;
+            let mut value = vector_alu_expression(op.base(), "a", "b")?;
+            if omod != 0 {
+                value = format!("({value} * {}f)", [0.0f32, 2.0, 4.0, 0.5][omod as usize]);
+            }
+            if clamp {
+                value = format!("(isnan({value}) ? 0.0f : clamp({value}, 0.0f, 1.0f))");
+            }
             writeln!(out, "v[{dst}]={value}; vvalid[{dst}]=true; }}").unwrap();
         }
         VectorF16AluVop3 { op, dst, src0, src1 } => {
@@ -1038,11 +1046,14 @@ fn emit_instruction(
             let value=match mode{0=>format!("fmin(fmin({a},{b}),{c})"),1=>format!("fmax(fmax({a},{b}),{c})"),2=>format!("fmax(fmin({a},{b}),fmin(fmax({a},{b}),{c}))"),_=>return Err("V51 triple mode".into())};
             writeln!(out,"if(active) {{ v[{dst}]=as_type<uint>({value}); vvalid[{dst}]=true; }}").unwrap();
         }
-        NativeFmaF32{dst,sources,abs,neg}=>{
+        NativeFmaF32{dst,sources,abs,neg,omod,clamp}=>{
             let a=apply_float_modifiers(&read_source(sources[0])?,abs&1,neg&1);
             let b=apply_float_modifiers(&read_source(sources[1])?,abs&2,neg&2);
             let c=apply_float_modifiers(&read_source(sources[2])?,abs&4,neg&4);
-            writeln!(out,"if(active) {{ v[{dst}]=as_type<uint>(fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))); vvalid[{dst}]=true; }}").unwrap();
+            let mut e=format!("fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))");
+            if omod!=0{e=format!("({e} * {}f)",[0.0f32,2.0,4.0,0.5][omod as usize]);}
+            if clamp{e=format!("(isnan({e}) ? 0.0f : clamp({e}, 0.0f, 1.0f))");}
+            writeln!(out,"if(active) {{ v[{dst}]=as_type<uint>({e}); vvalid[{dst}]=true; }}").unwrap();
         }
         VectorTernaryVop3 { op, dst, src0, src1, src2, abs, neg } => {
             let a = apply_float_modifiers(&read_source(src0)?, abs & 1, neg & 1);
@@ -1145,6 +1156,24 @@ fn emit_instruction(
             out.push_str("if(active && (!svalid[106]||!svalid[107])) fault=true;\n");
             emit_vwrite(out, dst, &value);
         }
+        // PHOENIX_V70_READFIRSTLANE: true lane-0 read. Register sources go
+        // through the lane scratch exchange (lane 0 of the full 64-lane
+        // wave, not a half-wave); scalar/immediate sources are uniform by
+        // construction and are written directly.
+        NativeReadFirstLane { dst, src } => match src {
+            VectorSource::Register(r) => {
+                writeln!(
+                    out,
+                    "scratch[lane]=v[{r}]; scratch_valid[lane]=vvalid[{r}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); if(scratch_valid[0u]==0u) fault=true; uint value=scratch[0u]; threadgroup_barrier(mem_flags::mem_threadgroup);"
+                )
+                .unwrap();
+                emit_vwrite(out, dst, "value");
+            }
+            _ => {
+                let value = read_source(src)?;
+                emit_vwrite(out, dst, &value);
+            }
+        },
         NativeReadLane { dst, src, lane: from } => {
             if from >= 64 {
                 return Err("readlane source lane out of range".into());

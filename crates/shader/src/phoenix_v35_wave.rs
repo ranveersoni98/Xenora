@@ -189,8 +189,9 @@ fn emit_instruction(out:&mut String,nodes:&[DecodedInstruction],i:usize,abi:&Abi
             let op=if matches!(d.instruction,BranchExecZero{..}){"=="}else{"!="};
             writeln!(out,"pc=((s[126]|s[127]){op}0u)?{}u:{next}u; break; }}",target(nodes,t)?).unwrap();return Ok(());
         },
-        BranchVccZero{target:t}=>{
-            writeln!(out,"if(!svalid[106]||!svalid[107]) fault=true; pc=((s[106]|s[107])==0u)?{}u:{next}u; break; }}",target(nodes,t)?).unwrap();return Ok(());
+        BranchVccZero{target:t}|BranchVccNonzero{target:t}=>{
+            let op=if matches!(d.instruction,BranchVccZero{..}){"=="}else{"!="};
+            writeln!(out,"if(!svalid[106]||!svalid[107]) fault=true; pc=((s[106]|s[107]){op}0u)?{}u:{next}u; break; }}",target(nodes,t)?).unwrap();return Ok(());
         },
         BranchSccZero{target:t}=>{
             writeln!(out,"if(!scc_known) fault=true; pc=!scc?{}u:{next}u; break; }}",target(nodes,t)?).unwrap();return Ok(());

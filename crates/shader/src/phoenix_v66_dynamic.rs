@@ -158,15 +158,43 @@ pub fn phoenix_v66_dynamic_table_loads(
     let code = phoenix_v47_graphics_extent(code)?;
     let decoded = xenora_decoder::decode(Architecture::Gfx1030, code).map_err(|_| "V66 decode")?;
     let mut out = Vec::new();
-    // Relocation of control flow is rejected by V58; never record across it.
-    if decoded.iter().any(|n| n.branch_target().is_some()) {
-        return Ok(out);
-    }
+    // PHOENIX_V70_EXEC_REGION: forward branches open structured regions.
+    // Provenance written inside a region is merged away at its target;
+    // transfers are recorded inside a region only when base and index
+    // definitions both predate it. Backward branches clear all tracking.
+    let mut regions: Vec<(usize, [bool; 256])> = Vec::new();
     let mut value: [Option<PhoenixV66Index>; 256] =
         std::array::from_fn(|r| (r <= 105).then(|| PhoenixV66Index::leaf(PhoenixV66Step::Entry(r as u8))));
     let mut origin: [Option<u8>; 256] = std::array::from_fn(|r| (r <= 105).then_some(r as u8));
     let mut zero = [false; 256];
     for item in &decoded {
+        // PHOENIX_V70_EXEC_REGION merge at branch targets (before the read
+        // closure below borrows the value table).
+        while regions.last().is_some_and(|(target, _)| *target == item.offset) {
+            let (_, written) = regions.pop().unwrap();
+            for r in 0..256 {
+                if written[r] {
+                    value[r] = None;
+                    origin[r] = None;
+                    zero[r] = false;
+                }
+            }
+            if let Some((_, parent_written)) = regions.last_mut() {
+                for r in 0..256 {
+                    if written[r] { parent_written[r] = true; }
+                }
+            }
+        }
+        if let Some(target) = item.branch_target() {
+            if target > item.offset {
+                regions.push((target, [false; 256]));
+            } else {
+                value = [None; 256];
+                origin = [None; 256];
+                zero = [false; 256];
+                regions.clear();
+            }
+        }
         let read = |s: ScalarSource, value: &[Option<PhoenixV66Index>; 256]| match s {
             ScalarSource::Immediate(bits) => Some(PhoenixV66Index::leaf(PhoenixV66Step::Const(bits))),
             ScalarSource::Register(r) if r <= 105 => value[usize::from(r)],
@@ -174,7 +202,10 @@ pub fn phoenix_v66_dynamic_table_loads(
         };
         if let Instruction::NativeScalarPointerLoadReg { dst, base, offset, soffset, dwords } = item.instruction {
             let lo = usize::from(base);
-            let root = origin[lo].filter(|o| o % 2 == 0 && *o <= 104 && table_roots.contains(o));
+            // PHOENIX_V70_COMPACT_ORIGIN: a compact one-word root may sit at
+            // an odd SGPR (e.g. s11); it is admitted only when declared
+            // compact, with the reaching zero high word proven below.
+            let root = origin[lo].filter(|o| (o % 2 == 0 || compact_roots.contains(o)) && *o <= 104 && table_roots.contains(o));
             let pair_ok = root.is_some_and(|o| {
                 if compact_roots.contains(&o) { zero[lo + 1] } else { origin[lo + 1] == Some(o + 1) }
             });
@@ -183,15 +214,28 @@ pub fn phoenix_v66_dynamic_table_loads(
                     return Err("V66 dynamic descriptor load must be one aligned buffer descriptor");
                 }
                 let index = value[usize::from(soffset)].ok_or("V66 descriptor index is not a function of user data")?;
-                let mut original = [0u8; 8];
-                original.copy_from_slice(&code[item.offset..item.offset + 8]);
-                out.push(PhoenixV66DynamicTransfer { at: item.offset, dst, dwords, root, offset, index, original });
+                // Inside a divergent region, record only when base and
+                // index definitions predate the region (not written inside
+                // it): skipped-path values must not be assumed.
+                let region_unproven = regions.last().is_some_and(|(_, written)| {
+                    written[lo] || written[lo + 1] || written[usize::from(soffset)]
+                });
+                if !region_unproven {
+                    let mut original = [0u8; 8];
+                    original.copy_from_slice(&code[item.offset..item.offset + 8]);
+                    out.push(PhoenixV66DynamicTransfer { at: item.offset, dst, dwords, root, offset, index, original });
+                }
             }
         }
         // Apply this instruction's SGPR effect. Capture sources first.
         let (prior, prior_origin, prior_zero) = (value, origin, zero);
         match crate::phoenix_v56_sgpr_effect(item.instruction) {
             Some(Some((dst, n))) => {
+                if let Some((_, written)) = regions.last_mut() {
+                    for r in usize::from(dst)..(usize::from(dst) + usize::from(n)).min(256) {
+                        written[r] = true;
+                    }
+                }
                 for r in usize::from(dst)..(usize::from(dst) + usize::from(n)).min(256) {
                     value[r] = None;
                     origin[r] = None;
@@ -226,6 +270,9 @@ pub fn phoenix_v66_dynamic_table_loads(
                     if cycles & 0xf000 == 0x8000 {
                         let dst = usize::from((cycles & 127) as u8);
                         let n = usize::from(((cycles >> 7) & 31) as u8);
+                        if let Some((_, written)) = regions.last_mut() {
+                            for r in dst..(dst + n).min(256) { written[r] = true; }
+                        }
                         for r in dst..(dst + n).min(256) {
                             value[r] = None;
                             origin[r] = None;
@@ -235,6 +282,9 @@ pub fn phoenix_v66_dynamic_table_loads(
                 }
             }
             None => {
+                if let Some((_, written)) = regions.last_mut() {
+                    *written = [true; 256];
+                }
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
@@ -252,6 +302,10 @@ pub fn phoenix_v66_apply_dynamic_transfers(
     transfers: &[PhoenixV66DynamicTransfer],
 ) -> Result<Vec<PhoenixV66DynamicTransfer>, &'static str> {
     let mut kept = Vec::new();
+    // PHOENIX_V70_DESC_LIFETIME: per-destination materialization sequence
+    // (8+seq in the s_nop delay field) encoded in the tag's second word so the lifter can rebind
+    // a reused quad to the exact descriptor materialized at this point.
+    let mut per_dst_seq: std::collections::BTreeMap<u8, u8> = std::collections::BTreeMap::new();
     for t in transfers {
         let Some(bytes) = code.get(t.at..t.at + 8) else { return Err("V66 transfer outside relocated code") };
         if bytes != t.original {
@@ -262,7 +316,11 @@ pub fn phoenix_v66_apply_dynamic_transfers(
         }
         let tag = 0xbf80_8000u32 | (u32::from(t.dwords) << 7) | u32::from(t.dst);
         code[t.at..t.at + 4].copy_from_slice(&tag.to_le_bytes());
-        code[t.at + 4..t.at + 8].copy_from_slice(&0xbf80_0000u32.to_le_bytes());
+        let seq = per_dst_seq.entry(t.dst).or_insert(0);
+        if *seq > 7 { return Err("V66 dynamic descriptor sequence code space exceeded"); }
+        let code_word = 0xbf80_0000u32 | (8 + u32::from(*seq));
+        *seq += 1;
+        code[t.at + 4..t.at + 8].copy_from_slice(&code_word.to_le_bytes());
         kept.push(*t);
     }
     Ok(kept)
@@ -299,7 +357,7 @@ mod tests {
         let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
         let kept = phoenix_v66_apply_dynamic_transfers(&mut code, &t).unwrap();
         assert_eq!(kept.len(), 1);
-        assert_eq!(&code[4..12], &raw(&[0xbf808204, 0xbf800000])[..]);
+        assert_eq!(&code[4..12], &raw(&[0xbf808204, 0xbf800008])[..]); // second word: 8 + per-dst seq 0 (dynamic code space)
         // A second application sees changed bytes and keeps nothing.
         assert!(phoenix_v66_apply_dynamic_transfers(&mut code, &t).unwrap().is_empty());
     }

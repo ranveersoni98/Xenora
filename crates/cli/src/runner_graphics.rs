@@ -161,7 +161,7 @@ fn install_metal_backend(
     graphics.set_phoenix_v16_msaa_factory(move |d,alias|{
         let previous=match alias {Some(t)=>Some(t.as_ref().downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>().ok_or(GraphicsError::Unsupported("MSAA token type"))?),None=>None};
         let fmt=if d.depth{20}else if d.samples>1{28}else{u32::from_le_bytes(d.clear[..4].try_into().unwrap())};
-        let result=msaa_gpu.phoenix_v370_place_typed(d.width,d.height,d.samples,d.depth,usize::try_from(d.bytes).map_err(|_|GraphicsError::InvalidDescriptor)?,previous,fmt).map_err(backend_error)?;
+        let result=msaa_gpu.phoenix_v370_place_typed(d.width,d.height,d.samples,d.depth,usize::try_from(d.bytes).map_err(|_|GraphicsError::InvalidDescriptor)?,previous,fmt,d.mip_levels as usize).map_err(backend_error)?;
         Ok(Arc::new(result) as xenora_loader::graphics::PhoenixV16MsaaToken)
     });
     let clear_gpu=Arc::clone(&gpu);
@@ -338,6 +338,13 @@ fn install_metal_backend(
                     let expanded;
                     let upload_bytes = match tex.format {
                         TextureFormat::Rgba8Unorm => tex.bytes,
+                        TextureFormat::Rgba16Float => {
+                            if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            expanded = xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);
+                            expanded.as_slice()
+                        }
                         TextureFormat::R8Unorm => {
                             if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
                                 return Err(GraphicsError::InvalidDescriptor);
@@ -447,6 +454,8 @@ fn install_metal_backend(
             let bytes=match tex.format {
                 TextureFormat::Rgba8Unorm=>tex.bytes,
                 TextureFormat::R8Unorm=>{expanded=tex.bytes.iter().flat_map(|&r|[r,0,0,255]).collect::<Vec<_>>();expanded.as_slice()},
+                // PHOENIX_V70_FMT10: unpack R10G10B10A2 to the RGBA8 upload format.
+                TextureFormat::Rgba16Float=>{expanded=xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);expanded.as_slice()},
                 _=>return Err(GraphicsError::Unsupported("V46 sampled format")),
             };
             let desc=Rgba8TextureDesc::new(tex.width as usize,tex.height as usize,1).map_err(backend_error)?;
@@ -658,13 +667,19 @@ fn render_sampled(
     let width = draw.texture.width as usize;
     let height = draw.texture.height as usize;
     match draw.texture.format {
-        TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm => {
+        TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm | TextureFormat::Rgba16Float => {
             let expanded;
             let bytes = if draw.texture.format == TextureFormat::R8Unorm {
                 if draw.texture.bytes.len() != draw.texture.format.level_size(draw.texture.width, draw.texture.height) {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
                 expanded = draw.texture.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect::<Vec<u8>>();
+                expanded.as_slice()
+            } else if draw.texture.format == TextureFormat::Rgba16Float {
+                if draw.texture.bytes.len() != draw.texture.format.level_size(draw.texture.width, draw.texture.height) {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                expanded = xenora_loader::graphics::decode_rgba16f_rgba8(draw.texture.bytes);
                 expanded.as_slice()
             } else { draw.texture.bytes };
             let desc = Rgba8TextureDesc::new(width, height, 1).map_err(backend_error)?;
@@ -684,6 +699,15 @@ fn render_sampled(
         }
         TextureFormat::R32Uint => Err(GraphicsError::Unsupported(
             "integer (R32_UINT) texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R11G11B10Float => Err(GraphicsError::Unsupported(
+            "packed-float (R11G11B10_FLOAT) texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R8Uint => Err(GraphicsError::Unsupported(
+            "integer (R8_UINT) texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R32FloatX8X24Typeless => Err(GraphicsError::Unsupported(
+            "typeless depth companion (R32_FLOAT_X8X24) texture sampling in the native RGBA8 renderer",
         )),
         TextureFormat::Bc1Unorm => {
             let row_pitch = width.div_ceil(4) * 8;

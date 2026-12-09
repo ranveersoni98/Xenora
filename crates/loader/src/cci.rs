@@ -2062,6 +2062,37 @@ fn phoenix_v161_capture_code(code:&[u8],stage:&str,kind:&str){
         Err(e)=>eprintln!("[PHOENIX-V161-CAPTURE] open error: {e}"),
     }
 }
+// PHOENIX_V70_SLOT86_CAPTURE: the V42 numeric admission path bypasses the
+// V8 probe, so the graphics shaders that actually reach Slot86 pipeline
+// creation were never captured. Record each distinct numeric program (code
+// bytes plus its record census) at admission time, behind the same opt-in
+// capture directory. Local diagnostic only; never committed to Git.
+pub fn phoenix_v70_capture_slot86(code:&[u8],stage:&str,record:&NativeRecordCensus){
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    use std::io::Write;
+    let Some(dir)=std::env::var_os("XENORA_PHOENIX_CAPTURE_DIR") else{return;};
+    if code.is_empty()||code.len()>1024*1024{return;}
+    static COUNT:AtomicUsize=AtomicUsize::new(0);
+    static SEEN:std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>>=std::sync::OnceLock::new();
+    use std::hash::{Hash,Hasher};
+    let mut h=std::hash::DefaultHasher::new();stage.hash(&mut h);code.hash(&mut h);let key=h.finish();
+    let Ok(mut seen)=SEEN.get_or_init(||std::sync::Mutex::new(std::collections::HashSet::new())).lock() else{return;};
+    if !seen.insert(key){return;}
+    let n=COUNT.fetch_add(1,Ordering::Relaxed);if n>=512{return;}
+    drop(seen);
+    let base=std::path::PathBuf::from(dir).join(format!("phoenix-{}-{n:03}-{stage}-slot86",std::process::id()));
+    let mut bin=base.clone();bin.set_extension("rdna");
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&bin){
+        Ok(mut f)=>if let Err(e)=f.write_all(code){drop(f);let _=std::fs::remove_file(&bin);eprintln!("[PHOENIX-V70-CAPTURE] write error: {e}");},
+        Err(e)=>{eprintln!("[PHOENIX-V70-CAPTURE] open error: {e}");return;}
+    }
+    let mut txt=base.clone();txt.set_extension("txt");
+    if let Ok(mut f)=std::fs::OpenOptions::new().write(true).create_new(true).open(&txt){
+        let _=writeln!(f,"stage={stage} hash={key:#x} bytes={} wave32={} vgprs={} roots={:?} used={:?}",code.len(),record.wave32,record.vgprs,record.roots,record.used);
+    }
+    eprintln!("[PHOENIX-V70-CAPTURE] {} bytes={} hash={key:#x}",bin.display(),code.len());
+}
+
 #[cfg(test)]
 #[test]
 #[ignore="explicit local shader corpus required"]

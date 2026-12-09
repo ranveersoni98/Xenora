@@ -452,8 +452,19 @@ impl GpuDescriptorHandle {
 pub enum TextureFormat {
     Rgba8Unorm,
     R8Unorm,
+    /// DXGI R8_UINT (62), 1 byte per texel (integer, not normalized).
+    R8Uint,
     R32Uint,
     Bc1Unorm,
+    /// DXGI R16G16B16A16_FLOAT (10), 8 bytes per texel (four half floats).
+    Rgba16Float,
+    /// DXGI R11G11B10_FLOAT (26), 4 bytes per texel (packed 11/11/10
+    /// floats). Distinct from R9G9B9E5_SHAREDEXP (67), which has no
+    /// TextureFormat variant: it is only admitted as a null descriptor.
+    R11G11B10Float,
+    /// DXGI R32_FLOAT_X8X24_TYPELESS (21), 8 bytes per texel: the typeless
+    /// SRV companion of D32_FLOAT_S8X24_UINT (19) depth resources.
+    R32FloatX8X24Typeless,
 }
 
 impl TextureFormat {
@@ -463,8 +474,12 @@ impl TextureFormat {
         match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Some(Self::Rgba8Unorm),
             61 => Some(Self::R8Unorm),
+            62 => Some(Self::R8Uint),
             DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
+            10 => Some(Self::Rgba16Float),
+            26 => Some(Self::R11G11B10Float),
+            21 => Some(Self::R32FloatX8X24Typeless),
             _ => None,
         }
     }
@@ -472,8 +487,9 @@ impl TextureFormat {
     /// Bytes of one level of `width` × `height` texels.
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
-            Self::Rgba8Unorm | Self::R32Uint => width as usize * height as usize * 4,
-            Self::R8Unorm => width as usize * height as usize,
+            Self::Rgba8Unorm | Self::R32Uint | Self::R11G11B10Float => width as usize * height as usize * 4,
+            Self::Rgba16Float | Self::R32FloatX8X24Typeless => width as usize * height as usize * 8,
+            Self::R8Unorm | Self::R8Uint => width as usize * height as usize,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
     }
@@ -965,7 +981,7 @@ impl RootSignature {
 #[derive(Clone, Copy, Debug)]
 enum Descriptor {
     // V23 non-owning structured buffer view, distinct from raw/typed SRVs.
-    PhoenixV23Structured {base:u64,width:u64,first:u64,count:u32,stride:u32},
+    PhoenixV23Structured {base:u64,width:u64,first:u64,count:u32,stride:u32,extension:u32},
     // A non-owning linear sRGB 1D view, never a normalized RGBA8 2D alias.
     PhoenixV22Srgb1d { address:u64, width:u32, bytes:u64 },
     #[allow(dead_code)]
@@ -994,6 +1010,11 @@ enum Descriptor {
     },
     /// Resource-backed raw buffer view.
     /// Shader execution requires a compatible buffer binding.
+    /// PHOENIX_V71_STRUCTURED_SRV: resource-backed structured buffer view
+    /// (UNKNOWN format, nonzero stride) created by CreateSrv over a placed
+    /// buffer. Range-validated at creation; draw-time execution remains
+    /// unsupported (same status as RawBufferSrv today).
+    StructuredBufferSrv { resource: GraphicsHandle, first: u64, count: u32, stride: u32 },
     RawBufferSrv {
         resource: GraphicsHandle,
         _offset: u64,
@@ -1977,7 +1998,7 @@ struct ProvisionedDxil {
 
 pub type PhoenixV16MsaaToken=Arc<dyn std::any::Any+Send+Sync>;
 #[derive(Clone,Copy,Debug)]
-pub struct PhoenixV16MsaaDesc {pub base:u64,pub bytes:u64,pub width:usize,pub height:usize,pub samples:usize,pub depth:bool,pub clear:[u8;20]}
+pub struct PhoenixV16MsaaDesc {pub base:u64,pub bytes:u64,pub width:usize,pub height:usize,pub samples:usize,pub mip_levels:u32,pub depth:bool,pub clear:[u8;20]}
 type PhoenixV16MsaaFactory=Arc<dyn Fn(PhoenixV16MsaaDesc,Option<&PhoenixV16MsaaToken>)->Result<PhoenixV16MsaaToken,GraphicsError>+Send+Sync>;
 struct PhoenixV16MsaaEntry {device:GraphicsHandle,desc:PhoenixV16MsaaDesc,token:PhoenixV16MsaaToken,state:ResourceStates,phoenix_v368_clear_mask:u32}
 #[derive(Clone,Copy,Debug)]
@@ -2134,7 +2155,7 @@ impl GraphicsContext {
     pub(crate) fn create_phoenix_v16_msaa(&mut self,device:GraphicsHandle,desc:PhoenixV16MsaaDesc)->Result<GraphicsHandle,GraphicsError>{
         if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
         let end=desc.base.checked_add(desc.bytes).ok_or(GraphicsError::InvalidGpuAddress)?;
-        if desc.base==0||desc.bytes==0||desc.bytes>128*1024*1024||desc.base%65536!=0||!matches!(desc.samples,1|2|4|8)||desc.width==0||desc.height==0{return Err(GraphicsError::InvalidDescriptor);}
+        if desc.base==0||desc.bytes==0||desc.bytes>128*1024*1024||desc.base%65536!=0||!matches!(desc.samples,1|2|4|8)||desc.mip_levels==0||desc.mip_levels>16||(desc.samples>1&&desc.mip_levels!=1)||desc.width==0||desc.height==0{return Err(GraphicsError::InvalidDescriptor);}
         if self.phoenix_v16_msaa.len()>=128{return Err(GraphicsError::Unsupported("MSAA resource budget"));}
         let mut alias=None;let mut budget=0u64;let mut spans=std::collections::HashSet::new();
         for x in self.phoenix_v16_msaa.values(){
@@ -4035,8 +4056,13 @@ impl GraphicsContext {
             .map(|format| match format {
                 TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
                 TextureFormat::R8Unorm => 61,
+                TextureFormat::R8Uint => 62,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+                    TextureFormat::Rgba16Float => 10,
+                    TextureFormat::R11G11B10Float => 26,
+                TextureFormat::R32FloatX8X24Typeless => 21,
+                
             })
             .unwrap_or(0);
         // CXXVIII: fail cleanly when the software shadow cannot be allocated.
@@ -4820,8 +4846,13 @@ impl GraphicsContext {
                 dxgi_format: match format {
                     TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
                     TextureFormat::R8Unorm => 61,
+                TextureFormat::R8Uint => 62,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                     TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+                    TextureFormat::Rgba16Float => 10,
+                    TextureFormat::R11G11B10Float => 26,
+                TextureFormat::R32FloatX8X24Typeless => 21,
+                
                 },
             },
         );
@@ -5166,6 +5197,51 @@ impl GraphicsContext {
         dest: CpuDescriptorHandle,
         allow_large: bool,
     ) -> Result<(), GraphicsError> {
+        // PHOENIX_V70_PLACED_SRV: placed resources retained by the V16/V36.8
+        // placement path live in phoenix_v16_msaa, not resources. Admit the
+        // single-sample Texture2D view directly (MSAA views use the
+        // dedicated phoenix_v17_create_msaa_srv path).
+        if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+            if entry.desc.samples != 1 {
+                return Err(GraphicsError::Unsupported(
+                    "placed MSAA SRV uses the MSAA SRV path",
+                ));
+            }
+            if desc.view_dimension != SrvDimension::Texture2D {
+                return Err(GraphicsError::Unsupported(
+                    "SRV dimension other than Texture2D",
+                ));
+            }
+            // PHOENIX_V70_PLACED_SRV_MIPS: mipmapped placements (rerun #27:
+            // fmt26 five-mip chain) take whole-resource and per-mip views
+            // (rerun #28 creates SRVs starting at mip 1); the range must
+            // fit inside the placed level count. Descriptor::Srv records
+            // the starting level; sampling levels beyond 0 on placed
+            // resources remains unsupported downstream.
+            let mip_end_ok = desc.mip_levels == u32::MAX
+                || desc.most_detailed_mip.checked_add(desc.mip_levels)
+                    .is_some_and(|end| end <= entry.desc.mip_levels);
+            if desc.mip_levels == 0
+                || desc.most_detailed_mip >= entry.desc.mip_levels
+                || !mip_end_ok {
+                return Err(GraphicsError::Unsupported(
+                    "SRV mip range outside the resource",
+                ));
+            }
+            let format = TextureFormat::from_dxgi(desc.format)
+                .ok_or(GraphicsError::Unsupported("SRV format"))?;
+            let device = entry.device;
+            return self.write_descriptor(
+                dest,
+                DescriptorHeapType::CbvSrvUav,
+                Descriptor::Srv {
+                    resource,
+                    format,
+                    level: desc.most_detailed_mip,
+                },
+                Some(device),
+            );
+        }
         let res = self
             .resources
             .get(&resource)
@@ -5333,11 +5409,11 @@ impl GraphicsContext {
         memory.validate_access(base,usize::try_from(width).map_err(|_|GraphicsError::InvalidDescriptor)?,"read")?;
         Ok(())
     }
-    pub(crate) fn phoenix_v23_create_structured_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,base:u64,width:u64,first:u64,count:u32,stride:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
+    pub(crate) fn phoenix_v23_create_structured_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,base:u64,width:u64,first:u64,count:u32,stride:u32,extension:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
         if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
         Self::phoenix_v23_structured_range(base,width,first,count,stride).ok_or(GraphicsError::InvalidDescriptor)?;
         Self::phoenix_v23_validate_structured_backing(memory,base,width)?;
-        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV23Structured{base,width,first,count,stride},Some(device))
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV23Structured{base,width,first,count,stride,extension},Some(device))
     }
     /// Snapshot only the requested view; preserve count/stride and revalidate
     /// at use time. This does not assume any native T# descriptor encoding.
@@ -5345,7 +5421,7 @@ impl GraphicsContext {
         let (h,i)=self.decode_cpu_descriptor_handle(src.0).ok_or(GraphicsError::InvalidDescriptor)?;
         let heap=self.descriptor_heap(h)?;
         if heap.device!=device{return Err(GraphicsError::InvalidDescriptor);}
-        let Some(Descriptor::PhoenixV23Structured{base,width,first,count,stride})=heap.slots.get(i as usize) else{return Err(GraphicsError::InvalidDescriptor);};
+        let Some(Descriptor::PhoenixV23Structured{base,width,first,count,stride,extension:_})=heap.slots.get(i as usize) else{return Err(GraphicsError::InvalidDescriptor);};
         let (address,bytes)=Self::phoenix_v23_structured_range(base,width,first,count,stride).ok_or(GraphicsError::InvalidDescriptor)?;
         Self::phoenix_v23_validate_structured_backing(memory,base,width)?;
         let mut data=vec![0u8;bytes as usize];memory.read_bytes(address,&mut data)?;
@@ -5495,6 +5571,37 @@ impl GraphicsContext {
 
     /// `CreateConstantBufferView` into a `CBV_SRV_UAV` heap slot.
     /// Create a validated raw buffer SRV over existing storage.
+    pub(crate) fn create_structured_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        first: u64,
+        count: u32,
+        stride: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if count == 0 || stride == 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let start = first.checked_mul(u64::from(stride)).ok_or(GraphicsError::InvalidDescriptor)?;
+        let bytes = u64::from(count).checked_mul(u64::from(stride)).ok_or(GraphicsError::InvalidDescriptor)?;
+        if start.checked_add(bytes).is_none_or(|end| end > res.desc.width) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::StructuredBufferSrv { resource, first, count, stride },
+            Some(device),
+        )
+    }
+
     pub(crate) fn create_raw_buffer_shader_resource_view(
         &mut self,
         resource: GraphicsHandle,
@@ -5779,6 +5886,29 @@ impl GraphicsContext {
         desc: &UnorderedAccessViewDesc,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
+        // PHOENIX_V70_PLACED_UAV: placed single-sample textures retained by
+        // the V16/V36.8 placement path resolve here (see placed SRV).
+        if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+            if entry.desc.samples != 1 {
+                return Err(GraphicsError::Unsupported(
+                    "placed MSAA UAV requires the sample-count-1 path",
+                ));
+            }
+            if desc.element_count == 0 {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let device = entry.device;
+            return self.write_descriptor(
+                dest,
+                DescriptorHeapType::CbvSrvUav,
+                Descriptor::Uav {
+                    resource,
+                    _element_count: desc.element_count,
+                    _stride_bytes: desc.stride_bytes,
+                },
+                Some(device),
+            );
+        }
         let res = self
             .resources
             .get(&resource)
@@ -7559,12 +7689,13 @@ impl GraphicsContext {
                     let (w, h) = (dst_res.desc.width as u32, dst_res.desc.height);
                     let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
                     let min_row_bytes = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint => lw as usize * 4,
-                        TextureFormat::R8Unorm => lw as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R11G11B10Float => lw as usize * 4,
+                        TextureFormat::Rgba16Float | TextureFormat::R32FloatX8X24Typeless => lw as usize * 8,
+                        TextureFormat::R8Unorm | TextureFormat::R8Uint => lw as usize,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::Rgba16Float | TextureFormat::R11G11B10Float | TextureFormat::R32FloatX8X24Typeless => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -8854,6 +8985,25 @@ impl GraphicsContext {
         format: TextureFormat,
         level: u32,
     ) -> Result<(TextureFormat, u32, u32, Vec<u8>), GraphicsError> {
+        // PHOENIX_V70_PLACED_FMT10: placed resources retained by the V16/V36.8
+        // placement path live in phoenix_v16_msaa, not resources; read their
+        // single level directly from the placed guest VA range.
+        if !self.resources.contains_key(&resource) {
+            if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+                if entry.desc.samples != 1 || level != 0 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                let w = u32::try_from(entry.desc.width).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                let h = u32::try_from(entry.desc.height).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                let size = format.level_size(w, h);
+                if size > entry.desc.bytes as usize {
+                    return Err(GraphicsError::IndexOutOfRange);
+                }
+                let mut bytes = vec![0u8; size];
+                memory.read_bytes(entry.desc.base, &mut bytes).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                return Ok((format, w, h, bytes));
+            }
+        }
         let texture = self.resources.get(&resource)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
         if texture.desc.dimension != ResourceDimension::Texture2D
@@ -9722,6 +9872,53 @@ impl GraphicsContext {
     }
 }
 
+/// PHOENIX_V70_FMT10: unpack packed R10G10B10A2 texels to RGBA8 bytes
+/// (10-bit channels renormalized to 8 bits; the 2-bit alpha expands by 85).
+/// PHOENIX_V70_FMT10: convert R16G16B16A16_FLOAT texels to RGBA8 bytes
+/// (half floats clamped to [0,1] and rounded to the nearest byte).
+pub fn decode_rgba16f_rgba8(bytes: &[u8]) -> Vec<u8> {
+    fn half_to_f32(h: u16) -> f32 {
+        let sign = (h >> 15) & 1 == 1;
+        let exp = (h >> 10) & 0x1f;
+        let mant = (h & 0x3ff) as f32;
+        let v = if exp == 0 {
+            mant / 1024.0 * (2f32).powi(-14)
+        } else if exp == 31 {
+            if mant == 0.0 { f32::INFINITY } else { f32::NAN }
+        } else {
+            (1.0 + mant / 1024.0) * (2f32).powi(exp as i32 - 15)
+        };
+        if sign { -v } else { v }
+    }
+    fn to_u8(v: f32) -> u8 {
+        if !v.is_finite() {
+            return if v == f32::INFINITY { 255 } else { 0 };
+        }
+        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for px in bytes.as_chunks::<8>().0 {
+        for i in 0..4 {
+            let h = u16::from_le_bytes([px[2 * i], px[2 * i + 1]]);
+            out.push(to_u8(half_to_f32(h)));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v70_rgba16f_decode() {
+    // 1.0, 0.5, 0.0, -1.0 as half bits, plus a subnormal and inf/nan clamp.
+    let h = |v: u16| v.to_le_bytes();
+    let mut bytes = Vec::new();
+    bytes.extend(h(0x3c00)); bytes.extend(h(0x3800)); bytes.extend(h(0x0000)); bytes.extend(h(0xbc00));
+    bytes.extend(h(0x7c00)); bytes.extend(h(0x7e00)); bytes.extend(h(0x03ff)); bytes.extend(h(0x3555));
+    assert_eq!(decode_rgba16f_rgba8(&bytes), vec![255, 128, 0, 0, 255, 0, 0, 85]);
+    assert_eq!(TextureFormat::from_dxgi(10), Some(TextureFormat::Rgba16Float));
+    assert_eq!(TextureFormat::Rgba16Float.level_size(4, 2), 64);
+}
+
 /// Row-major RGBA8 texels of a bound texture level.
 fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     let (width, height) = (texture.width as usize, texture.height as usize);
@@ -9731,11 +9928,23 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     match texture.format {
         TextureFormat::Rgba8Unorm => Ok(texture.bytes.to_vec()),
         TextureFormat::R8Unorm => Ok(texture.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect()),
+        TextureFormat::Rgba16Float => Ok(decode_rgba16f_rgba8(texture.bytes)),
         // The software reference renders RGBA8 only. An integer texel cannot be
         // reinterpreted as colour without inventing a conversion, so sampling a
         // R32_UINT view through this path is an explicit unsupported operation.
         TextureFormat::R32Uint => Err(GraphicsError::Unsupported(
             "integer (R32_UINT) texture sampling in the RGBA8 reference renderer",
+        )),
+        // R11G11B10 texels are unpacked to float3 by hardware sampling;
+        // the RGBA8 software reference does not invent that conversion here.
+        TextureFormat::R11G11B10Float => Err(GraphicsError::Unsupported(
+            "packed-float (R11G11B10_FLOAT) texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R8Uint => Err(GraphicsError::Unsupported(
+            "integer (R8_UINT) texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R32FloatX8X24Typeless => Err(GraphicsError::Unsupported(
+            "typeless depth companion (R32_FLOAT_X8X24) texture sampling in the RGBA8 reference renderer",
         )),
         TextureFormat::Bc1Unorm => {
             let blocks_wide = width.div_ceil(4);
@@ -11524,7 +11733,7 @@ mod phoenix_v6_texture_tests {
 #[test]
 fn phoenix_v16_msaa_lifetime_and_alias_identity(){
     let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,depth:false,clear:[0;20]};
+    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
     assert!(g.create_phoenix_v16_msaa(dev,desc).is_err());
     g.set_phoenix_v16_msaa_factory(|_,alias|Ok(alias.cloned().unwrap_or_else(||Arc::new(123u32))));
     let a=g.create_phoenix_v16_msaa(dev,desc).unwrap();let b=g.create_phoenix_v16_msaa(dev,PhoenixV16MsaaDesc{depth:true,..desc}).unwrap();
@@ -11539,7 +11748,7 @@ fn phoenix_v16_msaa_lifetime_and_alias_identity(){
 #[test]
 fn phoenix_v17_msaa_srv_lifetime(){
     let mut g=GraphicsContext::new();let dev=g.create_device().unwrap();let other=g.create_device().unwrap();
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,depth:false,clear:[0;20]};
+    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
     g.set_phoenix_v16_msaa_factory(|_,alias|Ok(alias.cloned().unwrap_or_else(||Arc::new(123u32))));
     let r=g.create_phoenix_v16_msaa(dev,desc).unwrap();let heap=g.create_descriptor_heap(dev,0,2,true).unwrap();let dest=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
     let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let foreign_dest=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
@@ -11555,7 +11764,7 @@ fn phoenix_v17_msaa_srv_lifetime(){
 fn phoenix_v18_attachment_view_validation(){
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
     g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
-    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,depth:false,clear:[0;20]};
+    let desc=PhoenixV16MsaaDesc{base:0x1c57c00000,bytes:0x400000,width:1,height:1,samples:4,mip_levels:1,depth:false,clear:[0;20]};
     let h=g.create_phoenix_v16_msaa(d,desc).unwrap();assert!(g.phoenix_v18_validate_attachment(d,h,false,28).is_ok());assert!(g.phoenix_v18_validate_attachment(other,h,false,28).is_err());assert!(g.phoenix_v18_validate_attachment(d,h,true,20).is_err());
     let z=g.create_phoenix_v16_msaa(d,PhoenixV16MsaaDesc{base:desc.base+desc.bytes,depth:true,..desc}).unwrap();assert!(g.phoenix_v18_validate_attachment(d,z,true,20).is_ok());assert!(g.phoenix_v18_validate_attachment(d,z,true,19).is_err());assert_eq!(g.resource_state(z).unwrap(),ResourceStates(0xc0));
 }
@@ -11633,12 +11842,12 @@ fn phoenix_v23_structured_bounds_and_live_snapshot(){
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();let h=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(h).unwrap();
     let mut m=GuestMemory::new();m.wave48_configure_gpu_va(4).unwrap();let base=m.wave49_commit_gpu_va(0x200000).unwrap();
     assert_eq!(GraphicsContext::phoenix_v23_structured_range(base,2048,0,1,2048),Some((base,2048)));
-    g.phoenix_v23_create_structured_srv(d,&m,base,4096,1,1,2048,dst).unwrap();
+    g.phoenix_v23_create_structured_srv(d,&m,base,4096,1,1,2048,0,dst).unwrap();
     m.write_bytes(base+2048,&[1,2,3,4]).unwrap();let (count,stride,data)=g.phoenix_v23_structured_snapshot(d,&m,dst).unwrap();assert_eq!((count,stride,data.len()),(1,2048,2048));assert_eq!(&data[..4],&[1,2,3,4]);
     m.write_bytes(base+2048,&[5,6,7,8]).unwrap();assert_eq!(&g.phoenix_v23_structured_snapshot(d,&m,dst).unwrap().2[..4],&[5,6,7,8]);
     assert!(g.phoenix_v23_structured_snapshot(other,&m,dst).is_err());
-    for (first,count,stride) in [(2,1,2048),(0,0,2048),(0,1,2049),(0,1,3),(u64::MAX,1,2048)]{assert!(g.phoenix_v23_create_structured_srv(d,&m,base,4096,first,count,stride,dst).is_err());}
-    assert!(g.phoenix_v23_create_structured_srv(d,&m,base+0x200000,2048,0,1,2048,dst).is_err());
+    for (first,count,stride) in [(2,1,2048),(0,0,2048),(0,1,2049),(0,1,3),(u64::MAX,1,2048)]{assert!(g.phoenix_v23_create_structured_srv(d,&m,base,4096,first,count,stride,0,dst).is_err());}
+    assert!(g.phoenix_v23_create_structured_srv(d,&m,base+0x200000,2048,0,1,2048,0,dst).is_err());
 }
 #[cfg(test)]
 #[test]
@@ -12379,7 +12588,7 @@ fn phoenix_v36_9_alpha_view_lifetime(){
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
     g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
     let mut clear=[0u8;20];clear[..4].copy_from_slice(&65u32.to_le_bytes());
-    let desc=PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,depth:false,clear};
+    let desc=PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,mip_levels:1,depth:false,clear};
     let h=g.create_phoenix_v16_msaa(d,desc).unwrap();
     let heap=g.create_descriptor_heap(d,0,2,true).unwrap();let dest=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
     let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let foreign_dest=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
@@ -12400,7 +12609,7 @@ fn phoenix_v37_0_bgra_view_lifetime(){
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();let other=g.create_device().unwrap();
     g.set_phoenix_v16_msaa_factory(|_,_|Ok(Arc::new(1u32)));
     let mut clear=[0u8;20];clear[..4].copy_from_slice(&87u32.to_le_bytes());
-    let h=g.create_phoenix_v16_msaa(d,PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,depth:false,clear}).unwrap();
+    let h=g.create_phoenix_v16_msaa(d,PhoenixV16MsaaDesc{base:0x100000,bytes:65536,width:2,height:2,samples:1,mip_levels:1,depth:false,clear}).unwrap();
     let heap=g.create_descriptor_heap(d,0,2,true).unwrap();let dst=g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
     let foreign=g.create_descriptor_heap(other,0,1,true).unwrap();let fd=g.cpu_descriptor_handle_for_heap_start(foreign).unwrap();
     assert!(g.phoenix_v370_create_color_srv(h,87,fd).is_err());assert!(g.phoenix_v370_create_color_srv(h,65,dst).is_err());

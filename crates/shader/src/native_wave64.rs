@@ -257,7 +257,7 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
     let mut ds_pending:Option<(u8,String)>=None;
     // A whole 64-lane group is a caller obligation. All lanes execute all
     // barriers, including lanes whose EXEC bit was cleared by CMPX.
-    let wave_ops=instructions.iter().any(|i|matches!(i,Instruction::DataShareSwizzle{..}|Instruction::NativeReadLane{..}|Instruction::NativeCmpxEqU32{..}|Instruction::NativeCndmaskImmediate{..} ) || matches!(i,Instruction::VectorCompare{..}|Instruction::VectorAlu{op:xenora_decoder::VectorAluOp::CndmaskB32,..}));
+    let wave_ops=instructions.iter().any(|i|matches!(i,Instruction::DataShareSwizzle{..}|Instruction::NativeReadLane{..}|Instruction::NativeReadFirstLane{..}|Instruction::NativeCmpxEqU32{..}|Instruction::NativeCndmaskImmediate{..} ) || matches!(i,Instruction::VectorCompare{..}|Instruction::VectorAlu{op:xenora_decoder::VectorAluOp::CndmaskB32,..}));
     if wave_ops {
         let signature="uint lane [[thread_index_in_threadgroup]]) {";
         if !out.contains(signature){return Err("wave kernel signature");}
@@ -377,12 +377,20 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                 writeln!(out,"phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); uint {name}=phoenix_v16_lanes[{lane}u]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
                 scalar[usize::from(dst)]=Some(name);pointer_words[usize::from(dst)]=None;continue;
             }
+            // PHOENIX_V70_READFIRSTLANE: true lane-0 read via the lane
+            // scratch exchange, for any source (uniform or varying).
+            Instruction::NativeReadFirstLane{dst,src}=>{
+                let value=source(src,&known,&scalar)?;
+                let name=format!("phoenix_v70_rfl_{lane_read_id}");lane_read_id+=1;
+                writeln!(out,"phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); uint {name}=phoenix_v16_lanes[0u]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+                (dst,name)
+            }
             Instruction::NativeCmpxEqU32{src}=>{
                 let value=source(VectorSource::Register(src),&known,&scalar)?;
                 writeln!(out,"phoenix_v16_exec=phoenix_v16_exec && ({value}==0u);").unwrap();wave_masked=true;continue;
             }
             // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
-            Instruction::NativeFmaF32{dst,sources,abs,neg}=>{
+            Instruction::NativeFmaF32{dst,sources,abs,neg,omod,clamp}=>{
                 let mut args=Vec::with_capacity(3);
                 for (i,src) in sources.into_iter().enumerate(){
                     let mut a=source(src,&known,&scalar)?;
@@ -390,11 +398,23 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                     if neg&(1<<i)!=0{a=format!("({a}^0x80000000u)");}
                     args.push(format!("as_type<float>({a})"));
                 }
-                (dst,format!("as_type<uint>(fma({},{},{}))",args[0],args[1],args[2]))
+                let mut e=format!("fma({},{},{})",args[0],args[1],args[2]);
+                if omod!=0{e=format!("({e} * {}f)",[0.0f32,2.0,4.0,0.5][omod as usize]);}
+                if clamp{e=format!("(isnan({e}) ? 0.0f : clamp({e}, 0.0f, 1.0f))");}
+                (dst,format!("as_type<uint>({e})"))
             }
-            Instruction::NativeFmacF32{dst,src0,src1}=>{
-                let a=source(src0,&known,&scalar)?;let b=source(VectorSource::Register(src1),&known,&scalar)?;let c=source(VectorSource::Register(dst),&known,&scalar)?;
-                (dst,format!("as_type<uint>(fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c})))"))
+            Instruction::NativeFmacF32{dst,src0,src1,abs,neg,omod,clamp}=>{
+                let mut a=source(src0,&known,&scalar)?;let mut b=source(src1,&known,&scalar)?;let mut c=source(VectorSource::Register(dst),&known,&scalar)?;
+                if abs&1!=0{a=format!("({a}&0x7fffffffu)");}
+                if neg&1!=0{a=format!("({a}^0x80000000u)");}
+                if abs&2!=0{b=format!("({b}&0x7fffffffu)");}
+                if neg&2!=0{b=format!("({b}^0x80000000u)");}
+                if abs&4!=0{c=format!("({c}&0x7fffffffu)");}
+                if neg&4!=0{c=format!("({c}^0x80000000u)");}
+                let mut e=format!("fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))");
+                if omod!=0{e=format!("({e} * {}f)",[0.0f32,2.0,4.0,0.5][omod as usize]);}
+                if clamp{e=format!("(isnan({e}) ? 0.0f : clamp({e}, 0.0f, 1.0f))");}
+                (dst,format!("as_type<uint>({e})"))
             }
             Instruction::NativeFloatTriple{dst,sources,mode}=>{
                 let a=source(VectorSource::Register(sources[0]),&known,&scalar)?;let b=source(VectorSource::Register(sources[1]),&known,&scalar)?;let c=source(VectorSource::Register(sources[2]),&known,&scalar)?;

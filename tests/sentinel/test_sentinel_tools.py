@@ -42,6 +42,27 @@ class LogAnalyzerTest(unittest.TestCase):
         self.assertIsNone(summary["exit_reason"])
         self.assertEqual(summary["categories"], {})
 
+    def test_trace_buffering_is_bounded_on_marker_heavy_logs(self):
+        def lines():
+            for _ in range(log_analyzer.MAX_TRACE_LINES + 5_000):
+                yield "trace stage=exit entry_steps=1 exit=ProcessExit(0)\n"
+
+        summary = log_analyzer.analyze(lines())
+        self.assertEqual(summary["lines"], log_analyzer.MAX_TRACE_LINES + 5_000)
+        self.assertTrue(summary["trace_truncated"])
+
+    def test_signature_storage_is_bounded(self):
+        def lines():
+            for i in range(log_analyzer.MAX_SIGNATURES + 10):
+                yield f"thread 'm' panicked at module{i}.rs:1:1\n"
+
+        summary = log_analyzer.analyze(lines())
+        self.assertTrue(summary["signatures_truncated"])
+        self.assertEqual(
+            summary["categories"]["panic"]["unique_signatures"],
+            log_analyzer.MAX_SIGNATURES,
+        )
+
     def test_compare_reports_introduced_and_resolved(self):
         base = log_analyzer.analyze(iter(["MemoryFault(UnmappedAddress(0x1))\n"]))
         current = log_analyzer.analyze(iter(["thread 'm' panicked at x.rs:1:1\n"]))

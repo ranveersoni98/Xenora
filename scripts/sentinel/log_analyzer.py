@@ -19,6 +19,11 @@ from collections import Counter
 from pathlib import Path
 
 SCHEMA_VERSION = 1
+# Hard bounds so marker-heavy logs (millions of relevant lines) stay
+# memory-bounded: trace-marker lines retained for the reused summarizer,
+# and distinct normalized failure signatures retained per analyzer run.
+MAX_TRACE_LINES = 200_000
+MAX_SIGNATURES = 10_000
 
 HOME_PATH = re.compile(r"/(?:Users|home)/[^/\s:'\"]+")
 HEX = re.compile(r"0x[0-9a-fA-F]+")
@@ -88,26 +93,38 @@ def analyze(lines):
     examples = {}
     final_stage = None
     line_count = 0
+    trace_truncated = False
+    signatures_truncated = False
     # Trace summarizer consumes an iterable once; keep only lines that can
-    # match its patterns so very large logs are never fully buffered.
+    # match its patterns so very large logs are never fully buffered, and
+    # stop retaining them entirely once the cap is reached.
     buffered_for_trace = []
     trace_markers = ("[com-activate]", "[service-leave]", "[service-enter]",
                      "trace stage=exit", "trace graphics")
     for line in lines:
         line_count += 1
         if any(marker in line for marker in trace_markers):
-            buffered_for_trace.append(line)
+            if len(buffered_for_trace) < MAX_TRACE_LINES:
+                buffered_for_trace.append(line)
+            else:
+                trace_truncated = True
         stage = stage_of(line)
         if stage:
             final_stage = stage
         category = classify(line)
         if category:
             key = normalize(line)
-            normalized_counts[(category, key)] += 1
-            examples.setdefault((category, key), key)
+            signature = (category, key)
             entry = categories.setdefault(category, {"count": 0, "unique_signatures": set()})
             entry["count"] += 1
-            entry["unique_signatures"].add(key)
+            if signature in normalized_counts:
+                normalized_counts[signature] += 1
+            elif len(normalized_counts) < MAX_SIGNATURES:
+                normalized_counts[signature] = 1
+                examples[signature] = key
+                entry["unique_signatures"].add(key)
+            else:
+                signatures_truncated = True
     trace = trace_summary(buffered_for_trace)
     top = [
         {"category": category, "count": count, "example": examples[(category, key)]}
@@ -116,6 +133,8 @@ def analyze(lines):
     return {
         "schema_version": SCHEMA_VERSION,
         "lines": line_count,
+        "trace_truncated": trace_truncated,
+        "signatures_truncated": signatures_truncated,
         "final_stage": final_stage,
         "exit_reason": trace.get("exit_reason"),
         "trace_graphics": trace.get("graphics"),

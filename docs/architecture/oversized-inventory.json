@@ -14256,7 +14256,7 @@
   {
    "category": "other",
    "generated": false,
-   "lines": 2877,
+   "lines": 2892,
    "path": "CHANGELOG.md"
   },
   {
@@ -39939,6 +39939,6 @@
   }
  ],
  "schema_version": 1,
- "total_classified_lines": 1007862,
+ "total_classified_lines": 1007878,
  "tracked_files": 3247
 }

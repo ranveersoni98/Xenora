@@ -171,6 +171,37 @@ benchmark was run.
   temporary-volume free-space check. `--self-test` unchanged (no GPU
   pipeline smoke test is claimed).
 
+## V74.1 Resonance update
+
+- **Core Audio is now the automatic default.** `XENORA_AUDIO_OUTPUT` unset
+  selects native CoreAudio on supported macOS; explicit `coreaudio` still
+  fails loudly on open errors, `offline` remains the deterministic headless
+  mode, and automatic open failures fall back to offline capture with
+  `GuestAudioDiagnostics::coreaudio_fallback` recorded and counted (never
+  fake playback). Only `crates/loader/src/services/xaudio2_audio.rs`
+  selection logic changed; no open Phoenix PR touches the audio files.
+  Verified on Apple M5: the three previously env-gated ignored native tests
+  (`guest_audio_stream`, `guest_xaudio2_callbacks`, xtre `native_audio`)
+  now pass **without** the env var (rendered frames consumed by the native
+  callback), explicit-offline headless tests still pass, and new unit tests
+  cover the selection matrix and fallback latch.
+- **Doctor audio reporting:** `audio_backend_configured` fact + PASS/FAIL
+  check mirroring the runtime policy (invalid values fail), plus the
+  documented fallback policy check. Doctor 2.1 facts from V74 remain.
+- **Sentinel hardening:** log analyzer now caps retained trace-marker
+  lines (200k) and distinct signatures (10k) with explicit
+  `trace_truncated`/`signatures_truncated` flags — bounded even on
+  marker-heavy logs. New cache tool (`scripts/sentinel/cache_tool.py`):
+  inventory of verified Xenora cache roots + `target/` reporting, dry-run
+  by default, exact confirmation string required, symlinked roots refused,
+  saves never touched.
+- **Configuration architecture** documented in `docs/configuration.md`
+  (precedence, stable audio/storage variables, opt-in trace flags, and a
+  future unification proposal that preserves Phoenix flags).
+- **Architecture review strengthened:** per-file shared-state/coupling
+  notes and the long-term audio subsystem organization added to
+  `module-migration-map.md`. Still read-only — nothing was restructured.
+
 ## Research record
 
 See [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) for what

@@ -85,7 +85,7 @@ Play the original combined XAudio2 and WASAPI audio fixture on the default
 macOS output device:
 
 ```sh
-XENORA_AUDIO_OUTPUT=coreaudio cargo run --locked -p xenora -- \
+cargo run --locked -p xenora -- \
     run --experimental --pe fixtures/pe/audio-stream/audio-stream.exe --max-steps 2000000
 ```
 

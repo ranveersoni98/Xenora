@@ -105,9 +105,11 @@ fn guest_xaudio2_callback_gain_is_immediate_but_ordinary_operations_wait() {
 #[test]
 #[ignore = "requires an available CoreAudio output device and XENORA_AUDIO_OUTPUT=coreaudio"]
 fn guest_xaudio2_samples_reach_native_output() {
-    assert_eq!(
+    // Core Audio is the automatic default; an explicit offline override
+    // would make this native-output assertion meaningless.
+    assert_ne!(
         std::env::var("XENORA_AUDIO_OUTPUT").as_deref(),
-        Ok("coreaudio")
+        Ok("offline")
     );
     let state = run_fixture(Arc::new(SystemClock), "native", 0);
     let diagnostics = state.guest_audio_diagnostics();

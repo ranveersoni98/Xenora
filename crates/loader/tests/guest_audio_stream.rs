@@ -102,9 +102,11 @@ fn guest_sustains_xaudio2_and_wasapi_for_twenty_four_quanta() {
 #[test]
 #[ignore = "requires an available CoreAudio output device and XENORA_AUDIO_OUTPUT=coreaudio"]
 fn guest_sustains_both_audio_apis_on_native_output() {
-    assert_eq!(
+    // Core Audio is the automatic default; an explicit offline override
+    // would make this native-output assertion meaningless.
+    assert_ne!(
         std::env::var("XENORA_AUDIO_OUTPUT").as_deref(),
-        Ok("coreaudio")
+        Ok("offline")
     );
     let state = run_stream(Arc::new(SystemClock), false);
     let native = state

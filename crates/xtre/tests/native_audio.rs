@@ -8,9 +8,11 @@ use xenora_xtre::{ApplicationConfig, RuntimeSession};
 #[test]
 #[ignore = "requires an available CoreAudio output device and XENORA_AUDIO_OUTPUT=coreaudio"]
 fn realtime_xtre_plays_the_authored_xaudio2_and_wasapi_stream() {
-    assert_eq!(
+    // Core Audio is the automatic default; an explicit offline override
+    // would make this native-output assertion meaningless.
+    assert_ne!(
         std::env::var("XENORA_AUDIO_OUTPUT").as_deref(),
-        Ok("coreaudio")
+        Ok("offline")
     );
     let image = include_bytes!("../../../fixtures/pe/audio-stream/audio-stream.exe");
     let config = ApplicationConfig::single("audio-stream.exe", image.to_vec(), 0);

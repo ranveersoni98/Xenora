@@ -89,3 +89,50 @@ fn guest_dstorage_queries_report_queue_state_and_exact_layouts() {
         .unwrap();
     assert_success(&run, "ordinary queue query PE invocation");
 }
+
+#[test]
+fn guest_dstorage_reuses_positioned_read_buffers_in_queue_order() {
+    let scratch = build_fixture("guest-dstorage-reuse");
+    fs::write(
+        scratch.0.join("ds-reuse.rpf"),
+        [
+            0x31, 0x00, 0xe7, 0x53, 0x4a, 0x55, 0x00, 0xd1, 0x8e, 0xf3, 0x2d, 0xff,
+        ],
+    )
+    .unwrap();
+
+    let run = fixture_command(&scratch, "dstorage-reuse.exe")
+        .env_remove("XENORA_ASSET_SNAPSHOT")
+        .env_remove("XENORA_ASSET_SNAPSHOT_EXTRA")
+        .env("XENORA_ASSET_STREAM_ROOT", &scratch.0)
+        .env("XENORA_DS_FILE_WORKERS", "2")
+        .env("XENORA_DS_REQUEST_TRACE", "1")
+        .output()
+        .unwrap();
+    assert_success(&run, "ordinary positioned-read PE invocation");
+
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains(
+            "[phoenix-cxiii] admitted name=\"ds-reuse.rpf\" bytes=12 total=12 mode=stream"
+        ),
+        "missing native file admission in stderr:\n{stderr}",
+    );
+    let expected_fields = [
+        "completed=3",
+        "failed=1",
+        "worker_jobs=4",
+        "worker_batch=2",
+        "worker_read_bytes=12",
+        "worker_input_growths=2",
+    ];
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains("[DS-DRAIN]")
+                && expected_fields
+                    .iter()
+                    .all(|expected| line.split_whitespace().any(|field| field == *expected))
+        }),
+        "missing two-worker positioned-read reuse in stderr:\n{stderr}",
+    );
+}

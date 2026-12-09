@@ -1340,7 +1340,7 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
 
 ## `crates/loader/src/memory.rs` (6,601 lines)
 
-- Category: production; generated: False; stem references in other Rust files: 576
+- Category: production; generated: False; stem references in other Rust files: 578
 - Top-level items: 66 (const×15, enum×5, fn×7, impl×11, mod×17, struct×11); embedded `#[test]`: 59; `unsafe` occurrences: 1; section banners: 0
 - Item map (first 160):
 
@@ -1998,7 +1998,7 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
 
 ## `crates/loader/src/services/files.rs` (4,628 lines)
 
-- Category: production; generated: False; stem references in other Rust files: 105
+- Category: production; generated: False; stem references in other Rust files: 106
 - Top-level items: 136 (const×29, enum×1, fn×93, impl×4, mod×4, struct×5); embedded `#[test]`: 16; `unsafe` occurrences: 0; section banners: 7
 - Item map (first 160):
 
@@ -2994,7 +2994,7 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
   - L2912 `fn guest_file_api_mode_disk_space_and_heap_queries`
   - L2942 `fn guest_gdk_process_queue_slot_stores_and_answers_as_documented`
 
-## `CHANGELOG.md` (2,892 lines)
+## `CHANGELOG.md` (2,900 lines)
 
 - Category: other; generated: False; stem references in other Rust files: n/a
 - Non-Rust file; see line count and category above.
@@ -4906,6 +4906,73 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
 - Category: tests; generated: False; stem references in other Rust files: n/a
 - Non-Rust file; see line count and category above.
 
+## `crates/cli/src/doctor.rs` (1,610 lines)
+
+- Category: production; generated: False; stem references in other Rust files: 4
+- Top-level items: 60 (const×3, enum×3, fn×45, impl×3, mod×3, struct×3); embedded `#[test]`: 6; `unsafe` occurrences: 2; section banners: 0
+- Item map (first 160):
+
+  - L18 `mod devices`
+  - L20 `mod microsoft_game_config`
+  - L22 `const USAGE`
+  - L24 `const SCHEMA_VERSION`
+  - L25 `const XENORA_VERSION`
+  - L28 `enum Status`
+  - L36 `impl Status`
+  - L49 `struct Check`
+  - L56 `impl Check`
+  - L73 `enum Fact`
+  - L79 `struct Report`
+  - L84 `impl Report`
+  - L120 `fn exit_code_for`
+  - L129 `struct Inputs`
+  - L142 `enum Mode`
+  - L148 `fn command`
+  - L206 `fn gather`
+  - L765 `fn device_check`
+  - L777 `fn requested_check`
+  - L792 `fn check_manifest`
+  - L819 `fn self_test_checks`
+  - L893 `fn probe_dir`
+  - L898 `fn self_test_save_roundtrip`
+  - L922 `fn self_test_import_csv`
+  - L938 `fn self_test_decoder`
+  - L945 `fn self_test_media_clock`
+  - L970 `fn self_test_input_transition`
+  - L997 `fn self_test_filesystem_roundtrip`
+  - L1009 `fn self_test_configuration`
+  - L1013 `fn self_test_profile_fixture`
+  - L1032 `fn self_test_cache_roots`
+  - L1045 `fn xenora_cache_roots`
+  - L1057 `fn dev_tool_checks`
+  - L1082 `fn first_safe_line`
+  - L1088 `fn safe_label`
+  - L1098 `fn storage_free_kib`
+  - L1121 `fn temp_writable_probe`
+  - L1130 `fn target_triple`
+  - L1134 `fn render`
+  - L1142 `fn render_text`
+  - L1215 `fn json_escape`
+  - L1231 `fn render_json`
+  - L1278 `fn markdown_escape`
+  - L1282 `fn render_markdown`
+  - L1321 `fn usage_error`
+  - L1327 `fn macos_release`
+  - L1345 `fn macos_release`
+  - L1351 `fn audio_output_policy`
+  - L1363 `fn audio_interpolation_policy`
+  - L1373 `fn macos_build`
+  - L1391 `fn macos_build`
+  - L1399 `fn swap_used_mib`
+  - L1412 `fn swap_used_mib`
+  - L1417 `fn parse_swap_used_mib`
+  - L1436 `fn sysctl_string`
+  - L1450 `fn sysctl_u64`
+  - L1466 `fn read_manifest`
+  - L1502 `fn read_manifest`
+  - L1506 `fn readable_directory`
+  - L1511 `mod tests`
+
 ## `crates/loader/src/services/dxgi.rs` (1,587 lines)
 
 - Category: production; generated: False; stem references in other Rust files: 0
@@ -5005,7 +5072,7 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
 
 ## `crates/loader/src/probe.rs` (1,571 lines)
 
-- Category: production; generated: False; stem references in other Rust files: 163
+- Category: production; generated: False; stem references in other Rust files: 164
 - Top-level items: 17 (enum×1, fn×6, impl×3, struct×7); embedded `#[test]`: 0; `unsafe` occurrences: 0; section banners: 0
 - Item map (first 160):
 
@@ -6441,7 +6508,7 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
 
 ## `crates/loader/src/graphics/frame/execute.rs` (1,328 lines)
 
-- Category: production; generated: False; stem references in other Rust files: 331
+- Category: production; generated: False; stem references in other Rust files: 332
 - Top-level items: 27 (const×5, enum×1, fn×13, impl×3, struct×4, type×1); embedded `#[test]`: 0; `unsafe` occurrences: 0; section banners: 0
 - Item map (first 160):
 
@@ -7239,59 +7306,6 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
   - L1116 `fn new_present_textures`
   - L1146 `mod tests`
 
-## `crates/cli/src/doctor.rs` (1,203 lines)
-
-- Category: production; generated: False; stem references in other Rust files: 4
-- Top-level items: 46 (const×3, enum×3, fn×31, impl×3, mod×3, struct×3); embedded `#[test]`: 4; `unsafe` occurrences: 1; section banners: 0
-- Item map (first 160):
-
-  - L18 `mod devices`
-  - L20 `mod microsoft_game_config`
-  - L22 `const USAGE`
-  - L24 `const SCHEMA_VERSION`
-  - L25 `const XENORA_VERSION`
-  - L28 `enum Status`
-  - L36 `impl Status`
-  - L49 `struct Check`
-  - L56 `impl Check`
-  - L73 `enum Fact`
-  - L79 `struct Report`
-  - L84 `impl Report`
-  - L120 `fn exit_code_for`
-  - L129 `struct Inputs`
-  - L142 `enum Mode`
-  - L148 `fn command`
-  - L206 `fn gather`
-  - L608 `fn device_check`
-  - L620 `fn requested_check`
-  - L635 `fn check_manifest`
-  - L662 `fn self_test_checks`
-  - L708 `fn probe_dir`
-  - L713 `fn self_test_save_roundtrip`
-  - L737 `fn self_test_import_csv`
-  - L753 `fn self_test_decoder`
-  - L760 `fn dev_tool_checks`
-  - L785 `fn first_safe_line`
-  - L791 `fn safe_label`
-  - L801 `fn storage_free_kib`
-  - L824 `fn temp_writable_probe`
-  - L833 `fn target_triple`
-  - L837 `fn render`
-  - L845 `fn render_text`
-  - L918 `fn json_escape`
-  - L934 `fn render_json`
-  - L981 `fn markdown_escape`
-  - L985 `fn render_markdown`
-  - L1024 `fn usage_error`
-  - L1030 `fn macos_release`
-  - L1048 `fn macos_release`
-  - L1053 `fn sysctl_string`
-  - L1067 `fn sysctl_u64`
-  - L1083 `fn read_manifest`
-  - L1119 `fn read_manifest`
-  - L1123 `fn readable_directory`
-  - L1128 `mod tests`
-
 ## `crates/loader/src/services/xg_linear_computer.rs` (1,198 lines)
 
 - Category: production; generated: False; stem references in other Rust files: 4
@@ -8072,7 +8086,7 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
 
 ## `crates/isa/src/semantics.rs` (1,058 lines)
 
-- Category: production; generated: False; stem references in other Rust files: 93
+- Category: production; generated: False; stem references in other Rust files: 94
 - Top-level items: 20 (const×1, enum×15, impl×2, struct×2); embedded `#[test]`: 0; `unsafe` occurrences: 0; section banners: 0
 - Item map (first 160):
 

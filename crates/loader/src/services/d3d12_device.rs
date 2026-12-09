@@ -3411,6 +3411,34 @@ fn cxliii_create_raw_srv_x(
             );
         }
 
+        // PHOENIX_V70_RAWNULL_SRV: the guest creates a placeholder RawSrvX
+        // for an R9G9B9E5 (DXGI 67) 1280x720 layout-0x102 texture with view
+        // base 0 and no backing resource anywhere in the session (rerun
+        // #23). That is a null descriptor: install an unbound Texture2D SRV
+        // (reads return zero on the executing path's null handling) instead
+        // of rejecting the whole call. Bounded to the observed shape.
+        if super::xg_linear_computer::experimental_xg_enabled()
+            && read32(&resource_desc,0)==3 && read32(&resource_desc,32)==67
+            && read32(&resource_desc,36)==1 && read32(&resource_desc,40)==0
+            && read32(&resource_desc,44)==0x102
+            && read16(&resource_desc,28)==1 && read16(&resource_desc,30)==1
+            && (1..=16384).contains(&read64(&resource_desc,16))
+            && (1..=16384).contains(&u64::from(read32(&resource_desc,24)))
+            && read32(&view_desc,0)==67 && read32(&view_desc,4)==4
+            && read32(&view_desc,8)==5768 && read32(&view_desc,16)==0
+            && read32(&view_desc,20)==1 && read32(&view_desc,24)==0
+            && read32(&view_desc,28)==0 && read32(&view_desc,32)==0
+            && read32(&view_desc,36)==0 && read64(&view_desc,40)==0 {
+            let o=objects.lock().unwrap();
+            let slot=decode_view_heap_slot(&o,state,a.rcx,a.r9).ok_or("V70 null RawSrvX destination")?;
+            drop(o);
+            state.graphics.lock().unwrap().create_null_shader_resource_view(
+                crate::graphics::SrvDimension::Texture2D,67,CpuDescriptorHandle(a.r9))
+                .map_err(|_|"V70 null RawSrvX descriptor rejected")?;
+            eprintln!("[PHOENIX-V70-RAWNULL-SRV] format=67 base=0 null=true slot={slot:?} execution=unsupported");
+            return Ok(());
+        }
+
         // PHOENIX_GRAPHICS_BATCH_V6: bounded R8/RGBA8 borrowed texture admission.
         // Do not interpret Texture2D union members as buffer fields.
         if matches!(read32(&resource_desc, 0), 3 | 4) {

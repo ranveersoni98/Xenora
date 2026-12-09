@@ -706,6 +706,9 @@ fn render_sampled(
         TextureFormat::R8Uint => Err(GraphicsError::Unsupported(
             "integer (R8_UINT) texture sampling in the native RGBA8 renderer",
         )),
+        TextureFormat::R32FloatX8X24Typeless => Err(GraphicsError::Unsupported(
+            "typeless depth companion (R32_FLOAT_X8X24) texture sampling in the native RGBA8 renderer",
+        )),
         TextureFormat::Bc1Unorm => {
             let row_pitch = width.div_ceil(4) * 8;
             let desc = Bc1UploadDesc {

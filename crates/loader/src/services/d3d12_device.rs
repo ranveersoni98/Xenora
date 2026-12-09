@@ -4405,7 +4405,9 @@ fn rtv_method(
                             // the guest's mipmapped SW_256B_D texture (rerun #26).
                             // PHOENIX_V70_SRV_FMT62: R8_UINT (62) for the
                             // guest's placed 640x360 texture (rerun #30).
-                            if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 {
+                            // PHOENIX_V70_SRV_FMT21: typeless depth-companion
+                            // SRV (21) over the placed fmt19 depth texture.
+                            if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 {
                                 return Err("unsupported Texture2D SRV format");
                             }
                         } else if buffer {
@@ -4441,7 +4443,7 @@ fn rtv_method(
                             return Err("invalid SRV minimum LOD clamp");
                         }
                         // PHOENIX_V70_SRV_FMT42/26: see null-SRV whitelist above.
-                        if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 {
+                        if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }
@@ -6846,6 +6848,8 @@ fn phoenix_v70_dxgi_format_mapping_distinct() {
     assert!(matches!(TextureFormat::from_dxgi(42), Some(TextureFormat::R32Uint)));
     assert!(matches!(TextureFormat::from_dxgi(61), Some(TextureFormat::R8Unorm)));
     assert!(matches!(TextureFormat::from_dxgi(62), Some(TextureFormat::R8Uint)));
+    assert!(matches!(TextureFormat::from_dxgi(21), Some(TextureFormat::R32FloatX8X24Typeless)));
+    assert_eq!(TextureFormat::R32FloatX8X24Typeless.level_size(2560, 1440), 2560 * 1440 * 8);
     assert_eq!(TextureFormat::R8Uint.level_size(640, 360), 640 * 360);
     assert!(matches!(TextureFormat::from_dxgi(71), Some(TextureFormat::Bc1Unorm)));
     assert!(TextureFormat::from_dxgi(24).is_none(), "R10G10B10A2_UNORM must not alias R16G16B16A16_FLOAT");

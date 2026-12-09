@@ -6419,7 +6419,7 @@
    "lines": 6601,
    "path": "crates/loader/src/memory.rs",
    "section_banners": 0,
-   "stem_reference_files": 576,
+   "stem_reference_files": 578,
    "top_level_item_count": 66,
    "top_level_items": [
     {
@@ -9561,7 +9561,7 @@
    "lines": 4628,
    "path": "crates/loader/src/services/files.rs",
    "section_banners": 7,
-   "stem_reference_files": 105,
+   "stem_reference_files": 106,
    "top_level_item_count": 136,
    "top_level_items": [
     {
@@ -14256,7 +14256,7 @@
   {
    "category": "other",
    "generated": false,
-   "lines": 2892,
+   "lines": 2900,
    "path": "CHANGELOG.md"
   },
   {
@@ -23379,6 +23379,327 @@
   },
   {
    "category": "production",
+   "embedded_test_attributes": 6,
+   "generated": false,
+   "item_kind_counts": {
+    "const": 3,
+    "enum": 3,
+    "fn": 45,
+    "impl": 3,
+    "mod": 3,
+    "struct": 3
+   },
+   "lines": 1610,
+   "path": "crates/cli/src/doctor.rs",
+   "section_banners": 0,
+   "stem_reference_files": 4,
+   "top_level_item_count": 60,
+   "top_level_items": [
+    {
+     "kind": "mod",
+     "line": 18,
+     "name": "devices"
+    },
+    {
+     "kind": "mod",
+     "line": 20,
+     "name": "microsoft_game_config"
+    },
+    {
+     "kind": "const",
+     "line": 22,
+     "name": "USAGE"
+    },
+    {
+     "kind": "const",
+     "line": 24,
+     "name": "SCHEMA_VERSION"
+    },
+    {
+     "kind": "const",
+     "line": 25,
+     "name": "XENORA_VERSION"
+    },
+    {
+     "kind": "enum",
+     "line": 28,
+     "name": "Status"
+    },
+    {
+     "kind": "impl",
+     "line": 36,
+     "name": "Status"
+    },
+    {
+     "kind": "struct",
+     "line": 49,
+     "name": "Check"
+    },
+    {
+     "kind": "impl",
+     "line": 56,
+     "name": "Check"
+    },
+    {
+     "kind": "enum",
+     "line": 73,
+     "name": "Fact"
+    },
+    {
+     "kind": "struct",
+     "line": 79,
+     "name": "Report"
+    },
+    {
+     "kind": "impl",
+     "line": 84,
+     "name": "Report"
+    },
+    {
+     "kind": "fn",
+     "line": 120,
+     "name": "exit_code_for"
+    },
+    {
+     "kind": "struct",
+     "line": 129,
+     "name": "Inputs"
+    },
+    {
+     "kind": "enum",
+     "line": 142,
+     "name": "Mode"
+    },
+    {
+     "kind": "fn",
+     "line": 148,
+     "name": "command"
+    },
+    {
+     "kind": "fn",
+     "line": 206,
+     "name": "gather"
+    },
+    {
+     "kind": "fn",
+     "line": 765,
+     "name": "device_check"
+    },
+    {
+     "kind": "fn",
+     "line": 777,
+     "name": "requested_check"
+    },
+    {
+     "kind": "fn",
+     "line": 792,
+     "name": "check_manifest"
+    },
+    {
+     "kind": "fn",
+     "line": 819,
+     "name": "self_test_checks"
+    },
+    {
+     "kind": "fn",
+     "line": 893,
+     "name": "probe_dir"
+    },
+    {
+     "kind": "fn",
+     "line": 898,
+     "name": "self_test_save_roundtrip"
+    },
+    {
+     "kind": "fn",
+     "line": 922,
+     "name": "self_test_import_csv"
+    },
+    {
+     "kind": "fn",
+     "line": 938,
+     "name": "self_test_decoder"
+    },
+    {
+     "kind": "fn",
+     "line": 945,
+     "name": "self_test_media_clock"
+    },
+    {
+     "kind": "fn",
+     "line": 970,
+     "name": "self_test_input_transition"
+    },
+    {
+     "kind": "fn",
+     "line": 997,
+     "name": "self_test_filesystem_roundtrip"
+    },
+    {
+     "kind": "fn",
+     "line": 1009,
+     "name": "self_test_configuration"
+    },
+    {
+     "kind": "fn",
+     "line": 1013,
+     "name": "self_test_profile_fixture"
+    },
+    {
+     "kind": "fn",
+     "line": 1032,
+     "name": "self_test_cache_roots"
+    },
+    {
+     "kind": "fn",
+     "line": 1045,
+     "name": "xenora_cache_roots"
+    },
+    {
+     "kind": "fn",
+     "line": 1057,
+     "name": "dev_tool_checks"
+    },
+    {
+     "kind": "fn",
+     "line": 1082,
+     "name": "first_safe_line"
+    },
+    {
+     "kind": "fn",
+     "line": 1088,
+     "name": "safe_label"
+    },
+    {
+     "kind": "fn",
+     "line": 1098,
+     "name": "storage_free_kib"
+    },
+    {
+     "kind": "fn",
+     "line": 1121,
+     "name": "temp_writable_probe"
+    },
+    {
+     "kind": "fn",
+     "line": 1130,
+     "name": "target_triple"
+    },
+    {
+     "kind": "fn",
+     "line": 1134,
+     "name": "render"
+    },
+    {
+     "kind": "fn",
+     "line": 1142,
+     "name": "render_text"
+    },
+    {
+     "kind": "fn",
+     "line": 1215,
+     "name": "json_escape"
+    },
+    {
+     "kind": "fn",
+     "line": 1231,
+     "name": "render_json"
+    },
+    {
+     "kind": "fn",
+     "line": 1278,
+     "name": "markdown_escape"
+    },
+    {
+     "kind": "fn",
+     "line": 1282,
+     "name": "render_markdown"
+    },
+    {
+     "kind": "fn",
+     "line": 1321,
+     "name": "usage_error"
+    },
+    {
+     "kind": "fn",
+     "line": 1327,
+     "name": "macos_release"
+    },
+    {
+     "kind": "fn",
+     "line": 1345,
+     "name": "macos_release"
+    },
+    {
+     "kind": "fn",
+     "line": 1351,
+     "name": "audio_output_policy"
+    },
+    {
+     "kind": "fn",
+     "line": 1363,
+     "name": "audio_interpolation_policy"
+    },
+    {
+     "kind": "fn",
+     "line": 1373,
+     "name": "macos_build"
+    },
+    {
+     "kind": "fn",
+     "line": 1391,
+     "name": "macos_build"
+    },
+    {
+     "kind": "fn",
+     "line": 1399,
+     "name": "swap_used_mib"
+    },
+    {
+     "kind": "fn",
+     "line": 1412,
+     "name": "swap_used_mib"
+    },
+    {
+     "kind": "fn",
+     "line": 1417,
+     "name": "parse_swap_used_mib"
+    },
+    {
+     "kind": "fn",
+     "line": 1436,
+     "name": "sysctl_string"
+    },
+    {
+     "kind": "fn",
+     "line": 1450,
+     "name": "sysctl_u64"
+    },
+    {
+     "kind": "fn",
+     "line": 1466,
+     "name": "read_manifest"
+    },
+    {
+     "kind": "fn",
+     "line": 1502,
+     "name": "read_manifest"
+    },
+    {
+     "kind": "fn",
+     "line": 1506,
+     "name": "readable_directory"
+    },
+    {
+     "kind": "mod",
+     "line": 1511,
+     "name": "tests"
+    }
+   ],
+   "unsafe_occurrences": 2
+  },
+  {
+   "category": "production",
    "embedded_test_attributes": 2,
    "generated": false,
    "item_kind_counts": {
@@ -23845,7 +24166,7 @@
    "lines": 1571,
    "path": "crates/loader/src/probe.rs",
    "section_banners": 0,
-   "stem_reference_files": 163,
+   "stem_reference_files": 164,
    "top_level_item_count": 17,
    "top_level_items": [
     {
@@ -30520,7 +30841,7 @@
    "lines": 1328,
    "path": "crates/loader/src/graphics/frame/execute.rs",
    "section_banners": 0,
-   "stem_reference_files": 331,
+   "stem_reference_files": 332,
    "top_level_item_count": 27,
    "top_level_items": [
     {
@@ -34271,257 +34592,6 @@
   },
   {
    "category": "production",
-   "embedded_test_attributes": 4,
-   "generated": false,
-   "item_kind_counts": {
-    "const": 3,
-    "enum": 3,
-    "fn": 31,
-    "impl": 3,
-    "mod": 3,
-    "struct": 3
-   },
-   "lines": 1203,
-   "path": "crates/cli/src/doctor.rs",
-   "section_banners": 0,
-   "stem_reference_files": 4,
-   "top_level_item_count": 46,
-   "top_level_items": [
-    {
-     "kind": "mod",
-     "line": 18,
-     "name": "devices"
-    },
-    {
-     "kind": "mod",
-     "line": 20,
-     "name": "microsoft_game_config"
-    },
-    {
-     "kind": "const",
-     "line": 22,
-     "name": "USAGE"
-    },
-    {
-     "kind": "const",
-     "line": 24,
-     "name": "SCHEMA_VERSION"
-    },
-    {
-     "kind": "const",
-     "line": 25,
-     "name": "XENORA_VERSION"
-    },
-    {
-     "kind": "enum",
-     "line": 28,
-     "name": "Status"
-    },
-    {
-     "kind": "impl",
-     "line": 36,
-     "name": "Status"
-    },
-    {
-     "kind": "struct",
-     "line": 49,
-     "name": "Check"
-    },
-    {
-     "kind": "impl",
-     "line": 56,
-     "name": "Check"
-    },
-    {
-     "kind": "enum",
-     "line": 73,
-     "name": "Fact"
-    },
-    {
-     "kind": "struct",
-     "line": 79,
-     "name": "Report"
-    },
-    {
-     "kind": "impl",
-     "line": 84,
-     "name": "Report"
-    },
-    {
-     "kind": "fn",
-     "line": 120,
-     "name": "exit_code_for"
-    },
-    {
-     "kind": "struct",
-     "line": 129,
-     "name": "Inputs"
-    },
-    {
-     "kind": "enum",
-     "line": 142,
-     "name": "Mode"
-    },
-    {
-     "kind": "fn",
-     "line": 148,
-     "name": "command"
-    },
-    {
-     "kind": "fn",
-     "line": 206,
-     "name": "gather"
-    },
-    {
-     "kind": "fn",
-     "line": 608,
-     "name": "device_check"
-    },
-    {
-     "kind": "fn",
-     "line": 620,
-     "name": "requested_check"
-    },
-    {
-     "kind": "fn",
-     "line": 635,
-     "name": "check_manifest"
-    },
-    {
-     "kind": "fn",
-     "line": 662,
-     "name": "self_test_checks"
-    },
-    {
-     "kind": "fn",
-     "line": 708,
-     "name": "probe_dir"
-    },
-    {
-     "kind": "fn",
-     "line": 713,
-     "name": "self_test_save_roundtrip"
-    },
-    {
-     "kind": "fn",
-     "line": 737,
-     "name": "self_test_import_csv"
-    },
-    {
-     "kind": "fn",
-     "line": 753,
-     "name": "self_test_decoder"
-    },
-    {
-     "kind": "fn",
-     "line": 760,
-     "name": "dev_tool_checks"
-    },
-    {
-     "kind": "fn",
-     "line": 785,
-     "name": "first_safe_line"
-    },
-    {
-     "kind": "fn",
-     "line": 791,
-     "name": "safe_label"
-    },
-    {
-     "kind": "fn",
-     "line": 801,
-     "name": "storage_free_kib"
-    },
-    {
-     "kind": "fn",
-     "line": 824,
-     "name": "temp_writable_probe"
-    },
-    {
-     "kind": "fn",
-     "line": 833,
-     "name": "target_triple"
-    },
-    {
-     "kind": "fn",
-     "line": 837,
-     "name": "render"
-    },
-    {
-     "kind": "fn",
-     "line": 845,
-     "name": "render_text"
-    },
-    {
-     "kind": "fn",
-     "line": 918,
-     "name": "json_escape"
-    },
-    {
-     "kind": "fn",
-     "line": 934,
-     "name": "render_json"
-    },
-    {
-     "kind": "fn",
-     "line": 981,
-     "name": "markdown_escape"
-    },
-    {
-     "kind": "fn",
-     "line": 985,
-     "name": "render_markdown"
-    },
-    {
-     "kind": "fn",
-     "line": 1024,
-     "name": "usage_error"
-    },
-    {
-     "kind": "fn",
-     "line": 1030,
-     "name": "macos_release"
-    },
-    {
-     "kind": "fn",
-     "line": 1048,
-     "name": "macos_release"
-    },
-    {
-     "kind": "fn",
-     "line": 1053,
-     "name": "sysctl_string"
-    },
-    {
-     "kind": "fn",
-     "line": 1067,
-     "name": "sysctl_u64"
-    },
-    {
-     "kind": "fn",
-     "line": 1083,
-     "name": "read_manifest"
-    },
-    {
-     "kind": "fn",
-     "line": 1119,
-     "name": "read_manifest"
-    },
-    {
-     "kind": "fn",
-     "line": 1123,
-     "name": "readable_directory"
-    },
-    {
-     "kind": "mod",
-     "line": 1128,
-     "name": "tests"
-    }
-   ],
-   "unsafe_occurrences": 1
-  },
-  {
-   "category": "production",
    "embedded_test_attributes": 20,
    "generated": false,
    "item_kind_counts": {
@@ -38111,7 +38181,7 @@
    "lines": 1058,
    "path": "crates/isa/src/semantics.rs",
    "section_banners": 0,
-   "stem_reference_files": 93,
+   "stem_reference_files": 94,
    "top_level_item_count": 20,
    "top_level_items": [
     {
@@ -39939,6 +40009,6 @@
   }
  ],
  "schema_version": 1,
- "total_classified_lines": 1007878,
+ "total_classified_lines": 1008786,
  "tracked_files": 3247
 }

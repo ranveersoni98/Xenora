@@ -421,6 +421,12 @@ enum Op {
     },
     Constant(u32),
     Interpolate(u8, u8),
+    /// PHOENIX_V70_BARYCENTRIC: pixel VGPR0/1 hardware barycentric inputs
+    /// (component 0 = I, 1 = J). Seeded at lift entry so direct reads of
+    /// v0/v1 resolve instead of failing as uninitialized. Component order
+    /// follows the in-repo VGPR0=I/VGPR1=J convention; numeric GPU
+    /// verification against Metal barycentric_coord is a follow-up fixture.
+    Barycentric(u8),
     ExportHalf(Value, bool),
     Binary(Binary, Value, Value),
     /// A VOP1 unary operation on the raw dword bits of one value. The result
@@ -648,6 +654,7 @@ pub fn compile_graphics_with_stage_abi(
         });
     }
     let interpolates = interpolated_attributes != 0;
+    let uses_barycentric = pixel.values.iter().any(|(_, op)| matches!(op, Op::Barycentric(_)));
 
     let has_sampling = pixel
         .values
@@ -784,6 +791,9 @@ pub fn compile_graphics_with_stage_abi(
     let mut params = Vec::new();
     if interpolates {
         params.push("VertexOutput input [[stage_in]]".to_string());
+    }
+    if uses_barycentric {
+        params.push("float3 barycentric [[barycentric_coord]]".to_string());
     }
     if synthetic {
         if has_sampling {
@@ -1243,13 +1253,16 @@ fn lift(
     // reserved pixel input VGPR (0 = I, 1 = J); usize::MAX when a read shape
     // is unrecognized, so the input stays live for the whole program.
     let mut pixel_last_read = [0usize; 2];
+    // PHOENIX_V70_BARYCENTRIC: VGPR0/1 read before any write (the hardware
+    // barycentric inputs). Seeded below only when actually read.
+    let mut bary_read = [false; 2];
     if stage == Stage::Pixel {
         // Flow-sensitive: only reads before the first write consume the
         // original barycentric input; later reads see the new definition.
         let mut written = [false; 2];
         for node in decoded {
             let (reads, complete) = phoenix_v70_vgpr_reads(node.instruction);
-            if !complete { pixel_last_read = [usize::MAX; 2]; break; }
+            if !complete { pixel_last_read = [usize::MAX; 2]; bary_read = [true; 2]; break; }
             // Interpolation coordinates always consume the hardware
             // barycentric input: the lifter maps the pair to rasterizer
             // interpolation and ignores the source register, so a prior
@@ -1258,6 +1271,9 @@ fn lift(
             for &r in &reads {
                 if r < 2 && (hardware_read || !written[usize::from(r)]) {
                     pixel_last_read[usize::from(r)] = pixel_last_read[usize::from(r)].max(node.offset);
+                    if !hardware_read {
+                        bary_read[usize::from(r)] = true;
+                    }
                 }
             }
             if let Some((dst, span)) = phoenix_v70_vgpr_write_span(node.instruction) {
@@ -1265,6 +1281,17 @@ fn lift(
                     written[usize::from(r)] = true;
                 }
             }
+        }
+    }
+    // PHOENIX_V70_BARYCENTRIC: seed only inputs the program actually
+    // reads before writing, so unaffected shaders keep identical IR.
+    // Writes still obey pixel_reserved liveness computed above.
+    if stage == Stage::Pixel {
+        if bary_read[0] {
+            registers[0] = Some(ir.push(None, Op::Barycentric(0)));
+        }
+        if bary_read[1] {
+            registers[1] = Some(ir.push(None, Op::Barycentric(1)));
         }
     }
     // PHOENIX_V70_READFIRSTLANE: VGPRs proven lane-uniform (defined from
@@ -3054,6 +3081,10 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             Op::Interpolate(attribute, component) => (
                 format!("interpolate.center_perspective.f32 attr{attribute}[{component}]"),
                 format!("input.parameter{attribute}[{component}]"),
+            ),
+            Op::Barycentric(component) => (
+                format!("barycentric.f32 {component}"),
+                format!("barycentric[{component}]"),
             ),
             Op::Sample2d {
                 u,

@@ -183,6 +183,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Lower small 64-bit guest register additions and subtractions to one ARM64 arithmetic instruction when guest flags are dead. Other operand forms and live-flags paths retain their existing handling (#3012).
+- Stream the validated RGBA buffer directly to the hosted binary presentation consumer, eliminating one supervisor packet allocation and pixel copy per frame (#3012).
 - Use ARM64 polynomial multiplication for guest carry-less multiply when supported. All instruction selectors and independently authored guest vectors passed. Both loaded-host repetitions improved the crypto loop median (#3012).
 - Execute the four guest AES round instructions with ARM64 AES intrinsics when available. The authored crypto loop passed exact-output checks and ran faster through both the interpreter and DBT on an Apple M1 Max (#3012).
 - Write hosted PE frame replies directly from the validated RGBA slice. This removes one worker allocation and full-pixel copy per accepted frame (#3012).
@@ -212,6 +214,8 @@ exact revision and known limitations.
 ### Fixed
 
 - Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.
+
+- Release unpublished link metadata when the ARM64 JIT cannot publish a block. Repeated cache-limit failures no longer grow the link arena, and previously published translations keep their links (#3012).
 
 ### Added
 

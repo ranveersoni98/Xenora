@@ -495,6 +495,43 @@ fn gather(inputs: &Inputs) -> Report {
         ));
     }
 
+    // Audio backend selection mirrors the loader policy
+    // (crates/loader/src/services/xaudio2_audio.rs): explicit env values are
+    // honored verbatim, unset means automatic CoreAudio preference with
+    // offline-capture fallback. Doctor only reports the configured policy;
+    // it does not open a native stream outside --self-test.
+    let configured_backend = match std::env::var("XENORA_AUDIO_OUTPUT").as_deref() {
+        Ok("coreaudio") => "coreaudio",
+        Ok("offline") => "offline",
+        Ok(_) => "invalid",
+        Err(std::env::VarError::NotPresent) => "unset (automatic)",
+        Err(_) => "invalid",
+    };
+    facts.push((
+        "audio_backend_configured",
+        Fact::Text(configured_backend.to_owned()),
+    ));
+    checks.push(Check::new(
+        "audio",
+        "Configured audio backend",
+        if configured_backend == "invalid" {
+            Status::Fail
+        } else {
+            Status::Pass
+        },
+        if configured_backend == "invalid" {
+            "XENORA_AUDIO_OUTPUT must be offline or coreaudio"
+        } else {
+            configured_backend
+        },
+    ));
+    checks.push(Check::new(
+        "audio",
+        "Audio backend policy",
+        Status::Pass,
+        "Core Audio preferred by default on supported macOS; automatic failures fall back to offline capture with a diagnostic",
+    ));
+
     // Compiled-in subsystem inventory. Presence in the binary is a fact;
     // functional verification happens only under --self-test below.
     for (name, detail) in [
@@ -843,9 +880,13 @@ fn render_text(report: &Report, verbose: bool) -> String {
     ));
     let mut current_section = "";
     for check in &report.checks {
-        if matches!(check.section, "requested" | "metal" | "audio" | "input") && !verbose {
+        if matches!(check.section, "requested" | "metal" | "audio" | "input")
+            && !verbose
+            && !matches!(check.status, Status::Fail | Status::Warn)
+        {
             // Metal/audio/input checks were already summarized above; the
             // Metal default device line is added below when detected.
+            // FAIL/WARN checks always surface so their cause is never hidden.
             continue;
         }
         if check.section != current_section {

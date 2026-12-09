@@ -9422,7 +9422,7 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             Instruction::NativeMaskLogic{dst:126,op:0,..}=>true,
             Instruction::NativeMaskPair{..}|Instruction::NativeFloatTriple{..}=>true,
             Instruction::NativeFloatTripleMixed{sources,..}=>sources.into_iter().all(source_ok),
-            Instruction::NativeFmacF32{src0,..}=>source_ok(src0),
+            Instruction::NativeFmacF32{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
             Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst:0..=105,src}=>matches!(src,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105)),
             Instruction::ScalarAlu{op,dst:0..=105,src0,src1}=>phoenix_v65_scalar_op(op)&&[src0,src1].into_iter().all(|s|matches!(s,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105))),
             // PHOENIX_V70_CNDMASK: v_cndmask_b32 selects on the lane VCC

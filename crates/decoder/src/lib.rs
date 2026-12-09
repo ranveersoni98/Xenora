@@ -292,21 +292,21 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if first&0xffff_0000==0xd52b_0000 {
         if (first>>8)&0xff!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifiers are outside the bounded contract"));}
         let second=word(bytes,8)?;
-        let sel0=second&0x1ff;
-        let src0=if let Some(bits)=phoenix_v13_fp32_inline(sel0){
-            VectorSource::Immediate(bits)
-        }else if sel0<=105 {
-            VectorSource::Scalar(sel0 as u8)
-        }else if (256..=511).contains(&sel0) {
-            VectorSource::Register(sel0 as u8)
-        }else{
-            return Err(unsupported("v_fmac_f32","unsupported SRC0 selector"));
-        };
-        let sel1=(second>>9)&0x1ff;
-        if !(256..=511).contains(&sel1) {return Err(unsupported("v_fmac_f32","SRC1 must be a VGPR"));}
+        fn fmac_src(sel:u32)->Result<VectorSource,DecodeErrorKind>{
+            if let Some(bits)=phoenix_v13_fp32_inline(sel){
+                Ok(VectorSource::Immediate(bits))
+            }else if sel<=105 {
+                Ok(VectorSource::Scalar(sel as u8))
+            }else if (256..=511).contains(&sel) {
+                Ok(VectorSource::Register(sel as u8))
+            }else{
+                Err(unsupported("v_fmac_f32","unsupported source selector"))
+            }
+        }
+        let src0=fmac_src(second&0x1ff)?;
+        let src1=fmac_src((second>>9)&0x1ff)?;
         if (second>>18)&0x1ff!=0 {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
-        if second>>27!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifier bits must be clear"));}
-        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1:(sel1-256)as u8},8));
+        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1},8));
     }
 
     // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),
@@ -3412,7 +3412,7 @@ fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,De
     };
     if first&0xfe00_0000==0x5600_0000 {
         let (src0,len)=fp_src(first,"v_fmac_f32")?;
-        return Ok(Some((Instruction::NativeFmacF32{dst:((first>>17)&255)as u8,src0,src1:((first>>9)&255)as u8},len)));
+        return Ok(Some((Instruction::NativeFmacF32{dst:((first>>17)&255)as u8,src0,src1:VectorSource::Register(((first>>9)&255)as u8)},len)));
     }
     let mode=match first&0xffff_ff00 {0xd5510000=>Some(0),0xd5540000=>Some(1),0xd5570000=>Some(2),_=>None};
     if let Some(mode)=mode {
@@ -3443,7 +3443,7 @@ fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,De
 #[test]
 fn phoenix_v15_decode_forms(){
     let d=|w:&[u32]|decode(Architecture::Gfx1030,&w.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
-    assert_eq!(d(&[0x560402ff,0x3e800000])[0].instruction,Instruction::NativeFmacF32{dst:2,src0:VectorSource::Immediate(0x3e800000),src1:1});
+    assert_eq!(d(&[0x560402ff,0x3e800000])[0].instruction,Instruction::NativeFmacF32{dst:2,src0:VectorSource::Immediate(0x3e800000),src1:VectorSource::Register(1)});
     assert_eq!(d(&[0xd5510014,0x040a0300])[0].instruction,Instruction::NativeFloatTriple{dst:20,sources:[0,1,2],mode:0});
     assert_eq!(d(&[0xd5540009,0x041e0d05])[0].instruction,Instruction::NativeFloatTriple{dst:9,sources:[5,6,7],mode:1});
     assert_eq!(d(&[0xd5570009,0x041e0d05])[0].instruction,Instruction::NativeFloatTriple{dst:9,sources:[5,6,7],mode:2});

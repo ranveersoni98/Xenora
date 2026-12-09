@@ -58,7 +58,7 @@ pub fn compile(code:&[u8],abi:&KernelAbi)->Result<String,&'static str>{
             let a=source(&known,&scalar,VectorSource::Scalar(src0))?;let b=source(&known,&scalar,VectorSource::Scalar(src1))?;
             known[usize::from(dst)]=true;writeln!(out,"v[{dst}]=as_type<uint>(as_type<float>({a})+as_type<float>({b}));").unwrap();
         }
-        Instruction::NativeFmacF32{dst,src0,src1}=>{let a=source(&known,&scalar,src0)?;let b=read(&known,src1)?;let c=read(&known,dst)?;writeln!(out,"v[{dst}]=as_type<uint>(fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))); ").unwrap();}
+        Instruction::NativeFmacF32{dst,src0,src1}=>{let a=source(&known,&scalar,src0)?;let b=source(&known,&scalar,src1)?;let c=read(&known,dst)?;writeln!(out,"v[{dst}]=as_type<uint>(fma(as_type<float>({a}),as_type<float>({b}),as_type<float>({c}))); ").unwrap();}
         Instruction::NativeFloatTriple{dst,sources,mode}=>{
             let a=read(&known,sources[0])?;let b=read(&known,sources[1])?;let c=read(&known,sources[2])?;
             let a=format!("as_type<float>({a})");let b=format!("as_type<float>({b})");let c=format!("as_type<float>({c})");

@@ -1,0 +1,51 @@
+name: Build or installation failure
+description: Xenora does not build or install, so `xenora doctor` cannot run yet.
+title: "build: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use only content you are authorized to share. Remove usernames, home-directory paths, tokens and other private data from anything you paste.
+
+        Because the build itself failed, `xenora doctor` is unavailable — use the fields below instead. If you can build a previous revision, say so in "Last known working version".
+  - type: textarea
+    id: command
+    attributes:
+      label: Command that failed
+      description: The exact command you ran (for example `cargo build --locked -p xenora` or `scripts/build-app.sh --test`).
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error output (sanitized)
+      description: The first relevant error, with private paths and usernames removed. A short excerpt around the first error is more useful than a full log.
+    validations:
+      required: true
+  - type: textarea
+    id: toolchain
+    attributes:
+      label: Toolchain
+      description: macOS version, `rustc --version`, `cargo --version`, `git --version`, Xcode/Command Line Tools and `clang --version` output when available. If a tool is missing, write "not installed" instead of leaving this blank.
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Xenora revision
+      description: Branch and commit (`git rev-parse --short HEAD`) you tried to build.
+    validations:
+      required: true
+  - type: input
+    id: last-working
+    attributes:
+      label: Last known working version
+      description: A revision or release where the build worked, if you know one. Otherwise write "unknown".
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation
+      options:
+        - label: I removed personal paths, credentials and private data from everything above.
+          required: true

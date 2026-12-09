@@ -5173,6 +5173,40 @@ impl GraphicsContext {
         dest: CpuDescriptorHandle,
         allow_large: bool,
     ) -> Result<(), GraphicsError> {
+        // PHOENIX_V70_PLACED_SRV: placed resources retained by the V16/V36.8
+        // placement path live in phoenix_v16_msaa, not resources. Admit the
+        // single-sample Texture2D view directly (MSAA views use the
+        // dedicated phoenix_v17_create_msaa_srv path).
+        if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+            if entry.desc.samples != 1 {
+                return Err(GraphicsError::Unsupported(
+                    "placed MSAA SRV uses the MSAA SRV path",
+                ));
+            }
+            if desc.view_dimension != SrvDimension::Texture2D {
+                return Err(GraphicsError::Unsupported(
+                    "SRV dimension other than Texture2D",
+                ));
+            }
+            if desc.most_detailed_mip != 0 || !(desc.mip_levels == 1 || desc.mip_levels == u32::MAX) {
+                return Err(GraphicsError::Unsupported(
+                    "SRV mip range outside the resource",
+                ));
+            }
+            let format = TextureFormat::from_dxgi(desc.format)
+                .ok_or(GraphicsError::Unsupported("SRV format"))?;
+            let device = entry.device;
+            return self.write_descriptor(
+                dest,
+                DescriptorHeapType::CbvSrvUav,
+                Descriptor::Srv {
+                    resource,
+                    format,
+                    level: desc.most_detailed_mip,
+                },
+                Some(device),
+            );
+        }
         let res = self
             .resources
             .get(&resource)

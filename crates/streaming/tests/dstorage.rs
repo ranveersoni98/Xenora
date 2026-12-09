@@ -728,3 +728,646 @@ fn ten_thousand_compressed_request_cycles_leave_no_pending_budget() {
     assert_eq!(factory.pending_output_bytes(), 0);
     factory.close_queue(queue).unwrap();
 }
+
+fn poll_until(factory: &mut StorageFactory, mut observe: impl FnMut(&mut StorageFactory) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !observe(factory) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "async work did not settle"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn next_async(factory: &mut StorageFactory) -> StorageCompletion {
+    let mut completion = None;
+    poll_until(factory, |factory| {
+        completion = factory.poll_next();
+        completion.is_some()
+    });
+    completion.unwrap()
+}
+
+#[test]
+fn async_file_batches_publish_exact_results_and_failure_intervals_in_queue_order() {
+    let payload = b"\x00host storage\xff\x0d\x0a";
+    let encoded = zlib_stored(payload);
+    let valid_offset = 16;
+    let (_good, valid) = TempAsset::create(&encoded, valid_offset);
+    let (_bad, malformed) = TempAsset::create(b"not zlib", 0);
+
+    let mut factory = StorageFactory::new_async(2).unwrap();
+    let queue = factory
+        .create_queue(queue(Priority::Normal, 16, SourceType::File))
+        .unwrap();
+    let status = factory.create_status_array(3).unwrap();
+    let event = Arc::new(StreamEvent::new(EventMode::ManualReset, false));
+    let fence = Arc::new(StreamFence::new(0));
+    let error_event = factory.error_event(queue).unwrap();
+
+    factory
+        .enqueue_request(
+            queue,
+            StorageRequest::file(malformed, 0, 8, Compression::Zlib, 19)
+                .with_cancellation_tag(1)
+                .with_name("bad input"),
+        )
+        .unwrap();
+    factory
+        .enqueue_status(queue, Arc::clone(&status), 0)
+        .unwrap();
+    assert_eq!(factory.in_flight_requests(), 0);
+    assert_eq!(factory.submit(queue), Ok(2));
+    assert_eq!(factory.in_flight_requests(), 1);
+    assert_eq!(factory.pending_source_bytes(), 8);
+    assert_eq!(factory.pending_output_bytes(), 19);
+    assert!(!error_event.is_set());
+
+    // A second submit before the failure is published must not reset its interval.
+    factory
+        .enqueue_request(
+            queue,
+            StorageRequest::file(
+                valid,
+                valid_offset,
+                encoded.len(),
+                Compression::Zlib,
+                payload.len(),
+            )
+            .with_cancellation_tag(2),
+        )
+        .unwrap();
+    factory
+        .enqueue_status(queue, Arc::clone(&status), 1)
+        .unwrap();
+    factory
+        .enqueue_set_event(queue, Arc::clone(&event))
+        .unwrap();
+    factory
+        .enqueue_signal(queue, Arc::clone(&fence), 7)
+        .unwrap();
+    factory.submit(queue).unwrap();
+    assert_eq!(factory.in_flight_requests(), 1);
+    assert_eq!(factory.query_queue(queue).unwrap().submitted, 6);
+    assert_eq!(status.is_complete(0), Some(false));
+    assert_eq!(status.is_complete(1), Some(false));
+    assert!(!event.is_set());
+    assert_eq!(fence.value(), 0);
+
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (1, Err(StorageFailure::ZlibOrDeflate))
+    );
+    assert!(error_event.is_set());
+    let record = factory.retrieve_error_record(queue).unwrap();
+    assert_eq!(record.failure_count, 1);
+    assert_eq!(
+        record.first_failure.unwrap().name.as_deref(),
+        Some("bad input")
+    );
+    assert!(!error_event.is_set());
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Status {
+            index: 0,
+            failed: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        status.snapshot(0).unwrap().failure,
+        Some(StorageFailure::ZlibOrDeflate)
+    );
+    assert_eq!(factory.in_flight_requests(), 1);
+    assert_eq!(factory.pending_source_bytes(), encoded.len());
+    assert_eq!(factory.pending_output_bytes(), payload.len());
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (2, Ok(payload.to_vec()))
+    );
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Status {
+            index: 1,
+            failed: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Event { .. }
+    ));
+    assert!(event.is_set());
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Fence { value: 7, .. }
+    ));
+    assert_eq!(fence.value(), 7);
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    assert_eq!(factory.in_flight_requests(), 0);
+}
+
+#[test]
+fn async_file_cancel_and_close_reap_charges_without_publishing_old_jobs() {
+    assert!(StorageFactory::new_async(0).is_err());
+    assert!(StorageFactory::new_async(5).is_err());
+    let payload = b"two independent file requests";
+    let (_temp, file) = TempAsset::create(payload, 0);
+    let request = |tag| {
+        StorageRequest::file(
+            file.clone(),
+            0,
+            payload.len(),
+            Compression::None,
+            payload.len(),
+        )
+        .with_cancellation_tag(tag)
+    };
+    let mut factory = StorageFactory::new_async(3).unwrap();
+    let cancelling = factory
+        .create_queue(queue(Priority::High, 1, SourceType::File))
+        .unwrap();
+    let closing = factory
+        .create_queue(queue(Priority::Normal, 4, SourceType::File))
+        .unwrap();
+    let cancel_errors = factory.error_event(cancelling).unwrap();
+    let close_errors = factory.error_event(closing).unwrap();
+
+    // Auto-submission dispatches one cancelling and two closing requests.
+    // The active count stays stable here even if workers have sent results.
+    factory.enqueue_request(cancelling, request(1)).unwrap();
+    factory.enqueue_request(closing, request(2)).unwrap();
+    factory.enqueue_request(closing, request(4)).unwrap();
+    assert_eq!(factory.in_flight_requests(), 3);
+    assert_eq!(factory.query_queue(cancelling).unwrap().submitted, 1);
+    assert_eq!(factory.cancel_requests_with_tag(cancelling, !0, 1), Ok(1));
+    assert_eq!(factory.cancel_requests_with_tag(cancelling, !0, 1), Ok(0));
+    assert_eq!(
+        factory.enqueue_request(cancelling, request(3)),
+        Err(StorageError::QueueFull)
+    );
+    factory.close_queue(closing).unwrap();
+    assert_eq!(factory.pending_source_bytes(), 3 * payload.len());
+    assert_eq!(factory.pending_output_bytes(), 3 * payload.len());
+
+    let replacement = factory
+        .create_queue(queue(Priority::Normal, 1, SourceType::File))
+        .unwrap();
+    assert_ne!(replacement, closing);
+    poll_until(&mut factory, |factory| {
+        assert!(
+            factory.poll_next().is_none(),
+            "discarded request became visible"
+        );
+        factory.in_flight_requests() == 0
+    });
+    assert_eq!(factory.query_queue(cancelling).unwrap().submitted, 0);
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    assert!(!cancel_errors.is_set());
+    assert!(!close_errors.is_set());
+    assert_eq!(
+        factory
+            .retrieve_error_record(cancelling)
+            .unwrap()
+            .failure_count,
+        0
+    );
+    factory.enqueue_request(replacement, request(3)).unwrap();
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (3, Ok(payload.to_vec()))
+    );
+    assert!(factory.poll_next().is_none());
+}
+
+#[test]
+fn async_file_dispatch_uses_priority_then_submission_sequence() {
+    let payload = b"priority input";
+    let (_temp, file) = TempAsset::create(payload, 0);
+    let mut factory = StorageFactory::new_async(1).unwrap();
+    let mut queues = Vec::new();
+    for (tag, priority) in [Priority::Low, Priority::Low, Priority::High, Priority::High]
+        .into_iter()
+        .enumerate()
+    {
+        let id = factory
+            .create_queue(queue(priority, 1, SourceType::File))
+            .unwrap();
+        factory
+            .enqueue_request(
+                id,
+                StorageRequest::file(
+                    file.clone(),
+                    0,
+                    payload.len(),
+                    Compression::None,
+                    payload.len(),
+                )
+                .with_cancellation_tag(tag as u64),
+            )
+            .unwrap();
+        queues.push(id);
+    }
+    assert_eq!(factory.in_flight_requests(), 1);
+    for expected in [0, 2, 3, 1] {
+        let completion = next_async(&mut factory);
+        assert!(matches!(
+            completion,
+            StorageCompletion::Request { queue, .. } if queue == queues[expected]
+        ));
+        assert_eq!(
+            take_request(Some(completion)),
+            (expected as u64, Ok(payload.to_vec()))
+        );
+    }
+    assert_eq!(factory.in_flight_requests(), 0);
+}
+
+#[test]
+fn async_codec_reserves_output_independently_of_the_declared_size() {
+    let encoded = uncompressed_lz4_frame(b"longer than its request");
+    let (asset, file) = TempAsset::create(&encoded, 0);
+    let mut factory = StorageFactory::new_async(4).unwrap();
+    // Two frame decoders can reserve their full output bound. A third
+    // must wait, even though each request declares just one output byte.
+    for tag in 1..=3 {
+        let id = factory
+            .create_queue(queue(Priority::Normal, 1, SourceType::File))
+            .unwrap();
+        factory
+            .enqueue_request(
+                id,
+                StorageRequest::file(file.clone(), 0, encoded.len(), Compression::Lz4Frame, 1)
+                    .with_cancellation_tag(tag),
+            )
+            .unwrap();
+    }
+    assert_eq!(factory.pending_output_bytes(), 3);
+    assert_eq!(factory.in_flight_requests(), 2);
+
+    let mut completed = Vec::new();
+    for _ in 0..3 {
+        let (tag, result) = take_request(Some(next_async(&mut factory)));
+        assert_eq!(result, Err(StorageFailure::SizeMismatch));
+        completed.push(tag);
+    }
+    completed.sort_unstable();
+    assert_eq!(completed, [1, 2, 3]);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    assert_eq!(factory.pending_source_bytes(), 0);
+    drop(asset);
+}
+
+#[test]
+fn closing_inline_and_async_queues_releases_staged_and_submitted_status_slots() {
+    for mut factory in [StorageFactory::new(), StorageFactory::new_async(1).unwrap()] {
+        let closing = factory
+            .create_queue(queue(Priority::Normal, 8, SourceType::Memory))
+            .unwrap();
+        let other = factory
+            .create_queue(queue(Priority::Normal, 8, SourceType::Memory))
+            .unwrap();
+        let statuses = factory.create_status_array(3).unwrap();
+        let fence = Arc::new(StreamFence::new(0));
+        let event = Arc::new(StreamEvent::new(EventMode::ManualReset, false));
+
+        factory
+            .enqueue_status(closing, Arc::clone(&statuses), 0)
+            .unwrap();
+        factory
+            .enqueue_signal(closing, Arc::clone(&fence), 1)
+            .unwrap();
+        factory.submit(closing).unwrap();
+        factory
+            .enqueue_status(closing, Arc::clone(&statuses), 1)
+            .unwrap();
+        factory
+            .enqueue_set_event(closing, Arc::clone(&event))
+            .unwrap();
+        factory
+            .enqueue_status(other, Arc::clone(&statuses), 2)
+            .unwrap();
+
+        factory.close_queue(closing).unwrap();
+        assert!(factory.process_next().is_none());
+        assert_eq!(fence.value(), 0);
+        assert!(!event.is_set());
+        for index in 0..3 {
+            let status = statuses.snapshot(index).unwrap();
+            assert!(!status.complete && status.failure.is_none());
+        }
+        assert_eq!(
+            factory.enqueue_status(other, Arc::clone(&statuses), 2),
+            Err(StorageError::StatusBusy)
+        );
+        factory
+            .enqueue_status(other, Arc::clone(&statuses), 0)
+            .unwrap();
+        factory
+            .enqueue_status(other, Arc::clone(&statuses), 1)
+            .unwrap();
+        factory.submit(other).unwrap();
+        for index in [2, 0, 1] {
+            assert_eq!(statuses.is_complete(index), Some(false));
+            assert!(matches!(
+                factory.process_next(),
+                Some(StorageCompletion::Status {
+                    queue,
+                    index: completed,
+                    failed: false,
+                }) if queue == other && completed == index
+            ));
+            assert_eq!(statuses.is_complete(index), Some(true));
+        }
+    }
+}
+
+#[test]
+fn dropping_async_factory_releases_only_its_status_slots_without_completing_them() {
+    let mut abandoned = StorageFactory::new_async(1).unwrap();
+    let mut surviving = StorageFactory::new_async(1).unwrap();
+    let discarded_queue = abandoned
+        .create_queue(queue(Priority::Normal, 8, SourceType::Memory))
+        .unwrap();
+    let live_queue = surviving
+        .create_queue(queue(Priority::Normal, 8, SourceType::Memory))
+        .unwrap();
+    let statuses = abandoned.create_status_array(3).unwrap();
+    abandoned
+        .enqueue_request(discarded_queue, plain_memory(b"outstanding", 1))
+        .unwrap();
+    abandoned
+        .enqueue_status(discarded_queue, Arc::clone(&statuses), 0)
+        .unwrap();
+    abandoned.submit(discarded_queue).unwrap();
+    assert_eq!(abandoned.in_flight_requests(), 1);
+    abandoned
+        .enqueue_status(discarded_queue, Arc::clone(&statuses), 1)
+        .unwrap();
+    surviving
+        .enqueue_status(live_queue, Arc::clone(&statuses), 2)
+        .unwrap();
+    surviving.submit(live_queue).unwrap();
+
+    drop(abandoned);
+    for index in 0..3 {
+        let status = statuses.snapshot(index).unwrap();
+        assert!(!status.complete && status.failure.is_none());
+    }
+    assert_eq!(
+        surviving.enqueue_status(live_queue, Arc::clone(&statuses), 2),
+        Err(StorageError::StatusBusy)
+    );
+    for index in 0..2 {
+        surviving
+            .enqueue_status(live_queue, Arc::clone(&statuses), index)
+            .unwrap();
+    }
+    surviving.submit(live_queue).unwrap();
+    for index in [2, 0, 1] {
+        assert_eq!(statuses.is_complete(index), Some(false));
+        assert!(matches!(
+            surviving.poll_next(),
+            Some(StorageCompletion::Status {
+                queue,
+                index: completed,
+                failed: false,
+            }) if queue == live_queue && completed == index
+        ));
+        assert_eq!(statuses.is_complete(index), Some(true));
+    }
+    assert!(surviving.poll_next().is_none());
+    assert_eq!(surviving.pending_source_bytes(), 0);
+    assert_eq!(surviving.pending_output_bytes(), 0);
+}
+
+#[test]
+fn one_async_file_batch_uses_several_workers_and_stops_dispatching_at_markers() {
+    let source = b"firstsecondthirdfourthfifth";
+    let (_asset, file) = TempAsset::create(source, 0);
+    let mut factory = StorageFactory::new_async(4).unwrap();
+    let id = factory
+        .create_queue(queue(Priority::Normal, 24, SourceType::File))
+        .unwrap();
+    let status = factory.create_status_array(1).unwrap();
+    let fence = Arc::new(StreamFence::new(0));
+    let event = Arc::new(StreamEvent::new(EventMode::ManualReset, false));
+
+    let pieces: [&[u8]; 5] = [b"first", b"second", b"third", b"fourth", b"fifth"];
+    let mut offset = 0;
+    for (index, piece) in pieces.iter().enumerate() {
+        factory
+            .enqueue_request(
+                id,
+                StorageRequest::file(
+                    file.clone(),
+                    offset,
+                    piece.len(),
+                    Compression::None,
+                    piece.len(),
+                )
+                .with_cancellation_tag(index as u64),
+            )
+            .unwrap();
+        offset += piece.len() as u64;
+        if index == 2 {
+            factory.enqueue_status(id, Arc::clone(&status), 0).unwrap();
+            factory.enqueue_set_event(id, Arc::clone(&event)).unwrap();
+            factory.enqueue_signal(id, Arc::clone(&fence), 7).unwrap();
+        }
+    }
+    assert_eq!(factory.in_flight_requests(), 0);
+    assert_eq!(factory.submit(id), Ok(8));
+    // A worker slot remains free because the status marker separates
+    // the first three requests from the final two.
+    assert_eq!(factory.in_flight_requests(), 3);
+    assert_eq!(factory.query_queue(id).unwrap().submitted, 8);
+    assert_eq!(factory.pending_source_bytes(), source.len());
+    for (index, expected) in pieces[..3].iter().enumerate() {
+        assert_eq!(
+            take_request(Some(next_async(&mut factory))),
+            (index as u64, Ok(expected.to_vec()))
+        );
+        assert_eq!(factory.in_flight_requests(), 2 - index);
+        assert_eq!(status.is_complete(0), Some(false));
+        assert!(!event.is_set());
+        assert_eq!(fence.value(), 0);
+    }
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Status { queue, index: 0, failed: false } if queue == id
+    ));
+    assert_eq!(status.is_complete(0), Some(true));
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Event { queue } if queue == id
+    ));
+    assert!(event.is_set());
+    assert_eq!(factory.in_flight_requests(), 0);
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Fence { queue, value: 7 } if queue == id
+    ));
+    assert_eq!(fence.value(), 7);
+    assert_eq!(factory.in_flight_requests(), 2);
+    for (index, expected) in pieces.iter().enumerate().skip(3) {
+        assert_eq!(
+            take_request(Some(next_async(&mut factory))),
+            (index as u64, Ok(expected.to_vec()))
+        );
+    }
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    assert_eq!(factory.query_queue(id).unwrap().submitted, 0);
+}
+
+#[test]
+fn multi_flight_queue_keeps_worker_budget_and_reaps_all_matching_cancellations() {
+    let encoded = uncompressed_lz4_frame(b"longer than its request");
+    let (_asset, file) = TempAsset::create(&encoded, 0);
+    let mut factory = StorageFactory::new_async(4).unwrap();
+    let id = factory
+        .create_queue(queue(Priority::Normal, 8, SourceType::File))
+        .unwrap();
+    for tag in [1, 3, 5, 2] {
+        factory
+            .enqueue_request(
+                id,
+                StorageRequest::file(file.clone(), 0, encoded.len(), Compression::Lz4Frame, 1)
+                    .with_cancellation_tag(tag),
+            )
+            .unwrap();
+    }
+    let status = factory.create_status_array(1).unwrap();
+    factory.enqueue_status(id, Arc::clone(&status), 0).unwrap();
+    factory.submit(id).unwrap();
+    assert_eq!(factory.in_flight_requests(), 2);
+    assert_eq!(factory.pending_output_bytes(), 4);
+    assert_eq!(factory.cancel_requests_with_tag(id, 1, 1), Ok(3));
+    assert_eq!(factory.cancel_requests_with_tag(id, 1, 1), Ok(0));
+    assert_eq!(factory.pending_output_bytes(), 3);
+    assert_eq!(factory.pending_source_bytes(), 3 * encoded.len());
+    assert_eq!(factory.query_queue(id).unwrap().submitted, 4);
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (2, Err(StorageFailure::SizeMismatch))
+    );
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Status { queue, index: 0, failed: true } if queue == id
+    ));
+    let record = factory.retrieve_error_record(id).unwrap();
+    assert_eq!(record.failure_count, 1);
+    assert_eq!(record.first_failure.unwrap().cancellation_tag, 2);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    assert_eq!(factory.pending_source_bytes(), 0);
+}
+
+#[test]
+fn gdeflate_requests_decode_exact_bytes_and_respect_worker_budget() {
+    use xenora_streaming::gdeflate::GDeflateError;
+
+    // Reuse the reference-compressed random vector. Reconstruct the original
+    // plaintext independently of the runtime decoder.
+    let encoded = include_bytes!("gdeflate-vectors/random.gd");
+    let mut random = 0x1234_5678u32;
+    let expected: Vec<_> = (0..300)
+        .map(|_| {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+            ((random >> 7) & 0xff) as u8
+        })
+        .collect();
+    let mut contents = encoded.to_vec();
+    contents.resize(contents.len().next_multiple_of(16), 0);
+    let inline =
+        process_single_memory_request(memory(encoded), Compression::GDeflate, expected.len())
+            .unwrap();
+    assert_eq!(inline, expected);
+
+    let valid_offset = 16;
+    let invalid_offset = valid_offset + contents.len() as u64;
+    let mut invalid = encoded.to_vec();
+    invalid[0] = 0;
+    contents.extend_from_slice(&invalid);
+    let (_asset, file) = TempAsset::create(&contents, valid_offset);
+
+    let mut factory = StorageFactory::new_async(4).unwrap();
+    let id = factory
+        .create_queue(queue(Priority::Normal, 8, SourceType::File))
+        .unwrap();
+    let status = factory.create_status_array(1).unwrap();
+    let request = |offset, size, tag| {
+        StorageRequest::file(
+            file.clone(),
+            offset,
+            encoded.len(),
+            Compression::GDeflate,
+            size,
+        )
+        .with_cancellation_tag(tag)
+    };
+    assert_eq!(
+        factory.enqueue_request(id, request(valid_offset + 1, expected.len(), 0)),
+        Err(StorageError::InvalidRequest(
+            "compressed file offset is not 16-byte aligned"
+        ))
+    );
+    factory
+        .enqueue_request(id, request(valid_offset, expected.len(), 1))
+        .unwrap();
+    factory
+        .enqueue_request(id, request(valid_offset, expected.len() + 1, 2))
+        .unwrap();
+    factory
+        .enqueue_request(id, request(invalid_offset, expected.len(), 3))
+        .unwrap();
+    factory.enqueue_status(id, Arc::clone(&status), 0).unwrap();
+    assert_eq!(factory.submit(id), Ok(4));
+
+    // The full 64 MiB decoder reservation limits four workers to two GDeflate
+    // jobs even though all three queued destinations are much smaller.
+    assert_eq!(factory.in_flight_requests(), 2);
+    assert_eq!(factory.query_queue(id).unwrap().submitted, 4);
+    assert_eq!(factory.pending_output_bytes(), 3 * expected.len() + 1);
+    assert_eq!(factory.pending_source_bytes(), 3 * encoded.len());
+    assert_eq!(status.is_complete(0), Some(false));
+
+    let size = expected.len();
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (1, Ok(expected))
+    );
+    assert_eq!(factory.in_flight_requests(), 2);
+    assert_eq!(factory.pending_output_bytes(), 2 * size + 1);
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (2, Err(StorageFailure::SizeMismatch))
+    );
+    assert_eq!(factory.in_flight_requests(), 1);
+    assert_eq!(factory.pending_output_bytes(), size);
+    assert_eq!(
+        take_request(Some(next_async(&mut factory))),
+        (
+            3,
+            Err(StorageFailure::GDeflate(GDeflateError::InvalidHeader))
+        )
+    );
+    assert_eq!(status.is_complete(0), Some(false));
+    assert!(matches!(
+        next_async(&mut factory),
+        StorageCompletion::Status { queue, index: 0, failed: true } if queue == id
+    ));
+    assert_eq!(
+        status.snapshot(0).unwrap().failure,
+        Some(StorageFailure::SizeMismatch)
+    );
+    let record = factory.retrieve_error_record(id).unwrap();
+    assert_eq!(record.failure_count, 2);
+    assert_eq!(record.first_failure.unwrap().cancellation_tag, 2);
+    assert_eq!(factory.in_flight_requests(), 0);
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+}

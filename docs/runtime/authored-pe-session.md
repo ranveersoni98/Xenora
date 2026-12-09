@@ -88,8 +88,11 @@ coverage. These fixture interfaces do not grant access to services that need
 authentication or entitlements.
 
 The same command can read lines from a terminal. Each line contains one
-unsigned 32-bit decimal input followed by a newline. Closing stdin sends
-Stop. The launcher writes `ready` after startup, a numbered `frame` line
+unsigned 32-bit decimal input followed by a newline. Type `stop` on its own
+line or close stdin to request graceful shutdown. This works even if the
+host keeps its end of stdin open after writing `stop`. Replay files contain
+decimal inputs and stop at end of file. The launcher writes `ready` after
+startup, a numbered `frame` line
 with the dimensions and SHA-256 of each accepted RGBA8 image, and
 `done frames=<count>` after clean exit. Add `--pixels` to include lowercase
 hexadecimal RGBA bytes on each frame line. A previously delivered frame can
@@ -144,8 +147,18 @@ printf '10\n21\n10\n' | xenora-pe-session --experimental --pe authored-session.e
     --stdin-file settings.bin -- "two words" "" --guest-option
 ```
 
+Use `--startup-file <guest-path> <host-path>` to copy a selected local regular
+file into the worker's synthetic `C:` drive before package attach or the
+executable's entry point. The option can be repeated for up to 256 files
+and 16 MiB combined. A symbolic link may resolve to a regular source file.
+Guest names use the drive's normal case-insensitive rules and require
+existing parent directories. The entire batch is rejected if a name
+collides or any source fails admission. The receiving guest can modify its
+copy. Host paths and host file metadata stay outside the guest.
+
 Use `--export-guest-file <guest-path> <host-path>` to save a single file of
-up to 16 MiB from the synthetic drive when the session finishes. The host
+up to 16 MiB from the synthetic drive when the session finishes. Export
+matches names using the synthetic drive's Unicode lowercase keys. The host
 destination must be new, in an existing directory.
 
 ```sh
@@ -157,7 +170,32 @@ The supervisor publishes the file after the worker completes the guest
 shutdown and exits successfully. The reported `done` follows publication.
 A guest or worker failure, a missing guest file or an occupied destination
 prevents publication. Once a file is published, it remains available if the
-output stream closes before receiving `done`.
+output stream closes before receiving `done`. Pass that export to a later
+worker with `--startup-file` when an authored guest needs to resume from it.
+
+### Record a replay plan
+
+Add `--record-replay PATH` to an interactive CLI session to save its numeric
+inputs as a replay plan. Recording enables the deterministic guest clock.
+An input enters the plan after the worker produces a frame, returns to its
+input boundary, and the launcher flushes that frame to its output.
+The plan contains at most 64 decimal lines. A clean stop before any inputs
+produces an empty plan. `--record-replay` and `--replay` apply to separate runs.
+
+```sh
+printf '10\n21\n10\nstop\n' | xenora-pe-session --experimental \
+    --pe authored-session.exe --record-replay ./session.txt
+xenora-pe-session --experimental --pe authored-session.exe --replay ./session.txt
+```
+
+Use the same executable, package, startup data, environment, arguments, and
+graphics backend for playback. The plan contains only the acknowledged
+numeric inputs. The destination must be new, in an existing directory.
+After a clean worker exit, the launcher publishes any requested guest-file
+export, then the recording, then writes `done`. Each file has an independent
+publication step. A later write or publication failure leaves earlier
+published files available. Filesystem operations use ordinary host I/O and
+can delay shutdown on a slow filesystem.
 
 ## Xenora.app
 

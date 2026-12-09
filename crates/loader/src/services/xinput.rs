@@ -10,6 +10,7 @@ use super::ServicesState;
 use crate::import_table::ImportName;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::GuestMemory;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 const ERROR_BAD_ARGUMENTS: u32 = 160;
@@ -17,6 +18,8 @@ const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 const ERROR_EMPTY: u32 = 4306;
 const XUSER_MAX_COUNT: u32 = 4;
 const XUSER_INDEX_ANY: u32 = 0xff;
+const READING_HISTORY_PER_SLOT: usize = 128;
+const READING_HISTORY_MICROS: u64 = 500_000;
 const XINPUT_STATE_BYTES: usize = 16;
 const XINPUT_KEYSTROKE_BYTES: usize = 8;
 const XINPUT_CAPABILITIES_BYTES: usize = 20;
@@ -81,10 +84,13 @@ pub struct XInputBatteryState {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Slot {
+struct Slot {
     connected: bool,
+    connection_generation: u64,
     packet_number: u32,
     state: XInputControllerState,
+    published_at_us: u64,
+    publication_ordinal: u64,
     vibration_sequence: u32,
     vibration_supported: bool,
     battery: Option<XInputBatteryState>,
@@ -92,7 +98,68 @@ pub(crate) struct Slot {
     right_motor: u16,
 }
 
-pub(crate) type Slots = [Slot; 4];
+/// Identity of one uninterrupted host publication to a controller slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct XInputConnection {
+    slot: usize,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct XInputPublication {
+    pub connection: XInputConnection,
+    pub timestamp: u64,
+    pub gamepad: XInputControllerState,
+    ordinal: u64,
+}
+
+pub(super) enum XInputHistoryError {
+    Disconnected,
+    ReferenceTooOld,
+}
+
+#[derive(Default)]
+pub(crate) struct Slots {
+    controllers: [Slot; 4],
+    history: [VecDeque<XInputPublication>; 4],
+    last_ordinal: u64,
+}
+
+impl Slots {
+    fn publication(&self, index: usize) -> Option<XInputPublication> {
+        let slot = &self.controllers[index];
+        slot.connected.then_some(XInputPublication {
+            connection: XInputConnection {
+                slot: index,
+                generation: slot.connection_generation,
+            },
+            timestamp: slot.published_at_us,
+            gamepad: slot.state,
+            ordinal: slot.publication_ordinal,
+        })
+    }
+
+    fn mark_published(&mut self, index: usize, timestamp: u64, ordinal: u64) {
+        self.last_ordinal = ordinal;
+        self.controllers[index].published_at_us = timestamp;
+        self.controllers[index].publication_ordinal = ordinal;
+        let publication = self
+            .publication(index)
+            .expect("a published slot is connected");
+        let history = &mut self.history[index];
+        let cutoff = timestamp.saturating_sub(READING_HISTORY_MICROS);
+        while history
+            .front()
+            .is_some_and(|entry| entry.timestamp < cutoff)
+        {
+            history.pop_front();
+        }
+        if history.len() == READING_HISTORY_PER_SLOT {
+            history.pop_front();
+        }
+        history.push_back(publication);
+    }
+}
 
 impl Slot {
     fn set(
@@ -100,6 +167,7 @@ impl Slot {
         next: Option<XInputControllerState>,
         vibration_supported: bool,
         battery: Option<XInputBatteryState>,
+        changed: bool,
     ) {
         match next {
             None => {
@@ -111,7 +179,7 @@ impl Slot {
                 self.battery = None;
             }
             Some(state) => {
-                if !self.connected || self.state != state {
+                if changed {
                     self.packet_number = self.packet_number.wrapping_add(1);
                     self.state = state;
                 }
@@ -128,13 +196,69 @@ impl Slot {
 }
 
 impl ServicesState {
+    /// Read a specific connection or the most recent connected publication.
+    /// The connection and snapshot are checked under the same lock.
+    pub(super) fn xinput_publication(
+        &self,
+        connection: Option<XInputConnection>,
+    ) -> Option<XInputPublication> {
+        let slots = self.xinput.lock().unwrap();
+        if let Some(connection) = connection {
+            return slots
+                .publication(connection.slot)
+                .filter(|publication| publication.connection == connection);
+        }
+        (0..slots.controllers.len())
+            .filter_map(|index| slots.publication(index))
+            .max_by_key(|publication| publication.ordinal)
+    }
+
+    pub(super) fn xinput_adjacent_publication(
+        &self,
+        reference: XInputPublication,
+        connection: Option<XInputConnection>,
+        next: bool,
+    ) -> Result<Option<XInputPublication>, XInputHistoryError> {
+        let slots = self.xinput.lock().unwrap();
+        if let Some(connection) = connection
+            && slots
+                .publication(connection.slot)
+                .is_none_or(|current| current.connection != connection)
+        {
+            return Err(XInputHistoryError::Disconnected);
+        }
+
+        let cutoff = (self.clock.performance_count() / 10).saturating_sub(READING_HISTORY_MICROS);
+        if reference.timestamp < cutoff
+            || !slots.history[reference.connection.slot]
+                .iter()
+                .any(|entry| entry.ordinal == reference.ordinal)
+        {
+            return Err(XInputHistoryError::ReferenceTooOld);
+        }
+
+        let candidates = slots.history.iter().flatten().copied().filter(|entry| {
+            entry.timestamp >= cutoff
+                && connection.is_none_or(|connection| entry.connection == connection)
+        });
+        Ok(if next {
+            candidates
+                .filter(|entry| entry.ordinal > reference.ordinal)
+                .min_by_key(|entry| entry.ordinal)
+        } else {
+            candidates
+                .filter(|entry| entry.ordinal < reference.ordinal)
+                .max_by_key(|entry| entry.ordinal)
+        })
+    }
+
     /// Read the latest vibration command accepted for a slot. The sequence
     /// increments for every accepted command, including repeated motor values.
     pub fn xinput_vibration(&self, index: u32) -> Option<(u32, u16, u16, bool)> {
         if index >= XUSER_MAX_COUNT {
             return None;
         }
-        let slot = &self.xinput.lock().unwrap()[index as usize];
+        let slot = &self.xinput.lock().unwrap().controllers[index as usize];
         slot.connected.then_some((
             slot.vibration_sequence,
             slot.left_motor,
@@ -179,7 +303,29 @@ impl ServicesState {
         if index >= XUSER_MAX_COUNT {
             return false;
         }
-        self.xinput.lock().unwrap()[index as usize].set(state, vibration_supported, battery);
+        let mut slots = self.xinput.lock().unwrap();
+        let index = index as usize;
+        let slot = &slots.controllers[index];
+        let changed = state.is_some_and(|state| !slot.connected || slot.state != state);
+        let ordinal = if changed {
+            let Some(ordinal) = slots.last_ordinal.checked_add(1) else {
+                return false;
+            };
+            ordinal
+        } else {
+            slots.last_ordinal
+        };
+        let slot = &mut slots.controllers[index];
+        if state.is_some() && !slot.connected {
+            let Some(generation) = slot.connection_generation.checked_add(1) else {
+                return false;
+            };
+            slot.connection_generation = generation;
+        }
+        slot.set(state, vibration_supported, battery, changed);
+        if changed {
+            slots.mark_published(index, self.clock.performance_count() / 10, ordinal);
+        }
         true
     }
 }
@@ -234,7 +380,7 @@ fn get_state(
     if index >= XUSER_MAX_COUNT || output == 0 || !memory.can_write(output, XINPUT_STATE_BYTES) {
         return ERROR_BAD_ARGUMENTS;
     }
-    let Some((packet, state)) = slots.lock().unwrap()[index as usize].get() else {
+    let Some((packet, state)) = slots.lock().unwrap().controllers[index as usize].get() else {
         return ERROR_DEVICE_NOT_CONNECTED;
     };
     // Microsoft documents neutral gamepad data while disabled but does not
@@ -263,7 +409,7 @@ fn set_state(slots: &Mutex<Slots>, index: u32, input: u64, memory: &mut GuestMem
         return ERROR_BAD_ARGUMENTS;
     }
     let mut slots = slots.lock().unwrap();
-    let slot = &mut slots[index as usize];
+    let slot = &mut slots.controllers[index as usize];
     if !slot.connected {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
@@ -293,9 +439,9 @@ fn get_keystroke(
     }
     let slots = slots.lock().unwrap();
     let connected = if index == XUSER_INDEX_ANY {
-        slots.iter().any(|slot| slot.connected)
+        slots.controllers.iter().any(|slot| slot.connected)
     } else {
-        slots[index as usize].connected
+        slots.controllers[index as usize].connected
     };
     if !connected {
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -341,7 +487,7 @@ fn get_audio_device_ids(
     let Ok(capture) = audio_id_plan(capture_buffer, capture_count, memory) else {
         return ERROR_BAD_ARGUMENTS;
     };
-    if !slots.lock().unwrap()[index as usize].connected {
+    if !slots.lock().unwrap().controllers[index as usize].connected {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     // Xenora has no headset endpoint. The documented empty result is an empty
@@ -374,7 +520,7 @@ fn get_dsound_audio_device_guids(
     {
         return ERROR_BAD_ARGUMENTS;
     }
-    if !slots.lock().unwrap()[index as usize].connected {
+    if !slots.lock().unwrap().controllers[index as usize].connected {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     // Xenora does not expose an XInput headset endpoint. GUID_NULL is the
@@ -404,7 +550,7 @@ fn get_battery_information(
     {
         return ERROR_BAD_ARGUMENTS;
     }
-    let slot = slots.lock().unwrap()[index as usize];
+    let slot = slots.lock().unwrap().controllers[index as usize];
     let connected = slot.connected;
     // Xenora does not expose an XInput headset and GameController exposes no
     // battery chemistry, so UNKNOWN remains the only honest battery type even
@@ -452,7 +598,7 @@ fn get_capabilities(
     }
     let vibration_supported = {
         let slots = slots.lock().unwrap();
-        let slot = &slots[index as usize];
+        let slot = &slots.controllers[index as usize];
         if slot.get().is_none() {
             return ERROR_DEVICE_NOT_CONNECTED;
         }

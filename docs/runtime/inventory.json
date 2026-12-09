@@ -33579,6 +33579,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "AllocatorRegisterCallbackX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "AllocatorReset"
     },
     {
@@ -33709,6 +33719,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CreateComputePipelineState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateComputePipelineStateX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateDsv"
     },
     {
@@ -33760,6 +33790,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreatePlacedResourceX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreatePrecompiledComputePipelineX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreatePrecompiledGraphicsPipelineX"
     },
     {
       "data_import": false,
@@ -33949,6 +33999,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "GetResourceAllocationInfo2X"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "HeapCpuStartAbi"
     },
     {
@@ -34119,6 +34179,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ListResetX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ListResourceBarrier"
     },
     {
@@ -34159,6 +34229,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ListSetRootCbv"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ListSetRootConstant"
     },
     {
@@ -34170,6 +34250,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ListSetRootConstants"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListSetRootSrv"
     },
     {
       "data_import": false,
@@ -34200,6 +34290,66 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ListViewport"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListWait32BitValueX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListWait64BitValueX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListWrite32BottomX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListWrite32TopX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListWrite64BottomX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListWrite64TopX"
     },
     {
       "data_import": false,
@@ -34250,6 +34400,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "QueueExecute"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueExecuteX"
     },
     {
       "data_import": false,
@@ -35147,6 +35307,226 @@
       "kind": "name",
       "library": "xenora_gameinput_v0.dll",
       "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceAcquireExclusiveRawDeviceAccess"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "DeviceAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceCreateForceFeedbackEffect"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceCreateRawDeviceReport"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceExecuteRawDeviceIoControl"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceGetBatteryState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceGetDeviceInfo"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "DeviceGetDeviceStatus"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceGetRawDeviceFeature"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceIsForceFeedbackMotorPoweredOn"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DevicePowerOff"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "DeviceQueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "DeviceRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceReleaseExclusiveRawDeviceAccess"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceSendInputSynchronizationHint"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceSendRawDeviceOutput"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceSendRawDeviceOutputWithResponse"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceSetForceFeedbackMotorGain"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceSetHapticMotorState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceSetInputSynchronizationState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceSetRawDeviceFeature"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "DeviceSetRumbleState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InputAddRef"
@@ -35360,6 +35740,256 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "InputUnregisterCallback"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ReadingAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetArcadeStickState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetControllerAxisCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetControllerAxisState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetControllerButtonCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetControllerButtonState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetControllerSwitchCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetControllerSwitchState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ReadingGetDevice"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetFlightStickState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ReadingGetGamepadState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ReadingGetInputKind"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetKeyCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetKeyState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetMotionState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetMouseState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetRacingWheelState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetRawReport"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetSequenceNumber"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ReadingGetTimestamp"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetTouchCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetTouchState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReadingGetUiNavigationState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ReadingQueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_gameinput_v0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ReadingRelease"
     },
     {
       "data_import": false,
@@ -39136,6 +39766,276 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveCloseContainer"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveCloseProvider"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveCloseUpdate"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveCreateContainer"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveCreateUpdate"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveDeleteContainer"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveDeleteContainerAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveDeleteContainerResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveEnumerateBlobInfo"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveEnumerateBlobInfoByName"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveEnumerateContainerInfo"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveEnumerateContainerInfoByName"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveGetContainerInfo"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveGetRemainingQuota"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveGetRemainingQuotaAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveGetRemainingQuotaResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveInitializeProvider"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveInitializeProviderAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveInitializeProviderResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveReadBlobData"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveReadBlobDataAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveReadBlobDataResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveSubmitBlobDelete"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveSubmitBlobWrite"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveSubmitUpdate"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveSubmitUpdateAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XGameSaveSubmitUpdateResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
@@ -39360,6 +40260,76 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "XThreadSetTimeSensitive"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserAddAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserAddResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserCloseHandle"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserDuplicateHandle"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetGamertag"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetId"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserGetLocalId"
     },
     {
       "data_import": false,
@@ -39755,17 +40725,17 @@
   "summary": {
     "aliases": 1341,
     "api_set_aliases": 1051,
-    "canonical_services": 2514,
+    "canonical_services": 2611,
     "data_import_services": 25,
     "duplicate_registrations": 0,
-    "implemented": 436,
+    "implemented": 447,
     "implicit_status_services": 19,
     "libraries": 122,
-    "manual_services": 1358,
+    "manual_services": 1455,
     "ordinal_aliases": 47,
-    "partial": 2000,
+    "partial": 2050,
     "structural_consistency_findings": 150,
-    "stub": 78,
+    "stub": 114,
     "typed_registry_entries": 1156,
     "typed_services": 1156,
     "wanted_imports": null,

@@ -119,6 +119,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     if let Some(path) = &options.standard_input {
         services.set_standard_input(&input::read_startup_input(path)?);
     }
+    options.startup_files.install(&services)?;
     let metal_profile = (options.frame_profile && matches!(options.backend, Backend::Metal))
         .then(|| Arc::new(MetalRenderProfile::default()));
     if matches!(options.backend, Backend::Metal) {

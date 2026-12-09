@@ -3,6 +3,8 @@
 mod host_output;
 mod input;
 mod present;
+mod recording;
+mod startup_files;
 mod supervisor;
 mod wire;
 mod worker;
@@ -12,6 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use startup_files::StartupFiles;
 use xenora::guest_file_export::{GuestExport, export_guest_path};
 use xenora::hosted_graphics::Backend;
 use xenora::startup_environment::EnvironmentOptions;
@@ -19,7 +22,7 @@ use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
 use xenora_loader::services::MAX_PROGRAM_ARGUMENT_BYTES;
 use xenora_loader::services::gaming_runtime::RuntimeBackend;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--gdk-runtime <none|synthetic>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels | --present] [--deterministic-clock] [--frame-profile] [--replay <path>] [-- <guest arguments>...]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--startup-file <guest-path> <host-path>]... [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--gdk-runtime <none|synthetic>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels | --present] [--deterministic-clock] [--frame-profile] [--replay <path> | --record-replay <host-path>] [-- <guest arguments>...]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
@@ -45,6 +48,7 @@ struct Options {
     environment: EnvironmentOptions,
     arguments: Vec<String>,
     standard_input: Option<PathBuf>,
+    startup_files: StartupFiles,
     export: Option<GuestExport>,
     backend: Backend,
     gdk_runtime: RuntimeBackend,
@@ -57,6 +61,7 @@ struct Options {
     deterministic_clock: bool,
     frame_profile: bool,
     replay: Option<PathBuf>,
+    record_replay: Option<PathBuf>,
     worker: bool,
 }
 
@@ -71,10 +76,12 @@ impl Options {
         let mut environment = EnvironmentOptions::default();
         let mut arguments = Vec::new();
         let mut standard_input = None;
+        let mut startup_files = StartupFiles::default();
         let mut export = None;
         let mut backend = None;
         let mut gdk_runtime = None;
         let mut replay = None;
+        let mut record_replay = None;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--pe") if path.is_none() => {
@@ -125,8 +132,18 @@ impl Options {
                     standard_input =
                         Some(parse_path(args.next()).ok_or("--stdin-file needs a path")?);
                 }
+                Some("--startup-file") => {
+                    let guest_path = export_guest_path(args.next())?;
+                    let host_path =
+                        parse_path(args.next()).ok_or("--startup-file needs a host path")?;
+                    startup_files.push(guest_path, host_path)?;
+                }
                 Some("--replay") if replay.is_none() => {
                     replay = Some(parse_path(args.next()).ok_or("--replay needs a path")?);
+                }
+                Some("--record-replay") if record_replay.is_none() => {
+                    record_replay =
+                        Some(parse_path(args.next()).ok_or("--record-replay needs a host path")?);
                 }
                 Some("--export-guest-file") if export.is_none() => {
                     export = Some(GuestExport::Host {
@@ -192,6 +209,9 @@ impl Options {
         if worker && replay.is_some() {
             return Err("--replay applies to the session supervisor".into());
         }
+        if record_replay.is_some() && (worker || replay.is_some()) {
+            return Err("--record-replay requires an interactive supervisor session".into());
+        }
         if worker && present {
             return Err("--present applies to the session supervisor".into());
         }
@@ -217,6 +237,7 @@ impl Options {
             environment,
             arguments,
             standard_input,
+            startup_files,
             export,
             backend: backend.unwrap_or(Backend::Reference),
             gdk_runtime: gdk_runtime.unwrap_or_default(),
@@ -224,9 +245,10 @@ impl Options {
             steps: steps.unwrap_or(DEFAULT_STEPS),
             pixels,
             present,
-            deterministic_clock: deterministic_clock || replay.is_some(),
+            deterministic_clock: deterministic_clock || replay.is_some() || record_replay.is_some(),
             frame_profile,
             replay,
+            record_replay,
             worker,
         })
     }

@@ -162,6 +162,94 @@ fn multi_module_startup_uses_the_existing_package_lifecycle() {
 }
 
 #[test]
+fn launch_diagnostics_report_existing_counters_for_single_and_packaged_pe() {
+    for config in [startup_config(0), package_config(CHAIN)] {
+        let legacy = run(config.clone()).expect("launch through the existing API");
+        let (report, diagnostics) = RuntimeSession::new(config)
+            .expect("prepare the diagnostic launch")
+            .launch_with_diagnostics()
+            .expect("launch with diagnostics");
+
+        assert_eq!(report.summary_json(), legacy.summary_json());
+        assert_eq!(
+            report.compatibility_report_json(),
+            legacy.compatibility_report_json()
+        );
+        assert_eq!(diagnostics.entry_guest_steps, report.instructions_executed);
+        assert!(diagnostics.entry_guest_steps > 0);
+        assert!(diagnostics.dbt.instructions_executed > 0);
+        assert!(diagnostics.dbt.native_bytes_emitted > 0);
+        assert!(diagnostics.dbt.dbt_dispatches > 0);
+        assert!(diagnostics.dbt.service_calls > 0);
+    }
+}
+
+#[test]
+fn package_reports_entry_failure_before_detach_failure() {
+    let output = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xtre-package-detach-{}", std::process::id()));
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pe/package-tls-detach-failure/build.sh");
+    let build = std::process::Command::new("sh")
+        .arg(script)
+        .arg(&output)
+        .output()
+        .expect("run the authored package fixture builder");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let executable = std::fs::read(output.join("root.exe")).expect("read the entry image");
+    let clean_provider = std::fs::read(output.join("0/provider.dll")).expect("read clean provider");
+    let faulty_provider =
+        std::fs::read(output.join("1/provider.dll")).expect("read faulty provider");
+    let exiting_provider =
+        std::fs::read(output.join("2/provider.dll")).expect("read provider that exits on detach");
+    std::fs::remove_dir_all(&output).expect("remove built fixture images");
+
+    let config = |provider: Vec<u8>, expected| {
+        let mut config = ApplicationConfig::single("root.exe", executable.clone(), expected)
+            .with_module("provider.dll", provider);
+        config.layout.image_base = 0x1_5000_0000;
+        config
+    };
+
+    let report = run(config(clean_provider, 42)).expect("detach completed");
+    assert_eq!(report.exit_reason, ExitReason::ProcessExit(42));
+    assert!(
+        report
+            .milestones
+            .iter()
+            .any(|milestone| matches!(milestone, Milestone::PackageShutdown { records: 4 }))
+    );
+
+    let failure = run(config(faulty_provider.clone(), 0)).expect_err("entry and detach both fail");
+    assert_eq!(failure.phase, FailurePhase::Execution);
+    assert_eq!(failure.code, "unexpected-exit");
+    assert!(
+        failure
+            .message
+            .contains("guest process exited with status 42")
+    );
+
+    let failure = run(config(faulty_provider, 42)).expect_err("detach fault");
+    assert_eq!(failure.phase, FailurePhase::Shutdown);
+    assert_eq!(failure.code, "module-detach");
+    assert!(failure.message.contains("provider.dll"));
+    assert!(failure.message.contains("TlsDetach { callback_index: 1 }"));
+    assert!(failure.message.contains("MemoryFault"));
+
+    let failure = run(config(exiting_provider, 42)).expect_err("process exit during detach");
+    assert_eq!(failure.phase, FailurePhase::Shutdown);
+    assert_eq!(failure.code, "module-detach");
+    assert!(failure.message.contains("provider.dll"));
+    assert!(failure.message.contains("TlsDetach { callback_index: 1 }"));
+    // The process retains its first exit code, but an exit during TLS detach is a failure.
+    assert!(failure.message.contains("ProcessExit(42)"), "{failure:?}");
+}
+
+#[test]
 fn invalid_configuration_stops_before_a_session_is_created() {
     let failure = match RuntimeSession::new(ApplicationConfig::single("", Vec::new(), 0)) {
         Ok(_) => panic!("an empty image must be refused"),

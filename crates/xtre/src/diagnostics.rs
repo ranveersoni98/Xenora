@@ -5,8 +5,8 @@
 use std::fmt;
 
 use xenora_loader::{
-    ExitReason, SessionCompatibilityInput, SessionOutcome, SessionOutcomeKind, SessionStage,
-    SessionStageState, session_compat_report_json,
+    DbtMetrics, ExitReason, SessionCompatibilityInput, SessionOutcome, SessionOutcomeKind,
+    SessionStage, SessionStageState, session_compat_report_json,
 };
 
 use crate::config::GraphicsBackend;
@@ -144,6 +144,40 @@ impl Milestone {
             Self::Exited { .. } => "exited",
             Self::PackageShutdown { .. } => "package-shutdown",
         }
+    }
+}
+
+/// CPU counters from a successful XTRE launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LaunchDiagnostics {
+    /// Guest steps reported by the entry scheduler.
+    pub entry_guest_steps: usize,
+    /// Counters for the main loader DBT engine during startup and entry.
+    /// Package detach runs on a separate engine outside this measurement.
+    pub dbt: DbtMetrics,
+}
+
+impl LaunchDiagnostics {
+    /// Serialize the counters as a compact JSON object with deterministic field order.
+    pub fn summary_json(&self) -> String {
+        let dbt = self.dbt;
+        format!(
+            "{{\"entry_guest_steps\":{},\"dbt_scope\":\"main_engine_startup_and_entry\",\
+             \"dbt\":{{\"instructions_executed\":{},\"blocks_compiled\":{},\"cache_hits\":{},\
+             \"cache_misses\":{},\"blocks_invalidated\":{},\"native_bytes_emitted\":{},\
+             \"dbt_dispatches\":{},\"interpreter_fallbacks\":{},\"service_calls\":{}}}}}",
+            self.entry_guest_steps,
+            dbt.instructions_executed,
+            dbt.blocks_compiled,
+            dbt.cache_hits,
+            dbt.cache_misses,
+            dbt.blocks_invalidated,
+            dbt.native_bytes_emitted,
+            dbt.dbt_dispatches,
+            dbt.interpreter_fallbacks,
+            dbt.service_calls,
+        )
     }
 }
 
@@ -637,6 +671,39 @@ mod session_diagnostics_tests {
             diagnostics
                 .summary_json()
                 .contains("\"message\":\"quote\\\" newline\\n\"")
+        );
+    }
+}
+
+#[cfg(test)]
+mod launch_diagnostics_tests {
+    use super::{DbtMetrics, LaunchDiagnostics};
+
+    #[test]
+    fn launch_diagnostics_json_keeps_entry_steps_separate_from_dbt_counters() {
+        let diagnostics = LaunchDiagnostics {
+            entry_guest_steps: 10,
+            dbt: DbtMetrics {
+                instructions_executed: 11,
+                blocks_compiled: 12,
+                cache_hits: 13,
+                cache_misses: 14,
+                blocks_invalidated: 15,
+                native_bytes_emitted: 16,
+                dbt_dispatches: 17,
+                interpreter_fallbacks: 18,
+                service_calls: 19,
+            },
+        };
+
+        assert_eq!(
+            diagnostics.summary_json(),
+            concat!(
+                r#"{"entry_guest_steps":10,"dbt_scope":"main_engine_startup_and_entry","#,
+                r#""dbt":{"instructions_executed":11,"blocks_compiled":12,"cache_hits":13,"#,
+                r#""cache_misses":14,"blocks_invalidated":15,"native_bytes_emitted":16,"#,
+                r#""dbt_dispatches":17,"interpreter_fallbacks":18,"service_calls":19}}"#
+            )
         );
     }
 }

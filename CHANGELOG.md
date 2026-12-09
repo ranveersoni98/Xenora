@@ -182,6 +182,24 @@ exact revision and known limitations.
 - Added a live standalone RTS0 root-signature creation path for guest graphics and generalized its bounded descriptor-table runtime. `xenora_graphics.dll!XenoraCreateRootSignatureRts0` reads an aligned, bounded RTS0 payload from guest memory, decodes it through the shared root-signature codec, rejects malformed trailing or gapped bytes, and admits root signatures whose pixel-visible `t0` SRV and `s0` sampler bindings are unambiguous. Tables may use multi-descriptor SRV/sampler ranges with explicit or `APPEND` offsets and additional unused non-pixel tables; execution validates that each whole declared table fits the bound 64-descriptor heap and resolves register zero through the declared offset. Cross-device descriptor heaps, views and root signatures are rejected. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags remain explicit errors. Loader tests cover RTS0 creation validation, appended-range resolution, heap-capacity rejection, cross-device rejection and end-to-end textured execution; Metal reflection now validates the fixed translated texture/sampler binding contract, but arbitrary guest root-signature reflection is not yet implemented.
 
 ### Added
+
+- Add `xenora doctor` to report the build architecture and macOS release and check explicitly supplied PE headers and directory paths without opening a guest or writing to disk (#3015).
+- Let XTRE hosts seed ordinary and persistent sessions with a validated batch of in-memory file snapshots. A rejected batch publishes no files. The authored PE fixture checks byte-for-byte transfer and isolation between sessions (#1653).
+- Let guest GameInput v0 poll the most recently changed connected gamepad published by the host or filter to a specific connected device. Readings retain their values, publication timestamps, and device identity through subsequent input and published disconnects. Retained devices report their connection status (#3016).
+- Let guest GameInput v0 step forward and backward through gamepad changes published between polls. History uses a half-second window and a per-slot capacity, with optional filtering to one live device connection (#3042).
+- Add opt-in system-clock constructors for ordinary and persistent XTRE sessions so scheduled guests can use the native audio output with monotonic time (#3043).
+- Add `xenora saves` commands to list and inspect offline containers, back up a validated snapshot, and restore it under a new name. Backups and restores refuse existing destinations (#3024).
+- Retain the previous committed offline save and export it with `xenora saves backup --previous` for explicit recovery to a new container (#3029).
+- Add `xenora profiles` to create, list, and inspect persisted offline users. Select a named profile for synthetic guest runs to give it its own per-title saves. Unconfigured launches keep access to their legacy saves (#3028).
+- Let `xenora-pe-session --startup-file` copy explicitly selected files into a fresh worker's synthetic drive before package attach or guest entry (#3031).
+- Accept an interactive `stop` line to finish a PE session and publish its export after verified shutdown, even if the client keeps stdin open (#3032).
+- Let `xenora doctor --microsoft-game-config` check the selected PE basename against a bounded manifest and report its declared device family (#3033).
+- Report the CoreAudio device count, default output availability, and controllers visible to GameController in `xenora doctor` (#3035).
+- Expose the main translation engine's observed CPU counters through opt-in ordinary and persistent XTRE launch reports (#3036).
+- Accept GDeflate in host storage requests through the bounded CPU decoder and reserve its output capacity before asynchronous dispatch (#3022).
+- Report the admitted descriptor, available slots, and auto-submit threshold through the experimental guest DirectStorage queue query methods (#3038).
+- Record verified interactive PE-session inputs with `--record-replay` and publish the replay plan after a clean worker exit (#3039).
+
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 
 - Propagate a failed native or validation submission to the caller and refuse to re-execute the command list until it is reset, so partially applied work is never silently repeated. Fence waits that fail before submission remain retryable. A failed submission keeps its resources in flight until reset. Tests: `graphics_failed_submission`.
@@ -189,6 +207,13 @@ exact revision and known limitations.
 - Expand the guest graphics ABI with `XenoraReserveGpuAddress`, `XenoraMapGpuAddress`, `XenoraUnmapGpuAddress`, `XenoraReleaseGpuAddress` and `XenoraTranslateGpuAddress`, plus the descriptor, reset and destroy exports above. All take Win64 arguments, validate writable outputs before writing and return their documented HRESULT. A guest-ABI unit test drives reserve, map, translate, rejection, unmap and release against independently authored guest memory. The runtime inventory is regenerated.
 
 ### Fixed
+
+- Serialize guest save updates, CLI restores, and container deletions across cooperating Unix processes. Updates now report a directory sync failure after publication, so callers can distinguish it from a failed replacement (#3026).
+- Report the real worker exit status or signal when an authored PE session fails before replying during startup, a frame, or shutdown (#3027).
+- Preserve the first XTRE package entry failure through module teardown and report the recorded detach outcome when shutdown fails after successful entry (#3034).
+- Match guest file exports to the synthetic drive's Unicode lowercase names so differently cased paths can select the same file (#3037).
+- Reject null or inaccessible async save blocks, unknown explicit queues, and invalid callback addresses before updating or deleting an offline container. Release unpublished provider handles when native completion setup fails and preserve a provider result after an output fault (#3041).
+- Enforce the committed-container limit before publishing a new offline save. Existing saves remain readable and writable at capacity. Session shutdown reports now count live local-user and save handles (#3014).
 
 - Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.
 
@@ -929,6 +954,14 @@ exact revision and known limitations.
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 
 ### Changed
+
+- Restore the offline guest XUser and XGameSave services on the Phoenix recovery branch. Hosts can choose a save root through `ServicesState` or the host `XENORA_SAVE_ROOT` environment setting. The restored service stores atomic per-user and per-configuration snapshots, and earlier snapshots remain readable (#3014).
+- Reuse one input buffer per submitted DirectStorage CPU drain. The loader regression covers short reads and invalid zlib leaving destinations unchanged, and an error reaching the next status marker across submits (#3013).
+- Offer bounded native file read and decode workers for guest DirectStorage CPU batches. The guest executor publishes in queue order and reports observed worker timing when tracing is enabled (#3013).
+- Reuse one input buffer per active guest DirectStorage file worker within a submitted drain and report observed input capacity increases in its opt-in trace (#3040).
+- Add an opt-in asynchronous host storage factory. One submitted queue can use multiple native workers up to the next marker. Polling still publishes payloads and markers in order. Discarding queued status markers releases their slots without reporting completion (#3022).
+- Signal Win32 events in queue order through the experimental guest DirectStorage CPU path. The queue keeps the event object alive until its marker retires and leaves failures available to the next status entry (#3030).
+
 
 - The macOS app now keeps its long-lived state in one `AppModel` owned by the app delegate, instead of `shared` singletons and properties of the `App` value. Its models use Swift Observation instead of `ObservableObject`, and the properties that notify views are the same as before. Each section of the main window now observes only its own model, so a frame-loop, fixture or HUD update no longer redraws the whole window. The runtime check now runs once per launch, where it used to create a runtime session whenever SwiftUI recreated the main view. The app target builds without compiler warnings: two deprecated C-string conversions were replaced, and two self-checks no longer change a local variable captured by a sendable closure. `docs/app/architecture.md` records the app's structure, its C and helper-process boundaries, main-thread costs, and what is left for the versioned runtime contract. On a local Apple M1 Max, 10 new tests passed with none skipped. In `scripts/build-app.sh --test`, 195 app tests passed and 6 opt-in tests were skipped. Independent acceptance is pending (#2448).
 

@@ -15,6 +15,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+mod guest;
+
+pub use guest::{
+    DEFAULT_GUEST_DISPLAY_NAME, GuestProfileStore, MAX_PROFILE_FILE_BYTES, MAX_PROFILE_KEYS,
+    MAX_PROFILE_VALUE_BYTES, ProfileValue,
+};
+
 /// Maximum number of local fixture users in one directory.
 pub const MAX_USERS: usize = 16;
 /// Maximum bytes of one fixture key.
@@ -48,6 +55,10 @@ pub enum ProfileError {
     TooManyHandles,
     /// The requested capability is intentionally absent from this host model.
     Unsupported(&'static str),
+    /// Persistent guest-profile storage is invalid, out of bounds or corrupt.
+    InvalidStore(&'static str),
+    /// Persistent guest-profile host I/O failed; only the kind is retained.
+    Io(std::io::ErrorKind),
 }
 
 impl fmt::Display for ProfileError {
@@ -64,6 +75,10 @@ impl fmt::Display for ProfileError {
             Self::Unsupported(capability) => {
                 write!(f, "unsupported profile capability: {capability}")
             }
+            Self::InvalidStore(reason) => {
+                write!(f, "invalid persistent guest profile: {reason}")
+            }
+            Self::Io(kind) => write!(f, "guest profile I/O error: {kind:?}"),
         }
     }
 }

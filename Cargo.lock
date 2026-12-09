@@ -445,7 +445,9 @@ dependencies = [
  "xenora-isa",
  "xenora-loader",
  "xenora-metal",
+ "xenora-profile",
  "xenora-ref",
+ "xenora-save",
  "xenora-shader",
  "xenora-texture",
 ]
@@ -539,6 +541,8 @@ dependencies = [
  "xenora-audio",
  "xenora-frame",
  "xenora-metal",
+ "xenora-profile",
+ "xenora-save",
  "xenora-shader",
  "xenora-texture",
  "xenora-xaudio2",
@@ -571,6 +575,9 @@ version = "0.1.0"
 [[package]]
 name = "xenora-profile"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "xenora-ref"
@@ -579,6 +586,9 @@ version = "0.1.0"
 [[package]]
 name = "xenora-save"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "xenora-semantic-review"

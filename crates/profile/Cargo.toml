@@ -9,4 +9,5 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

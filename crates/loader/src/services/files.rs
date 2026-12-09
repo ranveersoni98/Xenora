@@ -214,6 +214,10 @@ fn valid_key(name: &str) -> bool {
 /// accepts.
 fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
     let cwd = state.crt_streams().working_directory();
+    resolve_bare_path_from(&cwd, name)
+}
+
+fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
     // A drive prefix (`c:`) anchors at the volume; what remains resolves
     // against the working directory, dot segments included.
     let stripped = name.replace('/', "\\");
@@ -237,7 +241,7 @@ fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
     if !shape_ok {
         return None;
     }
-    let resolved = super::crt::resolve_directory(&cwd, body);
+    let resolved = super::crt::resolve_directory(cwd, body);
     if resolved
         .split('\\')
         .all(|part| part.is_empty() || valid_component(part))
@@ -2488,6 +2492,18 @@ pub(super) enum DriveEntry {
 
 
 impl ServicesState {
+    /// Admit a batch of owned file snapshots to the synthetic C: drive.
+    ///
+    /// Paths resolve from the drive root. Parents must already exist, and
+    /// aliases of existing or repeated names are refused. A rejected batch
+    /// leaves the drive unchanged.
+    pub fn install_startup_files(&self, files: Vec<(String, Vec<u8>)>) -> Result<(), &'static str> {
+        self.objects
+            .lock()
+            .expect("guest object state")
+            .drive_install_startup_files(files)
+    }
+
     /// Copy one explicitly supplied authored data snapshot to the synthetic
     /// drive root. No host path or package identity is attached to the bytes.
     /// Intended for original fixture programs; the caller owns admission.
@@ -2569,6 +2585,61 @@ impl ServicesState {
 /// handle: it takes no part in sharing, and a file it has open can be deleted
 /// or moved, after which its operations fail.
 impl super::ObjectState {
+    fn drive_install_startup_files(
+        &mut self,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), &'static str> {
+        if files.len() > MAX_FILES.saturating_sub(self.files.len()) {
+            return Err("startup files exceed the drive file limit");
+        }
+
+        let mut submitted_bytes = MAX_BYTES;
+        let mut free_bytes = MAX_BYTES.saturating_sub(self.drive_used_bytes());
+        let mut staged = BTreeMap::new();
+        for (path, bytes) in files {
+            if path.is_empty() || path.encode_utf16().take(260).count() >= 260 || path.contains('\0')
+            {
+                return Err("invalid startup file path");
+            }
+            let folded = path.replace('/', "\\").to_lowercase();
+            let relative = folded.strip_prefix("c:\\").unwrap_or(&folded);
+            if relative.contains(':') {
+                return Err("invalid startup file drive");
+            }
+            let key = resolve_bare_path_from("", &folded).ok_or("invalid startup file path")?;
+            match self.drive_entry(&key) {
+                DriveEntry::Missing { parent: true } => {}
+                DriveEntry::Missing { parent: false } => return Err("startup file parent is absent"),
+                _ => return Err("startup file path already exists"),
+            }
+            if self.drive_follow(&key, false).as_deref() != Some(key.as_str()) {
+                return Err("startup file parent crosses a symbolic link");
+            }
+            if staged.contains_key(&key) {
+                return Err("duplicate startup file path");
+            }
+            submitted_bytes = submitted_bytes
+                .checked_sub(bytes.len())
+                .ok_or("startup files exceed the submitted byte limit")?;
+
+            let mut storage = SparsePageStorage::default();
+            free_bytes = free_bytes
+                .checked_sub(storage_write_growth(&storage, 0, &bytes))
+                .ok_or("startup files exceed the drive byte limit")?;
+            storage
+                .write_at(0, &bytes)
+                .map_err(|_| "could not allocate startup file bytes")?;
+            staged.insert(key, storage);
+        }
+
+        let now = self.stamp_now();
+        for (key, storage) in staged {
+            self.file_times.insert(key.clone(), [now; 3]);
+            self.files.insert(key, Arc::new(Mutex::new(storage)));
+        }
+        Ok(())
+    }
+
     /// A narrow file name as the drive stores it: UTF-8 of the process code
     /// page, either slash, case-folded, with or without `C:\`. `None` for a
     /// name the drive rejects. Folding is the Unicode lowercase, the drive's

@@ -364,7 +364,13 @@ fn register_lifecycle(
 
             let async_resources = { state.xasync_ops.lock().unwrap().active_runtime_resources() };
 
-            let active = queue_resources.saturating_add(async_resources);
+            let user_resources = { state.xusers.lock().unwrap().active_runtime_resources() };
+            let save_resources = { state.xgamesaves.lock().unwrap().active_runtime_resources() };
+
+            let active = queue_resources
+                .saturating_add(async_resources)
+                .saturating_add(user_resources)
+                .saturating_add(save_resources);
             let mut lifecycle = lifecycle.lock().unwrap();
             lifecycle.uninitialize(active);
             if std::env::var_os("XENORA_MODULE_TRACE").is_some() {

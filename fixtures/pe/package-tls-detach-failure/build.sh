@@ -31,11 +31,11 @@ cd "$scratch"
 printf 'LIBRARY kernel32.dll\nEXPORTS\n ExitProcess\n' > kernel.def
 link /lib /machine:x64 /def:kernel.def /out:kernel.lib
 compile -c "$here/root.c" -o root.obj
-for fail in 0 1; do
-    mkdir -p "$output/$fail"
-    compile "-DFAIL_DETACH=$fail" -c "$here/provider.c" -o provider.obj
+for mode in 0 1 2; do
+    mkdir -p "$output/$mode"
+    compile "-DDETACH_MODE=$mode" -c "$here/provider.c" -o provider.obj
     link /dll /entry:DllMain /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
-        "/out:$output/$fail/provider.dll" /implib:provider.lib provider.obj
+        "/out:$output/$mode/provider.dll" /implib:provider.lib provider.obj kernel.lib
 done
 link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
     "/out:$output/root.exe" root.obj provider.lib kernel.lib

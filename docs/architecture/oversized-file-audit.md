@@ -2994,7 +2994,7 @@ Total tracked files: 3247. Oversized files: 152 (>2,000: 60, >3,000: 42, >5,000:
   - L2912 `fn guest_file_api_mode_disk_space_and_heap_queries`
   - L2942 `fn guest_gdk_process_queue_slot_stores_and_answers_as_documented`
 
-## `CHANGELOG.md` (2,877 lines)
+## `CHANGELOG.md` (2,892 lines)
 
 - Category: other; generated: False; stem references in other Rust files: n/a
 - Non-Rust file; see line count and category above.

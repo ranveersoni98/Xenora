@@ -454,8 +454,8 @@ pub enum TextureFormat {
     R8Unorm,
     R32Uint,
     Bc1Unorm,
-    /// PHOENIX_V70_FMT10: DXGI R10G10B10A2_UNORM, packed 4-byte texels.
-    Rgb10A2Unorm,
+    /// DXGI R16G16B16A16_FLOAT (10), 8 bytes per texel (four half floats).
+    Rgba16Float,
 }
 
 impl TextureFormat {
@@ -467,7 +467,7 @@ impl TextureFormat {
             61 => Some(Self::R8Unorm),
             DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
-            10 => Some(Self::Rgb10A2Unorm),
+            10 => Some(Self::Rgba16Float),
             _ => None,
         }
     }
@@ -475,7 +475,8 @@ impl TextureFormat {
     /// Bytes of one level of `width` × `height` texels.
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
-            Self::Rgba8Unorm | Self::R32Uint | Self::Rgb10A2Unorm => width as usize * height as usize * 4,
+            Self::Rgba8Unorm | Self::R32Uint => width as usize * height as usize * 4,
+            Self::Rgba16Float => width as usize * height as usize * 8,
             Self::R8Unorm => width as usize * height as usize,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
@@ -4040,8 +4041,8 @@ impl GraphicsContext {
                 TextureFormat::R8Unorm => 61,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
-                    TextureFormat::Rgb10A2Unorm => 10,
-                TextureFormat::Rgb10A2Unorm => 10,
+                    TextureFormat::Rgba16Float => 10,
+                
             })
             .unwrap_or(0);
         // CXXVIII: fail cleanly when the software shadow cannot be allocated.
@@ -4827,8 +4828,8 @@ impl GraphicsContext {
                     TextureFormat::R8Unorm => 61,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                     TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
-                    TextureFormat::Rgb10A2Unorm => 10,
-                TextureFormat::Rgb10A2Unorm => 10,
+                    TextureFormat::Rgba16Float => 10,
+                
                 },
             },
         );
@@ -7623,12 +7624,13 @@ impl GraphicsContext {
                     let (w, h) = (dst_res.desc.width as u32, dst_res.desc.height);
                     let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
                     let min_row_bytes = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::Rgb10A2Unorm => lw as usize * 4,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint => lw as usize * 4,
+                        TextureFormat::Rgba16Float => lw as usize * 8,
                         TextureFormat::R8Unorm => lw as usize,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::Rgb10A2Unorm => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::Rgba16Float => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -9807,17 +9809,49 @@ impl GraphicsContext {
 
 /// PHOENIX_V70_FMT10: unpack packed R10G10B10A2 texels to RGBA8 bytes
 /// (10-bit channels renormalized to 8 bits; the 2-bit alpha expands by 85).
-pub fn decode_rgb10a2_rgba8(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for px in bytes.as_chunks::<4>().0 {
-        let v = u32::from_le_bytes(*px);
-        let r = ((v & 0x3ff) * 255 + 511) / 1023;
-        let g = (((v >> 10) & 0x3ff) * 255 + 511) / 1023;
-        let b = (((v >> 20) & 0x3ff) * 255 + 511) / 1023;
-        let a = ((v >> 30) & 3) * 85;
-        out.extend_from_slice(&[r as u8, g as u8, b as u8, a as u8]);
+/// PHOENIX_V70_FMT10: convert R16G16B16A16_FLOAT texels to RGBA8 bytes
+/// (half floats clamped to [0,1] and rounded to the nearest byte).
+pub fn decode_rgba16f_rgba8(bytes: &[u8]) -> Vec<u8> {
+    fn half_to_f32(h: u16) -> f32 {
+        let sign = (h >> 15) & 1 == 1;
+        let exp = (h >> 10) & 0x1f;
+        let mant = (h & 0x3ff) as f32;
+        let v = if exp == 0 {
+            mant / 1024.0 * (2f32).powi(-14)
+        } else if exp == 31 {
+            if mant == 0.0 { f32::INFINITY } else { f32::NAN }
+        } else {
+            (1.0 + mant / 1024.0) * (2f32).powi(exp as i32 - 15)
+        };
+        if sign { -v } else { v }
+    }
+    fn to_u8(v: f32) -> u8 {
+        if !v.is_finite() {
+            return if v == f32::INFINITY { 255 } else { 0 };
+        }
+        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for px in bytes.as_chunks::<8>().0 {
+        for i in 0..4 {
+            let h = u16::from_le_bytes([px[2 * i], px[2 * i + 1]]);
+            out.push(to_u8(half_to_f32(h)));
+        }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v70_rgba16f_decode() {
+    // 1.0, 0.5, 0.0, -1.0 as half bits, plus a subnormal and inf/nan clamp.
+    let h = |v: u16| v.to_le_bytes();
+    let mut bytes = Vec::new();
+    bytes.extend(h(0x3c00)); bytes.extend(h(0x3800)); bytes.extend(h(0x0000)); bytes.extend(h(0xbc00));
+    bytes.extend(h(0x7c00)); bytes.extend(h(0x7e00)); bytes.extend(h(0x03ff)); bytes.extend(h(0x3555));
+    assert_eq!(decode_rgba16f_rgba8(&bytes), vec![255, 128, 0, 0, 255, 0, 0, 85]);
+    assert_eq!(TextureFormat::from_dxgi(10), Some(TextureFormat::Rgba16Float));
+    assert_eq!(TextureFormat::Rgba16Float.level_size(4, 2), 64);
 }
 
 /// Row-major RGBA8 texels of a bound texture level.
@@ -9829,7 +9863,7 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     match texture.format {
         TextureFormat::Rgba8Unorm => Ok(texture.bytes.to_vec()),
         TextureFormat::R8Unorm => Ok(texture.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect()),
-        TextureFormat::Rgb10A2Unorm => Ok(decode_rgb10a2_rgba8(texture.bytes)),
+        TextureFormat::Rgba16Float => Ok(decode_rgba16f_rgba8(texture.bytes)),
         // The software reference renders RGBA8 only. An integer texel cannot be
         // reinterpreted as colour without inventing a conversion, so sampling a
         // R32_UINT view through this path is an explicit unsupported operation.

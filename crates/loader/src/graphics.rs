@@ -5820,6 +5820,29 @@ impl GraphicsContext {
         desc: &UnorderedAccessViewDesc,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
+        // PHOENIX_V70_PLACED_UAV: placed single-sample textures retained by
+        // the V16/V36.8 placement path resolve here (see placed SRV).
+        if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+            if entry.desc.samples != 1 {
+                return Err(GraphicsError::Unsupported(
+                    "placed MSAA UAV requires the sample-count-1 path",
+                ));
+            }
+            if desc.element_count == 0 {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let device = entry.device;
+            return self.write_descriptor(
+                dest,
+                DescriptorHeapType::CbvSrvUav,
+                Descriptor::Uav {
+                    resource,
+                    _element_count: desc.element_count,
+                    _stride_bytes: desc.stride_bytes,
+                },
+                Some(device),
+            );
+        }
         let res = self
             .resources
             .get(&resource)

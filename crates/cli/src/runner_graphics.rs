@@ -700,6 +700,9 @@ fn render_sampled(
         TextureFormat::R32Uint => Err(GraphicsError::Unsupported(
             "integer (R32_UINT) texture sampling in the native RGBA8 renderer",
         )),
+        TextureFormat::R11G11B10Float => Err(GraphicsError::Unsupported(
+            "packed-float (R11G11B10_FLOAT) texture sampling in the native RGBA8 renderer",
+        )),
         TextureFormat::Bc1Unorm => {
             let row_pitch = width.div_ceil(4) * 8;
             let desc = Bc1UploadDesc {

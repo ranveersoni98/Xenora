@@ -59,18 +59,6 @@ open build/Xenora.app
 
 Select **Run trusted fixture** to verify the guest display using an original test program.
 
-Diagnose your environment with `xenora doctor` before building or filing an
-issue. It reports the Xenora version and target, macOS release, CPU brand and
-core counts, physical memory, Rosetta status, the detected Metal device,
-CoreAudio devices and default output, connected GameController controllers,
-and which supporting subsystems are compiled in (save, import generation,
-decoder, loader, shader translation). Use `--content PATH` and
-`--save-dir PATH` to check whether existing directories are readable; the
-command leaves them untouched. With `--pe`, add
-`--microsoft-game-config PATH` to check whether the supplied manifest
-declares the selected PE basename and report its declared device family.
-Guest admission and execution are separate from this preflight.
-
 Output modes: plain text by default, `--json` for machine-readable output
 (schema version 1), `--markdown` for direct pasting into a GitHub issue,
 `--verbose` to add development-tool versions (rustc, cargo, git, clang,

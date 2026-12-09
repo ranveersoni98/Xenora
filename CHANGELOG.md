@@ -187,6 +187,7 @@ exact revision and known limitations.
 - Let XTRE hosts seed ordinary and persistent sessions with a validated batch of in-memory file snapshots. A rejected batch publishes no files. The authored PE fixture checks byte-for-byte transfer and isolation between sessions (#1653).
 - Let guest GameInput v0 poll the most recently changed connected gamepad published by the host or filter to a specific connected device. Readings retain their values, publication timestamps, and device identity through subsequent input and published disconnects. Retained devices report their connection status (#3016).
 - Let guest GameInput v0 step forward and backward through gamepad changes published between polls. History uses a half-second window and a per-slot capacity, with optional filtering to one live device connection (#3042).
+- Add opt-in system-clock constructors for ordinary and persistent XTRE sessions so scheduled guests can use the native audio output with monotonic time (#3043).
 - Add `xenora saves` commands to list and inspect offline containers, back up a validated snapshot, and restore it under a new name. Backups and restores refuse existing destinations (#3024).
 - Retain the previous committed offline save and export it with `xenora saves backup --previous` for explicit recovery to a new container (#3029).
 - Add `xenora profiles` to create, list, and inspect persisted offline users. Select a named profile for synthetic guest runs to give it its own per-title saves. Unconfigured launches keep access to their legacy saves (#3028).

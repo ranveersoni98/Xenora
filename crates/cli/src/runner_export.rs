@@ -48,6 +48,17 @@ pub struct SupervisorExport {
 impl SupervisorExport {
     /// Reserve a private stage next to the destination and pass its open descriptor.
     pub fn attach(command: &mut Command, destination: &Path) -> io::Result<(Self, RawFd)> {
+        let (export, endpoint) = Self::stage(destination)?;
+        let fd = inherit_endpoint(
+            command,
+            endpoint.into(),
+            "guest export requires non-stdio descriptors",
+        )?;
+        Ok((export, fd))
+    }
+
+    /// Reserve a private stage and open its file for a supervisor-owned export.
+    pub fn stage(destination: &Path) -> io::Result<(Self, File)> {
         // Read the literal last component. Path::file_name skips a trailing ".".
         let leaf = destination
             .as_os_str()
@@ -98,22 +109,26 @@ impl SupervisorExport {
             .create_new(true)
             .mode(0o600)
             .open(export.staging.join("data"))?;
-        let fd = inherit_endpoint(
-            command,
-            endpoint.into(),
-            "guest export requires non-stdio descriptors",
-        )?;
-        Ok((export, fd))
+        Ok((export, endpoint))
     }
 
     /// Publish only after the worker has exited successfully and been reaped.
     pub fn publish(self) -> io::Result<()> {
+        self.publish_artifact("guest file", "guest export")
+    }
+
+    /// Install a staged artifact atomically and identify it in publication errors.
+    pub fn publish_as(self, artifact: &str) -> io::Result<()> {
+        self.publish_artifact(artifact, artifact)
+    }
+
+    fn publish_artifact(self, artifact: &str, staged_artifact: &str) -> io::Result<()> {
         let staged = self.staging.join("data");
         let metadata = fs::symlink_metadata(&staged)?;
         if !metadata.is_file() || metadata.len() > MAX_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "staged guest export must be a regular file of at most 16 MiB",
+                format!("staged {staged_artifact} must be a regular file of at most 16 MiB"),
             ));
         }
         // Linking installs the finished file atomically and refuses any existing leaf.
@@ -121,7 +136,7 @@ impl SupervisorExport {
             io::Error::new(
                 error.kind(),
                 format!(
-                    "cannot publish guest file to '{}': {error}",
+                    "cannot publish {artifact} to '{}': {error}",
                     self.destination.display()
                 ),
             )

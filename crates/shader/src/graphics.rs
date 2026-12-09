@@ -1068,7 +1068,7 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
             for source in sources { phoenix_v70_source_reads(source, &mut out); }
         }
         Instruction::NativeFmacF32 { dst, src0, src1, .. } => {
-            phoenix_v70_source_reads(src0, &mut out); out.extend([src1, dst]);
+            phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out); out.push(dst);
         }
         Instruction::NativeFloatTriple { sources, .. } => out.extend(sources),
         Instruction::NativeFloatTripleMixed { sources, .. } => {
@@ -2381,7 +2381,19 @@ fn lift(
                     }
                     _=>return Err(error("V50 FMAC unsupported source")),
                 };
-                let b=read(src1)?;let c=read(dst)?;
+                let b=match src1{
+                    VectorSource::Register(r)=>read(r)?,
+                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r<=105=>{
+                        let r=usize::from(r);if scalar_pending[r]{return Err(error("V50 FMAC reads pending scalar"));}
+                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
+                            let Some((slot,word))=scalar_values[r] else{return Err(error("V50 FMAC reads unbound scalar"));};
+                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                        }
+                    }
+                    _=>return Err(error("V50 FMAC unsupported source")),
+                };
+                let c=read(dst)?;
                 registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Fma(a,b,c,0,0)));
             }
             Instruction::NativeFloatTriple{dst,sources,mode} =>{

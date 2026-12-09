@@ -269,6 +269,20 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return Ok((Instruction::NativeRcpF32{dst:((first>>17)&255)as u8,src},len));
     }
 
+    // PHOENIX_V70_SQRT: GFX10 VOP1 opcode 51 (0x33, bits 9-16),
+     // v_sqrt_f32 dst, src (LLVM V_SQRT_F32). Same source policy as rcp.
+    if first&0xfe01_fe00==0x7e00_6600 {
+        let selector=first&511;
+        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
+            (VectorSource::Immediate(bits),4)
+        }else{
+            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_sqrt_f32","unsupported special source"));}
+            vector_src0(first,bytes,"v_sqrt_f32")?
+        };
+        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_sqrt_f32","DPP requires wave lowering"));}
+        return Ok((Instruction::NativeSqrtF32{dst:((first>>17)&255)as u8,src},len));
+    }
+
     // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),
     // v_readfirstlane_b32 dst, src. Same source-selector policy as the
     // reciprocal form above; the destination is a VGPR.
@@ -1220,7 +1234,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         // Non-NSA MIMG is two dwords; the form never takes a literal.
         let len = 8;
         let second = word(bytes, len)?;
-        let (dst, coord, resource, sampler, dmask) = image_sample_operands(first, second, op)?;
+        let (dst, coord, resource, sampler, dmask, array2d, tfe) = image_sample_operands(first, second, op)?;
         return Ok((
             match op {
                 ImageSampleOp::ImageSampleLz => Instruction::ImageSampleLz {
@@ -1263,6 +1277,8 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     coord,
                     resource,
                     dmask,
+                    array_coord: array2d.then_some(coord.wrapping_add(2)),
+                    tfe,
                 },
                 ImageSampleOp::ImageLoadMip => Instruction::ImageLoadMip {
                     dst,
@@ -1824,7 +1840,7 @@ fn image_sample_operands(
     first: u32,
     second: u32,
     op: ImageSampleOp,
-) -> Result<(u8, u8, u8, u8, u8), DecodeErrorKind> {
+) -> Result<(u8, u8, u8, u8, u8, bool, bool), DecodeErrorKind> {
     let mnemonic = op.mnemonic();
     // The generated `from_word` dispatch matches the encoding and opcode; the
     // bounded 2D scope is enforced here. Fixed bits: NSA 0 (1-2), DIM 1 = 2D
@@ -1840,12 +1856,23 @@ fn image_sample_operands(
             | ImageSampleOp::ImageStoreMip
             | ImageSampleOp::ImageGetResInfo
     );
-    let expected_fixed = if typed {
-        MIMG_FIXED_2D | 0x1000 // UNORM: integer texel addressing
+    // PHOENIX_V70_DIM5_ARRAY: GFX10 MIMG DIM field (bits 3-5) value 5 is
+    // SQ_RSRC_IMG_2D_ARRAY (public LLVM gfx1010 encodings: low byte 0x28
+    // for dim:SQ_RSRC_IMG_2D_ARRAY vs 0x08 for 2D). Only image_load is
+    // admitted in array form, with TFE (bit 16) permitted alongside; TFE
+    // appends one fail-flag VGPR after the data destinations (AMD ISA).
+    let array2d = op == ImageSampleOp::ImageLoad && (first >> 3) & 0x7 == 5;
+    let tfe = array2d && (first >> 16) & 1 == 1;
+    let (fixed_mask, fixed_value) = if array2d {
+        // DIM (bits 3-5) and TFE (bit 16) are variable in array form.
+        let mask = MIMG_FIXED_MASK & !(0x38 | 0x1_0000);
+        (mask, (MIMG_FIXED_2D | 0x1000) & mask)
+    } else if typed {
+        (MIMG_FIXED_MASK, MIMG_FIXED_2D | 0x1000)
     } else {
-        MIMG_FIXED_2D
+        (MIMG_FIXED_MASK, MIMG_FIXED_2D)
     };
-    if first & MIMG_FIXED_MASK != expected_fixed {
+    if first & fixed_mask != fixed_value {
         return Err(unsupported(
             mnemonic,
             if typed {
@@ -1897,7 +1924,7 @@ fn image_sample_operands(
     let components = if op == ImageSampleOp::ImageGather4 {
         4
     } else {
-        u16::from(dmask.count_ones() as u8)
+        u16::from(dmask.count_ones() as u8) + u16::from(tfe)
     };
     if u16::from(dst) + components - 1 > 255 {
         return Err(unsupported(mnemonic, "destination span exceeds v255"));
@@ -1906,6 +1933,7 @@ fn image_sample_operands(
     // (bias, u, v) for B and six derivative/coordinate words for D.
     let address_components: u16 = match op {
         ImageSampleOp::ImageGetResInfo => 1,
+        ImageSampleOp::ImageLoad if array2d => 3,
         ImageSampleOp::ImageSampleLz
         | ImageSampleOp::ImageGather4
         | ImageSampleOp::ImageLoad
@@ -1936,7 +1964,7 @@ fn image_sample_operands(
         ));
     }
 
-    Ok((dst, coord, resource, sampler, dmask))
+    Ok((dst, coord, resource, sampler, dmask, array2d, tfe))
 }
 
 /// SOPP `s_waitcnt lgkmcnt(0)` alone: the other counters at their maximum.

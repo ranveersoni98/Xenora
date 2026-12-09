@@ -435,6 +435,7 @@ enum Op {
     /// destination value.
     F16Fma(Value, Value, Value),
     F32Reciprocal(Value), // PHOENIX_V59_RCP
+    F32Sqrt(Value), // PHOENIX_V70_SQRT
     // PHOENIX_V59_LANE_MASK: full EXEC, lane-local predicate only.
     F32Predicate(xenora_decoder::VectorCompareOp,Value,Value),
     LaneSelect(Value,Value,Value),
@@ -481,7 +482,10 @@ enum Op {
     Sample2dImplicit { u: Value, v: Value, texture_index: u8, sampler_index: u8 },
     // PHOENIX_V70_IMAGE_LOAD: integer texel read (MIMG image_load), no
     // sampler or filtering; coordinates are raw texel indices.
-    TexelLoad { u: Value, v: Value, texture_index: u8 },
+    TexelLoad { u: Value, v: Value, slice: Option<Value>, texture_index: u8 },
+    /// PHOENIX_V70_DIM5_ARRAY: TFE fail flag for a 2D-array texel load
+    /// (1.0 when any coordinate is out of bounds, else 0.0).
+    TexelLoadFail { u: Value, v: Value, slice: Value, texture_index: u8 },
     // PHOENIX_V70_EXEC_CMP: per-lane integer equality predicate (1.0/0.0),
     // the s_cmp/v_cmp EXEC-mask form consumed by BranchExecZero regions.
     IntEquality(Value, Value),
@@ -1060,7 +1064,7 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         Instruction::NativeFloatTripleMixed { sources, .. } => {
             for source in sources { phoenix_v70_source_reads(source, &mut out); }
         }
-        Instruction::NativeRcpF32 { src, .. }
+        Instruction::NativeRcpF32 { src, .. } | Instruction::NativeSqrtF32 { src, .. }
         | Instruction::NativeReadFirstLane { src, .. } => phoenix_v70_source_reads(src, &mut out),
         Instruction::NativeCmpVop3Mixed { src0, src1, .. } => {
             phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out);
@@ -1069,7 +1073,11 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
             phoenix_v70_source_reads(src0, &mut out); out.push(src1);
         }
         Instruction::BufferLoad { index, .. } => out.push(index),
-        Instruction::ImageSampleLz { coord, .. } | Instruction::ImageLoad { coord, .. } => out.extend([coord, coord.wrapping_add(1)]),
+        Instruction::ImageSampleLz { coord, .. } => out.extend([coord, coord.wrapping_add(1)]),
+        Instruction::ImageLoad { coord, array_coord, .. } => {
+            out.extend([coord, coord.wrapping_add(1)]);
+            if let Some(z) = array_coord { out.push(z); }
+        }
         Instruction::ImageSampleL { coord, .. } => out.extend([coord, coord.wrapping_add(1), coord.wrapping_add(2)]),
         Instruction::NativeImageSample2d { coords, .. } => out.extend(coords),
         Instruction::Export { sources, .. } => out.extend(sources),
@@ -1103,12 +1111,12 @@ fn phoenix_v70_vgpr_write_span(instruction: Instruction) -> Option<(u8, u16)> {
         | VectorFloatAluVop3 { dst, .. } | NativeBinaryF32Vop3 { dst, .. }
         | NativeFmaF32 { dst, .. } | NativeFmacF32 { dst, .. }
         | NativeFloatTriple { dst, .. } | NativeFloatTripleMixed { dst, .. }
-        | NativeRcpF32 { dst, .. } | NativeReadFirstLane { dst, .. } | NativeCndmaskImmediate { dst, .. }
+        | NativeRcpF32 { dst, .. } | NativeSqrtF32 { dst, .. } | NativeReadFirstLane { dst, .. } | NativeCndmaskImmediate { dst, .. }
         | Interpolate { dst, .. } | InterpolateMove { dst, .. } => (dst, 1),
         BufferLoad { data, .. } => (data, 4),
         ImageSampleLz { dst, dmask, .. } | ImageSampleL { dst, dmask, .. }
-        | ImageLoad { dst, dmask, .. }
         | NativeImageSample2d { dst, dmask, .. } => (dst, dmask.count_ones() as u16),
+        ImageLoad { dst, dmask, tfe, .. } => (dst, dmask.count_ones() as u16 + u16::from(tfe)),
         Export { .. } | NativeCompressedExport { .. } | VectorCompare { .. } | NativeCmpVop3Mixed { .. }
         | ScalarUnary { .. } | ScalarAlu { .. }
         | ScalarPointerLoad { .. } | ScalarBufferLoad { .. }
@@ -2201,6 +2209,22 @@ fn lift(
                 let b=ir.push(Some(offset),Op::F32SourceModifier(operands[1],abs&2!=0,neg&2!=0));
                 registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulLegacyF32,a,b)));
             }
+            Instruction::NativeSqrtF32{dst,src} =>{
+                if synthetic || pixel_reserved(dst){return Err(error("V70 sqrt requires explicit ABI and nonreserved destination"));}
+                let a=match src{
+                    VectorSource::Register(r)=>read(r)?,
+                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r<=105=>{
+                        let r=usize::from(r);if scalar_pending[r]{return Err(error("V70 sqrt reads pending scalar"));}
+                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
+                            let Some((slot,word))=scalar_values[r] else{return Err(error("V70 sqrt reads unbound scalar"));};
+                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                        }
+                    }
+                    _=>return Err(error("V70 sqrt unsupported source")),
+                };
+                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Sqrt(a)));
+            }
             Instruction::NativeRcpF32{dst,src} =>{
                 if synthetic || pixel_reserved(dst){return Err(error("V54 reciprocal requires explicit ABI and nonreserved destination"));}
                 let a=match src{
@@ -2441,8 +2465,8 @@ fn lift(
             // found by resource SGPR; the quad must be untouched (a timed
             // transfer tag may materialize it before the wait, exactly as
             // for sampled resources).
-            Instruction::ImageLoad { dst, coord, resource, dmask }
-                if stage == Stage::Pixel && (dst >= 2 || !pixel_span_reserved(dst, dmask.count_ones() as u16)) && !exporting => {
+            Instruction::ImageLoad { dst, coord, resource, dmask, array_coord, tfe }
+                if stage == Stage::Pixel && (dst >= 2 || !pixel_span_reserved(dst, dmask.count_ones() as u16 + u16::from(tfe))) && !exporting => {
                 let binding = abi
                     .texture_bindings
                     .iter()
@@ -2462,13 +2486,22 @@ fn lift(
                 }
                 let u = read(coord)?;
                 let v = read(coord.wrapping_add(1))?;
-                let texel = ir.push(Some(offset), Op::TexelLoad { u, v, texture_index: live_texture[usize::from(resource)].unwrap_or(binding.texture) });
+                // PHOENIX_V70_DIM5_ARRAY: third coordinate is the array
+                // index for DIM=5 loads; TFE appends a fail-flag VGPR.
+                let slice = array_coord.map(|z| read(z)).transpose()?;
+                let texture_index = live_texture[usize::from(resource)].unwrap_or(binding.texture);
+                let texel = ir.push(Some(offset), Op::TexelLoad { u, v, slice, texture_index });
                 let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
                 for (register, component) in registers[usize::from(dst)..=usize::from(dst).saturating_add((dmask.count_ones() - 1) as usize)]
                     .iter_mut()
                     .zip(channels)
                 {
                     *register = Some(ir.push(Some(offset), Op::SampleChannel { sample: texel, component }));
+                }
+                if tfe {
+                    let flag = ir.push(Some(offset), Op::TexelLoadFail { u, v, slice: slice.expect("TFE implies DIM5 array form"), texture_index });
+                    let slot = usize::from(dst) + dmask.count_ones() as usize;
+                    registers[slot] = Some(flag);
                 }
             }
             Instruction::ImageSampleLz {
@@ -2867,6 +2900,7 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 (format!("triple.f32 mode={mode}"),expr)
             }
             Op::F32Reciprocal(a)=>(format!("rcp.f32 {a}"),format!("(1.0f / {a})")),
+            Op::F32Sqrt(a)=>(format!("sqrt.f32 {a}"),format!("sqrt({a})")),
             Op::F32Predicate(op,a,b)=>{
                 let test=match op{
                     xenora_decoder::VectorCompareOp::CmpLtF32=>format!("({a} < {b})"),
@@ -3047,9 +3081,16 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!("sample.2d.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v})"),
                 format!("tex{texture_index}.sample(samp{sampler_index}, float2({u}, {v}))"),
             ),
-            Op::TexelLoad{u,v,texture_index} => (
+            Op::TexelLoad{u,v,slice,texture_index} => (
                 format!("image_load.2d tex{texture_index}, ({u}, {v})"),
-                format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v}))) : float4(0.0f))"),
+                match slice {
+                    None => format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v}))) : float4(0.0f))"),
+                    Some(z) => format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height() && as_type<uint>({z}) < tex{texture_index}.get_depth()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v})), as_type<uint>({z})) : float4(0.0f))"),
+                },
+            ),
+            Op::TexelLoadFail{u,v,slice,texture_index} => (
+                format!("image_load.tfe tex{texture_index}, ({u}, {v}, {slice})"),
+                format!("((as_type<uint>({u}) >= tex{texture_index}.get_width() || as_type<uint>({v}) >= tex{texture_index}.get_height() || as_type<uint>({slice}) >= tex{texture_index}.get_depth()) ? 1.0f : 0.0f)"),
             ),
             Op::SampleChannel { sample, component } => (
                 format!("extract.f32 {sample}[{component}]"),

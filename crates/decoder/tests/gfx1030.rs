@@ -1881,6 +1881,7 @@ fn reference_op(instruction: Instruction) -> Op {
             coord,
             resource,
             dmask,
+            ..
         } => Op::ImageLoad {
             dst,
             coord,

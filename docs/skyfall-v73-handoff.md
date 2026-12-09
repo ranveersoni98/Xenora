@@ -91,6 +91,54 @@ for this branch. The save submit change removes one full copy of each staged
 blob per commit; no before/after speedup is claimed because no matched
 benchmark was run.
 
+## V73.2 infrastructure update
+
+- **CI snapshot repaired.** `crates/isa/data/rdna2.jsonl` had been deleted by
+  Phoenix integration commit `0f6184398` while `crates/isa/src/rdna2_meta.rs`
+  and the CI audit step remained, so `generate_rdna2_meta.py --check` failed
+  with "no snapshot; pass --xml" before any Rust step. The snapshot blob from
+  `origin/main` (`856874759f`, header SHA-256 `d671ecbc…` matching the
+  generator's pinned `SOURCE_SHA256`) was restored byte-for-byte; with it,
+  `--check` exits 0 against the committed generated Rust, and the following
+  audit steps (`generate_semantics.py`, `semantic_coverage.py`, `status.py`,
+  `runtime_inventory.py`) also pass locally. No ISA production code changed.
+- **Workflow hardening.** Agent workflows (`agent-pr-checks`, `agent-claims`,
+  `pr-template`) moved from `ubuntu-24.04-arm` (their runs failed at startup on
+  the base branch; the jobs are pure Python and architecture-independent) to
+  `ubuntu-latest` with 10-minute timeouts. `ci.yml` now runs steps under
+  `bash -euo pipefail` so pipeline failures cannot be masked by a later
+  command. The `macos-26` jobs remaining `queued` is runner capacity, outside
+  repository control. Workspace-wide `cargo fmt --check` still fails on
+  Phoenix-owned files (2,693 hunks under Rust 1.100.0 defaults; the codebase
+  was formatted under different settings) — reformatting those files belongs
+  to the Phoenix branch owner per `AGENTS.md`, not to SKYFALL.
+- **Xenora Doctor 2.0** (`crates/cli/src/doctor.rs`, authorized V73.2 scope):
+  adds `--json` (schema version 1), `--markdown`, `--verbose` (development
+  tool versions), `--output PATH`, and `--self-test` (bounded save round-trip,
+  import-CSV parse, decoder smoke) to the existing report. New facts: Xenora
+  version/target, CPU brand and performance/efficiency core counts, physical
+  memory, Rosetta status, temp-dir writability, and the real detected default
+  Metal device name. Checks carry PASS/WARN/FAIL/SKIP/UNKNOWN status; exit
+  codes are 0 (no FAIL), 1 (FAIL), 2 (usage). Historical default-text lines
+  and requested-input checks are preserved verbatim. Reports contain no
+  user-supplied paths, usernames, hostnames, serials, or save contents;
+  version strings from subprocesses pass a printable/no-separator allowlist.
+  Verified locally: 12 doctor tests pass (7 pre-existing + 5 new), clippy
+  clean for the touched files, and manual runs of every mode on Apple M5
+  (Metal device reported as `Apple M5`, self-test 3/3 PASS).
+- **Issue templates.** `bug.yml` gained subsystem/reproducibility/
+  expected-vs-actual/Doctor-report fields; new `build-failure.yml`, `compatibility.yml`,
+  `performance.yml`, and `save-storage.yml` forms all request a reviewed
+  `xenora doctor --markdown` report (or the build-failure alternative when
+  Doctor cannot run) and forbid proprietary/save/credential attachments.
+  A pre-existing YAML breakage in `agent-task.yml` (unquoted `agent:ready`
+  label and colon-bearing plain scalars) was fixed; all templates parse.
+- **README/CONTRIBUTING.** Doctor documentation synchronized with the
+  implemented CLI, a "Reporting issues" section added, project-status table
+  extended with supporting-library/diagnostics rows, and a "Current
+  limitations" section added (this also repairs the `#current-limitations`
+  anchor already linked from `docs/progress.md`).
+
 ## Research record
 
 See [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) for what

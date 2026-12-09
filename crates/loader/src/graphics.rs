@@ -462,6 +462,9 @@ pub enum TextureFormat {
     /// floats). Distinct from R9G9B9E5_SHAREDEXP (67), which has no
     /// TextureFormat variant: it is only admitted as a null descriptor.
     R11G11B10Float,
+    /// DXGI R32_FLOAT_X8X24_TYPELESS (21), 8 bytes per texel: the typeless
+    /// SRV companion of D32_FLOAT_S8X24_UINT (19) depth resources.
+    R32FloatX8X24Typeless,
 }
 
 impl TextureFormat {
@@ -476,6 +479,7 @@ impl TextureFormat {
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
             10 => Some(Self::Rgba16Float),
             26 => Some(Self::R11G11B10Float),
+            21 => Some(Self::R32FloatX8X24Typeless),
             _ => None,
         }
     }
@@ -484,7 +488,7 @@ impl TextureFormat {
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
             Self::Rgba8Unorm | Self::R32Uint | Self::R11G11B10Float => width as usize * height as usize * 4,
-            Self::Rgba16Float => width as usize * height as usize * 8,
+            Self::Rgba16Float | Self::R32FloatX8X24Typeless => width as usize * height as usize * 8,
             Self::R8Unorm | Self::R8Uint => width as usize * height as usize,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
@@ -4052,6 +4056,7 @@ impl GraphicsContext {
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
                     TextureFormat::Rgba16Float => 10,
                     TextureFormat::R11G11B10Float => 26,
+                TextureFormat::R32FloatX8X24Typeless => 21,
                 
             })
             .unwrap_or(0);
@@ -4841,6 +4846,7 @@ impl GraphicsContext {
                     TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
                     TextureFormat::Rgba16Float => 10,
                     TextureFormat::R11G11B10Float => 26,
+                TextureFormat::R32FloatX8X24Typeless => 21,
                 
                 },
             },
@@ -7648,12 +7654,12 @@ impl GraphicsContext {
                     let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
                     let min_row_bytes = match format {
                         TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R11G11B10Float => lw as usize * 4,
-                        TextureFormat::Rgba16Float => lw as usize * 8,
+                        TextureFormat::Rgba16Float | TextureFormat::R32FloatX8X24Typeless => lw as usize * 8,
                         TextureFormat::R8Unorm | TextureFormat::R8Uint => lw as usize,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::Rgba16Float | TextureFormat::R11G11B10Float => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::Rgba16Float | TextureFormat::R11G11B10Float | TextureFormat::R32FloatX8X24Typeless => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -9900,6 +9906,9 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
         )),
         TextureFormat::R8Uint => Err(GraphicsError::Unsupported(
             "integer (R8_UINT) texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R32FloatX8X24Typeless => Err(GraphicsError::Unsupported(
+            "typeless depth companion (R32_FLOAT_X8X24) texture sampling in the RGBA8 reference renderer",
         )),
         TextureFormat::Bc1Unorm => {
             let blocks_wide = width.div_ceil(4);

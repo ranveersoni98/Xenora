@@ -211,7 +211,8 @@ fn branch_target(instruction: &Instruction) -> Option<usize> {
         | Instruction::BranchSccNonzero { target }
         | Instruction::BranchExecZero { target }
         | Instruction::BranchExecNonzero { target }
-        | Instruction::BranchVccZero { target } => Some(*target),
+        | Instruction::BranchVccZero { target }
+        | Instruction::BranchVccNonzero { target } => Some(*target),
         _ => None,
     }
 }
@@ -863,10 +864,11 @@ fn emit_instruction(
             .unwrap();
             return Ok(());
         }
-        BranchVccZero { target } => {
+        BranchVccZero { target } | BranchVccNonzero { target } => {
+            let op = if matches!(d.instruction, BranchVccZero { .. }) { "==" } else { "!=" };
             writeln!(
                 out,
-                "if(!svalid[106]||!svalid[107]) fault=true; pc=(((s[106]|s[107])==0u)?{}u:{next}u); break; }}",
+                "if(!svalid[106]||!svalid[107]) fault=true; pc=(((s[106]|s[107]){op}0u)?{}u:{next}u); break; }}",
                 index_of(nodes, target)?
             )
             .unwrap();

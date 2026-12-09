@@ -76,7 +76,8 @@ impl DecodedInstruction {
             | Instruction::BranchSccNonzero { target }
             | Instruction::BranchExecZero { target }
             | Instruction::BranchExecNonzero { target }
-            | Instruction::BranchVccZero { target } => Some(target),
+            | Instruction::BranchVccZero { target }
+            | Instruction::BranchVccNonzero { target } => Some(target),
             _ => None,
         }
     }
@@ -1367,6 +1368,39 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 "expected a destination of s0-s105 or vcc_lo",
             ));
         }
+        // PHOENIX_V70_CMP_MIXED: guest cmp_e64 forms with scalar sources
+        // (selectors below 256 in the decoder convention) and a zero SRC2.
+        // The VGPR-only path below keeps its exact contract for the
+        // both-VGPR forms it already accepts.
+        {
+            let sel0 = second & 0x1ff;
+            let sel1 = (second >> 9) & 0x1ff;
+            let sel2 = (second >> 18) & 0x1ff;
+            let abs_mixed = ((first >> 8) & 0x7) as u8;
+            let neg_mixed = ((second >> 29) & 0x7) as u8;
+            let both_vgpr = sel0 >= 256 && sel1 >= 256 && sel2 == 128;
+            if !both_vgpr && sel2 == 0 && second & 0x1800_0000 == 0 && neg_mixed & 0b100 == 0 && abs_mixed & 0b100 == 0 {
+                fn mixed_src(sel: u32, bytes: &[u8], len: &mut u8) -> Result<VectorSource, DecodeErrorKind> {
+                    Ok(match sel {
+                        0..=106 => VectorSource::Scalar(sel as u8),
+                        128..=192 => VectorSource::Immediate(sel - 128),
+                        193..=208 => VectorSource::Immediate(192u32.wrapping_sub(sel)),
+                        240..=248 => VectorSource::Immediate(phoenix_v13_fp32_inline(sel).ok_or_else(|| unsupported("v_cmp_mixed", "fp32 inline constant"))?),
+                        255 => { *len = 12; VectorSource::Immediate(word(bytes, 12)?) }
+                        256..=511 => VectorSource::Register(sel as u8),
+                        _ => return Err(unsupported("v_cmp_mixed", "unsupported compare source selector")),
+                    })
+                }
+                let mut len = 8u8;
+                let src0 = mixed_src(sel0, bytes, &mut len)?;
+                let src1 = mixed_src(sel1, bytes, &mut len)?;
+                if len == 12 && (sel0 == 255) == (sel1 == 255) && sel0 == 255 {
+                    // Two literals cannot both fit the single extension word.
+                    return Err(unsupported(op.assembly_name(), "mixed compare literal form"));
+                }
+                return Ok((Instruction::NativeCmpVop3Mixed { op, sdst, src0, src1, abs: abs_mixed, neg: neg_mixed }, len));
+            }
+        }
         let (src0, src1) = vop3_cmp_vgpr2_sources(op.assembly_name(), first, second)?;
         let abs = ((first >> 8) & 0x7) as u8;
         let neg = ((second >> 29) & 0x7) as u8;
@@ -1615,6 +1649,11 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     }
     if first&0xffff_0000==0xbf85_0000 {
         return Ok((Instruction::BranchSccNonzero{target:branch_target(first as u16,offset,"s_cbranch_scc1")?},4));
+    }
+    // PHOENIX_V70_CMP_MIXED: SOPP opcode 7 (s_cbranch_vccnz) is not in the
+    // generated SoppControlOp table; decode it directly like scc1 above.
+    if first&0xffff_0000==0xbf87_0000 {
+        return Ok((Instruction::BranchVccNonzero{target:branch_target(first as u16,offset,"s_cbranch_vccnz")?},4));
     }
     if let Some(op) = SoppControlOp::from_word(first) {
         let immediate = first as u16;
@@ -3590,6 +3629,20 @@ fn phoenix_v70_readfirstlane_decode() {
     assert_eq!(n[0].instruction,Instruction::NativeReadFirstLane{dst:1,src:VectorSource::Immediate(0x3f800000)});
     assert_eq!(n[0].byte_len,8);assert_eq!(n[1].offset,8);
     assert!(decode(Architecture::Gfx1030,&raw(&[0x7e02_04ff])).is_err());
+}
+
+// PHOENIX_V70_CMP_MIXED: guest cmp_e64 words (0xd4010000/0x40002010):
+// sdst=s0 pair, SRC0=Scalar(16), SRC1=Scalar(16) negated (bit30).
+#[cfg(test)]
+#[test]
+fn phoenix_v70_cmp_mixed_decode() {
+    let raw=|w:&[u32]|w.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+    let n=decode(Architecture::Gfx1030,&raw(&[0xd4010000,0x40002010,0xbf810000])).unwrap();
+    assert_eq!(n[0].instruction,Instruction::NativeCmpVop3Mixed{op:xenora_isa::VectorCompareVop3Op::CmpLtF32,sdst:0,src0:VectorSource::Scalar(16),src1:VectorSource::Scalar(16),abs:0,neg:2});
+    assert_eq!(n[0].byte_len,8);assert_eq!(n[1].offset,8);
+    // The both-VGPR form keeps the existing VectorCompareVop3 contract.
+    let n=decode(Architecture::Gfx1030,&raw(&[0xd401006a,0x02020300,0xbf810000])).unwrap();
+    assert!(matches!(n[0].instruction,Instruction::VectorCompareVop3{sdst:106,src0:0,src1:1,..}),"{:?}",n[0].instruction);
 }
 
 #[cfg(test)]

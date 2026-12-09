@@ -607,6 +607,11 @@ pub enum Instruction {
     // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2, v_readfirstlane_b32.
     // Destination VGPR receives the source value of lane 0 of the wave.
     NativeReadFirstLane { dst: u8, src: VectorSource },
+    // PHOENIX_V70_CMP_MIXED: VOP3A compare with scalar/vector mixed sources
+    // writing a mask pair to sdst (the guest cmp_e64 form the VGPR-only
+    // VectorCompareVop3 path rejects). abs/neg are the packed per-source
+    // modifier bits (bit0 = SRC0, bit1 = SRC1).
+    NativeCmpVop3Mixed { op: VectorCompareVop3Op, sdst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8 },
     VectorBinaryVop3 {
         op: VectorBinaryVop3Op,
         dst: u8,
@@ -984,6 +989,8 @@ pub enum Instruction {
     BranchExecNonzero { target: usize },
     /// SOPP jump when the Wave32 vector condition mask is empty.
     BranchVccZero { target: usize },
+    /// PHOENIX_V70_CMP_MIXED: `s_cbranch_vccnz` (SOPP opcode 7).
+    BranchVccNonzero { target: usize },
     /// SOPP unconditional jump to a stream byte offset.
     Branch { target: usize },
     /// Full, uncompressed four-component graphics export.
@@ -1292,6 +1299,7 @@ impl Instruction {
             Self::NativeLogF32 { .. } => "v_log_f32_e32",
             Self::NativeRcpF32 { .. } => "v_rcp_f32_e32",
             Self::NativeReadFirstLane { .. } => "v_readfirstlane_b32_e32",
+            Self::NativeCmpVop3Mixed { op, .. } => op.assembly_name(),
             Self::ScalarPointerLoad { dwords: 1, .. } => "s_load_dword",
             Self::ScalarPointerLoad { dwords: 2, .. } => "s_load_dwordx2",
             Self::ScalarPointerLoad { dwords: 4, .. } => "s_load_dwordx4",
@@ -1431,6 +1439,7 @@ impl Instruction {
             Self::BranchExecZero { .. } => "s_cbranch_execz",
             Self::BranchExecNonzero { .. } => "s_cbranch_execnz",
             Self::BranchVccZero { .. } => "s_cbranch_vccz",
+            Self::BranchVccNonzero { .. } => "s_cbranch_vccnz",
             Self::Branch { .. } => "s_branch",
             Self::Export { .. } => "exp",
             Self::Interpolate {
@@ -1983,6 +1992,7 @@ impl fmt::Display for Instruction {
             Self::NativeBufferLoad3 { dst,address,resource } => write!(formatter," v{dst}, v{address}, s{resource} offen"),
             Self::NativeCompressedExport { target,sources,done,valid_mask } => write!(formatter," mrt{target}, v{}, v{} compr done:{done} vm:{valid_mask}",sources[0],sources[1]),
             Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } | Self::NativeReadFirstLane { dst,src } => write!(formatter," v{dst}, {src}"),
+            Self::NativeCmpVop3Mixed { sdst,src0,src1,.. } => write!(formatter," s{sdst}, {src0}, {src1}"),
             Self::ScalarPointerLoad { dst,base,offset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], {offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::VectorBinaryMixedVop3 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),
             Self::InterpolateMove { dst,parameter,attribute,component } => {
@@ -2305,7 +2315,8 @@ impl fmt::Display for Instruction {
             | Self::BranchSccNonzero { target }
             | Self::BranchExecZero { target }
             | Self::BranchExecNonzero { target }
-            | Self::BranchVccZero { target } => {
+            | Self::BranchVccZero { target }
+            | Self::BranchVccNonzero { target } => {
                 write!(formatter, " -> 0x{target:04x}")
             }
             Self::Export {

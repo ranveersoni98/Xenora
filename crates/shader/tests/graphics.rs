@@ -503,6 +503,45 @@ fn compiles_exec_compare_masked_region_with_merge() {
 }
 
 #[test]
+fn compiles_mixed_cmp_masklogic_branchvcczero_region() {
+    // PHOENIX_V70_CMP_MIXED: guest encodings (0xd4010000/0x40002010 cmp,
+    // 0x87ea007e masklogic-to-vcc, 0xbf860007 branch_vccz +7). The compare
+    // reads CBV scalar s16 (negated SRC1: s16 < -s16); the masked block's
+    // interpolation writes merge at the target by per-lane select.
+    use xenora_shader::{
+        ConstantBuffer, GraphicsAbi, ScalarConstant, compile_graphics_with_abi,
+    };
+    let mut abi = GraphicsAbi::synthetic();
+    abi.constant_buffers = vec![ConstantBuffer { slot: 4, size: 64 }];
+    abi.scalar_constants = vec![ScalarConstant { sgpr: 16, slot: 4, word: 0 }];
+    abi.scalar_buffers.clear();
+    let words: [u32; 16] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xc80c0100, // v_interp_p1 v3, v0, attr0.y
+        0xc80d0101, // v_interp_p2 v3, v1, attr0.y
+        0xd4010000, 0x40002010, // v_cmp_lt_f32_e64 s[0:1], s16, -s16
+        0x87ea007e, // s_and_b64 vcc, exec, s0
+        0xbf860007, // s_cbranch_vccz +7 -> offset 0x3c
+        0xc8080200, // v_interp_p1 v2, v0, attr0.z (masked, overwrites v2)
+        0xc8090201, // v_interp_p2 v2, v1, attr0.z (masked)
+        0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000,
+        0xbf810000,
+    ];
+    // Export sits at the branch target instead of the trailing end: rebuild
+    // with exp+mrt0 v4 at 0x3c and end after it.
+    let mut words = words.to_vec();
+    words[15] = 0xbf810000;
+    words.insert(15, 0x02020202);
+    words.insert(15, 0xf800180f);
+    let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled = compile_graphics_with_abi(Gfx1030, VARYING_VS, &ps, &abi)
+        .expect("mixed cmp + masklogic + branchvcczero region compiles");
+    assert!(compiled.ir.contains("CmpLtF32"), "{}", compiled.ir);
+    assert!(compiled.ir.contains("select"), "{}", compiled.ir);
+}
+
+#[test]
 fn compiles_explicit_vertex_abi_and_maps_textures() {
     use xenora_shader::{
         ConstantBuffer, GraphicsAbi, InputRate, ScalarConstant, TextureBinding, VertexAttribute,

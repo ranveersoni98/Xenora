@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""SKYFALL V74 Sentinel tool tests with authored fixture logs."""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "sentinel"))
+import bench  # noqa: E402
+import crash_report  # noqa: E402
+import log_analyzer  # noqa: E402
+import regression_bisector  # noqa: E402
+
+SAMPLE_LOG = """\
+[startup] beginning
+[service-enter] x
+[PHOENIX-V44-PSO] pipeline created
+thread 'main' panicked at /Users/alice/private/secret.rs:10:5:
+index out of bounds
+MemoryFault(UnmappedAddress(0x1234abcd)) at 0xdeadbeef
+MemoryFault(UnmappedAddress(0x2222)) at 0x3333
+IllegalInstruction(0xFE) unsupported host service
+trace stage=exit entry_steps=424242 exit=ProcessExit(3)
+"""
+
+
+class LogAnalyzerTest(unittest.TestCase):
+    def test_classifies_dedupes_and_redacts(self):
+        summary = log_analyzer.analyze(iter(SAMPLE_LOG.splitlines(True)))
+        self.assertEqual(summary["schema_version"], 1)
+        self.assertEqual(summary["lines"], 9)
+        self.assertEqual(summary["exit_reason"], "ProcessExit(3)")
+        self.assertEqual(summary["categories"]["memory_fault"]["count"], 2)
+        self.assertEqual(summary["categories"]["panic"]["count"], 1)
+        rendered = log_analyzer.render_markdown(summary)
+        self.assertIn("memory_fault", rendered)
+        self.assertNotIn("alice", rendered)
+        self.assertNotIn("0x1234abcd", rendered)
+
+    def test_pipeline_creation_alone_is_not_gpu_success(self):
+        summary = log_analyzer.analyze(
+            iter(["[PHOENIX-V44-PSO] pipeline created frames=0\n"]))
+        self.assertIsNone(summary["exit_reason"])
+        self.assertEqual(summary["categories"], {})
+
+    def test_compare_reports_introduced_and_resolved(self):
+        base = log_analyzer.analyze(iter(["MemoryFault(UnmappedAddress(0x1))\n"]))
+        current = log_analyzer.analyze(iter(["thread 'm' panicked at x.rs:1:1\n"]))
+        diff = log_analyzer.compare_summaries(base, current)
+        self.assertIn("panic", diff["introduced_or_increased"])
+        self.assertIn("memory_fault", diff["resolved_or_decreased"])
+
+
+class CrashReportTest(unittest.TestCase):
+    def test_allowlist_and_redaction(self):
+        doctor = {"facts": {
+            "xenora_version": "0.1.0",
+            "metal_default_device": "Apple M5",
+            "home_directory": "/Users/alice",
+            "save_dir": "/Users/alice/saves",
+        }}
+        report = crash_report.build_report(iter(SAMPLE_LOG.splitlines(True)), doctor)
+        self.assertEqual(report["kind"], "xenora-crash-report")
+        self.assertEqual(report["exit_reason"], "ProcessExit(3)")
+        self.assertEqual(set(report["doctor_facts"]), {"xenora_version", "metal_default_device"})
+        self.assertNotIn("alice", str(report))
+
+
+class BisectorTest(unittest.TestCase):
+    def test_binary_search_with_skips(self):
+        revisions = [f"r{i}" for i in range(8)]
+
+        def runner(rev):
+            index = int(rev[1:])
+            if index == 3:
+                return "skip", "explicit"
+            return ("bad", "exit 1") if index >= 5 else ("good", "exit 0")
+
+        report = regression_bisector.bisect(revisions, runner, 0, 7)
+        self.assertEqual(report["first_bad_revision"], "r5")
+        self.assertEqual(report["results"]["r3"]["classification"], "skip")
+
+    def test_classify(self):
+        self.assertEqual(regression_bisector.classify(0), "good")
+        self.assertEqual(regression_bisector.classify(1), "bad")
+        self.assertEqual(regression_bisector.classify(2), "skip")
+
+
+class BenchTest(unittest.TestCase):
+    def test_measure_records_samples_and_failures(self):
+        result = bench.measure(f"{sys.executable} -c \"pass\"", repeats=2, timeout=30)
+        self.assertEqual(len(result["samples_seconds"]), 2)
+        self.assertEqual(result["failures"], 0)
+        self.assertGreaterEqual(result["median_seconds"], 0.0)
+        bad = bench.measure("exit 3", repeats=1, timeout=30)
+        self.assertEqual(bad["failures"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

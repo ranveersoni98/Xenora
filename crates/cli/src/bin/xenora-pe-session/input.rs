@@ -17,10 +17,10 @@ pub(super) fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     reader
         .take(MAX_INPUT_LINE + 1)
         .read_until(b'\n', &mut line)?;
-    if line.is_empty() {
-        return Ok(Request::Stop);
+    match line.as_slice() {
+        b"" | b"stop\n" | b"stop\r\n" => Ok(Request::Stop),
+        _ => parse_input_line(&line).map(Request::Input),
     }
-    parse_input_line(&line).map(Request::Input)
 }
 
 pub(super) fn read_replay(path: &Path) -> Result<Vec<u32>, String> {
@@ -35,7 +35,7 @@ pub(super) fn read_startup_input(path: &Path) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("guest standard input file {}: {error}", path.display()))
 }
 
-fn bounded_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+pub(super) fn bounded_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file");
     let oversized = || {
         io::Error::new(

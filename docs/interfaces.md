@@ -3324,10 +3324,12 @@ FIFO order within a queue. Fence and event markers follow earlier requests,
 including failures. Errors retain the first failure and a count until retrieval.
 Host signal waits have a 60-second maximum.
 
-A separate DirectStorage-style host model in the same crate adds memory-only
-`StorageFactory` queues with priorities, capacity and byte budgets, automatic
-half-capacity request submission, cancellation tags, fence/event/status markers
-and first-failure records. It decodes independent zlib, raw DEFLATE, raw LZ4 and
+A separate DirectStorage-style host model in the same crate reads bounded
+file or memory sources through `StorageFactory` queues. It supports
+priorities, capacity and byte budgets, automatic half-capacity request
+submission, cancellation tags, fence/event/status markers and first-failure
+records. The optional worker pool can dispatch consecutive requests in one
+queue in parallel and publishes all results in queue order. It decodes independent zlib, raw DEFLATE, raw LZ4 and
 LZ4-frame payloads. Focused tests include 10,000-cycle queue and request churn
 with post-cycle budget checks. The model is caller-driven and deterministic,
 has no COM or guest registration, no GPU destination and no authentic Xbox
@@ -3335,7 +3337,21 @@ has no COM or guest registration, no GPU destination and no authentic Xbox
 in
 [DirectStorage-style host streaming](runtime/directstorage.md).
 
-The crate also decodes the public tiled GDeflate container on the CPU. The original scalar implementation validates the container and tile table, independent 64 KiB pages, 32-lane packet scheduling, stored/static/dynamic Huffman blocks and DEFLATE64 length and distance extensions. Input is limited to 128 MiB and output to 64 MiB. Test vectors are independently authored plaintext compressed out-of-tree by the public Microsoft/NVIDIA reference compressor. Focused negative stress covers exhaustive short prefixes, deterministic byte corruption and 10,000 repeated decode cycles. This is not guest registration, GPU decompression, an authentic Xbox ABI or commercial-title compatibility; GDeflate integration with the DirectStorage host queue remains a separate task.
+The host queue accepts `Compression::GDeflate` and decodes the public tiled
+container on the CPU. The scalar decoder validates the container and tile
+table, the independent 64 KiB pages, 32-lane packet scheduling, Huffman
+blocks, and DEFLATE64 length and distance extensions. Input is limited to
+128 MiB and output to 64 MiB. The worker reserves the codec's full output
+bound and publishes only an exact-size result. Test vectors contain
+independently authored plaintext compressed with the public reference
+compressor. Negative tests cover short prefixes, corruption, and repeated
+decodes. GDeflate is exposed through the host queue. The guest DirectStorage
+request options use their separate console-oriented format.
+
+The experimental guest table also reports admitted queue descriptors,
+empty slots, and auto-submit counts through `QueueQuery` and `QueueQuery1`.
+The [guest queue inspection contract](runtime/directstorage.md#guest-queue-inspection)
+describes the reserved slot, current admission and supported fields.
 
 The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
 successful CPU decode. The separate `metal-codecs` feature runs exact archive
@@ -3362,16 +3378,28 @@ and enforces a 16 MiB per-blob and per-update payload bound plus a default
 snapshot file replaced atomically. Its checksum covers the structural header
 fields as well as blob entries; failures leave the prior committed snapshot
 unchanged and corrupt snapshots fail closed. Concurrent commits for one
-provider are serialized.
+namespace are serialized across cooperating Unix processes.
 
 The host API additionally caps one serialized container at 64 MiB, each
 container at 1024 blobs and one provider at 1024 committed containers. Blob
 names are bounded to printable ASCII because the reviewed public pages do not
 define a complete blob character set. Container deletion is refused while a
-handle or update is open. There is no guest `XGameSave` registration,
-Connected Storage ABI, Xbox Live identity, cloud synchronization, console save
-format or commercial-title compatibility. See `docs/runtime/save.md`; run the
-suite with `cargo test --locked -p xenora-save`.
+handle or update is open. The loader registers a partial offline
+`xgameruntime.dll` XGameSave surface backed by this model. It covers provider
+and container lifetime, blob updates and reads, enumeration, deletion, and
+quota. Hosts call `ServicesState::set_save_root` before opening a provider, or
+set `XENORA_SAVE_ROOT` to an absolute path for the CLI and its worker
+processes. Separate namespaces isolate the local user and configuration.
+Version-2 snapshots store the display name atomically with the blob data.
+Version-1 snapshots remain readable. The `xenora saves` commands can inspect
+a namespace, back up a validated snapshot, and restore it under a new name.
+
+The fixture uses the opt-in synthetic Gaming Runtime lifecycle and checks
+the stored bytes across fresh guest instances. The host can run the
+middleware suite with `cargo test --locked -p xenora-save` and the authored
+guest witness with `cargo test --locked -p xenora-loader --test guest_xgamesave`.
+Cloud synchronization, Connected Storage, and console save formats remain
+unsupported. See [Local save containers](runtime/save.md).
 
 ### Deterministic local user profiles
 
@@ -3383,12 +3411,15 @@ reports fixture locale/region metadata. Handle duplication, user comparison,
 independent closure and directory-wide expiry are race-free, with at most 256
 live handles.
 
-The crate does not implement guest `XUser` registration, Xbox Live network
-authentication, account UI, real Microsoft account identity, tokens or any
-privilege elevation. Those operations fail explicitly. Fixture keys are not
-XUIDs and the built-in `XenoraLocal`/`en-US`/`US` values are deterministic
-synthetic defaults, not host-account facts. See `docs/runtime/profiles.md`;
-run the suite with `cargo test --locked -p xenora-profile`.
+The loader exposes a partial guest XUser interface for one selected offline
+profile. It supports add and result, local and synthetic user identifiers,
+gamertag reads, handle duplication and closure. A named profile is provisioned
+through the existing host settings format and selected by
+`XENORA_LOCAL_PROFILE` and `XENORA_PROFILE_ROOT`. The built-in
+`XenoraLocal`/`en-US`/`US` values are deterministic defaults. Xbox Live
+authentication, real Microsoft account identity, account UI and privileges
+remain unsupported. Run the host suite with `cargo test --locked -p
+xenora-profile`. See [Local profiles](runtime/profiles.md).
 
 ### Read-only package VFS
 
@@ -3569,8 +3600,9 @@ before and after initialization. This is not real service discovery.
 `XGameRuntimeInitialize` and `XGameRuntimeUninitialize` services separately
 from standard services. This models one linked library: repeated initialize
 calls succeed without adding references, and teardown releases that library.
-Open GDK queue handles make teardown terminal; future initialization returns
-`E_GAMERUNTIME_UNINITIALIZE_ACTIVEOBJECTS` (0x89240105).
+Open Gaming Runtime queue, local user, or save handles make teardown terminal.
+A later initialization returns `E_GAMERUNTIME_UNINITIALIZE_ACTIVEOBJECTS`
+(0x89240105).
 
 Microsoft documents two layers: library initialization is idempotent, while
 the underlying DLL counts references from libraries. Xenora does not load
@@ -3750,6 +3782,24 @@ observable failure. A session is consumed by launch; a later attempt needs a
 fresh session, and one session cannot observe another's handles, task queues,
 command line or Gaming Runtime state.
 
+Call `RuntimeSession::with_startup_files` or `PersistentSession::with_startup_files`
+with a `Vec<(String, Vec<u8>)>` before launch to install explicit binary
+snapshots. The host can obtain the bytes from a producer session with
+`ServicesState::file_contents`. Paths are relative to the synthetic `C:`
+root, with an optional drive-root prefix. Parent directories must already
+exist. Normalized duplicate names, existing drive entries, invalid names and
+exhausted limits fail with the `config` phase and `startup-files` code
+before any file from that batch becomes visible. A batch supplies at most
+16 MiB of bytes and shares the existing file count and storage budget with
+the rest of that drive. The new files receive the drive's normal timestamps
+and are writable by the receiving guest. A snapshot carries bytes alone.
+Each session owns its drive independently of the host filesystem.
+`xenora-pe-session --startup-file <guest-path> <host-path>` reads up to 256
+explicitly selected regular files into that same bounded drive before
+guest execution. Separately, an interactive `stop` line requests the
+same verified shutdown as closing stdin. Replay plans retain their numeric
+line format.
+
 `xenora::persistent_session` owns the authored persistent-session ABI shared
 by the CLI worker and XTRE. It registers `XenoraSessionNextInput`,
 `XenoraSessionPresent` and `XenoraSessionFinish` from
@@ -3794,6 +3844,14 @@ single-image path reports
 all loader bindings, including host services. The package path adds host-service
 dispositions to the loader's package-export slot count because those bindings
 occupy the same import address table but are reported in a different list.
+
+`RuntimeSession::launch_with_diagnostics` and
+`PersistentSession::launch_with_diagnostics` return the existing report
+alongside a `LaunchDiagnostics` value. `entry_guest_steps` matches the
+report's `instructions_executed` field. `dbt` contains the loader's dynamic
+binary translation counters for the main engine during startup and entry.
+Package detach uses a separate engine. `LaunchDiagnostics::summary_json`
+provides the same values and a `dbt_scope` string for machine readers.
 
 `summary_json` is a compact machine-readable summary. Its `exit_reason` uses a
 fixed vocabulary such as `process-exit`; the loader's human-facing `ExitReason`
@@ -3983,6 +4041,10 @@ are invoked only outside the input-state lock by explicit dispatch. At most 16
 devices, 64 callbacks and 1,024 retained readings exist. COM, vtables, guest
 registration, physical HID capture, XInput shaping/rumble, aggregate devices,
 keyboard-layout translation and commercial-title behavior remain unsupported.
+
+The guest loader has a separate [GameInput v0 polling slice](runtime/gameinput-host.md#guest-gameinput-v0-gamepad-polling)
+for host-published gamepad slots. A guest can obtain the logical device for a
+reading and filter future current-reading calls to that connection.
 
 ## Synthetic frame pipeline (`xenora_frame`)
 

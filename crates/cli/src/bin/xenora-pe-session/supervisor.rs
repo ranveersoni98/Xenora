@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::io::{self, BufReader};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use xenora::guest_file_export::{GuestExport, SupervisorExport};
 use super::Options;
 use super::host_output::{self, HostOutput, Report};
 use super::input;
+use super::recording::ReplayRecording;
 use super::wire::{self, MAX_FRAMES, Reply, Request};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -68,6 +69,7 @@ impl WorkerProcess {
         if let Some(path) = &options.standard_input {
             command.arg("--stdin-file").arg(path);
         }
+        options.startup_files.forward(&mut command);
         let export = if let Some(GuestExport::Host {
             guest_path,
             destination,
@@ -110,7 +112,11 @@ impl WorkerProcess {
         Ok(worker)
     }
 
-    fn receive(&self, deadline: Instant, phase: &'static str) -> Result<Option<Reply>, Failure> {
+    fn receive(
+        &mut self,
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<Option<Reply>, Failure> {
         loop {
             // The host can stop reading while the guest is still executing.
             // Keep the phase deadline while polling for that disconnection.
@@ -119,6 +125,9 @@ impl WorkerProcess {
                 .checked_duration_since(Instant::now())
                 .ok_or(Failure::Deadline(phase))?;
             match self.replies.recv_timeout(remaining.min(POLL_INTERVAL)) {
+                Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(self.early_exit(deadline, phase, "with a truncated reply"));
+                }
                 Ok(reply) => return Ok(reply?),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -128,7 +137,68 @@ impl WorkerProcess {
         }
     }
 
-    fn wait_for_input(&mut self, requests: &mut HostRequests) -> Result<Request, Failure> {
+    fn wait_for_exit(
+        &mut self,
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<ExitStatus, Failure> {
+        loop {
+            host_output::check_connection()?;
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(Failure::Deadline(phase))?;
+            std::thread::sleep(remaining.min(POLL_INTERVAL));
+        }
+    }
+
+    fn early_exit(
+        &mut self,
+        deadline: Instant,
+        phase: &'static str,
+        reason: &'static str,
+    ) -> Failure {
+        // EOF and EPIPE can arrive before the child is waitable. Let it exit
+        // within the phase deadline so Drop cannot replace its actual status.
+        match self.wait_for_exit(deadline, phase) {
+            Ok(status) => {
+                Failure::Session(format!("worker exited during {phase} {reason} ({status})"))
+            }
+            Err(error) => error,
+        }
+    }
+
+    fn receive_required(
+        &mut self,
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<Reply, Failure> {
+        self.receive(deadline, phase)?
+            .ok_or_else(|| self.early_exit(deadline, phase, "before completing the protocol"))
+    }
+
+    fn send_request(
+        &mut self,
+        request: Request,
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<(), Failure> {
+        match wire::write_request(&mut self.requests, request) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                Err(self.early_exit(deadline, phase, "before completing the protocol"))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn wait_for_input(
+        &mut self,
+        requests: &mut HostRequests,
+        phase_limit: Duration,
+    ) -> Result<Request, Failure> {
         loop {
             host_output::check_connection()?;
             if let Some(status) = self.child.try_wait()? {
@@ -136,10 +206,29 @@ impl WorkerProcess {
                     "worker exited while waiting for input ({status})"
                 )));
             }
-            if !matches!(self.replies.try_recv(), Err(TryRecvError::Empty)) {
-                return Err(Failure::Session(
-                    "worker left its input boundary before a request".into(),
-                ));
+            match self.replies.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Ok(Ok(None)) => {
+                    // Input can remain idle indefinitely. Start a deadline only
+                    // once the worker has closed its reply pipe.
+                    return Err(self.early_exit(
+                        Instant::now() + phase_limit,
+                        "input wait",
+                        "before completing the protocol",
+                    ));
+                }
+                Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(self.early_exit(
+                        Instant::now() + phase_limit,
+                        "input wait",
+                        "with a truncated reply",
+                    ));
+                }
+                _ => {
+                    return Err(Failure::Session(
+                        "worker left its input boundary before a request".into(),
+                    ));
+                }
             }
             match requests {
                 HostRequests::Replay(inputs) => {
@@ -157,25 +246,17 @@ impl WorkerProcess {
     }
 
     fn finish(&mut self, deadline: Instant) -> Result<(), Failure> {
-        if !matches!(self.receive(deadline, "shutdown")?, Some(Reply::Done)) {
+        if !matches!(self.receive_required(deadline, "shutdown")?, Reply::Done) {
             return Err(Failure::Session("worker did not finish the session".into()));
         }
         if self.receive(deadline, "shutdown")?.is_some() {
             return Err(Failure::Session("worker replied after Done".into()));
         }
-        loop {
-            host_output::check_connection()?;
-            if let Some(status) = self.child.try_wait()? {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(Failure::Session(format!("worker exited with {status}")))
-                };
-            }
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(Failure::Deadline("shutdown"))?;
-            std::thread::sleep(remaining.min(POLL_INTERVAL));
+        let status = self.wait_for_exit(deadline, "shutdown")?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Failure::Session(format!("worker exited with {status}")))
         }
     }
 }
@@ -211,10 +292,15 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
         .map(input::read_replay)
         .transpose()
         .map_err(Failure::Session)?;
+    let mut recording = options
+        .record_replay
+        .as_deref()
+        .map(ReplayRecording::stage)
+        .transpose()?;
     let deadline = Instant::now() + options.phase_limit;
     let started = Instant::now();
     let mut worker = WorkerProcess::start(options)?;
-    if !matches!(worker.receive(deadline, "startup")?, Some(Reply::Ready)) {
+    if !matches!(worker.receive_required(deadline, "startup")?, Reply::Ready) {
         return Err(Failure::Session(
             "worker did not reach the initial input boundary".into(),
         ));
@@ -228,10 +314,10 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
     output.publish(Report::Ready, deadline, "startup")?;
     let mut frames = 0;
     loop {
-        let request = worker.wait_for_input(&mut requests)?;
+        let request = worker.wait_for_input(&mut requests, options.phase_limit)?;
         let deadline = Instant::now() + options.phase_limit;
-        if matches!(request, Request::Stop) {
-            wire::write_request(&mut worker.requests, request)?;
+        let Request::Input(input) = request else {
+            worker.send_request(request, deadline, "shutdown")?;
             worker.finish(deadline)?;
             if let Some(export) = worker.export.take() {
                 host_output::check_connection()?;
@@ -240,27 +326,34 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
                 }
                 export.publish()?;
             }
+            if let Some(recording) = recording.take() {
+                host_output::check_connection()?;
+                if Instant::now() >= deadline {
+                    return Err(Failure::Deadline("shutdown"));
+                }
+                recording.publish()?;
+            }
             output.publish(Report::Done(frames), deadline, "shutdown")?;
             return Ok(());
-        }
+        };
         if frames == MAX_FRAMES {
             return Err(Failure::Session(format!(
                 "session accepts at most {MAX_FRAMES} inputs"
             )));
         }
-        wire::write_request(&mut worker.requests, request)?;
-        let received = worker.receive(deadline, "frame")?;
+        worker.send_request(request, deadline, "frame")?;
+        let received = worker.receive_required(deadline, "frame")?;
         // Supervisor monotonic time at the moment the worker's frame arrived.
         let presented_ns = started.elapsed().as_nanos() as u64;
-        let Some(Reply::Frame {
+        let Reply::Frame {
             width,
             height,
             rgba,
-        }) = received
+        } = received
         else {
             return Err(Failure::Session("worker did not deliver a frame".into()));
         };
-        if !matches!(worker.receive(deadline, "frame")?, Some(Reply::Ready)) {
+        if !matches!(worker.receive_required(deadline, "frame")?, Reply::Ready) {
             return Err(Failure::Session(
                 "worker did not return to its input boundary after a frame".into(),
             ));
@@ -278,5 +371,45 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
             deadline,
             "frame",
         )?;
+        if let Some(recording) = &mut recording {
+            recording.accept(input);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn truncated_frame_retains_child_signal() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", r#"printf F; kill -TERM "$$""#])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let requests = child.stdin.take().unwrap();
+        let reply = wire::read_reply(child.stdout.take().unwrap());
+        assert_eq!(
+            reply.as_ref().err().map(io::Error::kind),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+        let (send, replies) = sync_channel(1);
+        send.send(reply).unwrap();
+        let mut worker = WorkerProcess {
+            child,
+            requests,
+            export: None,
+            replies,
+        };
+        let report = worker.receive(Instant::now() + Duration::from_secs(2), "frame");
+        let Err(Failure::Session(message)) = report else {
+            panic!("expected a session failure");
+        };
+        assert!(message.contains("worker exited during frame with a truncated reply"));
+        assert!(message.contains("signal: 15"), "{message}");
+        assert_eq!(worker.child.try_wait().unwrap().unwrap().signal(), Some(15));
     }
 }

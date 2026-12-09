@@ -42,6 +42,13 @@ startup, and reports the first failure or a `StartupReport`. A second session
 cannot observe the first session's handles, task queues, command line, storage
 directory, graphics context or Gaming Runtime state.
 
+Use `RuntimeSession::new_with_system_clock(config)` or
+`PersistentSession::new_with_system_clock(config, inputs)` to give the guest
+and scheduler the host's monotonic clock. For native audio, set
+`XENORA_AUDIO_OUTPUT=coreaudio` before launch. The default constructors still
+use a deterministic clock, and the replay constructors use their replay
+clock and existing input protocol.
+
 For a single-image launch, XTRE retains the validated executable for the
 existing `CreateProcess` and CRT spawn services. The same file is visible in
 the session's synthetic drive when it fits the drive's limits. The guest can
@@ -90,6 +97,21 @@ variables for that launch. A row with a name and an empty value supplies an
 empty guest variable. The launch captures the rows with the other program
 inputs. Selecting a different executable clears those inputs.
 
+Call `RuntimeSession::with_startup_files` or `PersistentSession::with_startup_files`
+with a `Vec<(String, Vec<u8>)>` before launch to install explicit binary
+snapshots. The host can obtain bytes for a known canonical guest path with
+`ServicesState::file_contents`. Input paths are relative to the synthetic `C:`
+root, with an optional drive-root prefix. Parent directories must already
+exist. Normalized duplicate names, existing drive entries, invalid names and
+exhausted limits fail with the `config` phase and `startup-files` code
+before any file from that batch becomes visible. A batch supplies at most
+16 MiB of bytes and shares the existing file count and storage budget with
+the rest of that drive. The new files receive the drive's normal timestamps
+and are writable by the receiving guest. A snapshot carries bytes alone.
+Each session owns its drive independently of the host filesystem. The
+[persistent PE launcher](authored-pe-session.md) exposes the same admission
+as `--startup-file` for files selected by the host.
+
 ## Observable milestones
 
 A successful report records these milestones in observed order:
@@ -107,16 +129,34 @@ A successful report records these milestones in observed order:
 storage scope, the graphics backend name, a numeric exit status, open-handle
 count, captured standard streams and a comma-separated milestone list. Its
 human-facing `ExitReason` display text is reported separately in the `exited`
-milestone; callers must not parse that display text as a stable ABI.
+milestone. Use the machine-readable codes for automation.
+
+Call `launch_with_diagnostics` on an ordinary or persistent XTRE session to
+receive its usual report and a `LaunchDiagnostics` value. The opt-in record
+keeps entry scheduler steps separate from dynamic binary translation (DBT)
+counters. The DBT counters describe the main engine's startup and entry work,
+including block compilation, cache activity, emitted bytes, dispatches,
+executed instructions, interpreter fallbacks, and service calls. Package
+detach runs on a separate engine outside the reported window.
+`LaunchDiagnostics::summary_json` returns the counters and names that scope.
+The existing startup and compatibility reports use their original schemas.
 
 ## First failures
 
 A failure carries a phase, a stable code and a message. The phases are
 `config`, `services`, `package`, `imports`, `initialization`, `execution` and
-`shutdown`. Startup stops at the first failure: it never substitutes a later
-error, never silently no-ops an unsupported service and never reports an
-unexpected exit as success. An unresolved import, a bad module detach, a
-mismatched exit status or a leftover guest handle each fail the launch.
+`shutdown`. For package execution, XTRE records the entry result and guest
+exit status before detach. An entry fault, unexpected exit, or persistent
+protocol failure at entry takes precedence over a later teardown error.
+After successful entry, a failed module detach reports
+`shutdown/module-detach` with the recorded outcome. Unresolved imports
+and leftover guest handles also fail the launch.
+
+The separate `xenora-pe-session` supervisor reports the phase and child exit
+status or signal when its worker closes the reply pipe before Ready, Frame, or
+Done. It waits for the child's status within the configured phase deadline.
+A healthy session can still wait indefinitely for host input. An early exit
+ends the failed session without publishing Done.
 
 ## Executable acceptance fixture
 
@@ -135,6 +175,8 @@ The test suite in `crates/xtre/tests/startup_slice.rs` covers:
 - the original multi-DLL package with dependency initialization and teardown;
 - invalid configuration before a session is created;
 - an expected-exit mismatch as a structured execution failure;
+- an earlier entry mismatch followed by a detach fault, a detach memory
+  fault after successful entry, and a detach callback that calls `ExitProcess`;
 - an unresolved package export as a structured import failure.
 
 The original multi-DLL import tables declare nine imports: seven in the

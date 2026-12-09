@@ -21,7 +21,7 @@ use xenora_loader::graphics::{FramePresentation, GraphicsBackendId};
 use xenora_loader::services::{MockClock, ServicesState};
 
 use crate::config::{ApplicationConfig, GraphicsBackend, StartupInputs};
-use crate::diagnostics::{FailurePhase, FirstFailure, StartupReport};
+use crate::diagnostics::{FailurePhase, FirstFailure, LaunchDiagnostics, StartupReport};
 use crate::session::{LaunchHook, RuntimeSession};
 
 /// A bounded input plan for a persistent session.
@@ -142,6 +142,12 @@ pub struct PersistentSession {
     frames: Arc<Mutex<Vec<PersistentFrame>>>,
 }
 
+enum SessionClock {
+    Deterministic,
+    System,
+    Replay(Arc<MockClock>),
+}
+
 impl PersistentSession {
     /// The service state owned by this session, for journal and handle checks.
     pub fn state(&self) -> Arc<ServicesState> {
@@ -150,7 +156,16 @@ impl PersistentSession {
 
     /// Validate the configuration and bind the host input queue.
     pub fn new(config: ApplicationConfig, inputs: PersistentInputs) -> Result<Self, FirstFailure> {
-        Self::prepare(config, inputs.into_source(), None)
+        Self::prepare(config, inputs.into_source(), SessionClock::Deterministic)
+    }
+
+    /// Bind the host input queue and use the host's monotonic clock and UTC time.
+    /// Use the deterministic replay constructors to reproduce a recorded plan.
+    pub fn new_with_system_clock(
+        config: ApplicationConfig,
+        inputs: PersistentInputs,
+    ) -> Result<Self, FirstFailure> {
+        Self::prepare(config, inputs.into_source(), SessionClock::System)
     }
 
     /// Use the CLI's deterministic replay clock for this session. Guest time
@@ -160,7 +175,11 @@ impl PersistentSession {
         config: ApplicationConfig,
         inputs: PersistentInputs,
     ) -> Result<Self, FirstFailure> {
-        Self::prepare(config, inputs.into_source(), Some(new_replay_clock()))
+        Self::prepare(
+            config,
+            inputs.into_source(),
+            SessionClock::Replay(new_replay_clock()),
+        )
     }
 
     /// Validate a saved app or CLI replay plan before constructing a session.
@@ -193,7 +212,11 @@ impl PersistentSession {
         + Send
         + 'static,
     ) -> Result<Self, FirstFailure> {
-        Self::prepare(config, Ok(InputSource::Callback(Box::new(callback))), None)
+        Self::prepare(
+            config,
+            Ok(InputSource::Callback(Box::new(callback))),
+            SessionClock::Deterministic,
+        )
     }
 
     /// Choose requests from captured frames while using the deterministic
@@ -207,14 +230,14 @@ impl PersistentSession {
         Self::prepare(
             config,
             Ok(InputSource::Callback(Box::new(callback))),
-            Some(new_replay_clock()),
+            SessionClock::Replay(new_replay_clock()),
         )
     }
 
     fn prepare(
         config: ApplicationConfig,
         source: Result<InputSource, FirstFailure>,
-        replay_clock: Option<Arc<MockClock>>,
+        clock: SessionClock,
     ) -> Result<Self, FirstFailure> {
         if !config.graphics.is_configured() {
             return Err(FirstFailure::new(
@@ -229,9 +252,13 @@ impl PersistentSession {
             GraphicsBackend::Metal => (GraphicsBackendId::MetalNative, "metal"),
             GraphicsBackend::None => unreachable!("validated above"),
         };
-        let inner = match &replay_clock {
-            Some(clock) => RuntimeSession::new_with_clock(config, clock.clone())?,
-            None => RuntimeSession::new(config)?,
+        let (inner, replay_clock) = match clock {
+            SessionClock::Deterministic => (RuntimeSession::new(config)?, None),
+            SessionClock::System => (RuntimeSession::new_with_system_clock(config)?, None),
+            SessionClock::Replay(clock) => (
+                RuntimeSession::new_with_clock(config, clock.clone())?,
+                Some(clock),
+            ),
         };
         let state = inner.state();
         let presentation = state
@@ -287,9 +314,26 @@ impl PersistentSession {
         Ok(self)
     }
 
+    /// Install the ordinary startup files, including in replay mode.
+    pub fn with_startup_files(
+        mut self,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Self, FirstFailure> {
+        self.inner = self.inner.with_startup_files(files)?;
+        Ok(self)
+    }
+
     /// Run the guest until it consumes the stop request, then check that it
     /// finished the protocol with no open runtime handles.
     pub fn launch(self) -> Result<PersistentReport, FirstFailure> {
+        let (report, _) = self.launch_with_diagnostics()?;
+        Ok(report)
+    }
+
+    /// Run the same persistent session and return its existing CPU counters.
+    pub fn launch_with_diagnostics(
+        self,
+    ) -> Result<(PersistentReport, LaunchDiagnostics), FirstFailure> {
         let Self {
             inner,
             protocol,
@@ -306,10 +350,8 @@ impl PersistentSession {
                 )
             })?
             .clone();
-        Ok(PersistentReport {
-            startup: outcome.into_report(),
-            frames,
-        })
+        let (startup, diagnostics) = outcome.into_report();
+        Ok((PersistentReport { startup, frames }, diagnostics))
     }
 }
 

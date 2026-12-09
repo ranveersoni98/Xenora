@@ -192,11 +192,29 @@ fn live(f: &Factory, object: u64) -> Result<(), ExitReason> {
 }
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<super::ServicesState>) {
     let enabled = std::env::var_os("XENORA_DSTORAGE_FACTORY_X").as_deref() == Some(std::ffi::OsStr::new("1"));
-    register_impl(registry, enabled, Arc::clone(state));
+    register_configured(
+        registry,
+        enabled,
+        Arc::clone(state),
+        phoenix_storage_batch::FileWorkerConfig::from_env(),
+    );
 }
 
+#[cfg(test)]
 fn register_impl(registry: &mut ImportRegistry, enabled: bool, state: Arc<super::ServicesState>) {
-    let factory = Arc::new(Mutex::new(Factory::default()));
+    register_configured(registry, enabled, state, Default::default());
+}
+
+fn register_configured(
+    registry: &mut ImportRegistry,
+    enabled: bool,
+    state: Arc<super::ServicesState>,
+    file_workers: phoenix_storage_batch::FileWorkerConfig,
+) {
+    let factory = Arc::new(Mutex::new(Factory {
+        storage_batch: phoenix_storage_batch::State::new(file_workers),
+        ..Factory::default()
+    }));
     let shared = Arc::clone(&factory);
     registry.register_with_status(
         PRIVATE,
@@ -692,8 +710,14 @@ mod phoenix_civ_tests {
 
 mod phoenix_storage_batch {
     use super::*;
+    use super::super::events::{EVENT_MODIFY_STATE, Waitable};
+    use super::super::{GuestObject, ServicesState};
     use crate::imports::Win64Args;
     use std::collections::{BTreeMap, VecDeque};
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
     const PENDING: u64 = 0x8000000a;
     const ABORT: u64 = 0x80004004;
     const FAIL: u64 = 0x80004005;
@@ -709,13 +733,209 @@ mod phoenix_storage_batch {
     const MAX_BYTES: usize = MAX_QUEUE * PENDING_REQUEST_BYTES;
     const MAX_COPY: usize = 16 * 1024 * 1024;
 
+    const MAX_FILE_WORKERS: usize = 4;
+    type ReadSource = super::super::files::PhoenixReadSource;
+
+    #[derive(Clone, Copy, Default)]
+    pub(super) enum FileWorkerConfig {
+        #[default]
+        Inline,
+        Parallel(usize),
+        Invalid,
+    }
+
+    impl FileWorkerConfig {
+        pub(super) fn from_env() -> Self {
+            match std::env::var("XENORA_DS_FILE_WORKERS") {
+                Ok(value) => Self::parse(&value),
+                Err(std::env::VarError::NotPresent) => Self::Inline,
+                Err(_) => Self::Invalid,
+            }
+        }
+
+        fn parse(value: &str) -> Self {
+            match value.parse::<usize>() {
+                Ok(0) => Self::Inline,
+                Ok(count) if count <= MAX_FILE_WORKERS => Self::Parallel(count),
+                _ => Self::Invalid,
+            }
+        }
+    }
+
+    struct FileJob {
+        source: Arc<ReadSource>,
+        offset: u64,
+        input: usize,
+        output: usize,
+        zlib: bool,
+        scratch: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct IoStats {
+        read_bytes: u64,
+        decoded_bytes: u64,
+        input_growths: u64,
+        read_time: Duration,
+        decode_time: Duration,
+    }
+
+    impl IoStats {
+        fn add(&mut self, other: Self) {
+            self.read_bytes += other.read_bytes;
+            self.decoded_bytes += other.decoded_bytes;
+            self.input_growths += other.input_growths;
+            self.read_time += other.read_time;
+            self.decode_time += other.decode_time;
+        }
+    }
+
+    enum FileData {
+        Plain,
+        Decoded(Vec<u8>),
+    }
+
+    struct FileResult {
+        scratch: Vec<u8>,
+        data: Result<FileData, ()>,
+        io: IoStats,
+    }
+
+    impl FileJob {
+        fn run(mut self) -> FileResult {
+            let mut io = IoStats::default();
+            let data = (|| {
+                let previous_capacity = self.scratch.capacity();
+                reserve_input(&mut self.scratch, self.input)?;
+                io.input_growths = u64::from(self.scratch.capacity() > previous_capacity);
+                let start = Instant::now();
+                let result = self.source.read_at(self.offset, &mut self.scratch).map_err(|_| ());
+                io.read_time = start.elapsed();
+                result?;
+                io.read_bytes = self.input as u64;
+                if !self.zlib {
+                    return Ok(FileData::Plain);
+                }
+                let start = Instant::now();
+                let result = crate::zlib::decompress_zlib_exact(&self.scratch, self.output, MAX_COPY)
+                    .map_err(|_| ());
+                io.decode_time = start.elapsed();
+                if let Ok(data) = &result {
+                    io.decoded_bytes = data.len() as u64;
+                }
+                result.map(FileData::Decoded)
+            })();
+            FileResult {
+                scratch: self.scratch,
+                data,
+                io,
+            }
+        }
+    }
+
+    struct FileWorker {
+        jobs: Option<SyncSender<FileJob>>,
+        results: Receiver<FileResult>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl FileWorker {
+        fn start(index: usize) -> std::io::Result<Self> {
+            // The caller submits at most one job per worker before receiving
+            // that worker's result. The channels can hold one item each.
+            let (send_jobs, jobs) = mpsc::sync_channel::<FileJob>(1);
+            let (send_results, results) = mpsc::sync_channel(1);
+            let thread = thread::Builder::new()
+                .name(format!("xenora-storage-{index}"))
+                .spawn(move || {
+                    while let Ok(job) = jobs.recv() {
+                        if send_results.send(job.run()).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            Ok(Self {
+                jobs: Some(send_jobs),
+                results,
+                thread: Some(thread),
+            })
+        }
+
+        fn submit(&self, transfer: &Transfer, scratch: Vec<u8>) -> Result<(), ()> {
+            let Source::File(source, offset) = &transfer.source else {
+                return Err(());
+            };
+            self.jobs
+                .as_ref()
+                .ok_or(())?
+                .send(FileJob {
+                    source: Arc::clone(source),
+                    offset: *offset,
+                    input: transfer.input,
+                    output: transfer.output,
+                    zlib: transfer.zlib,
+                    scratch,
+                })
+                .map_err(|_| ())
+        }
+    }
+
+    impl Drop for FileWorker {
+        fn drop(&mut self) {
+            drop(self.jobs.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    struct FileWorkers(Vec<FileWorker>);
+
+    impl FileWorkers {
+        fn new(count: usize) -> std::io::Result<Self> {
+            (0..count)
+                .map(FileWorker::start)
+                .collect::<Result<Vec<_>, _>>()
+                .map(Self)
+        }
+
+        fn read_batch(
+            &self,
+            transfers: &[Transfer],
+            inputs: &mut [Vec<u8>; MAX_FILE_WORKERS],
+        ) -> [Result<FileResult, ()>; MAX_FILE_WORKERS] {
+            debug_assert!(transfers.len() <= self.0.len());
+            // Start the whole group before waiting for any individual result.
+            // Receives are ordered by request, independent of host scheduling.
+            let mut admitted = [false; MAX_FILE_WORKERS];
+            for (index, (worker, transfer)) in self.0.iter().zip(transfers).enumerate() {
+                let input = std::mem::take(&mut inputs[index]);
+                admitted[index] = worker.submit(transfer, input).is_ok();
+            }
+            std::array::from_fn(|index| {
+                if !admitted[index] {
+                    return Err(());
+                }
+                self.0[index].results.recv().map_err(|_| ())
+            })
+        }
+    }
+
+    fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), ()> {
+        input
+            .try_reserve_exact(size.saturating_sub(input.len()))
+            .map_err(|_| ())?;
+        input.resize(size, 0);
+        Ok(())
+    }
+
     struct Status { refs: u32, identity: [u8;16], values: Vec<u64> }
 
     // PHOENIX_STREAM_BATCH_V1: a request owns its file backing until it is
     // completed/cancelled. The destination is validated again at submission.
     enum Source {
         Memory(u64),
-        File(Arc<super::super::files::PhoenixReadSource>, u64),
+        File(Arc<ReadSource>, u64),
     }
     struct Transfer {
         source: Source,
@@ -727,34 +947,100 @@ mod phoenix_storage_batch {
     }
     impl Transfer {
         fn cost(&self) -> usize { PENDING_REQUEST_BYTES }
-        fn execute(&self, m: &mut GuestMemory) -> Result<(), ()> {
-            m.validate_access(self.destination, self.output, "write").map_err(|_| ())?;
-            let mut input = Vec::new();
-            input.try_reserve_exact(self.input).map_err(|_| ())?;
-            input.resize(self.input, 0);
+        fn execute(&self, m: &mut GuestMemory, input: &mut Vec<u8>) -> Result<(), ()> {
+            m.validate_access(self.destination, self.output, "write")
+                .map_err(|_| ())?;
+            reserve_input(input, self.input)?;
             match &self.source {
-                Source::Memory(ptr) => m.read_bytes(*ptr, &mut input).map_err(|_| ())?,
-                Source::File(file, offset) => file.read_at(*offset, &mut input).map_err(|_| ())?,
+                Source::Memory(ptr) => m.read_bytes(*ptr, input).map_err(|_| ())?,
+                Source::File(file, offset) => file.read_at(*offset, input).map_err(|_| ())?,
             }
+            let decoded;
             let bytes = if self.zlib {
-                crate::zlib::decompress_zlib_exact(&input, self.output, MAX_COPY).map_err(|_| ())?
+                decoded = crate::zlib::decompress_zlib_exact(input, self.output, MAX_COPY)
+                    .map_err(|_| ())?;
+                decoded.as_slice()
             } else {
-                input
+                input.as_slice()
             };
-            if bytes.len() != self.output { return Err(()); }
-            m.write_bytes(self.destination, &bytes).map_err(|_| ())
+            self.write_output(m, bytes)
+        }
+
+        fn write_output(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), ()> {
+            if bytes.len() != self.output {
+                return Err(());
+            }
+            memory
+                .validate_access(self.destination, bytes.len(), "write")
+                .map_err(|_| ())?;
+            memory.write_bytes(self.destination, bytes).map_err(|_| ())
         }
     }
-    enum Command { Copy(Transfer), Marker(u64, usize) }
+    enum Command {
+        Copy(Transfer),
+        Marker(u64, usize),
+        SetEvent(Arc<Mutex<Waitable>>),
+    }
+
+    fn retain_event(service: &ServicesState, handle: u64) -> Result<Arc<Mutex<Waitable>>, ExitReason> {
+        let objects = service.objects.lock().expect("guest object state");
+        let Some(GuestObject::Waitable { state, access }) = objects.handles.get(&handle) else {
+            return Err(LIMIT);
+        };
+        if access & EVENT_MODIFY_STATE == 0
+            || !matches!(&*state.lock().expect("guest waitable state"), Waitable::Event { .. })
+        {
+            return Err(LIMIT);
+        }
+        Ok(Arc::clone(state))
+    }
     pub(super) struct Lane {
         refs: u32, identity: [u8;16], capacity: usize, memory_source: bool,
-        auto: bool, closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
+        priority: i8, name: u64, options: u64,
+        closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
     }
+    impl Lane {
+        fn auto_threshold(&self) -> Option<usize> {
+            (self.options == 0).then(|| self.capacity.div_ceil(2))
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct State {
         statuses: BTreeMap<u64, Status>,
         pub(super) queues: BTreeMap<u64, Lane>,
+        file_workers: FileWorkerConfig,
+        workers: Option<FileWorkers>,
     }
+
+    impl State {
+        pub(super) fn new(file_workers: FileWorkerConfig) -> Self {
+            Self {
+                file_workers,
+                ..Self::default()
+            }
+        }
+
+        fn prepare_file_workers(&mut self) -> Result<(), u64> {
+            match self.file_workers {
+                FileWorkerConfig::Inline => Ok(()),
+                FileWorkerConfig::Invalid => {
+                    eprintln!("[DS-CONFIG] XENORA_DS_FILE_WORKERS must be between 0 and {MAX_FILE_WORKERS}");
+                    Err(CIV_INVALIDARG)
+                }
+                FileWorkerConfig::Parallel(count) => {
+                    if self.workers.is_none() {
+                        self.workers = Some(FileWorkers::new(count).map_err(|error| {
+                            eprintln!("[DS-WORKER] could not start a file worker: {}", error.kind());
+                            E_OUTOFMEMORY
+                        })?);
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
     fn overlaps(a:u64,n:u64,b:u64,k:u64)->bool {
         match (a.checked_add(n),b.checked_add(k)) {
             (Some(ae),Some(be)) => a<be && b<ae,
@@ -859,11 +1145,16 @@ mod phoenix_storage_batch {
         );
         return Ok(E_OUTOFMEMORY);
     }
+        if q(&b, 0) == 0 {
+            if let Err(hr) = f.storage_batch.prepare_file_workers() {
+                return Ok(hr);
+            }
+        }
         let Some(p) = publish(m,a.r9,entries)? else {
         eprintln!("[DS-LIMIT] queue guest heap allocation failed");
         return Ok(E_OUTOFMEMORY);
     };
-        f.storage_batch.queues.insert(p,Lane{refs:1,identity,capacity:cap,memory_source:q(&b,0)==1,auto:options==0,closed:false,commands:VecDeque::new(),bytes:0,first_failure:0});
+        f.storage_batch.queues.insert(p,Lane{refs:1,identity,capacity:cap,memory_source:q(&b,0)==1,priority,name:q(&b,16),options,closed:false,commands:VecDeque::new(),bytes:0,first_failure:0});
         eprintln!("[DS-BATCH] queue={p:#x} source={} cap={cap} priority={priority} options={options:#x}",q(&b,0));Ok(0)
     }
     fn drop_status(f:&mut Factory,m:&mut GuestMemory,p:u64)->Result<u64,ExitReason>{
@@ -876,34 +1167,193 @@ mod phoenix_storage_batch {
         *f.storage_batch.statuses.get_mut(&p).ok_or(LIMIT)?.values.get_mut(index).ok_or(LIMIT)?=hr;
         drop_status(f,m,p)?;Ok(())
     }
-    fn drain(f:&mut Factory,m:&mut GuestMemory,p:u64,abort:bool)->Result<(),ExitReason>{
-        let lane=f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
-        let cmds=std::mem::take(&mut lane.commands);lane.bytes=0;
-        let mut hr=std::mem::take(&mut lane.first_failure);
-        let (mut completed, mut failed, mut cancelled, mut output_bytes) = (0usize, 0usize, 0usize, 0u64);
-        for cmd in cmds {
-            match cmd {
-                Command::Copy(r)=>{
-                    if abort { cancelled += 1; }
-                    else if !range_free(f,r.destination,r.output as u64) || r.execute(m).is_err() {
-                        failed += 1;
-                        if hr == 0 { hr = FAIL; }
-                        if failed <= 4 { eprintln!("[DS-TRANSFER-FAIL] queue={p:#x} output={} input={} zlib={} tag={:#x}",r.output,r.input,r.zlib,r.tag); }
-                    } else { completed += 1; output_bytes += r.output as u64; }
-                }
-                Command::Marker(a,i)=>{marker(f,m,a,i,if abort{ABORT}else{hr})?;hr=0;}
+    #[derive(Default)]
+    struct DrainStats {
+        completed: usize,
+        failed: usize,
+        cancelled: usize,
+        output_bytes: u64,
+        worker_jobs: usize,
+        widest_batch: usize,
+        io: IoStats,
+    }
+
+    impl DrainStats {
+        fn completion(
+            &mut self,
+            queue: u64,
+            transfer: &Transfer,
+            result: Result<(), ()>,
+            hr: &mut u64,
+        ) {
+            if result.is_ok() {
+                self.completed += 1;
+                self.output_bytes += transfer.output as u64;
+                return;
+            }
+            self.failed += 1;
+            if *hr == 0 {
+                *hr = FAIL;
+            }
+            if self.failed <= 4 {
+                eprintln!(
+                    "[DS-TRANSFER-FAIL] queue={queue:#x} output={} input={} zlib={} tag={:#x}",
+                    transfer.output, transfer.input, transfer.zlib, transfer.tag
+                );
             }
         }
-        if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() && (completed+failed+cancelled != 0) {
-            eprintln!("[DS-DRAIN] queue={p:#x} completed={completed} failed={failed} cancelled={cancelled} output_bytes={output_bytes} pending_hr={hr:#x}");
+    }
+
+    fn drain(
+        f: &mut Factory,
+        m: &mut GuestMemory,
+        p: u64,
+        abort: bool,
+        service: &ServicesState,
+    ) -> Result<(), ExitReason> {
+        let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
+        let file_lane = !lane.memory_source;
+        let mut cmds = std::mem::take(&mut lane.commands);
+        lane.bytes = 0;
+        let mut hr = std::mem::take(&mut lane.first_failure);
+        let mut input = Vec::new();
+        let mut stats = DrainStats::default();
+        let start = Instant::now();
+        let mut batch = Vec::new();
+        // Keep one reusable input per worker slot, only until this drain ends.
+        let mut worker_inputs = std::array::from_fn(|_| Vec::new());
+        while let Some(cmd) = cmds.pop_front() {
+            match cmd {
+                Command::Copy(_) if abort => stats.cancelled += 1,
+                Command::Copy(transfer) => {
+                    let workers = f.storage_batch.workers.as_ref().filter(|_| file_lane);
+                    if let Some(workers) = workers {
+                        batch.push(transfer);
+                        while batch.len() < workers.0.len() {
+                            if !matches!(cmds.front(), Some(Command::Copy(_))) {
+                                break;
+                            }
+                            let Some(Command::Copy(transfer)) = cmds.pop_front() else {
+                                unreachable!("the next entry is a copy");
+                            };
+                            batch.push(transfer);
+                        }
+                        stats.widest_batch = stats.widest_batch.max(batch.len());
+                        let results = workers.read_batch(&batch, &mut worker_inputs);
+                        for (index, (transfer, result)) in batch.drain(..).zip(results).enumerate() {
+                            let result = result.and_then(|prepared| {
+                                stats.worker_jobs += 1;
+                                stats.io.add(prepared.io);
+                                // Retain the buffer even when the read, decode or guest write fails.
+                                let scratch = &mut worker_inputs[index];
+                                *scratch = prepared.scratch;
+                                let data = prepared.data?;
+                                if !range_free(f, transfer.destination, transfer.output as u64) {
+                                    return Err(());
+                                }
+                                let bytes = match &data {
+                                    FileData::Plain => scratch.as_slice(),
+                                    FileData::Decoded(bytes) => bytes.as_slice(),
+                                };
+                                transfer.write_output(m, bytes)
+                            });
+                            stats.completion(p, &transfer, result, &mut hr);
+                        }
+                    } else {
+                        let result = if range_free(f, transfer.destination, transfer.output as u64) {
+                            transfer.execute(m, &mut input)
+                        } else {
+                            Err(())
+                        };
+                        stats.completion(p, &transfer, result, &mut hr);
+                    }
+                }
+                Command::Marker(a, i) => {
+                    marker(f, m, a, i, if abort { ABORT } else { hr })?;
+                    hr = 0;
+                }
+                Command::SetEvent(event) if !abort => {
+                    let mut event = event.lock().expect("guest waitable state");
+                    let Waitable::Event { signaled, .. } = &mut *event else {
+                        unreachable!("only validated events can be enqueued");
+                    };
+                    *signaled = true;
+                    drop(event);
+                    service.hooks.signal();
+                }
+                Command::SetEvent(_) => {}
+            }
+        }
+        if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some()
+            && stats.completed + stats.failed + stats.cancelled != 0
+        {
+            eprintln!(
+                "[DS-DRAIN] queue={p:#x} completed={} failed={} cancelled={} output_bytes={} \
+                 worker_jobs={} worker_batch={} worker_read_bytes={} worker_decoded_bytes={} \
+                 worker_input_growths={} worker_read_ns={} worker_decode_ns={} drain_ns={} pending_hr={hr:#x}",
+                stats.completed,
+                stats.failed,
+                stats.cancelled,
+                stats.output_bytes,
+                stats.worker_jobs,
+                stats.widest_batch,
+                stats.io.read_bytes,
+                stats.io.decoded_bytes,
+                stats.io.input_growths,
+                stats.io.read_time.as_nanos(),
+                stats.io.decode_time.as_nanos(),
+                start.elapsed().as_nanos()
+            );
         }
         // Preserve failures across submits until a status marker consumes them.
-        if !abort { f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.first_failure=hr; }
+        if !abort {
+            f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.first_failure = hr;
+        }
         Ok(())
     }
-    fn auto(f:&mut Factory,m:&mut GuestMemory,p:u64)->Result<(),ExitReason>{
-        let lane=f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
-        if lane.auto && lane.commands.len()>=lane.capacity.div_ceil(2){drain(f,m,p,false)?;}
+    fn query(
+        f: &Factory,
+        lane: &Lane,
+        memory: &mut GuestMemory,
+        output: u64,
+        extended: bool,
+    ) -> Result<u64, ExitReason> {
+        let mut info = [0u8; 40];
+        info[0] = u8::from(lane.memory_source);
+        info[8..10].copy_from_slice(&(lane.capacity as u16).to_le_bytes());
+        info[10] = lane.priority as u8;
+        info[16..24].copy_from_slice(&lane.name.to_le_bytes());
+        let counts = if extended {
+            info[24..32].copy_from_slice(&lane.options.to_le_bytes());
+            32
+        } else {
+            24
+        };
+        let depth = lane.commands.len();
+        let empty = (lane.capacity - 1).saturating_sub(depth) as u16;
+        let until_auto = lane.auto_threshold().unwrap_or(0).saturating_sub(depth) as u16;
+        info[counts..counts + 2].copy_from_slice(&empty.to_le_bytes());
+        info[counts + 2..counts + 4].copy_from_slice(&until_auto.to_le_bytes());
+        let info = &info[..counts + 8];
+        if !range_free(f, output, info.len() as u64) {
+            return Err(LIMIT);
+        }
+        memory.validate_access(output, info.len(), "write")
+            .map_err(ExitReason::MemoryFault)?;
+        memory.write_bytes(output, info).map_err(ExitReason::MemoryFault)?;
+        Ok(0)
+    }
+
+    fn auto(
+        f: &mut Factory,
+        m: &mut GuestMemory,
+        p: u64,
+        service: &ServicesState,
+    ) -> Result<(), ExitReason> {
+        let lane = f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
+        if lane.auto_threshold().is_some_and(|threshold| lane.commands.len() >= threshold) {
+            drain(f, m, p, false, service)?;
+        }
         Ok(())
     }
     fn query_identity(f:&mut Factory,a:&Win64Args,m:&mut GuestMemory,identity:[u8;16],status:bool)->Result<u64,ExitReason>{
@@ -938,13 +1388,20 @@ mod phoenix_storage_batch {
             let service=Arc::clone(state);
             reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
                 let mut f=shared.lock().expect("storage factory");
+                if matches!(slot, 11 | 13) {
+                    let lane = f.storage_batch.queues.get(&a.rcx).ok_or(LIMIT)?;
+                    if lane.closed {
+                        return Err(LIMIT);
+                    }
+                    return query(&f, lane, m, a.rdx, slot == 13);
+                }
                 let lane=f.storage_batch.queues.get_mut(&a.rcx).ok_or(LIMIT)?;
                 let p=a.rcx;
                 match slot {
                     0=>{let id=lane.identity;return query_identity(&mut f,a,m,id,false)},
                     1=>{lane.refs=lane.refs.checked_add(1).ok_or(LIMIT)?;return Ok(lane.refs as u64)},
-                    2=>{lane.refs=lane.refs.checked_sub(1).ok_or(LIMIT)?;let n=lane.refs;if n==0{drain(&mut f,m,p,true)?;f.storage_batch.queues.remove(&p);if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT)}}return Ok(n as u64)},
-                    8=>{lane.closed=true;drain(&mut f,m,p,true)?;return Ok(0)},
+                    2=>{lane.refs=lane.refs.checked_sub(1).ok_or(LIMIT)?;let n=lane.refs;if n==0{drain(&mut f,m,p,true,&service)?;f.storage_batch.queues.remove(&p);if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT)}}return Ok(n as u64)},
+                    8=>{lane.closed=true;drain(&mut f,m,p,true,&service)?;return Ok(0)},
                     _=>{}
                 }
                 if lane.closed{return Err(LIMIT)}
@@ -1007,7 +1464,7 @@ mod phoenix_storage_batch {
                         if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
                             eprintln!("[DS-REQUEST] memory={mem} zlib={zlib} offset={offset:#x} input={input} output={output}");
                         }
-                        auto(&mut f, m, p)?;
+                        auto(&mut f, m, p, &service)?;
                         Ok(0)
                     }
                     4=>{
@@ -1015,10 +1472,19 @@ mod phoenix_storage_batch {
                         let i=a.r8 as usize;let st=f.storage_batch.statuses.get_mut(&a.rdx).ok_or(LIMIT)?;
                         let entry=st.values.get_mut(i).ok_or(LIMIT)?;if *entry==PENDING{return Err(LIMIT)}
                         st.refs=st.refs.checked_add(1).ok_or(LIMIT)?;*entry=PENDING;
-                        f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.commands.push_back(Command::Marker(a.rdx,i));auto(&mut f,m,p)?;Ok(0)
+                        f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.commands.push_back(Command::Marker(a.rdx,i));auto(&mut f,m,p,&service)?;Ok(0)
                     }
-                    6=>{drain(&mut f,m,p,false)?;Ok(0)},
+                    6=>{drain(&mut f,m,p,false,&service)?;Ok(0)},
                     7=>{let mut removed=0;lane.commands.retain(|cmd|match cmd{Command::Copy(r) if r.tag&a.rdx==a.r8=>{removed+=r.cost();false},_=>true});lane.bytes-=removed;Ok(0)},
+                    12 => {
+                        if lane.commands.len() >= lane.capacity {
+                            return Err(LIMIT);
+                        }
+                        let event = retain_event(&service, a.rdx)?;
+                        lane.commands.push_back(Command::SetEvent(event));
+                        auto(&mut f, m, p, &service)?;
+                        Ok(0)
+                    }
                     _=>{eprintln!("[DS-BATCH] unsupported queue slot={slot}");Err(LIMIT)}
                 }
             });
@@ -1114,6 +1580,96 @@ mod phoenix_storage_batch_tests {
 
 
     #[test]
+    fn guest_queue_query_checks_the_whole_output_and_legacy_file_descriptor() {
+        use crate::memory::MemoryPermissions;
+
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(super::super::ServicesState::new(Arc::new(
+            super::super::MockClock::new(0),
+        )));
+        register_impl(&mut registry, true, state);
+        let mut memory = GuestMemory::new();
+        let base = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let invoke = |memory: &mut GuestMemory, module: &str, method: &str, [rcx, rdx, r8, r9]: [u64; 4]| {
+            let handler = &registry.binding(module, method).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: base + 0x300,
+                },
+                &mut CpuState::new(0, 0),
+                memory,
+            )
+        };
+
+        memory.write_bytes(base, &UNKNOWN).unwrap();
+        assert_eq!(
+            invoke(
+                &mut memory,
+                DLL,
+                "DStorageGetFactory",
+                [base, base + 32, 0, 0]
+            ),
+            Ok(0)
+        );
+        let factory = memory.read_u64(base + 32).unwrap();
+        let descriptor = base + 64;
+        memory.write_u16(descriptor + 8, 8).unwrap();
+        memory.write_bytes(descriptor + 10, &[1]).unwrap();
+        // This would disable auto-submit in a DESC1, but legacy creation does not read it.
+        memory.write_u64(descriptor + 24, 1).unwrap();
+        assert_eq!(
+            invoke(
+                &mut memory,
+                PRIVATE,
+                "FactorySlot3",
+                [factory, descriptor, base, base + 40]
+            ),
+            Ok(0)
+        );
+        let queue = memory.read_u64(base + 40).unwrap();
+        let vtable = memory.read_u64(queue).unwrap();
+        assert_eq!(
+            invoke(&mut memory, PRIVATE, "QueueQuery1", [queue, queue, 0, 0]),
+            Err(LIMIT)
+        );
+        assert_eq!(memory.read_u64(queue).unwrap(), vtable);
+
+        let guarded = 0x20000;
+        memory
+            .map_region_with_data(guarded, 16, MemoryPermissions::READ_WRITE, &[0x5a; 16])
+            .unwrap();
+        memory
+            .map_region(guarded + 16, 24, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        assert!(matches!(
+            invoke(&mut memory, PRIVATE, "QueueQuery1", [queue, guarded, 0, 0]),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        let mut prefix = [0; 16];
+        memory.read_bytes(guarded, &mut prefix).unwrap();
+        assert_eq!(prefix, [0x5a; 16]);
+
+        let output = base + 128;
+        assert_eq!(
+            invoke(&mut memory, PRIVATE, "QueueQuery1", [queue, output, 0, 0]),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), 0);
+        assert_eq!(memory.read_u16(output + 8).unwrap(), 8);
+        assert_eq!(memory.read_u64(output + 24).unwrap(), 0);
+        assert_eq!(memory.read_u16(output + 32).unwrap(), 7);
+        assert_eq!(memory.read_u16(output + 34).unwrap(), 4);
+        assert_eq!(
+            invoke(&mut memory, PRIVATE, "QueueRelease", [queue, 0, 0, 0]),
+            Ok(0)
+        );
+    }
+
+    #[test]
     fn phoenix_v2_large_queue_metadata() {
         let state = Arc::new(super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0))));
         let mut reg = ImportRegistry::new();
@@ -1157,9 +1713,20 @@ mod phoenix_storage_batch_tests {
     #[cfg(unix)]
     #[test]
     fn phoenix_stream_batch_file_and_zlib() {
+        check_file_batch(phoenix_storage_batch::FileWorkerConfig::Inline);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phoenix_stream_parallel_file_and_zlib() {
+        check_file_batch(phoenix_storage_batch::FileWorkerConfig::Parallel(2));
+    }
+
+    #[cfg(unix)]
+    fn check_file_batch(config: phoenix_storage_batch::FileWorkerConfig) {
         let state = Arc::new(super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0))));
         let mut reg = ImportRegistry::new();
-        register_impl(&mut reg, true, Arc::clone(&state));
+        register_configured(&mut reg, true, Arc::clone(&state), config);
         let mut m = GuestMemory::new();
         let scratch = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
         let run = |m: &mut GuestMemory, dll: &str, name: &str, args: [u64;4]| {
@@ -1167,14 +1734,24 @@ mod phoenix_storage_batch_tests {
             (b.handler)(&Win64Args { rcx: args[0], rdx: args[1], r8: args[2], r9: args[3], rsp: scratch+0x500 }, &mut CpuState::new(0,0), m)
         };
         let plain = b"asset-stream";
+        let alternate = b"final-stream";
         let packed = crate::zlib::compress_zlib_stored(plain);
         let name = format!("phoenix-stream-{}-{:?}.rpf", std::process::id(), std::thread::current().id()).replace(['(', ')'], "");
         let path = std::env::temp_dir().join(name);
         let mut bytes = plain.to_vec();
         bytes.extend_from_slice(&packed);
-        let mut host = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let alternate_offset = bytes.len() as u64;
+        bytes.extend_from_slice(alternate);
+        let live_length = bytes.len() as u64;
+        // The pinned range remains valid against the file's admitted length.
+        // Truncate the backing before submitting to exercise an actual short read.
+        bytes.resize(bytes.len() + 32, 0);
+        let mut host = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
         std::io::Write::write_all(&mut host, &bytes).unwrap();
-        drop(host);
         let file = std::fs::File::open(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         state.provision_asset_stream("fixture.bin", file).unwrap();
@@ -1191,26 +1768,220 @@ mod phoenix_storage_batch_tests {
         m.write_bytes(scratch+0x100,&desc).unwrap();
         assert_eq!(run(&mut m,PRIVATE,"FactorySlot10",[factory,scratch+0x100,scratch,scratch+0x50]),Ok(0));
         let queue = m.read_u64(scratch+0x50).unwrap();
-        for (idx,(options,offset,len)) in [(0u64,0u64,plain.len()),(1,plain.len() as u64,packed.len())].into_iter().enumerate() {
-            let mut req = [0u8;72];
-            for (at,value) in [(0,options),(8,scratch+0x300+idx as u64*32),(32,file),(40,offset)] {
-                req[at..at+8].copy_from_slice(&value.to_le_bytes());
+        let revoked = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let target = |index: u64| scratch + 0x300 + index * 32;
+        let requests = [
+            (1, plain.len() as u64, packed.len(), target(0)),
+            (0, live_length - 2, plain.len(), target(1)),
+            (0, 0, plain.len(), target(2)),
+            (1, 0, plain.len(), target(3)),
+            (1, plain.len() as u64, packed.len(), target(4)),
+            (0, alternate_offset, alternate.len(), target(4)),
+            (0, 0, plain.len(), revoked),
+        ];
+        for (options, offset, input_len, destination) in requests {
+            m.write_bytes(destination, b"unchanged!!!").unwrap();
+            let mut request = [0u8; 72];
+            for (at, value) in [(0, options), (8, destination), (32, file), (40, offset)] {
+                request[at..at + 8].copy_from_slice(&value.to_le_bytes());
             }
-            req[24..28].copy_from_slice(&(plain.len() as u32).to_le_bytes());
-            req[48..52].copy_from_slice(&(len as u32).to_le_bytes());
-            m.write_bytes(scratch+0x180,&req).unwrap();
-            assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,scratch+0x180,0,0]),Ok(0));
+            request[24..28].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+            request[48..52].copy_from_slice(&(input_len as u32).to_le_bytes());
+            m.write_bytes(scratch + 0x180, &request).unwrap();
+            assert_eq!(
+                run(&mut m, PRIVATE, "QueueEnqueueRequest", [queue, scratch + 0x180, 0, 0]),
+                Ok(0)
+            );
         }
-        // Release the original file object before submission: the admitted
-        // backing must still be available to pending requests.
-        assert_eq!(run(&mut m,PRIVATE,"FileRelease",[file,0,0,0]),Ok(0));
-        assert_eq!(run(&mut m,PRIVATE,"QueueSubmit",[queue,0,0,0]),Ok(0));
-        for at in [scratch+0x300,scratch+0x320] {
-            let mut got = vec![0;plain.len()];
-            m.read_bytes(at,&mut got).unwrap();
-            assert_eq!(got.as_slice(),plain);
+        assert!(m.release_heap_allocation(PROCESS_HEAP, revoked));
+        host.set_len(live_length).unwrap();
+        assert_eq!(m.write_fault, None);
+        // Each transfer retains the file even when the guest releases its handle.
+        assert_eq!(run(&mut m, PRIVATE, "FileRelease", [file, 0, 0, 0]), Ok(0));
+        assert_eq!(run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
+        let outputs = [plain, b"unchanged!!!", plain, b"unchanged!!!", alternate];
+        for (index, expected) in outputs.iter().enumerate() {
+            let mut actual = [0; 12];
+            m.read_bytes(target(index as u64), &mut actual).unwrap();
+            assert_eq!(&actual, *expected);
         }
+        assert_eq!(m.write_fault, None);
+
+        // A failed command in an earlier submit is reported to one marker only.
+        m.write_u64(scratch + 0x500 + 40, scratch + 0x58).unwrap();
+        assert_eq!(
+            run(&mut m, PRIVATE, "FactorySlot5", [factory, 2, 0, scratch]),
+            Ok(0)
+        );
+        let status = m.read_u64(scratch + 0x58).unwrap();
+        let event = Arc::new(Mutex::new(super::super::events::Waitable::Event {
+            manual_reset: true,
+            signaled: false,
+        }));
+        state.objects.lock().unwrap().handles.insert(
+            0xfffc,
+            super::super::GuestObject::Waitable {
+                state: Arc::clone(&event),
+                access: super::super::events::EVENT_MODIFY_STATE,
+            },
+        );
+        assert_eq!(run(&mut m, PRIVATE, "QueueSetEvent", [queue, 0xfffc, 0, 0]), Ok(0));
+        for index in 0..2 {
+            assert_eq!(
+                run(&mut m, PRIVATE, "QueueEnqueueStatus", [queue, status, index, 0]),
+                Ok(0)
+            );
+            assert_eq!(
+                run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
+                Ok(0)
+            );
+        }
+        assert_eq!(run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
+        assert!(matches!(
+            &*event.lock().unwrap(),
+            super::super::events::Waitable::Event { signaled: true, .. }
+        ));
+        for (index, expected) in [(0, 0x80004005), (1, 0)] {
+            assert_eq!(
+                run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
+                Ok(1)
+            );
+            assert_eq!(
+                run(&mut m, PRIVATE, "StatusGetHResult", [status, index, 0, 0]),
+                Ok(expected)
+            );
+        }
+        assert_eq!(run(&mut m, PRIVATE, "StatusRelease", [status, 0, 0, 0]), Ok(0));
         assert_eq!(run(&mut m,PRIVATE,"QueueRelease",[queue,0,0,0]),Ok(0));
+    }
+
+    #[test]
+    fn phoenix_storage_batch_set_event_retains_object_and_obeys_queue_lifetime() {
+        use super::super::events::{EVENT_MODIFY_STATE, Waitable};
+        use super::super::{GuestObject, MockClock, ServicesState};
+
+        let service = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_impl(&mut registry, true, Arc::clone(&service));
+        let mut memory = GuestMemory::new();
+        let base = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let invoke = |m: &mut GuestMemory, dll: &str, name: &str, [rcx, rdx, r8, r9]: [u64; 4]| {
+            let handler = &registry.binding(dll, name).unwrap().handler;
+            handler(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp: base + 0x300,
+                },
+                &mut CpuState::new(0, 0),
+                m,
+            )
+        };
+        let queue_method = |m: &mut GuestMemory, name: &str, queue, arg| {
+            invoke(m, PRIVATE, name, [queue, arg, 0, 0])
+        };
+        memory.write_bytes(base, &UNKNOWN).unwrap();
+        assert_eq!(
+            invoke(
+                &mut memory,
+                DLL,
+                "DStorageGetFactory",
+                [base, base + 0x40, 0, 0]
+            ),
+            Ok(0)
+        );
+        let factory = memory.read_u64(base + 0x40).unwrap();
+        let make_queue = |m: &mut GuestMemory, capacity: u16, options: u64| {
+            let mut desc = [0; 32];
+            desc[..8].copy_from_slice(&1u64.to_le_bytes());
+            desc[8..10].copy_from_slice(&capacity.to_le_bytes());
+            desc[24..].copy_from_slice(&options.to_le_bytes());
+            m.write_bytes(base + 0x80, &desc).unwrap();
+            assert_eq!(
+                invoke(
+                    m,
+                    PRIVATE,
+                    "FactorySlot10",
+                    [factory, base + 0x80, base, base + 0x50]
+                ),
+                Ok(0)
+            );
+            m.read_u64(base + 0x50).unwrap()
+        };
+        let insert = |handle, state, access| {
+            service
+                .objects
+                .lock()
+                .unwrap()
+                .handles
+                .insert(handle, GuestObject::Waitable { state, access });
+        };
+        let new_event = || {
+            Arc::new(Mutex::new(Waitable::Event {
+                manual_reset: false,
+                signaled: false,
+            }))
+        };
+        let signaled = |state: &Mutex<Waitable>| {
+            matches!(
+                &*state.lock().unwrap(),
+                Waitable::Event { signaled: true, .. }
+            )
+        };
+
+        let queue = make_queue(&mut memory, 1, 1);
+        let original = new_event();
+        let replacement = new_event();
+        let rightless = new_event();
+        insert(40, Arc::clone(&original), EVENT_MODIFY_STATE);
+        insert(44, Arc::clone(&rightless), 0);
+        insert(
+            48,
+            Arc::new(Mutex::new(Waitable::Thread {
+                id: 7,
+                exit_code: None,
+            })),
+            EVENT_MODIFY_STATE,
+        );
+        for invalid in [0, 44, 48, 52] {
+            assert_eq!(
+                queue_method(&mut memory, "QueueSetEvent", queue, invalid),
+                Err(LIMIT)
+            );
+        }
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert_eq!(
+            queue_method(&mut memory, "QueueSetEvent", queue, 40),
+            Err(LIMIT)
+        );
+        assert!(!signaled(&original));
+        service.objects.lock().unwrap().handles.remove(&40);
+        insert(40, Arc::clone(&replacement), EVENT_MODIFY_STATE);
+        assert_eq!(queue_method(&mut memory, "QueueCancel", queue, 0), Ok(0));
+        assert_eq!(queue_method(&mut memory, "QueueSubmit", queue, 0), Ok(0));
+        assert!(signaled(&original));
+        assert!(!signaled(&replacement));
+        assert!(!signaled(&rightless));
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert_eq!(queue_method(&mut memory, "QueueClose", queue, 0), Ok(0));
+        assert_eq!(
+            queue_method(&mut memory, "QueueSetEvent", queue, 40),
+            Err(LIMIT)
+        );
+        assert_eq!(queue_method(&mut memory, "QueueRelease", queue, 0), Ok(0));
+        assert!(!signaled(&replacement));
+
+        let queue = make_queue(&mut memory, 1, 1);
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert_eq!(queue_method(&mut memory, "QueueRelease", queue, 0), Ok(0));
+        assert!(!signaled(&replacement));
+
+        let queue = make_queue(&mut memory, 2, 0);
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert!(signaled(&replacement));
+        assert_eq!(queue_method(&mut memory, "QueueRelease", queue, 0), Ok(0));
     }
 
     #[test]

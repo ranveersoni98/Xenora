@@ -486,6 +486,32 @@ fn the_original_package_keeps_companion_state_across_persistent_frames() {
 }
 
 #[test]
+fn persistent_launch_diagnostics_keep_frames_and_report_existing_counters() {
+    let inputs = [10, 21];
+    let (legacy, _) = run_reference("authored-session-package", &inputs);
+    let inputs = PersistentInputs::new().inputs(inputs).stop();
+    let session = PersistentSession::new(
+        config("authored-session-package", GraphicsBackend::Reference),
+        inputs,
+    )
+    .expect("prepare the persistent diagnostic launch");
+    let (report, diagnostics) = session
+        .launch_with_diagnostics()
+        .expect("launch with diagnostics");
+
+    assert_eq!(report.frames, legacy.frames);
+    assert_eq!(report.startup.summary_json(), legacy.startup.summary_json());
+    assert_eq!(
+        diagnostics.entry_guest_steps,
+        report.startup.instructions_executed
+    );
+    assert!(diagnostics.entry_guest_steps > 0);
+    assert!(diagnostics.dbt.instructions_executed > 0);
+    assert!(diagnostics.dbt.service_calls > 0);
+    assert!(diagnostics.dbt.dbt_dispatches > 0);
+}
+
+#[test]
 fn protocol_and_cleanup_violations_stop_before_a_successful_report() {
     for (root, expected) in [
         (

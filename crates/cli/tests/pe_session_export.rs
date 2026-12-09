@@ -229,3 +229,87 @@ fn a_destination_created_after_ready_is_never_replaced() {
     assert_eq!(fs::read(destination).unwrap(), b"later bytes");
     scratch.assert_no_staging();
 }
+
+#[test]
+fn explicit_stop_finishes_while_host_stdin_remains_open() {
+    const WAIT: Duration = Duration::from_secs(10);
+    for (image, stop, exit_code) in [
+        ("authored-session", &b"stop\n"[..], 0),
+        ("authored-session", &b"stop\r\n"[..], 0),
+        ("authored-session-leak", &b"stop\n"[..], 125),
+    ] {
+        let scratch = Scratch::new();
+        let destination = scratch.0.join("explicit-stop.bin");
+        let mut child = command(image, JOURNAL, &destination)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start a live authored session");
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in stdout.lines() {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let result = (|| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            if lines.recv_timeout(WAIT)?? != "ready" {
+                return Err("the live session did not reach its input boundary".into());
+            }
+            let input = child.stdin.as_mut().unwrap();
+            input.write_all(b"10\n")?;
+            input.flush()?;
+            let frame = lines.recv_timeout(WAIT)??;
+            if !frame.starts_with("frame 1 width=4 height=3 ") {
+                return Err(format!("unexpected frame line: {frame}").into());
+            }
+            input.write_all(stop)?;
+            input.flush()?;
+
+            // Keep the host's pipe open until the supervisor has reaped the worker and exited.
+            let deadline = Instant::now() + WAIT;
+            while child.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    return Err("the session did not exit after explicit Stop".into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let mut terminal = Vec::new();
+            loop {
+                match lines.recv_timeout(WAIT) {
+                    Ok(line) => terminal.push(line?),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(terminal),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let output = child
+            .wait_with_output()
+            .expect("collect session diagnostics");
+        let terminal = result.unwrap_or_else(|error| {
+            panic!(
+                "{image}: {error}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        assert_status(&output, exit_code);
+        if exit_code == 0 {
+            assert_eq!(terminal, ["done frames=1"]);
+            assert_eq!(fs::read(destination).unwrap(), [1, 0, 0, 0, 10, 0, 0, 0]);
+        } else {
+            assert!(terminal.is_empty(), "{terminal:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("open runtime handles"), "{stderr}");
+            assert!(!destination.exists());
+        }
+        scratch.assert_no_staging();
+    }
+}

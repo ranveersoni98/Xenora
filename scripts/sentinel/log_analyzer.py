@@ -31,15 +31,23 @@ NUMBERS = re.compile(r"\b\d{4,}\b")
 # IRONHEART V1 (§18): credential-shaped values must never reach a signature
 # example or a rendered report, even from authored/simulated logs.
 SECRET_VALUE = re.compile(
-    r"\b(token|password|passwd|secret|api[_-]?key|authorization|cookie|credential)\b\s*[:=]\s*\S+",
+    r"(?P<key>[\"']?\b(?:token|password|passwd|secret|api[_-]?key|authorization|cookie|credential)\b[\"']?)"
+    r"\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)",
     re.I,
 )
 BEARER_VALUE = re.compile(r"\bBearer\s+\S+", re.I)
+# URL userinfo: scheme://user:password@host — the password must not survive
+# just because it is embedded in a URL rather than a key=value pair.
+URL_USERINFO = re.compile(r"(://[^/\s:'\"@]+:)[^/\s@\"']+@", re.I)
 
 
 def redact_secrets(line):
-    line = SECRET_VALUE.sub(lambda m: f"{m.group(1)}=[REDACTED]", line)
-    return BEARER_VALUE.sub("Bearer [REDACTED]", line)
+    # Bearer first: the generic key=value substitution would otherwise
+    # consume only the word "Bearer" after "Authorization:", leaving the
+    # actual token in the redacted line.
+    line = BEARER_VALUE.sub("Bearer [REDACTED]", line)
+    line = URL_USERINFO.sub(r"\1[REDACTED]@", line)
+    return SECRET_VALUE.sub(lambda m: f"{m.group('key')}=[REDACTED]", line)
 
 # Ordered stage markers: later entries are considered further along.
 STAGE_MARKERS = [

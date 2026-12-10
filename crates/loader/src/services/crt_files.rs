@@ -1395,11 +1395,19 @@ impl FileStreams {
         if !self.has_descriptor_room() {
             return Err(EMFILE);
         }
+        // A writable open of a read-only file fails with EACCES before
+        // anything is created or truncated, exactly as the stream open
+        // above does: succeeding here would hand back a descriptor at
+        // position 0 on an untruncated file whose writes then fail with
+        // the wrong errno.
+        if writable && !device && drive.drive_is_readonly(&path) {
+            return Err(EACCES);
+        }
         if create && !device && !drive.drive_create(&path) {
             return Err(ENOSPC);
         }
-        if truncate && !device {
-            drive.drive_truncate(&path);
+        if truncate && !device && !drive.drive_truncate(&path) {
+            return Err(EACCES);
         }
         let mut stream = FileStream {
             path,

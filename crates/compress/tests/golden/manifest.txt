@@ -1,0 +1,44 @@
+# Golden encodings of the Xenora Zstandard, LZ4 and DEFLATE encoders.
+#
+# name|codec|options|generator|plain_len|crc32|encoded_len|file
+#
+# The first four columns are authored. The last four are written by
+#   cargo test -p xenora-compress --test codec_oracles regenerate_goldens -- --ignored
+# and then checked against independent implementations with
+#   python3 crates/compress/tests/codec_oracles.py check-goldens
+# See docs/runtime/compression-codecs.md for the procedure and what it proves.
+#
+# Generators (identical in Rust and Python; plain_len and crc32 prove it):
+#   empty  rle:BYTE:LEN  noise:SEED:LEN  text:SEED:LEN  repeat:LEN:GEN
+#   slice:START:LEN:GEN  cat:GEN;GEN;...  file:NAME
+zstd-empty|zstd|level=3,checksum=1,content_size=1|empty|0|00000000|13|zstd-empty.zst
+zstd-empty-nocheck|zstd|level=3,checksum=0,content_size=1|empty|0|00000000|9|zstd-empty-nocheck.zst
+zstd-rle|zstd|level=1,checksum=1,content_size=0|rle:65:100000|100000|058a9fd7|14|zstd-rle.zst
+zstd-noise-small|zstd|level=3,checksum=0,content_size=1|noise:1:200|200|315ebe9d|209|zstd-noise-small.zst
+zstd-text-l1|zstd|level=1,checksum=1,content_size=1|text:5:30000|30000|6cb70ddb|5713|zstd-text-l1.zst
+zstd-text-l3|zstd|level=3,checksum=1,content_size=0|text:5:30000|30000|6cb70ddb|5018|zstd-text-l3.zst
+zstd-text-l9|zstd|level=9,checksum=0,content_size=1|text:5:30000|30000|6cb70ddb|4410|zstd-text-l9.zst
+zstd-multiblock|zstd|level=3,checksum=1,content_size=1|repeat:300000:text:5:20000|300000|3d0d6fea|49059|zstd-multiblock.zst
+zstd-mixed|zstd|level=5,checksum=1,content_size=1|cat:text:1:20000;noise:2:5000;rle:0:30000;text:1:20000|75000|1968d61b|8327|zstd-mixed.zst
+zstd-window-4k|zstd|level=3,checksum=1,content_size=1,window_log=12|text:6:20000|20000|efe0eb0b|3490|zstd-window-4k.zst
+zstd-raw-dict|zstd|level=3,checksum=1,content_size=1,dict=text:900:20000|text:900:8000|8000|79767039|1354|zstd-raw-dict.zst
+zstd-formatted-dict|zstd|level=3,checksum=1,content_size=1,dict=file:zstd-dict.bin|text:7:10000|10000|e7b0a822|1692|zstd-formatted-dict.zst
+zstd-formatted-dict-l9|zstd|level=9,checksum=1,content_size=0,dict=file:zstd-dict.bin|text:8:6000|6000|53856274|907|zstd-formatted-dict-l9.zst
+lz4-empty|lz4-frame|level=1|empty|0|00000000|15|lz4-empty.lz4
+lz4-text-l1|lz4-frame|level=1,bs=64k,indep=1,bc=0,cs=0|text:5:30000|30000|6cb70ddb|13694|lz4-text-l1.lz4
+lz4-linked-l9|lz4-frame|level=9,bs=64k,indep=0,bc=1,cs=1|repeat:200000:text:5:30000|200000|daca1a64|7024|lz4-linked-l9.lz4
+lz4-mixed-l12|lz4-frame|level=12,bs=256k,indep=1,bc=0,cs=1|cat:text:1:20000;noise:2:5000;rle:0:30000;text:1:20000|75000|1968d61b|9658|lz4-mixed-l12.lz4
+lz4-dict-independent|lz4-frame|level=3,bs=64k,indep=1,dict=noise:77:40000|slice:2000:7000:noise:77:40000|7000|6a64699b|56|lz4-dict-independent.lz4
+lz4-dict-linked|lz4-frame|level=9,bs=64k,indep=0,dict=noise:77:40000|slice:2000:7000:noise:77:40000|7000|6a64699b|56|lz4-dict-linked.lz4
+lz4-block-text|lz4-block|level=6|text:5:30000|30000|6cb70ddb|6890|lz4-block-text.lz4block
+lz4-block-noise|lz4-block|level=1|noise:3:5000|5000|12cec2e0|5021|lz4-block-noise.lz4block
+lz4-block-dict|lz4-block|level=9,dict=noise:77:40000|slice:2000:7000:noise:77:40000|7000|6a64699b|37|lz4-block-dict.lz4block
+deflate-text|deflate|level=6|text:5:30000|30000|6cb70ddb|4511|deflate-text.deflate
+deflate-zeros|deflate|level=9|rle:0:100000|100000|d411957d|127|deflate-zeros.deflate
+deflate-noise|deflate|level=6|noise:2:3000|3000|d5db045b|3005|deflate-noise.deflate
+deflate-fixed|deflate|level=6|text:5:60|60|5d500a5e|32|deflate-fixed.deflate
+deflate-dict|deflate|level=6,dict=text:900:20000|text:900:8000|8000|79767039|609|deflate-dict.deflate
+zlib-text|zlib|level=6|text:5:30000|30000|6cb70ddb|4517|zlib-text.zlib
+zlib-dict|zlib|level=6,dict=text:900:20000|text:900:8000|8000|79767039|619|zlib-dict.zlib
+gzip-text|gzip|level=9|text:5:30000|30000|6cb70ddb|4405|gzip-text.gz
+gzip-multichunk|gzip|level=6|cat:text:1:70000;noise:2:3000;text:1:70000|143000|b691cd76|24271|gzip-multichunk.gz

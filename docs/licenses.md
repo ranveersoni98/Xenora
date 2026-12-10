@@ -1,5 +1,10 @@
 # Dependency license decisions
 
+The ported LZMS codec's exact wimlib revision, per-file licenses, retained
+notices and modifications are recorded in
+[its upstream record](../crates/compress/src/lzms/UPSTREAM.md). It is adapted
+source, not clean-room code.
+
 The workspace is GPL-3.0-or-later. The following is the lead's preliminary compatibility inventory. The independent license audit is pending.
 
 | Component | Version and upstream revision | License used | Scope |

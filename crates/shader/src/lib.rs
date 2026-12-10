@@ -9823,6 +9823,36 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
         }
         return Ok((code.to_vec(),Vec::new()));
     }
+    // V77-D loop support: index backward conditional branches by header.
+    // A loop body may not contain scalar pointer loads (descriptor or
+    // dynamic transfers repeat with carried state this pass cannot model),
+    // nested backedges, or instructions with unknown scalar effects.
+    let mut loop_headers: std::collections::HashMap<usize,[bool;256]> = std::collections::HashMap::new();
+    for (idx,item) in decoded.iter().enumerate() {
+        let target=match item.instruction {
+            Instruction::BranchVccZero{target}|Instruction::BranchVccNonzero{target}|Instruction::BranchSccZero{target}|Instruction::BranchSccNonzero{target} if target<item.offset=>target,
+            _=>continue,
+        };
+        let Some(header_idx)=decoded.iter().position(|n|n.offset==target) else {
+            return Err("V50 loop header is not an instruction boundary");
+        };
+        let mut written=[false;256];
+        for n in &decoded[header_idx..idx] {
+            if matches!(n.instruction,Instruction::ScalarPointerLoad{..}|Instruction::NativeScalarPointerLoadReg{..}) {
+                return Err("V50 scalar pointer load inside a loop body is unsupported");
+            }
+            if let Some(inner)=n.branch_target() {
+                if inner<n.offset { return Err("V50 nested loop backedge is unsupported"); }
+            }
+            match phoenix_v56_sgpr_effect(n.instruction) {
+                Some(Some((dst,m)))=>{ for r in usize::from(dst)..(usize::from(dst)+usize::from(m)).min(256){written[r]=true;} }
+                Some(None)=>{},
+                None=>return Err("V50 unknown scalar effect inside a loop body"),
+            }
+        }
+        if loop_headers.insert(target,written).is_some() { return Err("V50 multiple loop backedges for one header"); }
+    }
+    let mut loop_snapshots: std::collections::HashMap<usize,([Option<u8>;256],[bool;256])> = std::collections::HashMap::new();
     let mut output=code.to_vec();let mut mapped=vec![None;origins.len()];let mut consumed_spans:Vec<(u8,u8)>=Vec::new();
     // PHOENIX_V70_DESC_LIFETIME: pending scalar-load tracking is per
     // register span, not global -- a transfer into one quad must not block
@@ -9852,6 +9882,9 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
             }
             exec_region = None;
         }
+        if loop_headers.contains_key(&item.offset) {
+            loop_snapshots.entry(item.offset).or_insert((entry_word,known_zero));
+        }
         let is_vcc_masklogic = matches!(item.instruction, Instruction::NativeMaskLogic { dst: 106, .. });
         if let Instruction::BranchExecZero { target } = item.instruction {
             if !prev_cmpx || target <= item.offset { return Err("V50 relocation requires straight-line control flow"); }
@@ -9860,6 +9893,36 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
         } else if matches!(item.instruction, Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } if (prev_mixed_cmp || prev_vcc_masklogic) && target > item.offset) {
             exec_region = Some(item.branch_target().expect("decoded VCC branch target"));
             exec_written = [false; 256];
+        } else if matches!(item.instruction, Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } | Instruction::BranchSccZero { target } | Instruction::BranchSccNonzero { target } if target < item.offset) {
+            // V77-D loop support: a proven backedge merges provenance
+            // conservatively: SGPRs written in the body whose entry
+            // identity or known-zero state changed since the header lose
+            // it for the exit path; loop-invariant provenance survives.
+            let target = item.branch_target().expect("decoded loop backedge target");
+            let written = loop_headers.get(&target).ok_or("V50 loop backedge has no proven header")?;
+            let (header_words, header_zero) = loop_snapshots.get(&target).ok_or("V50 loop header not reached in relocation scan")?;
+            if pending_regs.iter().any(|p|*p) { return Err("V50 loop backedge with pending scalar load"); }
+            for r in 0..256 {
+                if written[r] && (entry_word[r] != header_words[r] || known_zero[r] != header_zero[r]) {
+                    entry_word[r] = None;
+                    known_zero[r] = false;
+                }
+            }
+        } else if matches!(item.instruction, Instruction::BranchSccZero { target } | Instruction::BranchSccNonzero { target } if target > item.offset) {
+            exec_region = Some(item.branch_target().expect("decoded SCC branch target"));
+            exec_written = [false; 256];
+        } else if let Instruction::Branch { target } = item.instruction {
+            // V77-D: unconditional forward branch. Inside a structured
+            // region it must jump to that region's target; outside, it
+            // opens a region whose writes merge away at the target.
+            if target <= item.offset { return Err("V50 backward unconditional branch is unsupported"); }
+            if exec_region == Some(target) {
+            } else if exec_region.is_none() {
+                exec_region = Some(target);
+                exec_written = [false; 256];
+            } else {
+                return Err("V50 unconditional branch crosses a structured region");
+            }
         } else if item.branch_target().is_some() {
             return Err("V50 relocation requires straight-line control flow");
         }
@@ -10047,6 +10110,21 @@ fn phoenix_v70_relocation_exec_region(){
     // A branch with no preceding EXEC compare is refused.
     let bare=words(&[0xbf880002,0xbf800000,0xbf800000,0xbf810000]);
     assert!(phoenix_v50_descriptor_origins(&bare,&origins).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v77_relocation_loop_backedge(){
+    let words=|ws:&[u32]|ws.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+    let origins=[PhoenixV50DescriptorOrigin{base:8,byte_offset:0,words:4},PhoenixV50DescriptorOrigin{base:8,byte_offset:16,words:4}];
+    // Transfer + wait, then a one-instruction loop (header nop at 0xc,
+    // s_cbranch_vccz at 0x10 back to 0xc: imm = (0xc-(0x10+4))/4 = -2).
+    let code=words(&[0xf40c0004,0xfa000000,0xbf8cc07f,0xbf800000,0xbf86fffe,0xbf810000]);
+    let (_,mapped)=phoenix_v50_descriptor_origins(&code,&origins).unwrap();
+    assert_eq!(mapped,[Some(0),Some(4)]);
+    // A scalar pointer load inside the loop body is refused.
+    let bad=words(&[0xf40c0004,0xfa000000,0xbf8cc07f,0xf4080004,0xfa000000,0xbf86fffd,0xbf810000]);
+    assert!(phoenix_v50_descriptor_origins(&bad,&origins).is_err());
 }
 
 #[cfg(test)]

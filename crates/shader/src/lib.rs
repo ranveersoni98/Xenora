@@ -9350,6 +9350,7 @@ pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynami
     // still holds), propagated through moves and merged across forward
     // regions and loop backedges instead of clearing on any branch.
     let mut origin:[Option<u8>;256]=std::array::from_fn(|r|if r<=105{Some(r as u8)}else{None});
+    let mut zero=[false;256];
     let mut regions:Vec<(usize,[bool;256])>=Vec::new();
     let mut loop_written:std::collections::HashMap<usize,[bool;256]>=std::collections::HashMap::new();
     for (idx,item) in decoded.iter().enumerate() {
@@ -9364,7 +9365,7 @@ pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynami
         }
         loop_written.insert(target,written);
     }
-    let mut loop_snapshots:std::collections::HashMap<usize,[Option<u8>;256]>=std::collections::HashMap::new();
+    let mut loop_snapshots:std::collections::HashMap<usize,([Option<u8>;256],[bool;256])>=std::collections::HashMap::new();
     let mut ended=false;
     for item in decoded{
         if ended{return Err("V27 instruction after end program");}
@@ -9374,7 +9375,7 @@ pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynami
                 if !allow_dynamic{return Err("V55 dynamic SMEM requires live bounded root region");}
                 if base%2!=0||usize::from(base)+2>106||offset%4!=0||!matches!(dwords,1|2|4|8|16)||usize::from(dst)+usize::from(dwords)>106||soffset>105{return Err("V66 invalid dynamic SMEM shape");}
                 if item.branch_target().is_some(){return Err("V66 dynamic SMEM in control flow");}
-                let root=origin[usize::from(base)].filter(|r|origin[usize::from(base)+1]==Some(r+1)&&r%2==0).ok_or("V66 dynamic SMEM base is a derived pointer, not an entry root")?;
+                let root=origin[usize::from(base)].filter(|r|*r<=104&&(zero[usize::from(base)+1]||(origin[usize::from(base)+1]==Some(r+1)&&r%2==0))).ok_or("V66 dynamic SMEM base is a derived pointer, not an entry root")?;
                 extents.insert(root,65536);dynamic.insert(root);
             }
             Instruction::ScalarPointerLoad{base,offset,dwords,dst}=>{
@@ -9394,43 +9395,54 @@ pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynami
         // header snapshot; any other backward branch clears tracking.
         while regions.last().is_some_and(|(target,_)|*target==item.offset){
             let (_,written)=regions.pop().unwrap();
-            for r in 0..256{ if written[r]{origin[r]=None;} }
+            for r in 0..256{ if written[r]{origin[r]=None;zero[r]=false;} }
             if let Some((_,parent))=regions.last_mut(){ for r in 0..256{ if written[r]{parent[r]=true;} } }
         }
-        if loop_written.contains_key(&item.offset){ loop_snapshots.entry(item.offset).or_insert(origin); }
+        if loop_written.contains_key(&item.offset){ loop_snapshots.entry(item.offset).or_insert((origin,zero)); }
         if let Some(target)=item.branch_target(){
             if target>item.offset{
                 regions.push((target,[false;256]));
             } else if let Some(written)=loop_written.get(&target){
-                if let Some(header)=loop_snapshots.get(&target){
-                    for r in 0..256{ if written[r]&&origin[r]!=header[r]{origin[r]=None;} }
+                if let Some((header_origin,header_zero))=loop_snapshots.get(&target){
+                    for r in 0..256{ if written[r]&&(origin[r]!=header_origin[r]||zero[r]!=header_zero[r]){origin[r]=None;zero[r]=false;} }
                 } else {
-                    for r in 0..256{ if written[r]{origin[r]=None;} }
+                    for r in 0..256{ if written[r]{origin[r]=None;zero[r]=false;} }
                 }
             } else {
-                origin=[None;256];regions.clear();continue;
+                origin=[None;256];zero=[false;256];regions.clear();continue;
             }
         }
         if let Instruction::ScalarNop{cycles}=item.instruction && cycles&0xf000==0x8000{
             let d=usize::from((cycles&127) as u8);let n=usize::from(((cycles>>7)&31) as u8);
-            for r in d..(d+n).min(256){origin[r]=None;}
+            for r in d..(d+n).min(256){origin[r]=None;zero[r]=false;}
         }
         let prior_origin=origin;
+        let prior_zero=zero;
         match phoenix_v56_sgpr_effect(item.instruction){
             Some(Some((dst,n)))=>{
-                for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){origin[r]=None;}
+                for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){origin[r]=None;zero[r]=false;}
                 match item.instruction{
                     Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst,src:ScalarSource::Register(src)} if dst<=105&&src<=105=>{
                         origin[usize::from(dst)]=prior_origin[usize::from(src)];
+                        zero[usize::from(dst)]=prior_zero[usize::from(src)];
                     }
+                    Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst,src:ScalarSource::Immediate(0)} if dst<=105=>{zero[usize::from(dst)]=true;}
                     Instruction::NativeMaskPair{dst,src,wqm:false} if dst<=104&&src<=104=>{
-                        let (d,a)=(usize::from(dst),usize::from(src));origin[d]=prior_origin[a];origin[d+1]=prior_origin[a+1];
+                        let (d,a)=(usize::from(dst),usize::from(src));origin[d]=prior_origin[a];origin[d+1]=prior_origin[a+1];zero[d]=prior_zero[a];zero[d+1]=prior_zero[a+1];
+                    }
+                    Instruction::ScalarAlu{op,dst,src0,src1} if dst<=105&&matches!(op,xenora_decoder::ScalarAluOp::AddI32|xenora_decoder::ScalarAluOp::AddU32)=>{
+                        let reg=match(src0,src1){(ScalarSource::Register(r),ScalarSource::Immediate(0))|(ScalarSource::Immediate(0),ScalarSource::Register(r)) if r<=105=>Some(r),_=>None};
+                        if let Some(r)=reg{origin[usize::from(dst)]=prior_origin[usize::from(r)];zero[usize::from(dst)]=prior_zero[usize::from(r)];}
+                    }
+                    Instruction::ScalarImmediate{op:xenora_decoder::ScalarImmediateOp::AddkI32,dst,simm16} if dst<=105&&simm16==0=>{
+                        origin[usize::from(dst)]=prior_origin[usize::from(dst)];
+                        zero[usize::from(dst)]=prior_zero[usize::from(dst)];
                     }
                     _=>{},
                 }
             },
             Some(None)=>{},
-            None=>origin=[None;256],
+            None=>{origin=[None;256];zero=[false;256];},
         }
         if let Some((_,written))=regions.last_mut(){
             if let Some(Some((dst,n)))=phoenix_v56_sgpr_effect(item.instruction){
@@ -9455,6 +9467,18 @@ fn phoenix_v66_dynamic_smem_root_contract(){
     // Base overwritten by an earlier load: a derived pointer, never a root.
     let derived=raw(&[0xf4040400,0xfa000000,0xbf8cc07f,0xf4080008,0x1c000000,0xbf8cc07f,0xbf810000]);
     assert_eq!(phoenix_v66_stage_pointers(&derived,false,true).unwrap_err(),"V66 dynamic SMEM base is a derived pointer, not an entry root");
+    // Compact pair: s_mov_b32 s20, s16 ; s_mov_b32 s21, 0 ; index ; load from s[20:21].
+    let compact=raw(&[0xbe80_0000|(20<<16)|(3<<8)|16,0xbe80_0000|(21<<16)|(3<<8)|0x80,0x8f0e8402,0xf408000a,0x1c000000,0xbf8cc07f,0xbf810000]);
+    let (e,d)=phoenix_v66_stage_pointers(&compact,false,true).unwrap();
+    assert_eq!(e.get(&16),Some(&65536));assert!(d.contains(&16));
+    // A nonzero high word proves no zero: still a derived pointer.
+    let nonzero_hi=raw(&[0xbe80_0000|(20<<16)|(3<<8)|16,0xbe80_0000|(21<<16)|(3<<8)|0x81,0x8f0e8402,0xf408000a,0x1c000000,0xbf8cc07f,0xbf810000]);
+    assert_eq!(phoenix_v66_stage_pointers(&nonzero_hi,false,true).unwrap_err(),"V66 dynamic SMEM base is a derived pointer, not an entry root");
+    // s_addk_i32 s20, 0 preserves the compact pair; a nonzero addk does not.
+    let addk0=raw(&[0xbe80_0000|(20<<16)|(3<<8)|16,0xbe80_0000|(21<<16)|(3<<8)|0x80,0xb000_0000|(15<<23)|(20<<16),0x8f0e8402,0xf408000a,0x1c000000,0xbf8cc07f,0xbf810000]);
+    assert!(phoenix_v66_stage_pointers(&addk0,false,true).is_ok());
+    let addk4=raw(&[0xbe80_0000|(20<<16)|(3<<8)|16,0xbe80_0000|(21<<16)|(3<<8)|0x80,0xb000_0000|(15<<23)|(20<<16)|4,0x8f0e8402,0xf408000a,0x1c000000,0xbf8cc07f,0xbf810000]);
+    assert_eq!(phoenix_v66_stage_pointers(&addk4,false,true).unwrap_err(),"V66 dynamic SMEM base is a derived pointer, not an entry root");
     // The Wave64 gate admits the scalar load itself.
     assert!(phoenix_v33b_graphics_code(&ok,false).is_ok());
 }
@@ -9548,6 +9572,7 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             Instruction::NativeFloatTripleMixed{sources,..}=>sources.into_iter().all(source_ok),
             Instruction::NativeFmacF32{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
             Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst:0..=105,src}=>matches!(src,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105)),
+            Instruction::ScalarImmediate{op,dst:0..=105,..}=>matches!(op,xenora_decoder::ScalarImmediateOp::MovkI32|xenora_decoder::ScalarImmediateOp::AddkI32|xenora_decoder::ScalarImmediateOp::MulkI32),
             Instruction::ScalarAlu{op,dst:0..=105,src0,src1}=>phoenix_v65_scalar_op(op)&&[src0,src1].into_iter().all(|s|matches!(s,ScalarSource::Immediate(_)|ScalarSource::Register(0..=105))),
             // PHOENIX_V70_CNDMASK: v_cndmask_b32 selects on the lane VCC
             // produced by the preceding vector compare (lane-local).
@@ -9595,6 +9620,11 @@ fn phoenix_v33b_graphics_wave_gate(){
     assert!(phoenix_v33b_graphics_code(&masklogic,false).is_ok());
     let nullmove:Vec<u8>=[0xbefd0380u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
     assert!(phoenix_v33b_graphics_code(&nullmove,false).is_ok());
+    // SOPK movk/addk/mulk into s0 admitted; SCC-dependent cmovk is not.
+    let sopk:Vec<u8>=[0xb000_0005u32,0xb780_0001,0xb800_0002,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(phoenix_v33b_graphics_code(&sopk,false).is_ok());
+    let cmovk:Vec<u8>=[0xb100_0001u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(phoenix_v33b_graphics_code(&cmovk,false).is_err());
     assert!(phoenix_v33b_graphics_code(&[],false).is_err());
     assert!(phoenix_v33b_graphics_code(&code[..8],false).is_err());
 }

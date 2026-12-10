@@ -423,7 +423,7 @@ fn install_metal_backend(
         let compiled=xenora_shader::compile_graphics_with_stage_abi(Architecture::Gfx1030,vs,ps,va,pa)
             .map_err(|e|GraphicsError::BackendError(format!("V44 explicit shader compile: {e}")))?;
         let mut desc=PreparedPipelineDesc::single_rgba8(compiled.msl.clone(),VERTEX_ENTRY_POINT,PIXEL_ENTRY_POINT);
-        desc.color_formats[0]=xenora_metal::PreparedRenderTargetFormat::from_dxgi(color).ok_or(GraphicsError::InvalidDescriptor)?;
+        desc.color_formats[0]=phoenix_v44_render_target_format(color)?;
         desc.depth_format=xenora_metal::PreparedDepthFormat::from_dxgi(depth).ok_or(GraphicsError::InvalidDescriptor)?;
         desc.attachments[0]=phoenix_v371_native_blend(blend)?;
         let prepared=v44_compile_gpu.prepare_render_pipeline(&desc).map_err(backend_error)?;
@@ -1294,6 +1294,25 @@ mod sampler_tests {
 
 // PHOENIX_FIRST_LIGHT_V18
 
+// PHOENIX_V44_FORMATS: render-target formats the V44 explicit closure may
+// prepare. `PreparedRenderTargetFormat::from_dxgi` also admits 26 and 65,
+// which are excluded here: 65 (A8_UNORM) stores the alpha component in
+// D3D12, but the Metal R8Unorm storage it maps to selects the red
+// component for both fragment output and clear; 26 (R11G11B10_FLOAT) has
+// alpha-less blending semantics that are not yet verified against guest
+// blend state. The loader gate in phoenix_v44_graphics.rs admits this
+// same set; this rejection is the runner-side contract if that gate
+// widens further. Draw and readback for the admitted formats need no
+// other runner change: the closure already prepares the exact format
+// and `render_with_resource_bindings` returns native-format bytes.
+fn phoenix_v44_render_target_format(color:u32)->Result<xenora_metal::PreparedRenderTargetFormat,GraphicsError>{
+    match color {
+        28|87|10|24|29|61|91=>xenora_metal::PreparedRenderTargetFormat::from_dxgi(color).ok_or(GraphicsError::InvalidDescriptor),
+        65=>Err(GraphicsError::Unsupported("V44 A8_UNORM render target: Metal R8 storage selects red, not alpha")),
+        26=>Err(GraphicsError::Unsupported("V44 R11G11B10_FLOAT render target: alpha-less blend semantics unverified")),
+        _=>Err(GraphicsError::InvalidDescriptor),
+    }
+}
 
 fn phoenix_v371_native_blend(b:[u8;8])->Result<xenora_metal::PreparedBlendAttachment,GraphicsError>{
     use xenora_metal::{BlendFactor as F,BlendOperation as O,BlendState,ColorWriteMask,PreparedBlendAttachment};
@@ -1308,4 +1327,18 @@ fn phoenix_v37_1_blend_map(){
     use xenora_metal::BlendFactor as F;
     let b=phoenix_v371_native_blend([1,15,9,6,1,2,6,1]).unwrap();let z=b.blend.unwrap();assert_eq!(z.source_rgb,F::DestinationColor);assert_eq!(z.destination_rgb,F::OneMinusSourceAlpha);assert!(b.write_mask.alpha);
     let b=phoenix_v371_native_blend([0,0,0,0,0,0,0,0]).unwrap();assert!(b.blend.is_none());assert!(!b.write_mask.red);
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v44_render_target_format_subset(){
+    use xenora_metal::PreparedRenderTargetFormat as F;
+    for (dxgi,expected) in [(28,F::Rgba8Unorm),(87,F::Bgra8Unorm),(10,F::Rgba16Float),(24,F::Rgb10A2Unorm),(29,F::Rgba8Srgb),(61,F::R8Unorm),(91,F::Bgra8Srgb)]{
+        assert_eq!(phoenix_v44_render_target_format(dxgi).unwrap(),expected,"dxgi {dxgi}");
+    }
+    for dxgi in [65,26]{
+        assert!(matches!(phoenix_v44_render_target_format(dxgi),Err(GraphicsError::Unsupported(_))),"dxgi {dxgi}");
+    }
+    for dxgi in [0,11,42,71]{
+        assert!(matches!(phoenix_v44_render_target_format(dxgi),Err(GraphicsError::InvalidDescriptor)),"dxgi {dxgi}");
+    }
 }

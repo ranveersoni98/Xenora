@@ -912,14 +912,16 @@ fn test_d3d12_indexed_draw_errors() {
         ctx.execute_command_list(rig.queue, rig.list, &rig.memory),
         Err(GraphicsError::InvalidDescriptor)
     );
-    // An index buffer whose guest backing would wrap the address space is
-    // rejected, not read at a wrapped address.
+    // Wrapping guest backing ranges are rejected when the resource is
+    // created, before an indexed draw can read from them. The valid indexed
+    // range and its last index are exercised by the positive fixture above.
     let device = rig.device;
-    // The read's start wraps (start 8 at 2 bytes each), then only its end does.
-    for (guest_addr, start) in [(u64::MAX - 8, 8), (u64::MAX - 2, 0)] {
-        let wrapping = rig
-            .ctx
-            .create_committed_resource(
+    for (name, guest_addr) in [
+        ("aligned range wraps", u64::MAX - 3),
+        ("unaligned range wraps", u64::MAX - 8),
+    ] {
+        assert_eq!(
+            rig.ctx.create_committed_resource(
                 device,
                 ResourceDesc {
                     dimension: ResourceDimension::Buffer,
@@ -931,12 +933,9 @@ fn test_d3d12_indexed_draw_errors() {
                 },
                 ResourceStates::COMMON,
                 Some(guest_addr),
-            )
-            .unwrap();
-        assert_eq!(
-            run_indexed(&mut rig, (wrapping, 0, R16_UINT), (3, 1, start, 0)).unwrap_err(),
-            GraphicsError::IndexOutOfRange,
-            "guest address {guest_addr:#x} start {start}"
+            ),
+            Err(GraphicsError::InvalidGpuAddress),
+            "{name}: {guest_addr:#x}"
         );
     }
     // No rejected draw reached the backend.

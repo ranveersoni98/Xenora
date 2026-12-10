@@ -187,12 +187,16 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     let error = compile_graphics(Gfx1030, VARYING_VS, &reserved_dst).unwrap_err();
     assert_stage_error(&error, "pixel", 32, "source VGPR is uninitialized or reserved");
 
-    // The same write scheduled before the interpolation reads is refused.
+    // The same write scheduled before the interpolation reads: the
+    // interpolation coordinate sources do not consume VGPR0's value
+    // (the rasterizer supplies I/J), so the write itself is legal; the
+    // program still fails at offset 0 because the moved instruction's
+    // own source (the interpolation result in v8) is not yet defined.
     let mut early = reserved_dst[16..24].to_vec();
     early.extend_from_slice(&fixture[..16]);
     early.extend_from_slice(&fixture[24..]);
     let error = compile_graphics(Gfx1030, VARYING_VS, &early).unwrap_err();
-    assert_stage_error(&error, "pixel", 0, "pixel input VGPRs 0-3 are reserved");
+    assert_stage_error(&error, "pixel", 0, "source VGPR is uninitialized or reserved");
 
     // PHOENIX_V70_BARYCENTRIC: reading v0 as a source is now legal: the
     // lifter seeds VGPR0 with the hardware barycentric I input.

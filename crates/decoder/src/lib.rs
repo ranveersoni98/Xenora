@@ -2724,7 +2724,7 @@ fn vop3p_packed(
         };
         return Ok((instruction, 8));
     }
-    if src2 != 128 {
+    if src2 != 128 && src2 != 0 {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
     }
     let instruction = if f16 {
@@ -2846,7 +2846,7 @@ fn vop3_cmp_vgpr2_sources(
     let src1 = (second >> 9) & 0x1ff;
     if first & 0xf800 != 0
         || second & 0x1800_0000 != 0
-        || (second >> 18) & 0x1ff != 128
+        || !matches!((second >> 18) & 0x1ff, 0 | 128)
         || src0 < 256
         || src1 < 256
     {
@@ -2878,7 +2878,7 @@ fn vop3_vgpr2_sources(
     } else {
         first & 0xff00 == 0
     };
-    if !modifiers_ok || second >> 18 != 128 || src0 < 256 || src1 < 256 {
+    if !modifiers_ok || !matches!(second >> 18, 0 | 128) || src0 < 256 || src1 < 256 {
         return Err(unsupported(
             mnemonic,
             "expected two VGPR sources and no modifiers",
@@ -2916,7 +2916,7 @@ fn vop3_f16(
             "expected default binary16 modifier fields",
         ));
     }
-    if (second >> 18) & 0x1ff != 128 {
+    if !matches!((second >> 18) & 0x1ff, 0 | 128) {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
     }
     let mut src0_bits = second & 0x1ff;
@@ -3034,7 +3034,7 @@ fn vop3_pack_f16(
             "expected default binary16 modifier fields",
         ));
     }
-    if (second >> 18) & 0x1ff != 128 {
+    if !matches!((second >> 18) & 0x1ff, 0 | 128) {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
     }
     let selectors = [second & 0x1ff, (second >> 9) & 0x1ff];
@@ -3090,7 +3090,7 @@ fn vop3_ldexp_f16(
             "expected default binary16 modifier fields",
         ));
     }
-    if (second >> 18) & 0x1ff != 128 {
+    if !matches!((second >> 18) & 0x1ff, 0 | 128) {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
     }
     let selectors = [second & 0x1ff, (second >> 9) & 0x1ff];
@@ -3198,8 +3198,8 @@ fn vop3_unary_vgpr(
     if first & 0xff00 != 0
         || second >> 27 != 0
         || src0 < 256
-        || (second >> 9) & 0x1ff != 128
-        || (second >> 18) & 0x1ff != 128
+        || !matches!((second >> 9) & 0x1ff, 0 | 128)
+        || !matches!((second >> 18) & 0x1ff, 0 | 128)
     {
         return Err(unsupported(
             op.assembly_name(),

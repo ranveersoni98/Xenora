@@ -9555,6 +9555,11 @@ pub fn phoenix_v47_graphics_extent(code: &[u8]) -> Result<&[u8], &'static str> {
     let mut offset=0usize;
     while offset<code.len() {
         let node=xenora_decoder::decode_at(Architecture::Gfx1030,code,offset).map_err(|e| {
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                let w0 = code.get(offset..offset + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                let w1 = code.get(offset + 4..offset + 8).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                eprintln!("[PHOENIX-V47-FAIL] code_len={} error={e} word0={w0:?} word1={w1:?}", code.len());
+            }
             phoenix_v47_decode_report(&e,code.len());
             phoenix_v52_census_report("EXTENT",code);
             "V47 graphics instruction decode"

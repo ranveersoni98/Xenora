@@ -295,6 +295,46 @@ Dispositions for Xenora:
   protections are already admitted shapes here (env gates on); address
   windows ≠ commits ≈ resident backing — keep counters separate.
 
+Round-2 deep-scout deltas (all 11 repos re-scouted at module level):
+descriptor-heap probe is once-only before first translation (2M iff wide
+variants complete AND a trial 2M heap creation succeeds, else 1M; null
+slot = views−1 published before translation; reserves SINGLES 131,072 +
+STAGED 262,144 + null give title end 606,782 (1M) / 1,703,934 (2M)) —
+our cap is already the 2M size and the title's Extended32 heap supplies
+its own address, so no probe is needed on Metal. Fence object in LARP
+layout carries value at +0x10 under a 16-byte header (title uses the
+returned address, not the offset — our separate cell matches).
+Queue kind dword sits at object +0x10 in that layout (title reads list
+type right after the header): our zeroed COM header returns 0 there;
+watch for submission-routing symptoms. PresentX planes are 72-byte
+records (colour_space at +0x28; base = first colour-space-12 plane with
+a resource, else plane 0; overlays premultiplied over in order;
+placement full-screen for this title). Wait64 rule: prefix → publish →
+test → suffix-only-if-holds; NEVER waits and bottom-of-pipe publication
+are the audit points (separate audit running). BVH-builder dispatches
+must actually execute (holding them blacks out indirect lighting);
+wave64 halves hazards do not apply to our native wave64 execution, but
+cross-lane ops (mbcnt/readlane/writelane/ds_permute/mask-as-data) must
+stay exact over all 64 lanes. Legacy-mul elision is proof-gated there;
+our reference stays exact. Precompiled PSO (slot 57/67): keep
+E_NOTIMPL — success without a state-blob decode would suppress the
+guest's working slot-86 fallback and likely unblock slot-55 derive
+calls we cannot answer. Shader-cache sessions: no surface here yet;
+if added, miss = DXGI_ERROR_NOT_FOUND with *valueSize=0 (null-safe),
+session discrimination by explicit Session/Session1 IIDs only.
+
+PE frontier runs (maintainer script, 3600s wall, no step cap unless noted):
+
+| Run log | Binary milestone | Exit | Steps | Notes |
+|---|---|---:|---:|---|
+| pe-run-main (step-capped) | MUBUF loads | StepLimitExceeded | 2,000,000,002 | frames=1 draws=0, V44=9,474 |
+| pe-sustained-A | no step cap | INT3 after E_OUTOFMEMORY | 5,078,109,517 | V44=23,304, OOM×8,168 |
+| pe-hostcom1 | HostCom split | FAULT CreateCommandListX | 479,288,300 | heap-size query missed HostCom kind |
+| pe-hostcom2/pe-fence1 | +heap-size fix, fence slot 12 | INT3 at Alloc2 reject | ~5.08B | RtvHeap Standard16 caller next |
+| pe-rtvfix1 | +Standard16 caller | AV at Barrier146 packet write | 5,073,211,491 | list object fields aliased vtable |
+| pe-alloc2fix1 | +Alloc2 layout 0x100 (same binary as fence1 for barrier) | AV at Barrier146 | 5,076,933,183 | V44=34,956 (format widening) |
+| pe-barrierfix1 | +COM header separation | FAULT unknown list slot 126 | 5,072,962,304 | slot 126 recorder fallback next |
+
 ## Limits
 
 - No commercial-title execution claim is made by V79 batches.

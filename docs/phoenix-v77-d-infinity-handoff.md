@@ -436,3 +436,31 @@ gate/de10 outcomes with descriptor bytes at hit time, via
 `XENORA_PHOENIX_TRACE_RANGE=15034beb0:15034c100:150cc2834` (run 48). The
 descriptor's producer side (which Xenora service/result fills it) is the
 fix target once the failing field is observed.
+
+## Status update — runs 48–49: INT3 root cause fixed (2026-12-10)
+
+Run 48 witness (`145e6f2a5`): gate A passed; gate B (`0x15193de10`) failed
+once. Run 49 witness (`66ffa28b9`) inside gate B: its device vtable+0x428
+call returned `0x887A0004` (DXGI_ERROR_INVALID_CALL) for the telemetry-stack
+heap object, and gate B returned false. Service provenance + log pinpoint
+the rejecting call immediately before the fault:
+
+- `CreatePlacedResourceX` (caller `0x15193e2db`, i.e. that vtable call) with
+  a 256x256 Texture2D descriptor: Dimension=3, Width/Height=256,
+  DepthOrArray=1, Mips=1, **Format=34**, SampleCount=1, Layout arg=6,
+  Flags=0x300001, clear value present naming format 34.
+- Loader V36.8 shape admitted it; native placement (`xenora-metal`
+  `phoenix_v370_place_typed`) refused: allowlist covered single-sample
+  formats {10,26,42,62,65,87} only →
+  `V37.0 placement: format/sample mismatch` → `DXGI_ERROR_INVALID_CALL` →
+  guest gate B false → `0x15034beb0` NULL → `0x150cc2780` int3 trap.
+  (Not telemetry: the multipart strings belong to a larger frame; the
+  failing call is the guest's resource registration.)
+
+Fix (`crates/metal/src/resources.rs`): DXGI 34 = R16G16_FLOAT per
+Microsoft's public dxgiformat.h (verified 2026-12-10); admitted as
+single-sample placement with exact Metal equivalent `RG16Float`
+(4 B/texel, existing size model). New GPU test
+`phoenix_v77_fmt34_r16g16_float_placement` plus the existing fmt87 test:
+2 passed on this host. Binary rebuilt; run 50 launched to verify the guest
+progresses past the former INT3.

@@ -129,11 +129,7 @@ where
     use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
     use xenora_texture::{AddressMode, BorderColor, SamplerDesc};
 
-    let Ok(gpu) = NativeCompute::new() else {
-        // Skip only if no Metal device exists (e.g., headless CI VM without GPU).
-        eprintln!("skipping native Metal first-light test: Metal device unavailable");
-        return;
-    };
+    let gpu = NativeCompute::new().expect("native Metal device required");
     let gpu = Arc::new(gpu);
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     {
@@ -251,6 +247,9 @@ where
     assert_eq!(gfx.total_allocated_resource_bytes(), 0);
 }
 
+// Tier-C evidence: this test injects fence/pipeline/presenter backends
+// into the loader rather than exercising production dispatch, so it does
+// not by itself prove the production Metal path.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn phoenix_first_light_120_frames_native_metal_gpu() {
@@ -383,32 +382,34 @@ fn verify_scaled_preset_120_frames(preset: xenora_metal::PresentationPreset) {
         Ok(())
     });
 
-    if let Some(wrapper) = slot.lock().unwrap().as_ref() {
-        let stats = wrapper.0.stats();
-        assert_eq!(stats.frames_submitted, 120);
-        assert_eq!(
-            stats.source_texture_allocations,
-            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
-        );
-        assert_eq!(stats.source_texture_reuses, 117);
-        assert_eq!(stats.staging_buffer_allocations, 0);
-        assert_ne!(
-            *frame_one_center.lock().unwrap(),
-            *frame_last_center.lock().unwrap(),
-            "frame 1 and frame 120 animated quad centers must differ"
-        );
-        eprintln!(
-            "[first-light-{}] {}x{} 120 frames verified in {:?} (avg_encode_us={:.1}, tex_allocs={}, tex_reuses={}, staging_allocs={})",
-            preset.name(),
-            target_w,
-            target_h,
-            started.elapsed(),
-            stats.average_encode_ns() as f64 / 1000.0,
-            stats.source_texture_allocations,
-            stats.source_texture_reuses,
-            stats.staging_buffer_allocations
-        );
-    }
+    let slot_guard = slot.lock().unwrap();
+    let wrapper = slot_guard
+        .as_ref()
+        .expect("Metal presenter must have been created by the injected presenter callback");
+    let stats = wrapper.0.stats();
+    assert_eq!(stats.frames_submitted, 120);
+    assert_eq!(
+        stats.source_texture_allocations,
+        MAX_PRESENT_FRAMES_IN_FLIGHT as u64
+    );
+    assert_eq!(stats.source_texture_reuses, 117);
+    assert_eq!(stats.staging_buffer_allocations, 0);
+    assert_ne!(
+        *frame_one_center.lock().unwrap(),
+        *frame_last_center.lock().unwrap(),
+        "frame 1 and frame 120 animated quad centers must differ"
+    );
+    eprintln!(
+        "[first-light-{}] {}x{} 120 frames verified in {:?} (avg_encode_us={:.1}, tex_allocs={}, tex_reuses={}, staging_allocs={})",
+        preset.name(),
+        target_w,
+        target_h,
+        started.elapsed(),
+        stats.average_encode_ns() as f64 / 1000.0,
+        stats.source_texture_allocations,
+        stats.source_texture_reuses,
+        stats.staging_buffer_allocations
+    );
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -477,20 +478,22 @@ fn phoenix_first_light_dynamic_resolution_switch_without_restarting_guest() {
         Ok(())
     });
 
-    if let Some(wrapper) = slot.lock().unwrap().as_ref() {
-        let stats = wrapper.0.stats();
-        assert_eq!(wrapper.0.extent(), (1280, 720));
-        assert_eq!(stats.frames_submitted, 120);
-        assert_eq!(stats.resizes, 2);
-        // Guest render resolution stayed 64x64 across all output resolution swaps,
-        // so cached Metal source textures never needed re-allocation.
-        assert_eq!(
-            stats.source_texture_allocations,
-            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
-        );
-        assert_eq!(stats.source_texture_reuses, 117);
-        assert_eq!(wrapper.0.completed_sequence(), 120);
-    }
+    let slot_guard = slot.lock().unwrap();
+    let wrapper = slot_guard
+        .as_ref()
+        .expect("Metal presenter must have been created by the injected presenter callback");
+    let stats = wrapper.0.stats();
+    assert_eq!(wrapper.0.extent(), (1280, 720));
+    assert_eq!(stats.frames_submitted, 120);
+    assert_eq!(stats.resizes, 2);
+    // Guest render resolution stayed 64x64 across all output resolution swaps,
+    // so cached Metal source textures never needed re-allocation.
+    assert_eq!(
+        stats.source_texture_allocations,
+        MAX_PRESENT_FRAMES_IN_FLIGHT as u64
+    );
+    assert_eq!(stats.source_texture_reuses, 117);
+    assert_eq!(wrapper.0.completed_sequence(), 120);
 }
 
 #[test]

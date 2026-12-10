@@ -286,6 +286,31 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return Ok((Instruction::NativeSqrtF32{dst:((first>>17)&255)as u8,src},len));
     }
 
+    // V77-D: GFX10 VOP1 v_cos_f32 (opcode 54, mask 0x7e006c00) and
+    // v_sin_f32 (opcode 53, mask 0x7e006a00), same source policy as rcp.
+    if first&0xfe01_fe00==0x7e00_6c00 {
+        let selector=first&511;
+        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
+            (VectorSource::Immediate(bits),4)
+        }else{
+            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_cos_f32","unsupported special source"));}
+            vector_src0(first,bytes,"v_cos_f32")?
+        };
+        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_cos_f32","DPP requires wave lowering"));}
+        return Ok((Instruction::NativeCosF32{dst:((first>>17)&255)as u8,src},len));
+    }
+    if first&0xfe01_fe00==0x7e00_6a00 {
+        let selector=first&511;
+        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
+            (VectorSource::Immediate(bits),4)
+        }else{
+            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_sin_f32","unsupported special source"));}
+            vector_src0(first,bytes,"v_sin_f32")?
+        };
+        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_sin_f32","DPP requires wave lowering"));}
+        return Ok((Instruction::NativeSinF32{dst:((first>>17)&255)as u8,src},len));
+    }
+
     // PHOENIX_V70_FMAC_VOP3: GFX10 VOP3A v_fmac_f32 (opcode 299,
     // bits 16-25 = 0x12b; RDNA2 meta V_FMAC_F32 bits 0xd52b0000):
     // vdst = vdst + vsrc0 * vsrc1, SRC2 unused. Maps to the existing

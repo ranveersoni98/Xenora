@@ -25,4 +25,7 @@ fn phoenix_v77_fmt34_r16g16_float_placement(){
     // DXGI 16 (R32G32_FLOAT) likewise, as RG32Float (run 52 witness).
     assert!(gpu.phoenix_v370_place_typed(17,9,1,false,65536,None,16,1).is_ok());
     assert!(gpu.phoenix_v370_place_typed(17,9,1,false,4,None,16,1).is_err());
+    // DXGI 41 (R32_FLOAT) likewise, as R32Float (run 53 witness).
+    assert!(gpu.phoenix_v370_place_typed(17,9,1,false,65536,None,41,1).is_ok());
+    assert!(gpu.phoenix_v370_place_typed(17,9,1,false,4,None,41,1).is_err());
 }

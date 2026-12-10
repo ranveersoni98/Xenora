@@ -1825,8 +1825,20 @@ fn lift(
                 use xenora_decoder::VectorCompareVop3Op;
                 let base_op = match op {
                     VectorCompareVop3Op::CmpLtF32 => xenora_decoder::VectorCompareOp::CmpLtF32,
+                    VectorCompareVop3Op::CmpEqF32 => xenora_decoder::VectorCompareOp::CmpEqF32,
+                    VectorCompareVop3Op::CmpLeF32 => xenora_decoder::VectorCompareOp::CmpLeF32,
                     VectorCompareVop3Op::CmpGtF32 => xenora_decoder::VectorCompareOp::CmpGtF32,
                     VectorCompareVop3Op::CmpLgF32 => xenora_decoder::VectorCompareOp::CmpLgF32,
+                    VectorCompareVop3Op::CmpGeF32 => xenora_decoder::VectorCompareOp::CmpGeF32,
+                    VectorCompareVop3Op::CmpOF32 => xenora_decoder::VectorCompareOp::CmpOF32,
+                    VectorCompareVop3Op::CmpUF32 => xenora_decoder::VectorCompareOp::CmpUF32,
+                    VectorCompareVop3Op::CmpNgeF32 => xenora_decoder::VectorCompareOp::CmpNgeF32,
+                    VectorCompareVop3Op::CmpNlgF32 => xenora_decoder::VectorCompareOp::CmpNlgF32,
+                    VectorCompareVop3Op::CmpNgtF32 => xenora_decoder::VectorCompareOp::CmpNgtF32,
+                    VectorCompareVop3Op::CmpNleF32 => xenora_decoder::VectorCompareOp::CmpNleF32,
+                    VectorCompareVop3Op::CmpNeqF32 => xenora_decoder::VectorCompareOp::CmpNeqF32,
+                    VectorCompareVop3Op::CmpNltF32 => xenora_decoder::VectorCompareOp::CmpNltF32,
+                    VectorCompareVop3Op::CmpFF32 => xenora_decoder::VectorCompareOp::CmpFF32,
                     _ => return Err(error("V70 mixed VOP3 compare op is outside the f32 predicate subset")),
                 };
                 let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {

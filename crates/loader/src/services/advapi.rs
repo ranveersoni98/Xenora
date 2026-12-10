@@ -245,6 +245,14 @@ pub(super) fn get_security_info_typed(
     if handle == 0 {
         return fail(ERROR_INVALID_PARAMETER);
     }
+    // NOTE: a non-zero handle that names no live object is deliberately
+    // not rejected here: Xenora's synthetic handle spaces (console
+    // pseudo-handles, fixed machine-token and module handles that never
+    // enter the object table) have no single registry to validate
+    // against, and the `advapi_security_info` witness pins this contract
+    // with a synthetic handle value. Rejecting unknown values would
+    // break those documented shapes; revisit only with a unified
+    // handle-validity model.
     let modelled = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
     if requested & !(modelled | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION) != 0 {
         return fail(ERROR_INVALID_PARAMETER);
@@ -333,12 +341,19 @@ pub(super) fn safer_compute_token_from_level_typed(
     if !live.live.contains_key(&level) {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     }
-    if token != 0 && token != MACHINE_TOKEN {
+    if token != 0 && !super::win32_compat_batch208::known_token(state, token) {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     }
-    memory
-        .write_u64(output, MACHINE_TOKEN)
-        .map_err(ExitReason::MemoryFault)?;
+    // A SAFER-computed token is its own closable handle, like every
+    // other token this runtime mints.
+    let handle = match super::win32_compat_batch208::open_machine_token(state, 0) {
+        Ok(handle) => handle,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    if let Err(error) = memory.write_u64(output, handle) {
+        super::win32_compat_batch208::close_token_handle(state, handle);
+        return Err(ExitReason::MemoryFault(error));
+    }
     Ok(1)
 }
 
@@ -471,7 +486,10 @@ fn the_fixed_identity_token_answers_its_information_classes() {
         call(&mut memory, "OpenProcessToken", &[u64::MAX, 0, 0x1100]),
         1
     );
-    assert_eq!(memory.read_u64(0x1100).unwrap(), 0x70C0DE);
+    // A fresh closable handle, not the shared machine-token constant.
+    let opened = memory.read_u64(0x1100).unwrap();
+    assert_ne!(opened, 0);
+    assert_ne!(opened, 0x70C0DE);
     assert_eq!(
         call(&mut memory, "OpenProcessToken", &[0xDEAD, 0, 0x1100]),
         0
@@ -596,7 +614,9 @@ fn the_safer_levels_validate_and_compute_the_one_token() {
         ),
         1
     );
-    assert_eq!(memory.read_u64(0x1100).unwrap(), MACHINE_TOKEN);
+    let safer_token = memory.read_u64(0x1100).unwrap();
+    assert_ne!(safer_token, 0);
+    assert_ne!(safer_token, MACHINE_TOKEN);
     assert_eq!(
         call(
             &mut memory,
@@ -996,14 +1016,23 @@ pub(super) fn open_process_token_typed(
     memory: &mut crate::memory::GuestMemory,
     teb: u64,
     process: u64,
+    access: u64,
     output: u64,
 ) -> Result<u64, ExitReason> {
     if process != u64::MAX {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     }
-    memory
-        .write_u64(output, MACHINE_TOKEN)
-        .map_err(ExitReason::MemoryFault)?;
+    // A fresh, independently closable handle per open (the batch208
+    // registry), never the shared machine-token constant: guests open,
+    // use and close tokens in the standard pattern.
+    let handle = match super::win32_compat_batch208::open_machine_token(state, access as u32) {
+        Ok(handle) => handle,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    if let Err(error) = memory.write_u64(output, handle) {
+        super::win32_compat_batch208::close_token_handle(state, handle);
+        return Err(ExitReason::MemoryFault(error));
+    }
     Ok(1)
 }
 
@@ -1012,14 +1041,21 @@ pub(super) fn duplicate_token_typed(
     memory: &mut crate::memory::GuestMemory,
     teb: u64,
     token: u64,
+    level: u64,
     output: u64,
 ) -> Result<u64, ExitReason> {
-    if token != MACHINE_TOKEN {
-        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    // The second argument is the impersonation level
+    // (SECURITY_IMPERSONATION_LEVEL), as in securitybaseapi.h — not an
+    // access mask. The duplicate is a distinct closable handle.
+    let handle =
+        match super::win32_compat_batch208::duplicate_token_handle(state, token, level as u32) {
+            Ok(handle) => handle,
+            Err(error) => return state.fail(teb, error, 0),
+        };
+    if let Err(error) = memory.write_u64(output, handle) {
+        super::win32_compat_batch208::close_token_handle(state, handle);
+        return Err(ExitReason::MemoryFault(error));
     }
-    memory
-        .write_u64(output, MACHINE_TOKEN)
-        .map_err(ExitReason::MemoryFault)?;
     Ok(1)
 }
 

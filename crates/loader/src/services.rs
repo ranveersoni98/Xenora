@@ -12275,21 +12275,21 @@ pub(crate) mod handlers {
     pub fn duplicate_token(
         context: &mut ServiceContext<'_>,
         token: u64,
-        _access: u64,
+        level: u64,
         output: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::advapi::duplicate_token_typed(context.state, context.memory, teb, token, output)
+        super::advapi::duplicate_token_typed(context.state, context.memory, teb, token, level, output)
     }
 
     pub fn open_process_token(
         context: &mut ServiceContext<'_>,
         process: u64,
-        _access: u64,
+        access: u64,
         output: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::advapi::open_process_token_typed(context.state, context.memory, teb, process, output)
+        super::advapi::open_process_token_typed(context.state, context.memory, teb, process, access, output)
     }
 
     pub fn check_token_membership(

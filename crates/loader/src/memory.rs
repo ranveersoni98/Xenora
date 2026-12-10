@@ -2080,8 +2080,29 @@ impl GuestMemory {
             return Err(MemoryError::AllocationFailed);
         }
         let commit = heap_commit(size);
+        // A zero-size allocation commits nothing, so the free-span search
+        // can hand back the base of a live same-heap block — and recording
+        // the exact size there would overwrite that block's size. When
+        // the candidate base already carries a nonzero same-heap record,
+        // step above it. Sharing a base with a non-heap mapping or with
+        // another empty marker remains allowed, as before.
+        let requested = if size == 0 {
+            let step = ALLOCATION_GRANULARITY.max(alignment);
+            let mut candidate = self.find_dynamic_base_aligned(0, alignment)?;
+            while self
+                .heap_exact_bytes
+                .get(&(heap, candidate))
+                .is_some_and(|&exact| exact > 0)
+            {
+                let lower = candidate.checked_add(step).ok_or(MemoryError::Overflow)?;
+                candidate = self.find_free_span(0, lower, u64::MAX, step)?;
+            }
+            candidate
+        } else {
+            0
+        };
         let base = self.map_dynamic_allocation_aligned(
-            0,
+            requested,
             commit,
             MemoryPermissions::READ_WRITE,
             AllocationKind::Heap(heap),
@@ -3929,8 +3950,12 @@ mod tests {
         );
         // A zero-length request stays a zero-length marker: no byte of it is
         // committed, and it can share its base with other empty markers.
+        // It must never alias a live *nonzero* same-heap block, whose exact
+        // size record it would otherwise overwrite.
         let empty = memory.map_heap_allocation(PROCESS_HEAP, 0).unwrap();
         assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, empty), Some(0));
+        assert_ne!(empty, base);
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, base), Some(8));
         // Growth inside the committed page is a pure in-place size change:
         // the base cannot move, even when a move is allowed.
         let grown = memory

@@ -359,7 +359,12 @@ fn remove_directory(objects: &mut super::ObjectState, path: &str) -> Result<(), 
     Ok(())
 }
 
-fn move_file(objects: &mut super::ObjectState, source: &str, target: &str) -> Result<(), u32> {
+fn move_file(
+    objects: &mut super::ObjectState,
+    source: &str,
+    target: &str,
+    replace_existing: bool,
+) -> Result<(), u32> {
     if [source, target].into_iter().any(|name| objects.cxiii_streams.contains_key(
         objects.hardlinks.get(name).map_or(name, String::as_str))) {
         return Err(ERROR_ACCESS_DENIED);
@@ -376,18 +381,36 @@ fn move_file(objects: &mut super::ObjectState, source: &str, target: &str) -> Re
     if !objects.files.contains_key(source) && !objects.hardlinks.contains_key(source) {
         return Err(FILE_NOT_FOUND);
     }
-    if objects.files.contains_key(target)
-        || objects.directories.contains(target)
-        || objects.hardlinks.contains_key(target)
-    {
-        return Err(ALREADY_EXISTS);
-    }
+    // A failed move must not modify the destination: every validation,
+    // including the open-source sharing check, runs before a replaceable
+    // target is removed. `MOVEFILE_REPLACE_EXISTING` only permits the
+    // removal; it does not make the removal happen first.
     if objects
         .handles
         .values()
         .any(|object| matches!(object, GuestObject::File(file) if file.path == source))
     {
         return Err(SHARING_VIOLATION);
+    }
+    let target_is_directory = objects.directories.contains(target);
+    let target_exists = objects.files.contains_key(target)
+        || target_is_directory
+        || objects.hardlinks.contains_key(target);
+    if target_exists {
+        if !replace_existing || source == target {
+            return Err(ALREADY_EXISTS);
+        }
+        if target_is_directory {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        if objects
+            .handles
+            .values()
+            .any(|object| matches!(object, GuestObject::File(file) if file.path == target))
+        {
+            return Err(SHARING_VIOLATION);
+        }
+        objects.drive_remove(target);
     }
     objects.drive_rename(source, target);
     Ok(())
@@ -775,6 +798,11 @@ fn update_range_lock(
     exclusive: bool,
     unlock: bool,
 ) -> Result<(), u32> {
+    // A length of zero locks (or unlocks) every byte from the offset to
+    // the end of the file, for both LockFile and LockFileEx. Normalizing
+    // once here keeps lock/unlock matching and conflict checks in the
+    // same to-end-of-file space.
+    let length = if length == 0 { u64::MAX } else { length };
     if unlock {
         // When a handle owns both kinds on the exact range, release the
         // exclusive one first, even if the vector has been reordered.
@@ -1557,6 +1585,13 @@ pub(super) fn read_write_file_typed(
         // again, never to read or write through.
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
+    if file.reparse {
+        // A reparse-point handle names the link itself and carries no
+        // content of its own (see the `reparse` field): transferring
+        // through it is refused rather than dereferencing a drive entry
+        // that was never created for this handle.
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
     // PHOENIX_CXI_SYNC_OFFSET: a synchronous handle can use a non-null
     // OVERLAPPED to specify a byte offset. It still completes before return.
     // Restrict to regular reads without event/IOCP completion; do not pretend
@@ -1584,7 +1619,9 @@ pub(super) fn read_write_file_typed(
             || count as u64 % CVIII_SECTOR != 0 || buffer % CVIII_SECTOR != 0) {
             return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
         }
-        let data = files.get(&file.path).expect("open file exists");
+        let Some(data) = files.get(&file.path) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0);
+        };
         let data = data.lock().expect("synthetic file");
         let transferred = usize::try_from(data.len().saturating_sub(position))
             .unwrap_or(usize::MAX).min(count);
@@ -1675,7 +1712,12 @@ pub(super) fn read_write_file_typed(
         return Ok(1);
     }
     let used = if writing { files_used_bytes(files) } else { 0 };
-    let data = files.get(&file.path).expect("open file exists");
+    // NUL, directory and reparse handles returned above; a regular file
+    // whose drive entry vanished under its handle is an error, never a
+    // host panic.
+    let Some(data) = files.get(&file.path) else {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    };
     let mut file_data = data.lock().expect("synthetic file");
     let position = overlapped_transfer.as_ref().map_or_else(
         || file.position.load(Ordering::Relaxed),
@@ -2296,7 +2338,9 @@ pub(super) fn local_filetime_to_filetime_typed(
     let Some(value) = read_filetime(memory, input) else {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     };
-    if output != 0 && memory.write_u64(output, value).is_err() {
+    // A null output is an unwritable output (ERROR_NOACCESS), not a
+    // successful conversion whose result is silently discarded.
+    if output == 0 || memory.write_u64(output, value).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
     Ok(1)
@@ -3180,13 +3224,17 @@ pub(super) fn get_file_size_ex_typed(
     let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
-    let bytes = objects
-        .files
-        .get(&file.path)
-        .expect("open file exists")
-        .lock()
-        .expect("synthetic file")
-        .len();
+    // Directory, reparse and NUL handles have no drive entry and report
+    // length zero, matching `get_file_size_typed` above; a regular file
+    // whose entry vanished is FILE_NOT_FOUND, never a host panic.
+    let bytes = if file.directory || file.reparse || is_nul_path(&file.path) {
+        0
+    } else {
+        match objects.files.get(&file.path) {
+            Some(data) => data.lock().expect("synthetic file").len(),
+            None => return state.fail(teb, FILE_NOT_FOUND, 0),
+        }
+    };
     if output == 0 || memory.write_u64(output, bytes).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
@@ -3514,10 +3562,7 @@ pub(super) fn move_file_ex_typed(
         return state.fail(teb, INVALID_NAME, 0);
     };
     let mut objects = state.objects.lock().expect("guest object state");
-    if flags & REPLACE_EXISTING != 0 {
-        objects.drive_remove(&target);
-    }
-    match move_file(&mut objects, &source, &target) {
+    match move_file(&mut objects, &source, &target, flags & REPLACE_EXISTING != 0) {
         Ok(()) => Ok(1),
         Err(error) => state.fail(teb, error, 0),
     }
@@ -3543,7 +3588,7 @@ pub(super) fn move_file_typed(
         return state.fail(teb, INVALID_NAME, 0);
     };
     let mut objects = state.objects.lock().expect("guest object state");
-    match move_file(&mut objects, &source, &target) {
+    match move_file(&mut objects, &source, &target, false) {
         Ok(()) => Ok(1),
         Err(error) => state.fail(teb, error, 0),
     }
@@ -3799,10 +3844,13 @@ pub(super) fn peek_named_pipe_typed(
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     let pipe = pipe_state.lock().expect("pipe state");
-    if pipe.buffer.is_empty() {
+    if pipe.buffer.is_empty() && !pipe.write_open {
         drop(pipe);
         return state.fail(teb, 109, 0); // ERROR_BROKEN_PIPE
     }
+    // Peek never blocks: a live but empty pipe succeeds with zero bytes
+    // available, which is exactly what polling guests ask about. Only a
+    // closed write end is ERROR_BROKEN_PIPE above.
     let available = pipe.buffer.len() as u32;
     let copied = if buffer != 0 && buffer_size != 0 {
         let take = (buffer_size as u32).min(available) as usize;
@@ -3825,8 +3873,10 @@ pub(super) fn peek_named_pipe_typed(
             .map_err(ExitReason::MemoryFault)?;
     }
     if left_out != 0 {
+        // Bytes remaining unread after this peek: total available minus
+        // what was copied into the caller's buffer.
         memory
-            .write_u32(left_out, 0)
+            .write_u32(left_out, available - copied)
             .map_err(ExitReason::MemoryFault)?;
     }
     Ok(1)
@@ -3856,11 +3906,21 @@ pub(super) fn set_end_of_file_typed(
     if file.access & WRITE == 0 {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
+    // There is no end of file to set without content. Both codes are
+    // Xenora's documented choice for these content-free handles.
+    if file.directory || file.reparse {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if is_nul_path(&file.path) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
     let position = file.position.load(Ordering::Relaxed);
     if position > MAX_LOGICAL_FILE_SIZE {
         return state.fail(teb, DISK_FULL, 0);
     }
-    let data = files.get(&file.path).expect("open file exists");
+    let Some(data) = files.get(&file.path) else {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    };
     data.lock().expect("synthetic file").set_len(position);
     let canonical = hardlinks
         .get(&file.path)
@@ -3890,14 +3950,19 @@ pub(super) fn set_file_pointer_ex_typed(
     let origin = match method as u32 {
         0 => None,
         1 => Some(file.position.load(Ordering::Relaxed)),
-        2 => Some(
-            files
-                .get(&file.path)
-                .expect("open file exists")
-                .lock()
-                .expect("synthetic file")
-                .len(),
-        ),
+        2 => {
+            if file.directory || file.reparse || is_nul_path(&file.path) {
+                // Content-free handles have length zero, as in
+                // `get_file_size_typed`; seeking from their end is a
+                // seek from zero, not a dereference of a missing entry.
+                Some(0)
+            } else {
+                match files.get(&file.path) {
+                    Some(data) => Some(data.lock().expect("synthetic file").len()),
+                    None => return state.fail(teb, FILE_NOT_FOUND, 0),
+                }
+            }
+        }
         _ => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
     };
     let position = match origin {

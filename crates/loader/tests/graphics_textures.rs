@@ -1659,6 +1659,19 @@ fn native_metal_textured_draw_matches_references() {
                 operation: "integer texture format",
                 detail: "R32_UINT sampling is unsupported by the safe fixture backend".into(),
             }),
+            // Formats admitted by the resource layer (V70.5) but not by this
+            // safe fixture backend: refuse explicitly, never sample as RGBA8.
+            TextureFormat::R8Uint
+            | TextureFormat::Rgba16Float
+            | TextureFormat::R11G11B10Float
+            | TextureFormat::R32FloatX8X24Typeless => Err(xenora_metal::MetalError {
+                operation: "textured draw fixture backend",
+                detail: format!(
+                    "texture format {:?} is unsupported by the safe fixture backend",
+                    draw.texture.format
+                )
+                .into(),
+            }),
             TextureFormat::Bc1Unorm => {
                 let row_pitch = width.div_ceil(4) * 8;
                 let desc = Bc1UploadDesc {

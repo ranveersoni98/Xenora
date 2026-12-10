@@ -121,6 +121,7 @@ retired prototype's fixture and coverage record is in
 - [Gate A: a compiled C program](testing/gate-a.md) — The two milestones, what the A1 and A2 tests check and what they do not show.
 - [Application fixture runner](../scripts/compat/README.md) — Run selected original fixture tests and compare their recorded outcomes.
 - [Mutation testing](testing/mutation.md) and [benchmark protocol](testing/benchmarks.md) — Test sensitivity, benchmark inputs, and timing requirements.
+- [Phoenix V76-D Overdrive handoff](phoenix-v76-d-handoff.md) — Wave101/main ancestry, PR ownership ledger (Codex graphics, catminou4 APC/async I/O), Muse-integration loss map, compression-crate preservation, and the cabinet guest-wiring migration steps.
 - [IRONHEART V1 baseline](ironheart-v1-baseline.md) — Post-SKYFALL integration base determined by Git ancestry, the supporting-systems ownership ledger, the SKYFALL requirement matrix, and this campaign's verification evidence.
 - [SKYFALL V73 handoff](skyfall-v73-handoff.md) — Supporting-crate ownership ledger, Phoenix integration requests, and targeted verification evidence for save, import generation, FFI, decoder validation, and media clocks.
 - [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) — What the supporting-crate campaign examined, which external references were not inspected, and the provenance of each fix.
@@ -139,7 +140,7 @@ retired prototype's fixture and coverage record is in
 ## Security, licensing, and contributions
 
 - [Threat model](threat-model.md) and [security reporting](../SECURITY.md) — Execution limits and disclosure instructions.
-- [Legal scope](legal.md), [dependency licensing](licenses.md), and [third-party notices](../THIRD_PARTY_NOTICES.md) — Input policy, attribution, and redistribution findings.
+- [Legal scope](legal.md), [dependency licensing](licenses.md), [LZMS upstream record](../crates/compress/src/lzms/UPSTREAM.md), and [third-party notices](../THIRD_PARTY_NOTICES.md) — Input policy, attribution, and redistribution findings.
 - [Contribution guidelines](../CONTRIBUTING.md) — Original authorship, Developer Certificate of Origin sign-off, and evidence requirements.
 - [Agent task queue](coordination/agent-tasks.md) — Areas, claiming, leases, upstream sync, verification and the security model for parallel contributors and coding agents.
 - [Operation Ascension campaign tracker](coordination/ascension-tracker.json) — Machine-readable work packages with ownership state, assignment side, state, evidence class, dependencies, tests and limitations. It separates the maintainer’s CPU, DBT, startup-research, XTRE, Metal and vertical lanes from runtime work transferred to Catminou. Use `python3 scripts/audit/campaign_tracker.py --check` locally, `--sync` to reconcile PR and issue states from upstream, and `--dashboard` for state and completion counts.

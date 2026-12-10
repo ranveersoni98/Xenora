@@ -1309,6 +1309,9 @@ fn default_action(
                 .collect();
             eprintln!("[seh-rcx] rcx={rcx:#x} words={words:08x?}");
         }
+        for entry in crate::imports::dump_service_provenance() {
+            eprintln!("[seh-provenance] {entry}");
+        }
     }
     let mut stop = dispatch.origin.clone();
     if dispatch.raised {

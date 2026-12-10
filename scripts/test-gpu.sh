@@ -191,6 +191,21 @@ cargo test --locked -p xenora --test run_program --no-run
 timeout 30s cargo test --locked -p xenora --test run_program -- \
     startup_report_ends_in_verified_metal_frame --ignored --exact --nocapture --test-threads=1
 
+# D3D12 + DXGI present fixture through the CLI (--pixels) and native Metal.
+cargo test --locked -p xenora --test phoenix_d3d12_dxgi_present --no-run
+timeout 60s cargo test --locked -p xenora --test phoenix_d3d12_dxgi_present -- \
+    --ignored --nocapture --test-threads=1
+
+# Production-runner slot86 draw on native Metal (macOS aarch64 only; not ignored).
+cargo test --locked -p xenora --test phoenix_v39_production_draw --no-run
+timeout 60s cargo test --locked -p xenora --test phoenix_v39_production_draw -- \
+    --nocapture --test-threads=1
+
+# Persistent PE session on native Metal.
+cargo test --locked -p xenora --test pe_session --no-run
+timeout 60s cargo test --locked -p xenora --test pe_session -- \
+    --ignored --nocapture --test-threads=1
+
 # XTRE headless graphics startup on the existing native Metal adapter.
 cargo test --locked -p xenora-xtre --test graphics_startup --no-run
 timeout 30s cargo test --locked -p xenora-xtre --test graphics_startup -- \

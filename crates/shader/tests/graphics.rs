@@ -192,7 +192,7 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     early.extend_from_slice(&fixture[..16]);
     early.extend_from_slice(&fixture[24..]);
     let error = compile_graphics(Gfx1030, VARYING_VS, &early).unwrap_err();
-    assert_stage_error(&error, "pixel", 0, "pixel VGPRs 0 and 1 are reserved");
+    assert_stage_error(&error, "pixel", 0, "pixel input VGPRs 0-3 are reserved");
 
     // PHOENIX_V70_BARYCENTRIC: reading v0 as a source is now legal: the
     // lifter seeds VGPR0 with the hardware barycentric I input.
@@ -201,6 +201,18 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     let barycentric_src = compile_graphics(Gfx1030, VARYING_VS, &reserved_src).unwrap();
     assert!(barycentric_src.ir.contains("barycentric.f32 0"));
     assert!(barycentric_src.msl.contains("[[barycentric_coord]]"));
+
+    // V77-D: VGPR2/3 are the PERSP_CENTER I/J inputs (AMD RDNA ISA,
+    // SPI_PS_INPUT_ADDR). Reading them before any write seeds center
+    // barycentrics instead of failing as uninitialized.
+    for register in [2u8, 3] {
+        let mut center_src = fixture.to_vec();
+        center_src[20] = register;
+        assert!(
+            compile_graphics(Gfx1030, VARYING_VS, &center_src).is_ok(),
+            "center input v{register} must be seeded"
+        );
+    }
 }
 
 #[test]

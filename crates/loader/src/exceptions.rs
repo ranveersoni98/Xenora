@@ -1278,8 +1278,15 @@ fn default_action(
         .map_err(fault)?;
     if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
         eprintln!(
-            "[seh-default] code={code:#010x} origin={:#x} frames={}",
-            dispatch.origin.rip, dispatch.frames
+            "[seh-default] code={code:#010x} origin={:#x} frames={} rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} rsp={:#x}",
+            dispatch.origin.rip,
+            dispatch.frames,
+            dispatch.origin.get(Register::Rax),
+            dispatch.origin.get(Register::Rcx),
+            dispatch.origin.get(Register::Rdx),
+            dispatch.origin.get(Register::R8),
+            dispatch.origin.get(Register::R9),
+            dispatch.origin.get(Register::Rsp),
         );
     }
     let mut stop = dispatch.origin.clone();

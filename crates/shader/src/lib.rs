@@ -9838,11 +9838,11 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
         };
         let mut written=[false;256];
         for n in &decoded[header_idx..idx] {
-            if matches!(n.instruction,Instruction::ScalarPointerLoad{..}|Instruction::NativeScalarPointerLoadReg{..}) {
+            // Immediate-offset table transfers repeat with carried state
+            // this pass cannot model; dynamic (soffset) loads are tracked
+            // by the V66 pass and stay in the stream untouched.
+            if matches!(n.instruction,Instruction::ScalarPointerLoad{..}) {
                 return Err("V50 scalar pointer load inside a loop body is unsupported");
-            }
-            if let Some(inner)=n.branch_target() {
-                if inner<n.offset { return Err("V50 nested loop backedge is unsupported"); }
             }
             match phoenix_v56_sgpr_effect(n.instruction) {
                 Some(Some((dst,m)))=>{ for r in usize::from(dst)..(usize::from(dst)+usize::from(m)).min(256){written[r]=true;} }
@@ -9891,6 +9891,12 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
             exec_region = Some(target);
             exec_written = [false; 256];
         } else if matches!(item.instruction, Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } if (prev_mixed_cmp || prev_vcc_masklogic) && target > item.offset) {
+            exec_region = Some(item.branch_target().expect("decoded VCC branch target"));
+            exec_written = [false; 256];
+        } else if matches!(item.instruction, Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } if target > item.offset) {
+            // V77-D: plain e32-compare VCC regions (no masklogic step)
+            // take the same structured region; the lifter requires a
+            // bound lane predicate and rejects otherwise.
             exec_region = Some(item.branch_target().expect("decoded VCC branch target"));
             exec_written = [false; 256];
         } else if matches!(item.instruction, Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } | Instruction::BranchSccZero { target } | Instruction::BranchSccNonzero { target } if target < item.offset) {
@@ -10122,8 +10128,13 @@ fn phoenix_v77_relocation_loop_backedge(){
     let code=words(&[0xf40c0004,0xfa000000,0xbf8cc07f,0xbf800000,0xbf86fffe,0xbf810000]);
     let (_,mapped)=phoenix_v50_descriptor_origins(&code,&origins).unwrap();
     assert_eq!(mapped,[Some(0),Some(4)]);
-    // A scalar pointer load inside the loop body is refused.
-    let bad=words(&[0xf40c0004,0xfa000000,0xbf8cc07f,0xf4080004,0xfa000000,0xbf86fffd,0xbf810000]);
+    // A dynamic (soffset) pointer load inside the loop body stays in the
+    // stream for the V66 pass: relocation admits it.
+    let dynload=words(&[0xf40c0004,0xfa000000,0xbf8cc07f,0xf4080314,0x00000000,0xbf86fffd,0xbf810000]);
+    let (_,mapped)=phoenix_v50_descriptor_origins(&dynload,&origins).unwrap();
+    assert_eq!(mapped,[Some(0),Some(4)]);
+    // An immediate-offset table transfer inside the loop body is refused.
+    let bad=words(&[0xf40c0004,0xfa000000,0xbf8cc07f,0xf4000306,0xfa000000,0xbf86fffd,0xbf810000]);
     assert!(phoenix_v50_descriptor_origins(&bad,&origins).is_err());
 }
 

@@ -1292,13 +1292,21 @@ fn default_action(
         // to identify the guest assert context from return addresses and
         // the checked object's first fields.
         let rsp = dispatch.origin.get(Register::Rsp);
-        let mut stack_bytes = [0u8; 64];
+        let mut stack_bytes = [0u8; 512];
         if memory.read_bytes(rsp, &mut stack_bytes).is_ok() {
             let words: Vec<u64> = stack_bytes
                 .chunks_exact(8)
                 .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                 .collect();
             eprintln!("[seh-stack] rsp={rsp:#x} words={words:08x?}");
+            // V77-D: code-pointer-valued qwords in the stack window, as
+            // likely return addresses for correlating the faulting call chain.
+            for (i, w) in words.iter().enumerate() {
+                let w = *w;
+                if (0x140000000..0x180000000).contains(&w) {
+                    eprintln!("[seh-ret] rsp+{:#x} = {w:#x}", i * 8);
+                }
+            }
         }
         let rcx = dispatch.origin.get(Register::Rcx);
         let mut obj_bytes = [0u8; 64];
@@ -1347,24 +1355,24 @@ fn default_action(
             if cur16.len() >= 4 {
                 wide.push(String::from_utf8_lossy(&cur16).into_owned());
             }
-            for run in runs.iter().chain(wide.iter()).take(12) {
+            for run in runs.iter().chain(wide.iter()).take(32) {
                 eprintln!("[seh-strings] {label} @{addr:#x}: {run}");
             }
         };
-        dump_strings("rcx", rcx, 512);
-        let mut stack_bytes2 = [0u8; 64];
+        dump_strings("rcx", rcx, 1024);
+        let mut stack_bytes2 = [0u8; 256];
         if memory.read_bytes(rsp, &mut stack_bytes2).is_ok() {
             for c in stack_bytes2.chunks_exact(8) {
                 let ptr = u64::from_le_bytes(c.try_into().unwrap());
                 if ptr > 0x10000 {
-                    dump_strings("stack", ptr, 256);
+                    dump_strings("stack", ptr, 1024);
                 }
             }
         }
         for reg in [Register::Rdx, Register::R8, Register::R9] {
             let ptr = dispatch.origin.get(reg);
             if ptr > 0x10000 {
-                dump_strings("reg", ptr, 256);
+                dump_strings("reg", ptr, 2048);
             }
         }
         for entry in crate::imports::dump_service_provenance() {

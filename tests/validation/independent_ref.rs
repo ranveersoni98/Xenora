@@ -6098,7 +6098,14 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         // assembler's inline-zero selector (the decoder's VGPR2 and compare
         // arms admit both) in this reviewed subset.
         let unused_src2 = (second >> 18) & 0x1ff;
-        if first & 0xf800 != 0
+        // FP arithmetic ops tolerate CLAMP (first-word bit 15), a no-op
+        // there per guide §6.5; compares/integer ops stay strict.
+        let modifier_mask = if matches!(opcode, 259..=261 | 264 | 271..=272) {
+            0x7800
+        } else {
+            0xf800
+        };
+        if first & modifier_mask != 0
             || second & 0x1800_0000 != 0
             || !matches!(unused_src2, 0 | 128)
             || src0 < 256

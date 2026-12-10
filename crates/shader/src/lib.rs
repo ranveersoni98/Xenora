@@ -9930,20 +9930,54 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
                 return Err("V50 unconditional branch crosses a structured region");
             }
         } else if item.branch_target().is_some() {
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                static FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    eprintln!("[PHOENIX-V50-BRANCH-TRACE] at={:#x} instr={} target={:?} prev_cmpx={} prev_mixed={} prev_vcclogic={} exec_region={:?}", item.offset, item.instruction, item.branch_target(), prev_cmpx, prev_mixed_cmp, prev_vcc_masklogic, exec_region);
+                }
+            }
             return Err("V50 relocation requires straight-line control flow");
         }
-        if prev_cmpx && !matches!(item.instruction, Instruction::BranchExecZero { .. }) {
-            return Err("V50 relocation requires straight-line control flow");
+        // V77-D: waits/nops/prefetches between a compare and its branch
+        // do not disturb EXEC/VCC provenance; keep the prev flags sticky
+        // across them instead of rejecting the straight-line shape.
+        let benign = matches!(item.instruction,
+            Instruction::WaitLoad | Instruction::WaitStore | Instruction::WaitScalarLoad
+            | Instruction::NativeWaitCounts { .. } | Instruction::VectorNop
+            | Instruction::InstructionPrefetch { .. })
+            || matches!(item.instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000);
+        if !benign {
+            if prev_cmpx && !matches!(item.instruction, Instruction::BranchExecZero { .. }) {
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                    static FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        eprintln!("[PHOENIX-V50-CMPX-TRACE] at={:#x} instr={} prev_cmpx=1", item.offset, item.instruction);
+                    }
+                }
+                return Err("V50 relocation requires straight-line control flow");
+            }
+            if prev_mixed_cmp && !is_vcc_masklogic && !matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }) {
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                    static FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        eprintln!("[PHOENIX-V50-MIXED-TRACE] at={:#x} instr={} prev_mixed=1", item.offset, item.instruction);
+                    }
+                }
+                return Err("V50 relocation requires straight-line control flow");
+            }
+            if prev_vcc_masklogic && !matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }) {
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                    static FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        eprintln!("[PHOENIX-V50-VCCLOGIC-TRACE] at={:#x} instr={} prev_vcc_masklogic=1", item.offset, item.instruction);
+                    }
+                }
+                return Err("V50 relocation requires straight-line control flow");
+            }
+            prev_cmpx = matches!(item.instruction, Instruction::NativeCmpxEqU32 { .. } | Instruction::NativeCmpxEqU32Mixed { .. } | Instruction::NativeCmpxF32 { .. });
+            prev_vcc_masklogic = is_vcc_masklogic && prev_mixed_cmp;
+            prev_mixed_cmp = matches!(item.instruction, Instruction::NativeCmpVop3Mixed { .. });
         }
-        if prev_mixed_cmp && !is_vcc_masklogic && !matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }) {
-            return Err("V50 relocation requires straight-line control flow");
-        }
-        if prev_vcc_masklogic && !matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }) {
-            return Err("V50 relocation requires straight-line control flow");
-        }
-        prev_cmpx = matches!(item.instruction, Instruction::NativeCmpxEqU32 { .. } | Instruction::NativeCmpxEqU32Mixed { .. });
-        prev_vcc_masklogic = is_vcc_masklogic && prev_mixed_cmp;
-        prev_mixed_cmp = matches!(item.instruction, Instruction::NativeCmpVop3Mixed { .. });
         // PHOENIX_V55_OPERANDS: both halves must trace to the same entry pair.
         let root_of=|base:u8|->Option<u8>{
             let lo=usize::from(base);if lo>=105{return None;}

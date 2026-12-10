@@ -541,8 +541,8 @@ fn unsupported_packed_integer_encodings_are_refused() {
             );
         }
     }
-    // The two-source forms keep the unused SRC2 field at inline zero.
-    for src2 in [0, 1, 106, 127, 129, 255, 256] {
+    // The two-source forms keep the unused SRC2 field at inline zero or the zero selector.
+    for src2 in [1, 106, 127, 129, 255, 256] {
         reject(
             format!("two-source SRC2 selector {src2}"),
             [base[0], (base[1] & !(0x1ff << 18)) | src2 << 18],
@@ -563,7 +563,7 @@ fn unsupported_packed_integer_encodings_are_refused() {
             [base[0] & !(0x7f << 16) | opcode << 16, base[1]],
         );
     }
-    assert_eq!(count, 3 + 3 + 3 + 22 + 7 + 5 + 5);
+    assert_eq!(count, 3 + 3 + 3 + 22 + 6 + 5 + 5);
     eprintln!("vop3p_integer: {count} controlled rejections");
 }
 

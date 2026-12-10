@@ -555,8 +555,8 @@ fn unsupported_vop3_modifier_and_source_combinations_are_refused() {
             &[legacy[0], legacy[1] | 1 << bit],
         );
     }
-    // The unused legacy SRC2 must be inline zero and must not have modifiers.
-    for src2 in [0, 127, 129, 255] {
+    // The unused legacy SRC2 must be inline zero or the zero selector, without modifiers.
+    for src2 in [127, 129, 255] {
         reject(
             format!("legacy SRC2 {src2}"),
             &[legacy[0], (legacy[1] & !(0x1ff << 18)) | src2 << 18],
@@ -616,7 +616,7 @@ fn unsupported_vop3_modifier_and_source_combinations_are_refused() {
             ONE,
         ],
     );
-    assert_eq!(count, 5 + 2 + 4 + 2 + 20 + 1 + 5 + 2 + 30 + 1);
+    assert_eq!(count, 5 + 2 + 3 + 2 + 20 + 1 + 5 + 2 + 30 + 1);
     eprintln!("vop3_med3_mullegacy: {count} controlled rejections");
 }
 

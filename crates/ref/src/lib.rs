@@ -3843,8 +3843,9 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 if abs & 4 != 0 || neg & 4 != 0 {
                     return Err(error(offset, "unsupported VOP3 SRC2 modifier"));
                 }
-                // SRC2 is unused by this two-source form and must select inline zero.
-                if u16::from(hi >> 2) | (u16::from(flags & 7) << 6) != 128 {
+                // SRC2 is unused by this two-source form; as in the decoder,
+                // the zero selector (0) is admitted beside inline zero (128).
+                if !matches!(u16::from(hi >> 2) | (u16::from(flags & 7) << 6), 0 | 128) {
                     return Err(error(offset, "unsupported VOP3 SRC2 source"));
                 }
                 let selectors = [
@@ -3886,7 +3887,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 )
             }
             // VOP3 binary16 arithmetic (opcodes 306-309): default modifier
-            // fields only, narrowed float sources and SRC2 inline zero.
+            // fields only, narrowed float sources and SRC2 zero or inline zero.
             [
                 dst,
                 modifier_byte,
@@ -3898,7 +3899,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 flags,
                 tail @ ..,
             ] => {
-                if *modifier_byte != 0 || flags & 0xf8 != 0 || hi & 0xfc != 0 || flags & 7 != 2 {
+                if *modifier_byte != 0
+                    || flags & 0xf8 != 0
+                    || hi & 0xfc != 0
+                    || !matches!(flags & 7, 0 | 2)
+                {
                     return Err(error(offset, "unsupported VOP3 binary16 modifiers"));
                 }
                 let kind = match op_low {
@@ -4003,7 +4008,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 )
             }
             // VOP3 binary16 bitwise pack (opcode 785): default modifier fields,
-            // narrowed float sources and SRC2 inline zero.
+            // narrowed float sources and SRC2 zero or inline zero.
             [
                 dst,
                 modifier_byte,
@@ -4015,7 +4020,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 flags,
                 tail @ ..,
             ] => {
-                if *modifier_byte != 0 || flags & 0xf8 != 0 || hi & 0xfc != 0 || flags & 7 != 2 {
+                if *modifier_byte != 0
+                    || flags & 0xf8 != 0
+                    || hi & 0xfc != 0
+                    || !matches!(flags & 7, 0 | 2)
+                {
                     return Err(error(offset, "unsupported VOP3 binary16 modifiers"));
                 }
                 let mut sources = [None, None];
@@ -4064,7 +4073,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 flags,
                 tail @ ..,
             ] => {
-                if *modifier_byte != 0 || flags & 0xf8 != 0 || hi & 0xfc != 0 || flags & 7 != 2 {
+                if *modifier_byte != 0
+                    || flags & 0xf8 != 0
+                    || hi & 0xfc != 0
+                    || !matches!(flags & 7, 0 | 2)
+                {
                     return Err(error(offset, "unsupported VOP3 binary16 modifiers"));
                 }
                 let mut sources = [None, None];
@@ -4102,7 +4115,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             }
             // Guide §§12.7.1, 12.9.1, 12.12 and 13.3.4: VOP3A extends
             // VOP2 by 0x100 and preserves the VOPC opcode. This subset
-            // fixes unused SRC2 to inline 0 (or zero for V_ADD_NC_U32) and excludes FP ABS/NEG/OMOD,
+            // fixes unused SRC2 to zero or inline 0 and excludes FP ABS/NEG/OMOD,
             // halfword OP_SEL, and CLAMP (integer saturation or FP compare
             // exceptions, §6.5).
             [
@@ -4125,11 +4138,13 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 let src2 = (hi >> 2) | ((flags & 3) << 6);
                 let int3_valid =
                     *modifier_byte == 0 && flags >> 3 == 0 && hi & 2 != 0 && flags & 4 != 0;
-                // SRC2 is inline zero, OMOD/CLAMP/OP_SEL are clear, and the
-                // unused third input has neither ABS nor NEG. For integer
+                // SRC2 is the zero selector or inline zero (the decoder's
+                // vop3_vgpr2_sources and vop3_cmp_vgpr2_sources admit 0 | 128;
+                // with hi & 0xfc == 0 below, flags & 0x9f == 0x00 gives SRC2 0
+                // and == 0x02 gives SRC2 128), OMOD/CLAMP/OP_SEL are clear, and
+                // the unused third input has neither ABS nor NEG. For integer
                 // compares every input modifier is clear as well.
-                let unused_zero_for_add = opcode == 293 && flags & 0x9f == 0 && src2 == 0;
-                let modifiers_valid = (flags & 0x9f == 0x02 || unused_zero_for_add)
+                let modifiers_valid = matches!(flags & 0x9f, 0x00 | 0x02)
                     && hi & 0xfc == 0
                     && modifier_byte & 0xf8 == 0
                     && abs & 4 == 0
@@ -4247,6 +4262,9 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             8,
                         )
                     }
+                    // Unary VOP3: SRC1 (middle >> 1 == 0, hi & 3) and SRC2
+                    // (via modifiers_valid) may each be 0 or 128, as in the
+                    // decoder's vop3_unary_vgpr; only SRC0 is executed.
                     0xd5 if modifiers_valid
                         && abs == 0
                         && neg == 0
@@ -4256,7 +4274,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                                 | 208..=211 | 217..=223
                         )
                         && middle >> 1 == 0
-                        && hi & 3 == 1 =>
+                        && matches!(hi & 3, 0 | 1) =>
                     {
                         let kind = VectorUnary::from_opcode(*op - 128)
                             .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?;
@@ -4494,7 +4512,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 if src0 < 256 || src1 < 256 {
                     return Err(error(offset, "unsupported VOP3P source"));
                 }
-                if !dot && !matches!(op, 0 | 9 | 14) && src2 != 128 {
+                if !dot && !matches!(op, 0 | 9 | 14) && !matches!(src2, 0 | 128) {
                     return Err(error(offset, "unsupported VOP3P SRC2 source"));
                 }
                 if f16 {
@@ -8714,6 +8732,80 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[test]
+    fn vop3_unused_src2_zero_selector_matches_inline_zero() {
+        // VOP3A word pair: encoding in bits 31:26, opcode in bits 25:16,
+        // VDST in bits 7:0, and the three 9-bit selectors in the second word.
+        // The decoder admits the zero selector (0) beside inline zero (128)
+        // for the unused SRC2 of these two-source forms; execution reads only
+        // SRC0/SRC1, so both encodings must decode identically.
+        fn vop3a(opcode: u32, dst: u32, src0: u32, src1: u32, src2: u32) -> Vec<u8> {
+            let first = 0xd400_0000 | opcode << 16 | dst;
+            let second = src0 | src1 << 9 | src2 << 18;
+            [first, second]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect()
+        }
+        fn vop3p(op: u32, dst: u32, src0: u32, src1: u32, src2: u32) -> Vec<u8> {
+            let first = 0xcc00_0000 | op << 16 | dst;
+            let second = src0 | src1 << 9 | src2 << 18 | 3 << 27;
+            [first, second]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect()
+        }
+        // (opcode, dst, SRC0, SRC1): a generic VOP3A integer shift, a generic
+        // float, a VOP3A integer compare, the legacy multiply, and the three
+        // binary16 forms, each with VGPR sources.
+        for (opcode, dst, src0, src1) in [
+            (282, 2, 256, 257),
+            (259, 2, 256, 257),
+            (128, 106, 256, 257),
+            (263, 2, 256, 257),
+            (306, 2, 256, 257),
+            (785, 2, 256, 257),
+            (315, 2, 256, 257),
+        ] {
+            let inline_zero = decode(&vop3a(opcode, dst, src0, src1, 128));
+            assert!(
+                inline_zero.is_ok(),
+                "opcode {opcode} with SRC2 inline zero must decode"
+            );
+            assert_eq!(
+                decode(&vop3a(opcode, dst, src0, src1, 0)),
+                decode(&vop3a(opcode, dst, src0, src1, 128)),
+                "opcode {opcode} with SRC2 zero"
+            );
+            assert!(
+                decode(&vop3a(opcode, dst, src0, src1, 129)).is_err(),
+                "opcode {opcode} with SRC2 129 must be refused"
+            );
+        }
+        // VOP3 unary: SRC1 and SRC2 are both unused and each may be 0 or 128.
+        assert!(decode(&vop3a(389, 2, 256, 128, 128)).is_ok());
+        for (src1, src2) in [(0, 128), (128, 0), (0, 0)] {
+            assert_eq!(
+                decode(&vop3a(389, 2, 256, src1, src2)),
+                decode(&vop3a(389, 2, 256, 128, 128)),
+                "unary SRC1 {src1} SRC2 {src2}"
+            );
+        }
+        // VOP3P two-source form (opcode 2): unused SRC2 may be 0 or 128.
+        assert!(decode(&vop3p(2, 2, 256, 257, 128)).is_ok());
+        assert_eq!(
+            decode(&vop3p(2, 2, 256, 257, 0)),
+            decode(&vop3p(2, 2, 256, 257, 128))
+        );
+        assert!(decode(&vop3p(2, 2, 256, 257, 1)).is_err());
+        // Used SRC2 stays strict: conditional select (257) and the carry
+        // forms (296) require SRC2 == vcc_lo (106), not the unused zero forms.
+        assert!(decode(&vop3a(257, 2, 256, 257, 0)).is_err());
+        assert!(decode(&vop3a(257, 2, 256, 257, 128)).is_err());
+        assert!(decode(&vop3a(296, 2, 256, 257, 0)).is_err());
+        assert!(decode(&vop3a(296, 2, 256, 257, 128)).is_err());
     }
 
     const IMAGE_SAMPLE_LZ_FIXTURE: &[u8] =

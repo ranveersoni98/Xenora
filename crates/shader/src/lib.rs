@@ -9338,8 +9338,25 @@ pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynami
     let decoded=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,code).map_err(|_|"V27 decode")?;
     let mut extents=std::collections::BTreeMap::<u8,u32>::new();
     let mut dynamic=std::collections::BTreeSet::<u8>::new();
-    // SGPRs still holding their entry user-data value.
-    let mut entry=[true;256];
+    // V77-D: per-SGPR entry origin (which entry user-data word this SGPR
+    // still holds), propagated through moves and merged across forward
+    // regions and loop backedges instead of clearing on any branch.
+    let mut origin:[Option<u8>;256]=std::array::from_fn(|r|if r<=105{Some(r as u8)}else{None});
+    let mut regions:Vec<(usize,[bool;256])>=Vec::new();
+    let mut loop_written:std::collections::HashMap<usize,[bool;256]>=std::collections::HashMap::new();
+    for (idx,item) in decoded.iter().enumerate() {
+        let Some(target)=item.branch_target() else { continue };
+        if target>=item.offset { continue; }
+        let Some(header_idx)=decoded.iter().position(|n|n.offset==target) else { continue };
+        let mut written=[false;256];
+        for n in &decoded[header_idx..idx] {
+            if let Some(Some((dst,m)))=phoenix_v56_sgpr_effect(n.instruction) {
+                for r in usize::from(dst)..(usize::from(dst)+usize::from(m)).min(256){written[r]=true;}
+            }
+        }
+        loop_written.insert(target,written);
+    }
+    let mut loop_snapshots:std::collections::HashMap<usize,[Option<u8>;256]>=std::collections::HashMap::new();
     let mut ended=false;
     for item in decoded{
         if ended{return Err("V27 instruction after end program");}
@@ -9349,8 +9366,8 @@ pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynami
                 if !allow_dynamic{return Err("V55 dynamic SMEM requires live bounded root region");}
                 if base%2!=0||usize::from(base)+2>106||offset%4!=0||!matches!(dwords,1|2|4|8|16)||usize::from(dst)+usize::from(dwords)>106||soffset>105{return Err("V66 invalid dynamic SMEM shape");}
                 if item.branch_target().is_some(){return Err("V66 dynamic SMEM in control flow");}
-                if !(entry[usize::from(base)]&&entry[usize::from(base)+1]){return Err("V66 dynamic SMEM base is a derived pointer, not an entry root");}
-                extents.insert(base,65536);dynamic.insert(base);
+                let root=origin[usize::from(base)].filter(|r|origin[usize::from(base)+1]==Some(r+1)&&r%2==0).ok_or("V66 dynamic SMEM base is a derived pointer, not an entry root")?;
+                extents.insert(root,65536);dynamic.insert(root);
             }
             Instruction::ScalarPointerLoad{base,offset,dwords,dst}=>{
                 if base%2!=0||usize::from(base)+2>106||offset%4!=0||!matches!(dwords,1|2|4|8|16)||usize::from(dst)+usize::from(dwords)>106{return Err("V27 invalid direct load");}
@@ -9364,15 +9381,53 @@ pub fn phoenix_v66_stage_pointers(code:&[u8],allow_descriptors:bool,allow_dynami
             Instruction::ScalarBufferLoad{..}=>{},
             _=>{}
         }
-        if item.branch_target().is_some(){entry=[false;256];continue;}
+        // V77-D: forward branches open regions (merge written provenance
+        // away at the target); proven loop backedges merge against the
+        // header snapshot; any other backward branch clears tracking.
+        while regions.last().is_some_and(|(target,_)|*target==item.offset){
+            let (_,written)=regions.pop().unwrap();
+            for r in 0..256{ if written[r]{origin[r]=None;} }
+            if let Some((_,parent))=regions.last_mut(){ for r in 0..256{ if written[r]{parent[r]=true;} } }
+        }
+        if loop_written.contains_key(&item.offset){ loop_snapshots.entry(item.offset).or_insert(origin); }
+        if let Some(target)=item.branch_target(){
+            if target>item.offset{
+                regions.push((target,[false;256]));
+            } else if let Some(written)=loop_written.get(&target){
+                if let Some(header)=loop_snapshots.get(&target){
+                    for r in 0..256{ if written[r]&&origin[r]!=header[r]{origin[r]=None;} }
+                } else {
+                    for r in 0..256{ if written[r]{origin[r]=None;} }
+                }
+            } else {
+                origin=[None;256];regions.clear();continue;
+            }
+        }
         if let Instruction::ScalarNop{cycles}=item.instruction && cycles&0xf000==0x8000{
             let d=usize::from((cycles&127) as u8);let n=usize::from(((cycles>>7)&31) as u8);
-            for r in d..(d+n).min(256){entry[r]=false;}
+            for r in d..(d+n).min(256){origin[r]=None;}
         }
+        let prior_origin=origin;
         match phoenix_v56_sgpr_effect(item.instruction){
-            Some(Some((dst,n)))=>for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){entry[r]=false;},
+            Some(Some((dst,n)))=>{
+                for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){origin[r]=None;}
+                match item.instruction{
+                    Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst,src:ScalarSource::Register(src)} if dst<=105&&src<=105=>{
+                        origin[usize::from(dst)]=prior_origin[usize::from(src)];
+                    }
+                    Instruction::NativeMaskPair{dst,src,wqm:false} if dst<=104&&src<=104=>{
+                        let (d,a)=(usize::from(dst),usize::from(src));origin[d]=prior_origin[a];origin[d+1]=prior_origin[a+1];
+                    }
+                    _=>{},
+                }
+            },
             Some(None)=>{},
-            None=>entry=[false;256],
+            None=>origin=[None;256],
+        }
+        if let Some((_,written))=regions.last_mut(){
+            if let Some(Some((dst,n)))=phoenix_v56_sgpr_effect(item.instruction){
+                for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(256){written[r]=true;}
+            }
         }
     }
     if !ended{return Err("V27 missing end program");}

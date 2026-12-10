@@ -3214,7 +3214,7 @@ fn rtv_slot(o: &Objects, token: u64) -> Option<(u64, usize)> {
 /// view description. The list mirrors the resource formats `new_resource`
 /// admits plus the two sampled formats the renderer already handles.
 fn known_view_format(format: u32) -> bool {
-    matches!(format, 0 | 28 | 29 | 40 | 42 | 45 | 71 | 87 | 91)
+    matches!(format, 0 | 40 | 45 | 91) || TextureFormat::from_dxgi(format).is_some()
 }
 
 // Phoenix CXLIII: experimentally observed GPU-address-backed
@@ -4696,8 +4696,10 @@ fn rtv_method(
                         // Texture2D, mip zero, no plane selection. The packed
                         // experimental encoding names Texture2D as value 3.
                         dim if dim == 4 || (dim == 3 && packed) => {
-                            if format != 28 {
-                                return Err("null Texture2D UAV requires R8G8B8A8_UNORM");
+                            // PHOENIX_V77_NULL_UAV_FMT: any typed format the
+                            // texture table names (run 55 batch formats).
+                            if TextureFormat::from_dxgi(format).is_none() {
+                                return Err("null Texture2D UAV requires a typed format");
                             }
                             if fields[2] != 0 {
                                 return Err("null Texture2D UAV requires mip zero");

@@ -248,6 +248,26 @@ fn gather(inputs: &Inputs) -> Report {
         macos_release.as_deref().unwrap_or("unavailable"),
     ));
 
+    let macos_build = macos_build();
+    facts.push((
+        "macos_build",
+        Fact::Text(match &macos_build {
+            Some(build) => build.clone(),
+            None if cfg!(target_os = "macos") => "unavailable".to_owned(),
+            None => "unavailable for this build target".to_owned(),
+        }),
+    ));
+    checks.push(Check::new(
+        "host",
+        "macOS build",
+        if macos_build.is_some() {
+            Status::Pass
+        } else {
+            Status::Unknown
+        },
+        macos_build.as_deref().unwrap_or("unavailable"),
+    ));
+
     #[cfg(target_os = "macos")]
     {
         if let Some(brand) = sysctl_string("machdep.cpu.brand_string") {
@@ -295,6 +315,43 @@ fn gather(inputs: &Inputs) -> Report {
         if let Some(eff) = sysctl_u64("hw.perflevel1.physicalcpu") {
             facts.push(("efficiency_cores", Fact::Number(eff)));
         }
+        // Swap use is informational: macOS swaps under memory pressure on
+        // healthy systems, so presence of swap is reported as a fact and a
+        // detected-value pass, never as a failure or a performance claim.
+        match swap_used_mib() {
+            Some(mib) => {
+                facts.push(("swap_used_mib", Fact::Number(mib)));
+                checks.push(Check::new(
+                    "host",
+                    "Swap in use",
+                    Status::Pass,
+                    format!("{mib} MiB (informational)"),
+                ));
+            }
+            None => checks.push(Check::new(
+                "host",
+                "Swap in use",
+                Status::Unknown,
+                "unavailable",
+            )),
+        }
+        match sysctl_u64("kern.memorystatus_vm_pressure_level") {
+            Some(level) => {
+                facts.push(("memory_pressure_level", Fact::Number(level)));
+                checks.push(Check::new(
+                    "host",
+                    "Memory pressure level",
+                    Status::Pass,
+                    format!("{level} (raw kern.memorystatus_vm_pressure_level, informational)"),
+                ));
+            }
+            None => checks.push(Check::new(
+                "host",
+                "Memory pressure level",
+                Status::Unknown,
+                "unavailable",
+            )),
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -307,6 +364,18 @@ fn gather(inputs: &Inputs) -> Report {
         checks.push(Check::new(
             "host",
             "Rosetta translation",
+            Status::Skip,
+            "not applicable to this build target",
+        ));
+        checks.push(Check::new(
+            "host",
+            "Swap in use",
+            Status::Skip,
+            "not applicable to this build target",
+        ));
+        checks.push(Check::new(
+            "host",
+            "Memory pressure level",
             Status::Skip,
             "not applicable to this build target",
         ));
@@ -494,19 +563,58 @@ fn gather(inputs: &Inputs) -> Report {
             format!("{max_buffer} bytes"),
         ));
     }
+    // Guarded Metal capability detection (IRONHEART Doctor 3.0). Each fact
+    // is present only when the default device answered the public selector;
+    // a missing fact means "not reported by this device/OS", never
+    // "unsupported". Detection is not pipeline execution: mesh, raytracing
+    // and indirect execution remain Phoenix-owned runtime verification.
+    for (fact_key, value, name) in [
+        (
+            "metal_has_unified_memory",
+            devices.metal_has_unified_memory,
+            "Metal unified memory",
+        ),
+        (
+            "metal_is_low_power",
+            devices.metal_is_low_power,
+            "Metal low-power device",
+        ),
+        (
+            "metal_supports_raytracing",
+            devices.metal_supports_raytracing,
+            "Metal raytracing support (detected)",
+        ),
+    ] {
+        if let Some(detected) = value {
+            facts.push((fact_key, Fact::Bool(detected)));
+            checks.push(Check::new(
+                "metal",
+                name,
+                Status::Pass,
+                if name.contains("raytracing") {
+                    format!("{detected}; detected capability only, not an execution test")
+                } else {
+                    detected.to_string()
+                },
+            ));
+        }
+    }
+    if let Some(support) = devices.metal_argument_buffers_support {
+        facts.push(("metal_argument_buffers_support", Fact::Number(support)));
+        checks.push(Check::new(
+            "metal",
+            "Metal argument buffers support (detected)",
+            Status::Pass,
+            format!("{support} (raw MTLArgumentBuffersSupport value; detected only)"),
+        ));
+    }
 
     // Audio backend selection mirrors the loader policy
     // (crates/loader/src/services/xaudio2_audio.rs): explicit env values are
     // honored verbatim, unset means automatic CoreAudio preference with
     // offline-capture fallback. Doctor only reports the configured policy;
     // it does not open a native stream outside --self-test.
-    let configured_backend = match std::env::var("XENORA_AUDIO_OUTPUT").as_deref() {
-        Ok("coreaudio") => "coreaudio",
-        Ok("offline") => "offline",
-        Ok(_) => "invalid",
-        Err(std::env::VarError::NotPresent) => "unset (automatic)",
-        Err(_) => "invalid",
-    };
+    let configured_backend = audio_output_policy();
     facts.push((
         "audio_backend_configured",
         Fact::Text(configured_backend.to_owned()),
@@ -531,6 +639,51 @@ fn gather(inputs: &Inputs) -> Report {
         Status::Pass,
         "Core Audio preferred by default on supported macOS; automatic failures fall back to offline capture with a diagnostic",
     ));
+    let interpolation = audio_interpolation_policy();
+    facts.push((
+        "audio_interpolation_configured",
+        Fact::Text(interpolation.to_owned()),
+    ));
+    checks.push(Check::new(
+        "audio",
+        "Configured audio interpolation",
+        if interpolation == "invalid" {
+            Status::Fail
+        } else {
+            Status::Pass
+        },
+        if interpolation == "invalid" {
+            "XENORA_AUDIO_INTERPOLATION must be linear or cubic"
+        } else {
+            interpolation
+        },
+    ));
+
+    // Effective-configuration reporting (IRONHEART V1, docs/configuration.md):
+    // precedence is CLI flag > environment > built-in default. Doctor
+    // reports whether an override is present, never its value, so roots
+    // (which may contain usernames) stay out of shareable reports.
+    for (var, fact_key, label) in [
+        ("XENORA_SAVE_ROOT", "save_root_configured", "Save root"),
+        (
+            "XENORA_PROFILE_ROOT",
+            "profile_root_configured",
+            "Profile root",
+        ),
+    ] {
+        let configured = std::env::var_os(var).is_some_and(|value| !value.is_empty());
+        facts.push((fact_key, Fact::Bool(configured)));
+        checks.push(Check::new(
+            "configuration",
+            label,
+            Status::Pass,
+            if configured {
+                "environment override present (value not reported)"
+            } else {
+                "built-in default root"
+            },
+        ));
+    }
 
     // Compiled-in subsystem inventory. Presence in the binary is a fact;
     // functional verification happens only under --self-test below.
@@ -540,6 +693,10 @@ fn gather(inputs: &Inputs) -> Report {
         ("Instruction decoder (xenora-decoder)", "compiled in"),
         ("Guest runtime loader (xenora-loader)", "compiled in"),
         ("Shader translation (xenora-shader)", "compiled in"),
+        ("Media clock (xenora-media)", "compiled in"),
+        ("Input routing (xenora-input)", "compiled in"),
+        ("Profile directory (xenora-profile)", "compiled in"),
+        ("Texture layouts (xenora-texture)", "compiled in"),
     ] {
         checks.push(Check::new(
             "subsystems",
@@ -660,49 +817,77 @@ fn check_manifest(path: &Path, pe: &Path) -> Check {
 }
 
 fn self_test_checks() -> Vec<Check> {
-    let save_ok = self_test_save_roundtrip();
-    let import_ok = self_test_import_csv();
-    let decoder_ok = self_test_decoder();
-    vec![
-        Check::new(
-            "self-test",
+    // IRONHEART V1 expanded the original three probes. Every probe is
+    // bounded, opt-in (only under --self-test), non-destructive, and uses
+    // authored in-memory or temporary-directory fixtures. None opens a
+    // native audio stream or produces audible output.
+    let probes: [(&str, bool, &str, &str); 9] = [
+        (
             "Save round-trip",
-            if save_ok { Status::Pass } else { Status::Fail },
-            if save_ok {
-                "committed bytes matched after reopen"
-            } else {
-                "round-trip failed"
-            },
+            self_test_save_roundtrip(),
+            "committed bytes matched after reopen",
+            "round-trip failed",
         ),
-        Check::new(
-            "self-test",
+        (
             "Import CSV parse",
-            if import_ok {
-                Status::Pass
-            } else {
-                Status::Fail
-            },
-            if import_ok {
-                "authored fixture parsed"
-            } else {
-                "parse failed"
-            },
+            self_test_import_csv(),
+            "authored fixture parsed",
+            "parse failed",
         ),
-        Check::new(
-            "self-test",
+        (
             "Decoder smoke",
-            if decoder_ok {
-                Status::Pass
-            } else {
-                Status::Fail
-            },
-            if decoder_ok {
-                "end-program word decoded"
-            } else {
-                "decode failed"
-            },
+            self_test_decoder(),
+            "end-program word decoded",
+            "decode failed",
         ),
-    ]
+        (
+            "Media timestamp conversion",
+            self_test_media_clock(),
+            "100-ns unit positions matched exact sample-rate expectations",
+            "clock conversion mismatch",
+        ),
+        (
+            "Input state transition",
+            self_test_input_transition(),
+            "connect/state/disconnect produced the authored slot transitions",
+            "input transition mismatch",
+        ),
+        (
+            "Filesystem round-trip",
+            self_test_filesystem_roundtrip(),
+            "temporary file bytes matched after read-back",
+            "filesystem round-trip failed",
+        ),
+        (
+            "Configuration validation",
+            self_test_configuration(),
+            "effective audio settings are valid",
+            "an effective audio setting is invalid",
+        ),
+        (
+            "Profile fixture isolation",
+            self_test_profile_fixture(),
+            "fixture handles duplicated and closed without cross-user leakage",
+            "profile fixture check failed",
+        ),
+        (
+            "Cache roots",
+            self_test_cache_roots(),
+            "Xenora cache roots are directories (or absent), never symlinks",
+            "a Xenora cache root is unsafe",
+        ),
+    ];
+    probes
+        .into_iter()
+        .map(|(name, ok, pass, fail)| {
+            Check::new(
+                "self-test",
+                name,
+                if ok { Status::Pass } else { Status::Fail },
+                if ok { pass } else { fail },
+            )
+        })
+        .collect()
 }
 
 fn probe_dir(tag: &str) -> Option<PathBuf> {
@@ -755,6 +940,118 @@ fn self_test_decoder() -> bool {
     let bytes = 0xbf81_0000u32.to_le_bytes();
     xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030, &bytes)
         .is_ok_and(|instructions| instructions.len() == 1 && instructions[0].byte_len == 4)
+}
+
+fn self_test_media_clock() -> bool {
+    // Expectations are literal: 48,000 samples at 48 kHz are exactly one
+    // second (10,000,000 100-ns units), and 441 samples at 44.1 kHz are
+    // exactly 100,000 units. Neither value is derived from the crate's own
+    // conversion code.
+    let sync =
+        match xenora_media::AvSynchronizer::once(48_000, 10 * xenora_media::MEDIA_UNITS_PER_SECOND)
+        {
+            Ok(sync) => sync,
+            Err(_) => return false,
+        };
+    if sync.advance_audio_samples(48_000).is_err()
+        || sync.master_time_units() != Ok(xenora_media::MEDIA_UNITS_PER_SECOND)
+    {
+        return false;
+    }
+    let sync44 =
+        match xenora_media::AvSynchronizer::once(44_100, 10 * xenora_media::MEDIA_UNITS_PER_SECOND)
+        {
+            Ok(sync) => sync,
+            Err(_) => return false,
+        };
+    sync44.advance_audio_samples(441).is_ok() && sync44.master_time_units() == Ok(100_000)
+}
+
+fn self_test_input_transition() -> bool {
+    use xenora_input::router::{InputConfig, Router};
+    let mut router = Router::new(InputConfig::default());
+    let Some(slot) = router.connect_device(41) else {
+        return false;
+    };
+    let pressed = xenora_input::PadState {
+        buttons: xenora_input::buttons::A,
+        left_trigger: 128,
+        ..Default::default()
+    };
+    if !router.device_state(41, pressed, 0) {
+        return false;
+    }
+    let Some(observed) = router.output(0).get(usize::from(slot)).copied().flatten() else {
+        return false;
+    };
+    if observed != pressed {
+        return false;
+    }
+    if !router.disconnect_device(41) || router.device_slot(41).is_some() {
+        return false;
+    }
+    // After disconnect the device is forgotten: further reports are refused.
+    !router.device_state(41, pressed, 1)
+}
+
+fn self_test_filesystem_roundtrip() -> bool {
+    let Some(dir) = probe_dir("fs") else {
+        return false;
+    };
+    let path = dir.join("probe.bin");
+    let payload = b"ironheart doctor filesystem probe";
+    let outcome = std::fs::write(&path, payload).is_ok()
+        && std::fs::read(&path).is_ok_and(|bytes| bytes == payload);
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome
+}
+
+fn self_test_configuration() -> bool {
+    audio_output_policy() != "invalid" && audio_interpolation_policy() != "invalid"
+}
+
+fn self_test_profile_fixture() -> bool {
+    let directory = xenora_profile::LocalUserDirectory::with_default_fixture();
+    let outcome = (|| {
+        let ids = directory.local_user_ids().ok()?;
+        if ids.len() != 1 {
+            return None;
+        }
+        let handle = directory.user_handle(ids[0]).ok()?;
+        let duplicate = handle.duplicate().ok()?;
+        let same = duplicate.same_user(&handle).unwrap_or(false);
+        handle.close();
+        duplicate.close();
+        Some(same)
+    })()
+    .unwrap_or(false);
+    directory.close();
+    outcome
+}
+
+fn self_test_cache_roots() -> bool {
+    // Mirrors scripts/sentinel/cache_tool.py root selection. Doctor only
+    // verifies that existing roots are real directories; it never deletes.
+    let roots = xenora_cache_roots();
+    roots
+        .iter()
+        .all(|root| match std::fs::symlink_metadata(root) {
+            Ok(metadata) => metadata.is_dir() && !metadata.file_type().is_symlink(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        })
+}
+
+fn xenora_cache_roots() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) else {
+        return Vec::new();
+    };
+    let home = PathBuf::from(home);
+    let xdg = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cache"));
+    vec![xdg.join("xenora"), home.join("Library/Caches/Xenora")]
 }
 
 fn dev_tool_checks() -> Vec<Check> {
@@ -1049,6 +1346,92 @@ fn macos_release() -> Option<String> {
     None
 }
 
+/// Effective `XENORA_AUDIO_OUTPUT` policy, mirroring the loader resolver in
+/// `crates/loader/src/services/xaudio2_audio.rs` (`resolve_backend`).
+fn audio_output_policy() -> &'static str {
+    match std::env::var("XENORA_AUDIO_OUTPUT").as_deref() {
+        Ok("coreaudio") => "coreaudio",
+        Ok("offline") => "offline",
+        Ok(_) => "invalid",
+        Err(std::env::VarError::NotPresent) => "unset (automatic)",
+        Err(_) => "invalid",
+    }
+}
+
+/// Effective `XENORA_AUDIO_INTERPOLATION` policy, mirroring the loader's
+/// `prepare_output` resolution (unset and `linear` select linear mixing).
+fn audio_interpolation_policy() -> &'static str {
+    match std::env::var("XENORA_AUDIO_INTERPOLATION").as_deref() {
+        Ok("linear") => "linear",
+        Ok("cubic") => "cubic",
+        Err(std::env::VarError::NotPresent) => "linear (default)",
+        _ => "invalid",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_build() -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-buildVersion")
+        .output()
+        .ok()?;
+    let build = std::str::from_utf8(&output.stdout).ok()?.trim();
+    // Build identifiers such as "26C60" are short alphanumeric labels; only
+    // that shape is reportable.
+    (output.status.success()
+        && !build.is_empty()
+        && build.len() <= 32
+        && build
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'))
+    .then(|| build.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_build() -> Option<String> {
+    None
+}
+
+/// Used swap in MiB from `sysctl -n vm.swapusage` output of the form
+/// `total = 2048.00M  used = 863.44M  free = 1184.56M  (encrypted)`.
+/// Only the numeric `used` amount and its unit suffix are consumed.
+#[cfg(target_os = "macos")]
+fn swap_used_mib() -> Option<u64> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .arg("-n")
+        .arg("vm.swapusage")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_swap_used_mib(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn swap_used_mib() -> Option<u64> {
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_swap_used_mib(text: &str) -> Option<u64> {
+    let rest = text.split("used =").nth(1)?;
+    let token = rest.split_whitespace().next()?;
+    let (number, suffix) = token.split_at(
+        token
+            .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+            .unwrap_or(token.len()),
+    );
+    let value: f64 = number.parse().ok()?;
+    let mib = match suffix {
+        "G" => value * 1024.0,
+        "M" | "" => value,
+        "K" => value / 1024.0,
+        _ => return None,
+    };
+    (mib.is_finite() && mib >= 0.0).then_some(mib as u64)
+}
+
 #[cfg(target_os = "macos")]
 fn sysctl_string(key: &str) -> Option<String> {
     let output = std::process::Command::new("/usr/sbin/sysctl")
@@ -1150,6 +1533,30 @@ mod tests {
     #[test]
     fn json_escapes_quotes_and_controls() {
         assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn swap_usage_parses_only_the_used_amount() {
+        assert_eq!(
+            parse_swap_used_mib("total = 2048.00M  used = 863.44M  free = 1184.56M  (encrypted)"),
+            Some(863)
+        );
+        assert_eq!(
+            parse_swap_used_mib("total = 2.00G used = 1.50G free = 0.50G"),
+            Some(1536)
+        );
+        assert_eq!(parse_swap_used_mib("no swap here"), None);
+        assert_eq!(parse_swap_used_mib("used = bogus"), None);
+    }
+
+    #[test]
+    fn expanded_self_test_probes_pass_on_authored_fixtures() {
+        assert!(self_test_media_clock());
+        assert!(self_test_input_transition());
+        assert!(self_test_filesystem_roundtrip());
+        assert!(self_test_profile_fixture());
+        // Cache roots are deliberately not unit-asserted: they depend on
+        // the developer machine's real home directory.
     }
 
     #[test]

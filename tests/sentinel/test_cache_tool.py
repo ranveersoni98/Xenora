@@ -21,6 +21,28 @@ class CacheToolTest(unittest.TestCase):
             self.assertEqual(entry["bytes"], 123)
             self.assertTrue((cache / "entry.bin").exists())
 
+    def test_inventory_reports_entry_age_and_stale_candidates(self):
+        import os
+        import time
+
+        with tempfile.TemporaryDirectory() as home:
+            cache = Path(home) / ".cache" / "xenora"
+            cache.mkdir(parents=True)
+            old = cache / "old.bin"
+            old.write_bytes(b"old")
+            old_mtime = int(time.time()) - 200 * 86_400
+            os.utime(old, (old_mtime, old_mtime))
+            report = cache_tool.inventory(
+                home=Path(home), repo=Path(home), now=old_mtime + 200 * 86_400
+            )
+            entry = report["entries"][0]
+            self.assertEqual(entry["oldest_mtime"], old_mtime)
+            self.assertEqual(entry["newest_mtime"], old_mtime)
+            self.assertTrue(entry["stale_candidate"])
+            fresh = cache_tool.inventory(home=Path(home), repo=Path(home), max_age_days=30_000)
+            self.assertFalse(fresh["entries"][0]["stale_candidate"])
+            self.assertTrue(old.exists(), "inventory must never delete entries")
+
     def test_cleanup_requires_exact_confirmation(self):
         with tempfile.TemporaryDirectory() as home:
             cache = Path(home) / ".cache" / "xenora"

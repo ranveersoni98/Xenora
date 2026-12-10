@@ -121,6 +121,7 @@ retired prototype's fixture and coverage record is in
 - [Gate A: a compiled C program](testing/gate-a.md) — The two milestones, what the A1 and A2 tests check and what they do not show.
 - [Application fixture runner](../scripts/compat/README.md) — Run selected original fixture tests and compare their recorded outcomes.
 - [Mutation testing](testing/mutation.md) and [benchmark protocol](testing/benchmarks.md) — Test sensitivity, benchmark inputs, and timing requirements.
+- [IRONHEART V1 baseline](ironheart-v1-baseline.md) — Post-SKYFALL integration base determined by Git ancestry, the supporting-systems ownership ledger, the SKYFALL requirement matrix, and this campaign's verification evidence.
 - [SKYFALL V73 handoff](skyfall-v73-handoff.md) — Supporting-crate ownership ledger, Phoenix integration requests, and targeted verification evidence for save, import generation, FFI, decoder validation, and media clocks.
 - [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) — What the supporting-crate campaign examined, which external references were not inspected, and the provenance of each fix.
 

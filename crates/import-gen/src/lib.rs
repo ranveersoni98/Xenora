@@ -58,11 +58,24 @@ pub fn run(csv_path: &str, out_dir: &str) -> Result<Manifest, String> {
 }
 
 /// Check-only entry point: regenerate in memory and report output files that
-/// are missing or stale under `out_dir`, without modifying anything.
+/// are missing or stale under `out_dir`, without modifying anything. The
+/// comparison covers all five generated outputs, including
+/// `generated_manifest.csv` (IRONHEART V1 extended the original four-file
+/// comparison so a stale manifest cannot pass check mode).
 pub fn check(csv_path: &str, out_dir: &str) -> Result<Vec<String>, String> {
     let records = parse_csv(csv_path)?;
     let db = SymbolDb::builtin();
     let manifest = Manifest::build(&records, &db);
     let files = generate(&manifest, &db);
-    files.stale_files(out_dir)
+    let mut stale = files.stale_files(out_dir)?;
+    let manifest_path = format!("{out_dir}/generated_manifest.csv");
+    match std::fs::read_to_string(&manifest_path) {
+        Ok(existing) if existing == manifest.to_csv_string() => {}
+        Ok(_) => stale.push("generated_manifest.csv".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            stale.push("generated_manifest.csv".to_owned());
+        }
+        Err(error) => return Err(format!("read {manifest_path}: {error}")),
+    }
+    Ok(stale)
 }

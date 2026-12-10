@@ -28,6 +28,18 @@ MAX_SIGNATURES = 10_000
 HOME_PATH = re.compile(r"/(?:Users|home)/[^/\s:'\"]+")
 HEX = re.compile(r"0x[0-9a-fA-F]+")
 NUMBERS = re.compile(r"\b\d{4,}\b")
+# IRONHEART V1 (§18): credential-shaped values must never reach a signature
+# example or a rendered report, even from authored/simulated logs.
+SECRET_VALUE = re.compile(
+    r"\b(token|password|passwd|secret|api[_-]?key|authorization|cookie|credential)\b\s*[:=]\s*\S+",
+    re.I,
+)
+BEARER_VALUE = re.compile(r"\bBearer\s+\S+", re.I)
+
+
+def redact_secrets(line):
+    line = SECRET_VALUE.sub(lambda m: f"{m.group(1)}=[REDACTED]", line)
+    return BEARER_VALUE.sub("Bearer [REDACTED]", line)
 
 # Ordered stage markers: later entries are considered further along.
 STAGE_MARKERS = [
@@ -38,24 +50,39 @@ STAGE_MARKERS = [
     (re.compile(r"trace stage=exit|xenora-startup|ProcessExit"), "exit"),
 ]
 
+# IRONHEART V1 (§18) diagnostic categories. First match wins, so specific
+# categories precede the generic service_error/io_error buckets. Patterns
+# stay conservative single-line markers; unclassified lines are counted in
+# `lines` only and never promoted to a failure category.
 CATEGORIES = [
     ("panic", re.compile(r"panicked at|thread '.*' panicked|Rust panic")),
     ("memory_fault", re.compile(r"MemoryFault|UnmappedAddress|segfault|SIGSEGV|SIGBUS")),
     ("unsupported_service", re.compile(r"IllegalInstruction\(0xfe\)|Unsupported Host Service|E_NOTIMPL|0x80004001", re.I)),
     ("timeout_or_budget", re.compile(r"budget|timeout|timed out|deadline exceeded", re.I)),
+    ("cancellation", re.compile(r"E_ABORT|\bcancel+ed\b|\bcancel+ing\b|operation aborted", re.I)),
+    ("configuration", re.compile(r"InvalidConfig|invalid configuration|configuration (error|invalid|failed)|XENORA_[A-Z0-9_]+ must be", re.I)),
+    ("image_admission", re.compile(r"PeError::|InvalidHeaderSize|image admission|not an AMD64 PE|PE32\+.*(invalid|rejected|refused)", re.I)),
+    ("initialization", re.compile(r"initialization (failed|error)|failed to initialize|startup (failed|error)", re.I)),
+    ("decode_failure", re.compile(r"decode.*(error|fail|unsupported)|UnsupportedOpcode|UnsupportedForm", re.I)),
+    ("cpu_execution", re.compile(r"execution fault|CpuFault|DBT.*(fail|error)|interpreter.*(fail|error)", re.I)),
+    ("audio", re.compile(r"CoreAudio.*(fail|error|unavailable|could not)|audio.*(fail|error|unavailable)|XAudio2.*(fail|error)|WASAPI.*(fail|error)|DeviceInvalidated", re.I)),
+    ("resource_lifetime", re.compile(r"stale[- ](handle|resource)|InvalidResourceHandle|double[- ](release|free)|use[- ]after[- ](free|release)", re.I)),
+    ("synchronization", re.compile(r"deadlock|PoisonedLock|lock.*poison|synchronization (fail|error)", re.I)),
+    ("shutdown", re.compile(r"shutdown (fail|error|incomplete)|failed to (close|stop|finish|shut)", re.I)),
     ("graphics_rejection", re.compile(r"\[PHOENIX-[^\]]*(REJECT|FAIL)|pipeline.*reject|derived-pointer", re.I)),
     ("service_error", re.compile(r"HRESULT.*0x[0-9a-fA-F]{8}|0x[0-9a-fA-F]{8}.*(fail|error)", re.I)),
-    ("decode_failure", re.compile(r"decode.*(error|fail|unsupported)|UnsupportedOpcode|UnsupportedForm", re.I)),
-    ("io_error", re.compile(r"I/O error|storage I/O|PermissionDenied|NotFound.*save", re.I)),
+    # Filesystem failures (including save storage) share the historical
+    # io_error key so baseline comparisons across versions stay stable.
+    ("io_error", re.compile(r"I/O error|storage I/O|PermissionDenied|NotFound.*save|filesystem.*(error|fail)|save.*(error|failed)|No space left", re.I)),
 ]
 
 
 def redact(line):
-    return HOME_PATH.sub("~", line).rstrip("\n")
+    return redact_secrets(HOME_PATH.sub("~", line)).rstrip("\n")
 
 
 def normalize(line):
-    line = HOME_PATH.sub("~", line)
+    line = redact_secrets(HOME_PATH.sub("~", line))
     line = HEX.sub("0x#", line)
     line = NUMBERS.sub("#", line)
     return line.strip()[:200]

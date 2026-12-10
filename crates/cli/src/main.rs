@@ -221,6 +221,7 @@ fn compat_json_file(path: &str) -> Result<String, &'static str> {
 
 /// `xenora imports sync [--report <dir>] [--check]`
 /// `xenora imports generate --pe <path> [--out <dir>]`
+/// `xenora imports generate --csv <path> [--out <dir>] [--check]`
 /// `xenora imports metadata sync [--out <dir>]`
 /// `xenora imports verify`
 fn imports_command(args: Vec<String>) -> ExitCode {
@@ -329,10 +330,15 @@ fn run_imports_generate_cli(args: &[String]) -> ExitCode {
     let mut pe_path: Option<String> = None;
     let mut csv_path: Option<String> = None;
     let mut out_dir = "crates/loader/src/generated".to_string();
+    let mut check_mode = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--check" => {
+                check_mode = true;
+                i += 1;
+            }
             "--pe" => {
                 if i + 1 < args.len() {
                     pe_path = Some(args[i + 1].clone());
@@ -365,6 +371,36 @@ fn run_imports_generate_cli(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+
+    if check_mode {
+        // Check mode compares committed outputs against a fresh in-memory
+        // regeneration from a CSV import list and writes nothing. It is
+        // defined for --csv inputs; --pe inputs have no committed CSV
+        // baseline to compare against.
+        let Some(ref csv) = csv_path else {
+            eprintln!(
+                "usage: xenora imports generate --csv <missing_imports.csv> [--out <dir>] --check"
+            );
+            return ExitCode::from(2);
+        };
+        return match xenora_import_gen::check(csv, &out_dir) {
+            Ok(stale) if stale.is_empty() => {
+                println!("imports generate --check: generated outputs in '{out_dir}' are up to date");
+                ExitCode::SUCCESS
+            }
+            Ok(stale) => {
+                eprintln!("imports generate --check: stale or missing outputs in '{out_dir}':");
+                for name in &stale {
+                    eprintln!("  - {name}");
+                }
+                ExitCode::FAILURE
+            }
+            Err(err) => {
+                eprintln!("imports generate --check failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let mut records = if let Some(ref pe) = pe_path {

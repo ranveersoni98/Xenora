@@ -634,6 +634,7 @@ dependencies = [
  "sha1",
  "sha2",
  "xenora-audio",
+ "xenora-compress",
  "xenora-frame",
  "xenora-metal",
  "xenora-profile",

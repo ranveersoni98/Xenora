@@ -20,6 +20,7 @@ native-xsd = []
 [dependencies]
 libc = "0.2"
 sha2 = "0.10"
+xenora-compress = { path = "../compress" }
 xenora-texture = { path = "../texture" }
 xenora-frame = { path = "../frame" }
 xenora-xaudio2 = { path = "../xaudio2" }

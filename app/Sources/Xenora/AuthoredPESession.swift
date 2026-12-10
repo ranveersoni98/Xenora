@@ -29,6 +29,19 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
     /// Stream the bounded binary presentation framing (`--present`) instead of
     /// the line transcript (`--pixels`). The live display consumes that framing.
     var binaryFrames = false
+    /// Entry-image SHA-256 pin (64 hex). Identity check only, not authorization.
+    var sha256: String? = nil
+    /// Optional per-companion SHA-256 pin, parallel to `companions` ("" = none).
+    /// A pin token is emitted only when non-empty: the CLI consumes the next
+    /// non-flag token after --package as the pin attempt.
+    var packageDigests: [String] = []
+    var startupFiles: [StartupFileEntry] = []
+    /// --gdk-runtime synthetic (the pe-session binary rejects `image`).
+    var gdkRuntimeSynthetic = false
+    var phaseSeconds: Int? = nil
+    var maxSteps: Int? = nil
+    var frameProfile = false
+    var recordReplayFile: URL? = nil
 
     var images: [AuthoredPESessionImage] { [executable] + companions }
 
@@ -44,8 +57,52 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
             "--graphics-backend", backend.rawValue,
             binaryFrames ? "--present" : "--pixels",
         ]
-        for companion in companions {
+        if let sha256 {
+            guard sha256.count == 64, sha256.allSatisfy(\.isHexDigit) else {
+                throw AuthoredPESessionError("--sha256 needs 64 hexadecimal digits.")
+            }
+            result += ["--sha256", sha256]
+        }
+        if let phaseSeconds {
+            guard (1...60).contains(phaseSeconds) else {
+                throw AuthoredPESessionError("--phase-seconds must be in 1...60.")
+            }
+            result += ["--phase-seconds", String(phaseSeconds)]
+        }
+        if let maxSteps {
+            guard (1...10_000_000).contains(maxSteps) else {
+                throw AuthoredPESessionError("--max-steps must be in 1...10000000.")
+            }
+            result += ["--max-steps", String(maxSteps)]
+        }
+        if gdkRuntimeSynthetic { result += ["--gdk-runtime", "synthetic"] }
+        if frameProfile { result.append("--frame-profile") }
+        for (index, companion) in companions.enumerated() {
             result += ["--package", companion.url.path]
+            if index < packageDigests.count, !packageDigests[index].isEmpty {
+                let pin = packageDigests[index]
+                guard pin.count == 64, pin.allSatisfy(\.isHexDigit) else {
+                    throw AuthoredPESessionError("Companion SHA-256 pins need 64 hexadecimal digits.")
+                }
+                result.append(pin)
+            }
+        }
+        for file in startupFiles {
+            guard !file.guestPath.isEmpty, !file.hostPath.isEmpty,
+                  !file.guestPath.utf8.contains(0), !file.hostPath.utf8.contains(0) else {
+                throw AuthoredPESessionError("--startup-file needs a guest path and a host path.")
+            }
+            result += ["--startup-file", file.guestPath, file.hostPath]
+        }
+        if let recordReplayFile {
+            guard replayInputFile == nil else {
+                throw AuthoredPESessionError("--record-replay cannot be combined with --replay.")
+            }
+            guard recordReplayFile.isFileURL, !recordReplayFile.path.isEmpty,
+                  !recordReplayFile.path.utf8.contains(0) else {
+                throw AuthoredPESessionError("Choose a local replay recording path.")
+            }
+            result += ["--record-replay", recordReplayFile.path]
         }
         result += try GuestEnvironmentEntry.commandArguments(environment)
         if let guestFileExport {
@@ -69,7 +126,7 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
             }
             result += ["--stdin-file", standardInputFile.path]
         }
-        if deterministicClock { result.append("--deterministic-clock") }
+        if deterministicClock || recordReplayFile != nil { result.append("--deterministic-clock") }
         if !programArguments.isEmpty {
             guard programArguments.allSatisfy({ !$0.utf8.contains(0) }) else {
                 throw AuthoredPESessionError("Guest program arguments cannot contain NUL characters.")
@@ -79,6 +136,12 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
         }
         return result
     }
+}
+
+struct StartupFileEntry: Equatable, Identifiable, Sendable {
+    let id = UUID()
+    var guestPath = ""
+    var hostPath = ""
 }
 
 struct AuthoredPESessionFrame: Equatable, Sendable {

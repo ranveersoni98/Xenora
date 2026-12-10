@@ -521,3 +521,19 @@ in tree: `[v77d-int3]` DBT gate witness, `[seh-ret]`/`[seh-strings]`.
   disassembly was local analysis only; no guest bytes/code in this repo.
 - Telemetry: guest multipart assembly observed on the faulting thread is
   guest-internal; Xenora's `XErrorReport` remains local-capture-only.
+
+## Status update — runs 59–60 (2026-12-10 18:54)
+
+- Run 59: subalignment fix (`d27c33da6`, fall-through buffer path base
+  check 64 KiB → 64 B; texture branches unchanged) admitted the 16-byte
+  UAV buffer; guest advanced to `CreateSrv` typed-buffer form
+  (format 42 R32_UINT, dimension Buffer, fields [0,0,4,0]) rejected as
+  "unsupported resource-backed buffer SRV form" → terminal
+  `IllegalInstruction(254)`, steps 1,768,163,520, still frames=1.
+- Fix pushed `9412b8a68`: `Descriptor::R32UintBufferSrv` +
+  `create_r32_uint_buffer_shader_resource_view` (mirrors the R16_UINT
+  precedent; admission-only, draw-time execution unsupported) and the
+  loader typed-buffer gate. Loader graphics tests: 142 passed.
+- Run 60 launched 18:54 (`artifacts/v77/pe-run60.log`); outcome pending
+  at this writing. Next-blocker loop continues from its first terminal
+  service error, same method.

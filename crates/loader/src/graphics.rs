@@ -465,6 +465,9 @@ pub enum TextureFormat {
     /// DXGI R32_FLOAT_X8X24_TYPELESS (21), 8 bytes per texel: the typeless
     /// SRV companion of D32_FLOAT_S8X24_UINT (19) depth resources.
     R32FloatX8X24Typeless,
+    /// DXGI X32_TYPELESS_G8X24_UINT (22), the integer stencil plane of an
+    /// R32G8X24_TYPELESS resource. Shader loads remain unsupported.
+    X32TypelessG8X24Uint,
 }
 
 impl TextureFormat {
@@ -480,6 +483,7 @@ impl TextureFormat {
             10 => Some(Self::Rgba16Float),
             26 => Some(Self::R11G11B10Float),
             21 => Some(Self::R32FloatX8X24Typeless),
+            22 => Some(Self::X32TypelessG8X24Uint),
             _ => None,
         }
     }
@@ -488,7 +492,7 @@ impl TextureFormat {
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
             Self::Rgba8Unorm | Self::R32Uint | Self::R11G11B10Float => width as usize * height as usize * 4,
-            Self::Rgba16Float | Self::R32FloatX8X24Typeless => width as usize * height as usize * 8,
+            Self::Rgba16Float | Self::R32FloatX8X24Typeless | Self::X32TypelessG8X24Uint => width as usize * height as usize * 8,
             Self::R8Unorm | Self::R8Uint => width as usize * height as usize,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
@@ -4062,6 +4066,7 @@ impl GraphicsContext {
                     TextureFormat::Rgba16Float => 10,
                     TextureFormat::R11G11B10Float => 26,
                 TextureFormat::R32FloatX8X24Typeless => 21,
+                TextureFormat::X32TypelessG8X24Uint => 22,
                 
             })
             .unwrap_or(0);
@@ -4852,6 +4857,7 @@ impl GraphicsContext {
                     TextureFormat::Rgba16Float => 10,
                     TextureFormat::R11G11B10Float => 26,
                 TextureFormat::R32FloatX8X24Typeless => 21,
+                TextureFormat::X32TypelessG8X24Uint => 22,
                 
                 },
             },
@@ -7690,12 +7696,12 @@ impl GraphicsContext {
                     let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
                     let min_row_bytes = match format {
                         TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R11G11B10Float => lw as usize * 4,
-                        TextureFormat::Rgba16Float | TextureFormat::R32FloatX8X24Typeless => lw as usize * 8,
+                        TextureFormat::Rgba16Float | TextureFormat::R32FloatX8X24Typeless | TextureFormat::X32TypelessG8X24Uint => lw as usize * 8,
                         TextureFormat::R8Unorm | TextureFormat::R8Uint => lw as usize,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::Rgba16Float | TextureFormat::R11G11B10Float | TextureFormat::R32FloatX8X24Typeless => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::Rgba16Float | TextureFormat::R11G11B10Float | TextureFormat::R32FloatX8X24Typeless | TextureFormat::X32TypelessG8X24Uint => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -9946,6 +9952,9 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
         TextureFormat::R32FloatX8X24Typeless => Err(GraphicsError::Unsupported(
             "typeless depth companion (R32_FLOAT_X8X24) texture sampling in the RGBA8 reference renderer",
         )),
+        TextureFormat::X32TypelessG8X24Uint => Err(GraphicsError::Unsupported(
+            "stencil plane (X32_TYPELESS_G8X24_UINT) shader load in the RGBA8 reference renderer",
+        )),
         TextureFormat::Bc1Unorm => {
             let blocks_wide = width.div_ceil(4);
             let mut texels = vec![0; width * height * 4];
@@ -11758,6 +11767,42 @@ fn phoenix_v17_msaa_srv_lifetime(){
 }
 
 // PHOENIX_FIRST_LIGHT_V17
+
+#[cfg(test)]
+#[test]
+fn stencil_plane_srv_keeps_integer_format_and_refuses_colour_sampling() {
+    let mut graphics = GraphicsContext::new();
+    let device = graphics.create_device().unwrap();
+    graphics.set_phoenix_v16_msaa_factory(|_, alias| {
+        Ok(alias.cloned().unwrap_or_else(|| Arc::new(123u32)))
+    });
+    let resource = graphics.create_phoenix_v16_msaa(device, PhoenixV16MsaaDesc {
+        base: 0x400000,
+        bytes: 0x10000,
+        width: 2,
+        height: 2,
+        samples: 1,
+        mip_levels: 1,
+        depth: true,
+        clear: [0; 20],
+    }).unwrap();
+    let heap = graphics.create_descriptor_heap(device, 0, 1, true).unwrap();
+    let destination = graphics.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    graphics.create_shader_resource_view(resource, &ShaderResourceViewDesc {
+        format: 22,
+        view_dimension: SrvDimension::Texture2D,
+        most_detailed_mip: 0,
+        mip_levels: 1,
+    }, destination).unwrap();
+    assert_eq!(TextureFormat::from_dxgi(22), Some(TextureFormat::X32TypelessG8X24Uint));
+    let bytes = [0u8; 32];
+    assert!(matches!(decode_texture(&TextureView {
+        format: TextureFormat::X32TypelessG8X24Uint,
+        width: 2,
+        height: 2,
+        bytes: &bytes,
+    }), Err(GraphicsError::Unsupported(_))));
+}
 
 #[cfg(test)]
 #[test]

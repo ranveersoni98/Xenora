@@ -1454,8 +1454,12 @@ fn lift(
             if pending_interp[usize::from(register)].get().is_some() {
                 return Err(error("source VGPR holds an incomplete interpolation phase"));
             }
-            registers[usize::from(register)]
-                .ok_or_else(|| error("source VGPR is uninitialized or reserved"))
+            registers[usize::from(register)].ok_or_else(|| {
+                if std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some() {
+                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{register}", stage.name());
+                }
+                error("source VGPR is uninitialized or reserved")
+            })
         };
         // PHOENIX_V70_READFIRSTLANE: a definition destroys uniformity
         // unless the producing arm re-proves it below.
@@ -1557,7 +1561,12 @@ fn lift(
                 let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {
                     Ok(match src {
                         VectorSource::Register(r) => registers[usize::from(r)]
-                            .ok_or_else(|| error("source VGPR is uninitialized or reserved"))?,
+                            .ok_or_else(|| {
+                                if std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some() {
+                                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{r}", stage.name());
+                                }
+                                error("source VGPR is uninitialized or reserved")
+                            })?,
                         VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
                         VectorSource::Scalar(r) if r <= 105 => {
                             let r = usize::from(r);

@@ -1287,7 +1287,7 @@ fn phoenix_v70_vgpr_write_span(instruction: Instruction) -> Option<(u8, u16)> {
         | NativeImageSample2d { dst, dmask, .. } | NativeImageSample2dArray { dst, dmask, .. } => (dst, dmask.count_ones() as u16),
         ImageLoad { dst, dmask, tfe, .. } => (dst, dmask.count_ones() as u16 + u16::from(tfe)),
         Export { .. } | NativeCompressedExport { .. } | VectorCompare { .. } | NativeCmpVop3Mixed { .. }
-        | ScalarUnary { .. } | ScalarAlu { .. }
+        | NativeNullMove | ScalarUnary { .. } | ScalarAlu { .. }
         | ScalarPointerLoad { .. } | ScalarBufferLoad { .. }
         | NativeScalarPointerLoadReg { .. }
         | NativeMaskLogic { .. } | NativeMaskPair { .. }
@@ -3588,6 +3588,8 @@ fn lift(
             // release pending scalar loads. Only the existing LGKM=0 path does.
             Instruction::WaitLoad | Instruction::WaitStore => {},
             Instruction::NativeWaitCounts { lgkm, .. } if lgkm != 0 => {},
+            // V77-D: s_mov_b32 null, 0 writes a discarded destination.
+            Instruction::NativeNullMove => {},
             Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => {},
             Instruction::EndProgram => {
                 if !loop_stack.is_empty() {

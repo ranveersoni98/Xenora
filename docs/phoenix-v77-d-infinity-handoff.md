@@ -383,3 +383,26 @@ Remaining, in order:
    parameters. Both currently refuse honestly.
 5. Only after a continuous log evidences sustained ~30fps frames over
    10+ minutes: resume any broader handoff/documentation updates.
+
+## Status update — run 46 SEH strings (2026-12-10 18:0x)
+
+Run 45 (previous session) died mid-stream with no completion lines; relaunched
+as run 46 (`artifacts/v77/pe-run46.log`, same INT3 `0x80000003` at
+`0x150cc2834`, `frames=1`, census DECODE=0 RELOCATE=30 POINTER=12 RESOURCE=0
+EXECUTION=48 — unchanged from run 44).
+
+New `[seh-strings]` evidence at SEH-default:
+
+- Stack-pointed buffer `0x1c075afd00` contains telemetry field names/values:
+  `SharedId`, `Game Locale`, `Game SKU`, `.vma.size` = `7438953344`,
+  `ox.os.version` (truncated `Xbox.os.version` fragment).
+- Register buffer (`rdx` = `0x1c07575ed0`) contains a multipart form-data body
+  fragment: `...ent-Disposition: form-data; name="SharedId"`, a GUID-shaped
+  value, and `uild Type"` (`Build Type`).
+- So the faulting thread was assembling a telemetry/crash-report payload when
+  it hit INT3, with `rcx=0x1c00002a90` object words `[0xff, 0x24, 0, ...]`.
+
+Not yet proven: which preceding service result (if any) the telemetry assert
+depends on. Next diagnostic (run 47): larger SEH dumps — full multipart buffer
+at `rdx`, more stack words, and a return-address scan of the stack — then
+correlate the faulting return addresses with the service provenance ring.

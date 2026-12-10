@@ -863,11 +863,24 @@ pub fn compile_graphics_with_stage_abi(
         let _ = writeln!(msl, "    output.depth = {depth_value};");
     }
     msl.push_str("    return output;\n}\n");
+    let mut used_sampler_slots: Vec<u8> = pixel
+        .values
+        .iter()
+        .filter_map(|(_, op)| match op {
+            Op::Sample2d { sampler_index, .. } | Op::Sample2dImplicit { sampler_index, .. } => {
+                Some(*sampler_index)
+            }
+            _ => None,
+        })
+        .collect();
+    used_sampler_slots.sort_unstable();
+    used_sampler_slots.dedup();
     Ok(CompiledShader {
         disassembly,
         ir,
         msl,
         compute_output: None,
+        used_sampler_slots,
     })
 }
 

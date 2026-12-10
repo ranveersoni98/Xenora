@@ -58,7 +58,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
        --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
        --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
@@ -348,6 +348,7 @@ struct Options {
     export: Option<GuestExport>,
     graphics_backend: Option<graphics::Backend>,
     present_window: bool,
+    pixels: bool,
     resolution: Option<xenora_metal::PresentationPreset>,
     width: Option<usize>,
     height: Option<usize>,
@@ -401,6 +402,7 @@ impl Options {
         let mut export = None;
         let mut graphics_backend = None;
         let mut present_window = false;
+        let mut pixels = false;
         let mut resolution = None;
         let mut width = None;
         let mut height = None;
@@ -590,6 +592,7 @@ impl Options {
                 }
                 Some("--metal-hud") if !hud => hud = true,
                 Some("--present-window") if !present_window => present_window = true,
+                Some("--pixels") if !pixels => pixels = true,
                 Some("--fullscreen") if !fullscreen => fullscreen = true,
                 Some("--worker") if !worker => worker = true,
                 Some("--program") if !program => program = true,
@@ -703,6 +706,7 @@ impl Options {
             export,
             graphics_backend,
             present_window,
+            pixels,
             resolution,
             width,
             height,
@@ -747,6 +751,9 @@ impl Options {
             if self.present_window {
                 return Err("--present-window applies to a hosted program".into());
             }
+            if self.pixels {
+                return Err("--pixels applies to a hosted program".into());
+            }
             if self.resolution.is_some() || self.width.is_some() || self.fullscreen {
                 return Err(
                     "--resolution, --width, --height and --fullscreen apply to a hosted program"
@@ -757,6 +764,19 @@ impl Options {
         }
         if self.present_window && !matches!(self.graphics_backend, Some(graphics::Backend::Metal)) {
             return Err("--present-window requires --graphics-backend metal".into());
+        }
+        if self.pixels && !matches!(self.graphics_backend, Some(graphics::Backend::Metal)) {
+            return Err("--pixels requires --graphics-backend metal".into());
+        }
+        if self.pixels && self.present_window {
+            return Err("--pixels cannot be combined with --present-window".into());
+        }
+        if self.pixels
+            && (self.resolution.is_some() || self.width.is_some() || self.height.is_some())
+        {
+            return Err(
+                "--pixels cannot be combined with --resolution, --width or --height".into(),
+            );
         }
         if (self.resolution.is_some() || self.width.is_some() || self.fullscreen)
             && !matches!(self.graphics_backend, Some(graphics::Backend::Metal))
@@ -894,6 +914,9 @@ fn launch_worker(
         }
         if options.present_window {
             command.arg("--present-window");
+        }
+        if options.pixels {
+            command.arg("--pixels");
         }
         if let Some(resolution) = options.resolution {
             command.arg("--resolution").arg(resolution.name());
@@ -1300,6 +1323,30 @@ fn run_program(
             run_program_inner(&options, steps, wall, &reporter, Some(observer))
                 .map_err(|error| error.to_string())
         });
+    }
+    if options.pixels {
+        // Mirror the xenora-pe-session line protocol
+        // (crates/cli/src/bin/xenora-pe-session/host_output.rs) on stdout:
+        // one flushed line per presented frame, with the RGBA bytes as hex.
+        let observer: graphics::WindowFrameObserver =
+            Arc::new(|rgba: &[u8], width: usize, height: usize, sequence: u64| {
+                let digest = Sha256::digest(rgba);
+                let mut stdout = std::io::stdout().lock();
+                let _ = write!(
+                    stdout,
+                    "frame {sequence} width={width} height={height} sha256={digest:x} rgba="
+                );
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                for byte in rgba {
+                    let _ = stdout.write_all(&[
+                        HEX[usize::from(byte >> 4)],
+                        HEX[usize::from(byte & 15)],
+                    ]);
+                }
+                let _ = writeln!(stdout);
+                let _ = stdout.flush();
+            });
+        return run_program_inner(&options, steps, wall, reporter, Some(observer));
     }
     run_program_inner(&options, steps, wall, reporter, None)
 }

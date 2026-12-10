@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use xenora::hosted_graphics::{install_metal, native_draw_completed, native_frame_presented};
 use xenora_loader::graphics::GraphicsBackendId;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
@@ -20,7 +21,7 @@ fn fixture_path() -> PathBuf {
         .join("../../fixtures/pe/phoenix-d3d12-dxgi-present.exe")
 }
 
-fn run_cli(backend: &str, validation: bool) -> Output {
+fn run_cli(backend: &str, validation: bool, pixels: bool) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xenora"));
     cmd.args(["run", "--experimental", "--pe"])
         .arg(fixture_path())
@@ -34,6 +35,9 @@ fn run_cli(backend: &str, validation: bool) -> Output {
             "--wall-seconds",
             "15",
         ]);
+    if pixels {
+        cmd.arg("--pixels");
+    }
     if validation {
         cmd.env("MTL_DEBUG_LAYER", "1")
             .env("MTL_SHADER_VALIDATION", "1");
@@ -44,7 +48,7 @@ fn run_cli(backend: &str, validation: bool) -> Output {
 
 #[test]
 fn reference_phoenix_d3d12_dxgi_present_executes_three_frames() {
-    let output = run_cli("reference", false);
+    let output = run_cli("reference", false, false);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -64,7 +68,7 @@ fn reference_phoenix_d3d12_dxgi_present_executes_three_frames() {
 #[test]
 #[ignore = "requires native Metal on Apple Silicon"]
 fn metal_phoenix_d3d12_dxgi_present_verifies_cli_session_and_validation_layers() {
-    let output = run_cli("metal", true);
+    let output = run_cli("metal", true, true);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -98,6 +102,65 @@ fn metal_phoenix_d3d12_dxgi_present_verifies_cli_session_and_validation_layers()
         stderr.contains(r#""last_completed_stage":"native_guest_frame_presented""#),
         "{stderr}"
     );
+
+    // --pixels: one stdout line per presented frame, mirroring the
+    // xenora-pe-session line protocol. The RGBA bytes are the same literal
+    // frames asserted in-process below.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let frame_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("frame "))
+        .collect();
+    assert_eq!(frame_lines.len(), 3, "stdout:\n{stdout}");
+    let expected: [(u64, usize, usize, Vec<u8>); 3] = [
+        (1, 4, 4, [240, 20, 40, 255].repeat(16)),
+        (2, 4, 4, [20, 230, 60, 255].repeat(16)),
+        (3, 8, 8, [64, 128, 255, 255].repeat(64)),
+    ];
+    let mut hashes: Vec<String> = Vec::new();
+    for (line, (sequence, width, height, expected_pixels)) in
+        frame_lines.into_iter().zip(expected)
+    {
+        let rest = line.strip_prefix("frame ").expect("frame line prefix");
+        let (sequence_text, rest) = rest.split_once(' ').expect("frame sequence field");
+        assert_eq!(
+            sequence_text.parse::<u64>().expect("frame sequence parses"),
+            sequence,
+            "{line}"
+        );
+        let rest = rest.strip_prefix("width=").expect("frame width field");
+        let (width_text, rest) = rest.split_once(' ').expect("frame width value");
+        assert_eq!(
+            width_text.parse::<usize>().expect("frame width parses"),
+            width,
+            "{line}"
+        );
+        let rest = rest.strip_prefix("height=").expect("frame height field");
+        let (height_text, rest) = rest.split_once(' ').expect("frame height value");
+        assert_eq!(
+            height_text.parse::<usize>().expect("frame height parses"),
+            height,
+            "{line}"
+        );
+        let rest = rest.strip_prefix("sha256=").expect("frame sha256 field");
+        let (emitted_hash, rest) = rest.split_once(' ').expect("frame sha256 value");
+        let hex = rest.strip_prefix("rgba=").expect("frame rgba field");
+        assert_eq!(hex.len(), expected_pixels.len() * 2, "{line}");
+        let rgba: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|index| {
+                u8::from_str_radix(&hex[index..index + 2], 16)
+                    .expect("frame rgba is lowercase hex")
+            })
+            .collect();
+        assert_eq!(rgba, expected_pixels, "{line}");
+        let recomputed = format!("{:x}", Sha256::digest(&rgba));
+        assert_eq!(recomputed, emitted_hash, "{line}");
+        hashes.push(emitted_hash.to_owned());
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert_ne!(hashes[1], hashes[2]);
+    assert_ne!(hashes[0], hashes[2]);
 }
 
 #[test]

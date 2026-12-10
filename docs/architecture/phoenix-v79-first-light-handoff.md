@@ -149,6 +149,16 @@ enumeration is finite at the full shader-cache scale is the open
 question the 3600s edited-script run answers. No interface derivation
 in V79 batches rests on these logs.
 
+MRT (render-target count 5) assessment: not viable as a bounded
+batch — the PSO layers already parse 1..=8, but OM binding, the
+prepared Metal draw, shader EXP decode (MRT4–7), and present/commit
+are all single-target today, and the guest's >1-RTV `ListDxilTarget`
+convention is undocumented in-repo. Relaxing the PipelineSpec count
+gate alone would only move rejects downstream. Sequenced future
+work: (1) observe guest >1-RTV convention + blend state from logs,
+(2) decoder/shader MRT4–7 widening, (3) Metal prepared MRT draw,
+(4) OM binding array, (5) only then open V36/V44 gates.
+
 ## Gate log (exact commands, exit codes preserved)
 
 Recorded per batch in the commit that lands it. Pipelines must not
@@ -164,6 +174,9 @@ the log under ignored `artifacts/phoenix-v79/`).
 | `cargo build --locked --release -p xenora` | same | exit captured in Batch 1 gate log; `file`/`lipo` = Mach-O arm64 |
 | `cargo test --locked -p xenora-semantic-review --test smem_buffer` (exit 0, pipefail) | Batch 1 | 3 passed, 1 ignored (Metal variant not counted); P0-B x8 refusal verified |
 | `cargo check --locked -p xenora` (exit 0, pipefail) | Batch 1 | compiles with P0-B + HUD + pacing P1/P2 edits; window GPU test rerun pending (PE GPU job held the device) |
+| `cargo test --locked -p xenora --test phoenix_d3d12_dxgi_present -- --ignored` (MTL validation env) | M1 batch | 2 passed — production `xenora run --pixels` verifies exact per-frame pixels through the CLI |
+| `cargo test --locked -p xenora --test phoenix_v39_production_draw` (MTL validation env) | M1 batch | 3 passed |
+| `cargo test --locked -p xenora --test pe_session -- --ignored` | M1 batch | 4 passed, 18 filtered out |
 | Full `cargo test --locked -p xenora-semantic-review` | Batch 1 | pending full rerun after PE GPU job clears |
 
 ## Limits

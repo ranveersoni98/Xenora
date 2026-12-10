@@ -1396,7 +1396,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         // The guide does not define how a binary32 rounding form reads an
         // integer inline constant (selectors 128-208), so they are refused.
         match op.semantics().operands {
-            OperandRule::Vop1F32 if matches!(first & 0x1ff, 128..=208) => {
+            OperandRule::Vop1F32 if matches!(first & 0x1ff, 129..=208) => {
                 return Err(unsupported(
                     op.assembly_name(),
                     "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
@@ -1406,7 +1406,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             | OperandRule::Vop1HalfFromF32
             | OperandRule::Vop1HalfToInt
             | OperandRule::Vop1HalfRound
-                if matches!(first & 0x1ff, 128..=208) =>
+                if matches!(first & 0x1ff, 129..=208) =>
             {
                 return Err(unsupported(
                     op.assembly_name(),
@@ -1820,7 +1820,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             // Operand rule `vop2_f32`: the guide does not define how a binary32
             // form reads an integer inline constant (selectors 128-208).
             OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy
-                if matches!(first & 0x1ff, 128..=208) =>
+                if matches!(first & 0x1ff, 129..=208) =>
             {
                 return Err(unsupported(
                     op.assembly_name(),
@@ -1835,7 +1835,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 vector_src0(first, bytes, op.assembly_name())?
             }
             OperandRule::Vop2F16 => {
-                if matches!(first & 0x1ff, 128..=208) {
+                if matches!(first & 0x1ff, 129..=208) {
                     return Err(unsupported(
                         op.assembly_name(),
                         "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
@@ -2608,6 +2608,8 @@ fn vop3_f32_ternary(
         sources[index] = match selector {
             0..=106 => VectorSource::Scalar(selector as u8),
             256..=511 => VectorSource::Register(selector as u8),
+            128 => VectorSource::Immediate(0),
+            240..=248 => VectorSource::Immediate(phoenix_v13_fp32_inline(selector).unwrap()),
             255 => {
                 len = 12;
                 VectorSource::Immediate(word(bytes, 12)?)
@@ -2790,6 +2792,8 @@ fn vop3_f32_legacy(
         Ok(match selector {
             0..=106 => VectorSource::Scalar(selector as u8),
             256..=511 => VectorSource::Register(selector as u8),
+            128 => VectorSource::Immediate(0),
+            240..=248 => VectorSource::Immediate(phoenix_v13_fp32_inline(selector).unwrap()),
             255 => {
                 *len = 12;
                 VectorSource::Immediate(word(bytes, 12)?)
@@ -2937,6 +2941,8 @@ fn vop3_f16(
         Ok(match selector {
             0..=106 => VectorSource::Scalar(selector as u8),
             256..=511 => VectorSource::Register(selector as u8),
+            128 => VectorSource::Immediate(0),
+            240..=248 => VectorSource::Immediate(phoenix_v13_fp32_inline(selector).unwrap()),
             255 => {
                 *len = 12;
                 VectorSource::Immediate(word(bytes, 12)?)
@@ -3542,7 +3548,7 @@ fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,De
     let fp_src=|word0:u32,name:&'static str| -> Result<(VectorSource,u8),DecodeErrorKind> {
         let selector=word0&511;
         if let Some(bits)=phoenix_v13_fp32_inline(selector){return Ok((VectorSource::Immediate(bits),4));}
-        if matches!(selector,128..=208){return Err(unsupported(name,"integer inline float selector"));}
+        if matches!(selector,129..=208){return Err(unsupported(name,"integer inline float selector"));}
         let (src,len)=vector_src0(word0,bytes,name)?;
         if matches!(src,VectorSource::Dpp(_)){return Err(unsupported(name,"DPP requires wave semantics"));} Ok((src,len))
     };

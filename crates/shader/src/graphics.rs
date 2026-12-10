@@ -2412,11 +2412,47 @@ fn lift(
             // V77-D: VOP3 (E64) form of the same select, with VGPR numeric
             // sources and the vcc_lo lane mask in SRC2 (decoder-enforced).
             // Operand order matches the proven E32 form above.
-            Instruction::VectorCndmaskVop3 { dst, src0, src1, .. } => {
+            Instruction::VectorCndmaskVop3 { dst, src0, src1, cond, .. } => {
                 if pixel_reserved(dst) {
                     return Err(error("reserved pixel VGPR"));
                 }
-                let predicate = lane_vcc.ok_or_else(|| error("V70 cndmask reads unbound VCC"))?;
+                let predicate = match cond {
+                    xenora_decoder::CndmaskCondition::VccLo => {
+                        lane_vcc.ok_or_else(|| error("V70 cndmask reads unbound VCC"))?
+                    }
+                    xenora_decoder::CndmaskCondition::ScalarPair(126) => {
+                        // Full EXEC pair outside divergent regions (wave64
+                        // halves; see the cselect arm for the caveat).
+                        ir.push(Some(offset), Op::Constant(0x3f800000))
+                    }
+                    xenora_decoder::CndmaskCondition::ScalarPair(base) => {
+                        // Uniform condition mask in an SGPR pair: predicate
+                        // is (lo != 0) + (hi != 0) as a float sum.
+                        let mut pair_poisoned = false;
+                        let mut half = |r: u8, ir: &mut StageIr| -> Result<Value, CompileError> {
+                            let r = usize::from(r);
+                            if scalar_pending[r] { return Err(error("V70 cndmask reads pending scalar")); }
+                            if let Some(v) = scalar_computed[r] { Ok(v) }
+                            else if let Some(bits) = scalar_immediate[r] { Ok(ir.push(Some(offset), Op::Constant(bits))) }
+                            else if let Some((slot, word)) = scalar_values[r] {
+                                if scalar_from_buffer[r] { Ok(ir.push(Some(offset), Op::BufferLoad { slot, word })) }
+                                else { Ok(ir.push(Some(offset), Op::UniformConstant { slot, word })) }
+                            } else { pair_poisoned = true; Ok(ir.push(Some(offset), Op::Constant(0))) }
+                        };
+                        let lo = half(base, &mut ir)?;
+                        let hi = half(base + 1, &mut ir)?;
+                        if pair_poisoned {
+                            return Err(error("V70 cndmask reads unbound scalar condition pair"));
+                        }
+                        let zero = ir.push(None, Op::Constant(0));
+                        let one = ir.push(None, Op::Constant(0x3f800000));
+                        let eq_lo = ir.push(Some(offset), Op::IntEquality(lo, zero));
+                        let nz_lo = ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, eq_lo));
+                        let eq_hi = ir.push(Some(offset), Op::IntEquality(hi, zero));
+                        let nz_hi = ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, eq_hi));
+                        ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::AddF32), nz_lo, nz_hi))
+                    }
+                };
                 let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {
                     Ok(match src {
                         VectorSource::Register(r) => read(r)?,

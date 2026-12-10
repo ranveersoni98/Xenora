@@ -406,3 +406,33 @@ Not yet proven: which preceding service result (if any) the telemetry assert
 depends on. Next diagnostic (run 47): larger SEH dumps — full multipart buffer
 at `rdx`, more stack words, and a return-address scan of the stack — then
 correlate the faulting return addresses with the service provenance ring.
+
+## Status update — run 47: INT3 condition localized in guest code (2026-12-10)
+
+Run 47 (widened SEH dump, commit `6e44dcbd5`): same INT3, census unchanged
+(DECODE=0 RELOCATE=30 POINTER=12 RESOURCE=0 EXECUTION=48). `[seh-ret]` stack
+scan confirms the frame chain `0x150cc2834 <- 0x150cc2614 <- ... <-
+0x150cc250b <- 0x151edc653`. Full telemetry field list at the stack buffer:
+SharedId, Game Locale/SKU/Version, `.vma.size`, `Xbox.os.version`,
+`Xbox.family`, `Device.model`, Build Type/Branch, Code Branch/Config,
+Data Branch/Version, `0.048.020`.
+
+Local disassembly of the maintainer PE (analysis only; no guest bytes/code in
+this repo) localized the fault precisely:
+
+- `0x150cc2780` calls `0x155204e60` (thunk to `0x15034beb0`), then
+  `test rax,rax; je 0x150cc2834` — the INT3 is an explicit guest
+  null-check trap after that callee returns NULL. The following bytes
+  (`xor esi,esi; jmp return`) are the graceful path the trap replaces.
+- `0x15034beb0` returns NULL when either (A) its descriptor gate
+  `0x152478140` returns false, or (B) `0x15193de10` returns false.
+- Gate A (`0x152478140`) rejects when descriptor word@+0 or word@+2 is 0;
+  flag byte@+0xd with bits `&3 == 2` falls through to type checks on
+  byte@+7 (only types `0x14`/`0x76`, or a bitmask set, can pass, then
+  requiring byte@+0xb bit0 or byte@+0xc bit0 respectively).
+
+Next: focused DBT witness (`XENORA_V77D_INT3_TRACE`) logging only failing
+gate/de10 outcomes with descriptor bytes at hit time, via
+`XENORA_PHOENIX_TRACE_RANGE=15034beb0:15034c100:150cc2834` (run 48). The
+descriptor's producer side (which Xenora service/result fills it) is the
+fix target once the failing field is observed.

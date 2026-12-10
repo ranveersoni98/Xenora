@@ -489,6 +489,24 @@ mod review {
         assert_eq!(xenora_ref::execute(FIXTURE, input).unwrap(), expected);
     }
 
+    #[test]
+    fn add_nc_vop3_unused_src2_zero_matches_hand_derived_sum() {
+        let mut code = FIXTURE.to_vec();
+        let second = u32::from_le_bytes(code[24..28].try_into().unwrap());
+        assert_eq!((second >> 18) & 0x1ff, 128);
+        code[24..28].copy_from_slice(&(second & !(0x1ff << 18)).to_le_bytes());
+        let input = [0, 1, 0xedcb_a988, u32::MAX];
+        let expected: Vec<_> = input
+            .iter()
+            .map(|&value| value.wrapping_add(0x1234_5678))
+            .collect();
+        verify(&code, &input, Some(&expected));
+
+        let invalid = second & !(0x1ff << 18) | (1 << 18);
+        code[24..28].copy_from_slice(&invalid.to_le_bytes());
+        verify(&code, &input, None);
+    }
+
     const DATA_SHARE_FIXTURE: &[u8] = include_bytes!("../../fixtures/rdna2/data-share.bin");
     const DATA_SHARE_ATOMIC_FIXTURE: &[u8] =
         include_bytes!("../../fixtures/rdna2/data-share-atomic.bin");

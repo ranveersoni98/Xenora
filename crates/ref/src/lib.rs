@@ -3330,13 +3330,15 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         resource,
                         width: BufferLoadWidth::Dword,
                     },
-                    0x34 if !glc && data.is_multiple_of(2) => Op::Load {
+                    // ISA §§3.6.1/3.6.4: no VGPR alignment restriction on
+                    // multiword loads; the destination span must be in range.
+                    0x34 if !glc && data.checked_add(1).is_some() => Op::Load {
                         data,
                         index,
                         resource,
                         width: BufferLoadWidth::Dwordx2,
                     },
-                    0x38 if !glc && data.is_multiple_of(4) => Op::Load {
+                    0x38 if !glc && data.checked_add(3).is_some() => Op::Load {
                         data,
                         index,
                         resource,
@@ -4100,7 +4102,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             }
             // Guide §§12.7.1, 12.9.1, 12.12 and 13.3.4: VOP3A extends
             // VOP2 by 0x100 and preserves the VOPC opcode. This subset
-            // fixes unused SRC2 to inline 0 and excludes FP ABS/NEG/OMOD,
+            // fixes unused SRC2 to inline 0 (or zero for V_ADD_NC_U32) and excludes FP ABS/NEG/OMOD,
             // halfword OP_SEL, and CLAMP (integer saturation or FP compare
             // exceptions, §6.5).
             [
@@ -4126,7 +4128,8 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 // SRC2 is inline zero, OMOD/CLAMP/OP_SEL are clear, and the
                 // unused third input has neither ABS nor NEG. For integer
                 // compares every input modifier is clear as well.
-                let modifiers_valid = flags & 0x9f == 0x02
+                let unused_zero_for_add = opcode == 293 && flags & 0x9f == 0 && src2 == 0;
+                let modifiers_valid = (flags & 0x9f == 0x02 || unused_zero_for_add)
                     && hi & 0xfc == 0
                     && modifier_byte & 0xf8 == 0
                     && abs & 4 == 0

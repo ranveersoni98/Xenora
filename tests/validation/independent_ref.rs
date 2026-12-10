@@ -5385,8 +5385,14 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 10 if index == 0 && resource == 0 => load_width(LoadWidth::U16),
                 11 if index == 0 && resource == 0 => load_width(LoadWidth::S16),
                 12 if resource == 0 => load_width(LoadWidth::Dword),
-                13 if resource == 0 && data.is_multiple_of(2) => load_width(LoadWidth::Dwordx2),
-                14 if resource == 0 && data.is_multiple_of(4) => load_width(LoadWidth::Dwordx4),
+                // ISA §§3.6.1/3.6.4: multiword loads have no VGPR alignment
+                // restriction; the destination span must be in range.
+                13 if resource == 0 && data.checked_add(1).is_some() => {
+                    load_width(LoadWidth::Dwordx2)
+                }
+                14 if resource == 0 && data.checked_add(3).is_some() => {
+                    load_width(LoadWidth::Dwordx4)
+                }
                 24 if index == 0 && resource == 4 => store_width(StoreWidth::Byte),
                 26 if index == 0 && resource == 4 => store_width(StoreWidth::Short),
                 28 if resource == 4 => store_width(StoreWidth::Dword),
@@ -6077,9 +6083,13 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             }
             return Ok((Insn::VUnary(opcode - 384, dst, CmpSrc::Vgpr(src0 as u8)), 8));
         }
+        // RDNA 2 ISA §12.7.1 re-encodes VOP2 as VOP3. ADD_NC has two
+        // operands, so the unused SRC2 may carry the zero selector or the
+        // assembler's inline-zero selector in this reviewed subset.
+        let unused_src2 = (second >> 18) & 0x1ff;
         if first & 0xf800 != 0
             || second & 0x1800_0000 != 0
-            || (second >> 18) & 0x1ff != 128
+            || (unused_src2 != 128 && !(opcode == 293 && unused_src2 == 0))
             || src0 < 256
             || src1 < 256
             || abs & 4 != 0

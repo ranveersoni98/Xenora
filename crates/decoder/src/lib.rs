@@ -623,7 +623,14 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 "buffer_load_dwordx4"
             };
             let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
-            if !data.is_multiple_of(dwords) || data.checked_add(dwords - 1).is_none() {
+            // RDNA 2 ISA §3.6.4: operations using VGPR pairs have no
+            // alignment restrictions, and §3.6.1 requires only that the
+            // whole destination span (VDST..VDST+3 for DWORDX4) be in
+            // range. Multiword loads therefore admit any data register
+            // with an in-range span; stores remain aligned in this subset.
+            if (store && !data.is_multiple_of(dwords))
+                || data.checked_add(dwords - 1).is_none()
+            {
                 return Err(unsupported(
                     mnemonic,
                     "expected an aligned consecutive VGPR range",

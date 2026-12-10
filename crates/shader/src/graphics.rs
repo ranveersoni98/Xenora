@@ -805,7 +805,28 @@ pub fn compile_graphics_with_stage_abi(
         }
     } else {
         if has_sampling {
-            params.extend(phoenix_v374_sample_parameters(&pixel_abi.texture_bindings));
+            let mut array_textures: std::collections::BTreeSet<u8> = pixel
+                .values
+                .iter()
+                .filter_map(|(_, op)| match op {
+                    Op::TexelLoad { slice: Some(_), texture_index, .. } => Some(*texture_index),
+                    Op::TexelLoadFail { texture_index, .. } => Some(*texture_index),
+                    _ => None,
+                })
+                .collect();
+            for (_, op) in &pixel.values {
+                match op {
+                    Op::Sample2d { texture_index, .. }
+                    | Op::Sample2dImplicit { texture_index, .. } => {
+                        array_textures.remove(texture_index);
+                    }
+                    _ => {}
+                }
+            }
+            params.extend(phoenix_v374_sample_parameters_with_array(
+                &pixel_abi.texture_bindings,
+                &array_textures,
+            ));
         }
         for buffer in &pixel_abi.constant_buffers {
             params.push(format!(
@@ -3340,12 +3361,15 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!("image_load.2d tex{texture_index}, ({u}, {v})"),
                 match slice {
                     None => format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v}))) : float4(0.0f))"),
-                    Some(z) => format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height() && as_type<uint>({z}) < tex{texture_index}.get_depth()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v})), as_type<uint>({z})) : float4(0.0f))"),
+                    // DIM5 array load: the texture is declared
+                    // texture2d_array (see phoenix_v374_sample_parameters),
+                    // whose slice bound is get_array_size(), not get_depth().
+                    Some(z) => format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height() && as_type<uint>({z}) < tex{texture_index}.get_array_size()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v})), as_type<uint>({z})) : float4(0.0f))"),
                 },
             ),
             Op::TexelLoadFail{u,v,slice,texture_index} => (
                 format!("image_load.tfe tex{texture_index}, ({u}, {v}, {slice})"),
-                format!("((as_type<uint>({u}) >= tex{texture_index}.get_width() || as_type<uint>({v}) >= tex{texture_index}.get_height() || as_type<uint>({slice}) >= tex{texture_index}.get_depth()) ? 1.0f : 0.0f)"),
+                format!("((as_type<uint>({u}) >= tex{texture_index}.get_width() || as_type<uint>({v}) >= tex{texture_index}.get_height() || as_type<uint>({slice}) >= tex{texture_index}.get_array_size()) ? 1.0f : 0.0f)"),
             ),
             Op::SampleChannel { sample, component } => (
                 format!("extract.f32 {sample}[{component}]"),
@@ -4165,9 +4189,26 @@ fn phoenix_v28_scalar_descriptor_overlap(){
 // Textures and samplers occupy independent binding namespaces. A shader
 // may sample two textures with one sampler, or one texture with two samplers.
 fn phoenix_v374_sample_parameters(bindings:&[TextureBinding])->Vec<String>{
+    phoenix_v374_sample_parameters_with_array(bindings, &std::collections::BTreeSet::new())
+}
+
+// Textures loaded through the DIM5 array form (TexelLoad with a slice, or
+// its TFE fail-flag companion) are declared texture2d_array so the
+// emitted read(coord, slice) and get_array_size() bounds check are valid
+// Metal. A texture also sampled through Sample2d/Sample2dImplicit keeps
+// the plain texture2d declaration (mixed use stays unsupported, as
+// before) because sampled array reads would need a slice argument the
+// sampled ops do not carry.
+fn phoenix_v374_sample_parameters_with_array(bindings:&[TextureBinding], array_textures:&std::collections::BTreeSet<u8>)->Vec<String>{
     let textures:std::collections::BTreeSet<_>=bindings.iter().map(|b|b.texture).collect();
     let samplers:std::collections::BTreeSet<_>=bindings.iter().map(|b|b.sampler_index).collect();
-    textures.into_iter().map(|texture|format!("texture2d<float, access::sample> tex{texture} [[texture({texture})]]"))
+    textures.into_iter().map(|texture|{
+        if array_textures.contains(&texture) {
+            format!("texture2d_array<float, access::sample> tex{texture} [[texture({texture})]]")
+        } else {
+            format!("texture2d<float, access::sample> tex{texture} [[texture({texture})]]")
+        }
+    })
         .chain(samplers.into_iter().map(|sampler|format!("sampler samp{sampler} [[sampler({sampler})]]"))).collect()
 }
 #[cfg(test)]

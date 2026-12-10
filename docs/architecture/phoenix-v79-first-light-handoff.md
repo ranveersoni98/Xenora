@@ -65,16 +65,28 @@ reached in that log; V79 reruns the full suite.
   Metal-variant validation of the new cases remains ignored/skipped
   in that suite run (not counted as passed).
 
-## Batch 1 — in progress at takeover
+## Batch 1 — SMEM refusal, HUD, pacing (`71b528a62`)
 
 - **P0-B (SMEM x8):** `s_buffer_load_dwordx8` (and x16) decode at ISA
   level but are outside the documented supported subset
   (`docs/shaders/scalar-memory.md`: "other widths … are refused";
   supported widths are dword/x2/x4). The synthetic compiler admitted
-  x8/x16. Fix: refuse `dwords` outside {1,2,4} in the synthetic
-  compiler's scalar-buffer-load arm at the instruction offset.
-  Status: code change made; full semantic-review rerun pending
-  (GPU job in progress at time of writing — see gate log below).
+  x8/x16. Fix landed in `71b528a62`: refuse `dwords` outside {1,2,4}
+  in the synthetic compiler's scalar-buffer-load arm at the
+  instruction offset. Gate: `smem_buffer` exit 0 — 3 passed,
+  1 ignored (Metal variant not counted). Full
+  `xenora-semantic-review` rerun remains pending (see gate log).
+- **HUD (`71b528a62`):** `developerHUDProperties` wired via
+  `XENORA_METAL_HUD` in `crates/metal/src/presentation.rs`
+  (`cargo check -p xenora` exit 0, gate log below);
+  `MTL_HUD_ENABLED=1` in the launch script remains the primary path.
+- **Pacing P1/P2 (`71b528a62`):** window frames bypass redundant
+  headless verification except a sampled 1-in-120; the
+  `present_window` drain is latest-wins with dropped-frame
+  accounting (`presented + dropped == sent`) and the test invariant
+  was updated to match. The window GPU test rerun is **still
+  pending** (PE GPU job held the device) — recorded as pending,
+  not passed; only the `cargo check` compile gate is claimed.
 - **P0-D (wave98 VM descriptor):** explicit evidence blocker retained.
   Reconstruction (git history): the test was correct when introduced
   (`8db37066f`); `dce49a3c1` re-added the native
@@ -95,7 +107,8 @@ reached in that log; V79 reruns the full suite.
   path) is **missing**: the only production-binary ordinary-D3D12 Metal
   test asserts no pixels and is `#[ignore]`
   (`phoenix_d3d12_dxgi_present.rs:64-101`); its in-process sibling
-  (`:105`) has the exact-pixel asserts but is also ignored. Tier-B
+  (`:105`) has the exact-pixel asserts but is also ignored.
+  (Superseded by Batch 3, `854754244`, below.) Tier-B
   harness tests (`phoenix_v39_production_draw.rs`) prove the production
   Metal backend with exact pixels but never through PE startup/entry.
   M3 (10 and 120 distinct verified frames) is **missing on any
@@ -110,6 +123,62 @@ reached in that log; V79 reruns the full suite.
   the production-binary Metal present test, remove the silent skip,
   and add the targets to `scripts/test-gpu.sh`. M5 pacing
   instrumentation audit still running.
+
+## Batch 2 — HostCom budget split, heap query, A8_UNORM, IA diagnostics (`bb18c7fd4`, `5b5f382c1`)
+
+- **HostCom budget (`bb18c7fd4`):** COM object vtables now allocate
+  as `AllocationKind::HostCom` (1 GiB bound, 262,144-region cap
+  shared with Heap) instead of consuming the 64 MiB guest Heap
+  budget; the release path accepts HostCom through the existing
+  heap-release destroy code.
+- **Heap-size query + A8_UNORM + IA (`5b5f382c1`):**
+  `heap_allocation_size` accepts HostCom vtables under
+  `PROCESS_HEAP`; format 65 (`A8_UNORM`, 1 bpp, public
+  `dxgiformat.h`) is admitted on the V36.6 color path with the
+  `PreparedRenderTargetFormat::from_dxgi` R8Unorm mapping; the
+  V44 explicit-subset gate is split into per-conjunct
+  `Unsupported` messages (same semantics and order) so reject
+  clusters are attributable per conjunct.
+- **Sustained-run evidence (maintainer PE runs; operational
+  context, not a hardware/spec agreement claim):** the old binary
+  faulted `E_OUTOFMEMORY` ×8168 at ~15k live pipelines (first at
+  log line 305550) and the guest then INT3-asserted. The HostCom
+  binary run recorded `OOM_COUNT=0` and passed that point,
+  faulting later at `CreateRtvHeap` with `E_INVALIDARG` from a
+  mis-parsed standard descriptor (caller `0x151f75fb4`, verified
+  `pe-hostcom2.log:829451`); fixed via a per-caller Standard16
+  layout policy in the launch script. That script lives under
+  ignored `artifacts/` — it is **not** a committed change, and no
+  committed code adopts the per-caller policy.
+- **Gate:** `graphics_d3d12` suite — 9 passed, 3 ignored (not
+  counted). Guest heap contracts (crt heap-fill, process-heap)
+  verified unchanged in `bb18c7fd4`.
+
+## Batch 3 — M1 production-binary exact pixels (`854754244`)
+
+- `xenora run --pixels` (hosted Metal) emits per-frame
+  sha256/rgba lines on stdout (pe-session protocol), mutually
+  exclusive with `--present-window` and explicit resolutions, and
+  forwarded to the supervisor worker.
+- The production-binary ordinary-D3D12 Metal present test now
+  verifies exact per-frame pixels and hashes through the CLI
+  (closes the Batch 1 census gap at
+  `phoenix_d3d12_dxgi_present.rs:64-101`).
+- Gates (all with Metal validation requested): `phoenix_d3d12_dxgi_present`
+  2 passed; `phoenix_v39_production_draw` 3 passed; `pe_session`
+  (run `--ignored`) 4 passed, 18 filtered out. The three targets
+  are wired into `scripts/test-gpu.sh`.
+
+## V66/V70 design — three families, diagnostic-gated (not implemented)
+
+Reject clusters from Burst C name three families, now ledger-filed
+as `V79-V66F1/F2/F3`: (F1) V66 derived-pointer, (F2) V66
+dynamic-descriptor, (F3) V70 dynamic-sampler. Sequencing is
+diagnostic-gated: a **writer census first** (who writes and
+consumes the dynamic pointer/descriptor/sampler state in the
+guest, from traces/logs), then per-family diagnostics, and only
+then any admission widening with an independent oracle. No code
+change is claimed for these families in this batch.
 
 ## Batch candidates from decoder inventory (read-only census complete)
 
@@ -158,6 +227,7 @@ gate alone would only move rejects downstream. Sequenced future
 work: (1) observe guest >1-RTV convention + blend state from logs,
 (2) decoder/shader MRT4–7 widening, (3) Metal prepared MRT draw,
 (4) OM binding array, (5) only then open V36/V44 gates.
+(Ledger row `V79-MRT`; assessed not viable this batch, unchanged.)
 
 ## Gate log (exact commands, exit codes preserved)
 
@@ -177,6 +247,8 @@ the log under ignored `artifacts/phoenix-v79/`).
 | `cargo test --locked -p xenora --test phoenix_d3d12_dxgi_present -- --ignored` (MTL validation env) | M1 batch | 2 passed — production `xenora run --pixels` verifies exact per-frame pixels through the CLI |
 | `cargo test --locked -p xenora --test phoenix_v39_production_draw` (MTL validation env) | M1 batch | 3 passed |
 | `cargo test --locked -p xenora --test pe_session -- --ignored` | M1 batch | 4 passed, 18 filtered out |
+| `cargo test --locked -p xenora-loader --test graphics_d3d12` (`gate-graphics-hostcom.log`) | `5b5f382c1` | 9 passed, 3 ignored (not counted) |
+| crt heap-fill + process-heap filtered runs (`gate-crt.log`, `gate-x15heap.log`) | `bb18c7fd4` | 1 passed each; guest heap contracts unchanged |
 | Full `cargo test --locked -p xenora-semantic-review` | Batch 1 | pending full rerun after PE GPU job clears |
 
 ## Limits

@@ -11324,15 +11324,17 @@ impl ConsoleSamplerRejection {
 
 
 fn phoenix_v36_6_sampler_address_word(index:usize, word:u32, enabled:bool)->bool {
-    enabled && (6..=8).contains(&index) && matches!(word,1|2|3)
+    // PHOENIX_V77_SAMPLER_BORDER: the guest's warmup sampler uses address
+    // mode 4 (BORDER) on all axes (run 55 witness); 5 is MIRROR_ONCE.
+    enabled && (6..=8).contains(&index) && (1..=5).contains(&word)
 }
 
 #[cfg(test)]
 #[test]
 fn phoenix_v36_6_sampler_address_modes(){
     for i in 6..=8 {
-        for v in 1..=3 {assert!(phoenix_v36_6_sampler_address_word(i,v,true));}
-        for v in [0,4,5,6,7,8,u32::MAX] {assert!(!phoenix_v36_6_sampler_address_word(i,v,true));}
+        for v in 1..=5 {assert!(phoenix_v36_6_sampler_address_word(i,v,true));}
+        for v in [0,6,7,8,u32::MAX] {assert!(!phoenix_v36_6_sampler_address_word(i,v,true));}
         assert!(!phoenix_v36_6_sampler_address_word(i,3,false));
     }
     assert!(!phoenix_v36_6_sampler_address_word(5,3,true));
@@ -11344,7 +11346,7 @@ fn phoenix_v36_6_sampler_address_modes(){
 // Only plain point/bilinear modes are translated; no guessed anisotropy,
 // comparison, reduction, or alternate border semantics.
 fn phoenix_v368_sampler(words:&[u32;21])->Result<SamplerDesc,GraphicsError>{
-    if words[0]!=0||words[1]>1||words[2]>1||words[3]>2||words[5]!=0||words[13]!=1||!matches!(words[16],0|1|8)||!words[6..9].iter().all(|x|(1..=3).contains(x))||words[11]!=0||words[12]!=0||words[9]!=0{return Err(GraphicsError::Unsupported("V36.8 console sampler mode"));}
+    if words[0]!=0||words[1]>1||words[2]>1||words[3]>2||words[5]!=0||words[13]!=1||!matches!(words[16],0|1|8)||!words[6..9].iter().all(|x|(1..=5).contains(x))||words[11]!=0||words[12]!=0||words[9]!=0{return Err(GraphicsError::Unsupported("V36.8 console sampler mode"));}
     let max=f32::from_bits(words[10]);if !max.is_finite()||max<0.0{return Err(GraphicsError::InvalidDescriptor);}
     Ok(SamplerDesc{filter:(words[2]<<4)|(words[1]<<2)|u32::from(words[3]==2),address_u:words[6],address_v:words[7],address_w:words[8],mip_lod_bias:0.0,min_lod:0.0,max_lod:if words[3]==0{0.0}else{max},border_color:[0.;4]})
 }

@@ -1637,13 +1637,15 @@ end-of-file indicator follows ISO C: a read that meets the end sets it, so
 a last line without a newline sets it while one that ends at a line feed
 does not. `scanf` is not provided. Wide input and output in the C locale are in the wide stream io section below.
 
-Everything else that is not modelled stops the guest with the runtime-limit
-fault and writes nothing, so that nothing is printed wrongly: the
-floating-point types (`e`, `f`, `g`, `a`), wide characters and strings (`C`,
-`S`, `lc`, `ls`), a locale object, option bits other than the three that do
-not affect these conversions, a pointer that is no stream, writing `stdin`,
-an index above 2, more than 1 MiB in one call, and output past the 16 MiB
-bound.
+The floating-point types (`e`, `f`, `g`, `a`) and the wide characters and
+strings (`C`, `S`, `lc`, `ls`) are modelled with the measured default
+conversion (see `crt_format.rs` in the loader); an unreadable wide-string
+pointer faults like an unreadable `%s`. Everything else that is not
+modelled stops the guest with the runtime-limit fault and writes nothing,
+so that nothing is printed wrongly: a locale object, option bits other than
+the three that do not affect these conversions, a pointer that is no
+stream, writing `stdin`, an index above 2, more than 1 MiB in one call, and
+output past the 16 MiB bound.
 
 Choices where the documentation leaves room, each marked in the source:
 `%p` prints sixteen upper-case hexadecimal digits; `0` pads a character and

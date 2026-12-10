@@ -285,7 +285,9 @@ fn a_stream_whose_file_was_deleted_fails_cleanly() {
 
 /// A `FILE` object comes from the process heap. When the heap has no room for
 /// one, `fopen` fails with `ENOMEM` and has neither created the file nor
-/// destroyed the contents of an existing one. The heap holds 4,096 blocks.
+/// destroyed the contents of an existing one. The heap's region-count bound
+/// is 262,144 (see `PHOENIX_V70_CAPACITY` in `memory.rs`); the binding limit
+/// for one-byte blocks is the 64 MiB per-kind byte budget.
 #[test]
 fn an_fopen_that_cannot_allocate_leaves_the_drive_alone() {
     let mut guest = guest();
@@ -303,7 +305,7 @@ fn an_fopen_that_cannot_allocate_leaves_the_drive_alone() {
             break;
         }
         blocks.push(block);
-        assert!(blocks.len() <= 4096, "the heap never filled");
+        assert!(blocks.len() <= 262_144, "the heap never filled");
     }
     for (name, mode) in [
         ("new.txt", "w"),

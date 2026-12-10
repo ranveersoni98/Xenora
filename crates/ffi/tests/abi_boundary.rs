@@ -466,7 +466,7 @@ fn vibration_poll_validates_pointer_and_slot() {
 }
 
 #[test]
-fn audio_reinit_resets_counters_queue_and_playback_controls() {
+fn audio_reinit_preserves_controls_and_total() {
     let session = create();
     assert_eq!(
         xenora_session_audio_init(session, 48_000, 2, XENORA_AUDIO_FORMAT_PCM_S16LE),
@@ -485,8 +485,9 @@ fn audio_reinit_resets_counters_queue_and_playback_controls() {
     );
     assert_eq!((queued, total), (8, 8));
 
-    // Re-initialization starts a fresh stream: counters, queue and the
-    // mute/volume controls all return to their initial values.
+    // Re-initialization discards queued PCM and resets the underrun count,
+    // but preserves volume, mute state and the cumulative submitted-byte
+    // total, as documented in xenora.h.
     assert_eq!(
         xenora_session_audio_init(session, 44_100, 1, XENORA_AUDIO_FORMAT_PCM_S16LE),
         XENORA_OK
@@ -496,7 +497,7 @@ fn audio_reinit_resets_counters_queue_and_playback_controls() {
         unsafe { xenora_session_audio_status(session, &mut queued, &mut underruns, &mut total) },
         XENORA_OK
     );
-    assert_eq!((queued, underruns, total), (0, 0, 0));
+    assert_eq!((queued, underruns, total), (0, 0, 8));
 
     assert_eq!(
         unsafe { xenora_session_audio_submit(session, pcm.as_ptr(), 4) },
@@ -509,7 +510,7 @@ fn audio_reinit_resets_counters_queue_and_playback_controls() {
         XENORA_OK
     );
     assert_eq!(supplied, 4);
-    assert_eq!(out, [1, 0, 2, 0], "re-init must clear the previous mute");
+    assert_eq!(out, [0, 0, 0, 0], "re-init must preserve the previous mute");
     assert_eq!(xenora_session_destroy(session), XENORA_OK);
 }
 

@@ -1430,6 +1430,14 @@ fn every_declared_form_is_executed_by_a_fixture() {
         Op::Cld,
         Op::Std,
         Op::Cmpxchg8b,
+        // CLZERO zeroes 64 bytes at RAX and CLWB/CLFLUSHOPT are cache
+        // maintenance over a memory operand; none fits this harness's
+        // operand model. They are executed by the decoder/executor unit
+        // tests in `x86_exec.rs` and the DBT tests in `dbt.rs`, which this
+        // fixture scan does not read.
+        Op::Clzero,
+        Op::Clwb,
+        Op::Clflushopt,
     ];
     let mut missing: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (index, form) in FORMS.iter().enumerate() {

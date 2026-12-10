@@ -288,18 +288,24 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
 
     // PHOENIX_V70_FMAC_VOP3: GFX10 VOP3A v_fmac_f32 (opcode 299,
     // bits 16-25 = 0x12b; RDNA2 meta V_FMAC_F32 bits 0xd52b0000):
-    // vdst = vdst + vsrc0 * vsrc1, no modifiers, SRC2 unused. Maps to the
-    // existing NativeFmacF32 contract (graphics lifter already executes
-    // the accumulator form). Bounded: modifier bits in dword0 [15:8]
-    // clear, SRC0 scalar/VGPR/fp32-inline, SRC1 a VGPR, SRC2 field zero.
+    // vdst = vdst + vsrc0 * vsrc1, SRC2 unused. Maps to the existing
+    // NativeFmacF32 contract (graphics lifter already executes the
+    // accumulator form). ABS/NEG/OMOD/CLAMP modifiers ride along (V71);
+    // OP_SEL bits (dword0 11-14) remain refused. Sources: scalar/VGPR/
+    // fp32-inline, inline zero, or one literal word (selector 255).
     if first&0xffff_0000==0xd52b_0000 {
-        // OP_SEL lives in dword0 bits 11-14 and is not modeled; ABS
-        // (bits 8-10), CLAMP (bit 15) ride along and are extracted below.
         if (first>>8)&0x78!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifiers are outside the bounded contract"));}
         let second=word(bytes,8)?;
-        fn fmac_src(sel:u32)->Result<VectorSource,DecodeErrorKind>{
+        fn fmac_src(sel:u32,bytes:&[u8],len:&mut u8)->Result<VectorSource,DecodeErrorKind>{
+            if sel==255 {
+                if *len>8 {return Err(unsupported("v_fmac_f32","only one literal source"));}
+                *len=12;
+                return Ok(VectorSource::Immediate(word(bytes,12)?));
+            }
             if let Some(bits)=phoenix_v13_fp32_inline(sel){
                 Ok(VectorSource::Immediate(bits))
+            }else if sel==128 {
+                Ok(VectorSource::Immediate(0))
             }else if sel<=105 {
                 Ok(VectorSource::Scalar(sel as u8))
             }else if (256..=511).contains(&sel) {
@@ -308,8 +314,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 Err(unsupported("v_fmac_f32","unsupported source selector"))
             }
         }
-        let src0=fmac_src(second&0x1ff)?;
-        let src1=fmac_src((second>>9)&0x1ff)?;
+        let mut len=8u8;
+        let src0=fmac_src(second&0x1ff,bytes,&mut len)?;
+        let src1=fmac_src((second>>9)&0x1ff,bytes,&mut len)?;
         if !matches!((second>>18)&0x1ff,0|128) {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
 
         // PHOENIX_V71_OMOD: OMOD is dword1 bits 27-28 (0 none, 1 mul:2,
@@ -317,7 +324,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         // applied after OMOD. ABS/NEG source modifiers ride along.
         let abs=((first>>8)&7)as u8; let neg=((second>>29)&7)as u8;
         let omod=((second>>27)&3)as u8; let clamp=(first>>15)&1!=0;
-        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1,abs,neg,omod,clamp},8));
+        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1,abs,neg,omod,clamp},len));
     }
 
     // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),

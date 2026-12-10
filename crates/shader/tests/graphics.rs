@@ -456,6 +456,27 @@ fn compiles_cndmask_select_on_vector_compare() {
     let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
         .expect("compare + cndmask select compiles");
     assert!(compiled.ir.contains("select"), "{}", compiled.ir);
+
+    // V77-D: the E64 (VOP3) form with the guest SRC2 encoding (bit 18 =
+    // vcc_lo) selects identically: v_cndmask_b32_e64 v4, v2, v6, vcc_lo.
+    let words_e64: [u32; 12] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xc8100200, // v_interp_p1 v4, v0, attr0.z
+        0xc8110201, // v_interp_p2 v4, v1, attr0.z
+        0xc8180300, // v_interp_p1 v6, v0, attr0.w
+        0xc8190301, // v_interp_p2 v6, v1, attr0.w
+        0x7c0a0880, // v_cmp_lg_f32 vcc, 0, v4
+        0xd5010004, // v_cndmask_b32_e64 word 0: dst v4, opcode 257
+        0x00000c02, // word 1: src0 v2, src1 v6, SRC2 vcc_lo (bit18 = 0)
+        0xf800180f, // exp mrt0, v4, v4, v4, v4 done vm (word 0)
+        0x04040404, // exp sources
+        0xbf810000,
+    ];
+    let ps_e64: Vec<u8> = words_e64.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled_e64 = compile_graphics(Gfx1030, VARYING_VS, &ps_e64)
+        .expect("compare + E64 cndmask select compiles");
+    assert!(compiled_e64.ir.contains("select"), "{}", compiled_e64.ir);
 }
 
 #[test]

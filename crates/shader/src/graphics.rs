@@ -2251,6 +2251,19 @@ fn lift(
                 registers[usize::from(dst)] =
                     Some(ir.push(Some(offset), Op::LaneSelect(predicate, a, b)));
             }
+            // V77-D: VOP3 (E64) form of the same select, with VGPR numeric
+            // sources and the vcc_lo lane mask in SRC2 (decoder-enforced).
+            // Operand order matches the proven E32 form above.
+            Instruction::VectorCndmaskVop3 { dst, src0, src1, .. } => {
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
+                }
+                let predicate = lane_vcc.ok_or_else(|| error("V70 cndmask reads unbound VCC"))?;
+                let a = read(src0)?;
+                let b = read(src1)?;
+                registers[usize::from(dst)] =
+                    Some(ir.push(Some(offset), Op::LaneSelect(predicate, a, b)));
+            }
             Instruction::VectorAlu {
                 op,
                 dst,

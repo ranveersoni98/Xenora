@@ -1212,12 +1212,12 @@ impl NativeCompute {
         // equivalent. The guest creates a 256x256 single-sample RT of this
         // format during warmup and traps on the resulting DXGI_ERROR_-
         // INVALID_CALL if placement refuses it (run 49 witness).
-        if !matches!((depth,samples,format),(true,_,20)|(false,1,10|26|34|42|62|65|87)|(false,2|4|8,28)){return Err(MetalError::new("V37.0 placement","format/sample mismatch"));}
+        if !matches!((depth,samples,format),(true,_,20)|(false,1,10|26|34|35|42|62|65|87)|(false,2|4|8,28)){return Err(MetalError::new("V37.0 placement","format/sample mismatch"));}
 
         if width==0||height==0||!matches!(samples,1|2|4|8)||mip_levels==0||mip_levels>16||(samples>1&&mip_levels!=1)||bytes==0||bytes>128*1024*1024||width.checked_mul(height).and_then(|p|p.checked_mul(samples)).and_then(|p|p.checked_mul(if depth{8}else if format==65||format==62{1}else if format==10{8}else{4})).is_none_or(|p|p>bytes){return Err(MetalError::new("MSAA placement","invalid shape or budget"));}
         let device=self.device();if !device.supportsTextureSampleCount(samples){return Err(MetalError::new("MSAA placement","unsupported sample count"));}
         let desc=MTLTextureDescriptor::new();desc.setTextureType(if samples==1{objc2_metal::MTLTextureType::Type2D}else{objc2_metal::MTLTextureType::Type2DMultisample});
-        desc.setPixelFormat(if depth{MTLPixelFormat::Depth32Float_Stencil8}else if format==65{MTLPixelFormat::R8Unorm}else if format==87{MTLPixelFormat::BGRA8Unorm}else if format==10{MTLPixelFormat::RGBA16Float}else if format==34{MTLPixelFormat::RG16Float}else if format==62{MTLPixelFormat::R8Uint}else if format==42{MTLPixelFormat::R32Uint}else if format==26{MTLPixelFormat::R32Uint}else{MTLPixelFormat::RGBA8Unorm});
+        desc.setPixelFormat(if depth{MTLPixelFormat::Depth32Float_Stencil8}else if format==65{MTLPixelFormat::R8Unorm}else if format==87{MTLPixelFormat::BGRA8Unorm}else if format==10{MTLPixelFormat::RGBA16Float}else if format==34{MTLPixelFormat::RG16Float}else if format==35{MTLPixelFormat::RG16Unorm}else if format==62{MTLPixelFormat::R8Uint}else if format==42{MTLPixelFormat::R32Uint}else if format==26{MTLPixelFormat::R32Uint}else{MTLPixelFormat::RGBA8Unorm});
         // SAFETY: positive, bounded dimensions and supported sample count.
         unsafe{desc.setWidth(width);desc.setHeight(height);desc.setSampleCount(samples);desc.setMipmapLevelCount(mip_levels);}
         desc.setStorageMode(MTLStorageMode::Private);desc.setResourceOptions(MTLResourceOptions::StorageModePrivate);desc.setUsage(MTLTextureUsage::RenderTarget|MTLTextureUsage::ShaderRead);

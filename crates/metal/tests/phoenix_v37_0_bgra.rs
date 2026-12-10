@@ -19,4 +19,7 @@ fn phoenix_v77_fmt34_r16g16_float_placement(){
     let gpu=NativeCompute::new().unwrap();
     assert!(gpu.phoenix_v370_place_typed(17,9,1,false,65536,None,34,1).is_ok());
     assert!(gpu.phoenix_v370_place_typed(17,9,1,false,4,None,34,1).is_err());
+    // DXGI 35 (R16G16_UNORM) likewise, as RG16Unorm (run 51 witness).
+    assert!(gpu.phoenix_v370_place_typed(17,9,1,false,65536,None,35,1).is_ok());
+    assert!(gpu.phoenix_v370_place_typed(17,9,1,false,4,None,35,1).is_err());
 }

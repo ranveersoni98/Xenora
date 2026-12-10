@@ -10,7 +10,7 @@ use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CGSize;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLoadAction, MTLOrigin, MTLPixelFormat,
@@ -379,6 +379,19 @@ impl NativeCompute {
             layer.setAllowsNextDrawableTimeout(true);
             layer.setPresentsWithTransaction(false);
             layer.setDrawableSize(CGSize::new(width as f64, height as f64));
+            // Programmatic Metal HUD fallback, equivalent to MTL_HUD_ENABLED=1
+            // (the launch-script env remains the primary path; default OFF here).
+            if std::env::var_os("XENORA_METAL_HUD").is_some_and(|value| value != "0") {
+                let mode_key = NSString::from_str("mode");
+                let mode_value = NSString::from_str("default");
+                let hud_properties = NSDictionary::<NSString, NSString>::from_slices(
+                    &[&*mode_key],
+                    &[&*mode_value],
+                );
+                // SAFETY: `hud_properties` holds NSString keys/values, valid as the
+                // `AnyObject` generics the binding expects; the property copies on set.
+                unsafe { layer.setDeveloperHUDProperties(Some(hud_properties.cast_unchecked())) };
+            }
             self.new_presenter(PresentTarget::Layer { layer }, width, height)
         })
     }

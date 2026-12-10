@@ -5594,6 +5594,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 dwords,
                 ..
             } => {
+                // Supported subset (docs/shaders/scalar-memory.md): only
+                // dword, dwordx2 and dwordx4 are admitted here; other widths
+                // (x8/x16) decode at ISA level but are refused at this offset.
+                if !matches!(dwords, 1 | 2 | 4) {
+                    return Err(error(
+                        "scalar buffer load width is outside the supported subset",
+                    ));
+                }
                 if dst < 8 {
                     return Err(error("scalar load would modify a resource descriptor"));
                 }

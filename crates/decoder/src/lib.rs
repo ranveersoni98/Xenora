@@ -1476,6 +1476,14 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
                 ));
             }
+            // Integer unary ops do not read float inline constants
+            // (selectors 240-248); the reference refuses them there.
+            OperandRule::Vop1Vgpr if matches!(first & 0x1ff, 240..=248) => {
+                return Err(unsupported(
+                    op.assembly_name(),
+                    "expected an integer source",
+                ));
+            }
             _ => {}
         }
         let (src, len) = vector_src0(first, bytes, op.assembly_name())?;

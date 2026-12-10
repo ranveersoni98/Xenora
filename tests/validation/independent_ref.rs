@@ -24,7 +24,8 @@
 //! widened input; NaN inputs and integer inline constants are refused), the
 //! integer to binary32 conversions CVT_F32_I32, CVT_F32_U32 and
 //! CVT_F32_UBYTE0-3 (a power-of-two search and integer division with
-//! round-to-nearest-even on the remainder) and SWAP_B32 (VGPR SRC0),
+//! round-to-nearest-even on the remainder), SWAP_B32 (VGPR SRC0) and
+//! READFIRSTLANE_B32 (VOP1 opcode 2, SGPR destination: lane 0's SRC0),
 //! VOP2 bitwise, shift and arithmetic-shift, the VOP2 binary32 forms
 //! ADD/SUB/SUBREV/MUL/MUL_LEGACY/MIN/MAX_F32 (host binary32 arithmetic; subnormal and
 //! NaN inputs, signalling NaNs to MIN/MAX, NaN results and results below
@@ -197,6 +198,9 @@ enum Insn {
     VUnary(u32, u8, CmpSrc),
     /// `v_swap_b32 vD, vS` (VOP1 opcode 101).
     VSwap(u8, u8),
+    /// `v_readfirstlane_b32 sD, SRC0` (VOP1 opcode 2): the SGPR destination
+    /// receives lane 0's SRC0 value.
+    VReadFirstLane(u8, CmpSrc),
     /// Indexed MUBUF load of `width`-spanned consecutive dwords; narrowed
     /// widths mask or sign-extend the addressed word.
     Load {
@@ -1127,6 +1131,17 @@ fn run_wave(
                     scalar_dynamic[106] = runtime_exec || execution_mask != 0;
                     runtime_masks[106] = runtime_exec || execution_mask != 0;
                 }
+                Insn::VReadFirstLane(dst, src0) => {
+                    // Lane 0's vector value varies by wave even when this
+                    // wave's concrete value is known.
+                    scalar_dynamic[usize::from(dst)] = match src0 {
+                        CmpSrc::Vgpr(_) => true,
+                        CmpSrc::Sgpr(reg) => scalar_dynamic[usize::from(reg)],
+                        CmpSrc::Vcc => scalar_dynamic[106],
+                        CmpSrc::Imm(_) => false,
+                    };
+                    runtime_masks[usize::from(dst)] = false;
+                }
                 _ => {}
             }
         }
@@ -1206,6 +1221,27 @@ fn run_wave(
                     }
                     None
                 })
+            }
+            Insn::VReadFirstLane(dst, src0) => {
+                // Lane-crossing like VCmp: a failed lane has no defined
+                // contribution, so the wave stops with its error.
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                if dst < 8 {
+                    return Err(format!("{offset:#x}: write to a resource SGPR"));
+                }
+                let value = match src0 {
+                    CmpSrc::Vgpr(reg) => read_vgpr(&lanes[0], reg, offset)?,
+                    CmpSrc::Sgpr(reg) => sgpr[usize::from(reg)]
+                        .ok_or_else(|| format!("{offset:#x}: uninitialized s{reg}"))?,
+                    CmpSrc::Vcc => {
+                        sgpr[106].ok_or_else(|| format!("{offset:#x}: uninitialized vcc_lo"))?
+                    }
+                    CmpSrc::Imm(value) => value,
+                };
+                sgpr[usize::from(dst)] = Some(value);
+                Ok(None)
             }
             Insn::SUnary(opcode, dst, src) => {
                 if dst < 8 {
@@ -5587,6 +5623,12 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 }
                 let (src0, len) = vector_src0(code, offset, first, "VOP1")?;
                 return Ok((Insn::VUnary(opcode, dst, src0), len));
+            }
+            // The destination field is an SGPR (s0-s105); it receives the
+            // SRC0 value of lane 0 of the wave.
+            2 if dst <= 105 => {
+                let (src0, len) = vector_src0(code, offset, first, "VOP1")?;
+                return Ok((Insn::VReadFirstLane(dst, src0), len));
             }
             // SRC0 is written back, so only a VGPR is meaningful.
             101 => {

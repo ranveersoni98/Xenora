@@ -9426,6 +9426,13 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
         let safe=match d.instruction {
             // PHOENIX_V63_INTERPOLATION: stage-specific validation remains in SSA lift.
             Instruction::ScalarUnary{op:ScalarUnaryOp::MovB32,dst:124,src:ScalarSource::Register(12)}=>std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v|v=="1"),
+            // V77-D: s_and_b64 vcc, exec, cmp_pair (masklogic-to-VCC) is
+            // lane-local at full EXEC; the lifter enforces that the other
+            // operand is the most recent mixed compare destination.
+            Instruction::NativeMaskLogic{dst:106,op:0,..}=>true,
+            // V77-D: exact-word s_mov_b32 null, 0 form; destination is
+            // discarded, so it is a no-op in the per-lane SSA lifter.
+            Instruction::NativeNullMove=>true,
             // PHOENIX_V62_MIXED_F32
             Instruction::NativeBinaryF32Vop3{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
             // PHOENIX_V60_INDEXED_CBV: actual binding and bounds checked by lift.
@@ -9506,6 +9513,11 @@ fn phoenix_v33b_graphics_wave_gate(){
     assert_eq!(phoenix_v33b_graphics_code(&code,false).unwrap().len(),16);
     let compare:Vec<u8>=[0x7d841080u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
     assert!(phoenix_v33b_graphics_code(&compare,false).is_err());
+    // V77-D: masklogic-to-VCC and the null move admit under Wave64.
+    let masklogic:Vec<u8>=[0x87ea007eu32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(phoenix_v33b_graphics_code(&masklogic,false).is_ok());
+    let nullmove:Vec<u8>=[0xbefd0380u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(phoenix_v33b_graphics_code(&nullmove,false).is_ok());
     assert!(phoenix_v33b_graphics_code(&[],false).is_err());
     assert!(phoenix_v33b_graphics_code(&code[..8],false).is_err());
 }

@@ -1160,6 +1160,13 @@ enum Descriptor {
         _offset: u64,
         _element_count: u32,
     },
+    /// PHOENIX_V77_R32UINT_BUFFER_SRV: typed R32_UINT buffer view.
+    /// Creation does not imply shader execution support.
+    R32UintBufferSrv {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
     Cbv {
         resource: GraphicsHandle,
         offset: u64,
@@ -5942,6 +5949,46 @@ impl GraphicsContext {
             dest,
             DescriptorHeapType::CbvSrvUav,
             Descriptor::R16UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn create_r32_uint_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        // PHOENIX_V77_R32UINT_BUFFER_SRV: mirror of the R16_UINT typed
+        // buffer view at 4 bytes per element (run 59 witness: guest's
+        // 16-byte placed UAV buffer viewed as R32_UINT[4]).
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Buffer
+            || element_count == 0
+            || offset % 4 != 0
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bytes = u64::from(element_count)
+            .checked_mul(4)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::R32UintBufferSrv {
                 resource,
                 _offset: offset,
                 _element_count: element_count,

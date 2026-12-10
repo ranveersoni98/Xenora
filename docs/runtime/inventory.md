@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2611 |
-| Typed registry services | 1156 |
+| Canonical services | 2632 |
+| Typed registry services | 1177 |
 | Manual code registrations | 1455 |
-| Canonical libraries | 122 |
+| Canonical libraries | 123 |
 | Implemented | 447 |
-| Partial | 2050 |
+| Partial | 2071 |
 | Stub | 114 |
 | Data-import services | 25 |
 | Aliases of every kind | 1341 |
@@ -76,6 +76,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-shcore-unicodeansi-l1-1-0.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 16 | 10 | 6 | 0 | 4 | 12 | 0 | 0 |
 | <code>bink2scarlett.dll</code> | <code>other</code> | 27 | 0 | 27 | 0 | 0 | 27 | 0 | 0 |
+| <code>cabinet.dll</code> | <code>other</code> | 21 | 21 | 0 | 0 | 0 | 21 | 0 | 0 |
 | <code>chad.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 62 | 62 | 0 | 0 | 24 | 38 | 0 | 0 |
 | <code>crypt32.dll</code> | <code>other</code> | 15 | 0 | 15 | 0 | 0 | 15 | 0 | 0 |

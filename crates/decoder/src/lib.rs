@@ -2389,6 +2389,13 @@ fn vector_src0(
             VectorSource::Immediate(192u32.wrapping_sub(source)),
             base_len,
         ),
+        // Float inline constants (0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0,
+        // -4.0, 1/(2pi)): guest LLPC output uses selector 242 (1.0) as a
+        // VOP2 cndmask source, among others.
+        240..=248 => (
+            VectorSource::Immediate(phoenix_v13_fp32_inline(source).unwrap()),
+            base_len,
+        ),
         255 => {
             let len = base_len + 4;
             (VectorSource::Immediate(word(bytes, len)?), len)
@@ -3392,6 +3399,10 @@ fn phoenix_v13_inline_and_mixed_sources(){
     let code:Vec<u8>=[0x361c0281u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
     let d=decode(Architecture::Gfx1030,&code).unwrap();
     assert!(matches!(d[0].instruction,Instruction::VectorAlu{src0:VectorSource::Immediate(1),..}));
+    // Guest form: v_cndmask_b32 v5, 1.0 (selector 242), v7 with vcc_lo.
+    let code:Vec<u8>=[0x020a0ef2u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let d=decode(Architecture::Gfx1030,&code).unwrap();
+    assert!(matches!(d[0].instruction,Instruction::VectorAlu{op:xenora_isa::VectorAluOp::CndmaskB32,src0:VectorSource::Immediate(0x3f800000),..}));
     assert!(phoenix_v13_fp32_inline(249).is_none());
 }
 

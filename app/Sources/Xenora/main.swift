@@ -767,7 +767,7 @@ struct ContentView: View {
             Form {
                 LibraryDetailSection(app: app)
                 InspectorView(model: inspection)
-                ProgramRunView(url: inspection.url, model: app.programRun, hud: app.hud)
+                ProgramRunView(url: inspection.url, model: app.programRun, hud: app.hud, profileStore: app.launchProfiles)
                 AuthoredPESessionView(
                     inspectionURL: inspection.url,
                     inspectedExecutable: inspection.busy || inspection.failed ? nil : inspection.url,
@@ -954,6 +954,78 @@ struct RuntimeProbeSection: View {
     }
 }
 
+/// Settings window (⌘,): app-wide graphics, audio environment, HUD, host
+/// capabilities, and the resolved bundled helpers. Audio choices apply to
+/// subprocess environments only; "Follow launch environment" leaves the
+/// CLI's own default resolution untouched.
+struct XenoraSettingsView: View {
+    let app: AppModel
+
+    var body: some View {
+        Form {
+            Section("Graphics") {
+                Picker("Guest presentation upscaling", selection: Bindable(app.graphics).settings.presentationUpscaling) {
+                    Text("Off").tag(UpscalingMode.off)
+                    Text("Automatic").tag(UpscalingMode.automatic)
+                    Text("Spatial").tag(UpscalingMode.metalFXSpatial)
+                    Text("Temporal").tag(UpscalingMode.metalFXTemporal)
+                }
+                if let message = app.graphics.loadResult.message {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
+                Button("Reset graphics settings") { app.graphics.resetToDefaults() }
+            }
+            Section("Audio (environment for runs and tools)") {
+                Picker("Audio output", selection: audioOutputBinding) {
+                    Text("Follow launch environment").tag("")
+                    Text("Core Audio").tag("coreaudio")
+                    Text("Offline (capture only)").tag("offline")
+                }
+                Picker("Interpolation", selection: audioInterpolationBinding) {
+                    Text("Follow launch environment").tag("")
+                    Text("Linear").tag("linear")
+                    Text("Cubic").tag("cubic")
+                }
+                Text("Invalid values are reported by Doctor as a FAIL check; the app only offers the documented values.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Display") {
+                Toggle("Show Metal HUD", isOn: Bindable(app.hud).enabled)
+            }
+            Section("Host capabilities") {
+                if let capabilities = app.capabilities {
+                    ForEach(capabilities.summaryLines, id: \.self) { line in
+                        Text(line).font(.caption)
+                    }
+                } else {
+                    Text("No Metal device was detected at launch.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section("Bundled helpers") {
+                LabeledContent("xenora-cli", value: BundledTools.cli()?.path ?? "not found")
+                LabeledContent("xenora-pe-session", value: BundledTools.peSession()?.path ?? "not found")
+                LabeledContent("xenora-session", value: BundledTools.session()?.path ?? "not found")
+                LabeledContent("Launch profiles saved", value: "\(app.launchProfiles.profiles.count)")
+                Text("Helpers resolve from $XENORA_CLI / $XENORA_PE_SESSION / $XENORA_SESSION when set, else next to the app executable.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 520)
+    }
+
+    private var audioOutputBinding: Binding<String> {
+        Binding(get: { app.audioSettings.output ?? "" },
+                set: { app.audioSettings.output = $0.isEmpty ? nil : $0 })
+    }
+
+    private var audioInterpolationBinding: Binding<String> {
+        Binding(get: { app.audioSettings.interpolation ?? "" },
+                set: { app.audioSettings.interpolation = $0.isEmpty ? nil : $0 })
+    }
+}
+
 struct XenoraApp: App {
     /// Owns the `AppModel`; see AppModel.swift.
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
@@ -990,6 +1062,10 @@ struct XenoraApp: App {
                     Button("Open Native Media Player") {
                         openWindow(id: VideoMediaWindow.windowID)
                     }
+                    Button("Open Diagnostics & Tools") {
+                        openWindow(id: XenoraToolsWindow.windowID)
+                    }
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
                 }
                 CommandGroup(after: .toolbar) {
                     Toggle("Show Metal HUD", isOn: Bindable(app.hud).enabled)
@@ -1011,6 +1087,15 @@ struct XenoraApp: App {
             VideoMediaWindow()
         }
         .defaultSize(width: 900, height: 640)
+
+        Window("Diagnostics & Tools", id: XenoraToolsWindow.windowID) {
+            XenoraToolsWindow(tools: app.tools)
+        }
+        .defaultSize(width: 760, height: 640)
+
+        Settings {
+            XenoraSettingsView(app: app)
+        }
     }
 }
 

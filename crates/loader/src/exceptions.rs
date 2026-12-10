@@ -1288,6 +1288,27 @@ fn default_action(
             dispatch.origin.get(Register::R9),
             dispatch.origin.get(Register::Rsp),
         );
+        // V77-D diagnostic: stack qwords and the rcx pointee at the fault,
+        // to identify the guest assert context from return addresses and
+        // the checked object's first fields.
+        let rsp = dispatch.origin.get(Register::Rsp);
+        let mut stack_bytes = [0u8; 64];
+        if memory.read_bytes(rsp, &mut stack_bytes).is_ok() {
+            let words: Vec<u64> = stack_bytes
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            eprintln!("[seh-stack] rsp={rsp:#x} words={words:08x?}");
+        }
+        let rcx = dispatch.origin.get(Register::Rcx);
+        let mut obj_bytes = [0u8; 64];
+        if rcx != 0 && memory.read_bytes(rcx, &mut obj_bytes).is_ok() {
+            let words: Vec<u64> = obj_bytes
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            eprintln!("[seh-rcx] rcx={rcx:#x} words={words:08x?}");
+        }
     }
     let mut stop = dispatch.origin.clone();
     if dispatch.raised {

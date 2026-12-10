@@ -468,7 +468,7 @@ fn compiles_cndmask_select_on_vector_compare() {
         0xc8190301, // v_interp_p2 v6, v1, attr0.w
         0x7c0a0880, // v_cmp_lg_f32 vcc, 0, v4
         0xd5010004, // v_cndmask_b32_e64 word 0: dst v4, opcode 257
-        0x00000c02, // word 1: src0 v2, src1 v6, SRC2 vcc_lo (bit18 = 0)
+        0x00020d02, // word 1: src0 sel 258 (v2), src1 sel 262 (v6), SRC2 vcc_lo (bit18 = 0)
         0xf800180f, // exp mrt0, v4, v4, v4, v4 done vm (word 0)
         0x04040404, // exp sources
         0xbf810000,

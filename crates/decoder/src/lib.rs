@@ -3200,8 +3200,8 @@ fn vop3_cndmask_vgpr(
     // stays rejected.
     if first & 0xff00 != 0
         || second >> 27 != 0
-        || src0 >= 256
-        || src1 >= 256
+        || src0 < 256
+        || src1 < 256
         || !(src2 == 0 || src2 == u32::from(VCC_LO))
     {
         return Err(unsupported(

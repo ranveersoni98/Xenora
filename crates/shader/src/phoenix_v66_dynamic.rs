@@ -146,6 +146,50 @@ pub struct PhoenixV66DynamicTransfer {
     original: [u8; 8],
 }
 
+/// Trace-only last-writer provenance for one SGPR (see the `[v66-trace]`
+/// prints below). Mirrors the `classify_write` precedent in
+/// `tests/v70_offline_census.rs`: the written SGPR range comes from
+/// `phoenix_v56_sgpr_effect`, this tag only names the writing instruction
+/// kind. Never consulted for acceptance.
+#[derive(Clone, Copy, Debug)]
+enum V66Writer {
+    Entry,
+    Unknown,
+    Sopk { at: usize, op: ScalarImmediateOp, simm: i32 },
+    MovB32 { at: usize },
+    ScalarAlu { at: usize, op: ScalarAluOp },
+    ScalarUnary { at: usize, op: ScalarUnaryOp },
+    LoadBuffer { at: usize },
+    LoadScalar { at: usize },
+    Image { at: usize },
+    Other { at: usize },
+}
+
+fn v66_writer_tag(ins: Instruction, at: usize) -> V66Writer {
+    match ins {
+        Instruction::ScalarImmediate { op, simm16, .. } => {
+            V66Writer::Sopk { at, op, simm: i32::from(simm16 as i16) }
+        }
+        Instruction::ScalarUnary { op: ScalarUnaryOp::MovB32, .. } => V66Writer::MovB32 { at },
+        Instruction::ScalarUnary { op, .. } => V66Writer::ScalarUnary { at, op },
+        Instruction::ScalarAlu { op, .. } => V66Writer::ScalarAlu { at, op },
+        Instruction::ScalarBufferLoad { .. } => V66Writer::LoadBuffer { at },
+        Instruction::ScalarPointerLoad { .. } | Instruction::NativeScalarPointerLoadReg { .. } => {
+            V66Writer::LoadScalar { at }
+        }
+        Instruction::NativeImageSample2d { .. }
+        | Instruction::NativeImageSample2dArray { .. }
+        | Instruction::NativeImageStore { .. }
+        | Instruction::ImageGetResInfo { .. }
+        | Instruction::ImageSampleLz { .. }
+        | Instruction::ImageSampleL { .. }
+        | Instruction::ImageSampleB { .. }
+        | Instruction::ImageSampleD { .. }
+        | Instruction::ImageGather4 { .. } => V66Writer::Image { at },
+        _ => V66Writer::Other { at },
+    }
+}
+
 /// Find dynamic descriptor loads through `table_roots`.
 ///
 /// `compact_roots` are one-dword table roots whose high word the shader sets
@@ -189,6 +233,7 @@ pub fn phoenix_v66_dynamic_table_loads(
         std::array::from_fn(|r| (r <= 105).then(|| PhoenixV66Index::leaf(PhoenixV66Step::Entry(r as u8))));
     let mut origin: [Option<u8>; 256] = std::array::from_fn(|r| (r <= 105).then_some(r as u8));
     let mut zero = [false; 256];
+    let mut writer = [V66Writer::Entry; 256];
     for item in &decoded {
         // PHOENIX_V70_EXEC_REGION merge at branch targets (before the read
         // closure below borrows the value table).
@@ -199,6 +244,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                     value[r] = None;
                     origin[r] = None;
                     zero[r] = false;
+                    writer[r] = V66Writer::Unknown;
                 }
             }
             if let Some((_, parent_written)) = regions.last_mut() {
@@ -225,6 +271,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                             value[r] = None;
                             origin[r] = None;
                             zero[r] = false;
+                            writer[r] = V66Writer::Unknown;
                         }
                     }
                 } else {
@@ -233,6 +280,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                             value[r] = None;
                             origin[r] = None;
                             zero[r] = false;
+                            writer[r] = V66Writer::Unknown;
                         }
                     }
                 }
@@ -240,6 +288,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
+                writer = [V66Writer::Unknown; 256];
                 regions.clear();
             }
         }
@@ -260,7 +309,7 @@ pub fn phoenix_v66_dynamic_table_loads(
             if let (Some(root), true) = (root, pair_ok) {
                 if !matches!(dwords, 4 | 8) || dst % 4 != 0 || u16::from(dst) + u16::from(dwords) > 106 || offset % 4 != 0 || item.byte_len != 8 || soffset > 105 {
                     if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                        eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} offset={offset} byte_len={} soffset=s{soffset} root=s{root}", item.offset, item.byte_len);
+                        eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} offset={offset} byte_len={} soffset=s{soffset} root=s{root} soff_writer={:?} dst_writer={:?}", item.offset, item.byte_len, writer[usize::from(soffset)], writer[usize::from(dst)]);
                     }
                     return Err("V66 dynamic descriptor load must be one aligned buffer descriptor");
                 }
@@ -268,7 +317,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                     Some(index) => index,
                     None => {
                         if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                            eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} soffset=s{soffset} root=s{root} index_unbound", item.offset);
+                            eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} soffset=s{soffset} root=s{root} index_unbound soff_writer={:?} dst_writer={:?}", item.offset, writer[usize::from(soffset)], writer[usize::from(dst)]);
                         }
                         return Err("V66 descriptor index is not a function of user data");
                     }
@@ -304,10 +353,12 @@ pub fn phoenix_v66_dynamic_table_loads(
                         written[r] = true;
                     }
                 }
+                let tag = v66_writer_tag(item.instruction, item.offset);
                 for r in usize::from(dst)..(usize::from(dst) + usize::from(n)).min(256) {
                     value[r] = None;
                     origin[r] = None;
                     zero[r] = false;
+                    writer[r] = tag;
                 }
                 match item.instruction {
                     Instruction::ScalarUnary { op: ScalarUnaryOp::MovB32, dst, src } if dst <= 105 => {
@@ -352,10 +403,12 @@ pub fn phoenix_v66_dynamic_table_loads(
                         if let Some((_, written)) = regions.last_mut() {
                             for r in dst..(dst + n).min(256) { written[r] = true; }
                         }
+                        let tag = v66_writer_tag(item.instruction, item.offset);
                         for r in dst..(dst + n).min(256) {
                             value[r] = None;
                             origin[r] = None;
                             zero[r] = false;
+                            writer[r] = tag;
                         }
                     }
                 }
@@ -367,6 +420,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
+                writer = [v66_writer_tag(item.instruction, item.offset); 256];
             }
         }
     }

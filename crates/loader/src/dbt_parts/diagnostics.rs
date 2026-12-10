@@ -1,0 +1,339 @@
+// PHOENIX XCIII: bounded instruction provenance witness.
+// Only active when explicitly configured; never repair or suppress a fault.
+fn phoenix_xciii_range() -> Option<(u64, u64, u64)> {
+    static RANGE: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let raw = std::env::var("XENORA_PHOENIX_TRACE_RANGE").ok()?;
+        let mut fields = raw.split(':');
+        let parse = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+        let lo = parse(fields.next()?)?;
+        let hi = parse(fields.next()?)?;
+        let fault = parse(fields.next()?)?;
+        (fields.next().is_none() && lo < hi && hi - lo <= 0x10000)
+            .then_some((lo, hi, fault))
+    })
+}
+
+std::thread_local! {
+    static PHOENIX_XCIII_RING: std::cell::RefCell<std::collections::VecDeque<String>> =
+        std::cell::RefCell::new(std::collections::VecDeque::new());
+}
+
+// PHOENIX CV: focused resource lookup witness.
+std::thread_local! {
+    static PHOENIX_CV_OWNER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn phoenix_cv_string(memory: &GuestMemory, ptr: u64) -> String {
+    if ptr == 0 { return "<null>".into(); }
+    let mut data = Vec::new();
+    for i in 0..256u64 {
+        let Some(address) = ptr.checked_add(i) else { break; };
+        let mut byte = [0u8; 1];
+        if memory.read_bytes(address, &mut byte).is_err() {
+            return format!("{} <unreadable at {address:#x}>", String::from_utf8_lossy(&data));
+        }
+        if byte[0] == 0 { return String::from_utf8_lossy(&data).into_owned(); }
+        data.push(byte[0]);
+    }
+    format!("{} <bounded>", String::from_utf8_lossy(&data))
+}
+
+fn phoenix_cv_lookup(cpu: &CpuState, memory: &GuestMemory) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("XENORA_CV_LOOKUP_TRACE").is_some()) { return; }
+    let rip = cpu.rip;
+    let rcx = cpu.get(Register::Rcx);
+    let rdx = cpu.get(Register::Rdx);
+    let rax = cpu.get(Register::Rax);
+    let r8 = cpu.get(Register::R8);
+    let r9 = cpu.get(Register::R9);
+    let teb = cpu.gs_base;
+    PHOENIX_CV_OWNER.with(|owner| {
+        // The exact caller supplies this path address in the observed image.
+        // Do not attribute unrelated guest threads' lookups to this call.
+        if rip == 0x15056eb30 && r8 == 0x1574539f6 {
+            owner.set(Some(teb));
+            eprintln!("[phoenix-cv-lookup] enter teb={teb:#x} context={rcx:#x} path={:?} extension={:?}",
+                phoenix_cv_string(memory, r8), phoenix_cv_string(memory, r9));
+        }
+        if owner.get() != Some(teb) { return; }
+        match rip {
+            0x15056eb3f => {
+                let word = |offset: u64| rcx.checked_add(offset).and_then(|p| memory.read_u32(p).ok());
+                eprintln!("[phoenix-cv-lookup] context={rcx:#x} search_count={:?} field_c00={:?} field_c08={:?} field_c0c={:?}",
+                    word(0xc04).map(|n| n as i32), word(0xc00), word(0xc08), word(0xc0c));
+            }
+            0x15056eb5e => {
+                let candidate = cpu.get(Register::R13);
+                let index = cpu.get(Register::R12);
+                eprintln!("[phoenix-cv-lookup] candidate index={index} root={:?}", phoenix_cv_string(memory, candidate));
+            }
+            0x15056eba3 => eprintln!("[phoenix-cv-lookup] backend-select path={:?}", phoenix_cv_string(memory, rcx)),
+            0x15056eba8 => eprintln!("[phoenix-cv-lookup] backend-object={rax:#x}"),
+            0x15056ebb6 => {
+                let method = r8.checked_add(0x168).and_then(|p| memory.read_u64(p).ok());
+                eprintln!("[phoenix-cv-lookup] backend-call this={rcx:#x} method={method:?} path={:?}", phoenix_cv_string(memory, rdx));
+            }
+            0x15056ebbd => eprintln!("[phoenix-cv-lookup] backend-result={}", rax as u32 as i32),
+            0x15056ebf0 => eprintln!("[phoenix-cv-lookup] failure-return-path"),
+            0x15056ebd5 => {
+                eprintln!("[phoenix-cv-lookup] return={}", rax as u8);
+                owner.set(None);
+            }
+            _ => {}
+        }
+    });
+}
+
+fn phoenix_v77d_int3_witness(cpu: &CpuState, memory: &GuestMemory) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("XENORA_V77D_INT3_TRACE").is_some()) {
+        return;
+    }
+    let bytes = |ptr: u64, len: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        if ptr == 0 || memory.read_bytes(ptr, &mut buf).is_err() {
+            return Vec::new();
+        }
+        buf
+    };
+    match cpu.rip {
+        0x15034bed4 => {
+            // Just after the descriptor-gate call in 0x15034beb0; rdi holds
+            // the descriptor pointer it tested.
+            if cpu.get(Register::Rax) as u8 == 0 {
+                let desc = cpu.get(Register::Rdi);
+                eprintln!(
+                    "[v77d-int3] gateA failed desc={desc:#x} bytes={:02x?}",
+                    bytes(desc, 16)
+                );
+            }
+        }
+        0x15034c001 => {
+            // Just after the second callee in 0x15034beb0 returned.
+            if cpu.get(Register::Rax) as u8 == 0 {
+                let obj = cpu.get(Register::Rsi);
+                eprintln!(
+                    "[v77d-int3] gateB failed obj={obj:#x} arg={:#x} bytes={:02x?}",
+                    cpu.get(Register::R13),
+                    bytes(obj, 32)
+                );
+            }
+        }
+        0x15193e248 => {
+            // Just after the 152474690 lookup inside gate B returned.
+            if cpu.get(Register::Rax) == 0 {
+                let obj = cpu.get(Register::Rsi);
+                let rsp = cpu.get(Register::Rsp);
+                let bag = memory.read_u64(rsp + 0x70).unwrap_or(0);
+                let bag2 = memory.read_u64(rsp + 0x78).unwrap_or(0);
+                eprintln!(
+                    "[v77d-int3] gateB lookup690 null obj={obj:#x} bag={bag:#x} bag2={bag2:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e2e4 => {
+            // Just after gate B's vtable+0x428 call returned.
+            let hr = cpu.get(Register::Rdi) as u32 as i32;
+            if hr < 0 {
+                let obj = cpu.get(Register::Rsi);
+                eprintln!(
+                    "[v77d-int3] gateB vtable428 hr={hr:#x} obj={obj:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e1c5 => {
+            // Gate B byte+0x44&8 path: esi holds the vtable+0x3f8 result.
+            let hr = cpu.get(Register::Rsi) as u32 as i32;
+            if hr < 0 {
+                let obj = cpu.get(Register::Rbx).wrapping_sub(0x38);
+                eprintln!(
+                    "[v77d-int3] gateB vtable3f8 hr={hr:#x} obj={obj:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e310 => {
+            let obj = cpu.get(Register::Rsi);
+            eprintln!(
+                "[v77d-int3] gateB returning false obj={obj:#x} bytes={:02x?}",
+                bytes(obj, 96)
+            );
+        }
+        _ => {}
+    }
+}
+
+fn phoenix_xciii_record(cpu: &CpuState, memory: &GuestMemory) {
+    phoenix_cv_lookup(cpu, memory);
+    phoenix_v77d_int3_witness(cpu, memory);
+    let rip = cpu.rip;
+    let insn = decode(rip, |address| memory.fetch_instruction_byte(address));
+    let registers = guest_fault_context(cpu, memory);
+    // Read a bounded set of possible object/stack sources, without changing memory.
+    let mut words = Vec::new();
+    for (label, reg) in [("rcx", Register::Rcx), ("rdx", Register::Rdx),
+        ("rsi", Register::Rsi), ("rdi", Register::Rdi), ("rbx", Register::Rbx),
+        ("rax", Register::Rax)] {
+        let ptr = cpu.get(reg);
+        if let Ok(word) = memory.read_u64(ptr) {
+            words.push(format!("[{label}]={word:#x}"));
+        }
+    }
+
+    if std::env::var_os("XENORA_CXCII_GLOBAL_TRACE").is_some() {
+        for (label, address) in [
+            ("pool", 0x1571bfcc8u64),
+            ("queue", 0x1571bfce8u64),
+            ("context", 0x1575d59c0u64),
+        ] {
+            words.push(format!(
+                "[CXCII-{label}]={:x?}",
+                memory.read_u64(address).ok(),
+            ));
+        }
+    }
+
+    PHOENIX_XCIII_RING.with(|ring| {
+        let mut ring = ring.borrow_mut();
+        if ring.len() == 192 { ring.pop_front(); }
+        ring.push_back(format!("[xciii-before] {registers} decoded={insn:?} {}", words.join(" ")));
+    });
+}
+
+fn phoenix_xciii_dump(cpu: &CpuState) {
+    let clviii_dump =
+        std::env::var_os("XENORA_CLVIII_CALLBACK_TRACE").is_some()
+        && cpu.rip == 0x15247af2d;
+
+    if phoenix_xciii_range().is_some_and(|(_, _, fault)| cpu.rip == fault)
+        || clviii_dump
+    {
+        if clviii_dump {
+            eprintln!("[CLVIII] callback provenance");
+        }
+        PHOENIX_XCIII_RING.with(|ring| {
+            let ring = ring.borrow();
+            eprintln!("[xciii] provenance-start count={}", ring.len());
+            for entry in ring.iter() { eprintln!("{entry}"); }
+            eprintln!("[xciii] provenance-end");
+        });
+    }
+}
+
+
+
+fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memory: &GuestMemory) {
+    let all_faults = std::env::var_os("XENORA_FAULT_TRACE").is_some();
+    let null_fault = std::env::var_os("XENORA_NULL_FAULT_TRACE").is_some()
+        && matches!(reason, ExitReason::MemoryFault(MemoryError::UnmappedAddress(0)));
+    if !all_faults && !null_fault {
+        return;
+    }
+    let decoded = decode(cpu.rip, |address| memory.fetch_instruction_byte(address));
+    eprintln!(
+        "[guest-fault] phase={phase} reason={reason:?} rip={:#x} insn={decoded:?}",
+        cpu.rip
+    );
+    eprintln!("{}", guest_fault_context(cpu, memory));
+    if cpu.rip == 0 { for line in phoenix_v26_null_call(cpu, memory) { eprintln!("{line}"); } }
+    let ring = crate::imports::dump_service_provenance();
+    eprintln!("[service-provenance] count={}", ring.len());
+    for (idx, entry) in ring.iter().enumerate() {
+        eprintln!("[service-provenance] [{idx}] {entry}");
+    }
+}
+
+/// A bounded, read-only fault snapshot. Failed stack reads are explicit and
+/// guest instruction bytes are never copied into diagnostics.
+fn guest_fault_context(cpu: &CpuState, memory: &GuestMemory) -> String {
+    let rsp = cpu.get(Register::Rsp);
+
+    if cpu.rip == 0x15247af2d
+        && std::env::var_os("XENORA_CLV_ACCOUNTING_TRACE").is_some()
+    {
+        let start = rsp.checked_add(0x70)
+            .and_then(|at| memory.read_u64(at).ok());
+
+        let end = rsp.checked_add(0x78)
+            .and_then(|at| memory.read_u64(at).ok());
+
+        let global = memory.read_u64(0x1575e6ff0).ok();
+
+        let expected = rsp.checked_add(0x70);
+        let head = memory.read_u64(0x156843770).ok();
+        let free = memory.read_u64(0x156843360).ok();
+
+        eprintln!(
+            "[CLVII] tracker head={head:016x?} free={free:016x?} expected_account={expected:016x?}"
+        );
+
+        let mut node = head.unwrap_or(0);
+        let mut seen = Vec::new();
+
+        for index in 0..16 {
+            if node == 0 || seen.contains(&node) {
+                break;
+            }
+
+            seen.push(node);
+
+            let read = |offset: u64| {
+                node.checked_add(offset)
+                    .and_then(|at| memory.read_u64(at).ok())
+            };
+
+            let key = read(0);
+            let account = read(8);
+            let thread = read(16);
+            let next = read(24);
+
+            eprintln!(
+                "[CLVII] tracker index={index} node={node:#x} key={key:016x?} account={account:016x?} thread={thread:016x?} next={next:016x?} matching={}",
+                account.is_some() && account == expected
+            );
+
+            node = next.unwrap_or(0);
+        }
+
+
+        eprintln!(
+            "[CLV] accounting start={start:016x?} end={end:016x?} global={global:016x?}"
+        );
+
+        if let (Some(start), Some(end), Some(global)) =
+            (start, end, global)
+        {
+            let calculated = end
+                .wrapping_sub(start)
+                .wrapping_add(global);
+
+            eprintln!(
+                "[CLV] accounting delta={:#x} calculated={calculated:#x} actual_rax={:#x} limit={:#x}",
+                end.wrapping_sub(start),
+                cpu.get(Register::Rax),
+                0x1fffffu64
+            );
+        }
+    }
+
+
+    let stack = (0..4u64)
+        .map(|index| rsp.checked_add(index * 8).and_then(|at| memory.read_u64(at).ok()))
+        .map(|value| value.map_or_else(|| "unreadable".to_owned(), |word| format!("{word:#x}")))
+        .collect::<Vec<_>>();
+    format!(
+        "[guest-context] rip={:#x} rsp={rsp:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} flags={:?} stack=[{}]",
+        cpu.rip,
+        cpu.get(Register::Rax), cpu.get(Register::Rbx), cpu.get(Register::Rcx),
+        cpu.get(Register::Rdx), cpu.get(Register::Rbp), cpu.get(Register::Rsi),
+        cpu.get(Register::Rdi), cpu.get(Register::R8), cpu.get(Register::R9),
+        cpu.get(Register::R10), cpu.get(Register::R11), cpu.get(Register::R12),
+        cpu.get(Register::R13), cpu.get(Register::R14), cpu.get(Register::R15),
+        cpu.flags, stack.join(",")
+    )
+}
+

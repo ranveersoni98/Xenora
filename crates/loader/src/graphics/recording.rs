@@ -1,0 +1,2325 @@
+impl GraphicsContext {
+    /// Record resource barrier in command list.
+    pub fn cmd_resource_barrier(
+        &mut self,
+        list: GraphicsHandle,
+        resource: GraphicsHandle,
+        before: ResourceStates,
+        after: ResourceStates,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if let Some(r)=self.phoenix_v16_msaa.get(&resource){
+            if r.device!=cmd_list.device||before==after||(!matches!(after.0,0|4|0x10|0x20|0x40|0x80|0xc0)&&!(after.0==0x2000&&!r.desc.depth&&r.desc.samples>1&&std::env::var_os("XENORA_PHOENIX_V36_8_RESOLVE").is_some_and(|v|v=="1")))||(r.desc.depth&&after.0==4)||(!r.desc.depth&&matches!(after.0,0x10|0x20)){return Err(GraphicsError::InvalidDescriptor);}
+            cmd_list.commands.push(GraphicsCommand::ResourceBarrier{resource,before,after});return Ok(());
+        }
+        let res = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "barrier resource belongs to another device",
+            ));
+        }
+        cmd_list.commands.push(GraphicsCommand::ResourceBarrier {
+            resource,
+            before,
+            after,
+        });
+        Ok(())
+    }
+
+    /// Record a UAV barrier in a command list.
+    pub fn cmd_uav_barrier(
+        &mut self,
+        list: GraphicsHandle,
+        resource: Option<GraphicsHandle>,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if let Some(handle) = resource {
+            let res = self
+                .resources
+                .get(&handle)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.device != cmd_list.device {
+                return Err(GraphicsError::Unsupported(
+                    "barrier resource belongs to another device",
+                ));
+            }
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::UavBarrier { resource });
+        Ok(())
+    }
+
+    /// Record set render targets.
+    pub fn cmd_set_render_targets(
+        &mut self,
+        list: GraphicsHandle,
+        color_target: Option<GraphicsHandle>,
+        clear_color: [u8; 4],
+    ) -> Result<(), GraphicsError> {
+        if color_target.is_some_and(|target| self.swizzle_modes.contains_key(&target)) {
+            return Err(GraphicsError::Unsupported("tiled render target"));
+        }
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if let Some(target) = color_target {
+            let res = self
+                .resources
+                .get(&target)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.device != cmd_list.device {
+                return Err(GraphicsError::Unsupported(
+                    "render target belongs to another device",
+                ));
+            }
+        }
+        cmd_list.commands.push(GraphicsCommand::SetRenderTargets {
+            color_target,
+            clear_color,
+        });
+        Ok(())
+    }
+
+    /// Record an explicit clear of a render target.
+    ///
+    /// The clear runs in command order when the list executes: it fills
+    /// every texel of `target` with `color` at the point the command is
+    /// reached. The scissor rectangle and the viewport do not limit it, and
+    /// the draws recorded after it compose over the cleared texels. A clear
+    /// of the target that is currently bound also replaces the frame the
+    /// execution reports, so a list that only clears still shows the
+    /// cleared colour.
+    ///
+    /// The target must be a nonempty, single-subresource `R8G8B8A8_UNORM`
+    /// 2D texture on the list's device. Unsupported targets record nothing.
+    /// Execution requires `RENDER_TARGET` state, including any preceding
+    /// barriers. Rectangles, depth and stencil clears and float colours are
+    /// outside this bounded command.
+    pub fn cmd_clear_render_target(
+        &mut self,
+        list: GraphicsHandle,
+        target: GraphicsHandle,
+        color: [u8; 4],
+    ) -> Result<(), GraphicsError> {
+        if self.phoenix_v16_msaa.contains_key(&target){return self.phoenix_v18_record_clear(list,target,PhoenixV18Clear::Color(color));}
+        if self.swizzle_modes.contains_key(&target) {
+            return Err(GraphicsError::Unsupported("tiled render target clear"));
+        }
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let resource = self
+            .resources
+            .get(&target)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if resource.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "clear target belongs to another device",
+            ));
+        }
+        let desc = &resource.desc;
+        let packed_len = usize::try_from(desc.width)
+            .ok()
+            .and_then(|width| width.checked_mul(desc.height as usize))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if desc.dimension != ResourceDimension::Texture2D
+            || resource.texture_format != Some(TextureFormat::Rgba8Unorm)
+            || desc.width == 0
+            || desc.height == 0
+            || desc.depth_or_array_size != 1
+            || desc.mip_levels != 1
+            || packed_len != Some(resource.data.len())
+        {
+            return Err(GraphicsError::Unsupported(
+                "clear requires a nonempty single-subresource R8G8B8A8_UNORM 2D texture",
+            ));
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::ClearRenderTarget { target, color });
+        Ok(())
+    }
+
+    /// Record set viewport.
+    pub fn cmd_set_viewport(
+        &mut self,
+        list: GraphicsHandle,
+        width: usize,
+        height: usize,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return Err(GraphicsError::InvalidViewport);
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::SetViewport { width, height });
+        Ok(())
+    }
+
+    /// Record a scissor rectangle.
+    ///
+    /// The rectangle limits every later draw in the list to the pixels it
+    /// covers. `left` and `top` are inclusive, `right` and `bottom` are
+    /// exclusive, as in D3D12. A rectangle with `right < left` or
+    /// `bottom < top` is refused and nothing is recorded.
+    pub fn cmd_set_scissor_rect(
+        &mut self,
+        list: GraphicsHandle,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if right < left || bottom < top {
+            return Err(GraphicsError::InvalidScissorRect);
+        }
+        cmd_list.commands.push(GraphicsCommand::SetScissorRect {
+            left,
+            top,
+            right,
+            bottom,
+        });
+        Ok(())
+    }
+
+    /// Record a vertex-buffer binding backed by a buffer resource.
+    pub fn cmd_set_vertex_buffer(
+        &mut self,
+        list: GraphicsHandle,
+        resource: GraphicsHandle,
+        offset: usize,
+        stride: usize,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let res = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "vertex buffer belongs to another device",
+            ));
+        }
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let end = offset
+            .checked_add(stride)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > res.data.len() && res.guest_backing_addr.is_none() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        cmd_list.commands.push(GraphicsCommand::SetVertexBuffer {
+            resource,
+            offset,
+            stride,
+        });
+        Ok(())
+    }
+
+    /// Record a copy of bytes between two buffers. The copy runs in command
+    /// order, so the draws around it observe the copied bytes. Both buffers
+    /// must be buffers, they must differ, the destination must not be backed
+    /// by guest memory, and the range must lie inside both buffers.
+    pub fn cmd_copy_buffer_region(
+        &mut self,
+        list: GraphicsHandle,
+        dst: GraphicsHandle,
+        dst_offset: u64,
+        src: GraphicsHandle,
+        src_offset: u64,
+        num_bytes: u64,
+    ) -> Result<(), GraphicsError> {
+        self.phoenix_v27_record_buffer_copy(list,dst,dst_offset,src,src_offset,num_bytes,false)
+    }
+    pub(crate) fn phoenix_v27_cmd_copy_buffer_region(
+        &mut self,list:GraphicsHandle,dst:GraphicsHandle,dst_offset:u64,
+        src:GraphicsHandle,src_offset:u64,num_bytes:u64,
+    )->Result<(),GraphicsError>{
+        self.phoenix_v27_record_buffer_copy(list,dst,dst_offset,src,src_offset,num_bytes,true)
+    }
+    fn phoenix_v27_record_buffer_copy(
+        &mut self,list:GraphicsHandle,dst:GraphicsHandle,dst_offset:u64,
+        src:GraphicsHandle,src_offset:u64,num_bytes:u64,live:bool,
+    )->Result<(),GraphicsError>{
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let dst_res = self
+            .resources
+            .get(&dst)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let src_res = self
+            .resources
+            .get(&src)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if dst_res.device != cmd_list.device || src_res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "copy buffers belong to another device",
+            ));
+        }
+        if dst_res.desc.dimension != ResourceDimension::Buffer
+            || src_res.desc.dimension != ResourceDimension::Buffer
+        {
+            return Err(GraphicsError::Unsupported(
+                "copy between non-buffer resources",
+            ));
+        }
+        if dst == src {
+            return Err(GraphicsError::Unsupported("copy within one buffer"));
+        }
+        if dst_res.guest_backing_addr.is_some() && !live {
+            return Err(GraphicsError::Unsupported(
+                "copy into a guest-backed buffer",
+            ));
+        }
+        let in_range = |offset: u64, len: usize| {
+            offset
+                .checked_add(num_bytes)
+                .is_some_and(|end| end <= len as u64)
+        };
+        if !in_range(dst_offset, dst_res.data.len()) || !in_range(src_offset, src_res.data.len()) {
+            return Err(GraphicsError::CopyOutOfRange);
+        }
+        cmd_list.commands.push(GraphicsCommand::CopyBufferRegion {
+            dst,
+            dst_offset,
+            src,
+            src_offset,
+            num_bytes,
+        });
+        Ok(())
+    }
+
+    /// Record a copy of a whole resource into another resource. The copy runs
+    /// in command order, so the draws around it observe the copied contents.
+    /// Both resources must match in type, size and format, belong to the
+    /// list's device, and be distinct nonempty buffers or single-subresource
+    /// RGBA8 textures. The destination must not be backed by guest memory.
+    /// Execution checks the copy-source and copy-destination states after
+    /// preceding barriers.
+    pub fn cmd_copy_resource(
+        &mut self,
+        list: GraphicsHandle,
+        dst: GraphicsHandle,
+        src: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        self.phoenix_v27_record_resource_copy(list,dst,src,false)
+    }
+    pub(crate) fn phoenix_v27_cmd_copy_resource(
+        &mut self,list:GraphicsHandle,dst:GraphicsHandle,src:GraphicsHandle,
+    )->Result<(),GraphicsError>{
+        self.phoenix_v27_record_resource_copy(list,dst,src,true)
+    }
+    fn phoenix_v27_record_resource_copy(
+        &mut self,list:GraphicsHandle,dst:GraphicsHandle,src:GraphicsHandle,live:bool,
+    )->Result<(),GraphicsError>{
+        if self.swizzle_modes.contains_key(&dst) || self.swizzle_modes.contains_key(&src) {
+            return Err(GraphicsError::Unsupported("tiled full-resource copy"));
+        }
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let dst_res = self
+            .resources
+            .get(&dst)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let src_res = self
+            .resources
+            .get(&src)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if dst_res.device != cmd_list.device || src_res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "copy resources belong to another device",
+            ));
+        }
+        if dst_res.desc.dimension != src_res.desc.dimension
+            || dst_res.desc.width != src_res.desc.width
+            || dst_res.desc.height != src_res.desc.height
+            || dst_res.desc.depth_or_array_size != src_res.desc.depth_or_array_size
+            || dst_res.desc.mip_levels != src_res.desc.mip_levels
+            || dst_res.texture_format != src_res.texture_format
+            || dst_res.data.len() != src_res.data.len()
+        {
+            return Err(GraphicsError::CopyResourceMismatch);
+        }
+        if dst == src {
+            return Err(GraphicsError::Unsupported("copy within one resource"));
+        }
+        let valid_shape = |resource: &GraphicsResource| {
+            let desc = &resource.desc;
+            let width = usize::try_from(desc.width).ok();
+            let size = match desc.dimension {
+                ResourceDimension::Buffer
+                    if desc.height == 1 && resource.texture_format.is_none() =>
+                {
+                    width
+                }
+                ResourceDimension::Texture2D
+                    if resource.texture_format == Some(TextureFormat::Rgba8Unorm) =>
+                {
+                    width
+                        .and_then(|width| width.checked_mul(desc.height as usize))
+                        .and_then(|pixels| pixels.checked_mul(4))
+                }
+                _ => None,
+            };
+            desc.width != 0
+                && desc.height != 0
+                && desc.depth_or_array_size == 1
+                && desc.mip_levels == 1
+                && size == Some(resource.data.len())
+        };
+        if !valid_shape(dst_res) || !valid_shape(src_res) {
+            return Err(GraphicsError::Unsupported(
+                "copy requires nonempty buffers or single-subresource R8G8B8A8_UNORM 2D textures",
+            ));
+        }
+        if dst_res.guest_backing_addr.is_some() && (!live || dst_res.desc.dimension != ResourceDimension::Buffer) {
+            return Err(GraphicsError::Unsupported(
+                "copy into a guest-backed resource",
+            ));
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::CopyResource { dst, src });
+        Ok(())
+    }
+
+    /// Record a flat draw: a triangle list of `vertex_count_per_instance`
+    /// vertices per instance, starting at `start_vertex_location`.
+    /// Each vertex is a `float4` position read from the bound vertex buffer
+    /// view at the view's stride, and every complete triangle of the list is
+    /// drawn in order; a trailing partial triangle is discarded. A draw with
+    /// fewer than three vertices or with no instance draws nothing. The flat
+    /// path has no per-instance data, so every instance draws the same
+    /// triangles and any instance count above zero gives the image of one.
+    pub fn cmd_draw_instanced(
+        &mut self,
+        list: GraphicsHandle,
+        vertex_count_per_instance: u32,
+        instance_count: u32,
+        start_vertex_location: u32,
+        start_instance_location: u32,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        cmd_list.commands.push(GraphicsCommand::DrawInstanced {
+            vertex_count_per_instance,
+            instance_count,
+            start_vertex_location,
+            start_instance_location,
+        });
+        Ok(())
+    }
+
+    /// Record an index-buffer binding backed by a buffer resource.
+    /// `format` is a DXGI format code; only
+    /// `R16_UINT` (57) and `R32_UINT` (42) are index formats.
+    pub fn cmd_set_index_buffer(
+        &mut self,
+        list: GraphicsHandle,
+        resource: GraphicsHandle,
+        offset: usize,
+        format: u32,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let format =
+            IndexFormat::from_dxgi(format).ok_or(GraphicsError::InvalidIndexFormat(format))?;
+        let res = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "index buffer belongs to another device",
+            ));
+        }
+        if res.desc.dimension != ResourceDimension::Buffer
+            || !offset.is_multiple_of(format.size())
+            || offset > res.data.len()
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        cmd_list.commands.push(GraphicsCommand::SetIndexBuffer {
+            resource,
+            offset,
+            format,
+        });
+        Ok(())
+    }
+
+    /// Record draw indexed instanced. Each draw renders a triangle list once:
+    /// every complete group of three indices from the start index is one
+    /// triangle, drawn in order, and a trailing partial triangle is
+    /// discarded. Every triangle is fetched and checked before any is drawn.
+    /// At execution the instance count must be 0 or 1 and the start instance
+    /// 0, or the draw is rejected; fewer than three indices or no instance
+    /// draws nothing. Index values are ordinary triangle-list indices
+    /// (no primitive restart), range checked after adding the base vertex.
+    /// With a textured root signature, both position and texture coordinates
+    /// come from each resolved vertex.
+    pub fn cmd_draw_indexed_instanced(
+        &mut self,
+        list: GraphicsHandle,
+        index_count_per_instance: u32,
+        instance_count: u32,
+        start_index_location: u32,
+        base_vertex_location: i32,
+        start_instance_location: u32,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::DrawIndexedInstanced {
+                index_count_per_instance,
+                instance_count,
+                start_index_location,
+                base_vertex_location,
+                start_instance_location,
+            });
+        Ok(())
+    }
+
+    /// Create a committed single-level 2D texture (`CreateCommittedResource`
+    /// with a texture format). `format` is a DXGI code: `R8G8B8A8_UNORM` (28)
+    /// or `BC1_UNORM` (71). BC1 sizes must be multiples of four.
+    pub fn create_committed_texture2d(
+        &mut self,
+        device: GraphicsHandle,
+        width: u32,
+        height: u32,
+        format: u32,
+        initial_state: ResourceStates,
+        guest_addr: Option<u64>,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        self.create_committed_texture2d_mips(
+            device,
+            width,
+            height,
+            1,
+            format,
+            initial_state,
+            guest_addr,
+        )
+    }
+
+    /// Create a committed 2D texture with `mip_levels` levels, at most
+    /// [`MAX_TEXTURE_MIP_LEVELS`] and no more than the full chain. A guest
+    /// backing holds every level tightly packed, level zero first. Every level
+    /// of a BC1 texture must have dimensions that are multiples of four.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_committed_texture2d_mips(
+        &mut self,
+        device: GraphicsHandle,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        format: u32,
+        initial_state: ResourceStates,
+        guest_addr: Option<u64>,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let format =
+            TextureFormat::from_dxgi(format).ok_or(GraphicsError::Unsupported("texture format"))?;
+        if !(1..=MAX_TEXTURE_DIMENSION).contains(&width)
+            || !(1..=MAX_TEXTURE_DIMENSION).contains(&height)
+        {
+            return Err(GraphicsError::Unsupported("texture size"));
+        }
+        let full_chain = u32::BITS - width.max(height).leading_zeros();
+        if mip_levels == 0 || mip_levels > MAX_TEXTURE_MIP_LEVELS.min(full_chain) {
+            return Err(GraphicsError::Unsupported("mip levels"));
+        }
+        if format == TextureFormat::Bc1Unorm
+            && (0..mip_levels).any(|level| {
+                let (width, height) = TextureFormat::level_extent(width, height, level);
+                !width.is_multiple_of(4) || !height.is_multiple_of(4)
+            })
+        {
+            return Err(GraphicsError::Unsupported(
+                "BC1 size not a multiple of four",
+            ));
+        }
+        let handle = self.allocate_handle();
+        self.resources.insert(
+            handle,
+            GraphicsResource {
+                handle,
+                device,
+                desc: ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: u64::from(width),
+                    height,
+                    depth_or_array_size: 1,
+                    mip_levels: mip_levels as u16,
+                    format_rgba8: format == TextureFormat::Rgba8Unorm,
+                },
+                state: initial_state,
+                guest_backing_addr: guest_addr,
+                data: vec![0; format.level_offset(width, height, mip_levels)],
+                texture_format: Some(format),
+                rendered_epoch: 0,
+                phoenix_v36_4_clear_epoch: 0,
+                presented_epoch: 0,
+                draw_count_since_present: 0,
+                last_submitted_ns: 0,
+                last_gpu_completed_ns: 0,
+                dxgi_format: match format {
+                    TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+                    TextureFormat::R8Unorm => 61,
+                TextureFormat::R8Uint => 62,
+                TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
+                    TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+                    TextureFormat::Rgba16Float => 10,
+                    TextureFormat::Rg16Float => 34,
+                    TextureFormat::Rg16Unorm => 35,
+                    TextureFormat::Rg32Float => 16,
+                    TextureFormat::R32Float => 41,
+                    TextureFormat::Rgba32Float => 2,
+                    TextureFormat::Rgba32Uint => 3,
+                    TextureFormat::Rgba32Sint => 4,
+                    TextureFormat::Rgba16Unorm => 11,
+                    TextureFormat::Rgba16Uint => 12,
+                    TextureFormat::Rgba16Snorm => 13,
+                    TextureFormat::Rgba16Sint => 14,
+                    TextureFormat::Rg32Uint => 17,
+                    TextureFormat::Rg32Sint => 18,
+                    TextureFormat::Rgb10A2Unorm => 24,
+                    TextureFormat::Rgb10A2Uint => 25,
+                    TextureFormat::Rgba8UnormSrgb => 29,
+                    TextureFormat::Rgba8Uint => 30,
+                    TextureFormat::Rgba8Snorm => 31,
+                    TextureFormat::Rgba8Sint => 32,
+                    TextureFormat::Rg16Uint => 36,
+                    TextureFormat::Rg16Snorm => 37,
+                    TextureFormat::Rg16Sint => 38,
+                    TextureFormat::R32Sint => 43,
+                    TextureFormat::Rg8Unorm => 49,
+                    TextureFormat::Rg8Uint => 50,
+                    TextureFormat::Rg8Snorm => 51,
+                    TextureFormat::Rg8Sint => 52,
+                    TextureFormat::R16Float => 54,
+                    TextureFormat::R16Unorm => 56,
+                    TextureFormat::R16Uint => 57,
+                    TextureFormat::R16Snorm => 58,
+                    TextureFormat::R16Sint => 59,
+                    TextureFormat::R8Snorm => 63,
+                    TextureFormat::R8Sint => 64,
+                    TextureFormat::R11G11B10Float => 26,
+                TextureFormat::R32FloatX8X24Typeless => 21,
+                TextureFormat::X32TypelessG8X24Uint => 22,
+                
+                },
+            },
+        );
+        Ok(handle)
+    }
+
+    /// Create a descriptor heap (`CreateDescriptorHeap`). `heap_type` is a
+    /// `D3D12_DESCRIPTOR_HEAP_TYPE`; this public path creates shader-visible
+    /// `CBV_SRV_UAV` and `SAMPLER` heaps up to [`MAX_DESCRIPTORS_PER_HEAP`].
+    /// COM heaps have a separate capacity bound.
+    pub fn create_descriptor_heap(
+        &mut self,
+        device: GraphicsHandle,
+        heap_type: u32,
+        num_descriptors: u32,
+        shader_visible: bool,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !shader_visible {
+            return Err(GraphicsError::Unsupported(
+                "non-shader-visible descriptor heap",
+            ));
+        }
+        if !(1..=MAX_DESCRIPTORS_PER_HEAP).contains(&num_descriptors) {
+            return Err(GraphicsError::Unsupported("descriptor heap capacity"));
+        }
+        self.create_com_descriptor_heap(device, heap_type, num_descriptors, true)
+    }
+
+    pub(crate) fn create_com_descriptor_heap(
+        &mut self,
+        device: GraphicsHandle,
+        heap_type: u32,
+        num_descriptors: u32,
+        shader_visible: bool,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        self.create_com_descriptor_heap_at(device, heap_type, num_descriptors, shader_visible, None)
+    }
+
+    pub(crate) fn create_com_descriptor_heap_at(
+        &mut self,
+        device: GraphicsHandle,
+        heap_type: u32,
+        num_descriptors: u32,
+        shader_visible: bool,
+        cpu_base: Option<u64>,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let heap_type = DescriptorHeapType::from_d3d12(heap_type)
+            .ok_or(GraphicsError::Unsupported("descriptor heap type"))?;
+        if !(1..=MAX_COM_DESCRIPTORS_PER_HEAP).contains(&num_descriptors) {
+            return Err(GraphicsError::Unsupported("descriptor heap capacity"));
+        }
+        let span = u64::from(num_descriptors) * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+        if let Some(base) = cpu_base {
+            if base == 0
+                || base & GPU_DESCRIPTOR_SPACE != 0
+                || base % u64::from(DESCRIPTOR_HANDLE_INCREMENT) != 0
+                || base.checked_add(span).is_none()
+                || self.descriptor_heaps.values().any(|heap| {
+                    let other_base = heap.cpu_base.unwrap_or(u64::from(heap.handle.id) << 32);
+                    let other_end = other_base
+                        + heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+                    base < other_end && other_base < base + span
+                })
+            {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+        }
+        let slots = DescriptorSlots::new(num_descriptors)?;
+        let handle = self.allocate_handle();
+        if handle.id >= 1 << 31 {
+            return Err(GraphicsError::Unsupported(
+                "descriptor heap ID space exhausted",
+            ));
+        }
+        let synthetic_base = u64::from(handle.id) << 32;
+        if cpu_base.is_none()
+            && self
+                .descriptor_heaps
+                .values()
+                .filter_map(|heap| heap.cpu_base.map(|base| (base, heap.slots.len())))
+                .any(|(base, len)| {
+                    synthetic_base < base + len as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT)
+                        && base < synthetic_base + span
+                })
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.descriptor_heaps.insert(
+            handle.id,
+            DescriptorHeap {
+                handle,
+                device,
+                heap_type,
+                shader_visible,
+                cpu_base,
+                slots,
+                revision: 0,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// Return `(d3d12_heap_type, num_descriptors, shader_visible)` for a heap.
+    pub(crate) fn descriptor_heap_info(
+        &self,
+        heap: GraphicsHandle,
+    ) -> Result<(u32, u32, bool), GraphicsError> {
+        let found = self.descriptor_heap(heap)?;
+        let ty = match found.heap_type {
+            DescriptorHeapType::CbvSrvUav => 0,
+            DescriptorHeapType::Sampler => 1,
+        };
+        Ok((ty, found.slots.len() as u32, found.shader_visible))
+    }
+
+    fn descriptor_heap(&self, heap: GraphicsHandle) -> Result<&DescriptorHeap, GraphicsError> {
+        self.descriptor_heaps
+            .get(&heap.id)
+            .filter(|found| found.handle == heap)
+            .ok_or(GraphicsError::InvalidDescriptor)
+    }
+
+    /// `GetCPUDescriptorHandleForHeapStart`.
+    pub fn cpu_descriptor_handle_for_heap_start(
+        &self,
+        heap: GraphicsHandle,
+    ) -> Result<CpuDescriptorHandle, GraphicsError> {
+        self.descriptor_heap(heap)?;
+        Ok(CpuDescriptorHandle(
+            self.descriptor_heap(heap)?
+                .cpu_base
+                .unwrap_or(u64::from(heap.id) << 32),
+        ))
+    }
+
+    /// `GetGPUDescriptorHandleForHeapStart`.
+    pub fn gpu_descriptor_handle_for_heap_start(
+        &self,
+        heap: GraphicsHandle,
+    ) -> Result<GpuDescriptorHandle, GraphicsError> {
+        let h = self.descriptor_heap(heap)?;
+        if !h.shader_visible {
+            return Err(GraphicsError::Unsupported(
+                "GPU descriptor handle for non-shader-visible heap",
+            ));
+        }
+        Ok(GpuDescriptorHandle(
+            GPU_DESCRIPTOR_SPACE | u64::from(heap.id) << 32,
+        ))
+    }
+
+    /// `GetDescriptorHandleIncrementSize` for a `D3D12_DESCRIPTOR_HEAP_TYPE`.
+    pub fn descriptor_handle_increment_size(&self, heap_type: u32) -> Result<u32, GraphicsError> {
+        DescriptorHeapType::from_d3d12(heap_type)
+            .map(|_| DESCRIPTOR_HANDLE_INCREMENT)
+            .ok_or(GraphicsError::Unsupported("descriptor heap type"))
+    }
+
+    /// Monotonic revision of a descriptor heap. It advances whenever a
+    /// descriptor is written or copied, so a binding cache can invalidate the
+    /// slots it derived from the previous contents.
+    pub fn descriptor_heap_revision(&self, heap: GraphicsHandle) -> Result<u64, GraphicsError> {
+        Ok(self.descriptor_heap(heap)?.revision)
+    }
+
+    /// Check that `count` descriptors beginning at `index` fit in `len` slots.
+    fn checked_descriptor_range(
+        index: u32,
+        count: u32,
+        len: usize,
+    ) -> Result<std::ops::Range<usize>, GraphicsError> {
+        let start = usize::try_from(index).map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let count = usize::try_from(count).map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let end = start
+            .checked_add(count)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > len {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        Ok(start..end)
+    }
+
+    /// `CopyDescriptors` / `CopyDescriptorsSimple` for one contiguous range.
+    ///
+    /// Source and destination must name shader-visible heaps of the same
+    /// type on the same device, and every slot must exist. A copy within one
+    /// heap is allowed, including an overlapping range: the source is
+    /// snapshot before the destination is written, so the result matches the
+    /// public `CopyDescriptors` contract for non-overlapping ranges and is
+    /// deterministic for overlapping ones instead of observing a partial
+    /// write. A zero-length copy succeeds without advancing the revision.
+    pub fn copy_descriptors(
+        &mut self,
+        dst_heap: GraphicsHandle,
+        dst_index: u32,
+        src_heap: GraphicsHandle,
+        src_index: u32,
+        count: u32,
+    ) -> Result<(), GraphicsError> {
+        let source = self.descriptor_heap(src_heap)?;
+        let source_len = source.slots.len();
+        let source_type = source.heap_type;
+        let source_device = source.device;
+        let source_range = Self::checked_descriptor_range(src_index, count, source_len)?;
+        let source_count = source_range.len();
+        let mut copied = Vec::new();
+        copied
+            .try_reserve_exact(source_count)
+            .map_err(|_| GraphicsError::Unsupported("descriptor copy allocation failed"))?;
+        for index in source_range {
+            copied.push(source.slots.get(index));
+        }
+
+        let destination = self
+            .descriptor_heaps
+            .get_mut(&dst_heap.id)
+            .filter(|heap| heap.handle == dst_heap)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if destination.heap_type != source_type || destination.device != source_device {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let destination_range =
+            Self::checked_descriptor_range(dst_index, count, destination.slots.len())?;
+        if copied.is_empty() {
+            return Ok(());
+        }
+        for (index, value) in destination_range.zip(copied) {
+            destination.slots.set(index, value)?;
+        }
+        destination.revision = destination.revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// `CopyDescriptorsSimple` within one heap.
+    pub fn copy_descriptors_simple(
+        &mut self,
+        heap: GraphicsHandle,
+        dst_index: u32,
+        src_index: u32,
+        count: u32,
+    ) -> Result<(), GraphicsError> {
+        self.copy_descriptors(heap, dst_index, heap, src_index, count)
+    }
+
+    /// The heap ID and slot index a handle in the given space names, if it is
+    /// increment-aligned. The heap itself is not checked.
+    fn decode_descriptor_handle(value: u64, gpu: bool) -> Option<(u32, usize)> {
+        if (value & GPU_DESCRIPTOR_SPACE != 0) != gpu {
+            return None;
+        }
+        let value = value & !GPU_DESCRIPTOR_SPACE;
+        let offset = value as u32;
+        if !offset.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT) {
+            return None;
+        }
+        Some((
+            (value >> 32) as u32,
+            (offset / DESCRIPTOR_HANDLE_INCREMENT) as usize,
+        ))
+    }
+
+    pub(crate) fn decode_cpu_descriptor_handle(&self, value: u64) -> Option<(GraphicsHandle, u32)> {
+        for heap in self.descriptor_heaps.values() {
+            let Some(base) = heap.cpu_base else { continue };
+            let Some(delta) = value.checked_sub(base) else {
+                continue;
+            };
+            if delta % u64::from(DESCRIPTOR_HANDLE_INCREMENT) == 0
+                && delta / u64::from(DESCRIPTOR_HANDLE_INCREMENT) < heap.slots.len() as u64
+            {
+                return Some((
+                    heap.handle,
+                    (delta / u64::from(DESCRIPTOR_HANDLE_INCREMENT)) as u32,
+                ));
+            }
+        }
+        let (id, index) = Self::decode_descriptor_handle(value, false)?;
+        let heap = self.descriptor_heaps.get(&id)?;
+        (heap.cpu_base.is_none() && index < heap.slots.len()).then_some((heap.handle, index as u32))
+    }
+
+    pub(crate) fn cpu_descriptor_range_overlaps(&self, base: u64, span: u64) -> bool {
+        self.descriptor_heaps.values().any(|heap| {
+            let other_base = heap.cpu_base.unwrap_or(u64::from(heap.handle.id) << 32);
+            let other_end =
+                other_base + heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+            base < other_end && other_base < base.saturating_add(span)
+        })
+    }
+
+    fn write_descriptor(
+        &mut self,
+        dest: CpuDescriptorHandle,
+        heap_type: DescriptorHeapType,
+        descriptor: Descriptor,
+        viewed_device: Option<GraphicsHandle>,
+    ) -> Result<(), GraphicsError> {
+        let (handle, index) = self
+            .decode_cpu_descriptor_handle(dest.0)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let heap = self
+            .descriptor_heaps
+            .get_mut(&handle.id)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if heap.heap_type != heap_type {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if viewed_device.is_some_and(|device| device != heap.device) {
+            return Err(GraphicsError::Unsupported(
+                "descriptor heap and viewed resource belong to different devices",
+            ));
+        }
+        heap.slots.set(index as usize, Some(descriptor))?;
+        heap.revision = heap.revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// `CreateShaderResourceView` of a single-level 2D texture into a
+    /// `CBV_SRV_UAV` heap slot. The view format must equal the resource's.
+    pub fn create_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ShaderResourceViewDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.create_shader_resource_view_impl(
+            resource,
+            desc,
+            dest,
+            std::env::var_os("XENORA_CLI_LARGE_SRV")
+                .is_some_and(|v| v == "1"),
+        )
+    }
+
+    fn create_shader_resource_view_impl(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ShaderResourceViewDesc,
+        dest: CpuDescriptorHandle,
+        allow_large: bool,
+    ) -> Result<(), GraphicsError> {
+        // PHOENIX_V70_PLACED_SRV: placed resources retained by the V16/V36.8
+        // placement path live in phoenix_v16_msaa, not resources. Admit the
+        // single-sample Texture2D view directly (MSAA views use the
+        // dedicated phoenix_v17_create_msaa_srv path).
+        if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+            if entry.desc.samples != 1 {
+                return Err(GraphicsError::Unsupported(
+                    "placed MSAA SRV uses the MSAA SRV path",
+                ));
+            }
+            if desc.view_dimension != SrvDimension::Texture2D {
+                return Err(GraphicsError::Unsupported(
+                    "SRV dimension other than Texture2D",
+                ));
+            }
+            // PHOENIX_V70_PLACED_SRV_MIPS: mipmapped placements (rerun #27:
+            // fmt26 five-mip chain) take whole-resource and per-mip views
+            // (rerun #28 creates SRVs starting at mip 1); the range must
+            // fit inside the placed level count. Descriptor::Srv records
+            // the starting level; sampling levels beyond 0 on placed
+            // resources remains unsupported downstream.
+            let mip_end_ok = desc.mip_levels == u32::MAX
+                || desc.most_detailed_mip.checked_add(desc.mip_levels)
+                    .is_some_and(|end| end <= entry.desc.mip_levels);
+            if desc.mip_levels == 0
+                || desc.most_detailed_mip >= entry.desc.mip_levels
+                || !mip_end_ok {
+                return Err(GraphicsError::Unsupported(
+                    "SRV mip range outside the resource",
+                ));
+            }
+            let format = TextureFormat::from_dxgi(desc.format)
+                .ok_or(GraphicsError::Unsupported("SRV format"))?;
+            let device = entry.device;
+            return self.write_descriptor(
+                dest,
+                DescriptorHeapType::CbvSrvUav,
+                Descriptor::Srv {
+                    resource,
+                    format,
+                    level: desc.most_detailed_mip,
+                },
+                Some(device),
+            );
+        }
+        let res = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Texture2D || res.desc.depth_or_array_size != 1 {
+            return Err(GraphicsError::Unsupported(
+                "SRV of a resource other than a single-slice 2D texture",
+            ));
+        }
+        if desc.view_dimension != SrvDimension::Texture2D {
+            return Err(GraphicsError::Unsupported(
+                "SRV dimension other than Texture2D",
+            ));
+        }
+        // `UINT32_MAX` levels takes every level from the most detailed one.
+        let available = u32::from(res.desc.mip_levels).saturating_sub(desc.most_detailed_mip);
+        if available == 0
+            || desc.mip_levels == 0
+            || (desc.mip_levels != u32::MAX && desc.mip_levels > available)
+        {
+            return Err(GraphicsError::Unsupported(
+                "SRV mip range outside the resource",
+            ));
+        }
+        let format = TextureFormat::from_dxgi(desc.format)
+            .ok_or(GraphicsError::Unsupported("SRV format"))?;
+        if res.texture_format != Some(format) {
+            return Err(GraphicsError::Unsupported(
+                "SRV format differs from the resource",
+            ));
+        }
+        let max = u64::from(MAX_TEXTURE_DIMENSION);
+        if !(1..=max).contains(&res.desc.width) || !(1..=max).contains(&u64::from(res.desc.height))
+        {
+            // Phoenix CLI: descriptor creation is independent
+            // of the currently supported shader execution subset.
+            if allow_large
+                && format == TextureFormat::Rgba8Unorm
+                && (1..=4096).contains(&res.desc.width)
+                && (1..=4096).contains(&res.desc.height)
+                && res.desc.mip_levels == 1
+                && desc.most_detailed_mip == 0
+                && matches!(desc.mip_levels, 1 | u32::MAX)
+            {
+                let bytes = res.desc.width
+                    .checked_mul(u64::from(res.desc.height))
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+
+                if bytes > res.data.len() as u64 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+
+                let device = res.device;
+                let width = res.desc.width;
+                let height = res.desc.height;
+
+                self.write_descriptor(
+                    dest,
+                    DescriptorHeapType::CbvSrvUav,
+                    Descriptor::LargeTextureSrv {
+                        resource,
+                        _format: format,
+                        _first_mip: 0,
+                        _mip_count: 1,
+                    },
+                    Some(device),
+                )?;
+
+                eprintln!(
+                    "[CLI] LargeTextureSrv resource={resource:?} width={width} height={height} bytes={bytes} dest={:#x}",
+                    dest.0
+                );
+
+                return Ok(());
+            }
+
+            return Err(GraphicsError::Unsupported("texture size"));
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Srv {
+                resource,
+                format,
+                level: desc.most_detailed_mip,
+            },
+            Some(res.device),
+        )
+    }
+
+    /// Admit only the observed singleton six-face allocation. This is a
+    /// non-owning descriptor, and must be revalidated on any later consumption.
+    pub(crate) fn phoenix_v19_create_cube_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,address:u64,dimension:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
+        if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
+        const BYTES:u64=24576;
+        if !matches!(dimension,5|9)||address==0||address%4096!=0||address.checked_add(BYTES).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        if !memory.cxxviii_is_physical_span(address,BYTES)&&memory.clxxvii_sparse_backing(address,BYTES).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        memory.validate_access(address,BYTES as usize,"read")?;
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV19CubeSrv{address,bytes:BYTES,dimension,faces:6,format:28},Some(device))
+    }
+    /// A validated whole-resource two-cube view. The descriptor is non-owning;
+    /// subsequent consumers must validate the guest allocation again.
+    pub(crate) fn phoenix_v20_create_cube_array_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,address:u64,dimension:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
+        if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
+        const BYTES:u64=12*4096;
+        if !matches!(dimension,5|10)||address==0||address%4096!=0||address.checked_add(BYTES).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        if !memory.cxxviii_is_physical_span(address,BYTES)&&memory.clxxvii_sparse_backing(address,BYTES).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        memory.validate_access(address,BYTES as usize,"read")?;
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV19CubeSrv{address,bytes:BYTES,dimension,faces:12,format:28},Some(device))
+    }
+    fn phoenix_v21_array_shape(dimension:u32,layers:u32)->bool{
+        (2..=64).contains(&layers)&&match dimension{5=>true,9=>layers==6,10=>layers>=12&&layers%6==0,_=>false}
+    }
+    pub(crate) fn phoenix_v21_create_array_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,address:u64,dimension:u32,layers:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
+        if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
+        let bytes=u64::from(layers)*4096;
+        if !Self::phoenix_v21_array_shape(dimension,layers)||address==0||address%4096!=0||address.checked_add(bytes).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        if !memory.cxxviii_is_physical_span(address,bytes)&&memory.clxxvii_sparse_backing(address,bytes).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        memory.validate_access(address,bytes as usize,"read")?;
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV19CubeSrv{address,bytes,dimension,faces:layers,format:28},Some(device))
+    }
+    /// Snapshot at consumption time, not at view creation: preserve array identity
+    /// and observe subsequent guest writes. This is not an alias-coherence engine.
+    pub fn phoenix_v21_array_snapshot(&self,device:GraphicsHandle,memory:&GuestMemory,src:CpuDescriptorHandle)->Result<(u32,Vec<[u8;4]>),GraphicsError>{
+        let (h,i)=self.decode_cpu_descriptor_handle(src.0).ok_or(GraphicsError::InvalidDescriptor)?;
+        let heap=self.descriptor_heap(h)?;if heap.device!=device{return Err(GraphicsError::InvalidDescriptor);}
+        let Some(Descriptor::PhoenixV19CubeSrv{address,bytes,dimension,faces,format:28})=heap.slots.get(i as usize) else{return Err(GraphicsError::InvalidDescriptor);};
+        if !Self::phoenix_v21_array_shape(dimension,faces)||bytes!=u64::from(faces)*4096||address%4096!=0||address.checked_add(bytes).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        if !memory.cxxviii_is_physical_span(address,bytes)&&memory.clxxvii_sparse_backing(address,bytes).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        memory.validate_access(address,bytes as usize,"read")?;
+        let mut out=vec![[0;4];faces as usize];for (i,p) in out.iter_mut().enumerate(){memory.read_bytes(address+i as u64*4096,p)?;}
+        Ok((dimension,out))
+    }
+    pub(crate) fn phoenix_v22_create_srgb_1d_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,address:u64,width:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
+        const BYTES:u64=65536;
+        if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
+        if !(1..=16384).contains(&width)||address==0||address%BYTES!=0||address.checked_add(BYTES).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        if !memory.cxxviii_is_physical_span(address,BYTES)&&memory.clxxvii_sparse_backing(address,BYTES).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        memory.validate_access(address,BYTES as usize,"read")?;
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV22Srgb1d{address,width,bytes:BYTES},Some(device))
+    }
+    /// Encoded sRGB texels, not linearized colors. Revalidate the borrowed
+    /// backing at consumption time. The native sampler must perform decoding.
+    pub fn phoenix_v22_srgb_1d_snapshot(&self,device:GraphicsHandle,memory:&GuestMemory,src:CpuDescriptorHandle)->Result<Vec<u8>,GraphicsError>{
+        let (h,i)=self.decode_cpu_descriptor_handle(src.0).ok_or(GraphicsError::InvalidDescriptor)?;
+        let heap=self.descriptor_heap(h)?;
+        if heap.device!=device{return Err(GraphicsError::InvalidDescriptor);}
+        let Some(Descriptor::PhoenixV22Srgb1d{address,width,bytes})=heap.slots.get(i as usize) else{return Err(GraphicsError::InvalidDescriptor);};
+        if !(1..=16384).contains(&width)||bytes!=65536||address==0||address%bytes!=0||address.checked_add(bytes).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        if !memory.cxxviii_is_physical_span(address,bytes)&&memory.clxxvii_sparse_backing(address,bytes).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        memory.validate_access(address,bytes as usize,"read")?;
+        let mut out=vec![0;width as usize*4];memory.read_bytes(address,&mut out)?;Ok(out)
+    }
+    pub(crate) fn phoenix_v23_structured_range(base:u64,width:u64,first:u64,count:u32,stride:u32)->Option<(u64,u64)>{
+        if base==0||base%4!=0||width==0||width>64*1024*1024||count==0||!(4..=2048).contains(&stride)||stride%4!=0{return None;}
+        base.checked_add(width)?;
+        let offset=first.checked_mul(u64::from(stride))?;
+        let bytes=u64::from(count).checked_mul(u64::from(stride))?;
+        if offset.checked_add(bytes)?>width{return None;}
+        Some((base.checked_add(offset)?,bytes))
+    }
+    fn phoenix_v23_validate_structured_backing(memory:&GuestMemory,base:u64,width:u64)->Result<(),GraphicsError>{
+        if !memory.cxxviii_is_physical_span(base,width)&&memory.clxxvii_sparse_backing(base,width).is_none(){return Err(GraphicsError::InvalidDescriptor);}
+        memory.validate_access(base,usize::try_from(width).map_err(|_|GraphicsError::InvalidDescriptor)?,"read")?;
+        Ok(())
+    }
+    pub(crate) fn phoenix_v23_create_structured_srv(&mut self,device:GraphicsHandle,memory:&GuestMemory,base:u64,width:u64,first:u64,count:u32,stride:u32,extension:u32,dest:CpuDescriptorHandle)->Result<(),GraphicsError>{
+        if !self.devices.contains_key(&device){return Err(GraphicsError::InvalidDeviceHandle);}
+        Self::phoenix_v23_structured_range(base,width,first,count,stride).ok_or(GraphicsError::InvalidDescriptor)?;
+        Self::phoenix_v23_validate_structured_backing(memory,base,width)?;
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,Descriptor::PhoenixV23Structured{base,width,first,count,stride,extension},Some(device))
+    }
+    /// Snapshot only the requested view; preserve count/stride and revalidate
+    /// at use time. This does not assume any native T# descriptor encoding.
+    pub fn phoenix_v23_structured_snapshot(&self,device:GraphicsHandle,memory:&GuestMemory,src:CpuDescriptorHandle)->Result<(u32,u32,Vec<u8>),GraphicsError>{
+        let (h,i)=self.decode_cpu_descriptor_handle(src.0).ok_or(GraphicsError::InvalidDescriptor)?;
+        let heap=self.descriptor_heap(h)?;
+        if heap.device!=device{return Err(GraphicsError::InvalidDescriptor);}
+        let Some(Descriptor::PhoenixV23Structured{base,width,first,count,stride,extension:_})=heap.slots.get(i as usize) else{return Err(GraphicsError::InvalidDescriptor);};
+        let (address,bytes)=Self::phoenix_v23_structured_range(base,width,first,count,stride).ok_or(GraphicsError::InvalidDescriptor)?;
+        Self::phoenix_v23_validate_structured_backing(memory,base,width)?;
+        let mut data=vec![0u8;bytes as usize];memory.read_bytes(address,&mut data)?;
+        Ok((count,stride,data))
+    }
+    /// Resolve actual recorded direct root CBV/SRV and constants at a command
+    /// boundary. Explicit spans are still required; table/heap roots, UAVs,
+    /// static samplers and nonzero register spaces fail closed. No PSO created.
+    pub fn phoenix_v23_recorded_roots(&self,list:GraphicsHandle,before:usize,record:&crate::cci::NativeRecordCensus,spans:&[crate::cci::V17DirectRoot],memory:&GuestMemory)->Result<crate::cci::V18ResolvedBindings,&'static str>{
+        use crate::cci::V14RootValue;
+        let cl=self.command_lists.get(&list).ok_or("unknown command list")?;
+        if cl.list_type!=CommandListType::Direct||before>cl.commands.len()||before>1_000_000{return Err("command boundary");}
+        let mut signature=None;let mut addresses=std::collections::BTreeMap::<u32,(u32,u64)>::new();
+        let mut constants=std::collections::BTreeMap::<(u32,u32),u32>::new();
+        for cmd in &cl.commands[..before]{match cmd{
+            GraphicsCommand::SetGraphicsRootSignature{root_signature}=>{
+                if signature!=Some(*root_signature){addresses.clear();constants.clear();}
+                signature=Some(*root_signature);
+            }
+            GraphicsCommand::SetGraphicsRootConstantBufferView{root_parameter_index,buffer_location}=>{addresses.insert(*root_parameter_index,(2,*buffer_location));}
+            GraphicsCommand::SetGraphicsRootShaderResourceView{root_parameter_index,buffer_location}=>{addresses.insert(*root_parameter_index,(3,*buffer_location));}
+            GraphicsCommand::SetGraphicsRoot32BitConstants{root_parameter_index,dest_offset,values}=>{
+                for (i,&v) in values.iter().enumerate(){let at=dest_offset.checked_add(i as u32).ok_or("root constant overflow")?;if at>=64{return Err("root constant bound");}constants.insert((*root_parameter_index,at),v);}
+            }
+            _=>{}
+        }}
+        let root=self.root_signatures.get(&signature.ok_or("root signature not set")?).ok_or("root signature not live")?;
+        if root.device!=cl.device||!root.model.static_samplers.is_empty(){return Err("root signature ownership or static samplers");}
+        let visibility=match record.slot{"VS"=>1,"PS"=>5,_=>return Err("unsupported graphics stage")};
+        let mut values=Vec::new();
+        for r in &record.roots{
+            let i=u32::from(r.root_slot);let p=root.model.parameters.get(i as usize).ok_or("root slot outside signature")?;
+            if p.visibility!=0&&p.visibility!=visibility{return Err("root visibility");}
+            let words=match (&p.binding,r.kind){
+                (Binding::Descriptor{kind,register,space:0,flags:0},1) if matches!(*kind,2|3)&&*register==r.register&&r.words==2&&r.table_offset_dwords==0=>{
+                    let (bound_kind,address)=addresses.get(&i).copied().ok_or("direct root not set")?;
+                    if bound_kind!=*kind||address==0||address%(if *kind==2{256}else{4})!=0{return Err("direct root kind/alignment");}
+                    if !spans.iter().any(|x|x.root_slot==r.root_slot&&x.register==r.register&&x.address==address&&!x.writable){return Err("direct root read extent unavailable");}
+                    vec![address as u32,(address>>32)as u32]
+                }
+                (Binding::Constants{register,space:0,count},0) if *register==r.register&&r.words>0=>{
+                    let end=r.table_offset_dwords.checked_add(u32::from(r.words)).ok_or("root constant overflow")?;
+                    if end>*count{return Err("root constant extent");}
+                    (r.table_offset_dwords..end).map(|at|constants.get(&(i,at)).copied().ok_or("uninitialized root constant")).collect::<Result<Vec<_>,_>>()?
+                }
+                _=>return Err("unsupported recorded root kind/register space"),
+            };
+            values.push(V14RootValue{root_slot:r.root_slot,table_offset_dwords:r.table_offset_dwords,register:r.register,words});
+        }
+        record.resolve_v18_bindings(&values,&[],&[],spans,memory)
+    }
+
+    /// Resolve recorded direct CBV/SRV roots against actual live buffer
+    /// resources. Required byte extents must come from the shader ABI; the
+    /// allocator size alone is not a descriptor or an access proof.
+    /// No synthetic resource, arbitrary sparse allocation, or CPU/GPU address
+    /// alias is admitted. Existing V23 validation is retained at the end.
+    pub fn phoenix_v26_recorded_live_roots(&self,list:GraphicsHandle,before:usize,record:&crate::cci::NativeRecordCensus,required:&[(u8,u32,u64)],memory:&GuestMemory)->Result<crate::cci::V18ResolvedBindings,&'static str>{
+        use crate::cci::V17DirectRoot;
+        let cl=self.command_lists.get(&list).ok_or("unknown command list")?;
+        if cl.list_type!=CommandListType::Direct||before>cl.commands.len()||before>1_000_000||required.len()>64{return Err("V26 command boundary or extent count");}
+        let mut signature=None;
+        let mut addresses=std::collections::BTreeMap::<u32,u64>::new();
+        for cmd in &cl.commands[..before]{match cmd{
+            GraphicsCommand::SetGraphicsRootSignature{root_signature}=>{
+                if signature!=Some(*root_signature){addresses.clear();}
+                signature=Some(*root_signature);
+            }
+            GraphicsCommand::SetGraphicsRootConstantBufferView{root_parameter_index,buffer_location}|
+            GraphicsCommand::SetGraphicsRootShaderResourceView{root_parameter_index,buffer_location}=>{
+                if signature.is_none(){return Err("V26 root set before signature");}
+                addresses.insert(*root_parameter_index,*buffer_location);
+            }
+            _=>{}
+        }}
+        let mut spans=Vec::new();
+        for r in record.roots.iter().filter(|r|r.kind==1){
+            let mut extents=required.iter().filter(|e|e.0==r.root_slot&&e.1==r.register);
+            let &(_,_,bytes)=extents.next().ok_or("V26 missing shader-required extent")?;
+            if extents.next().is_some()||bytes==0||bytes>64*1024*1024{return Err("V26 invalid required extent");}
+            let address=*addresses.get(&u32::from(r.root_slot)).ok_or("V26 direct root not set")?;
+            let end=address.checked_add(bytes).ok_or("V26 direct extent overflow")?;
+            // Require exactly one live same-device resource with the actual
+            // guest backing. Reject partial or ambiguous alias overlap.
+            let mut owner=None;
+            for resource in self.resources.values(){
+                let Some(base)=resource.guest_backing_addr else{continue;};
+                let capacity=resource.desc.width.min(resource.data.len() as u64);
+                let Some(limit)=base.checked_add(capacity) else{continue;};
+                if address<limit&&base<end {
+                    if resource.device!=cl.device||resource.desc.dimension!=ResourceDimension::Buffer||base>address||end>limit||owner.is_some(){return Err("V26 conflicting live root resource");}
+                    owner=Some(resource.handle);
+                }
+            }
+            if owner.is_none(){return Err("V26 root has no live buffer resource");}
+            memory.validate_access(address,usize::try_from(bytes).map_err(|_|"V26 root size")?,"read").map_err(|_|"V26 root backing not readable")?;
+            spans.push(V17DirectRoot{root_slot:r.root_slot,register:r.register,address,bytes,writable:false});
+        }
+        if required.len()!=spans.len(){return Err("V26 unused or ambiguous required extent");}
+        self.phoenix_v23_recorded_roots(list,before,record,&spans,memory)
+    }
+
+    /// Install a validated null SRV without inventing a backing resource.
+    /// Creation records the declared dimension and format. Bind compatibility
+    /// is enforced when a pipeline attempts to sample the view.
+    pub fn create_null_shader_resource_view(
+        &mut self,
+        dimension: SrvDimension,
+        format: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::NullSrv { dimension, format },
+            None,
+        )
+    }
+
+    /// Install a validated null UAV without inventing a backing resource.
+    pub fn create_null_unordered_access_view(
+        &mut self,
+        dimension: u32,
+        format: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::NullUav { dimension, format },
+            None,
+        )
+    }
+
+    /// A null CBV description creates the documented unbound descriptor.
+    pub fn create_null_constant_buffer_view(
+        &mut self,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::NullCbv,
+            None,
+        )
+    }
+
+    /// `CreateConstantBufferView` into a `CBV_SRV_UAV` heap slot.
+    /// Create a validated raw buffer SRV over existing storage.
+    pub(crate) fn create_structured_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        first: u64,
+        count: u32,
+        stride: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if count == 0 || stride == 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let start = first.checked_mul(u64::from(stride)).ok_or(GraphicsError::InvalidDescriptor)?;
+        let bytes = u64::from(count).checked_mul(u64::from(stride)).ok_or(GraphicsError::InvalidDescriptor)?;
+        if start.checked_add(bytes).is_none_or(|end| end > res.desc.width) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::StructuredBufferSrv { resource, first, count, stride },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn create_raw_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        if element_count == 0 || offset % 16 != 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let bytes = u64::from(element_count)
+            .checked_mul(4)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let device = res.device;
+
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::RawBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+
+
+    pub(crate) fn phoenix_v3_create_sparse_raw_srv(
+        &mut self, device: GraphicsHandle, allocation_base: u64,
+        allocation_size: u64, address: u64, element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        if !phoenix_v3_raw_range(allocation_base, allocation_size, address, element_count) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(dest, DescriptorHeapType::CbvSrvUav,
+            Descriptor::SparseRawSrv { _allocation_base: allocation_base,
+                _allocation_size: allocation_size, _address: address,
+                _element_count: element_count }, Some(device))
+    }
+
+    pub(crate) fn phoenix_v9_create_typed_texture_srv(
+        &mut self, device: GraphicsHandle, memory: &GuestMemory,
+        address:u64, bytes:u64, width:u32, height:u32, format:u32, dimension:u32, dest:CpuDescriptorHandle,
+    ) -> Result<(),GraphicsError> {
+        if !self.devices.contains_key(&device) { return Err(GraphicsError::InvalidDeviceHandle); }
+        // Candidate host layout only: one 4 KiB tile, exact observed UINT shape.
+        if !matches!(dimension,3|4) || !(matches!(format,29|30|41|42|43|87|91) || (dimension==4 && format==28)) || address == 0 || address % 4096 != 0 || bytes != 4096 || width != 1 || height != 1
+            || address.checked_add(bytes).is_none() { return Err(GraphicsError::InvalidDescriptor); }
+        if !memory.cxxviii_is_physical_span(address,bytes) && memory.clxxvii_sparse_backing(address,bytes).is_none() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        memory.validate_access(address,bytes as usize,"read")?;
+        self.write_descriptor(dest,DescriptorHeapType::CbvSrvUav,
+            Descriptor::SparseTypedTextureSrv { _format:format, _dimension:dimension, _address:address, _bytes:bytes, _width:width, _height:height },Some(device))
+    }
+
+    pub(crate) fn clxxvii_create_sparse_r16_srv(
+        &mut self,
+        device: GraphicsHandle,
+        allocation_base: u64,
+        allocation_size: u64,
+        address: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+
+        if element_count == 0
+            || allocation_size == 0
+            || address % 2 != 0
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let bytes = u64::from(element_count)
+            .checked_mul(2)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let end = address.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let allocation_end = allocation_base
+            .checked_add(allocation_size)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if address < allocation_base || end > allocation_end {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::SparseR16UintSrv {
+                _allocation_base: allocation_base,
+                _allocation_size: allocation_size,
+                _address: address,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn create_r16_uint_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+
+        if res.desc.dimension != ResourceDimension::Buffer
+            || element_count == 0
+            || offset % 2 != 0
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let bytes = u64::from(element_count)
+            .checked_mul(2)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let device = res.device;
+
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::R16UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn create_r32_uint_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        // PHOENIX_V77_R32UINT_BUFFER_SRV: mirror of the R16_UINT typed
+        // buffer view at 4 bytes per element (run 59 witness: guest's
+        // 16-byte placed UAV buffer viewed as R32_UINT[4]).
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Buffer
+            || element_count == 0
+            || offset % 4 != 0
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bytes = u64::from(element_count)
+            .checked_mul(4)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::R32UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn create_raw_buffer_unordered_access_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        if element_count == 0 || offset % 16 != 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let bytes = u64::from(element_count)
+            .checked_mul(4)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let device = res.device;
+
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::RawBufferUav {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+    pub fn create_constant_buffer_view(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ConstantBufferViewDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.create_constant_buffer_view_with_contract(resource, desc, dest, false)
+    }
+
+    /// Experimental authored console contract. The logical view remains 128
+    /// bytes; any native upload padding must be zero-filled by the backend.
+    pub(crate) fn create_console_constant_buffer_view_128(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ConstantBufferViewDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.create_constant_buffer_view_with_contract(resource, desc, dest, true)
+    }
+
+    fn create_constant_buffer_view_with_contract(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ConstantBufferViewDesc,
+        dest: CpuDescriptorHandle,
+        console_128: bool,
+    ) -> Result<(), GraphicsError> {
+        let res = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::Unsupported("CBV of non-buffer resource"));
+        }
+        let valid_shape = if console_128 {
+            desc.size_bytes == 128 && desc.offset_bytes.is_multiple_of(128)
+        } else {
+            desc.size_bytes != 0 && desc.size_bytes.is_multiple_of(256)
+                && desc.size_bytes <= 65536 && desc.offset_bytes.is_multiple_of(256)
+        };
+        if !valid_shape {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let end = desc
+            .offset_bytes
+            .checked_add(u64::from(desc.size_bytes))
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Cbv {
+                resource,
+                offset: desc.offset_bytes,
+                size: desc.size_bytes,
+            },
+            Some(device),
+        )
+    }
+
+    /// `CreateUnorderedAccessView` into a `CBV_SRV_UAV` heap slot.
+    pub fn create_unordered_access_view(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &UnorderedAccessViewDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        // PHOENIX_V70_PLACED_UAV: placed single-sample textures retained by
+        // the V16/V36.8 placement path resolve here (see placed SRV).
+        if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+            if entry.desc.samples != 1 {
+                return Err(GraphicsError::Unsupported(
+                    "placed MSAA UAV requires the sample-count-1 path",
+                ));
+            }
+            if desc.element_count == 0 {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let device = entry.device;
+            return self.write_descriptor(
+                dest,
+                DescriptorHeapType::CbvSrvUav,
+                Descriptor::Uav {
+                    resource,
+                    _element_count: desc.element_count,
+                    _stride_bytes: desc.stride_bytes,
+                },
+                Some(device),
+            );
+        }
+        let res = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        match res.desc.dimension {
+            ResourceDimension::Buffer => {
+                if desc.element_count == 0 || desc.stride_bytes == 0 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                let total = u64::from(desc.element_count)
+                    .checked_mul(u64::from(desc.stride_bytes))
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                if total > res.desc.width {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+            }
+            ResourceDimension::Texture2D => {
+                if desc.element_count == 0 || res.desc.depth_or_array_size != 1 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+            }
+            _ => return Err(GraphicsError::Unsupported("UAV resource dimension")),
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Uav {
+                resource,
+                _element_count: desc.element_count,
+                _stride_bytes: desc.stride_bytes,
+            },
+            Some(device),
+        )
+    }
+
+    /// Create a COM root signature from an RTS0 model (allowing empty, root
+    /// constants, CBV/SRV/UAV/Sampler tables).
+    pub fn create_com_root_signature_model(
+        &mut self,
+        device: GraphicsHandle,
+        model: Rts0RootSignature,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let root_signature = RootSignature::from_com_model(device, model)?;
+        let handle = self.allocate_handle();
+        self.root_signatures.insert(handle, root_signature);
+        Ok(handle)
+    }
+
+    /// `CreateSampler` into a `SAMPLER` heap slot.
+
+    pub(crate) fn clxxxiii_create_console_sampler(
+        &mut self,
+        device: GraphicsHandle,
+        words: [u32; 21],
+        arg4: u64,
+        arg5: u64,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+
+        // Argument 5 admission is bounded by the destination heap capacity;
+        // see `clxxxiii_validate_console_sampler` for the observed contract.
+        let (dest_heap, _) = self
+            .decode_cpu_descriptor_handle(dest.0)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let dest_slot_count = self.descriptor_heap(dest_heap)?.slots.len();
+
+        clxxxiii_validate_console_sampler(
+            &words,
+            arg4,
+            arg5,
+            dest_slot_count,
+        )?;
+
+        // Existing write_descriptor enforces:
+        // - live destination heap
+        // - aligned, in-range descriptor slot
+        // - SAMPLER heap type
+        // - matching device ownership
+        //
+        // No synthetic native descriptor bytes are published.
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::Sampler,
+            Descriptor::ConsoleSampler {
+                _words: words,
+                _arg4: arg4,
+                _arg5: arg5,
+            },
+            Some(device),
+        )
+    }
+
+    /// The concise reason a console sampler admission is refused by the
+    /// observed contract, or `None` when that contract admits it. Device and
+    /// destination faults keep their existing `GraphicsError` reporting.
+    pub(crate) fn clxxxiii_console_sampler_rejection(
+        &self,
+        words: &[u32; 21],
+        arg4: u64,
+        arg5: u64,
+        dest: CpuDescriptorHandle,
+    ) -> Option<String> {
+        let capacity = self
+            .decode_cpu_descriptor_handle(dest.0)
+            .and_then(|(heap, _)| self.descriptor_heap(heap).ok())
+            .map_or(0, |heap| heap.slots.len());
+        clxxxiii_check_console_sampler(words, arg4, arg5, capacity)
+            .err()
+            .map(|rejection| rejection.reason())
+    }
+
+    pub fn create_sampler(
+        &mut self,
+        desc: &SamplerDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        desc.validate()?;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::Sampler,
+            Descriptor::Sampler(*desc),
+            None,
+        )
+    }
+
+    /// `CreateRootSignature` from an unserialized description. The validated
+    /// layout must resolve the current shader ABI's pixel-stage `t0` and
+    /// `s0` bindings; see `RootSignature::from_model` for the bounded table
+    /// forms that are admitted.
+    pub fn create_root_signature(
+        &mut self,
+        device: GraphicsHandle,
+        desc: &RootSignatureDesc,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let root_signature = RootSignature::from_desc(device, desc)?;
+        let handle = self.allocate_handle();
+        self.root_signatures.insert(handle, root_signature);
+        Ok(handle)
+    }
+
+    /// Create a bounded runtime root signature from a standalone RTS0
+    /// payload. The payload is decoded and revalidated with the public codec.
+    /// The current executable shader ABI still requires pixel-visible `t0`
+    /// and `s0`, but descriptor tables may contain bounded multi-descriptor
+    /// SRV or sampler ranges and additional unused tables. Unsupported root
+    /// constants, root descriptors, CBV/UAV ranges, static samplers and root
+    /// flags fail rather than being ignored.
+    pub fn create_root_signature_rts0(
+        &mut self,
+        device: GraphicsHandle,
+        payload: &[u8],
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let root = root_signature_codec::RootSignature::decode_rts0(payload)
+            .map_err(|_| GraphicsError::Unsupported("invalid RTS0 root signature payload"))?;
+        let root_signature = RootSignature::from_model(device, root)?;
+        let handle = self.allocate_handle();
+        self.root_signatures.insert(handle, root_signature);
+        Ok(handle)
+    }
+
+    /// Record a memory wait; do not evaluate it while the list is recording.
+    pub(crate) fn phoenix_v30_record_wait(&mut self, list: GraphicsHandle, memory: &GuestMemory,
+        address: u64, width: u8, comparison: u32, value: u64, mask: u64) -> Result<(), GraphicsError> {
+        if !matches!(width, 4 | 8) || address == 0 || address % u64::from(width) != 0
+            || address.checked_add(u64::from(width)).is_none()
+            || (width == 4 && (value > u64::from(u32::MAX) || mask > u64::from(u32::MAX)))
+            || !memory.can_read(address, usize::from(width)) || !(1..=8).contains(&comparison) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.recording_list(list)?.commands.push(GraphicsCommand::PhoenixV30WaitValue {
+            address, width, comparison, value, mask,
+        });
+        Ok(())
+    }
+
+    /// A plain immediate store, ordered relative to other synchronous commands.
+    pub(crate) fn phoenix_v30_record_write(&mut self, list: GraphicsHandle, memory: &GuestMemory,
+        address: u64, width: u8, value: u64) -> Result<(), GraphicsError> {
+        if !matches!(width, 4 | 8) || address == 0 || address % u64::from(width) != 0
+            || address.checked_add(u64::from(width)).is_none() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if width == 4 && value > u64::from(u32::MAX) { return Err(GraphicsError::InvalidDescriptor); }
+        memory.check_write(address, usize::from(width))?;
+        self.recording_list(list)?.commands.push(GraphicsCommand::PhoenixV30WriteValue { address, width, value });
+        Ok(())
+    }
+
+    fn recording_list(
+        &mut self,
+        list: GraphicsHandle,
+    ) -> Result<&mut GraphicsCommandList, GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        Ok(cmd_list)
+    }
+
+    /// Destroy a shader-visible descriptor heap (`ID3D12DescriptorHeap`
+    /// release).
+    ///
+    /// A heap still named by a live command list's `SetDescriptorHeaps` is
+    /// held, so a list cannot later resolve a table through a destroyed heap.
+    /// Destroying the heap clears every slot, which releases the shader
+    /// resource views that were keeping textures alive.
+    pub fn destroy_descriptor_heap(&mut self, heap: GraphicsHandle) -> Result<(), GraphicsError> {
+        self.descriptor_heap(heap)?;
+        let bound = self.command_lists.values().any(|list| {
+            list.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    GraphicsCommand::SetDescriptorHeaps { heaps } if heaps.contains(&heap)
+                )
+            })
+        });
+        if bound {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.descriptor_heaps.remove(&heap.id);
+        self.reap_address_r8_resources();
+        Ok(())
+    }
+
+    /// Destroy a root signature (`ID3D12RootSignature` release).
+    ///
+    /// A signature still named by a live command list's
+    /// `SetGraphicsRootSignature` is held.
+    pub fn destroy_root_signature(
+        &mut self,
+        root_signature: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.root_signatures.contains_key(&root_signature) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bound = self.command_lists.values().any(|list| {
+            list.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    GraphicsCommand::SetGraphicsRootSignature { root_signature: named }
+                        if *named == root_signature
+                )
+            })
+        });
+        if bound {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.root_signatures.remove(&root_signature);
+        Ok(())
+    }
+
+    /// Record `SetDescriptorHeaps`: at most one heap of each type.
+    pub fn cmd_set_descriptor_heaps(
+        &mut self,
+        list: GraphicsHandle,
+        heaps: &[GraphicsHandle],
+    ) -> Result<(), GraphicsError> {
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
+        let mut types = Vec::with_capacity(heaps.len());
+        for &heap in heaps {
+            let heap = self.descriptor_heap(heap)?;
+            if heap.device != list_device {
+                return Err(GraphicsError::Unsupported(
+                    "descriptor heap belongs to another device",
+                ));
+            }
+            if !heap.shader_visible {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let heap_type = heap.heap_type;
+            if types.contains(&heap_type) {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            types.push(heap_type);
+        }
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetDescriptorHeaps {
+                heaps: heaps.to_vec(),
+            });
+        Ok(())
+    }
+
+    /// Record `SetGraphicsRootSignature`.
+    pub fn cmd_set_graphics_root_signature(
+        &mut self,
+        list: GraphicsHandle,
+        root_signature: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        let signature = self
+            .root_signatures
+            .get(&root_signature)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
+        if signature.device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "root signature belongs to another device",
+            ));
+        }
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetGraphicsRootSignature { root_signature });
+        Ok(())
+    }
+
+    /// Record `SetGraphicsRootConstantBufferView`.
+    pub fn cmd_set_graphics_root_constant_buffer_view(
+        &mut self,
+        list: GraphicsHandle,
+        root_parameter_index: u32,
+        buffer_location: u64,
+    ) -> Result<(), GraphicsError> {
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetGraphicsRootConstantBufferView {
+                root_parameter_index,
+                buffer_location,
+            });
+        Ok(())
+    }
+
+    /// Record `SetGraphicsRootShaderResourceView`.
+    pub fn cmd_set_graphics_root_shader_resource_view(
+        &mut self,
+        list: GraphicsHandle,
+        root_parameter_index: u32,
+        buffer_location: u64,
+    ) -> Result<(), GraphicsError> {
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetGraphicsRootShaderResourceView {
+                root_parameter_index,
+                buffer_location,
+            });
+        Ok(())
+    }
+
+    /// Record `SetGraphicsRootDescriptorTable`. When the list executes, the
+    /// command checks the base against the bound root signature and the bound
+    /// heap of the table's type. A draw then reads the descriptor it names.
+    pub fn cmd_set_graphics_root_descriptor_table(
+        &mut self,
+        list: GraphicsHandle,
+        root_parameter_index: u32,
+        base: GpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetGraphicsRootDescriptorTable {
+                root_parameter_index,
+                base,
+            });
+        Ok(())
+    }
+
+    /// Record `SetGraphicsRoot32BitConstant` / `SetGraphicsRoot32BitConstants`.
+    pub fn cmd_set_graphics_root_32bit_constants(
+        &mut self,
+        list: GraphicsHandle,
+        root_parameter_index: u32,
+        dest_offset: u32,
+        values: &[u32],
+    ) -> Result<(), GraphicsError> {
+        if values.is_empty() || values.len() > 64 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetGraphicsRoot32BitConstants {
+                root_parameter_index,
+                dest_offset,
+                values: values.to_vec(),
+            });
+        Ok(())
+    }
+
+    /// Record a buffer-to-texture mip upload (`CopyTextureRegion` subset).
+    pub fn cmd_copy_buffer_to_texture_mip(
+        &mut self,
+        list: GraphicsHandle,
+        dst: GraphicsHandle,
+        dst_mip: u32,
+        src: GraphicsHandle,
+        src_offset: u64,
+        row_pitch: u32,
+    ) -> Result<(), GraphicsError> {
+        let list_device = self.recording_list(list)?.device;
+        let dst_res = self
+            .resources
+            .get(&dst)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let src_res = self
+            .resources
+            .get(&src)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if dst_res.device != list_device || src_res.device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "copy texture resource belongs to another device",
+            ));
+        }
+        if dst_res.desc.dimension != ResourceDimension::Texture2D
+            || src_res.desc.dimension != ResourceDimension::Buffer
+            || dst_mip >= u32::from(dst_res.desc.mip_levels)
+            || dst_res.texture_format.is_none()
+            || row_pitch == 0
+        {
+            return Err(GraphicsError::Unsupported("invalid copy texture region"));
+        }
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::CopyBufferToTextureMip {
+                dst,
+                dst_mip,
+                src,
+                src_offset,
+                row_pitch,
+            });
+        Ok(())
+    }
+
+    /// Close command list.
+    pub fn close_command_list(&mut self, list: GraphicsHandle) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListAlreadyClosed);
+        }
+        cmd_list.is_recording = false;
+        Ok(())
+    }
+
+    /// Reset command list with an allocator.
+    ///
+    /// The allocator must exist, belong to the list's device and have the
+    /// list's type. The list adopts the allocator, clears its commands and
+    /// returns to recording. A reset abandons any submission that failed
+    /// before retirement.
+    pub(crate) fn phoenix_v29_reset_closed_list(&mut self,list:GraphicsHandle,allocator:GraphicsHandle)->Result<(),GraphicsError>{
+        let l=self.command_lists.get(&list).ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if l.is_recording{return Err(GraphicsError::ResourceLifetimeViolation);}
+        if self.queues.values().any(|q|q.in_flight.iter().any(|sub|sub.list==list)){return Err(GraphicsError::ResourceLifetimeViolation);}
+        self.reset_command_list(list,allocator)
+    }
+    pub fn reset_command_list(
+        &mut self,
+        list: GraphicsHandle,
+        allocator: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        if self.queues.values().any(|q|q.phoenix_v33_jobs.iter().any(|j|matches!(j,PhoenixV33Job::List{list:l,..} if *l==list))){return Err(GraphicsError::ResourceLifetimeViolation);}
+        if self.phoenix_v36_references_list(list){return Err(GraphicsError::ResourceLifetimeViolation);}
+        let alloc = self
+            .allocators
+            .get(&allocator)
+            .ok_or(GraphicsError::InvalidAllocatorHandle)?;
+        let (alloc_device, alloc_type) = (alloc.device, alloc.list_type);
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if cmd_list.device != alloc_device {
+            return Err(GraphicsError::Unsupported(
+                "command allocator belongs to another device",
+            ));
+        }
+        if cmd_list.list_type != alloc_type {
+            return Err(GraphicsError::Unsupported(
+                "command allocator has a different list type",
+            ));
+        }
+        cmd_list.allocator = allocator;
+        cmd_list.commands.clear();
+        cmd_list.is_recording = true;
+        // The allocator now backs a recording list until it is reset.
+        if let Some(alloc) = self.allocators.get_mut(&allocator) {
+            alloc.is_reset = false;
+        }
+        // A reset abandons any submission that failed before retirement. The
+        // synchronous executor cannot have left Native Metal work unaccounted
+        // for: every backend call it made returned before the error. Its
+        // in-flight attribution is therefore safe to drop with the commands.
+        for queue in self.queues.values_mut() {
+            queue.in_flight.retain(|submission| submission.list != list);
+        }
+        Ok(())
+    }
+
+    /// Reset a command allocator (`ID3D12CommandAllocator::Reset`).
+    ///
+    /// Every command list that uses the allocator must be closed, and no
+    /// submission that names one of them may still be in flight. Resetting
+    /// marks the allocator reusable; it does not touch recorded commands.
+    pub fn reset_command_allocator(
+        &mut self,
+        allocator: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.allocators.contains_key(&allocator) {
+            return Err(GraphicsError::InvalidAllocatorHandle);
+        }
+        let busy = self.command_lists.values().any(|list| {
+            list.allocator == allocator
+                && (list.is_recording
+                    || self.queues.values().any(|queue| {
+                        queue
+                            .in_flight
+                            .iter()
+                            .any(|submission| submission.list == list.handle)
+                    })
+                    || self.phoenix_v36_references_list(list.handle))
+        });
+        if busy {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        if let Some(alloc) = self.allocators.get_mut(&allocator) {
+            alloc.is_reset = true;
+        }
+        Ok(())
+    }
+
+}

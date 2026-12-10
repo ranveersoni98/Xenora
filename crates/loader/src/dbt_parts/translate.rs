@@ -1,0 +1,593 @@
+/// Decode one bounded block and keep the exact bytes the decoder consumed.
+///
+/// The same routine serves cold translation and cache validation. The fetched
+/// bytes are authoritative only for the decode that produced them, so a stored
+/// source string can never be compared with words decoded from a different
+/// byte sequence.
+fn decode_block(
+    memory: &GuestMemory,
+    start_rip: u64,
+    block_limit: usize,
+    decoded: &mut Vec<Insn>,
+) -> Result<DecodedBlock, ExitReason> {
+    debug_assert!(block_limit <= MAX_BLOCK_INSTRUCTIONS);
+    decoded.clear();
+    decoded.reserve_exact(block_limit);
+    // Capture on the stack and allocate only the final source slice.
+    let mut fetched = [0; MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN];
+    let mut fetched_len = 0;
+    let mut rip = start_rip;
+    while decoded.len() < block_limit {
+        let insn = decode(rip, |address| {
+            let byte = memory.fetch_instruction_byte(address)?;
+            if let Some(slot) = fetched.get_mut(fetched_len) {
+                *slot = byte;
+            }
+            fetched_len += 1;
+            Ok(byte)
+        })
+        .map_err(ExitReason::from)?;
+        if !is_translatable(&insn) {
+            return Err(ExitReason::IllegalInstruction(0x05));
+        }
+        rip = insn.next_rip();
+        decoded.push(insn);
+        if insn.op.is_terminator() {
+            break;
+        }
+    }
+    let expected_source_len = rip.wrapping_sub(start_rip) as usize;
+    let source = if fetched_len == expected_source_len
+        && let Some(bytes) = fetched.get(..fetched_len)
+    {
+        Box::from(bytes)
+    } else {
+        // Keep the contract exact if a decoder form ever consumes bytes
+        // outside its reported length.
+        (0..expected_source_len)
+            .map(|offset| memory.fetch_instruction_byte(start_rip.wrapping_add(offset as u64)))
+            .collect::<Result<Box<[u8]>, _>>()
+            .map_err(ExitReason::MemoryFault)?
+    };
+    Ok(DecodedBlock {
+        next_rip: rip,
+        source,
+    })
+}
+
+/// Emit one ARM64 block. Link records are optional: cold translation supplies
+/// them, while cache validation passes none and therefore cannot reproduce a
+/// word sequence that would embed host addresses.
+fn emit_translation_words(
+    asm: &mut Arm64Assembler,
+    fault_guards: &mut Vec<usize>,
+    insns: &[Insn],
+    rip: u64,
+    block_limit: usize,
+    links: Option<&mut BlockLinks>,
+) -> EmittedWords {
+    // Function Prologue:
+    // Inputs: X0 = &mut CpuState.gpr[0], X1 = &mut BlockContext
+    // We preserve host callee-saved registers X19, X20, X21, X29 (FP), X30 (LR)
+    asm.stp_pre_64(X29, X30, SP, -48);
+    asm.str_uoff_64(X19, SP, 16);
+    asm.str_uoff_64(X20, SP, 24);
+    asm.str_uoff_64(X21, SP, 32);
+
+    // Keep CPU GPR pointer in callee-saved X19
+    asm.mov_reg_64(X19, X0);
+    // Keep BlockContext pointer in callee-saved X20
+    asm.mov_reg_64(X20, X1);
+    // A link enters here, in the frame and with the X19 and X20 of the
+    // first block of its chain. Every block has the same prologue and
+    // epilogue, so any of them can return from that frame.
+    let body = asm.current_offset();
+
+    let guards = std::mem::take(fault_guards);
+    let mut emitter = Emitter {
+        asm,
+        fault_guards: guards,
+        portable: true,
+    };
+    debug_assert!(emitter.fault_guards.is_empty());
+    let mut helper_insns: Option<Box<[Insn]>> = None;
+    let live = flags_live_after(insns);
+    for (index, insn) in insns.iter().enumerate() {
+        if is_native(insn) {
+            emitter.lower(insn, index, live[index]);
+        } else {
+            // Only a shared helper embeds an instruction address. Give it
+            // an owned copy instead of exposing the decoder's reusable scratch.
+            let owned = helper_insns.get_or_insert_with(|| Box::from(insns));
+            emitter.call_semantics(&owned[index], index);
+        }
+    }
+    let Emitter {
+        asm,
+        fault_guards: mut guards,
+        portable,
+    } = emitter;
+    let mut portable = portable;
+
+    if !insns.last().is_some_and(|insn| insn.op.is_terminator()) {
+        // End of basic block quota, update RIP.
+        asm.load_imm_64(X9, rip);
+        asm.str_uoff_64(X9, X19, RIP_OFFSET);
+    }
+
+    // Only full blocks link, from and to: a budget-limited block is selected
+    // only when less than a full block of budget is left. A portable cache
+    // entry cannot contain this stub because it embeds host slot addresses.
+    if block_limit == MAX_BLOCK_INSTRUCTIONS
+        && let Some(links) = links
+    {
+        let (successors, count) = static_successors(insns, rip);
+        if count > 0 {
+            portable = false;
+            emit_link_exit(asm, links, &successors[..count], insns.len() as u64);
+        }
+    }
+
+    // Return number of guest instructions executed in this block in X0
+    asm.load_imm_64(X0, insns.len() as u64);
+
+    // Epilogue: faulting paths jump here with X0 already set to the number
+    // of instructions that completed before the fault.
+    let epilogue = asm.current_offset();
+    // A translatable x86 instruction has at most one memory operand, and its
+    // read-modify-write forms can therefore emit at most two guards.
+    debug_assert!(guards.len() <= MAX_BLOCK_INSTRUCTIONS * 2);
+    for &index in &guards {
+        asm.patch_b(index, epilogue as i32 - index as i32);
+    }
+    guards.clear();
+    *fault_guards = guards;
+    asm.ldr_uoff_64(X19, SP, 16);
+    asm.ldr_uoff_64(X20, SP, 24);
+    asm.ldr_uoff_64(X21, SP, 32);
+    asm.ldp_post_64(X29, X30, SP, 48);
+    asm.ret();
+    EmittedWords {
+        body,
+        portable,
+        helper_insns,
+    }
+}
+
+/// Guest addresses a block's last instruction passes control to that are
+/// known when it is translated, in the order its exit stub tests them, and
+/// how many there are. `next` is the address after the block.
+fn static_successors(insns: &[Insn], next: u64) -> ([u64; 2], usize) {
+    let Some(last) = insns.last() else {
+        return ([0; 2], 0);
+    };
+    if !last.op.is_terminator() {
+        // The block ended at the instruction quota.
+        return ([next, 0], 1);
+    }
+    if !is_native(last) || last.encoding != Encoding::Rel {
+        // RET, indirect branches and terminators run by the shared
+        // semantics go through the dispatcher.
+        return ([0; 2], 0);
+    }
+    match last.op {
+        Op::Jmp | Op::Call => ([last.imm, 0], 1),
+        Op::Jcc if last.imm == next => ([next, 0], 1),
+        Op::Jcc => ([last.imm, next], 2),
+        _ => ([0; 2], 0),
+    }
+}
+
+/// Emit the exit stub of a full block with static successors. It follows the
+/// link of the successor that the guest RIP names when the conditions in the
+/// [`DbtEngine`] documentation hold. Otherwise it records that slot for the
+/// dispatcher and falls through to the block's ordinary return of `len`.
+fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: &[u64], len: u64) {
+    let slots = &mut links.slots;
+    asm.ldr_uoff_64(X9, X19, RIP_OFFSET);
+    // With two successors, the first (a Jcc's target) is tested and the
+    // second is taken otherwise. The start check below still requires the
+    // target to begin at the guest RIP.
+    let mut to_check = None;
+    for (index, (&rip, slot)) in successors.iter().zip(slots.iter_mut()).enumerate() {
+        slot.rip = rip;
+        let address = std::ptr::from_mut(slot) as u64;
+        if index + 1 < successors.len() {
+            asm.load_imm_64(X10, rip);
+            asm.cmp_reg_64(X9, X10);
+            let mismatch = asm.current_offset();
+            asm.b_cond(Condition::Ne, 0);
+            asm.load_imm_64(X11, address);
+            to_check = Some(asm.current_offset());
+            asm.b(0);
+            let next = asm.current_offset();
+            asm.patch_b_cond(mismatch, Condition::Ne, next as i32 - mismatch as i32);
+        } else {
+            asm.load_imm_64(X11, address);
+        }
+    }
+    // X9 = guest RIP, X11 = the slot of that successor.
+    let check = asm.current_offset();
+    if let Some(branch) = to_check {
+        asm.patch_b(branch, check as i32 - branch as i32);
+    }
+    asm.ldr_uoff_64(X12, X11, SLOT_TARGET_OFFSET);
+    let no_target = asm.current_offset();
+    asm.cbz_64(X12, 0);
+    // A stopped chain has STOPPED_EPOCH, in which no target is verified.
+    asm.ldr_uoff_64(X13, X12, TARGET_EPOCH_OFFSET);
+    asm.ldr_uoff_64(X14, X20, BLOCK_CTX_EPOCH_OFFSET);
+    asm.cmp_reg_64(X13, X14);
+    let unverified = asm.current_offset();
+    asm.b_cond(Condition::Ne, 0);
+    asm.ldr_uoff_64(X13, X12, TARGET_START_OFFSET);
+    asm.cmp_reg_64(X13, X9);
+    let elsewhere = asm.current_offset();
+    asm.b_cond(Condition::Ne, 0);
+    // headroom - len, refusing to wrap.
+    asm.ldr_uoff_64(X13, X20, BLOCK_CTX_HEADROOM_OFFSET);
+    asm.load_imm_64(X14, len);
+    asm.subs_reg_64(X13, X13, X14);
+    let over_budget = asm.current_offset();
+    asm.b_cond(Condition::Cc, 0);
+    // Follow the link: charge this block, then enter the target.
+    asm.str_uoff_64(X13, X20, BLOCK_CTX_HEADROOM_OFFSET);
+    asm.ldr_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
+    asm.add_imm_64(X13, X13, 1);
+    asm.str_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
+    // All patch sites are reached only after the shared RIP, epoch and
+    // budget guards. Select the same successor as X11 above. A NOP in either
+    // slot falls through (or jumps over the other slot) to the indirect path.
+    if links.native_branch_publication {
+        match successors {
+            [_] => {
+                links.branch_words[0] = Some(asm.current_offset());
+                asm.nop();
+            }
+            [first, _] => {
+                asm.load_imm_64(X10, *first);
+                asm.cmp_reg_64(X9, X10);
+                let second = asm.current_offset();
+                asm.b_cond(Condition::Ne, 0);
+                links.branch_words[0] = Some(asm.current_offset());
+                asm.nop();
+                let skip_second = asm.current_offset();
+                asm.b(0);
+                let second_word = asm.current_offset();
+                asm.patch_b_cond(second, Condition::Ne, second_word as i32 - second as i32);
+                links.branch_words[1] = Some(second_word);
+                asm.nop();
+                let fallback = asm.current_offset();
+                asm.patch_b(skip_second, fallback as i32 - skip_second as i32);
+            }
+            _ => {}
+        }
+    }
+    asm.ldr_uoff_64(X13, X12, TARGET_BODY_OFFSET);
+    asm.br(X13);
+    let exit = asm.current_offset();
+    asm.patch_cbz_64(no_target, X12, exit as i32 - no_target as i32);
+    for (branch, condition) in [
+        (unverified, Condition::Ne),
+        (elsewhere, Condition::Ne),
+        (over_budget, Condition::Cc),
+    ] {
+        asm.patch_b_cond(branch, condition, exit as i32 - branch as i32);
+    }
+    asm.str_uoff_64(X11, X20, BLOCK_CTX_MISSED_SLOT_OFFSET);
+}
+
+const RIP_OFFSET: u32 = std::mem::offset_of!(CpuState, rip) as u32;
+const FS_BASE_OFFSET: u32 = std::mem::offset_of!(CpuState, fs_base) as u32;
+const GS_BASE_OFFSET: u32 = std::mem::offset_of!(CpuState, gs_base) as u32;
+const FLAGS_OFFSET: u32 = std::mem::offset_of!(CpuState, flags) as u32;
+const CF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, cf) as u32;
+const ZF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, zf) as u32;
+const SF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, sf) as u32;
+const OF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, of) as u32;
+const PF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, pf) as u32;
+const AF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, af) as u32;
+// Flag mask bits, as in `Op::flags_read` and `Op::flags_written`.
+const CF_BIT: u8 = 1;
+const ZF_BIT: u8 = 2;
+const SF_BIT: u8 = 4;
+const OF_BIT: u8 = 8;
+const PF_BIT: u8 = 16;
+const AF_BIT: u8 = 32;
+const ALL_FLAGS: u8 = 0x3F;
+
+const NEON_EOR: u32 = 0x6e20_1c00; // EOR Vd.16B, Vn.16B, Vm.16B
+const NEON_BSL: u32 = 0x6e60_1c00; // BSL Vd.16B, Vn.16B, Vm.16B
+// SXTL and UXTL of the low lanes; the lane width in bits goes at bit 16.
+const NEON_SXTL: u32 = 0x0f00_a400;
+const NEON_UXTL: u32 = 0x2f00_a400;
+
+fn xmm_offset(index: u8) -> u32 {
+    std::mem::offset_of!(CpuState, xmm) as u32 + u32::from(index) * 16
+}
+
+fn ymm_high_offset(index: u8) -> u32 {
+    std::mem::offset_of!(CpuState, ymm_high) as u32 + u32::from(index) * 16
+}
+
+fn reg_offset(index: u8) -> u32 {
+    u32::from(index) * 8
+}
+
+/// Whether a VEX vector form is lowered to NEON: the full-width moves, and the
+/// lane-wise operations whose legacy SSE form already has an exact NEON rule.
+/// A 256-bit form is two independent 128-bit halves, low from XMM and high from
+/// the YMM upper half; a 128-bit form clears the destination's upper half
+/// (Intel SDM Vol. 1, 14.1.3). A memory operand must be the whole vector.
+fn vex_vector_native(insn: &Insn) -> bool {
+    let Some(vex) = insn.vex else {
+        return false;
+    };
+    if insn.memory().is_some() && insn.rm_size != vex.length {
+        return false;
+    }
+    match (insn.op, insn.encoding) {
+        (Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu, Encoding::XmmRm | Encoding::RmXmm) => {
+            vex.source.is_none()
+        }
+        (op, Encoding::XmmRm) => {
+            vex.source.is_some() && lane_binary_rule(op).is_some_and(|rule| rule.neon.is_some())
+        }
+        _ => false,
+    }
+}
+
+/// Whether the DBT runs an instruction at all. It dispatches guest services only
+/// through registered imports, so a raw SYSCALL is refused.
+pub fn is_translatable(insn: &Insn) -> bool {
+    insn.op != Op::Syscall
+}
+
+/// Whether an instruction is lowered to ARM64. Every other decoded instruction
+/// calls the shared semantics and is counted in
+/// [`DbtMetrics::interpreter_fallbacks`].
+/// Whether the host can execute the AArch64 CRC32C instructions used by the
+/// SSE4.2 lowering. Detection is runtime state rather than a target feature so
+/// translated code remains portable to ARM64 hosts without the extension.
+fn crc32_native_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("crc")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+pub fn is_native(insn: &Insn) -> bool {
+    // Locked read-modify-writes stay on the shared semantics, the one place
+    // atomicity has to be provided once guest threads run concurrently. So do
+    // VEX-encoded forms other than the vector forms `vex_vector_native` accepts
+    // and the scalar BMI2 operations lowered below; their operation may be one
+    // that is otherwise lowered.
+    if !insn.lock && vex_vector_native(insn) {
+        return true;
+    }
+    if insn.lock
+        || (insn.vex.is_some()
+            && !matches!(
+                insn.op,
+                Op::Bextr
+                    | Op::Bzhi
+                    | Op::Blsi
+                    | Op::Blsmsk
+                    | Op::Blsr
+                    | Op::Andn
+                    | Op::Shlx
+                    | Op::Shrx
+                    | Op::Sarx
+                    | Op::Rorx
+                    | Op::Mulx
+                    | Op::Pdep
+                    | Op::Pext
+            ))
+    {
+        return false;
+    }
+    let wide = matches!(insn.size, 4 | 8);
+    // The bit scans work on any register or memory source, and the bit test
+    // needs the index in a register.
+    let scanned = matches!(insn.size, 2 | 4 | 8);
+    match insn.op {
+        Op::Add | Op::Sub | Op::Cmp | Op::And | Op::Or | Op::Xor | Op::Test => wide,
+        // Register and immediate forms only; a memory destination would have
+        // to restore the guest carry again after the store helper call.
+        Op::Adc | Op::Sbb => wide && insn.memory().is_none(),
+        Op::Inc | Op::Dec | Op::Neg | Op::Not => wide,
+        Op::Cmov => wide,
+        // Only register destinations are native. Memory destinations, even
+        // without LOCK, participate in the shared-memory design rather than a
+        // local register lowering.
+        Op::Cmpxchg => {
+            matches!(insn.size, 1 | 2 | 4 | 8) && matches!(insn.rm, Some(RmOperand::Reg(_)))
+        }
+        Op::Crc32 => {
+            crc32_native_available()
+                && insn.encoding == Encoding::RegRm
+                && matches!(insn.size, 2 | 4 | 8)
+                && matches!(insn.rm_size, 1 | 2 | 4 | 8)
+        }
+        Op::Bsf | Op::Bsr | Op::Tzcnt | Op::Lzcnt | Op::Popcnt => scanned,
+        // Only the `0F A3` form has the bit index in a register. The `0F BA`
+        // group form takes an immediate index and may write memory, so it
+        // stays on the shared semantics.
+        Op::Bt => scanned && insn.encoding == Encoding::RmReg,
+        Op::Blsi | Op::Blsmsk | Op::Blsr => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::VvvvRm
+        }
+        Op::Bextr | Op::Bzhi => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
+        }
+        Op::Andn => wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm,
+        Op::Shlx | Op::Shrx | Op::Sarx => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
+        }
+        Op::Rorx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegRmImm,
+        Op::Mulx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm,
+        Op::Pdep | Op::Pext => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
+        }
+        Op::Pop => insn.encoding == Encoding::OpReg,
+        Op::Mov
+        | Op::Movbe
+        | Op::Movzx
+        | Op::Movsx
+        | Op::Movsxd
+        | Op::Lea
+        | Op::Bswap
+        | Op::Setcc
+        | Op::Push
+        | Op::Call
+        | Op::Jmp
+        | Op::Jcc
+        | Op::Ret
+        | Op::Nop
+        // PREFETCHh is an architecturally invisible hint. The DBT consumes its
+        // decoded address bytes and emits nothing, just like the interpreter.
+        | Op::Prefetchnta
+        | Op::Prefetcht0
+        | Op::Prefetcht1
+        | Op::Prefetcht2
+        | Op::Lfence
+        | Op::Mfence
+        | Op::Sfence
+        | Op::Hlt => true,
+        Op::Movaps
+        | Op::Movups
+        | Op::Movdqa
+        | Op::Movdqu
+        | Op::Movntdq
+        | Op::Movntdqa
+        | Op::Movntps
+        | Op::Ptest
+        | Op::Pblendvb
+        | Op::Blendvps
+        | Op::Blendvpd
+        | Op::Movd
+        | Op::Movq
+        | Op::Movss
+        | Op::Movsd
+        | Op::Movlps
+        | Op::Movhps => true,
+        op if insn.encoding == Encoding::XmmRm => {
+            neon_operation(op).is_some() || neon_widening(op).is_some()
+        }
+        Op::Psllw
+        | Op::Pslld
+        | Op::Psllq
+        | Op::Psrlw
+        | Op::Psrld
+        | Op::Psrlq
+        | Op::Psraw
+        | Op::Psrad => insn.encoding == Encoding::RmImmXmm,
+        _ => false,
+    }
+}
+
+/// NEON base word for a packed operation with identical lane semantics, and
+/// whether its sources are swapped (BIC is `Vn & !Vm`, PANDN is `!dst & src`).
+/// Lane-wise operations use the table generated from the x86 registry; the
+/// unpack forms below remain handwritten until the registry models lane
+/// permutation as its own rule family.
+#[rustfmt::skip]
+fn neon_operation(op: Op) -> Option<(u32, bool)> {
+    if let Some(rule) = lane_binary_rule(op) {
+        return rule.neon;
+    }
+    Some(match op {
+        Op::Punpcklbw => (0x4e00_3800, false), // zip1.16b
+        Op::Punpcklwd => (0x4e40_3800, false), // zip1.8h
+        Op::Punpckldq => (0x4e80_3800, false), // zip1.4s
+        Op::Punpcklqdq => (0x4ec0_3800, false), // zip1.2d
+        Op::Punpckhbw => (0x4e00_7800, false), // zip2.16b
+        Op::Punpckhwd => (0x4e40_7800, false), // zip2.8h
+        Op::Punpckhdq => (0x4e80_7800, false), // zip2.4s
+        Op::Punpckhqdq => (0x4ec0_7800, false), // zip2.2d
+        _ => return None,
+    })
+}
+
+/// Whether a PMOVSX or PMOVZX extends the sign, and the lane widths to pass
+/// through, each doubling by one SXTL or UXTL.
+fn neon_widening(op: Op) -> Option<(bool, &'static [u32])> {
+    Some(match op {
+        Op::Pmovsxbw => (true, &[8]),
+        Op::Pmovsxbd => (true, &[8, 16]),
+        Op::Pmovsxbq => (true, &[8, 16, 32]),
+        Op::Pmovsxwd => (true, &[16]),
+        Op::Pmovsxwq => (true, &[16, 32]),
+        Op::Pmovsxdq => (true, &[32]),
+        Op::Pmovzxbw => (false, &[8]),
+        Op::Pmovzxbd => (false, &[8, 16]),
+        Op::Pmovzxbq => (false, &[8, 16, 32]),
+        Op::Pmovzxwd => (false, &[16]),
+        Op::Pmovzxwq => (false, &[16, 32]),
+        Op::Pmovzxdq => (false, &[32]),
+        _ => return None,
+    })
+}
+
+/// The flags a condition code tests (Intel SDM Vol. 1, Appendix B, "EFLAGS
+/// Condition Codes"). The low bit only negates the test. This matches the
+/// loads in [`Emitter::load_condition`].
+fn condition_flags(code: u8) -> u8 {
+    match (code >> 1) & 7 {
+        0 => OF_BIT,
+        1 => CF_BIT,
+        2 => ZF_BIT,
+        3 => CF_BIT | ZF_BIT,
+        4 => SF_BIT,
+        5 => PF_BIT,
+        6 => SF_BIT | OF_BIT,
+        _ => ZF_BIT | SF_BIT | OF_BIT,
+    }
+}
+
+/// The flags an instruction reads. A conditional instruction reads only the
+/// flags of its condition; the table value is the union over all conditions.
+fn flags_read(insn: &Insn) -> u8 {
+    match insn.op {
+        Op::Setcc | Op::Cmov | Op::Jcc => condition_flags(insn.condition),
+        op => op.flags_read(),
+    }
+}
+
+/// Whether the block can stop at or inside this instruction, so that every
+/// flag must hold its architectural value before it runs. VEX forms run on the
+/// shared semantics, which can report an illegal instruction for them.
+fn may_leave_block(insn: &Insn) -> bool {
+    insn.op.is_terminator()
+        || insn.memory().is_some()
+        || matches!(
+            insn.op,
+            Op::Push | Op::Pop | Op::Leave | Op::Pushfq | Op::Popfq
+        )
+        || insn.op.can_fault()
+        || insn.vex.is_some()
+}
+
+/// For each instruction, the flags it produces that can be observed: a later
+/// instruction reads them, or the block may stop before a later instruction
+/// writes them. The others need not be stored. Every flag is live at the end
+/// of the block, so the guest state at every block boundary, fault and budget
+/// stop is unchanged.
+fn flags_live_after(insns: &[Insn]) -> [u8; MAX_BLOCK_INSTRUCTIONS] {
+    let mut live = ALL_FLAGS;
+    let mut after = [ALL_FLAGS; MAX_BLOCK_INSTRUCTIONS];
+    for (index, insn) in insns.iter().enumerate().rev() {
+        after[index] = live;
+        live = if may_leave_block(insn) {
+            ALL_FLAGS
+        } else {
+            (live & !insn.op.flags_written()) | flags_read(insn)
+        };
+    }
+    after
+}
+

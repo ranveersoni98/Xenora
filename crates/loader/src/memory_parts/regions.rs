@@ -1,0 +1,740 @@
+impl GuestMemory {
+    /// Map a new region into guest virtual memory.
+    pub fn map_region(
+        &mut self,
+        base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
+        self.map_region_with_data(base, size, permissions, &[])
+    }
+
+    /// Map a new region and initialize it with initial data, bypassing runtime write permission checks.
+    pub fn map_region_with_data(
+        &mut self,
+        base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+        initial_data: &[u8],
+    ) -> Result<(), MemoryError> {
+        self.insert_region(
+            base,
+            size,
+            permissions,
+            initial_data,
+            AllocationKind::ImageOrStatic,
+        )
+    }
+
+    fn insert_region(
+        &mut self,
+        base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+        initial_data: &[u8],
+        allocation: AllocationKind,
+    ) -> Result<(), MemoryError> {
+        let size_u64 = size as u64;
+        let end = base.checked_add(size_u64).ok_or(MemoryError::Overflow)?;
+        for r in &self.regions {
+            let r_end = r.base + r.data.len() as u64;
+            if base < r_end && r.base < end {
+                return Err(MemoryError::OverlappingRegion {
+                    base,
+                    size: size_u64,
+                });
+            }
+        }
+        let empty_in_reservation = size_u64 == 0
+            && self
+                .module_reservations
+                .iter()
+                .copied()
+                .chain(self.wave48_sparse.iter().copied())
+                .chain(self.virtual_reservations.iter().map(|r| (r.base, r.end)))
+                .any(|(reservation_base, reservation_end)| {
+                    reservation_base <= base && base < reservation_end
+                });
+        if self.reservation_overlaps(base, end) || empty_in_reservation {
+            return Err(MemoryError::OverlappingRegion {
+                base,
+                size: size_u64,
+            });
+        }
+
+        let data = if allocation == AllocationKind::Wave49Committed {
+            if !initial_data.is_empty() {
+                return Err(MemoryError::AllocationFailed);
+            }
+            RegionData::Wave49 {
+                len: size,
+                pages: std::collections::BTreeMap::new(),
+            }
+        } else {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| MemoryError::AllocationFailed)?;
+            bytes.resize(size, 0);
+            let copy_len = size.min(initial_data.len());
+            bytes[..copy_len].copy_from_slice(&initial_data[..copy_len]);
+            RegionData::Dense(bytes)
+        };
+
+        // The table is already sorted. Insert at the sorted position instead
+        // of pushing and sorting the whole table again; use the end of any
+        // equal-base empty markers to preserve the stable ordering the sort
+        // provided.
+        let position = self.regions.partition_point(|region| region.base <= base);
+        self.regions.insert(
+            position,
+            MappedRegion {
+                base,
+                data,
+                permissions,
+                guard: false,
+                allocation,
+                allocation_base: base,
+                allocation_protect: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// The first committed region intersecting `[base, end)`. An empty region
+    /// inside the span counts because it can later be grown in place.
+    pub(crate) fn first_region_overlap(&self, base: u64, end: u64) -> Option<(u64, u64)> {
+        self.regions
+            .iter()
+            .map(|region| (region.base, region.base + region.data.len() as u64))
+            .find(|&(region_base, region_end)| {
+                (base < region_end && region_base < end)
+                    || (region_base == region_end && base <= region_base && region_base < end)
+            })
+    }
+
+    fn reservation_overlaps(&self, base: u64, end: u64) -> bool {
+        self.module_reservations
+            .iter()
+            .copied()
+            .chain(self.wave48_sparse.iter().copied())
+            .chain(self.virtual_reservations.iter().map(|r| (r.base, r.end)))
+            .any(|(reservation_base, reservation_end)| {
+                base < reservation_end && reservation_base < end
+            })
+    }
+
+    /// Exact image base and admitted span for resource lookup. Null selects the main image.
+    pub(crate) fn phoenix_xxxvi_resource_image_span(&self, handle: u64) -> Option<(u64, u64)> {
+        if let Some(image) = self.main_image {
+            if handle == 0 || handle == image.base {
+                return Some((image.base, u64::from(image.size)));
+            }
+        }
+        if handle == 0 {
+            return None;
+        }
+        self.module_reservations.iter().find_map(|&(base, end)| {
+            if base == handle {
+                end.checked_sub(base).map(|size| (base, size))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Retain a complete explicit-module image span without committing its
+    /// holes. Module batch mapping calls this only after the image's own
+    /// headers and sections have been inserted, so those committed regions are
+    /// deliberately allowed to lie inside the retained span.
+    pub(crate) fn reserve_module_image_span(
+        &mut self,
+        base: u64,
+        end: u64,
+    ) -> Result<(), MemoryError> {
+        if end <= base {
+            return Err(MemoryError::Overflow);
+        }
+        if self.reservation_overlaps(base, end) {
+            return Err(MemoryError::OverlappingRegion {
+                base,
+                size: end - base,
+            });
+        }
+        self.module_reservations.push((base, end));
+        self.module_reservations.sort_unstable();
+        Ok(())
+    }
+
+    /// Release one retained explicit-module image span: every committed
+    /// region inside `[base, end)` goes away together with the reservation
+    /// itself, so the holes become allocatable again. The image's function
+    /// table goes with it — unwind metadata must never outlive the memory it
+    /// describes. Exception frames are keyed by thread and stack, not by
+    /// image, so nothing here rekeys them. Reservations refuse overlaps at creation
+    /// and allocations avoid retained holes, so no unrelated region can lie
+    /// inside the span. True when the reservation existed.
+    pub(crate) fn release_module_image(&mut self, base: u64) -> bool {
+        let Some(index) = self
+            .module_reservations
+            .iter()
+            .position(|&(reservation_base, _)| reservation_base == base)
+        else {
+            return false;
+        };
+        let (base, end) = self.module_reservations.remove(index);
+        // Runtime static TLS storage belongs jointly to the module and the
+        // thread. Module unload clears each of its still-live slots before
+        // releasing the corresponding independently owned storage.
+        let released: Vec<_> = self
+            .runtime_tls_slots
+            .extract_if(.., |slot| slot.owner == base)
+            .collect();
+        for slot in released {
+            self.release_runtime_tls_slot(slot);
+        }
+        self.regions
+            .retain(|region| !(base <= region.base && region.base < end));
+        self.function_tables
+            .retain(|table| table.image_base() != base);
+        true
+    }
+
+    /// Configure a synthetic, guest-only GPU VA aperture. No host pointer,
+    /// Metal resource, physical page or CPU/GPU alias is created here.
+    pub(crate) fn wave107_sparse_bounds_preflight(&self, count: u32) -> Result<(u64, u64), u32> {
+        if !matches!(count, 3 | 4) {
+            return Err(0x80004001);
+        }
+        if self.wave48_gpu_count.is_some_and(|old| old != count) {
+            return Err(0x800700aa);
+        }
+        // A software address domain, not an Xbox or Metal GPU address.
+        Ok((0x10_0000_0000, 0x20_0000_0000 - 1))
+    }
+
+    pub(crate) fn wave48_configure_gpu_va(&mut self, count: u32) -> Result<(u64, u64), u32> {
+        let bounds = self.wave107_sparse_bounds_preflight(count)?;
+        self.wave48_gpu_count = Some(count);
+        Ok(bounds)
+    }
+
+    /// Reserve a half-open span without committing any backing bytes.
+    /// Uses the same collision authority as module and heap placement.
+    pub(crate) fn wave48_reserve_gpu_va(
+        &mut self,
+        requested: u64,
+        size: u64,
+    ) -> Result<u64, MemoryError> {
+        const LOW: u64 = 0x10_0000_0000;
+        const END: u64 = 0x20_0000_0000;
+        const ALIGN: u64 = 0x1_0000;
+        let max = match self.wave48_gpu_count {
+            Some(3) => 16u64 << 30,
+            Some(4) => 24u64 << 30,
+            _ => return Err(MemoryError::AllocationFailed),
+        };
+        if size == 0 || !size.is_multiple_of(ALIGN) || size > max || self.wave48_sparse.len() >= 32
+        {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let intervals = self.occupied_intervals();
+        let base = if requested != 0 {
+            if !requested.is_multiple_of(ALIGN) || requested < LOW {
+                return Err(MemoryError::AllocationFailed);
+            }
+            requested
+        } else {
+            let mut candidate = LOW;
+            for (lo, hi) in intervals.iter().copied() {
+                let stop = candidate.checked_add(size).ok_or(MemoryError::Overflow)?;
+                if stop <= lo {
+                    break;
+                }
+                if candidate < hi {
+                    candidate = hi
+                        .checked_next_multiple_of(ALIGN)
+                        .ok_or(MemoryError::Overflow)?;
+                }
+            }
+            candidate
+        };
+        let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
+        if base < LOW
+            || end > END
+            || self.first_region_overlap(base, end).is_some()
+            || self.reservation_overlaps(base, end)
+        {
+            return Err(MemoryError::OverlappingRegion { base, size });
+        }
+        self.wave48_sparse.push((base, end));
+        self.wave48_sparse.sort_unstable();
+        Ok(base)
+    }
+
+    // These ranges remain in wave48_sparse until a physical mapping is
+    // actually installed. None = placeholder, Some = replacement protection.
+    pub(crate) fn cxxvi_reserve_placeholder(&mut self, size: u64) -> Result<u64, MemoryError> {
+        let base = self.wave48_reserve_gpu_va(0, size)?;
+        self.cxxvi_placeholders.insert(base, (base + size, None));
+        Ok(base)
+    }
+
+    pub(crate) fn cxxvi_split_placeholder(
+        &mut self,
+        base: u64,
+        size: u64,
+    ) -> Result<(), VirtualError> {
+        const ALIGN: u64 = 65536;
+        if size == 0 || base % ALIGN != 0 || size % ALIGN != 0 {
+            return Err(VirtualError::InvalidParameter);
+        }
+        let end = base
+            .checked_add(size)
+            .ok_or(VirtualError::InvalidParameter)?;
+        let (&lo, &(hi, protection)) = self
+            .cxxvi_placeholders
+            .range(..=base)
+            .next_back()
+            .ok_or(VirtualError::InvalidAddress)?;
+        if protection.is_some() || end > hi || (base == lo && end == hi) {
+            return Err(VirtualError::InvalidAddress);
+        }
+        let index = self
+            .wave48_sparse
+            .iter()
+            .position(|&r| r == (lo, hi))
+            .ok_or(VirtualError::InvalidAddress)?;
+        let mut parts = Vec::with_capacity(3);
+        if lo < base {
+            parts.push((lo, base));
+        }
+        parts.push((base, end));
+        if end < hi {
+            parts.push((end, hi));
+        }
+        if self.wave48_sparse.len() + parts.len() - 1 > 32 {
+            return Err(VirtualError::OutOfMemory);
+        }
+        self.wave48_sparse
+            .try_reserve(parts.len() - 1)
+            .map_err(|_| VirtualError::OutOfMemory)?;
+        self.wave48_sparse.remove(index);
+        self.cxxvi_placeholders.remove(&lo);
+        for (start, stop) in parts {
+            self.wave48_sparse.push((start, stop));
+            self.cxxvi_placeholders.insert(start, (stop, None));
+        }
+        self.wave48_sparse.sort_unstable();
+        Ok(())
+    }
+
+    pub(crate) fn cxxvi_replace_placeholder(
+        &mut self,
+        base: u64,
+        size: u64,
+        protection: u32,
+    ) -> Result<u64, VirtualError> {
+        if size == 0
+            || base % 65536 != 0
+            || size % 65536 != 0
+            || !matches!(protection, 0x1004 | 0x1404 | 0x8404 | 0x2404 | 0x2004)
+        {
+            return Err(VirtualError::InvalidParameter);
+        }
+        let end = base
+            .checked_add(size)
+            .ok_or(VirtualError::InvalidParameter)?;
+        if self.cxxvi_placeholders.get(&base) != Some(&(end, None))
+            || !self.wave48_sparse.contains(&(base, end))
+        {
+            return Err(VirtualError::InvalidAddress);
+        }
+        self.cxxvi_placeholders
+            .insert(base, (end, Some(protection)));
+        Ok(base)
+    }
+
+    // Called only after ownership, VA and size validation. Reuse the same
+    // backing for every view of a token; group fresh tokens in one store.
+    fn phoenix_physical_views(&mut self, tokens: &[u64]) -> Vec<PhoenixPhysicalSlice> {
+        let mut new_store = SparsePageStorage::default();
+        new_store.set_len(tokens.len() as u64 * PHOENIX_PHYSICAL_PAGE as u64);
+        let store = Arc::new(Mutex::new(new_store));
+        let mut next = 0u64;
+        let mut views = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            let view = self.phoenix_physical_bindings.entry(token)
+                .or_insert_with(|| {
+                    let offset = next;
+                    next += PHOENIX_PHYSICAL_PAGE as u64;
+                    PhoenixPhysicalSlice { store: Arc::clone(&store), offset }
+                });
+            views.push(view.clone());
+        }
+        if next != 0 {
+            store.lock().expect("physical backing").set_len(next);
+            self.phoenix_physical_stores.push(store);
+        }
+        views
+    }
+
+    /// Map one complete attributed reservation using uniquely owned logical
+    /// 64 KiB page tokens. Prior CXIV pages have no accessible backing until
+    /// mapped. This initial contiguous operation remains exclusive; the
+    /// resulting backing can be shared by scatter aliases. Unmapping,
+    /// transfer and host GPU coherency are not modeled.
+    pub(crate) fn cxxvii_map_physical_pages(
+        &mut self,
+        base: u64,
+        count: u64,
+        array: u64,
+    ) -> Result<u64, u32> {
+        const PAGE: u64 = 65536;
+        if base == 0
+            || base % PAGE != 0
+            || count == 0
+            || count > 262144
+            || array == 0
+            || array % 8 != 0
+        {
+            return Err(87);
+        }
+        let size = count.checked_mul(PAGE).ok_or(87u32)?;
+        let end = base.checked_add(size).ok_or(87u32)?;
+        let Some(&(stop, Some(protect))) = self.cxxvi_placeholders.get(&base) else {
+            return Err(487);
+        };
+        if stop != end || !matches!(protect, 0x1004 | 0x1404 | 0x8404 | 0x2404 | 0x2004) {
+            return Err(487);
+        }
+        let index = self
+            .wave48_sparse
+            .iter()
+            .position(|&range| range == (base, end))
+            .ok_or(487u32)?;
+        let bytes = usize::try_from(count.checked_mul(8).ok_or(87u32)?).map_err(|_| 87u32)?;
+        self.validate_access(array, bytes, "read")
+            .map_err(|_| 998u32)?;
+        let mut tokens = std::collections::BTreeSet::new();
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(count as usize)
+            .map_err(|_| 8u32)?;
+        for i in 0..count {
+            let token = self
+                .read_u64(array.checked_add(i * 8).ok_or(87u32)?)
+                .map_err(|_| 998u32)?;
+            let Some(page) = self.cxiv_physical_pages.get(&token) else {
+                return Err(87);
+            };
+            if self.cxxvii_mapped_tokens.contains(&token) || !tokens.insert(token) {
+                return Err(87);
+            }
+            // No nonzero backing can be silently discarded. This subset
+            // handles fresh CXIV pages only; later aliases need shared backing.
+            if page.len() != PAGE || page.allocated_bytes() != 0 {
+                return Err(50);
+            }
+            ordered.push(token);
+        }
+        self.wave101_check_sparse_commit(size).map_err(|_| 8u32)?;
+        let len = usize::try_from(size).map_err(|_| 8u32)?;
+        self.wave48_sparse.remove(index);
+        if self
+            .insert_region(
+                base,
+                len,
+                MemoryPermissions::READ_WRITE,
+                &[],
+                AllocationKind::Wave49Committed,
+            )
+            .is_err()
+        {
+            self.wave48_sparse.insert(index, (base, end));
+            return Err(8);
+        }
+        let views = self.phoenix_physical_views(&ordered);
+        let region = self.regions.iter_mut()
+            .find(|r| r.base == base && r.allocation == AllocationKind::Wave49Committed)
+            .expect("physical region just inserted");
+        region.data = RegionData::PhoenixPhysical { views };
+        self.cxxvi_placeholders.remove(&base);
+        self.cxxvii_mapped_ranges
+            .insert(base, (end, protect, ordered));
+        self.cxxvii_mapped_tokens.extend(tokens);
+        Ok(base)
+    }
+
+    /// Experimental exclusive scatter mapping.
+    /// Validate the entire batch before publishing any mappings.
+    /// Shared aliases into reserved holes are supported; live destination
+    /// replacement and unmapping remain deliberately unsupported.
+    pub(crate) fn phoenix_scatter_map(
+        &mut self,
+        addresses: u64,
+        count: u64,
+        pages: u64,
+    ) -> Result<(), u32> {
+        const PAGE: u64 = 65536;
+        const MAX_BATCH: u64 = 65536;
+        const MAX_RUNS: usize = 8192;
+
+        if addresses == 0 || addresses % 8 != 0 {
+            return Err(87);
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        if count > MAX_BATCH || pages == 0 || pages % 8 != 0 {
+            return Err(87);
+        }
+        if self.wave48_gpu_count.is_none() {
+            return Err(487);
+        }
+
+        let bytes = usize::try_from(count * 8).map_err(|_| 87u32)?;
+
+        self.validate_access(addresses, bytes, "read")
+            .map_err(|_| 998u32)?;
+        self.validate_access(pages, bytes, "read")
+            .map_err(|_| 998u32)?;
+
+        let mut requested = Vec::new();
+        requested.try_reserve_exact(count as usize)
+            .map_err(|_| 8u32)?;
+
+        let mut tokens = std::collections::BTreeSet::new();
+
+        for i in 0..count {
+            let addr = self.read_u64(addresses + i * 8)
+                .map_err(|_| 998u32)?;
+            let token = self.read_u64(pages + i * 8)
+                .map_err(|_| 998u32)?;
+
+            if addr == 0 || addr % PAGE != 0
+                || addr.checked_add(PAGE).is_none()
+            {
+                eprintln!("[XMEM-SCATTER-REJECT] index={i} invalid address={addr:#x}");
+                return Err(87);
+            }
+
+            if token == 0 {
+                eprintln!("[XMEM-SCATTER-REJECT] index={i} unmap unsupported");
+                return Err(50);
+            }
+
+            let Some(backing) = self.cxiv_physical_pages.get(&token) else {
+                eprintln!("[XMEM-SCATTER-REJECT] index={i} unknown token={token:#x}");
+                return Err(87);
+            };
+
+            if backing.len() != PAGE || backing.allocated_bytes() != 0 {
+                eprintln!("[XMEM-SCATTER-REJECT] index={i} token={token:#x} unexpected backing");
+                return Err(50);
+            }
+            if self.cxxvii_mapped_tokens.contains(&token)
+                && !self.phoenix_physical_bindings.contains_key(&token)
+            {
+                eprintln!("[XMEM-SCATTER-REJECT] index={i} token={token:#x} missing canonical backing");
+                return Err(50);
+            }
+            // Duplicate tokens are valid aliases at distinct virtual addresses.
+            tokens.insert(token);
+
+            requested.push((addr, token));
+        }
+
+        requested.sort_unstable_by_key(|p| p.0);
+
+        struct Run {
+            base: u64,
+            end: u64,
+            reservation: (u64, u64),
+            protect: u32,
+            tokens: Vec<u64>,
+        }
+
+        let mut runs: Vec<Run> = Vec::new();
+
+        for (addr, token) in requested {
+            let index = self.wave48_sparse
+                .partition_point(|&(lo, _)| lo <= addr);
+
+            let Some(&(lo, hi)) = index.checked_sub(1)
+                .and_then(|i| self.wave48_sparse.get(i))
+            else {
+                eprintln!("[XMEM-SCATTER-REJECT] unreserved address={addr:#x}");
+                return Err(487);
+            };
+
+            if addr < lo || addr + PAGE > hi {
+                eprintln!("[XMEM-SCATTER-REJECT] outside reservation address={addr:#x}");
+                return Err(487);
+            }
+
+            let protect = self.cxxvi_placeholders.get(&lo)
+                .and_then(|&(end, prot)| {
+                    if end == hi { prot } else { None }
+                })
+                .unwrap_or(4);
+
+            if let Some(last) = runs.last_mut() {
+                if addr < last.end {
+                    return Err(87);
+                }
+                if addr == last.end
+                    && last.reservation == (lo, hi)
+                {
+                    last.end += PAGE;
+                    last.tokens.push(token);
+                    continue;
+                }
+            }
+
+            runs.push(Run {
+                base: addr,
+                end: addr + PAGE,
+                reservation: (lo, hi),
+                protect,
+                tokens: vec![token],
+            });
+        }
+
+        if runs.len() > MAX_RUNS.saturating_sub(self.scatter_regions.len()) {
+            return Err(8);
+        }
+
+        let (logical, _) = self.wave50_xmem_usage();
+        let cap = self.wave50_budget().logical;
+
+        if count * PAGE > cap.saturating_sub(logical) {
+            eprintln!("[XMEM-SCATTER-REJECT] logical memory budget");
+            return Err(8);
+        }
+
+        for run in &runs {
+            if self.first_region_overlap(run.base, run.end).is_some() {
+                return Err(487);
+            }
+        }
+
+        // Plan remaining reservation holes independently of live state.
+        let mut holes = Vec::new();
+        let mut placeholders = self.cxxvi_placeholders.clone();
+
+        for &(lo, hi) in &self.wave48_sparse {
+            let mut cursor = lo;
+            let mut affected = false;
+
+            let old = placeholders.get(&lo).copied();
+
+            for run in runs.iter()
+                .filter(|r| r.reservation == (lo, hi))
+            {
+                affected = true;
+
+                if cursor < run.base {
+                    holes.push((cursor, run.base));
+                }
+
+                cursor = run.end;
+            }
+
+            if cursor < hi {
+                holes.push((cursor, hi));
+            }
+
+            if affected {
+                placeholders.remove(&lo);
+
+                if let Some((_, protection)) = old {
+                    for &(start, stop) in holes.iter()
+                        .filter(|&&(start, stop)| start >= lo && stop <= hi)
+                    {
+                        placeholders.insert(start, (stop, protection));
+                    }
+                }
+            }
+        }
+
+        if holes.len() > MAX_RUNS {
+            return Err(8);
+        }
+
+        self.regions.try_reserve(runs.len()).map_err(|_| 8u32)?;
+
+        let run_count = runs.len();
+
+        // Commit only after all validation has passed.
+        self.wave48_sparse = holes;
+        self.cxxvi_placeholders = placeholders;
+
+        for run in runs {
+            let views = self.phoenix_physical_views(&run.tokens);
+            self.regions.push(MappedRegion {
+                base: run.base,
+                data: RegionData::PhoenixPhysical { views },
+                permissions: MemoryPermissions::READ_WRITE,
+                guard: false,
+                allocation: AllocationKind::Wave49Committed,
+                allocation_base: run.base,
+                allocation_protect: run.protect,
+            });
+
+            self.scatter_regions.insert(run.base);
+
+            self.cxxvii_mapped_ranges.insert(
+                run.base,
+                (run.end, run.protect, run.tokens),
+            );
+        }
+
+        self.regions.sort_by_key(|r| r.base);
+        self.cxxvii_mapped_tokens.extend(tokens);
+
+        eprintln!(
+            "[XMEM-SCATTER] mapped pages={count} runs={run_count} bytes={}",
+            count * PAGE
+        );
+
+        Ok(())
+    }
+
+    /// Verify an entire span belongs to contiguous, live CXXVII mappings.
+    /// Ordinary heap allocations and holes cannot serve as placed backing.
+    pub(crate) fn cxxviii_is_physical_span(&self, base: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let Some(end) = base.checked_add(size) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(size) else {
+            return false;
+        };
+        let mut cursor = base;
+        while cursor < end {
+            let Some((&lo, &(hi, _, _))) = self.cxxvii_mapped_ranges.range(..=cursor).next_back()
+            else {
+                return false;
+            };
+            if lo > cursor || hi <= cursor {
+                return false;
+            }
+            cursor = hi.min(end);
+        }
+        self.can_read(base, len) && self.can_write(base, len)
+    }
+
+    /// Explicit fixture-only teardown of an uncommitted reservation. Do not
+    /// conflate the as-yet-unverified native free contract with this operation.
+    pub(crate) fn wave48_release_gpu_va(&mut self, base: u64) -> bool {
+        let Some(i) = self.wave48_sparse.iter().position(|&(lo, _)| lo == base) else {
+            return false;
+        };
+        self.wave48_sparse.remove(i);
+        self.cxxvi_placeholders.remove(&base);
+        true
+    }
+}

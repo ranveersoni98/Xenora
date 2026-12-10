@@ -1,0 +1,203 @@
+fn command_method(
+    name: &str,
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if name == "FenceSetEvent" {
+        return fence_set_event(state, objects, a);
+    }
+    if name == "FenceCompletedCell" {
+        return fence_completed_cell(state, objects, a, m);
+    }
+    if name == "ListResourceBarrier" {
+        return list_resource_barrier(state, objects, a, m);
+    }
+    let mut ready_events = Vec::new();
+    let result = {
+        let mut o = objects.lock().unwrap();
+        let Some(obj) = o.0.get(&a.rcx) else {
+            return Err(FAULT);
+        };
+        let mut g = state.graphics.lock().unwrap();
+        match (name, obj.kind) {
+            ("AllocatorReset", Kind::Allocator) => {
+                Ok(if g.reset_command_allocator(obj.handle).is_ok() {
+                    0
+                } else {
+                    INVALID
+                })
+            }
+            ("ListClose", Kind::List) => Ok(if g.close_command_list(obj.handle).is_ok() {
+                0
+            } else {
+                INVALID
+            }),
+            ("ListReset", Kind::List) => {
+                if a.r8 != 0 || obj.parent != Some(a.rdx) {
+                    return Ok(UNSUPPORTED);
+                }
+                let Some(alloc_handle) = o.0.get(&a.rdx).map(|x| x.handle) else {
+                    return Ok(INVALID);
+                };
+                let list_handle = obj.handle;
+                if g.reset_command_list(list_handle, alloc_handle).is_ok() {
+                    if let Some(list_obj) = o.0.get_mut(&a.rcx) {
+                        list_obj.dxil_mode = false;
+                    }
+                    Ok(0)
+                } else {
+                    Ok(INVALID)
+                }
+            }
+            ("QueueExecute", Kind::Queue) => {
+                // PHOENIX XII: bounded ExecuteCommandLists; no work before all
+                // guest object references and the complete array are validated.
+                let count = a.rdx as u32 as usize;
+                if count == 0 {
+                    return Ok(0);
+                }
+                let trace = std::env::var_os("XENORA_GRAPHICS_TRACE").is_some();
+                if count > 64 || a.r8 == 0 || !m.can_read(a.r8, count * 8) {
+                    if trace {
+                        eprintln!("[graphics-submit] rejected invalid list array count={count}");
+                    }
+                    return Err(FAULT);
+                }
+                let mut lists = Vec::with_capacity(count);
+                for index in 0..count {
+                    let at = a.r8.checked_add(index as u64 * 8).ok_or(FAULT)?;
+                    let ptr = m.read_u64(at).map_err(ExitReason::MemoryFault)?;
+                    let Some(list) = o.0.get(&ptr) else {
+                        if trace {
+                            eprintln!("[graphics-submit] invalid list at index={index}");
+                        }
+                        return Err(FAULT);
+                    };
+                    if list.kind != Kind::List {
+                        if trace {
+                            eprintln!("[graphics-submit] wrong object type at index={index}");
+                        }
+                        return Err(FAULT);
+                    }
+                    lists.push(list.handle);
+                }
+                if trace {
+                    eprintln!(
+                        "[graphics-submit] queue={:#x} lists={count}",
+                        obj.handle.to_u64()
+                    );
+                }
+                if let Err(error) = g.phoenix_v27_execute_guest_lists(obj.handle, &lists, m) {
+                    if trace {
+                        eprintln!("[graphics-submit] failed: {error:?}");
+                    }
+                    return Err(FAULT);
+                }
+                if let Ok(mut ready) = g.poll_ready_fence_events() {
+                    ready_events.append(&mut ready);
+                }
+                if trace {
+                    eprintln!(
+                        "[graphics-submit] lists={count} pending={}",
+                        g.phoenix_v33_pending(obj.handle)
+                    );
+                }
+                Ok(0)
+            }
+            ("QueueWait", Kind::Queue) => {
+                let Some(f) = o.0.get(&a.rdx) else {
+                    return Ok(INVALID);
+                };
+                if f.kind != Kind::Fence {
+                    return Ok(INVALID);
+                }
+                match g.queue_wait(obj.handle, f.handle, a.r8) {
+                    Ok(()) => Ok(0),
+                    Err(err) => Ok(map_graphics_sync_error(err)),
+                }
+            }
+            ("QueueSignal", Kind::Queue) => {
+                let Some(f) = o.0.get(&a.rdx) else {
+                    return Ok(INVALID);
+                };
+                if f.kind != Kind::Fence {
+                    return Ok(INVALID);
+                }
+                let fence_handle = f.handle;
+                let fence_cell = f.fence_completed_cell;
+                match g.queue_signal(obj.handle, fence_handle, a.r8) {
+                    Ok(()) => {
+                        g.phoenix_v33_pump(m).map_err(|e| {
+                            eprintln!("[PHOENIX-V33-PUMP] {e:?}");
+                            FAULT
+                        })?;
+                        g.phoenix_v36_pump(m).map_err(|e| {
+                            eprintln!("[PHOENIX-V36-PUMP] {e:?}");
+                            FAULT
+                        })?;
+                        let value = g.fence_completed_value(fence_handle).map_err(|_| FAULT)?;
+                        sync_fence_completed_cell(fence_cell, m, value)?;
+                        if let Ok(mut ready) = g.poll_ready_fence_events() {
+                            ready_events.append(&mut ready);
+                        }
+                        Ok(0)
+                    }
+                    Err(GraphicsError::Unsupported(_)) | Err(_) => Ok(INVALID),
+                }
+            }
+            ("FenceCompleted", Kind::Fence) => {
+                g.phoenix_v33_pump(m).map_err(|e| {
+                    eprintln!("[PHOENIX-V33-PUMP] {e:?}");
+                    FAULT
+                })?;
+                g.phoenix_v36_pump(m).map_err(|e| {
+                    eprintln!("[PHOENIX-V36-PUMP] {e:?}");
+                    FAULT
+                })?;
+                let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
+                sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
+                if let Ok(mut ready) = g.poll_ready_fence_events() {
+                    ready_events.append(&mut ready);
+                }
+                Ok(value)
+            }
+            ("FenceSignal", Kind::Fence) => match g.fence_signal(obj.handle, a.rdx) {
+                Ok(()) => {
+                    g.phoenix_v33_pump(m).map_err(|e| {
+                        eprintln!("[PHOENIX-V33-PUMP] {e:?}");
+                        FAULT
+                    })?;
+                    g.phoenix_v36_pump(m).map_err(|e| {
+                        eprintln!("[PHOENIX-V36-PUMP] {e:?}");
+                        FAULT
+                    })?;
+                    let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
+                    sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
+                    if let Ok(mut ready) = g.poll_ready_fence_events() {
+                        ready_events.append(&mut ready);
+                    }
+                    Ok(0)
+                }
+                Err(err) => Ok(map_graphics_sync_error(err)),
+            },
+            _ => Err(FAULT),
+        }
+    }?;
+    for ev in ready_events {
+        super::events::signal_event_handle(state, ev);
+    }
+    Ok(result)
+}
+
+pub(super) fn read32(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+pub(super) fn read64(data: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
+}
+pub(super) fn read16(data: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
+}
+

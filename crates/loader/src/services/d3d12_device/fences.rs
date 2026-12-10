@@ -1,0 +1,226 @@
+fn new_fence(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    vt: &[u64],
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    // CXIX: bounded process-local fence policy.
+    let local_shared = std::env::var_os("XENORA_CXIX_LOCAL_SHARED_FENCE").is_some_and(|v| v == "1");
+    let trace = std::env::var_os("XENORA_CXIX_FENCE_TRACE").is_some();
+    if trace {
+        eprintln!(
+            "[phoenix-cxix] CreateFence this={:#x} initial={} flags={:#x} iid={:02x?} out={:?}",
+            a.rcx,
+            a.rdx,
+            a.r8 as u32,
+            read_iid(m, a.r9),
+            a.get(4, m)
+        );
+    }
+    let result = cxix_new_fence_local(state, objects, vt, a, m, local_shared);
+    if trace {
+        eprintln!(
+            "[phoenix-cxix] CreateFence result={result:?} object={:?} local_shared={local_shared}",
+            a.get(4, m)
+                .ok()
+                .filter(|p| *p != 0)
+                .and_then(|p| m.read_u64(p).ok())
+        );
+    }
+    result
+}
+
+fn cxix_new_fence_local(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    vt: &[u64],
+    a: &Win64Args,
+    m: &mut GuestMemory,
+    local_shared: bool,
+) -> Result<u64, ExitReason> {
+    let out = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+    if out == 0 {
+        return Ok(INVALID);
+    }
+    m.check_write(out, 8).map_err(ExitReason::MemoryFault)?;
+    let requested = read_iid(m, a.r9)?;
+    m.write_u64(out, 0).map_err(ExitReason::MemoryFault)?;
+    if requested != Some(FENCE) {
+        return Ok(NO_INTERFACE);
+    }
+    // Only a local synchronization object is implemented; exported/shared
+    // handles, cross-adapter fences and non-monitored fences remain unsupported.
+    let flags = a.r8 as u32;
+    if (flags != 0 && !(local_shared && flags == 1)) || a.rdx == u64::MAX {
+        return Ok(UNSUPPORTED);
+    }
+    let mut o = objects.lock().unwrap();
+    let Some(d) = o.0.get(&a.rcx) else {
+        return Ok(INVALID);
+    };
+    if d.kind != Kind::Device {
+        return Ok(INVALID);
+    }
+    if d.references == u32::MAX {
+        return Ok(OUT_OF_MEMORY);
+    }
+    let mut g = state.graphics.lock().unwrap();
+    let Ok(h) = g.create_fence(d.handle, a.rdx) else {
+        return Ok(UNSUPPORTED);
+    };
+    match allocate(m, &mut o, Kind::Fence, h, Some(a.rcx), vt) {
+        Ok(Some(at)) => {
+            m.write_u64(out, at).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        result => {
+            g.destroy_fence(h).map_err(|_| FAULT)?;
+            match result {
+                Err(e) => Err(e),
+                _ => Ok(OUT_OF_MEMORY),
+            }
+        }
+    }
+}
+fn map_graphics_sync_error(err: GraphicsError) -> u64 {
+    match err {
+        GraphicsError::FenceLimitExceeded => OUT_OF_MEMORY,
+        GraphicsError::Unsupported(_) => UNSUPPORTED,
+        _ => INVALID,
+    }
+}
+
+fn fence_set_event(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+) -> Result<u64, ExitReason> {
+    if a.rdx == u64::MAX {
+        return Ok(UNSUPPORTED);
+    }
+    if a.r8 == 0 {
+        let handle = {
+            let o = objects.lock().unwrap();
+            let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
+                return Err(FAULT);
+            };
+            obj.handle
+        };
+        let wait_result = state.graphics.lock().unwrap().wait_for_fence(
+            handle,
+            a.rdx,
+            std::time::Duration::from_secs(1),
+        );
+        let ready = state
+            .graphics
+            .lock()
+            .unwrap()
+            .poll_ready_fence_events()
+            .unwrap_or_default();
+        for ev in ready {
+            super::events::signal_event_handle(state, ev);
+        }
+        return Ok(match wait_result {
+            Ok(()) => 0,
+            Err(err) => map_graphics_sync_error(err),
+        });
+    }
+    if !super::events::validate_event_handle(state, a.r8) {
+        return Ok(INVALID);
+    }
+    let mut ready_events = Vec::new();
+    let result = {
+        let o = objects.lock().unwrap();
+        let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
+            return Err(FAULT);
+        };
+        let mut g = state.graphics.lock().unwrap();
+        match g.set_fence_event_on_completion(obj.handle, a.rdx, a.r8) {
+            Ok(immediate) => {
+                if immediate {
+                    ready_events.push(a.r8);
+                }
+                if let Ok(mut polled) = g.poll_ready_fence_events() {
+                    ready_events.append(&mut polled);
+                }
+                0
+            }
+            Err(err) => map_graphics_sync_error(err),
+        }
+    };
+    for ev in ready_events {
+        super::events::signal_event_handle(state, ev);
+    }
+    Ok(result)
+}
+
+/// Write the current completed value into a fence's slot-12 cell, if one
+/// has been allocated. No-op before the first slot-12 call.
+fn sync_fence_completed_cell(
+    cell: Option<u64>,
+    m: &mut GuestMemory,
+    value: u64,
+) -> Result<(), ExitReason> {
+    if let Some(cell) = cell {
+        m.write_u64(cell, value).map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(())
+}
+
+/// Console fence slot 12: return the address of the per-fence 64-bit cell
+/// holding the completed value, which the guest polls in memory. The cell
+/// is allocated lazily on the first slot-12 call for a fence.
+fn fence_completed_cell(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let (handle, existing) = {
+        let o = objects.lock().unwrap();
+        let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
+            return Err(FAULT);
+        };
+        (obj.handle, obj.fence_completed_cell)
+    };
+    let (value, ready_events) = {
+        let mut g = state.graphics.lock().unwrap();
+        g.phoenix_v33_pump(m).map_err(|e| {
+            eprintln!("[PHOENIX-V33-PUMP] {e:?}");
+            FAULT
+        })?;
+        g.phoenix_v36_pump(m).map_err(|e| {
+            eprintln!("[PHOENIX-V36-PUMP] {e:?}");
+            FAULT
+        })?;
+        let value = g.fence_completed_value(handle).map_err(|_| FAULT)?;
+        let ready_events = g.poll_ready_fence_events().unwrap_or_default();
+        (value, ready_events)
+    };
+    for ev in ready_events {
+        super::events::signal_event_handle(state, ev);
+    }
+    if let Some(cell) = existing {
+        sync_fence_completed_cell(Some(cell), m, value)?;
+        return Ok(cell);
+    }
+    let cell = m.map_com_object_allocation(8).map_err(|_| FAULT)?;
+    if let Err(error) = m.write_u64(cell, value) {
+        m.release_heap_allocation(PROCESS_HEAP, cell);
+        return Err(ExitReason::MemoryFault(error));
+    }
+    let mut o = objects.lock().unwrap();
+    let Some(obj) = o.0.get_mut(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
+        m.release_heap_allocation(PROCESS_HEAP, cell);
+        return Err(FAULT);
+    };
+    if let Some(existing) = obj.fence_completed_cell {
+        m.release_heap_allocation(PROCESS_HEAP, cell);
+        sync_fence_completed_cell(Some(existing), m, value)?;
+        return Ok(existing);
+    }
+    obj.fence_completed_cell = Some(cell);
+    Ok(cell)
+}
+

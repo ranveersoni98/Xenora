@@ -1635,16 +1635,81 @@ fn lift(
                         _ => {}
                     }
                 }
+                // V77-D: a phi is required only for upward-exposed uses
+                // (read in the body before any write there) and live-outs
+                // (read after the backedge before a later write). Pure
+                // body-local temps (written before read, dead at exit)
+                // need none; when a live-out has no pre-loop value the
+                // do-while shape still executes the body once, so the
+                // phi init is never observed and a dummy zero is sound.
+                let mut upward = [false; 256];
+                {
+                    let mut seen_write = [false; 256];
+                    for n in &decoded[header_idx..backedge_idx] {
+                        let (reads, complete) = phoenix_v70_vgpr_reads(n.instruction);
+                        if !complete {
+                            upward = written_vgpr;
+                            break;
+                        }
+                        for &r in &reads {
+                            if written_vgpr[usize::from(r)] && !seen_write[usize::from(r)] {
+                                upward[usize::from(r)] = true;
+                            }
+                        }
+                        if let Some((dst, span)) = phoenix_v70_vgpr_write_span(n.instruction) {
+                            if span < 256 {
+                                for r in usize::from(dst)..(usize::from(dst) + usize::from(span)).min(256) {
+                                    seen_write[r] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut live_out = [false; 256];
+                {
+                    let mut seen_write = [false; 256];
+                    for n in &decoded[backedge_idx + 1..] {
+                        let (reads, complete) = phoenix_v70_vgpr_reads(n.instruction);
+                        if !complete {
+                            for r in 0..256 {
+                                if written_vgpr[r] && !seen_write[r] { live_out[r] = true; }
+                            }
+                            break;
+                        }
+                        for &r in &reads {
+                            if written_vgpr[usize::from(r)] && !seen_write[usize::from(r)] {
+                                live_out[usize::from(r)] = true;
+                            }
+                        }
+                        if let Some((dst, span)) = phoenix_v70_vgpr_write_span(n.instruction) {
+                            if span < 256 {
+                                for r in usize::from(dst)..(usize::from(dst) + usize::from(span)).min(256) {
+                                    seen_write[r] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let in_frame = !exec_frames.is_empty();
                 let mut vgpr_phis = Vec::new();
                 for r in 0..256 {
-                    if written_vgpr[r] {
-                        let init = registers[r]
-                            .ok_or_else(|| error("loop-carried VGPR has no initial value"))?;
-                        let phi = ir.push(Some(offset), Op::LoopPhi { init });
-                        registers[r] = Some(phi);
-                        uniform_vgpr[r] = false;
-                        vgpr_phis.push((r as u8, phi));
-                    }
+                    if !written_vgpr[r] { continue; }
+                    // Inside a divergent frame the merge select may
+                    // reference the register after the loop even when no
+                    // instruction reads it; phi any initialized register.
+                    let need_phi = upward[r] || live_out[r] || (in_frame && registers[r].is_some());
+                    if !need_phi { continue; }
+                    let init = match registers[r] {
+                        Some(v) => v,
+                        None if upward[r] => {
+                            return Err(error("loop-carried VGPR has no initial value"));
+                        }
+                        None => ir.push(Some(offset), Op::Constant(0)),
+                    };
+                    let phi = ir.push(Some(offset), Op::LoopPhi { init });
+                    registers[r] = Some(phi);
+                    uniform_vgpr[r] = false;
+                    vgpr_phis.push((r as u8, phi));
                 }
                 let mut scalar_phis = Vec::new();
                 for r in 0..106 {

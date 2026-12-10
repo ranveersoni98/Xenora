@@ -170,10 +170,32 @@ fn cli_present_window_defaults_to_1080p_and_supports_1440p() {
         out_default.status.success(),
         "default window failed: {stderr_default}"
     );
+    // Latest-wins drain: presented count is timing-dependent; the
+    // invariant is presented + dropped == all 120 guest frames.
+    let parse_num = |stderr: &str, needle: &str| -> Option<u64> {
+        stderr
+            .split(needle)
+            .nth(1)
+            .and_then(|rest| {
+                rest.trim_start()
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+            })
+            .and_then(|digits| digits.parse().ok())
+    };
+    let presented_default = parse_num(&stderr_default, "presented ");
+    let dropped_default = parse_num(&stderr_default, "dropped ");
+    assert_eq!(
+        presented_default.zip(dropped_default).map(|(p, d)| p + d),
+        Some(120),
+        "every guest frame must be presented or counted dropped:\n{stderr_default}"
+    );
     assert!(
-        stderr_default.contains("presented 120 guest frames on native CAMetalLayer")
-            && stderr_default.contains("output=1920x1080")
-            && stderr_default.contains("tex_allocs=3, tex_reuses=117"),
+        stderr_default.contains("output=1920x1080")
+            && stderr_default.contains(&format!(
+                "tex_reuses={}",
+                presented_default.unwrap_or(0).saturating_sub(3)
+            )),
         "stderr={stderr_default}"
     );
 
@@ -196,10 +218,19 @@ fn cli_present_window_defaults_to_1080p_and_supports_1440p() {
         out_1440p.status.success(),
         "1440p window failed: {stderr_1440p}"
     );
+    let presented_1440p = parse_num(&stderr_1440p, "presented ");
+    let dropped_1440p = parse_num(&stderr_1440p, "dropped ");
+    assert_eq!(
+        presented_1440p.zip(dropped_1440p).map(|(p, d)| p + d),
+        Some(120),
+        "every guest frame must be presented or counted dropped:\n{stderr_1440p}"
+    );
     assert!(
-        stderr_1440p.contains("presented 120 guest frames on native CAMetalLayer")
-            && stderr_1440p.contains("output=2560x1440")
-            && stderr_1440p.contains("tex_allocs=3, tex_reuses=117"),
+        stderr_1440p.contains("output=2560x1440")
+            && stderr_1440p.contains(&format!(
+                "tex_reuses={}",
+                presented_1440p.unwrap_or(0).saturating_sub(3)
+            )),
         "stderr={stderr_1440p}"
     );
 }

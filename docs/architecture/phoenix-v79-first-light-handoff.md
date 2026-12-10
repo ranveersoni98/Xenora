@@ -88,10 +88,66 @@ reached in that log; V79 reruns the full suite.
   original wave48 doc cited, or obtain an authorised trace; do not
   invent descriptor fields. Production admission and the test are both
   unchanged in V79 until that evidence exists.
-- **Milestones:** M0/M1 evidence on original fixtures is being
-  re-censused (production entrypoint vs test-injected backends);
-  M5 pacing instrumentation gaps are being audited. Results append
-  below as batches land.
+- **Milestones (census complete):** M0 (startup/exit) is covered today
+  by a production-binary reference run
+  (`crates/cli/tests/phoenix_d3d12_dxgi_present.rs:46`). M1 (production
+  native draw with independently expected pixels on the ordinary D3D12
+  path) is **missing**: the only production-binary ordinary-D3D12 Metal
+  test asserts no pixels and is `#[ignore]`
+  (`phoenix_d3d12_dxgi_present.rs:64-101`); its in-process sibling
+  (`:105`) has the exact-pixel asserts but is also ignored. Tier-B
+  harness tests (`phoenix_v39_production_draw.rs`) prove the production
+  Metal backend with exact pixels but never through PE startup/entry.
+  M3 (10 and 120 distinct verified frames) is **missing on any
+  production path**: 120 distinct hashes exist only via test-injected
+  backends with self-consistency asserts
+  (`crates/loader/tests/phoenix_first_light.rs:62,256`, including a
+  silent-skip early return at `:132-136`), and no ≥10-frame test
+  exists at all. Neither `scripts/test-gpu.sh` nor `scripts/demo.sh`
+  runs the Tier A/B fixture targets. Concrete next batch: drive
+  `phoenix-first-light-120.exe` through a production binary with an
+  independent per-frame oracle, un-ignore/add exact-pixel asserts to
+  the production-binary Metal present test, remove the silent skip,
+  and add the targets to `scripts/test-gpu.sh`. M5 pacing
+  instrumentation audit still running.
+
+## Batch candidates from decoder inventory (read-only census complete)
+
+Ranked relaxations where the decoder already admits an ISA encoding
+that ref/independent still refuse (three-way parity fixes), or where
+alignment checks exceed the guide (§3.6.4/§3.6.1 span-only pattern):
+(1) generalise unused SRC2/SRC1 zero-selector admission in ref +
+independent beyond `V_ADD_NC_U32` to all two-source VOP3/VOP3P arms
+the decoder admits as {0,128}; (2) MTBUF format loads span-only
+(no components alignment) in decoder/ref/independent; (3)
+`buffer_atomic_cmpswap` odd data pair span-only; (4) ignore
+cache-hint bits (GLC/DLC/SLC) on loads/stores across MUBUF/MTBUF/
+FLAT/SCRATCH/MIMG/SMEM in decoder/ref/independent (TFE and reserved
+bits stay strict). Further candidates (VOP2 SRC0 selector space,
+partial-EN EXP, `buffer_load_dwordx3`, cndmask inline sources) need
+lifter/ISA work and are ledger-filed, not batched blindly.
+Multiword *stores* alignment remains an open recheck item: §3.6.4's
+pair wording may cover stores, but the just-landed subset decision
+is not reversed without fresh primary-source text.
+
+## PE timeline findings (maintainer runs, historical context only)
+
+Main run (`pe-run-main.log`, step-capped): after one clear-only frame
+at lines 66186–66310, the guest never executes a command list again.
+Burst B: 10,241 × `CreatePrecompiledGraphicsPipelineX` all returning
+`E_NOTIMPL` (host does not implement the precompiled-PSO extension;
+guest falls back to explicit creation). Burst C: continuous
+`CreatePipelineStateX` enumeration (9,474 prepared, 162 failures in
+six clusters — pixel-SGPR-init, interpolation-overwrite, V66
+derived-pointer/dynamic-descriptor, V70 dynamic-sampler), only 169
+distinct logged shader combos, handles strictly increasing, flat
+attempt rate with no termination marker. Sustained run (no step cap)
+passed 23,304 prepared PSOs and entered further rejecting clusters
+(`V44 explicit fixed-function/IA/resource subset`). Removing the step
+limit alone therefore buys more enumeration, not draws; whether the
+enumeration is finite at the full shader-cache scale is the open
+question the 3600s edited-script run answers. No interface derivation
+in V79 batches rests on these logs.
 
 ## Gate log (exact commands, exit codes preserved)
 
@@ -106,7 +162,9 @@ the log under ignored `artifacts/phoenix-v79/`).
 | `cargo test --locked -p xenora-semantic-review --test mubuf_multiword_atomic` | same | 3 passed, 1 ignored (Metal validation variant — not counted) |
 | `cargo test --locked -p xenora-decoder -p xenora-ref` | same | all suites ok (15 ignored in decoder LLVM corpus — not counted) |
 | `cargo build --locked --release -p xenora` | same | exit captured in Batch 1 gate log; `file`/`lipo` = Mach-O arm64 |
-| Full `cargo test --locked -p xenora-semantic-review` | Batch 1 | pending rerun after P0-B fix |
+| `cargo test --locked -p xenora-semantic-review --test smem_buffer` (exit 0, pipefail) | Batch 1 | 3 passed, 1 ignored (Metal variant not counted); P0-B x8 refusal verified |
+| `cargo check --locked -p xenora` (exit 0, pipefail) | Batch 1 | compiles with P0-B + HUD + pacing P1/P2 edits; window GPU test rerun pending (PE GPU job held the device) |
+| Full `cargo test --locked -p xenora-semantic-review` | Batch 1 | pending full rerun after PE GPU job clears |
 
 ## Limits
 

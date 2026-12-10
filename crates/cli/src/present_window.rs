@@ -178,6 +178,7 @@ where
             })?;
 
         let mut presented_count = 0u64;
+        let mut dropped_count = 0u64;
         let mut first_seq: Option<u64> = None;
         let mut last_source_extent = (0usize, 0usize);
         let mut worker_finished = false;
@@ -244,10 +245,23 @@ where
                 last_observed_backing = observed_backing;
             }
 
+            // Latest-wins: drain everything queued, encode only the
+            // newest packet. Stale packets are rendered obsolete by
+            // the one behind them; counting them keeps
+            // presented + dropped == frames sent by the guest.
             let mut drained_any = false;
+            let mut latest: Option<FramePacket> = None;
             while let Ok(packet) = frame_rx.try_recv() {
                 drained_any = true;
-                if !minimized {
+                if latest.is_some() {
+                    dropped_count += 1;
+                }
+                latest = Some(packet);
+            }
+            if let Some(packet) = latest {
+                if minimized {
+                    dropped_count += 1;
+                } else {
                     match presenter.acquire_frame() {
                         Ok(mut frame) => {
                             frame
@@ -277,6 +291,7 @@ where
                             }
                         }
                         Err(error) => {
+                            dropped_count += 1;
                             eprintln!("[first-light] drawable acquire skipped: {error}");
                         }
                     }
@@ -307,8 +322,9 @@ where
         let join_result = worker.join();
 
         eprintln!(
-            "window presentation: presented {} guest frames on native CAMetalLayer (first_seq={:?}, source={}x{}, output={}x{}, avg_encode_us={:.1}, tex_allocs={}, tex_reuses={})",
+            "window presentation: presented {} guest frames on native CAMetalLayer (dropped {} stale frames, first_seq={:?}, source={}x{}, output={}x{}, avg_encode_us={:.1}, tex_allocs={}, tex_reuses={})",
             presented_count,
+            dropped_count,
             first_seq,
             last_source_extent.0,
             last_source_extent.1,

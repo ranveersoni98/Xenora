@@ -3193,11 +3193,16 @@ fn vop3_cndmask_vgpr(
     let src0 = second & 0x1ff;
     let src1 = (second >> 9) & 0x1ff;
     let src2 = (second >> 18) & 0x1ff;
+    // SRC2 carries the vcc_lo lane mask. Guest encodings write it as the
+    // single bit 18 (0 = vcc_lo, 1 = vcc_hi in the 9-bit field); the
+    // selector form (106 = vcc_lo) is also accepted as the same mask.
+    // vcc_hi (1/107) is not modeled by the lifter's single predicate and
+    // stays rejected.
     if first & 0xff00 != 0
         || second >> 27 != 0
-        || src0 < 256
-        || src1 < 256
-        || src2 != u32::from(VCC_LO)
+        || src0 >= 256
+        || src1 >= 256
+        || !(src2 == 0 || src2 == u32::from(VCC_LO))
     {
         return Err(unsupported(
             op.assembly_name(),

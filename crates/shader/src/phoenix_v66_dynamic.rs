@@ -163,6 +163,26 @@ pub fn phoenix_v66_dynamic_table_loads(
     // transfers are recorded inside a region only when base and index
     // definitions both predate it. Backward branches clear all tracking.
     let mut regions: Vec<(usize, [bool; 256])> = Vec::new();
+    // V77-D loop support: index backward branches by header with the set
+    // of SGPRs written in the body. At a backedge, provenance written in
+    // the body merges conservatively against the header snapshot (the
+    // same rule as V50 relocation); loop-invariant provenance survives,
+    // and an enclosing region stays open across the loop.
+    let mut loop_written: std::collections::HashMap<usize, [bool; 256]> = std::collections::HashMap::new();
+    for (idx, item) in decoded.iter().enumerate() {
+        let Some(target) = item.branch_target() else { continue };
+        if target >= item.offset { continue; }
+        let Some(header_idx) = decoded.iter().position(|n| n.offset == target) else { continue };
+        let mut written = [false; 256];
+        for n in &decoded[header_idx..idx] {
+            if let Some(Some((dst, m))) = crate::phoenix_v56_sgpr_effect(n.instruction) {
+                for r in usize::from(dst)..(usize::from(dst) + usize::from(m)).min(256) { written[r] = true; }
+            }
+        }
+        loop_written.insert(target, written);
+    }
+    let mut loop_snapshots: std::collections::HashMap<usize, ([Option<PhoenixV66Index>; 256], [Option<u8>; 256], [bool; 256])> =
+        std::collections::HashMap::new();
     let mut value: [Option<PhoenixV66Index>; 256] =
         std::array::from_fn(|r| (r <= 105).then(|| PhoenixV66Index::leaf(PhoenixV66Step::Entry(r as u8))));
     let mut origin: [Option<u8>; 256] = std::array::from_fn(|r| (r <= 105).then_some(r as u8));
@@ -185,9 +205,35 @@ pub fn phoenix_v66_dynamic_table_loads(
                 }
             }
         }
+        if loop_written.contains_key(&item.offset) {
+            loop_snapshots.entry(item.offset).or_insert((value, origin, zero));
+        }
         if let Some(target) = item.branch_target() {
             if target > item.offset {
                 regions.push((target, [false; 256]));
+            } else if let Some(written) = loop_written.get(&target) {
+                // V77-D loop support: merge against the header snapshot
+                // instead of clearing everything. Registers written in
+                // the body whose provenance changed since the header lose
+                // it; loop-invariant roots/indexes stay proven. An
+                // enclosing region remains open across the loop.
+                if let Some((header_value, header_origin, header_zero)) = loop_snapshots.get(&target) {
+                    for r in 0..256 {
+                        if written[r] && (value[r] != header_value[r] || origin[r] != header_origin[r] || zero[r] != header_zero[r]) {
+                            value[r] = None;
+                            origin[r] = None;
+                            zero[r] = false;
+                        }
+                    }
+                } else {
+                    for r in 0..256 {
+                        if written[r] {
+                            value[r] = None;
+                            origin[r] = None;
+                            zero[r] = false;
+                        }
+                    }
+                }
             } else {
                 value = [None; 256];
                 origin = [None; 256];

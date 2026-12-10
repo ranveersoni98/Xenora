@@ -1532,17 +1532,12 @@ fn lift(
                 }
                 _ => {}
             }
-            if let Some(inner) = n.branch_target() {
-                if inner < n.offset {
-                    return Err(CompileError::Verify { offset: n.offset, reason: "nested loop backedge is unsupported" });
-                }
-            }
         }
         if loop_backedge.insert(target, idx).is_some() {
             return Err(CompileError::Verify { offset: item.offset, reason: "multiple loop backedges for one header" });
         }
     }
-    let mut loop_active: Option<LoopState> = None;
+    let mut loop_stack: Vec<LoopState> = Vec::new();
     let mut pc = 0usize;
     let mut exporting = false;
     let mut lane_vcc:Option<Value>=None;
@@ -1614,7 +1609,7 @@ fn lift(
         // body and every scalar ALU-written SGPR becomes a mutable phi
         // variable initialized from its pre-loop value. The body is then
         // lifted once; reads before writes inside the body observe the phi.
-        if loop_active.is_none() {
+        if !loop_stack.iter().any(|st| st.header == offset) {
             if let Some(&backedge_idx) = loop_backedge.get(&offset) {
                 let header_idx = pc - 1;
                 let mut written_vgpr = [false; 256];
@@ -1683,7 +1678,7 @@ fn lift(
                     }
                 }
                 ir.push(Some(offset), Op::LoopBegin);
-                loop_active = Some(LoopState {
+                loop_stack.push(LoopState {
                     header: offset,
                     vgpr_phis,
                     scalar_phis,
@@ -1890,8 +1885,10 @@ fn lift(
                     // continue_when_nonzero == invert: the Nonzero form is
                     // taken (loop repeats) exactly when the predicate is
                     // nonzero.
-                    let state = loop_active.take().filter(|st| st.header == target)
-                        .ok_or_else(|| error("loop backedge without an active loop"))?;
+                    let state = match loop_stack.pop() {
+                        Some(st) if st.header == target => st,
+                        _ => return Err(error("loop backedge without an active loop")),
+                    };
                     if state.frame_depth != exec_frames.len() {
                         return Err(error("loop body leaves a divergent region open at the backedge"));
                     }
@@ -1951,8 +1948,10 @@ fn lift(
                     // continue_when_nonzero == invert: the Nonzero form is
                     // taken (loop repeats) exactly when the predicate is
                     // nonzero.
-                    let state = loop_active.take().filter(|st| st.header == target)
-                        .ok_or_else(|| error("loop backedge without an active loop"))?;
+                    let state = match loop_stack.pop() {
+                        Some(st) if st.header == target => st,
+                        _ => return Err(error("loop backedge without an active loop")),
+                    };
                     if state.frame_depth != exec_frames.len() {
                         return Err(error("loop body leaves a divergent region open at the backedge"));
                     }
@@ -3589,7 +3588,7 @@ fn lift(
             Instruction::NativeWaitCounts { lgkm, .. } if lgkm != 0 => {},
             Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => {},
             Instruction::EndProgram => {
-                if loop_active.is_some() {
+                if !loop_stack.is_empty() {
                     return Err(error("loop is not closed by a backward branch"));
                 }
                 if !exec_frames.is_empty() {
@@ -4318,6 +4317,35 @@ mod tests {
             instruction(12, Instruction::EndProgram),
         ];
         assert!(lift(Stage::Vertex, &uninit, 16).is_err());
+
+        // Nested loops: inner counter resets each outer iteration; both
+        // backedges close their own do-while.
+        let nested = vec![
+            instruction(0, Instruction::MoveB32 { dst: 8, src: VectorSource::Immediate(0) }),
+            instruction(4, Instruction::MoveB32 { dst: 9, src: VectorSource::Immediate(0) }),
+            instruction(8, Instruction::MoveB32 { dst: 10, src: VectorSource::Immediate(0x4000_0000) }),
+            instruction(12, Instruction::MoveB32 { dst: 11, src: VectorSource::Immediate(0x3f80_0000) }),
+            instruction(16, Instruction::MoveB32 { dst: 12, src: VectorSource::Immediate(0) }),
+            instruction(20, Instruction::MoveB32 { dst: 13, src: VectorSource::Immediate(0x4000_0000) }),
+            // outer header 24: v9 += 1.0; v12 = 0
+            instruction(24, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 9, src0: VectorSource::Register(9), src1: 11 }),
+            instruction(28, Instruction::MoveB32 { dst: 12, src: VectorSource::Immediate(0) }),
+            // inner header 32: v8 += v10; v12 += 1.0; while v12 < v10
+            instruction(32, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 8, src0: VectorSource::Register(8), src1: 10 }),
+            instruction(36, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 12, src0: VectorSource::Register(12), src1: 11 }),
+            instruction(40, Instruction::VectorCompare { op: xenora_decoder::VectorCompareOp::CmpLtF32, src0: VectorSource::Register(12), src1: 10 }),
+            instruction(44, Instruction::BranchVccNonzero { target: 32 }),
+            // while v9 < v13 repeat outer
+            instruction(48, Instruction::VectorCompare { op: xenora_decoder::VectorCompareOp::CmpLtF32, src0: VectorSource::Register(9), src1: 13 }),
+            instruction(52, Instruction::BranchVccNonzero { target: 24 }),
+            instruction(56, Instruction::EndProgram),
+        ];
+        let ir = lift(Stage::Vertex, &nested, 60).expect("nested loops lift");
+        let mut text = String::new();
+        let mut msl = String::new();
+        emit_values(&ir, &mut text, &mut msl);
+        assert_eq!(msl.matches("do {").count(), 2, "{msl}");
+        assert_eq!(msl.matches("while (false)").count(), 2, "{msl}");
     }
 
     #[test]

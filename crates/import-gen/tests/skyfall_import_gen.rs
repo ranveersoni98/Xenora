@@ -161,8 +161,8 @@ fn check_mode_detects_stale_outputs_without_writing() {
     let out_str = out.to_str().unwrap();
     assert_eq!(
         check(&csv, out_str).unwrap().len(),
-        4,
-        "missing outputs are stale"
+        5,
+        "missing outputs are stale (four generated sources plus the manifest CSV)"
     );
     run(&csv, out_str).unwrap();
     assert!(check(&csv, out_str).unwrap().is_empty());
@@ -173,5 +173,9 @@ fn check_mode_detects_stale_outputs_without_writing() {
         "// tampered\n",
         "check mode must not overwrite user files"
     );
+    // IRONHEART V1: a stale manifest CSV alone must also fail check mode.
+    run(&csv, out_str).unwrap();
+    std::fs::write(out.join("generated_manifest.csv"), "stale\n").unwrap();
+    assert_eq!(check(&csv, out_str).unwrap(), ["generated_manifest.csv"]);
     std::fs::remove_dir_all(dir).unwrap();
 }

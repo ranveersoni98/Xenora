@@ -14,7 +14,16 @@ are actively used by Phoenix V72.5.
 
 `xenora doctor` reports the effective audio selection and validates it;
 an invalid `XENORA_AUDIO_OUTPUT` is a FAIL check there and an
-invalid-argument error at runtime.
+invalid-argument error at runtime. Since IRONHEART V1, Doctor also
+reports the effective `XENORA_AUDIO_INTERPOLATION` selection (invalid is
+likewise a FAIL) and whether `XENORA_SAVE_ROOT`/`XENORA_PROFILE_ROOT`
+overrides are present — presence only, never the values, so reports stay
+safe to share. Doctor 3.0 host facts additionally include the macOS build
+identifier, swap in use, and the raw memory-pressure level (all
+informational), plus detected Metal device capabilities (unified memory,
+low-power class, raytracing support, argument-buffer tier) queried only
+when the device answers the public selector; detection is never reported
+as shader execution.
 
 ## Audio (stable, user-facing)
 
@@ -29,6 +38,13 @@ invalid-argument error at runtime.
 | --- | --- |
 | `XENORA_SAVE_ROOT`, `XENORA_PROFILE_ROOT` | Host roots for offline save/profile namespaces used by CLI session commands. |
 | `xenora doctor --save-dir/--content/--pe` | One-shot read-only preflight checks (never written to reports). |
+
+## Import generation (stable)
+
+| Setting | Purpose |
+| --- | --- |
+| `xenora imports generate --csv <missing_imports.csv> [--out <dir>]` | Regenerate import bindings from a CSV import list. |
+| `xenora imports generate --csv <missing_imports.csv> [--out <dir>] --check` | Check-only mode (IRONHEART V1): regenerates in memory, exits non-zero when any of the five generated outputs (four sources plus `generated_manifest.csv`) is missing or stale, and writes nothing. `--pe` inputs are rejected in check mode because they have no committed CSV baseline. |
 
 ## Diagnostics (opt-in traces)
 

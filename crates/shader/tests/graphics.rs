@@ -480,6 +480,27 @@ fn compiles_cndmask_select_on_vector_compare() {
 }
 
 #[test]
+fn compiles_scc_cselect_b64_exec_mask() {
+    // V77-D: guest uniform-branch pattern s_cmp_eq_u32 -> s_cselect_b64
+    // s[0:1], exec, 0 -> s_cbranch_scc1 in captured pixel shaders.
+    // Encodings verified against LLVM assembler output for gfx1030.
+    let words: [u32; 8] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xbe800380, // s_mov_b32 s0, 0
+        0xbf068000, // s_cmp_eq_u32 s0, 0 (SCC = true)
+        0x8580807e, // s_cselect_b64 s[0:1], exec, 0
+        0xf800180f, // exp mrt0, v2, v2, v2, v2 done vm (word 0)
+        0x02020202, // exp sources
+        0xbf810000,
+    ];
+    let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
+        .expect("scc + cselect_b64 mask compiles");
+    assert!(compiled.ir.contains("select"), "{}", compiled.ir);
+}
+
+#[test]
 fn compiles_image_load_texel_read() {
     // PHOENIX_V70_IMAGE_LOAD: authored fixture encoding
     // (fixtures/rdna2/image-load.bin): image_load v[5:8], v[2:3], s[8:15]

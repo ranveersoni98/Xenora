@@ -63,6 +63,12 @@ pub struct CompiledShader {
     pub msl: String,
     /// Compute output memory contract. Graphics pipelines have no compute output.
     pub compute_output: Option<ComputeOutputMemory>,
+    /// Fragment sampler slots actually consumed by sampled operations,
+    /// sorted and deduplicated. Empty for compute shaders and for pixel
+    /// stages that only load texels. Metal reflection drops unused
+    /// sampler arguments, so backend checks must compare against this
+    /// used set rather than every declared binding.
+    pub used_sampler_slots: Vec<u8>,
 }
 
 /// Optional translation passes applied after verification.
@@ -3273,6 +3279,7 @@ pub fn compile_with(
         ir,
         msl,
         compute_output: Some(output_memory),
+        used_sampler_slots: Vec::new(),
     })
 }
 

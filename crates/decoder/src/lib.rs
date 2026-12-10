@@ -293,7 +293,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     // the accumulator form). Bounded: modifier bits in dword0 [15:8]
     // clear, SRC0 scalar/VGPR/fp32-inline, SRC1 a VGPR, SRC2 field zero.
     if first&0xffff_0000==0xd52b_0000 {
-        if (first>>8)&0xff!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifiers are outside the bounded contract"));}
+        // OP_SEL lives in dword0 bits 11-14 and is not modeled; ABS
+        // (bits 8-10), CLAMP (bit 15) ride along and are extracted below.
+        if (first>>8)&0x78!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifiers are outside the bounded contract"));}
         let second=word(bytes,8)?;
         fn fmac_src(sel:u32)->Result<VectorSource,DecodeErrorKind>{
             if let Some(bits)=phoenix_v13_fp32_inline(sel){
@@ -308,7 +310,8 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         }
         let src0=fmac_src(second&0x1ff)?;
         let src1=fmac_src((second>>9)&0x1ff)?;
-        if (second>>18)&0x1ff!=0 {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
+        if !matches!((second>>18)&0x1ff,0|128) {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
+
         // PHOENIX_V71_OMOD: OMOD is dword1 bits 27-28 (0 none, 1 mul:2,
         // 2 mul:4, 3 div:2; LLVM SIOutMods), CLAMP is dword0 bit 15,
         // applied after OMOD. ABS/NEG source modifiers ride along.

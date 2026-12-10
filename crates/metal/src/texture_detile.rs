@@ -43,6 +43,8 @@ struct DetileParams {
     uint tile_bytes;
     uint input_base;
     uint output_base;
+    uint x_masks[8];
+    uint y_masks[8];
 };
 
 kernel void detile_bc(device const uchar *tiled [[buffer(0)]],
@@ -64,12 +66,10 @@ kernel void detile_bc(device const uchar *tiled [[buffer(0)]],
         for (uint bit = 0u; bit < max_bits; ++bit) {
             if (params.mode == 1u) {
                 if (bit < params.x_bits) {
-                    in_tile |= ((local_x >> bit) & 1u) << out_bit;
-                    ++out_bit;
+                    if (((local_x >> bit) & 1u) != 0u) in_tile |= params.x_masks[bit];
                 }
                 if (bit < params.y_bits) {
-                    in_tile |= ((local_y >> bit) & 1u) << out_bit;
-                    ++out_bit;
+                    if (((local_y >> bit) & 1u) != 0u) in_tile |= params.y_masks[bit];
                 }
             } else {
                 if (bit < params.y_bits) {
@@ -112,6 +112,34 @@ struct DetileParams {
     tile_bytes: u32,
     input_base: u32,
     output_base: u32,
+    x_masks: [u32; 8],
+    y_masks: [u32; 8],
+}
+
+// Public AddrLib GFX10 standard-tile element-bit positions for BC block sizes.
+// These are element indexes, so the byte shift is applied after permutation.
+fn standard_bc_masks(
+    swizzle: xenora_texture::SwizzleMode,
+    block_bytes: usize,
+) -> ([u32; 8], [u32; 8]) {
+    use xenora_texture::SwizzleMode;
+    let (x, y): (&[u32], &[u32]) = match (swizzle, block_bytes) {
+        (SwizzleMode::Micro256BS, 8) => (&[1, 8, 16], &[2, 4]),
+        (SwizzleMode::Micro256BS, 16) => (&[4, 8], &[1, 2]),
+        (SwizzleMode::Block4KBS, 8) => (&[1, 8, 16, 64, 256], &[2, 4, 32, 128]),
+        (SwizzleMode::Block4KBS, 16) => (&[4, 8, 32, 128], &[1, 2, 16, 64]),
+        (SwizzleMode::Block64KBS, 8) => (
+            &[1, 8, 16, 64, 256, 1024, 4096],
+            &[2, 4, 32, 128, 512, 2048],
+        ),
+        (SwizzleMode::Block64KBS, 16) => (&[4, 8, 32, 128, 512, 2048], &[1, 2, 16, 64, 256, 1024]),
+        _ => (&[], &[]),
+    };
+    let mut x_masks = [0; 8];
+    let mut y_masks = [0; 8];
+    x_masks[..x.len()].copy_from_slice(x);
+    y_masks[..y.len()].copy_from_slice(y);
+    (x_masks, y_masks)
 }
 
 /// Accounting for one completed GPU detile command buffer.
@@ -338,6 +366,8 @@ impl NativeCompute {
                         xenora_texture::SwizzleMode::Block64KBZ => 2,
                         _ => 1,
                     };
+                    let (x_masks, y_masks) =
+                        standard_bc_masks(desc.swizzle, desc.format.block_bytes());
                     let params = DetileParams {
                         width: tiled_fp.blocks_x as u32,
                         height: tiled_fp.block_rows as u32,
@@ -353,6 +383,8 @@ impl NativeCompute {
                             as u32,
                         input_base: tiled_fp.offset as u32,
                         output_base: linear_fp.offset as u32,
+                        x_masks,
+                        y_masks,
                     };
                     let blocks = tiled_fp.blocks_x * tiled_fp.block_rows;
                     total_blocks += blocks;

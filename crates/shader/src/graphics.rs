@@ -1408,12 +1408,15 @@ fn lift(
             // interpolation and ignores the source register, so a prior
             // write must not make such a read invisible here.
             let hardware_read = matches!(node.instruction, Instruction::Interpolate { .. });
+            // V77-D: interpolation coordinate sources do not consume the
+            // VGPR value (the rasterizer supplies I/J directly), so they
+            // neither seed nor reserve the register. Only genuine data
+            // reads before the first write count. This admits guest code
+            // that writes v0/v1 between interpolation phases.
             for &r in &reads {
-                if r < 4 && (hardware_read || !written[usize::from(r)]) {
+                if r < 4 && !hardware_read && !written[usize::from(r)] {
                     pixel_last_read[usize::from(r)] = pixel_last_read[usize::from(r)].max(node.offset);
-                    if !hardware_read {
-                        bary_read[usize::from(r)] = true;
-                    }
+                    bary_read[usize::from(r)] = true;
                 }
             }
             if let Some((dst, span)) = phoenix_v70_vgpr_write_span(node.instruction) {
@@ -1465,7 +1468,6 @@ fn lift(
     let mut exec_frames: Vec<ExecFrame> = Vec::new();
     let mut instructions = decoded.iter();
     let mut exporting = false;
-    let mut phoenix_v63_m0=false;
     let mut lane_vcc:Option<Value>=None;
     // V77-D diagnostic ring: the last 16 decoded instructions, dumped when
     // XENORA_DIAG_UNINITIALIZED_VGPR is set and a read hits a register with
@@ -2006,7 +2008,14 @@ fn lift(
             // storage. This opt-in maps only the observed implicit system SGPR
             // setup to the existing paired-varying path, not arbitrary M0 uses.
             Instruction::ScalarUnary{op:xenora_decoder::ScalarUnaryOp::MovB32,dst:124,src:xenora_decoder::ScalarSource::Register(12)} =>{
-                if synthetic||stage!=Stage::Pixel||phoenix_v63_m0||!std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v|v=="1"){
+                // V77-D: guest programs re-issue this M0 setup after EXEC
+                // regions for later interpolation batches (maintainer PE
+                // log: second move at 0xd4 after the merge at 0xd0). The
+                // move itself produces no IR (Metal owns rasterizer
+                // parameter storage), so repeats under the same source and
+                // consumer checks are accepted; the once-only guard was
+                // removed.
+                if synthetic||stage!=Stage::Pixel||!std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v|v=="1"){
                     return Err(error("V63 M0 requires explicit pixel interpolation ABI"));
                 }
                 // Temporal overlap only: descriptor quads that merely share
@@ -2019,7 +2028,6 @@ fn lift(
                 if !instructions.clone().any(|n|matches!(n.instruction,Instruction::Interpolate{phase:InterpolationPhase::First,coordinate:0,..})){
                     return Err(error("V63 M0 has no supported interpolation consumer"));
                 }
-                phoenix_v63_m0=true;
             }
             Instruction::ScalarUnary {op:xenora_decoder::ScalarUnaryOp::MovB32,dst,src} => {
                 let d=usize::from(dst);
@@ -4201,10 +4209,6 @@ fn phoenix_v28_scalar_descriptor_overlap(){
 // PHOENIX_V37_4_NATIVE_BINDINGS
 // Textures and samplers occupy independent binding namespaces. A shader
 // may sample two textures with one sampler, or one texture with two samplers.
-fn phoenix_v374_sample_parameters(bindings:&[TextureBinding])->Vec<String>{
-    phoenix_v374_sample_parameters_with_array(bindings, &std::collections::BTreeSet::new())
-}
-
 // Textures loaded through the DIM5 array form (TexelLoad with a slice, or
 // its TFE fail-flag companion) are declared texture2d_array so the
 // emitted read(coord, slice) and get_array_size() bounds check are valid
@@ -4228,7 +4232,7 @@ fn phoenix_v374_sample_parameters_with_array(bindings:&[TextureBinding], array_t
 #[test]
 fn phoenix_v37_4_shared_sampler_and_texture_declarations(){
     let bindings=[TextureBinding{resource:0,sampler:16,texture:1,sampler_index:2},TextureBinding{resource:8,sampler:16,texture:6,sampler_index:2},TextureBinding{resource:0,sampler:20,texture:1,sampler_index:3}];
-    let p=phoenix_v374_sample_parameters(&bindings);
+    let p=phoenix_v374_sample_parameters_with_array(&bindings,&std::collections::BTreeSet::new());
     assert_eq!(p.len(),4);
     for tag in ["[[texture(1)]]","[[texture(6)]]","[[sampler(2)]]","[[sampler(3)]]"] {assert_eq!(p.iter().filter(|s|s.contains(tag)).count(),1);}
 }

@@ -1156,10 +1156,11 @@ fn emit_instruction(
             out.push_str("if(active && (!svalid[106]||!svalid[107])) fault=true;\n");
             emit_vwrite(out, dst, &value);
         }
-        // PHOENIX_V70_READFIRSTLANE: true lane-0 read. Register sources go
-        // through the lane scratch exchange (lane 0 of the full 64-lane
-        // wave, not a half-wave); scalar/immediate sources are uniform by
-        // construction and are written directly.
+        // PHOENIX_V70_READFIRSTLANE: true lane-0 read into an SGPR (like
+        // NativeReadLane below). Register sources go through the lane
+        // scratch exchange (lane 0 of the full 64-lane wave, not a
+        // half-wave); scalar/immediate sources are uniform by construction
+        // and are written directly.
         NativeReadFirstLane { dst, src } => match src {
             VectorSource::Register(r) => {
                 writeln!(
@@ -1167,11 +1168,11 @@ fn emit_instruction(
                     "scratch[lane]=v[{r}]; scratch_valid[lane]=vvalid[{r}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); if(scratch_valid[0u]==0u) fault=true; uint value=scratch[0u]; threadgroup_barrier(mem_flags::mem_threadgroup);"
                 )
                 .unwrap();
-                emit_vwrite(out, dst, "value");
+                emit_swrite(out, dst, "value")?;
             }
             _ => {
                 let value = read_source(src)?;
-                emit_vwrite(out, dst, &value);
+                emit_swrite(out, dst, &value)?;
             }
         },
         NativeReadLane { dst, src, lane: from } => {

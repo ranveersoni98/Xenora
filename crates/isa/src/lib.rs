@@ -628,7 +628,7 @@ pub enum Instruction {
     NativeCosF32 { dst: u8, src: VectorSource },
     NativeSinF32 { dst: u8, src: VectorSource },
     // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2, v_readfirstlane_b32.
-    // Destination VGPR receives the source value of lane 0 of the wave.
+    // Destination SGPR receives the source value of lane 0 of the wave.
     NativeReadFirstLane { dst: u8, src: VectorSource },
     // PHOENIX_V70_CMP_MIXED: VOP3A compare with scalar/vector mixed sources
     // writing a mask pair to sdst (the guest cmp_e64 form the VGPR-only
@@ -2045,7 +2045,8 @@ impl fmt::Display for Instruction {
             Self::NativeSampleArrayL { dst,coord,resource,sampler,dmask } | Self::NativeGather4Lz { dst,coord,resource,sampler,dmask } => write!(formatter," v{dst}, v{coord}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeBufferLoad3 { dst,address,resource } => write!(formatter," v{dst}, v{address}, s{resource} offen"),
             Self::NativeCompressedExport { target,sources,done,valid_mask } => write!(formatter," mrt{target}, v{}, v{} compr done:{done} vm:{valid_mask}",sources[0],sources[1]),
-            Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } | Self::NativeSqrtF32 { dst,src } | Self::NativeCosF32 { dst,src } | Self::NativeSinF32 { dst,src } | Self::NativeReadFirstLane { dst,src } => write!(formatter," v{dst}, {src}"),
+            Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } | Self::NativeSqrtF32 { dst,src } | Self::NativeCosF32 { dst,src } | Self::NativeSinF32 { dst,src } => write!(formatter," v{dst}, {src}"),
+            Self::NativeReadFirstLane { dst,src } => write!(formatter," s{dst}, {src}"),
             Self::NativeCmpVop3Mixed { sdst,src0,src1,.. } => write!(formatter," s{sdst}, {src0}, {src1}"),
             Self::ScalarPointerLoad { dst,base,offset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], {offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::VectorBinaryMixedVop3 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),

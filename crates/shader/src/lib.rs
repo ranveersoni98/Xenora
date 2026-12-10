@@ -10382,7 +10382,7 @@ fn phoenix_v56_sgpr_effect(ins:Instruction)->Option<Option<(u8,u8)>> {
         Instruction::NativeScalarPointerLoadReg{dst,dwords,..}|
         Instruction::ScalarBufferLoad{dst,dwords,..}=>Some(Some((dst,dwords))),
         Instruction::NativeMaskPair{dst,..}|Instruction::NativeMaskLogic{dst,..}=>Some(Some((dst,2))),
-        Instruction::NativeReadLane{dst,..}|Instruction::ScalarUnary{dst,..}|
+        Instruction::NativeReadLane{dst,..}|Instruction::NativeReadFirstLane{dst,..}|Instruction::ScalarUnary{dst,..}|
         Instruction::ScalarAlu{dst,..}|Instruction::ScalarImmediate{dst,..}=>Some(Some((dst,1))),
         Instruction::VectorCarryVop3{sdst,..}|Instruction::VectorCompareVop3{sdst,..}|
         Instruction::VectorCompareVop3Pair{sdst,..}=>Some(Some((sdst,2))),
@@ -10511,7 +10511,7 @@ fn phoenix_v56_sgpr_effect(ins:Instruction)->Option<Option<(u8,u8)>> {
         Instruction::DataShareAtomicArithmetic{..}|
         Instruction::DataShareAtomicExchange{..}|
         Instruction::DataShareAtomicExchange2{..}|
-        Instruction::Barrier|Instruction::NativeRcpF32{..}|Instruction::NativeSqrtF32{..}|Instruction::NativeCosF32{..}|Instruction::NativeSinF32{..}|Instruction::NativeReadFirstLane{..}=>Some(None),
+        Instruction::Barrier|Instruction::NativeRcpF32{..}|Instruction::NativeSqrtF32{..}|Instruction::NativeCosF32{..}|Instruction::NativeSinF32{..}=>Some(None),
         _=>None,
     }
 }
@@ -10527,6 +10527,18 @@ fn phoenix_v56_pointer_trace(nodes:&[xenora_decoder::DecodedInstruction],at:usiz
     for n in nodes.iter().filter(|n|n.offset<at).rev().take(32).collect::<Vec<_>>().into_iter().rev(){
         eprintln!("[PHOENIX-V56-PREFIX] at={:#x} {:?}",n.offset,n.instruction);
     }
+}
+
+// PHOENIX_V70_READFIRSTLANE: the destination is an SGPR (like
+// NativeReadLane), so overwriting it invalidates any descriptor identity
+// tracked for that SGPR rather than for a VGPR of the same number.
+#[cfg(test)]
+#[test]
+fn phoenix_v56_readfirstlane_is_sgpr_write(){
+    assert_eq!(
+        phoenix_v56_sgpr_effect(Instruction::NativeReadFirstLane{dst:1,src:VectorSource::Register(6)}),
+        Some(Some((1,1)))
+    );
 }
 
 #[cfg(test)]

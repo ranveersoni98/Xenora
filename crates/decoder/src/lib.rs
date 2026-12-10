@@ -367,6 +367,27 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return Ok((Instruction::NativeReadFirstLane{dst:((first>>17)&255)as u8,src},len));
     }
 
+    // V77-D: GFX10 VOP1 v_cmpx_*_f32 (opcodes 16-30 in bits 25-17, the
+    // VOPC relation order offset by 16; LLVM encodings cross-checked):
+    // EXEC = compare(src0, vsrc1), src1 a raw VGPR number in bits 16-9.
+    // The true-always form (31) has no VectorCompareOp variant and stays
+    // rejected. Sources use vector_src0 policy (incl. literal extent).
+    if (first>>26)==0x1f {
+        use xenora_isa::VectorCompareOp::*;
+        let rel = match (first>>17)&0x1ff {
+            16=>Some(CmpFF32), 17=>Some(CmpLtF32), 18=>Some(CmpEqF32), 19=>Some(CmpLeF32),
+            20=>Some(CmpGtF32), 21=>Some(CmpLgF32), 22=>Some(CmpGeF32), 23=>Some(CmpOF32),
+            24=>Some(CmpUF32), 25=>Some(CmpNgeF32), 26=>Some(CmpNlgF32), 27=>Some(CmpNgtF32),
+            28=>Some(CmpNleF32), 29=>Some(CmpNeqF32), 30=>Some(CmpNltF32),
+            _=>None,
+        };
+        if let Some(op)=rel {
+            let (src0,len)=vector_src0(first,bytes,"v_cmpx_f32")?;
+            if matches!(src0,VectorSource::Dpp(_)){return Err(unsupported("v_cmpx_f32","DPP requires wave lowering"));}
+            return Ok((Instruction::NativeCmpxF32{op,src0,src1:((first>>9)&255)as u8},len));
+        }
+    }
+
     // V77-D: NSA2 2D-array implicit-LOD sample (guest LLPC encoding:
     // word0 low byte 0x2a = DIM_2D_ARRAY with NSA addressing; bits
     // 19-12 differ between LLPC (0) and LLVM (0xC0) encodings and are

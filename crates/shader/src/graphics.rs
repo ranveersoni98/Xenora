@@ -1165,6 +1165,9 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         Instruction::NativeCmpxEqU32Mixed { src0, src1, .. } => {
             phoenix_v70_source_reads(src0, &mut out); out.push(src1);
         }
+        Instruction::NativeCmpxF32 { src0, src1, .. } => {
+            phoenix_v70_source_reads(src0, &mut out); out.push(src1);
+        }
         Instruction::NativeExpF32 { src, .. } | Instruction::NativeLogF32 { src, .. } => phoenix_v70_source_reads(src, &mut out),
         Instruction::VectorBinaryVop3 { src0, src1, .. }
         | Instruction::VectorCarryVop3 { src0, src1, .. } => out.extend([src0, src1]),
@@ -1638,6 +1641,30 @@ fn lift(
                 let a = read(src)?;
                 let zero = ir.push(Some(offset), Op::Constant(0));
                 exec_predicate = Some(ir.push(Some(offset), Op::IntEquality(a, zero)));
+            }
+            Instruction::NativeCmpxF32 { op, src0, src1 } => {
+                let a = match src0 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] { return Err(error("V70 EXEC compare reads pending scalar")); }
+                        if let Some(value) = scalar_computed[r] { value }
+                        else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
+                        else {
+                            let Some((slot, word)) = scalar_values[r] else { return Err(error("V70 EXEC compare reads unbound scalar")); };
+                            if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
+                            else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                        }
+                    }
+                    _ => return Err(error("V70 EXEC compare unsupported source")),
+                };
+                let b = read(src1)?;
+                exec_predicate = Some(if op == xenora_decoder::VectorCompareOp::CmpFF32 {
+                    ir.push(Some(offset), Op::Constant(0))
+                } else {
+                    ir.push(Some(offset), Op::F32Predicate(op, a, b))
+                });
             }
             Instruction::BranchExecZero { target } => {
                 let predicate = exec_predicate.take()
@@ -3489,10 +3516,22 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             Op::F32Sin(a)=>(format!("sin.f32 {a}"),format!("sin({a})")),
             Op::F32ClampUnit(a)=>(format!("clamp.unit.f32 {a}"),format!("(isnan({a}) ? 0.0f : clamp({a}, 0.0f, 1.0f))")),
             Op::F32Predicate(op,a,b)=>{
+                use xenora_decoder::VectorCompareOp::*;
                 let test=match op{
-                    xenora_decoder::VectorCompareOp::CmpLtF32=>format!("({a} < {b})"),
-                    xenora_decoder::VectorCompareOp::CmpGtF32=>format!("({a} > {b})"),
-                    xenora_decoder::VectorCompareOp::CmpLgF32=>format!("(({a} < {b}) || ({a} > {b}))"),
+                    CmpLtF32=>format!("({a} < {b})"),
+                    CmpGtF32=>format!("({a} > {b})"),
+                    CmpLgF32|CmpNeqF32=>format!("(({a} < {b}) || ({a} > {b}))"),
+                    CmpEqF32=>format!("({a} == {b})"),
+                    CmpLeF32=>format!("({a} <= {b})"),
+                    CmpGeF32=>format!("({a} >= {b})"),
+                    CmpNgeF32=>format!("!({a} >= {b})"),
+                    CmpNleF32=>format!("!({a} <= {b})"),
+                    CmpNltF32=>format!("!({a} < {b})"),
+                    CmpNgtF32=>format!("!({a} > {b})"),
+                    CmpNlgF32=>format!("!(({a} < {b}) || ({a} > {b}))"),
+                    CmpOF32=>format!("({a} == {a} && {b} == {b})"),
+                    CmpUF32=>format!("!({a} == {a} && {b} == {b})"),
+                    CmpFF32=>format!("false"),
                     _=>unreachable!("unsupported lane predicate"),
                 };
                 (format!("compare.{op:?} {a}, {b}"),format!("({test} ? 1.0f : 0.0f)"))

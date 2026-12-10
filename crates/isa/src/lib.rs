@@ -590,6 +590,9 @@ pub enum Instruction {
     NativeCmpxEqU32 { src: u8 },
     // PHOENIX_V55_OPERANDS: preserve the second operand, NSA coordinates and scalar offset.
     NativeCmpxEqU32Mixed { src0: VectorSource, src1: u8 },
+    // V77-D: VOP1 v_cmpx_*_f32 (opcodes 16-30 in bits 25-17): float
+    // compare writing EXEC, src1 a raw VGPR number.
+    NativeCmpxF32 { op: VectorCompareOp, src0: VectorSource, src1: u8 },
     NativeImageSample2d { dst: u8, coords: [u8;2], resource: u8, sampler: u8, dmask: u8 },
     /// MIMG implicit-LOD sample, DIM_2D_ARRAY with NSA2 addressing:
     /// three VGPR coordinates (u, v, array slice).
@@ -1308,6 +1311,7 @@ impl Instruction {
             Self::NativeReadLane { .. } => "v_readlane_b32",
             Self::NativeCmpxEqU32 { .. } => "v_cmpx_eq_u32_e32",
             Self::NativeCmpxEqU32Mixed { .. } => "v_cmpx_eq_u32_e32",
+            Self::NativeCmpxF32 { .. } => "v_cmpx_f32_e32",
             Self::NativeImageSample2d { .. } => "image_sample",
             Self::NativeImageSample2dArray { .. } => "image_sample_2darray",
             Self::NativeScalarPointerLoadReg { dwords: 1, .. } => "s_load_dword",
@@ -2022,6 +2026,7 @@ impl fmt::Display for Instruction {
             Self::NativeReadLane { dst,src,lane } => write!(formatter," s{dst}, v{src}, {lane}"),
             Self::NativeCmpxEqU32 { src } => write!(formatter," 0, v{src}"),
             Self::NativeCmpxEqU32Mixed { src0,src1 } => write!(formatter," {src0}, v{src1}"),
+            Self::NativeCmpxF32 { src0,src1,.. } => write!(formatter," {src0}, v{src1}"),
             Self::NativeImageSample2d { dst,coords,resource,sampler,dmask } => write!(formatter," v{dst}, {coords:?}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeImageSample2dArray { dst,coords,resource,sampler,dmask } => write!(formatter," v{dst}, {coords:?}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeScalarPointerLoadReg { dst,base,offset,soffset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], s{soffset} offset:{offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),

@@ -11288,8 +11288,9 @@ fn clxxxiii_sampler_word_admitted(index: usize, word: u32) -> bool {
         // Words observed as one.
         6..=8 | 13 | 16 => word == 1,
         10 => word == 0x4140_0000,
-        // Word 20 is an LOD float observed as 0.0 and 1.0 (run 56 witness).
-        20 => word == 0 || word == 0x3f80_0000,
+        // Words 17..=20 are an LOD/border float group observed as 0.0 and
+        // 1.0 (runs 56-57 witnesses).
+        17..=20 => word == 0 || word == 0x3f80_0000,
         // Every other observed word is zero.
         _ => word == 0,
     }
@@ -11350,7 +11351,10 @@ fn phoenix_v36_6_sampler_address_modes(){
 fn phoenix_v368_sampler(words:&[u32;21])->Result<SamplerDesc,GraphicsError>{
     if words[0]!=0||words[1]>1||words[2]>1||words[3]>2||words[5]!=0||words[13]!=1||!matches!(words[16],0|1|8)||!words[6..9].iter().all(|x|(1..=5).contains(x))||words[11]!=0||words[12]!=0||words[9]!=0{return Err(GraphicsError::Unsupported("V36.8 console sampler mode"));}
     let max=f32::from_bits(words[10]);if !max.is_finite()||max<0.0{return Err(GraphicsError::InvalidDescriptor);}
-    Ok(SamplerDesc{filter:(words[2]<<4)|(words[1]<<2)|u32::from(words[3]==2),address_u:words[6],address_v:words[7],address_w:words[8],mip_lod_bias:0.0,min_lod:0.0,max_lod:if words[3]==0{0.0}else{max},border_color:[0.;4]})
+    // PHOENIX_V77_SAMPLER_BORDER_COLOR: words 17..=20 carry the border
+    // color floats (observed 0.0 and 1.0, run 57 witness).
+    let mut border_color=[0f32;4];for i in 0..4{border_color[i]=f32::from_bits(words[17+i]);if !border_color[i].is_finite(){return Err(GraphicsError::InvalidDescriptor);}}
+    Ok(SamplerDesc{filter:(words[2]<<4)|(words[1]<<2)|u32::from(words[3]==2),address_u:words[6],address_v:words[7],address_w:words[8],mip_lod_bias:0.0,min_lod:0.0,max_lod:if words[3]==0{0.0}else{max},border_color})
 }
 #[cfg(test)]
 #[test]

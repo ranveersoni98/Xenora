@@ -1280,14 +1280,14 @@ fn phoenix_v70_vgpr_write_span(instruction: Instruction) -> Option<(u8, u16)> {
         | VectorFloatAluVop3 { dst, .. } | NativeBinaryF32Vop3 { dst, .. }
         | NativeFmaF32 { dst, .. } | NativeFmacF32 { dst, .. }
         | NativeFloatTriple { dst, .. } | NativeFloatTripleMixed { dst, .. }
-        | NativeRcpF32 { dst, .. } | NativeSqrtF32 { dst, .. } | NativeCosF32 { dst, .. } | NativeSinF32 { dst, .. } | NativeReadFirstLane { dst, .. } | NativeCndmaskImmediate { dst, .. }
+        | NativeRcpF32 { dst, .. } | NativeSqrtF32 { dst, .. } | NativeCosF32 { dst, .. } | NativeSinF32 { dst, .. } | NativeCndmaskImmediate { dst, .. }
         | Interpolate { dst, .. } | InterpolateMove { dst, .. } => (dst, 1),
         BufferLoad { data, .. } => (data, 4),
         ImageSampleLz { dst, dmask, .. } | ImageSampleL { dst, dmask, .. }
         | NativeImageSample2d { dst, dmask, .. } | NativeImageSample2dArray { dst, dmask, .. } => (dst, dmask.count_ones() as u16),
         ImageLoad { dst, dmask, tfe, .. } => (dst, dmask.count_ones() as u16 + u16::from(tfe)),
         Export { .. } | NativeCompressedExport { .. } | VectorCompare { .. } | NativeCmpVop3Mixed { .. }
-        | NativeNullMove | ScalarUnary { .. } | ScalarAlu { .. }
+        | NativeNullMove | NativeReadFirstLane { .. } | ScalarUnary { .. } | ScalarAlu { .. }
         | ScalarPointerLoad { .. } | ScalarBufferLoad { .. }
         | NativeScalarPointerLoadReg { .. }
         | NativeMaskLogic { .. } | NativeMaskPair { .. }
@@ -1814,7 +1814,7 @@ fn lift(
         }
         // Invalidate saved mask provenance on ordinary scalar writes.
         let write=match instruction {
-            Instruction::ScalarUnary{dst,..}|Instruction::ScalarAlu{dst,..}=>Some((dst,1)),
+            Instruction::ScalarUnary{dst,..}|Instruction::ScalarAlu{dst,..}|Instruction::NativeReadFirstLane{dst,..}=>Some((dst,1)),
             Instruction::NativeMaskLogic{dst,..}=>Some((dst,2)),
             Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..}|Instruction::NativeScalarPointerLoadReg{dst,dwords,..}=>Some((dst,dwords)),
             _=>None,
@@ -3128,14 +3128,16 @@ fn lift(
                 let value=if matches!(instruction,Instruction::NativeCosF32{..}){ir.push(Some(offset),Op::F32Cos(a))}else{ir.push(Some(offset),Op::F32Sin(a))};
                 registers[usize::from(dst)]=Some(value);
             }
-            // PHOENIX_V70_READFIRSTLANE: v_readfirstlane_b32 dst, src takes
-            // lane 0's source value in every lane. In this per-lane lifter
-            // that is exactly the identity copy when the source is proven
-            // lane-uniform (scalar/immediate definition, or a uniform VGPR);
-            // a varying VGPR source is rejected rather than approximated --
-            // the wave compilers execute the true cross-lane exchange.
+            // PHOENIX_V70_READFIRSTLANE: v_readfirstlane_b32 sDst, src takes
+            // lane 0's source value in every lane; the destination is an
+            // SGPR, not a VGPR. In this per-lane lifter that is exactly the
+            // identity copy when the source is proven lane-uniform
+            // (scalar/immediate definition, or a uniform VGPR); a varying
+            // VGPR source is rejected rather than approximated -- the wave
+            // compilers execute the true cross-lane exchange.
             Instruction::NativeReadFirstLane{dst,src}=>{
-                if pixel_reserved(dst){return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));}
+                let d=usize::from(dst);
+                if d>105||scalar_pending[d]{return Err(error("V70 readfirstlane invalid or pending scalar destination"));}
                 let value=match src{
                     VectorSource::Register(r)=>{
                         if !uniform_vgpr[usize::from(r)]{return Err(error("V70 readfirstlane source VGPR is not lane-uniform"));}
@@ -3152,8 +3154,8 @@ fn lift(
                     }
                     _=>return Err(error("V70 readfirstlane unsupported source")),
                 };
-                registers[usize::from(dst)]=Some(value);
-                uniform_vgpr[usize::from(dst)]=true;
+                scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;
+                scalar_computed[d]=Some(value);scalar_unknown[d]=false;
             }
             Instruction::VectorCompare{op,src0,src1} if matches!(op,xenora_decoder::VectorCompareOp::CmpFF32|xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpEqF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLeF32|xenora_decoder::VectorCompareOp::CmpGeF32|xenora_decoder::VectorCompareOp::CmpLgF32|xenora_decoder::VectorCompareOp::CmpNeqF32|xenora_decoder::VectorCompareOp::CmpNgeF32|xenora_decoder::VectorCompareOp::CmpNleF32|xenora_decoder::VectorCompareOp::CmpNltF32|xenora_decoder::VectorCompareOp::CmpNgtF32|xenora_decoder::VectorCompareOp::CmpNlgF32|xenora_decoder::VectorCompareOp::CmpOF32|xenora_decoder::VectorCompareOp::CmpUF32)=>{
                 let a=match src0{

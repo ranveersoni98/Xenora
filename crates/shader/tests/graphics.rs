@@ -362,10 +362,14 @@ fn compiles_nonadjacent_interpolation_phases_and_reused_pixel_vgpr() {
 
 #[test]
 fn compiles_readfirstlane_of_uniform_source_and_refuses_varying_source() {
-    // PHOENIX_V70_READFIRSTLANE: the guest pattern converts a uniform
-    // scalar to a VGPR (v_cvt_i32_f32 v5, s0) and then broadcasts lane 0
-    // back (v_readfirstlane_b32 v6, v5). With a proven-uniform source the
+    // PHOENIX_V70_READFIRSTLANE: the destination is an SGPR. The guest
+    // pattern converts a uniform scalar to a VGPR (v_cvt_i32_f32 v5, s0)
+    // and then broadcasts lane 0 into an SGPR (v_readfirstlane_b32 s1, v5),
+    // masks it in scalar ALU (s_and_b32 s1, s1, 31) and only then moves it
+    // back to a VGPR (v_mov_b32 v8, s1). With a proven-uniform source the
     // per-lane copy is exact; a varying source must be refused, not copied.
+    // Encoding check: 0x7e0c0505 has dst field 6 and source selector 261,
+    // i.e. s6, v5 -- not v6, v5.
     use xenora_shader::{
         ConstantBuffer, GraphicsAbi, ScalarConstant, compile_graphics_with_abi,
     };
@@ -379,25 +383,35 @@ fn compiles_readfirstlane_of_uniform_source_and_refuses_varying_source() {
         texture_bindings: Vec::new(),
         descriptor_origin_slots: Vec::new(),
     };
-    let vs = |mid: &[u32]| -> Vec<u8> {
+    let vs = |mid: &[u32], export_reg: u32| -> Vec<u8> {
         let mut words = vec![
             0x7e0a_1000u32, // v_cvt_i32_f32_e32 v5, s0
         ];
         words.extend_from_slice(mid);
         words.push(0xf800_08cf); // exp pos0 done …
-        words.push(0x0606_0606); // … sources v6,v6,v6,v6
+        words.push(export_reg * 0x0101_0101); // … sources export_reg x4
         words.push(0xbf81_0000);
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     };
-    let uniform = vs(&[0x7e0c_0505]); // v_readfirstlane_b32 v6, v5
-    let compiled = compile_graphics_with_abi(Gfx1030, &uniform, CONSTANT_PS, &abi)
+    // 0x7e0c0505 is s6, v5; the SGPR result reaches the export via v8.
+    let former = vs(&[0x7e0c_0505, 0x7e10_0206], 8); // s6, v5; v_mov_b32 v8, s6
+    let compiled = compile_graphics_with_abi(Gfx1030, &former, CONSTANT_PS, &abi)
         .expect("readfirstlane of a scalar-derived VGPR compiles");
-    assert!(compiled.disassembly.contains("v_readfirstlane_b32_e32 v6, v5"));
+    assert!(compiled.disassembly.contains("v_readfirstlane_b32_e32 s6, v5"));
+    assert!(compiled.disassembly.contains("v_mov_b32_e32 v8, s6"));
 
-    // v_readfirstlane_b32 v6, v0: v0 is a varying vertex input here (never
+    // Guest chain: uniform v5 -> s1 -> s_and s1, 31 -> v_mov v8, s1.
+    let guest = vs(&[0x7e02_0505, 0x8701_9f01, 0x7e10_0201], 8);
+    let compiled = compile_graphics_with_abi(Gfx1030, &guest, CONSTANT_PS, &abi)
+        .expect("readfirstlane -> s_and -> v_mov compiles");
+    assert!(compiled.disassembly.contains("v_readfirstlane_b32_e32 s1, v5"));
+    assert!(compiled.disassembly.contains("s_and_b32 s1, s1, 31"));
+    assert!(compiled.disassembly.contains("v_mov_b32_e32 v8, s1"));
+
+    // v_readfirstlane_b32 s6, v0: v0 is a varying vertex input here (never
     // written in this program), so the lifter must refuse it -- and reading
     // it at all is already an uninitialized-source error in this ABI.
-    let varying = vs(&[0x7e0c_0500]); // v_readfirstlane_b32 v6, v0 (selector 256)
+    let varying = vs(&[0x7e0c_0500], 6); // s6, v0 (selector 256)
     let error = compile_graphics_with_abi(Gfx1030, &varying, CONSTANT_PS, &abi).unwrap_err();
     assert!(format!("{error}").contains("not lane-uniform"), "{error}");
 }

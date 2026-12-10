@@ -353,8 +353,8 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     }
 
     // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),
-    // v_readfirstlane_b32 dst, src. Same source-selector policy as the
-    // reciprocal form above; the destination is a VGPR.
+    // v_readfirstlane_b32 sDst, src. Same source-selector policy as the
+    // reciprocal form above; the destination field is an SGPR.
     if first&0xfe01_fe00==0x7e00_0400 {
         let selector=first&511;
         let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
@@ -3889,13 +3889,13 @@ fn phoenix_v59_rcp_decode() {
 #[test]
 fn phoenix_v70_readfirstlane_decode() {
     let raw=|w:&[u32]|w.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
-    // v_readfirstlane_b32 v0, v1
+    // v_readfirstlane_b32 s1, v1
     let n=decode(Architecture::Gfx1030,&raw(&[0x7e02_0501,0xbf810000])).unwrap();
     assert_eq!(n[0].instruction,Instruction::NativeReadFirstLane{dst:1,src:VectorSource::Register(1)});
-    // guest word 0x7e000501: dst0, selector 257 -> v1
+    // guest word 0x7e000501: s0, selector 257 -> v1
     let n=decode(Architecture::Gfx1030,&raw(&[0x7e00_0501,0xbf810000])).unwrap();
     assert_eq!(n[0].instruction,Instruction::NativeReadFirstLane{dst:0,src:VectorSource::Register(1)});
-    // v_readfirstlane_b32 v1, s6 (scalar selector)
+    // v_readfirstlane_b32 s1, s6 (scalar selector)
     let n=decode(Architecture::Gfx1030,&raw(&[0x7e02_0406,0xbf810000])).unwrap();
     assert_eq!(n[0].instruction,Instruction::NativeReadFirstLane{dst:1,src:VectorSource::Scalar(6)});
     // literal selector 255 consumes a second word

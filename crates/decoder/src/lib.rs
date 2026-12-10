@@ -2795,7 +2795,17 @@ fn vop3_vgpr2_sources(
 ) -> Result<(u8, u8), DecodeErrorKind> {
     let src0 = second & 0x1ff;
     let src1 = (second >> 9) & 0x1ff;
-    if first & 0xff00 != 0 || second >> 18 != 128 || src0 < 256 || src1 < 256 {
+    // Guest LLPC output sets the CLAMP bit (15) on float VOP3 ops; clamp
+    // has no effect on floating-point results, so it is accepted and
+    // ignored for f32/f16 mnemonics. Integer ops keep the strict check
+    // (clamp saturation is not modeled).
+    let float_op = mnemonic.contains("_f32") || mnemonic.contains("_f16");
+    let modifiers_ok = if float_op {
+        first & 0x7f00 == 0
+    } else {
+        first & 0xff00 == 0
+    };
+    if !modifiers_ok || second >> 18 != 128 || src0 < 256 || src1 < 256 {
         return Err(unsupported(
             mnemonic,
             "expected two VGPR sources and no modifiers",
@@ -3432,6 +3442,14 @@ fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,De
     };
     if first&0xfe00_0000==0x5600_0000 {
         let (src0,len)=fp_src(first,"v_fmac_f32")?;
+        return Ok(Some((Instruction::NativeFmacF32{dst:((first>>17)&255)as u8,src0,src1:VectorSource::Register(((first>>9)&255)as u8),abs:0,neg:0,omod:0,clamp:false},len)));
+    }
+    // V_MAC_F32 (VOP2 opcode 31): dst = src0 * vsrc1 + dst, the
+    // non-flushing sibling of the legacy mac form. Same accumulate
+    // contract as NativeFmacF32 above (no denormal flush is modeled
+    // there either). Guest LLPC output uses this form extensively.
+    if first&0xfe00_0000==0x3e00_0000 {
+        let (src0,len)=fp_src(first,"v_mac_f32")?;
         return Ok(Some((Instruction::NativeFmacF32{dst:((first>>17)&255)as u8,src0,src1:VectorSource::Register(((first>>9)&255)as u8),abs:0,neg:0,omod:0,clamp:false},len)));
     }
     let mode=match first&0xffff_ff00 {0xd5510000=>Some(0),0xd5540000=>Some(1),0xd5570000=>Some(2),_=>None};

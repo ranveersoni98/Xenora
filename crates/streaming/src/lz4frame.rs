@@ -375,19 +375,19 @@ pub fn decode_lz4_frame(input: &[u8]) -> Result<Vec<u8>, Lz4FrameError> {
         }
 
         let capacity = block_maximum.min(remaining);
-        let mut decoded = Vec::new();
-        reserve_bytes(&mut decoded, capacity)?;
-        decoded.resize(capacity, 0);
         let prefix_len = if block_independent {
             0
         } else {
             output.len().min(65_535)
         };
-        let prefix = &output[output.len() - prefix_len..];
+        let old_len = output.len();
+        reserve_bytes(&mut output, capacity)?;
+        output.resize(old_len + capacity, 0);
+        let (history, destination) = output.split_at_mut(old_len);
+        let prefix = &history[old_len - prefix_len..];
         let decoded_len =
-            lz4_block_bounded(encoded, &mut decoded, prefix).ok_or(Lz4FrameError::InvalidBlock)?;
-        reserve_bytes(&mut output, decoded_len)?;
-        output.extend_from_slice(&decoded[..decoded_len]);
+            lz4_block_bounded(encoded, destination, prefix).ok_or(Lz4FrameError::InvalidBlock)?;
+        output.truncate(old_len + decoded_len);
     }
 
     if content_checksum {

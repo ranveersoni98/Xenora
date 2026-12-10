@@ -1279,8 +1279,8 @@ fn unsupported_packed_f16_encodings_are_refused() {
             );
         }
     }
-    // Two-source forms require the unused SRC2 field at inline integer zero.
-    for src2 in [0u32, 1, 106, 129, 255, 256] {
+    // Two-source forms require the unused SRC2 field at inline integer zero or the zero selector.
+    for src2 in [1u32, 106, 129, 255, 256] {
         reject(
             format!("two-source SRC2 selector {src2}"),
             [base[0], (base[1] & !(0x1ff << 18)) | src2 << 18],
@@ -1315,7 +1315,7 @@ fn unsupported_packed_f16_encodings_are_refused() {
             [base[0] & !(0x7f << 16) | opcode << 16, base[1]],
         );
     }
-    assert_eq!(count, 14 + 6 + 4 + 2 + 4);
+    assert_eq!(count, 14 + 5 + 4 + 2 + 4);
     eprintln!("vop3p_f16: {count} controlled rejections");
 }
 

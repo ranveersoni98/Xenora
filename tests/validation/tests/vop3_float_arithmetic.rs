@@ -345,12 +345,12 @@ fn vop3_float_arithmetic_rejects_excluded_operands_and_modifiers() {
             check(&[head, (tail & !(511 << 9)) | selector << 9]);
         }
         // SRC2 is unused and must stay inline zero (128).
-        for selector in (0..512).filter(|&s| s != 128) {
+        for selector in (0..512).filter(|&s| s != 128 && s != 0) {
             check(&[head, (tail & !(511 << 18)) | selector << 18]);
         }
         check(&[head]);
     }
-    assert_eq!(count, 6 * (13 + 512 + 511 + 1));
+    assert_eq!(count, 6 * (13 + 512 + 510 + 1));
     eprintln!("vop3_float_arithmetic: {count} rejections per interpreter/compiler");
 }
 

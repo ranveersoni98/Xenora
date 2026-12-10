@@ -408,7 +408,7 @@ fn vop3_compare64_rejects_excluded_operands_and_modifiers() {
             check(&[head, (tail & !511) | selector]);
             check(&[head, (tail & !(511 << 9)) | selector << 9]);
         }
-        for selector in (0..512).filter(|&selector| selector != 128) {
+        for selector in (0..512).filter(|&selector| selector != 128 && selector != 0) {
             check(&[head, (tail & !(511 << 18)) | selector << 18]);
         }
         for dst in 107..=255 {
@@ -419,7 +419,7 @@ fn vop3_compare64_rejects_excluded_operands_and_modifiers() {
         check(&[head, (tail & !(511 << 9)) | 511 << 9]);
         check(&[head]);
     }
-    assert_eq!(count, 12 * (13 + 512 + 511 + 149 + 2 + 1));
+    assert_eq!(count, 12 * (13 + 512 + 510 + 149 + 2 + 1));
     eprintln!("vop3_compare64: {count} rejections per CPU interpreter/compiler");
 }
 

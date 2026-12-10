@@ -524,8 +524,8 @@ fn unsupported_binary32_compare_encodings_are_refused() {
         for bit in [27, 28, 31] {
             check(&[head, tail | 1 << bit]);
         }
-        // SRC2 is not inline zero.
-        for selector in [0, 127, 129, 255] {
+        // SRC2 is neither inline zero nor the zero selector.
+        for selector in [127, 129, 255] {
             check(&[head, (tail & !(0x1ff << 18)) | selector << 18]);
         }
         // SGPR, VCC_LO, inline integer, inline float and literal sources.
@@ -539,7 +539,7 @@ fn unsupported_binary32_compare_encodings_are_refused() {
         }
         check(&[head]);
     }
-    assert_eq!(count, 14 * (6 + 3 + 4 + 10 + 5 + 1));
+    assert_eq!(count, 14 * (6 + 3 + 3 + 10 + 5 + 1));
     eprintln!("vop3_compare_f32: {count} rejections per CPU interpreter");
 }
 

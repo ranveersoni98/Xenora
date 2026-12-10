@@ -5726,7 +5726,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         if src0 < 256 || src1 < 256 {
             return Err(fail("unsupported VOP3P source"));
         }
-        if !dot && !matches!(opcode, 0 | 9 | 14) && src2 != 128 {
+        if !dot && !matches!(opcode, 0 | 9 | 14) && !matches!(src2, 0 | 128) {
             return Err(fail("unsupported VOP3P SRC2 source"));
         }
         let (select_low, select_high) = if !dot && !matches!(opcode, 0 | 9 | 14) {
@@ -5822,7 +5822,10 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let neg = ((second >> 29) & 7) as u8;
         let float_compare = matches!(opcode, 0..=15);
         if opcode == 315 {
-            if first & 0xff00 != 0 || second & 0xf800_0000 != 0 || (second >> 18) & 0x1ff != 128 {
+            if first & 0xff00 != 0
+                || second & 0xf800_0000 != 0
+                || !matches!((second >> 18) & 0x1ff, 0 | 128)
+            {
                 return Err(fail("unsupported VOP3A binary16 modifiers"));
             }
             let mut literals = 0;
@@ -5850,7 +5853,10 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             ));
         }
         if opcode == 785 {
-            if first & 0xff00 != 0 || second & 0xf800_0000 != 0 || (second >> 18) & 0x1ff != 128 {
+            if first & 0xff00 != 0
+                || second & 0xf800_0000 != 0
+                || !matches!((second >> 18) & 0x1ff, 0 | 128)
+            {
                 return Err(fail("unsupported VOP3A binary16 modifiers"));
             }
             let mut literals = 0;
@@ -5948,7 +5954,10 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             ));
         }
         if matches!(opcode, 306..=310 | 313 | 314) {
-            if first & 0xff00 != 0 || second & 0xf800_0000 != 0 || (second >> 18) & 0x1ff != 128 {
+            if first & 0xff00 != 0
+                || second & 0xf800_0000 != 0
+                || !matches!((second >> 18) & 0x1ff, 0 | 128)
+            {
                 return Err(fail("unsupported VOP3A binary16 modifiers"));
             }
             let mut literals = 0;
@@ -5977,11 +5986,12 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         }
         if opcode == 263 {
             // V_MUL_LEGACY_F32: the scoped float source domain is wider than
-            // the integer encodings, but OP_SEL/CLAMP/OMOD and SRC2 stay refused.
+            // the integer encodings, but OP_SEL/CLAMP/OMOD stay refused and
+            // the unused SRC2 must be the zero selector or inline zero.
             if first & 0xf800 != 0 || second & 0x1800_0000 != 0 {
                 return Err(fail("unsupported VOP3A output modifiers"));
             }
-            if (second >> 18) & 0x1ff != 128 || abs & 4 != 0 || neg & 4 != 0 {
+            if !matches!((second >> 18) & 0x1ff, 0 | 128) || abs & 4 != 0 || neg & 4 != 0 {
                 return Err(fail("unsupported VOP3A SRC2 or modifier"));
             }
             let mut literals = 0;
@@ -6076,20 +6086,21 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             if first & 0xff00 != 0
                 || second >> 27 != 0
                 || src0 < 256
-                || src1 != 128
-                || (second >> 18) & 0x1ff != 128
+                || !matches!(src1, 0 | 128)
+                || !matches!((second >> 18) & 0x1ff, 0 | 128)
             {
                 return Err(fail("unsupported VOP3A unary modifiers or sources"));
             }
             return Ok((Insn::VUnary(opcode - 384, dst, CmpSrc::Vgpr(src0 as u8)), 8));
         }
-        // RDNA 2 ISA §12.7.1 re-encodes VOP2 as VOP3. ADD_NC has two
+        // RDNA 2 ISA §12.7.1 re-encodes VOP2 as VOP3. These forms have two
         // operands, so the unused SRC2 may carry the zero selector or the
-        // assembler's inline-zero selector in this reviewed subset.
+        // assembler's inline-zero selector (the decoder's VGPR2 and compare
+        // arms admit both) in this reviewed subset.
         let unused_src2 = (second >> 18) & 0x1ff;
         if first & 0xf800 != 0
             || second & 0x1800_0000 != 0
-            || (unused_src2 != 128 && !(opcode == 293 && unused_src2 == 0))
+            || !matches!(unused_src2, 0 | 128)
             || src0 < 256
             || src1 < 256
             || abs & 4 != 0

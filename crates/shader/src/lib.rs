@@ -4924,6 +4924,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             Instruction::ScalarCselectB64 { .. } => {
                 return Err(error("s_cselect_b64 is not modeled in the wave compiler"));
             }
+            Instruction::NativeImageSample2dArray { .. } => {
+                return Err(error("NSA2 array samples are not modeled in the wave compiler"));
+            }
             Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => continue,
             Instruction::FlatLoadDword { data, addr, .. }
             | Instruction::FlatLoadDwordx4 { data, addr, .. }

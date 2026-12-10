@@ -498,6 +498,36 @@ fn compiles_scc_cselect_b64_exec_mask() {
     let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
         .expect("scc + cselect_b64 mask compiles");
     assert!(compiled.ir.contains("select"), "{}", compiled.ir);
+
+    // V77-D: NSA2 2D-array implicit sample (guest words verified against
+    // LLVM disassembly): v5 = sample([v2, v3, v4], s[0:7], s[24:27]).
+    use xenora_shader::{GraphicsAbi, TextureBinding};
+    let mut abi = GraphicsAbi::synthetic();
+    abi.texture_bindings = vec![TextureBinding {
+        resource: 0,
+        sampler: 24,
+        texture: 0,
+        sampler_index: 0,
+    }];
+    let words: [u32; 11] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xc80c0100, // v_interp_p1 v3, v0, attr0.y
+        0xc80d0101, // v_interp_p2 v3, v1, attr0.y
+        0xc8100200, // v_interp_p1 v4, v0, attr0.z
+        0xc8110201, // v_interp_p2 v4, v1, attr0.z
+        0xf080012a, // image_sample_2darray word 0: dmask 0x1, dim array
+        0x00c00502, // word 1: u v2, dst v5, resource s0, sampler s24
+        0x00000403, // word 2: v v3, array v4
+        0xf800180f, // exp mrt0, v5, v5, v5, v5 done vm (word 0)
+        0x05050505,
+    ];
+    let mut ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ps.extend_from_slice(&0xbf810000u32.to_le_bytes());
+    let compiled = xenora_shader::compile_graphics_with_abi(Gfx1030, VARYING_VS, &ps, &abi)
+        .expect("NSA2 2D-array sample compiles");
+    assert!(compiled.msl.contains("texture2d_array"), "{}", compiled.msl);
+    assert!(compiled.ir.contains("sample.2darray.f32"), "{}", compiled.ir);
 }
 
 #[test]

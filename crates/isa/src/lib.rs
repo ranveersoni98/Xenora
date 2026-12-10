@@ -581,6 +581,9 @@ pub enum Instruction {
     // PHOENIX_V55_OPERANDS: preserve the second operand, NSA coordinates and scalar offset.
     NativeCmpxEqU32Mixed { src0: VectorSource, src1: u8 },
     NativeImageSample2d { dst: u8, coords: [u8;2], resource: u8, sampler: u8, dmask: u8 },
+    /// MIMG implicit-LOD sample, DIM_2D_ARRAY with NSA2 addressing:
+    /// three VGPR coordinates (u, v, array slice).
+    NativeImageSample2dArray { dst: u8, coords: [u8;3], resource: u8, sampler: u8, dmask: u8 },
     NativeScalarPointerLoadReg { dst: u8, base: u8, offset: u32, soffset: u8, dwords: u8 },
     NativeNullMove,
     NativeFmacF32 { dst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8, omod: u8, clamp: bool },
@@ -1289,6 +1292,7 @@ impl Instruction {
             Self::NativeCmpxEqU32 { .. } => "v_cmpx_eq_u32_e32",
             Self::NativeCmpxEqU32Mixed { .. } => "v_cmpx_eq_u32_e32",
             Self::NativeImageSample2d { .. } => "image_sample",
+            Self::NativeImageSample2dArray { .. } => "image_sample_2darray",
             Self::NativeScalarPointerLoadReg { dwords: 1, .. } => "s_load_dword",
             Self::NativeScalarPointerLoadReg { dwords: 2, .. } => "s_load_dwordx2",
             Self::NativeScalarPointerLoadReg { dwords: 4, .. } => "s_load_dwordx4",
@@ -2000,6 +2004,7 @@ impl fmt::Display for Instruction {
             Self::NativeCmpxEqU32 { src } => write!(formatter," 0, v{src}"),
             Self::NativeCmpxEqU32Mixed { src0,src1 } => write!(formatter," {src0}, v{src1}"),
             Self::NativeImageSample2d { dst,coords,resource,sampler,dmask } => write!(formatter," v{dst}, {coords:?}, s{resource}, s{sampler} dmask:{dmask:#x}"),
+            Self::NativeImageSample2dArray { dst,coords,resource,sampler,dmask } => write!(formatter," v{dst}, {coords:?}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeScalarPointerLoadReg { dst,base,offset,soffset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], s{soffset} offset:{offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::NativeNullMove => write!(formatter," null, 0"),
             Self::NativeFmacF32 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),

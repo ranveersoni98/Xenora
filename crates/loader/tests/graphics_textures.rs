@@ -557,11 +557,12 @@ fn unsupported_objects_fail_at_creation() {
         );
     }
 
-    // Textures: other formats and BC1 sizes that are not whole blocks.
-    unsupported(
+    // Textures: BC1 sizes that are not whole blocks. (R32G32B32A32_FLOAT
+    // creation is admitted by the resource layer since V70.5 even though
+    // sampling it downstream may still refuse.)
+    drop(
         ctx.create_committed_texture2d(device, 4, 4, 2, ResourceStates::COMMON, None)
-            .map(drop),
-        "R32G32B32A32_FLOAT texture",
+            .expect("R32G32B32A32_FLOAT texture admitted by resource layer"),
     );
     unsupported(
         ctx.create_committed_texture2d(
@@ -1634,7 +1635,10 @@ fn native_metal_textured_draw_matches_references() {
                     if draw.texture.bytes.len() != width * height {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
-                    expanded = draw.texture.bytes.iter()
+                    expanded = draw
+                        .texture
+                        .bytes
+                        .iter()
                         .flat_map(|&r| [r, 0, 0, 255])
                         .collect::<Vec<u8>>();
                     expanded.as_slice()

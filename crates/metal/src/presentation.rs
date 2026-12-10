@@ -3,9 +3,12 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -13,8 +16,8 @@ use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLoadAction, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin,
+    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource, MTLResourceOptions,
     MTLScissorRect, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
@@ -22,7 +25,9 @@ use objc2_metal::{
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use xenora_texture::{FilterMode, SamplerDesc};
 
-use crate::compute::{MetalError, NativeCompute, check_command_status, compile_options, find_function};
+use crate::compute::{
+    MetalError, NativeCompute, check_command_status, compile_options, find_function,
+};
 use crate::sampler::MetalSampler;
 
 /// Maximum width or height accepted by the bounded presentation contract.
@@ -250,7 +255,13 @@ pub trait PresentationPostProcessor: Send + Sync {
 }
 
 /// Bounded resource-reuse and frame-timing metrics collected by [`MetalPresenter`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// The `*_present*` fields are measured on glass: they come from the
+/// drawable presented handler (`MTLDrawable.presentedTime`, host time in
+/// seconds on the `CACurrentMediaTime` timebase), not from submission.
+/// They stay zero in headless mode and until the first presented handler
+/// fires, and they lag in-flight frames until their handlers run.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PresentationStats {
     pub frames_submitted: u64,
     pub resizes: u64,
@@ -261,6 +272,18 @@ pub struct PresentationStats {
     pub max_encode_ns: u64,
     pub last_source_extent: (usize, usize),
     pub last_target_extent: (usize, usize),
+    /// Host time of the most recent drawable actually presented; 0.0 until then.
+    pub last_presented_time_secs: f64,
+    /// Drawables reported presented on glass (`presentedTime > 0`).
+    pub frames_presented_on_glass: u64,
+    /// Drawables never shown (`presentedTime == 0.0`, or invalid/non-finite).
+    pub frames_never_presented: u64,
+    /// Gap between the last two on-glass `presentedTime`s, in nanoseconds.
+    pub last_present_delta_ns: u64,
+    /// Smallest on-glass present gap seen, in nanoseconds.
+    pub min_present_delta_ns: u64,
+    /// Largest on-glass present gap seen, in nanoseconds.
+    pub max_present_delta_ns: u64,
 }
 
 impl PresentationStats {
@@ -270,6 +293,100 @@ impl PresentationStats {
             None => 0,
         }
     }
+}
+
+/// Allocation-free sink for on-glass presentation timing.
+///
+/// The drawable presented handler runs on a Metal-internal queue after
+/// `finish_inner` has returned, so it cannot touch `MetalPresenter`
+/// directly. It only updates these atomics; [`MetalPresenter::stats`]
+/// folds them into a [`PresentationStats`] snapshot on read.
+struct PresentedTiming {
+    last_presented_time_bits: AtomicU64,
+    frames_presented_on_glass: AtomicU64,
+    frames_never_presented: AtomicU64,
+    last_delta_ns: AtomicU64,
+    min_delta_ns: AtomicU64,
+    max_delta_ns: AtomicU64,
+}
+
+impl PresentedTiming {
+    fn new() -> Self {
+        Self {
+            last_presented_time_bits: AtomicU64::new(0),
+            frames_presented_on_glass: AtomicU64::new(0),
+            frames_never_presented: AtomicU64::new(0),
+            last_delta_ns: AtomicU64::new(0),
+            // Sentinel: no delta recorded yet (see `snapshot_into`).
+            min_delta_ns: AtomicU64::new(u64::MAX),
+            max_delta_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, presented_time_secs: f64) {
+        // `presentedTime == 0.0` means the drawable was never shown on
+        // glass. Count it as dropped; never feed it into the cadence.
+        if !presented_time_secs.is_finite() || presented_time_secs <= 0.0 {
+            self.frames_never_presented.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.frames_presented_on_glass
+            .fetch_add(1, Ordering::Relaxed);
+        let previous_bits = self
+            .last_presented_time_bits
+            .swap(presented_time_secs.to_bits(), Ordering::AcqRel);
+        if previous_bits == 0 {
+            return;
+        }
+        let previous = f64::from_bits(previous_bits);
+        if presented_time_secs <= previous {
+            return;
+        }
+        let scaled_ns = (presented_time_secs - previous) * 1_000_000_000.0;
+        let delta_ns = if scaled_ns >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            scaled_ns.round() as u64
+        };
+        if delta_ns == 0 {
+            return;
+        }
+        self.last_delta_ns.store(delta_ns, Ordering::Relaxed);
+        self.min_delta_ns.fetch_min(delta_ns, Ordering::Relaxed);
+        self.max_delta_ns.fetch_max(delta_ns, Ordering::Relaxed);
+    }
+
+    fn snapshot_into(&self, stats: &mut PresentationStats) {
+        stats.last_presented_time_secs =
+            f64::from_bits(self.last_presented_time_bits.load(Ordering::Relaxed));
+        stats.frames_presented_on_glass = self.frames_presented_on_glass.load(Ordering::Relaxed);
+        stats.frames_never_presented = self.frames_never_presented.load(Ordering::Relaxed);
+        stats.last_present_delta_ns = self.last_delta_ns.load(Ordering::Relaxed);
+        let max_delta_ns = self.max_delta_ns.load(Ordering::Relaxed);
+        stats.max_present_delta_ns = max_delta_ns;
+        stats.min_present_delta_ns = if max_delta_ns == 0 {
+            0
+        } else {
+            self.min_delta_ns.load(Ordering::Relaxed)
+        };
+    }
+}
+
+// The typed `MTLDrawable::addPresentedHandler` binding (objc2-metal's
+// `block2` feature, enabled in Cargo.toml) takes an `RcBlock`; Metal
+// copies and retains it until the drawable's presentation is reported.
+fn register_presented_handler(
+    drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    timing: Arc<PresentedTiming>,
+) {
+    let handler = RcBlock::new(move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+        // SAFETY: Metal invokes the handler with a valid drawable pointer.
+        timing.record(unsafe { presented.as_ref() }.presentedTime());
+    });
+    // SAFETY: `handler` matches MTLDrawablePresentedHandler exactly and
+    // captures only the Arc<PresentedTiming> clone. CAMetalDrawable
+    // conforms to MTLDrawable.
+    unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
 }
 
 /// A bounded presentation surface backed either by a `CAMetalLayer` or by a
@@ -294,6 +411,10 @@ pub struct MetalPresenter {
     post_processor: Option<Box<dyn PresentationPostProcessor>>,
     last_frame_instant: Option<Instant>,
     stats: PresentationStats,
+    presented_timing: Arc<PresentedTiming>,
+    /// Read once at construction from `XENORA_PRESENT_30HZ_PACING`
+    /// (`"1"` enables timed presentation); never re-read per frame.
+    present_30hz_pacing: bool,
 }
 
 struct CachedSourceTexture {
@@ -338,7 +459,9 @@ pub struct PresentFrame<'a> {
 /// A committed presentation submission. `finish` returns before GPU
 /// completion; `flush` or `finish_and_wait` establishes successful command
 /// completion. A retained headless texture is reused after three frame
-/// numbers, so read it before reuse. Layer mode returns the drawable texture.
+/// numbers, so read it before reuse. Layer mode returns the drawable
+/// texture, which is framebuffer-only: usable only as a render attachment,
+/// never for sampling, blit destinations or CPU readback.
 pub struct PresentedFrame {
     pub sequence: u64,
     pub texture: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -374,20 +497,34 @@ impl NativeCompute {
             let layer = CAMetalLayer::new();
             layer.setDevice(Some(self.device()));
             layer.setPixelFormat(LAYER_PIXEL_FORMAT);
-            layer.setFramebufferOnly(false);
+            // Framebuffer-only drawables: in layer mode the drawable texture
+            // is only ever a render attachment (clear / scaled pass). Nothing
+            // samples or reads back a layer texture — `read_texture_rgba8`
+            // and every other readback caller use headless ring textures,
+            // which `new_present_textures` leaves non-framebuffer-only (and
+            // that helper rejects framebuffer-only textures), so the
+            // headless path is unaffected.
+            layer.setFramebufferOnly(true);
             layer.setMaximumDrawableCount(MAX_PRESENT_FRAMES_IN_FLIGHT);
             layer.setAllowsNextDrawableTimeout(true);
             layer.setPresentsWithTransaction(false);
+            // Explicit display sync (already the CAMetalLayer default):
+            // keep presentation vsync-paced rather than relying on it.
+            layer.setDisplaySyncEnabled(true);
+            // Guest frames are opaque RGB content and nothing composites
+            // this layer over transparency, so mark it opaque — one of the
+            // conditions for direct-to-display scanout.
+            layer.setOpaque(true);
             layer.setDrawableSize(CGSize::new(width as f64, height as f64));
             // Programmatic Metal HUD fallback, equivalent to MTL_HUD_ENABLED=1
             // (the launch-script env remains the primary path; default OFF here).
+            // Mode "main" guarantees metrics for this (currently the only)
+            // layer, unlike "default" which may track a different layer.
             if std::env::var_os("XENORA_METAL_HUD").is_some_and(|value| value != "0") {
                 let mode_key = NSString::from_str("mode");
-                let mode_value = NSString::from_str("default");
-                let hud_properties = NSDictionary::<NSString, NSString>::from_slices(
-                    &[&*mode_key],
-                    &[&*mode_value],
-                );
+                let mode_value = NSString::from_str("main");
+                let hud_properties =
+                    NSDictionary::<NSString, NSString>::from_slices(&[&*mode_key], &[&*mode_value]);
                 // SAFETY: `hud_properties` holds NSString keys/values, valid as the
                 // `AnyObject` generics the binding expects; the property copies on set.
                 unsafe { layer.setDeveloperHUDProperties(Some(hud_properties.cast_unchecked())) };
@@ -422,6 +559,9 @@ impl NativeCompute {
             post_processor: None,
             last_frame_instant: None,
             stats: PresentationStats::default(),
+            presented_timing: Arc::new(PresentedTiming::new()),
+            present_30hz_pacing: std::env::var_os("XENORA_PRESENT_30HZ_PACING")
+                .is_some_and(|value| value == "1"),
         })
     }
 }
@@ -440,8 +580,14 @@ impl MetalPresenter {
         (self.width, self.height)
     }
 
-    pub fn stats(&self) -> &PresentationStats {
-        &self.stats
+    /// Owned snapshot of the presenter metrics, refreshed with the on-glass
+    /// timing recorded asynchronously by drawable presented handlers.
+    /// Returns an owned clone (not a reference) because that timing is
+    /// updated from Metal's presented-handler queue, outside `&mut self`.
+    pub fn stats(&self) -> PresentationStats {
+        let mut snapshot = self.stats.clone();
+        self.presented_timing.snapshot_into(&mut snapshot);
+        snapshot
     }
 
     /// Attach an optional future spatial/temporal post-processor (such as a
@@ -480,12 +626,15 @@ impl MetalPresenter {
         };
         descriptor.setStorageMode(MTLStorageMode::Shared);
         descriptor.setUsage(MTLTextureUsage::ShaderRead);
-        let texture = self.device.newTextureWithDescriptor(&descriptor).ok_or_else(|| {
-            MetalError::new(
-                "newTextureWithDescriptor",
-                "reusable source presentation texture allocation failed",
-            )
-        })?;
+        let texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or_else(|| {
+                MetalError::new(
+                    "newTextureWithDescriptor",
+                    "reusable source presentation texture allocation failed",
+                )
+            })?;
         self.stats.source_texture_allocations += 1;
         self.source_ring[slot] = Some(CachedSourceTexture {
             width,
@@ -503,11 +652,17 @@ impl MetalPresenter {
                 .device
                 .newLibraryWithSource_options_error(&source, Some(&options))
                 .map_err(|error| {
-                    MetalError::new("newLibraryWithSource", error.localizedDescription().to_string())
+                    MetalError::new(
+                        "newLibraryWithSource",
+                        error.localizedDescription().to_string(),
+                    )
                 })?;
             let vertex = find_function(&library, "xenora_present_vertex")?;
             let fragment = find_function(&library, "xenora_present_fragment")?;
-            let build_pso = |format: MTLPixelFormat| -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, MetalError> {
+            let build_pso = |format: MTLPixelFormat| -> Result<
+                Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+                MetalError,
+            > {
                 let desc = MTLRenderPipelineDescriptor::new();
                 desc.setVertexFunction(Some(&vertex));
                 desc.setFragmentFunction(Some(&fragment));
@@ -841,7 +996,18 @@ impl PresentFrame<'_> {
     /// Encode an upload of tightly packed RGBA8 texels into the frame's target
     /// texture over a Metal blit encoder, converting pixel channel order if the
     /// underlying layer drawable uses BGRA8Unorm.
+    ///
+    /// Headless only: a layer drawable texture is framebuffer-only and
+    /// cannot be a blit destination, so layer frames use
+    /// [`Self::encode_present_rgba8_scaled`] or [`Self::encode_clear`].
     pub fn encode_upload_rgba8(&self, rgba8: &[u8]) -> Result<(), MetalError> {
+        if self.drawable.is_some() {
+            return Err(MetalError::new(
+                "encode_upload_rgba8",
+                "layer drawable textures are framebuffer-only and cannot be \
+                 blit destinations; use encode_present_rgba8_scaled or encode_clear",
+            ));
+        }
         let width = self.texture.width();
         let height = self.texture.height();
         let expected = width
@@ -877,9 +1043,14 @@ impl PresentFrame<'_> {
                     MTLResourceOptions::StorageModeShared,
                 )
             }
-            .ok_or_else(|| MetalError::new("newBufferWithBytes", "staging buffer creation failed"))?;
+            .ok_or_else(|| {
+                MetalError::new("newBufferWithBytes", "staging buffer creation failed")
+            })?;
             let blit = self.command.blitCommandEncoder().ok_or_else(|| {
-                MetalError::new("blitCommandEncoder", "presentation blit encoder creation failed")
+                MetalError::new(
+                    "blitCommandEncoder",
+                    "presentation blit encoder creation failed",
+                )
             })?;
             let row_bytes = width * 4;
             // SAFETY: Staging buffer is `row_bytes * height` tightly packed bytes matching
@@ -924,7 +1095,9 @@ impl PresentFrame<'_> {
         let expected = src_width
             .checked_mul(src_height)
             .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| MetalError::new("encode_present_rgba8_scaled", "source extent overflow"))?;
+            .ok_or_else(|| {
+                MetalError::new("encode_present_rgba8_scaled", "source extent overflow")
+            })?;
         if rgba8.len() != expected {
             return Err(MetalError::new(
                 "encode_present_rgba8_scaled",
@@ -978,12 +1151,7 @@ impl PresentFrame<'_> {
         // SAFETY: `acquire_frame()` retired `sequence - MAX_PRESENT_FRAMES_IN_FLIGHT`,
         // so this ring slot texture is idle on the GPU, and `rgba8` is `row_bytes * src_height`.
         unsafe {
-            src_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                ptr,
-                row_bytes,
-            );
+            src_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, row_bytes);
         }
 
         let target_format = self.texture.pixelFormat();
@@ -1074,10 +1242,25 @@ impl PresentFrame<'_> {
     fn finish_inner(self, wait: bool) -> Result<PresentedFrame, MetalError> {
         autoreleasepool(|_| {
             if let Some(drawable) = &self.drawable {
+                // Record the on-glass `presentedTime` for this drawable
+                // (the handler fires asynchronously on Metal's queue and
+                // folds into `PresentationStats` via `PresentedTiming`).
+                register_presented_handler(
+                    drawable.as_ref(),
+                    Arc::clone(&self.presenter.presented_timing),
+                );
                 // CAMetalDrawable implements MTLDrawable. Presenting through the
                 // command buffer orders presentation after the encoded render pass
                 // on Metal's submission timeline.
-                self.command.presentDrawable(drawable.as_ref());
+                // Timed pacing is mutually exclusive with any future
+                // CAMetalDisplayLink path; `afterMinimumDuration:` needs
+                // macOS 10.15.4+, below Xenora's deployment target.
+                if self.presenter.present_30hz_pacing {
+                    self.command
+                        .presentDrawable_afterMinimumDuration(drawable.as_ref(), 1.0 / 30.0);
+                } else {
+                    self.command.presentDrawable(drawable.as_ref());
+                }
             }
             self.command
                 .encodeSignalEvent_value((*self.presenter.event).as_ref(), self.sequence);
@@ -1179,6 +1362,48 @@ mod tests {
     }
 
     #[test]
+    fn presented_timing_counts_dropped_frames_and_measures_deltas() {
+        // Binary-exact timestamps keep the ns expectations free of float noise.
+        let timing = PresentedTiming::new();
+        timing.record(0.0);
+        timing.record(100.0);
+        timing.record(100.25);
+        timing.record(0.0);
+        timing.record(101.0);
+
+        let mut stats = PresentationStats::default();
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.frames_never_presented, 2);
+        assert_eq!(stats.frames_presented_on_glass, 3);
+        assert_eq!(stats.last_presented_time_secs, 101.0);
+        assert_eq!(stats.last_present_delta_ns, 750_000_000);
+        assert_eq!(stats.min_present_delta_ns, 250_000_000);
+        assert_eq!(stats.max_present_delta_ns, 750_000_000);
+    }
+
+    #[test]
+    fn presented_timing_starts_empty_and_ignores_backwards_deltas() {
+        let timing = PresentedTiming::new();
+        timing.record(0.0);
+        timing.record(5.0);
+        timing.record(4.0);
+
+        let mut stats = PresentationStats::default();
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.frames_never_presented, 1);
+        assert_eq!(stats.frames_presented_on_glass, 2);
+        assert_eq!(stats.last_presented_time_secs, 4.0);
+        assert_eq!(stats.last_present_delta_ns, 0);
+        assert_eq!(stats.min_present_delta_ns, 0);
+        assert_eq!(stats.max_present_delta_ns, 0);
+
+        let fresh = PresentationStats::default();
+        assert_eq!(fresh.last_presented_time_secs, 0.0);
+        assert_eq!(fresh.frames_presented_on_glass, 0);
+        assert_eq!(fresh.frames_never_presented, 0);
+    }
+
+    #[test]
     fn encode_upload_rgba8_rejects_mismatched_byte_count() {
         let Ok(gpu) = NativeCompute::new() else {
             return;
@@ -1186,9 +1411,10 @@ mod tests {
         let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
         let frame = presenter.acquire_frame().unwrap();
         let err = frame.encode_upload_rgba8(&[0u8; 16]).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("pixel buffer byte length does not match frame extent"));
+        assert!(
+            err.to_string()
+                .contains("pixel buffer byte length does not match frame extent")
+        );
     }
 
     #[test]

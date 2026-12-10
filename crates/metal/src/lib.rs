@@ -15,6 +15,9 @@ pub mod sampler;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod frame;
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod metalfx;
+
 pub mod texture_detile;
 
 pub mod texture_pipeline;
@@ -23,11 +26,11 @@ pub use compute::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask,
     ConstantBufferBinding, DepthCompare, DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState,
     GraphicsColorFormat, GraphicsColorTarget, GraphicsPass, GraphicsPassDraw, GraphicsPassOutput,
-    GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalError,
-    MetalBufferStream, MetalRenderFence, NativeCompute, PreparedBlendAttachment,
-    PreparedDepthFormat, PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, PhoenixV366DepthDraw,
-    RunProfile, Submission, SubmissionGate,
-    MetalResourceStage, MetalTextureBinding, MetalSamplerBinding, MetalComputeBufferLayout, PreparedComputeBindings,
+    GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalBufferStream,
+    MetalComputeBufferLayout, MetalError, MetalRenderFence, MetalResourceStage,
+    MetalSamplerBinding, MetalTextureBinding, NativeCompute, PhoenixV366DepthDraw,
+    PreparedBlendAttachment, PreparedComputeBindings, PreparedDepthFormat, PreparedPipelineDesc,
+    PreparedRenderPipeline, PreparedRenderTargetFormat, RunProfile, Submission, SubmissionGate,
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -49,6 +52,9 @@ pub use device_memory::MetalDeviceMemory;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub use frame::MetalFrameBackend;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub use metalfx::MetalFxMode;
 
 pub use texture_detile::{
     MAX_DETILE_BLOCKS, MAX_DETILE_BYTES, MAX_DETILE_DIMENSION, MAX_DETILE_SUBRESOURCES,

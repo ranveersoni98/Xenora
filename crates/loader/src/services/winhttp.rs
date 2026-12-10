@@ -12,7 +12,10 @@
 
 use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ServicesState};
 use crate::cpu::ExitReason;
-use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
+use crate::imports::{
+    CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus,
+    callback_first_stack_argument,
+};
 use crate::memory::GuestMemory;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -389,9 +392,11 @@ fn notify_handle(
     let Some(event) = event else {
         return Ok(CallbackStart::Return(result));
     };
-    // The first scratch slot is at callback RSP+40, the fifth Win64
-    // argument. The second holds an HINTERNET for the callback's lifetime.
-    memory.write_u64(scratch, 8).map_err(memory_fault)?;
+    // The fifth Win64 argument (the information length) is at callback
+    // RSP+40, which is scratch-40 in this dispatcher's frame layout. The
+    // scratch slot after it holds an HINTERNET for the callback's lifetime.
+    let stack_argument = callback_first_stack_argument(scratch).map_err(memory_fault)?;
+    memory.write_u64(stack_argument, 8).map_err(memory_fault)?;
     let payload = scratch + 8;
     memory
         .write_u64(payload, event.payload)

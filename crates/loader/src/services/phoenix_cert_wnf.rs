@@ -8,6 +8,7 @@ use super::ServicesState;
 use crate::cpu::ExitReason;
 use crate::imports::{
     CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args,
+    callback_first_stack_argument,
 };
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use sha1::Digest;
@@ -522,7 +523,10 @@ fn pump(
         return Ok(CallbackStart::Return(0));
     }
     m.fetch_instruction_byte(sub.entry).map_err(fault)?;
-    m.check_write(scratch, 16).map_err(fault)?;
+    // Win64 stack arguments 5 and 6 sit at callback RSP+40/+48, which is
+    // scratch-40 in this dispatcher's frame layout.
+    let stack_args = callback_first_stack_argument(scratch).map_err(fault)?;
+    m.check_write(stack_args, 16).map_err(fault)?;
     let data = if bytes.is_empty() {
         0
     } else {
@@ -536,8 +540,8 @@ fn pump(
         }
     }
     let stack_result = m
-        .write_u64(scratch, data)
-        .and_then(|_| m.write_u64(scratch + 8, bytes.len() as u64));
+        .write_u64(stack_args, data)
+        .and_then(|_| m.write_u64(stack_args + 8, bytes.len() as u64));
     if let Err(e) = stack_result {
         if data != 0 {
             m.release_heap_allocation(PROCESS_HEAP, data);
@@ -548,7 +552,8 @@ fn pump(
         .get_mut(&a.rcx)
         .expect("validated subscription")
         .active = true;
-    // CallbackTask scratch at RSP+40 and RSP+48 carries args 5 and 6.
+    // Stack arguments 5 and 6 (data pointer and length) were written at
+    // callback RSP+40 and RSP+48 above.
     Ok(CallbackStart::Call {
         task: Box::new(Delivery {
             state: Arc::clone(s),
@@ -1243,14 +1248,16 @@ mod phoenix_lxiv_wnf_delivery_tests {
             r9: 0,
             rsp,
         };
+        // `scratch` here is the Win64 stack-argument base (callback RSP+40);
+        // the dispatcher hands `pump` the service scratch 40 bytes above it.
         let scratch = 0x10200;
         assert!(matches!(
-            pump(&s, &args, teb, &mut m, scratch).unwrap(),
+            pump(&s, &args, teb, &mut m, scratch + 40).unwrap(),
             CallbackStart::Return(0)
         ));
         assert_eq!(s.publish_guest_wnf_next(name, b"updated"), Some(2));
         assert!(matches!(
-            pump(&s, &args, teb + 1, &mut m, scratch).unwrap(),
+            pump(&s, &args, teb + 1, &mut m, scratch + 40).unwrap(),
             CallbackStart::Return(UNSUPPORTED)
         ));
         for status in [BAD, 0] {
@@ -1258,7 +1265,7 @@ mod phoenix_lxiv_wnf_delivery_tests {
                 mut task,
                 entry,
                 args: actual,
-            } = pump(&s, &args, teb, &mut m, scratch).unwrap()
+            } = pump(&s, &args, teb, &mut m, scratch + 40).unwrap()
             else {
                 panic!("expected delivery");
             };
@@ -1276,12 +1283,12 @@ mod phoenix_lxiv_wnf_delivery_tests {
             assert_eq!(m.heap_allocation_size(PROCESS_HEAP, ptr), None);
         }
         assert!(matches!(
-            pump(&s, &args, teb, &mut m, scratch).unwrap(),
+            pump(&s, &args, teb, &mut m, scratch + 40).unwrap(),
             CallbackStart::Return(0)
         ));
         assert_eq!(unsubscribe_completed(&s, id, teb).unwrap(), 0);
         assert!(matches!(
-            pump(&s, &args, teb, &mut m, scratch).unwrap(),
+            pump(&s, &args, teb, &mut m, scratch + 40).unwrap(),
             CallbackStart::Return(BAD)
         ));
     }

@@ -9,7 +9,10 @@
 use super::ServicesState;
 use super::crt::{EINVAL, set_errno};
 use crate::cpu::ExitReason;
-use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
+use crate::imports::{
+    CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus,
+    callback_first_stack_argument,
+};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::Arc;
 
@@ -575,9 +578,10 @@ pub(super) fn start_invalid_parameter(
     if entry == 0 {
         return Err(InvalidParameter::terminate(state));
     }
-    // The scratch area starts at callback RSP + 40, the Win64
-    // stack slot for the fifth argument (reserved).
-    memory.write_u64(scratch, 0).map_err(fault)?;
+    // The Win64 stack slot for the fifth argument (reserved) is at callback
+    // RSP+40, which is scratch-40 in this dispatcher's frame layout.
+    let argument = callback_first_stack_argument(scratch).map_err(fault)?;
+    memory.write_u64(argument, 0).map_err(fault)?;
     Ok(CallbackStart::Call {
         task: Box::new(InvalidParameter {
             state: Arc::clone(state),
@@ -600,7 +604,8 @@ pub(super) fn start_invalid_parameter_errno(
     if entry == 0 {
         return Err(InvalidParameter::terminate(state));
     }
-    memory.write_u64(scratch, 0).map_err(fault)?;
+    let argument = callback_first_stack_argument(scratch).map_err(fault)?;
+    memory.write_u64(argument, 0).map_err(fault)?;
     Ok(CallbackStart::Call {
         task: Box::new(InvalidParameterErrno { error }),
         entry,
@@ -619,7 +624,8 @@ pub(super) fn start_invalid_parameter_null(
     if entry == 0 {
         return Err(InvalidParameter::terminate(state));
     }
-    memory.write_u64(scratch, 0).map_err(fault)?;
+    let argument = callback_first_stack_argument(scratch).map_err(fault)?;
+    memory.write_u64(argument, 0).map_err(fault)?;
     Ok(CallbackStart::Call {
         task: Box::new(InvalidParameterNull { error: EINVAL }),
         entry,

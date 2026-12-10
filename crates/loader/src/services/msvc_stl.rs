@@ -9,7 +9,10 @@
 
 use super::ServicesState;
 use crate::cpu::ExitReason;
-use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
+use crate::imports::{
+    CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus,
+    callback_first_stack_argument,
+};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::{Arc, Mutex};
 
@@ -1716,11 +1719,14 @@ impl CallbackTask for Wave11Position {
                         args: [self.buffer, self.result, self.position_copy, self.which],
                     })
                 } else {
-                    // The callback task's scratch begins at RSP+40, the
-                    // Win64 fifth argument slot. Populate it after locking,
-                    // immediately before dispatching seekoff.
+                    // The Win64 fifth argument slot is at callback RSP+40,
+                    // which is scratch-40 in this dispatcher's frame layout.
+                    // Populate it after locking, immediately before
+                    // dispatching seekoff.
+                    let argument = callback_first_stack_argument(self.scratch)
+                        .map_err(ExitReason::MemoryFault)?;
                     memory
-                        .write_u64(self.scratch, self.which)
+                        .write_u64(argument, self.which)
                         .map_err(ExitReason::MemoryFault)?;
                     Ok(CallbackStep::Call {
                         entry: stream_virtual(memory, self.buffer, 10)?,

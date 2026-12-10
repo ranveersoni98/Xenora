@@ -55,6 +55,8 @@ The [machine-readable work ledger](phoenix-v78-work-items.csv) gives source IDs,
 
 Correctness blockers P0 precede measured P1 optimizations. V78-03 is blocked on a public distinguishing descriptor contract; a fabricated allowlist or weakened test is unacceptable. No work item is marked implemented merely because a document proposes it.
 
+I1 completed a focused DBT audit without a code change. The existing JIT writer already queries page size, protects writable code transitions and flushes data and instruction caches; cached guest bytes are checked before reuse. Three focused original tests passed in I1's isolated checkout, but no benchmark or broad alias-lifetime audit was done. The ledger therefore records V78-04 as audited and deferred, not verified complete.
+
 ## Rejected ideas, dependencies and risks
 
 Rosetta, x86-64 host binaries, Wine/CrossOver, Vulkan runtime and OpenGL fallbacks violate the native ARM64 policy. Third-party FPS or cache claims cannot become Xenora benchmarks. Unbounded pipeline retention, skipping barriers, discarding guest-visible attachments, equating guest Wave64 with a Metal SIMD group and admission-only typed descriptors are rejected as completion strategies. Full issue-history coverage is deferred; large trackers are sampled and R07's tracker is disabled.

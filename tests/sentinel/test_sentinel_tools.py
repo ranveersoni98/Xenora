@@ -69,6 +69,21 @@ class LogAnalyzerTest(unittest.TestCase):
         diff = log_analyzer.compare_summaries(base, current)
         self.assertIn("panic", diff["introduced_or_increased"])
         self.assertIn("memory_fault", diff["resolved_or_decreased"])
+        # Signature level: the panic signature is introduced and the
+        # memory-fault signature is resolved, even though only the top
+        # repeated failures are retained in a summary.
+        self.assertTrue(
+            any(k.startswith("panic:") for k in diff["introduced_signatures"]),
+            diff["introduced_signatures"],
+        )
+        self.assertTrue(
+            any(k.startswith("memory_fault:") for k in diff["resolved_signatures"]),
+            diff["resolved_signatures"],
+        )
+        # Identical summaries introduce and resolve nothing at either level.
+        same = log_analyzer.compare_summaries(base, base)
+        self.assertEqual(same["introduced_signatures"], {})
+        self.assertEqual(same["resolved_signatures"], {})
 
 
 class CrashReportTest(unittest.TestCase):

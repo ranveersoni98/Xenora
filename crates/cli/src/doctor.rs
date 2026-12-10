@@ -706,6 +706,77 @@ fn gather(inputs: &Inputs) -> Report {
         ));
     }
 
+    // Runtime execution configuration (Doctor 4.0): the scheduler quantum
+    // the hosted runner compiles in as its default. Per-run sessions may
+    // override it; Doctor reports the compiled default only.
+    facts.push((
+        "scheduler_default_quantum",
+        Fact::Number(xenora_loader::scheduler::DEFAULT_QUANTUM as u64),
+    ));
+    checks.push(Check::new(
+        "runtime",
+        "Scheduler default quantum",
+        Status::Pass,
+        format!(
+            "{} instructions (compiled default)",
+            xenora_loader::scheduler::DEFAULT_QUANTUM
+        ),
+    ));
+
+    // Cache-root status (Doctor 4.0): existence and a bounded entry count
+    // per root. Root paths themselves are never reported (they contain the
+    // username); roots are labelled by position only.
+    for (index, root) in xenora_cache_roots().iter().enumerate() {
+        let (label, exists_key, entries_key) = match index {
+            0 => ("Cache root 1", "cache_root_0_exists", "cache_root_0_entries"),
+            1 => ("Cache root 2", "cache_root_1_exists", "cache_root_1_entries"),
+            _ => continue,
+        };
+        match cache_root_status(root) {
+            Some(Some(count)) => {
+                facts.push((exists_key, Fact::Bool(true)));
+                facts.push((entries_key, Fact::Number(count)));
+                checks.push(Check::new(
+                    "cache",
+                    label,
+                    Status::Pass,
+                    if count >= CACHE_ENTRY_CAP {
+                        format!("exists, at least {count} entries (count capped)")
+                    } else {
+                        format!("exists, {count} entries")
+                    },
+                ));
+            }
+            Some(None) => {
+                facts.push((exists_key, Fact::Bool(false)));
+                checks.push(Check::new(
+                    "cache",
+                    label,
+                    Status::Pass,
+                    "absent (no cached data; created on demand)",
+                ));
+            }
+            None => {
+                checks.push(Check::new(
+                    "cache",
+                    label,
+                    Status::Unknown,
+                    "exists but could not be listed",
+                ));
+            }
+        }
+    }
+
+    // Known limitations (Doctor 4.0): a stable factual pointer so a shared
+    // report states the evidence scope without prose inference.
+    facts.push(("known_limitations", Fact::Text("see README Current limitations".to_owned())));
+    checks.push(Check::new(
+        "runtime",
+        "Known limitations",
+        Status::Pass,
+        "commercial/Xbox application execution unsupported; verified results are synthetic fixtures and bounded library services (README: Current limitations)",
+    ));
+
     // Requested-input checks, preserving the historical labels and details.
     let pe = requested_check(
         "requested",
@@ -1060,6 +1131,29 @@ fn self_test_cache_roots() -> bool {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => false,
         })
+}
+
+/// Cap on entries counted per cache root: enough to distinguish "absent",
+/// "small" and "large" without walking an unbounded tree.
+const CACHE_ENTRY_CAP: u64 = 10_000;
+
+/// Existence and bounded top-level entry count for one cache root:
+/// `Some(Some(count))` when listed, `Some(None)` when absent, `None` when
+/// present but unreadable.
+fn cache_root_status(root: &Path) -> Option<Option<u64>> {
+    if !root.exists() {
+        return Some(None);
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut count = 0u64;
+    for entry in entries {
+        if count >= CACHE_ENTRY_CAP {
+            break;
+        }
+        let _ = entry;
+        count += 1;
+    }
+    Some(Some(count))
 }
 
 fn xenora_cache_roots() -> Vec<PathBuf> {

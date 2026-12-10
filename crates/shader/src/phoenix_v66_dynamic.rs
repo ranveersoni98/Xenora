@@ -163,6 +163,28 @@ pub fn phoenix_v66_dynamic_table_loads(
     // transfers are recorded inside a region only when base and index
     // definitions both predate it. Backward branches clear all tracking.
     let mut regions: Vec<(usize, [bool; 256])> = Vec::new();
+    // V77-D loop support: index backward branches by header with the set
+    // of SGPRs written in the body. At a backedge, provenance written in
+    // the body merges conservatively against the header snapshot (the
+    // same rule as V50 relocation); loop-invariant provenance survives,
+    // and an enclosing region stays open across the loop.
+    let mut loop_written: std::collections::HashMap<usize, [bool; 256]> = std::collections::HashMap::new();
+    let mut loop_ranges: std::collections::HashMap<usize, (usize, [bool; 256])> = std::collections::HashMap::new();
+    for (idx, item) in decoded.iter().enumerate() {
+        let Some(target) = item.branch_target() else { continue };
+        if target >= item.offset { continue; }
+        let Some(header_idx) = decoded.iter().position(|n| n.offset == target) else { continue };
+        let mut written = [false; 256];
+        for n in &decoded[header_idx..idx] {
+            if let Some(Some((dst, m))) = crate::phoenix_v56_sgpr_effect(n.instruction) {
+                for r in usize::from(dst)..(usize::from(dst) + usize::from(m)).min(256) { written[r] = true; }
+            }
+        }
+        loop_written.insert(target, written);
+        loop_ranges.insert(target, (item.offset, written));
+    }
+    let mut loop_snapshots: std::collections::HashMap<usize, ([Option<PhoenixV66Index>; 256], [Option<u8>; 256], [bool; 256])> =
+        std::collections::HashMap::new();
     let mut value: [Option<PhoenixV66Index>; 256] =
         std::array::from_fn(|r| (r <= 105).then(|| PhoenixV66Index::leaf(PhoenixV66Step::Entry(r as u8))));
     let mut origin: [Option<u8>; 256] = std::array::from_fn(|r| (r <= 105).then_some(r as u8));
@@ -185,9 +207,35 @@ pub fn phoenix_v66_dynamic_table_loads(
                 }
             }
         }
+        if loop_written.contains_key(&item.offset) {
+            loop_snapshots.entry(item.offset).or_insert((value, origin, zero));
+        }
         if let Some(target) = item.branch_target() {
             if target > item.offset {
                 regions.push((target, [false; 256]));
+            } else if let Some(written) = loop_written.get(&target) {
+                // V77-D loop support: merge against the header snapshot
+                // instead of clearing everything. Registers written in
+                // the body whose provenance changed since the header lose
+                // it; loop-invariant roots/indexes stay proven. An
+                // enclosing region remains open across the loop.
+                if let Some((header_value, header_origin, header_zero)) = loop_snapshots.get(&target) {
+                    for r in 0..256 {
+                        if written[r] && (value[r] != header_value[r] || origin[r] != header_origin[r] || zero[r] != header_zero[r]) {
+                            value[r] = None;
+                            origin[r] = None;
+                            zero[r] = false;
+                        }
+                    }
+                } else {
+                    for r in 0..256 {
+                        if written[r] {
+                            value[r] = None;
+                            origin[r] = None;
+                            zero[r] = false;
+                        }
+                    }
+                }
             } else {
                 value = [None; 256];
                 origin = [None; 256];
@@ -211,16 +259,36 @@ pub fn phoenix_v66_dynamic_table_loads(
             });
             if let (Some(root), true) = (root, pair_ok) {
                 if dwords != 4 || dst % 4 != 0 || u16::from(dst) + 4 > 106 || offset % 4 != 0 || item.byte_len != 8 || soffset > 105 {
+                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                        eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} offset={offset} byte_len={} soffset=s{soffset} root=s{root}", item.offset, item.byte_len);
+                    }
                     return Err("V66 dynamic descriptor load must be one aligned buffer descriptor");
                 }
-                let index = value[usize::from(soffset)].ok_or("V66 descriptor index is not a function of user data")?;
+                let index = match value[usize::from(soffset)] {
+                    Some(index) => index,
+                    None => {
+                        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                            eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} soffset=s{soffset} root=s{root} index_unbound", item.offset);
+                        }
+                        return Err("V66 descriptor index is not a function of user data");
+                    }
+                };
                 // Inside a divergent region, record only when base and
                 // index definitions predate the region (not written inside
                 // it): skipped-path values must not be assumed.
                 let region_unproven = regions.last().is_some_and(|(_, written)| {
                     written[lo] || written[lo + 1] || written[usize::from(soffset)]
                 });
-                if !region_unproven {
+                // V77-D: a transfer recorded inside a loop body replays
+                // every iteration with the same bound slot; admit it only
+                // when the root pair and every entry leaf of the index
+                // expression are loop-invariant.
+                let loop_invariant = loop_ranges.iter().all(|(header, (backedge, written))| {
+                    if !(*header <= item.offset && item.offset < *backedge) { return true; }
+                    !written[lo] && !written[lo + 1] && !written[usize::from(root)] && !written[usize::from(root) + 1]
+                        && !index.steps().iter().any(|st| matches!(st, PhoenixV66Step::Entry(r) if written[usize::from(*r)]))
+                });
+                if !region_unproven && loop_invariant {
                     let mut original = [0u8; 8];
                     original.copy_from_slice(&code[item.offset..item.offset + 8]);
                     out.push(PhoenixV66DynamicTransfer { at: item.offset, dst, dwords, root, offset, index, original });

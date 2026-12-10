@@ -171,6 +171,19 @@ struct RtvInfo {
     heap_type: u32,
     base: u64,
     slots: Vec<Option<(u64, GraphicsHandle)>>,
+    /// Per-slot DSV descriptor identity (format, flags, mip slice) for
+    /// slots written by CreateDsv; parallel to `slots`. RTV slots and
+    /// uninitialized slots carry `None`. Recorded so read-only flags and
+    /// the selected subresource are preserved, not discarded.
+    dsv_views: Vec<Option<DsvViewMeta>>,
+}
+
+/// Descriptor identity recorded by CreateDsv for one DSV heap slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DsvViewMeta {
+    format: u32,
+    flags: u32,
+    mip_slice: u32,
 }
 const EMPTY_ROOT: [u8; 16] = [
     0x66, 0x6b, 0x4a, 0xc5, 0xdf, 0x72, 0xe8, 0x4e, 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14,
@@ -1808,7 +1821,10 @@ fn cxxviii_create_placed_resource_x(
         Some("clear-value")
     } else if a.r9 as u32 != u32::MAX {
         Some("initial-layout")
-    } else if a.rdx % 65536 != 0 {
+    } else if a.rdx % 64 != 0 {
+        // PHOENIX_V77_PLACED_SUBALIGN: the guest sub-allocates a 16-byte UAV
+        // buffer at heap offset 0xc0 (run 58 witness, base 0x1c579c6fc0);
+        // texture branches above keep their own 64 KiB checks.
         Some("base-alignment")
     } else if read32(&raw, 0) != 1 {
         Some("dimension")
@@ -3179,6 +3195,7 @@ fn new_rtv_heap_core(
     o.0.get_mut(&ptr).unwrap().rtv = Some(RtvInfo {
         heap_type,
         base,
+        dsv_views: vec![None; count as usize],
         slots,
     });
     o.0.get_mut(&ptr).unwrap().descriptor_backing = backing;
@@ -3200,7 +3217,7 @@ fn rtv_slot(o: &Objects, token: u64) -> Option<(u64, usize)> {
 /// view description. The list mirrors the resource formats `new_resource`
 /// admits plus the two sampled formats the renderer already handles.
 fn known_view_format(format: u32) -> bool {
-    matches!(format, 0 | 28 | 29 | 40 | 42 | 45 | 71 | 87 | 91)
+    matches!(format, 0 | 40 | 45 | 91) || TextureFormat::from_dxgi(format).is_some()
 }
 
 // Phoenix CXLIII: experimentally observed GPU-address-backed
@@ -4017,6 +4034,53 @@ fn stencil_srv_resource_compatible(
     resource_format == 19 && dimension == ResourceDimension::Texture2D && samples == Some(1)
 }
 
+// V77-D P0 (maintainer PE run, phoenix-v76-after-3098.log): the second
+// CreateDsv on the single-sample R32G8X24_TYPELESS placed depth resource
+// faulted the guest after its plane-one stencil SRV succeeded. The V36.8
+// attachment branch admitted only format 20 with every remaining
+// descriptor word zero.
+//
+// Reviewed against Microsoft's public D3D12/DXGI specifications
+// (DXGI_FORMAT in dxgiformat.h via Microsoft Learn; D3D12_DSV_FLAGS;
+// ID3D12Device::CreateDepthStencilView and D3D12_DEPTH_STENCIL_VIEW_DESC
+// remarks):
+// - A DSV cannot use a typeless format. DXGI_FORMAT_R32G8X24_TYPELESS is
+//   19, DXGI_FORMAT_D32_FLOAT_S8X24_UINT is 20,
+//   DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS is 21 (typeless: SRV only),
+//   DXGI_FORMAT_X32_TYPELESS_G8X24_UINT is 22 (typeless: SRV only), and
+//   DXGI_FORMAT_D32_FLOAT is 40.
+// - Valid DSV formats are typed depth formats only: D16_UNORM,
+//   D24_UNORM_S8_UINT, D32_FLOAT, D32_FLOAT_S8X24_UINT (and UNKNOWN,
+//   which inherits a non-typeless resource format — not applicable to
+//   this typeless resource). For an R32G8X24_TYPELESS Texture2D the
+//   compatible typed DSV formats are therefore 20 (depth+stencil) and
+//   40 (depth only).
+// - Flags combine D3D12_DSV_FLAG_READ_ONLY_DEPTH (1) and
+//   READ_ONLY_STENCIL (2). The stencil read-only bit is meaningless on a
+//   format with no stencil plane (40) and is rejected there.
+// - ViewDimension Texture2D (3) selects the TEX2D union member, whose
+//   only defined word is MipSlice; it must be inside the resource.
+//
+// Acceptance here is descriptor validation only. The recorded
+// DsvViewMeta preserves format/flags/mip-slice identity per slot (see
+// RtvInfo::dsv_views); a mip slice other than 0 or a read-only view is
+// recorded, not silently treated as the default view, and execution
+// paths that cannot honor it refuse explicitly.
+fn v368_typeless_dsv_view_accepted(
+    format: u32,
+    dimension: u32,
+    flags: u32,
+    mip_slice: u32,
+    mip_levels: u32,
+) -> bool {
+    let depth_only = format == 40; // DXGI_FORMAT_D32_FLOAT (no stencil)
+    (format == 20 || depth_only)
+        && dimension == 3
+        && flags & !3 == 0
+        && !(flags & 2 != 0 && depth_only)
+        && mip_slice < mip_levels.max(1)
+}
+
 fn read_srv_fields(
     memory: &GuestMemory,
     address: u64,
@@ -4431,7 +4495,10 @@ fn rtv_method(
                             // guest's placed 640x360 texture (rerun #30).
                             // PHOENIX_V70_SRV_FMT21: typeless depth-companion
                             // SRV (21) over the placed fmt19 depth texture.
-                            if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 {
+                            // PHOENIX_V77_SRV_FMT34: R16G16_FLOAT (34) for the
+                            // guest's placed 256x256 texture (run 50); the
+                            // resource-backed whitelist below mirrors this.
+                            if !matches!(format, 2|3|4|10|11|12|13|14|16|17|18|21|24|25|26|28|29|30|31|32|34|35|36|37|38|41|42|43|49|50|51|52|54|56|57|58|59|61|62|63|64|65|71|87|91) {
                                 return Err("unsupported Texture2D SRV format");
                             }
                         } else if buffer {
@@ -4456,6 +4523,26 @@ fn rtv_method(
                         // buffer resource; range validated in graphics.
                         // fields[] follows the Xbox SRV layout (first u64,
                         // count, stride) as in the RawSrvX trace.
+                        // PHOENIX_V77_TYPED_BUFFER_SRV: R32_UINT typed view
+                        // (stride zero, element count nonzero) over a placed
+                        // buffer; run 59 witness over the 16-byte UAV buffer.
+                        if format == 42 && fields[3] == 0 && fields[2] != 0 {
+                            let first_elem = u64::from(fields[0]) | (u64::from(fields[1]) << 32);
+                            let offset = first_elem.checked_mul(4).ok_or("typed buffer SRV offset overflow")?;
+                            let res = o.0.get(&a.rdx).ok_or("unknown SRV resource")?;
+                            let info = res.resource.as_ref().ok_or("SRV object is not a resource")?;
+                            if info.device_ptr != a.rcx {
+                                return Err("resource belongs to another device");
+                            }
+                            if info.dimension != ResourceDimension::Buffer {
+                                return Err("typed buffer SRV resource is not a buffer");
+                            }
+                            state.graphics.lock().unwrap()
+                                .create_r32_uint_buffer_shader_resource_view(
+                                    res.handle, offset, fields[2], CpuDescriptorHandle(a.r9))
+                                .map_err(|_| "typed buffer SRV range or destination rejected")?;
+                            return Ok(());
+                        }
                         if format != 0 || fields[3] == 0 || fields[2] == 0 {
                             return Err("unsupported resource-backed buffer SRV form");
                         }
@@ -4507,7 +4594,8 @@ fn rtv_method(
                             return Err("invalid SRV minimum LOD clamp");
                         }
                         // PHOENIX_V70_SRV_FMT42/26: see null-SRV whitelist above.
-                        if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 && !stencil_plane {
+                        // PHOENIX_V77_SRV_FMT34: R16G16_FLOAT likewise.
+                        if !matches!(format, 2|3|4|10|11|12|13|14|16|17|18|21|24|25|26|28|29|30|31|32|34|35|36|37|38|41|42|43|49|50|51|52|54|56|57|58|59|61|62|63|64|65|71|87|91) && !stencil_plane {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }
@@ -4631,8 +4719,10 @@ fn rtv_method(
                         // Texture2D, mip zero, no plane selection. The packed
                         // experimental encoding names Texture2D as value 3.
                         dim if dim == 4 || (dim == 3 && packed) => {
-                            if format != 28 {
-                                return Err("null Texture2D UAV requires R8G8B8A8_UNORM");
+                            // PHOENIX_V77_NULL_UAV_FMT: any typed format the
+                            // texture table names (run 55 batch formats).
+                            if TextureFormat::from_dxgi(format).is_none() {
+                                return Err("null Texture2D UAV requires a typed format");
                             }
                             if fields[2] != 0 {
                                 return Err("null Texture2D UAV requires mip zero");
@@ -4748,15 +4838,23 @@ fn rtv_method(
                         if fields[4] == 0 {
                             return Err("buffer UAV requires a nonzero element count");
                         }
-                        if format != 0 {
+                        // PHOENIX_V77_TYPED_BUFFER_UAV: R32_UINT typed view
+                        // (zeroDxbc stride word, 4-byte elements; run 60
+                        // witness over the 16-byte placed buffer).
+                        if format == 42 && fields[5] == 0 {
+                            UnorderedAccessViewDesc {
+                                element_count: fields[4],
+                                stride_bytes: 4,
+                            }
+                        } else if format != 0 {
                             return Err("typed buffer UAVs are unsupported");
-                        }
-                        if fields[5] == 0 {
+                        } else if fields[5] == 0 {
                             return Err("buffer UAV requires a nonzero structure stride");
-                        }
-                        UnorderedAccessViewDesc {
-                            element_count: fields[4],
-                            stride_bytes: fields[5],
+                        } else {
+                            UnorderedAccessViewDesc {
+                                element_count: fields[4],
+                                stride_bytes: fields[5],
+                            }
                         }
                     }
                     (4, ResourceDimension::Texture2D) => UnorderedAccessViewDesc {
@@ -4858,7 +4956,7 @@ fn rtv_method(
                 let (dst_hp, dst_i) = rtv_slot(&o, a.r8).ok_or(FAULT)?;
                 let (src_hp, src_i) = rtv_slot(&o, a.r9).ok_or(FAULT)?;
                 let cnt = count as usize;
-                let src_slice = {
+                let (src_slice, src_views) = {
                     let sh = o.0.get(&src_hp).ok_or(FAULT)?;
                     let sr = sh.rtv.as_ref().ok_or(FAULT)?;
                     if sh.parent != Some(a.rcx)
@@ -4869,7 +4967,10 @@ fn rtv_method(
                     {
                         return Err(FAULT);
                     }
-                    sr.slots[src_i..src_i + cnt].to_vec()
+                    (
+                        sr.slots[src_i..src_i + cnt].to_vec(),
+                        sr.dsv_views[src_i..src_i + cnt].to_vec(),
+                    )
                 };
                 let dh = o.0.get_mut(&dst_hp).ok_or(FAULT)?;
                 if dh.parent != Some(a.rcx) {
@@ -4884,6 +4985,7 @@ fn rtv_method(
                     return Err(FAULT);
                 }
                 dr.slots[dst_i..dst_i + cnt].copy_from_slice(&src_slice);
+                dr.dsv_views[dst_i..dst_i + cnt].copy_from_slice(&src_views);
                 return Ok(0);
             }
             Err(FAULT)
@@ -5051,6 +5153,8 @@ fn rtv_method(
                 }
                 o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] =
                     Some((0, GraphicsHandle::NULL));
+                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] =
+                    Some(DsvViewMeta { format, flags, mip_slice: mip });
                 return Ok(0);
             }
             let res = o.0.get(&a.rdx).ok_or(FAULT)?;
@@ -5062,19 +5166,41 @@ fn rtv_method(
                 return Err(FAULT);
             }
             if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&matches!(info.format,19|20)&&res.cxxviii_placed_desc.as_ref().is_some_and(|r|read32(r,36)==1) {
+                let mut meta=DsvViewMeta{format:20,flags:0,mip_slice:0};
                 if a.r8!=0 {let mut v=[0u8;16];m.read_bytes(a.r8,&mut v).map_err(ExitReason::MemoryFault)?;
-                    if read32(&v,0)!=20||read32(&v,4)!=3||v[8..].iter().any(|&b|b!=0){return Err(FAULT);}}
+                    meta=DsvViewMeta{format:read32(&v,0),flags:read32(&v,8),mip_slice:read32(&v,12)};
+                    if !v368_typeless_dsv_view_accepted(
+                        read32(&v, 0),
+                        read32(&v, 4),
+                        read32(&v, 8),
+                        read32(&v, 12),
+                        u32::from(info.mip_levels),
+                    ) {
+                        eprintln!(
+                            "[PHOENIX-V77-D-DSV] rejected typeless depth view format={} dimension={} flags={} mip_slice={} resource_format={} mip_levels={}",
+                            read32(&v, 0),
+                            read32(&v, 4),
+                            read32(&v, 8),
+                            read32(&v, 12),
+                            info.format,
+                            info.mip_levels
+                        );
+                        return Err(FAULT);
+                    }}
                 let h=res.handle;let dev=o.0.get(&a.rcx).filter(|x|x.kind==Kind::Device).ok_or(FAULT)?.handle;
                 state.graphics.lock().unwrap().phoenix_v368_validate_single_attachment(dev,h,true,20).map_err(|_|FAULT)?;
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i]=Some((a.rdx,h));return Ok(0);
+                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i]=Some((a.rdx,h));
+                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i]=Some(meta);return Ok(0);
             }
             // V18: MSAA views retain the existing native placement identity.
             if let Some(raw)=res.cxxviii_placed_desc.as_ref().filter(|r|read32(*r,36)>1) {
                 let depth=true;let format=if depth{20}else{28};let dimension=if depth{5}else{6};
                 let samples=read32(raw,36);
                 if read16(raw,28)!=1||read16(raw,30)!=1||samples!=4||info.format!=(if depth{19}else{28}){return Err(FAULT);}
+                let mut meta=DsvViewMeta{format,flags:0,mip_slice:0};
                 if a.r8!=0 {
                     let mut view=[0u8;16];let len=if depth{16}else{12};m.read_bytes(a.r8,&mut view[..len]).map_err(ExitReason::MemoryFault)?;
+                    meta.flags=read32(&view,8);
                     eprintln!("[PHOENIX-V18-ATTACHMENT] kind=CreateDsv format={} dimension={} flags_or_unused={} union={}",read32(&view,0),read32(&view,4),read32(&view,8),read32(&view,12));
                     // Read-only depth/stencil views are not a writable view.
                     if read32(&view,0)!=format||read32(&view,4)!=dimension||(depth&&read32(&view,8)!=0){return Err(FAULT);}
@@ -5082,9 +5208,11 @@ fn rtv_method(
                 let handle=res.handle;let device=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device).ok_or(FAULT)?.handle;
                 state.graphics.lock().unwrap().phoenix_v18_validate_attachment(device,handle,depth,format).map_err(|_|FAULT)?;
                 o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i]=Some((a.rdx,handle));
+                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i]=Some(meta);
                 eprintln!("[PHOENIX-V18-ATTACHMENT] kind=CreateDsv resource={:#x} samples={samples} dest={:#x} result=ok",a.rdx,a.r9);
                 return Ok(0);
             }
+            let mut meta = DsvViewMeta { format: info.format, flags: 0, mip_slice: 0 };
             if a.r8 != 0 {
                 let mut view = [0u8; 16];
                 m.read_bytes(a.r8, &mut view)
@@ -5093,16 +5221,28 @@ fn rtv_method(
                 let dimension = read32(&view, 4);
                 let flags = read32(&view, 8);
                 let mip = read32(&view, 12);
-                if format != info.format
+                // Typeless depth family (Microsoft Learn, DXGI_FORMAT /
+                // D3D12_DEPTH_STENCIL_VIEW_DESC): an R32G8X24_TYPELESS
+                // (19) or D32_FLOAT_S8X24_UINT (20) Texture2D admits the
+                // typed DSV formats 20 (depth+stencil) and 40
+                // (D32_FLOAT, depth only). READ_ONLY_STENCIL requires the
+                // stencil-carrying format 20. Typeless formats (19/21/22)
+                // are never admitted as DSV formats.
+                let typeless_depth_compat = matches!(info.format, 19 | 20)
+                    && matches!(format, 20 | 40)
+                    && !(format == 40 && flags & 2 != 0);
+                if (format != info.format && !typeless_depth_compat)
                     || dimension != 3
                     || flags & !3 != 0
                     || mip >= u32::from(info.mip_levels)
                 {
                     return Err(FAULT);
                 }
+                meta = DsvViewMeta { format, flags, mip_slice: mip };
             }
             let handle = res.handle;
             o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
+            o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(meta);
             Ok(0)
         }
         "ListClearDsv" => {
@@ -5132,6 +5272,17 @@ fn rtv_method(
             let info = res.resource.as_ref().ok_or(FAULT)?;
             if res.handle != handle || info.device_ptr != device {
                 return Err(FAULT);
+            }
+            // Read-only semantics are preserved per slot: clearing a plane
+            // the view declared read-only is refused, never silently
+            // performed as a writable clear.
+            let meta = heap.rtv.as_ref().unwrap().dsv_views[i];
+            if let Some(meta) = meta {
+                if (clear_flags & 1 != 0 && meta.flags & 1 != 0)
+                    || (clear_flags & 2 != 0 && meta.flags & 2 != 0)
+                {
+                    return Err(FAULT);
+                }
             }
             if res.cxxviii_placed_desc.as_ref().is_some_and(|r|read32(r,36)>1 || (std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&matches!(info.format,19|20)&&read32(r,36)==1)){
                 let list=o.0.get(&a.rcx).filter(|x|x.kind==Kind::List).ok_or(FAULT)?;
@@ -10583,6 +10734,35 @@ mod phoenix_iv_tests {
         assert!(!stencil_srv_resource_compatible(19, ResourceDimension::Buffer, Some(1)));
         assert!(!stencil_srv_resource_compatible(19, ResourceDimension::Texture2D, Some(4)));
         assert!(!stencil_srv_resource_compatible(19, ResourceDimension::Texture2D, None));
+    }
+
+    #[test]
+    fn v368_typeless_dsv_view_admits_documented_texture2d_variations() {
+        // Combined depth/stencil view (DXGI 20), plain and read-only.
+        assert!(v368_typeless_dsv_view_accepted(20, 3, 0, 0, 1));
+        assert!(v368_typeless_dsv_view_accepted(20, 3, 1, 0, 1));
+        assert!(v368_typeless_dsv_view_accepted(20, 3, 2, 0, 1));
+        assert!(v368_typeless_dsv_view_accepted(20, 3, 3, 0, 4));
+        // Depth-only typed view (DXGI 40 D32_FLOAT), read-only depth,
+        // mip slice 2 of 4.
+        assert!(v368_typeless_dsv_view_accepted(40, 3, 0, 0, 1));
+        assert!(v368_typeless_dsv_view_accepted(40, 3, 1, 2, 4));
+        // A DSV cannot use a typeless format (Microsoft Learn,
+        // D3D12_DEPTH_STENCIL_VIEW_DESC remarks): 19 (resource typeless),
+        // 21 and 22 (SRV-only typeless planes) all reject.
+        assert!(!v368_typeless_dsv_view_accepted(19, 3, 0, 0, 1));
+        assert!(!v368_typeless_dsv_view_accepted(21, 3, 0, 0, 1));
+        assert!(!v368_typeless_dsv_view_accepted(22, 3, 0, 0, 1));
+        // READ_ONLY_STENCIL on the stencil-less depth-only format rejects.
+        assert!(!v368_typeless_dsv_view_accepted(40, 3, 2, 0, 1));
+        assert!(!v368_typeless_dsv_view_accepted(40, 3, 3, 0, 1));
+        // Outside the bounded case: other formats, dimensions, flag bits,
+        // and mip slices at or past the resource's mip count.
+        assert!(!v368_typeless_dsv_view_accepted(28, 3, 0, 0, 1));
+        assert!(!v368_typeless_dsv_view_accepted(20, 4, 0, 0, 1));
+        assert!(!v368_typeless_dsv_view_accepted(20, 3, 4, 0, 1));
+        assert!(!v368_typeless_dsv_view_accepted(20, 3, 0, 1, 1));
+        assert!(!v368_typeless_dsv_view_accepted(20, 3, 0, 4, 4));
     }
 
     #[test]

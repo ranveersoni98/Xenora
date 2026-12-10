@@ -254,7 +254,7 @@ impl GraphicsContext {
         if record.roots.len()!=record.root_count as usize||record.used.len()!=record.resource_count as usize||record.roots.len()>64||record.used.len()>64{return Err(GraphicsError::InvalidDescriptor);}
         // A descriptor-table stage legitimately performs `s_buffer_load` reads.
         // A stage that names no table root must still present raw pointer loads.
-        let allow_descriptors=record.roots.iter().any(|r|r.kind==3);
+        let allow_descriptors=record.roots.iter().any(|r|matches!(r.kind,3|5));
         let code=xenora_shader::phoenix_v33b_graphics_code(code,record.wave32).map_err(GraphicsError::Unsupported)?;
         let (mut extents,mut dynamic_roots)=xenora_shader::phoenix_v66_stage_pointers(code,allow_descriptors,phoenix_v66_dynamic_smem_enabled()).map_err(GraphicsError::Unsupported)?;
         // PHOENIX_V65_SCALAR_SSA: only the numeric native table path opts in.
@@ -283,7 +283,7 @@ impl GraphicsContext {
                     (bytes,PhoenixV44Source::Direct{parameter,register:*register,space:*space,kind:*kind,dynamic})
                 }
                 // Table CBVs are derived once per used record, below.
-                (Binding::Table(_),3)=>continue,
+                (Binding::Table(_),3|5)=>continue,
                 // Sampler heaps carry no CBV; reject only when referenced.
                 (_,6)=>continue,
                 _=>return Err(phoenix_v44_unsupported(&format!("root kind={} root_slot={} register={} words={} binding={:?}",r.kind,r.root_slot,r.register,r.words,p.binding))),
@@ -320,7 +320,7 @@ impl GraphicsContext {
                     // lifter, and live root dwords by phoenix_v44_constants.
                     continue;
                 }
-                (3,2)=>{
+                (3|5,2)=>{
                     let parameter=usize::from(u.root_slot);
                     let p=layout.model.parameters.get(parameter).ok_or(GraphicsError::InvalidDescriptor)?;
                     let Binding::Table(ranges)=&p.binding else{return Err(GraphicsError::InvalidDescriptor);};
@@ -389,7 +389,7 @@ impl GraphicsContext {
                     }
                     continue;
                 },
-                (3,0|1)|(4,1)=>continue, // separately resolved by V46 sample plan
+                (3|5,0|1)|(4,1)=>continue, // separately resolved by V46 sample plan
                 (3,k)=>return Err(phoenix_v44_unsupported(&format!("descriptor-table used kind={k} (Srv/Sampler/Uav) root_slot={} register={}",u.root_slot,u.register))),
                 (6,k)=>return Err(phoenix_v44_unsupported(&format!("sampler-heap used kind={k} root_slot={} register={}",u.root_slot,u.register))),
                 (rk,k)=>return Err(phoenix_v44_unsupported(&format!("used kind={k} root_kind={rk} root_slot={} register={}",u.root_slot,u.register))),
@@ -403,7 +403,7 @@ impl GraphicsContext {
             let seq = { let e = dyn_seq.entry(t.dst).or_insert(0); let v = *e; *e += 1; v };
             if record.roots.iter().any(|r| r.kind == 6 && r.user_data == t.root) { continue; }
             if !phoenix_v64_enabled(){return Err(phoenix_v44_unsupported("V66 dynamic descriptor requires the V64 native table path"));}
-            let mut roots=record.roots.iter().filter(|r|r.kind==3&&r.user_data==t.root);
+            let mut roots=record.roots.iter().filter(|r|matches!(r.kind,3|5)&&r.user_data==t.root);
             let r=roots.next().ok_or(GraphicsError::InvalidDescriptor)?;
             if roots.next().is_some()||!matches!(r.words,1|2){return Err(GraphicsError::InvalidDescriptor);}
             let parameter=usize::from(r.root_slot);
@@ -1117,7 +1117,7 @@ fn phoenix_v50_relocate_stage(code:&[u8],record:&crate::cci::NativeRecordCensus)
     // PHOENIX_V57_COMPACT_ROOT: use actual metadata, not a guessed address.
     let mut compact_roots=Vec::new();
     for (i,u) in record.used.iter().enumerate(){
-        if u.root_kind!=3 || !matches!(u.kind,0|1|2){continue;}
+        if !matches!(u.root_kind,3|5) || !matches!(u.kind,0|1|2){continue;}
         let r=phoenix_v46_matching_root(record,u)?;
         if !matches!(r.words,1|2)||!matches!(u.descriptor_words,4|8){return Err(GraphicsError::InvalidDescriptor);}
         let offset=u.table_offset_dwords.checked_mul(4).ok_or(GraphicsError::InvalidDescriptor)?;
@@ -1131,13 +1131,13 @@ fn phoenix_v50_relocate_stage(code:&[u8],record:&crate::cci::NativeRecordCensus)
             }
         }
     }
-    if compact_roots.iter().any(|&r|record.roots.iter().any(|p|p.kind==3&&p.user_data==r&&p.words!=1)){
+    if compact_roots.iter().any(|&r|record.roots.iter().any(|p|matches!(p.kind,3|5)&&p.user_data==r&&p.words!=1)){
         return Err(GraphicsError::InvalidDescriptor);
     }
     // PHOENIX_V66_DYNAMIC_DESCRIPTORS: prove dynamic table loads on the
     // original stream, before V58 rewrites any static transfer.
-    let table_roots:Vec<u8>=record.roots.iter().filter(|r|r.kind==3&&matches!(r.words,1|2)).map(|r|r.user_data).collect();
-    let compact_table_roots:Vec<u8>=record.roots.iter().filter(|r|r.kind==3&&r.words==1).map(|r|r.user_data).collect();
+    let table_roots:Vec<u8>=record.roots.iter().filter(|r|matches!(r.kind,3|5)&&matches!(r.words,1|2)).map(|r|r.user_data).collect();
+    let compact_table_roots:Vec<u8>=record.roots.iter().filter(|r|matches!(r.kind,3|5)&&r.words==1).map(|r|r.user_data).collect();
     let mut dynamic=xenora_shader::phoenix_v66_dynamic_table_loads(code,&table_roots,&compact_table_roots).map_err(|e|GraphicsError::BackendError(format!("V66 {} dynamic descriptor: {e}",record.slot)))?;
     // PHOENIX_V70_DYNAMIC_SAMPLER: guest pixel shaders select sampler
     // descriptors dynamically through a compact one-word kind-6 root

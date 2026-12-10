@@ -2835,6 +2835,22 @@ impl super::ObjectState {
         files_used_bytes(&self.files)
     }
 
+    /// Install `bytes` as the whole content of a drive file, replacing any
+    /// previous content (including a longer previous file, which has no
+    /// truncation operation). Harness-oriented helper for fixtures.
+    pub(super) fn install_drive_file(&mut self, path: &str, bytes: &[u8]) {
+        let key = path.replace('/', "\\").to_ascii_lowercase();
+        let storage = self
+            .files
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(SparsePageStorage::default())))
+            .clone();
+        let mut data = storage.lock().expect("synthetic file");
+        let mut replacement = SparsePageStorage::default();
+        let _ = replacement.write_at(0, bytes);
+        *data = replacement;
+    }
+
     pub(super) fn drive_is_readonly(&self, path: &str) -> bool {
         let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
         self.readonly.contains(canonical) || self.cxiii_streams.contains_key(canonical)

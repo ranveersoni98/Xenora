@@ -11,3 +11,12 @@ fn phoenix_v37_0_bgra_clear_upload_readback(){
     gpu.phoenix_v370_write_bgra(&t,&src).unwrap();assert_eq!(gpu.phoenix_v370_read_color(&t).unwrap(),src);
     assert!(gpu.phoenix_v370_write_bgra(&t,&src[..4]).is_err());
 }
+#[test]
+fn phoenix_v77_fmt34_r16g16_float_placement(){
+    // DXGI 34 (R16G16_FLOAT) placed single-sample textures must be admitted
+    // natively as RG16Float; refusal surfaced as DXGI_ERROR_INVALID_CALL to
+    // the guest, which then trapped on its null check (run 49 witness).
+    let gpu=NativeCompute::new().unwrap();
+    assert!(gpu.phoenix_v370_place_typed(17,9,1,false,65536,None,34,1).is_ok());
+    assert!(gpu.phoenix_v370_place_typed(17,9,1,false,4,None,34,1).is_err());
+}

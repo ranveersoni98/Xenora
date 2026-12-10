@@ -464,3 +464,60 @@ single-sample placement with exact Metal equivalent `RG16Float`
 `phoenix_v77_fmt34_r16g16_float_placement` plus the existing fmt87 test:
 2 passed on this host. Binary rebuilt; run 50 launched to verify the guest
 progresses past the former INT3.
+
+## Status update — runs 50–58: format sequence cleared, sampler gates cleared (2026-12-10 18:47)
+
+The original INT3 (`0x150cc2834`, runs ≤47) is fixed and gone. The guest
+then walked a warmup sequence, one evidenced blocker per run, each fixed
+from its own log evidence and pushed:
+
+| Run | Terminal blocker | Fix (commit) |
+| --- | --- | --- |
+| 50 | `CreateSrv` fmt34 "unsupported Texture2D SRV format" | `337730f3c` placement RG16Float; `9e7cd1a5b` SRV `TextureFormat::Rg16Float` |
+| 51 | `CreatePlacedResourceX` fmt35 R16G16_UNORM mismatch → same INT3 | `8b5c120a2` RG16Unorm placement + SRV |
+| 52 | fmt16 R32G32_FLOAT (256B_D branch) mismatch → INT3 `0x151647d03` | `17b959eff` RG32Float (8 B texel in size model) |
+| 53 | fmt41 R32_FLOAT mismatch | `7295ee6e7` R32Float |
+| 54 | single-sample fmt28 RGBA8 3840x2160 mismatch (28 was MSAA-only) | `e14e06f52` batch: all 30 typed DXGI formats admitted for placement (exact Metal equivalents, per-format texel sizes) + SRV variants/whitelists + null-UAV/view-format table |
+| 55 | `CreateSamplerX` word 6–8 = 4 (BORDER) outside observed set | `cd85fbac9` address modes 1..=5 admitted (BORDER/MIRROR_ONCE already mapped downstream) |
+| 56 | same sampler, word 20 = f32 1.0 | `1ab3233d3` word 20 admits 0 / 1.0f |
+| 57 | same sampler, words 17–19 = f32 1.0 (border colour) | `975d0f399` words 17..=20 admit 0/1.0f; translation now carries border colour; batch null-UAV + `known_view_format` |
+| 58 | samplers pass; new INT3 `0x1506eb888` after `CreatePlacedResourceX` (r9=0xffffffff) rejected `base-alignment` | **open, next fix** |
+
+Run 58 facts: no `format/sample mismatch` anywhere (batch complete for the
+evidenced sequence: 2,3,4,10,11,12,13,14,16,17,18,24,25,26,28,29,30,31,32,
+34,35,36,37,38,41,42,43,49,50,51,52,54,56,57,58,59,61,62,63,64,65,87);
+all 30 sampler creations pass including BORDER/white-border; entry steps
+1,769,783,117; still `frames=1 last_draws=0` — **no drawn frame yet, no
+30fps/10-minute claim**. Census unchanged: DECODE=0 RELOCATE=30 POINTER=12
+RESOURCE=0 EXECUTION=48.
+
+### Immediate next blocker (run 58, for the next session)
+
+Final service: `CreatePlacedResourceX` caller `0x15006dd8b`,
+rcx=device, rdx=heap base `0x1c579c6fc0` (not 64 KiB aligned),
+r9=`0xffffffff`, returns `0x887a0004`; log line
+`[phoenix-cxxix] placed rejected reason=base-alignment` (the buffer
+placement path in `cxxviii_create_placed_resource_x` requires
+`a.rdx % 65536 == 0`). Guest then traps at `0x1506eb888`. Fix direction:
+admit sub-64KiB heap offsets for the buffer class with the alignment the
+allocation-info model actually promises for this descriptor (query the
+guest-observed `GetResourceAllocationInfo2X` alignment for the same
+shape first — do not just drop the check), then rerun. Witnesses already
+in tree: `[v77d-int3]` DBT gate witness, `[seh-ret]`/`[seh-strings]`.
+
+### Verification state at handoff
+
+- `xenora-metal` GPU tests (`phoenix_v37_0_bgra`, incl. fmt34/35/16/41
+  placement): 2 passed on this host.
+- `xenora-loader --lib graphics`: 142 passed; `--lib sampler`: 14 passed;
+  `--lib exception`: 67 passed; `--lib dbt`: 147 passed.
+- All commits pushed to `origin/feat/phoenix-v77-d-infinity` (tip
+  `975d0f399` + this file). PE runs used `artifacts/v77/launchNN.sh`
+  (v77 worktree binary, arm64) with `$PE` from
+  `~/.xenora-session/phoenix-env.zsh` — the Xenora-phoenix
+  `phoenix-v76-launch.sh` points at a stale v76 binary and was not used.
+- Clean-room: external repos (larp et al.) were read at arm's length
+  (public README only); no source cloned, copied, or adapted. Guest
+  disassembly was local analysis only; no guest bytes/code in this repo.
+- Telemetry: guest multipart assembly observed on the faulting thread is
+  guest-internal; Xenora's `XErrorReport` remains local-capture-only.

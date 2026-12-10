@@ -223,6 +223,28 @@ fn compressed_multi_megabyte_frame_decodes_matches_at_bounded_cost() {
 }
 
 #[test]
+fn compressed_blocks_append_around_an_uncompressed_block() {
+    let pattern: [u8; 64] = std::array::from_fn(|index| index as u8 ^ 0x35);
+    let first = compressed_periodic_block(&pattern, 64 * 1024);
+    let last_len = 128;
+    let last = compressed_periodic_block(&pattern, last_len);
+    let raw = b"original raw block between compressed blocks";
+    let mut frame = Vec::from([0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82]);
+    frame.extend_from_slice(&(first.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&first);
+    frame.extend_from_slice(&((raw.len() as u32) | 0x8000_0000).to_le_bytes());
+    frame.extend_from_slice(raw);
+    frame.extend_from_slice(&(last.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&last);
+    frame.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut expected: Vec<u8> = (0..64 * 1024).map(|i| pattern[i % 64]).collect();
+    expected.extend_from_slice(raw);
+    expected.extend((0..last_len).map(|i| pattern[i % 64]));
+    assert_eq!(decode_lz4_frame(&frame).expect("mixed frame"), expected);
+}
+
+#[test]
 fn empty_public_vector_and_exact_footer_are_accepted() {
     let frame = unhex(&["04224d186440a700000000055dcc02"]);
     assert_eq!(decode_lz4_frame(&frame).expect("empty frame"), b"");

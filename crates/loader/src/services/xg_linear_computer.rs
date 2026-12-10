@@ -366,7 +366,32 @@ pub(super) fn validate_descriptor(d: &[u8; 56]) -> Result<u32, u64> {
 
 #[allow(dead_code)]
 pub(crate) fn compute_surface_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
-    parse(d)
+    // Alloc2 display layout words 0x102/0x106/0x10A (0x100 | AddrLib modes
+    // 2/6/10 = SW_256B_D/SW_4KB_D/SW_64KB_D; public GFX10 models group them
+    // with the standard modes 1/5/9 by block size: 256 B/4 KiB/64 KiB).
+    // Their tile byte counts and alignments are therefore the same
+    // per-mip padded totals `parse` computes for the standard counterpart,
+    // so sizing reuses that computation with only the layout word swapped.
+    // Allocation metadata only: the intra-tile element-offset pattern of a
+    // display mode differs from the standard mode, and `parse` (the texture
+    // computer / layout-serialization path) still rejects these words, so
+    // no detile or texel-offset claim is made for them here. Every other
+    // `parse` bound (2D dimension, single sample, element-format subset,
+    // resource flags, requested alignment) applies unchanged.
+    let layout = u32::from_le_bytes(d[44..48].try_into().unwrap());
+    let standard_equivalent: u32 = match layout {
+        0x102 => 0x101,
+        0x106 => 0x105,
+        0x10a => 0x109,
+        _ => {
+            return parse(d)
+                .ok()
+                .map(|(layout, _)| (layout.total_bytes, layout.alignment));
+        }
+    };
+    let mut equivalent = *d;
+    equivalent[44..48].copy_from_slice(&standard_equivalent.to_le_bytes());
+    parse(&equivalent)
         .ok()
         .map(|(layout, _)| (layout.total_bytes, layout.alignment))
 }
@@ -954,6 +979,79 @@ mod tests {
         assert!(disjoint(10, 10, 20, 8));
         assert!(!disjoint(10, 10, 19, 8));
         assert!(!disjoint(u64::MAX, 1, 0, 1));
+    }
+    #[test]
+    fn alloc2_display_modes_allocate_like_standard_geometry() {
+        // Layout words 0x102/0x106/0x10A are 0x100 | modes 2/6/10
+        // (SW_256B_D/SW_4KB_D/SW_64KB_D): same block sizes as standard
+        // modes 1/5/9, so allocation totals match the standard geometry.
+        // Expected bytes are the R8 256x128 witness literals already used
+        // for the standard modes above.
+        fn desc2d(w: u64, h: u32, fmt: u32, layout: u32, layers: u16, mips: u16) -> [u8; 56] {
+            let mut d = [0u8; 56];
+            d[0..4].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+            d[16..24].copy_from_slice(&w.to_le_bytes());
+            d[24..28].copy_from_slice(&h.to_le_bytes());
+            d[28..30].copy_from_slice(&layers.to_le_bytes());
+            d[30..32].copy_from_slice(&mips.to_le_bytes());
+            d[32..36].copy_from_slice(&fmt.to_le_bytes());
+            d[36..40].copy_from_slice(&1u32.to_le_bytes()); // samples
+            d[44..48].copy_from_slice(&layout.to_le_bytes());
+            d
+        }
+        for (display, standard, bytes, alignment) in [
+            (0x102u32, 0x101u32, 32768u64, 256u64),
+            (0x106, 0x105, 32768, 4096),
+            (0x10a, 0x109, 65536, 65536),
+        ] {
+            let d = desc2d(256, 128, 61, display, 1, 1);
+            assert_eq!(
+                compute_surface_allocation(&d),
+                Some((bytes, alignment)),
+                "layout {display:#x}"
+            );
+            assert_eq!(
+                compute_surface_allocation(&d),
+                compute_surface_allocation(&desc2d(256, 128, 61, standard, 1, 1))
+            );
+            // Allocation metadata only: the texture-computer parse path
+            // (texel offsets, layout serialization) still rejects the
+            // display words.
+            assert_eq!(parse(&d), Err(UNSUPPORTED), "layout {display:#x}");
+        }
+        // Mip chain and array layers follow the standard 4 KiB geometry:
+        // RGBA8 64x64, mip1 32x32, 2 layers -> (4 + 1 tiles) * 4096 * 2.
+        let chain = desc2d(64, 64, 28, 0x106, 2, 2);
+        assert_eq!(compute_surface_allocation(&chain), Some((40960, 4096)));
+        let mut aligned = chain;
+        aligned[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(
+            compute_surface_allocation(&aligned),
+            Some((40960, 4096))
+        );
+        let mut misaligned = chain;
+        misaligned[8..16].copy_from_slice(&256u64.to_le_bytes());
+        assert_eq!(compute_surface_allocation(&misaligned), None);
+        // Bounds inherited from the standard path stay in force.
+        for (offset, value) in [(0usize, 2u32), (0, 4), (36, 2), (48, 0x300000), (32, 71)] {
+            let mut bad = chain;
+            bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                compute_surface_allocation(&bad),
+                None,
+                "offset {offset} value {value:#x}"
+            );
+        }
+        // Unmodeled mode numbers in 0x100..=0x111 stay rejected.
+        for layout in [
+            0x103u32, 0x107, 0x108, 0x10b, 0x10c, 0x10d, 0x10e, 0x10f, 0x110, 0x111,
+        ] {
+            assert_eq!(
+                compute_surface_allocation(&desc2d(64, 64, 28, layout, 1, 1)),
+                None,
+                "layout {layout:#x}"
+            );
+        }
     }
 }
 

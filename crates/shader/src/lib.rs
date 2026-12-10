@@ -9956,27 +9956,14 @@ fn phoenix_v58_relocate_impl(code:&[u8],origins:&[PhoenixV50DescriptorOrigin],co
                 }
                 return Err("V50 relocation requires straight-line control flow");
             }
-            if prev_mixed_cmp && !is_vcc_masklogic && !matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }) {
-                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                    static FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                    if FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-                        eprintln!("[PHOENIX-V50-MIXED-TRACE] at={:#x} instr={} prev_mixed=1", item.offset, item.instruction);
-                    }
-                }
-                return Err("V50 relocation requires straight-line control flow");
-            }
-            if prev_vcc_masklogic && !matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }) {
-                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                    static FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                    if FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-                        eprintln!("[PHOENIX-V50-VCCLOGIC-TRACE] at={:#x} instr={} prev_vcc_masklogic=1", item.offset, item.instruction);
-                    }
-                }
-                return Err("V50 relocation requires straight-line control flow");
-            }
             prev_cmpx = matches!(item.instruction, Instruction::NativeCmpxEqU32 { .. } | Instruction::NativeCmpxEqU32Mixed { .. } | Instruction::NativeCmpxF32 { .. });
-            prev_vcc_masklogic = is_vcc_masklogic && prev_mixed_cmp;
-            prev_mixed_cmp = matches!(item.instruction, Instruction::NativeCmpVop3Mixed { .. });
+            // V77-D: guest schedulers interleave ordinary vector work
+            // between a mixed compare, its masklogic-to-VCC, and the
+            // branch. The predicate lives in the lifter's SSA state
+            // (lane_vcc + last_cmp_sdst, both enforced there), so these
+            // flags stay sticky instead of demanding adjacency.
+            if is_vcc_masklogic && prev_mixed_cmp { prev_vcc_masklogic = true; }
+            if matches!(item.instruction, Instruction::NativeCmpVop3Mixed { .. }) { prev_mixed_cmp = true; }
         }
         // PHOENIX_V55_OPERANDS: both halves must trace to the same entry pair.
         let root_of=|base:u8|->Option<u8>{

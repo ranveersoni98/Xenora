@@ -1523,9 +1523,8 @@ pub extern "C" fn xenora_session_audio_init(
         slot.audio.format = format;
         slot.audio.queue.clear();
         slot.audio.underruns = 0;
-        slot.audio.total_submitted_bytes = 0;
-        slot.audio.volume = 1.0;
-        slot.audio.muted = false;
+        // Volume, mute state and the cumulative submitted-byte count are
+        // preserved across reinitialization, as documented in xenora.h.
         XENORA_OK
     })
 }
@@ -2554,7 +2553,10 @@ mod tests {
     #[test]
     fn invalid_stale_and_double_destroyed_handles_are_rejected() {
         let _serial = serial();
-        for bogus in [0, u64::MAX, 0xFFFF_FFFF, 1 << 32] {
+        // 2 << 32 carries an even (retired) generation, which no live slot
+        // can have; 1 << 32 would be slot 0's first-ever handle, valid
+        // whenever that slot is live.
+        for bogus in [0, u64::MAX, 0xFFFF_FFFF, 2 << 32] {
             assert_eq!(
                 xenora_session_destroy(bogus),
                 XENORA_INVALID_HANDLE,

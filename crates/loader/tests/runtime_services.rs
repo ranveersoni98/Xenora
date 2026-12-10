@@ -2773,11 +2773,14 @@ fn formatted_output_refuses_what_it_cannot_print_correctly() {
     }
     quiet(&guest);
 
-    // Wide characters and strings are valid and not modelled, and nothing
-    // before them is written.
-    for format in [&b"%ls"[..], b"ok %d then %S", b"%f then %lc", b"%S", b"%lc"] {
-        let (_, exit) = print_with(&mut guest, MINGW_OPTIONS, out, format, &[1, 2]);
-        assert_eq!(exit, LIMIT, "{}", String::from_utf8_lossy(format));
+    // Wide characters and strings are modelled with the measured
+    // Windows-1252 default conversion (crt_format.rs): an unreadable
+    // wide-string pointer faults exactly like an unreadable %s. The valid
+    // wide cases are exercised after the quiet/errno checks below, so this
+    // section's no-output expectation is unchanged.
+    for format in [&b"%ls"[..], b"%S"] {
+        let (_, exit) = print_with(&mut guest, MINGW_OPTIONS, out, format, &[1]);
+        assert!(matches!(exit, ExitReason::MemoryFault(_)), "{exit:?}");
     }
     // Option bits that change how the format is read or that belong to the
     // buffer functions, and unknown bits.
@@ -2812,6 +2815,15 @@ fn formatted_output_refuses_what_it_cannot_print_correctly() {
     quiet(&guest);
     // None of the stops set errno.
     assert_eq!(guest.errno(), 0);
+
+    // Valid wide conversions print: %ls reads a UTF-16LE string and %lc a
+    // wide character, both converted with the measured default encoding.
+    let wide = place_wide(&mut guest, STRINGS, "hi");
+    let (count, exit) = print_with(&mut guest, MINGW_OPTIONS, out, b"%ls", &[wide]);
+    assert_eq!((count, exit), (2, ExitReason::Halt));
+    let (count, exit) = print_with(&mut guest, MINGW_OPTIONS, out, b"%lc", &[u64::from(b'A')]);
+    assert_eq!((count, exit), (1, ExitReason::Halt));
+    assert_eq!(guest.state.standard_output(), b"hiA");
 
     // A guest that never asked for its streams has none to write to.
     let mut fresh = Guest::new();

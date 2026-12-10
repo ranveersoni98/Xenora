@@ -4492,7 +4492,10 @@ fn rtv_method(
                             // guest's placed 640x360 texture (rerun #30).
                             // PHOENIX_V70_SRV_FMT21: typeless depth-companion
                             // SRV (21) over the placed fmt19 depth texture.
-                            if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 {
+                            // PHOENIX_V77_SRV_FMT34: R16G16_FLOAT (34) for the
+                            // guest's placed 256x256 texture (run 50); the
+                            // resource-backed whitelist below mirrors this.
+                            if format != 28 && format != 71 && format != 10 && format != 34 && format != 42 && format != 26 && format != 62 && format != 21 {
                                 return Err("unsupported Texture2D SRV format");
                             }
                         } else if buffer {
@@ -4568,7 +4571,8 @@ fn rtv_method(
                             return Err("invalid SRV minimum LOD clamp");
                         }
                         // PHOENIX_V70_SRV_FMT42/26: see null-SRV whitelist above.
-                        if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 && !stencil_plane {
+                        // PHOENIX_V77_SRV_FMT34: R16G16_FLOAT likewise.
+                        if format != 28 && format != 71 && format != 10 && format != 34 && format != 42 && format != 26 && format != 62 && format != 21 && !stencil_plane {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }

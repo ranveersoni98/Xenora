@@ -1527,9 +1527,6 @@ fn lift(
                 Instruction::Interpolate { .. } | Instruction::InterpolateMove { .. } => {
                     return Err(CompileError::Verify { offset: n.offset, reason: "interpolation inside a loop body is unsupported" });
                 }
-                Instruction::ScalarNop { cycles } if cycles & 0xf000 == 0x8000 => {
-                    return Err(CompileError::Verify { offset: n.offset, reason: "descriptor transfer inside a loop body is unsupported" });
-                }
                 _ => {}
             }
         }

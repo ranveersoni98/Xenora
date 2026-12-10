@@ -169,6 +169,7 @@ pub fn phoenix_v66_dynamic_table_loads(
     // same rule as V50 relocation); loop-invariant provenance survives,
     // and an enclosing region stays open across the loop.
     let mut loop_written: std::collections::HashMap<usize, [bool; 256]> = std::collections::HashMap::new();
+    let mut loop_ranges: std::collections::HashMap<usize, (usize, [bool; 256])> = std::collections::HashMap::new();
     for (idx, item) in decoded.iter().enumerate() {
         let Some(target) = item.branch_target() else { continue };
         if target >= item.offset { continue; }
@@ -180,6 +181,7 @@ pub fn phoenix_v66_dynamic_table_loads(
             }
         }
         loop_written.insert(target, written);
+        loop_ranges.insert(target, (item.offset, written));
     }
     let mut loop_snapshots: std::collections::HashMap<usize, ([Option<PhoenixV66Index>; 256], [Option<u8>; 256], [bool; 256])> =
         std::collections::HashMap::new();
@@ -277,7 +279,16 @@ pub fn phoenix_v66_dynamic_table_loads(
                 let region_unproven = regions.last().is_some_and(|(_, written)| {
                     written[lo] || written[lo + 1] || written[usize::from(soffset)]
                 });
-                if !region_unproven {
+                // V77-D: a transfer recorded inside a loop body replays
+                // every iteration with the same bound slot; admit it only
+                // when the root pair and every entry leaf of the index
+                // expression are loop-invariant.
+                let loop_invariant = loop_ranges.iter().all(|(header, (backedge, written))| {
+                    if !(*header <= item.offset && item.offset < *backedge) { return true; }
+                    !written[lo] && !written[lo + 1] && !written[usize::from(root)] && !written[usize::from(root) + 1]
+                        && !index.steps().iter().any(|st| matches!(st, PhoenixV66Step::Entry(r) if written[usize::from(*r)]))
+                });
+                if !region_unproven && loop_invariant {
                     let mut original = [0u8; 8];
                     original.copy_from_slice(&code[item.offset..item.offset + 8]);
                     out.push(PhoenixV66DynamicTransfer { at: item.offset, dst, dwords, root, offset, index, original });

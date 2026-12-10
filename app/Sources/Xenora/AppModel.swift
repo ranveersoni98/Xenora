@@ -14,6 +14,44 @@
 import AppKit
 import Foundation
 
+/// Persisted audio environment choices (stable docs/configuration.md vars).
+/// nil means "inherit the launch environment"; a set value is passed only to
+/// subprocesses the app creates (program runs and tools), never written back
+/// into the app's own environment.
+@MainActor
+@Observable
+final class AudioSettingsStore {
+    private let defaults: UserDefaults
+    var onChange: (@MainActor () -> Void)?
+
+    var output: String? {
+        didSet { persist(); onChange?() }
+    }
+
+    var interpolation: String? {
+        didSet { persist(); onChange?() }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        output = defaults.string(forKey: "AudioOutputSetting")
+        interpolation = defaults.string(forKey: "AudioInterpolationSetting")
+    }
+
+    private func persist() {
+        if let output { defaults.set(output, forKey: "AudioOutputSetting") }
+        else { defaults.removeObject(forKey: "AudioOutputSetting") }
+        if let interpolation { defaults.set(interpolation, forKey: "AudioInterpolationSetting") }
+        else { defaults.removeObject(forKey: "AudioInterpolationSetting") }
+    }
+
+    func settings() -> AudioOutputSettings {
+        AudioOutputSettings(output: output, interpolation: interpolation)
+    }
+
+    func overrides() -> [String: String] { settings().environmentOverrides() }
+}
+
 @MainActor
 final class AppModel {
     /// The runtime library's interface check, made once per launch.
@@ -32,6 +70,9 @@ final class AppModel {
     let audio: AudioVfsPlaybackModel
     /// The persistent local application library.
     let library: LibraryModel
+    let launchProfiles: LaunchProfileStore
+    let audioSettings: AudioSettingsStore
+    let tools: BundledToolModel
 
     init(
         defaults: UserDefaults = .standard,
@@ -58,6 +99,16 @@ final class AppModel {
         fixtures = FrameModel()
         self.frameLoop = frameLoop ?? FrameLoopModel()
         self.audio = audio ?? AudioVfsPlaybackModel.playingFixturePreview()
+        launchProfiles = LaunchProfileStore(defaults: defaults)
+        let audioStore = AudioSettingsStore(defaults: defaults)
+        audioSettings = audioStore
+        tools = BundledToolModel()
+        programRun.environmentOverrides = audioStore.overrides()
+        tools.environmentOverrides = audioStore.overrides()
+        audioStore.onChange = { [weak programRun, weak tools = self.tools] in
+            programRun?.environmentOverrides = audioStore.overrides()
+            tools?.environmentOverrides = audioStore.overrides()
+        }
     }
 }
 
@@ -79,5 +130,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.first else { return }
         app.inspection.inspect(url)
+    }
+
+    /// Stop any in-flight program run so quitting the app leaves no orphan
+    /// worker: the token sends SIGTERM, then SIGKILL after a grace period.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        app.programRun.stop()
+        app.tools.cancel()
+        return .terminateNow
     }
 }

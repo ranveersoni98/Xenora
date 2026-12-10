@@ -710,6 +710,9 @@ fn render_sampled(
         TextureFormat::Rg16Unorm => Err(GraphicsError::Unsupported(
             "two-component unorm (R16G16_UNORM) texture sampling in the native RGBA8 renderer",
         )),
+        TextureFormat::Rg32Float => Err(GraphicsError::Unsupported(
+            "two-component float (R32G32_FLOAT) texture sampling in the native RGBA8 renderer",
+        )),
         TextureFormat::R11G11B10Float => Err(GraphicsError::Unsupported(
             "packed-float (R11G11B10_FLOAT) texture sampling in the native RGBA8 renderer",
         )),

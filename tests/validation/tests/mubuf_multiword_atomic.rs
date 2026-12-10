@@ -171,6 +171,53 @@ fn load_cases() -> Vec<Case> {
             family: "load",
             label: format!("buffer_load_dwordx4 len {len}"),
             code: words(&code),
+            input: data.clone(),
+            expected,
+        });
+
+        // Unaligned multiword loads: ISA §3.6.4 imposes no VGPR alignment
+        // restriction on pair operations and §3.6.1 requires only an
+        // in-range destination span, so odd (x2) and non-quad-aligned (x4)
+        // data registers execute with the same component semantics.
+        // v[3:4] = the addressed word pair; v6 = v3 + v4; store v6.
+        let mut code = load_program(LOAD_X2, 3);
+        code.push(vadd(6, 3, 4));
+        finish(&mut code, 6);
+        let expected = (0..len)
+            .map(|lane| {
+                data.get(lane)
+                    .copied()
+                    .unwrap_or(0)
+                    .wrapping_add(data.get(lane + 1).copied().unwrap_or(0))
+            })
+            .collect();
+        cases.push(Case {
+            form: "buffer_load_dwordx2",
+            family: "load",
+            label: format!("buffer_load_dwordx2 unaligned data len {len}"),
+            code: words(&code),
+            input: data.clone(),
+            expected,
+        });
+
+        // v[7:10] = the addressed quad; v12 = the wrapping sum; store v12.
+        let mut code = load_program(LOAD_X4, 7);
+        code.push(vadd(12, 7, 8));
+        code.push(vadd(12, 12, 9));
+        code.push(vadd(12, 12, 10));
+        finish(&mut code, 12);
+        let expected = (0..len)
+            .map(|lane| {
+                (0..4).fold(0u32, |sum, component| {
+                    sum.wrapping_add(data.get(lane + component).copied().unwrap_or(0))
+                })
+            })
+            .collect();
+        cases.push(Case {
+            form: "buffer_load_dwordx4",
+            family: "load",
+            label: format!("buffer_load_dwordx4 unaligned data len {len}"),
+            code: words(&code),
             input: data,
             expected,
         });
@@ -407,7 +454,7 @@ fn cases() -> Vec<Case> {
 #[test]
 fn mubuf_multiword_atomic_matches_the_guide() {
     let cases = cases();
-    assert_eq!(cases.len(), 18);
+    assert_eq!(cases.len(), 24);
     for case in &cases {
         compile(Architecture::Gfx1030, &case.code)
             .unwrap_or_else(|error| panic!("compiler rejected {}: {error:?}", case.label));
@@ -433,7 +480,10 @@ fn mubuf_multiword_atomic_matches_the_guide() {
 fn rejections() -> Vec<Rejection> {
     let mut out = Vec::new();
     // An atomic must use the output descriptor s[4:7] and an even data pair;
-    // a multi-word load must use an even (x2) or quad-aligned (x4) register.
+    // a multiword store must use an even (x2) or quad-aligned (x4) register
+    // in this bounded subset. Multiword loads have no VGPR alignment
+    // restriction (ISA §§3.6.1/3.6.4) and are covered as positive cases in
+    // `load_cases` with odd and non-quad-aligned data registers.
     for (label, code) in [
         (
             "atomic_add on the input descriptor",
@@ -442,10 +492,6 @@ fn rejections() -> Vec<Rejection> {
         (
             "cmpswap with an odd data register",
             mubuf(ATOMIC_CMPSWAP, 0, 3, OUTPUT_DESCRIPTOR).to_vec(),
-        ),
-        (
-            "dwordx2 load with an odd data register",
-            mubuf(LOAD_X2, 0, 3, INPUT_DESCRIPTOR).to_vec(),
         ),
         (
             "dwordx4 store with a misaligned data register",
@@ -466,7 +512,7 @@ fn rejections() -> Vec<Rejection> {
 #[test]
 fn mubuf_multiword_atomic_rejects_excluded_encodings() {
     let rejections = rejections();
-    assert_eq!(rejections.len(), 4);
+    assert_eq!(rejections.len(), 3);
     let failures = harness::check_rejected(&rejections);
     failures.assert_none("excluded multi-word or atomic MUBUF encodings were accepted");
     eprintln!(

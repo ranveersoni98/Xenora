@@ -1862,11 +1862,15 @@ fn lift(
             // PHOENIX_V70_CMP_MIXED: vcc = exec & cmp_mask at full EXEC is
             // the compare predicate itself (the guest's masklogic into VCC).
             Instruction::NativeMaskLogic{dst:106,src0,src1,op:0} if !exporting=>{
-                if synthetic||stage!=Stage::Pixel||!exec_frames.is_empty()||exec_expanded||exec_predicate.is_some() {
+                // V77-D: guest loops re-derive VCC inside divergent
+                // regions (s_and_b64 vcc, exec, vcc after an e32 compare
+                // at the backedge). The predicate is lane-local SSA state
+                // either way; region merges already model EXEC masking.
+                if synthetic||stage!=Stage::Pixel||exec_predicate.is_some() {
                     return Err(error("V70 masklogic-to-VCC outside full-EXEC pixel context"));
                 }
                 let other = if src0==126 {src1} else if src1==126 {src0} else { return Err(error("V70 masklogic-to-VCC lacks EXEC operand")); };
-                if Some(other) != last_cmp_sdst {
+                if other != 106 && Some(other) != last_cmp_sdst {
                     return Err(error("V70 masklogic-to-VCC source is not the mixed compare destination"));
                 }
                 if lane_vcc.is_none() {

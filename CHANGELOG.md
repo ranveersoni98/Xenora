@@ -6,6 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Implemented console list slot 126 as a logged void recorder fallback (packed state dword + 16-byte block arguments, list kind validated): the recorder's inline packet path already recorded the underlying state, matching measured console behavior. Previously the unknown-slot handler faulted the guest at its first slot-126 call.
 - Separated COM object layout with a zeroed header area after the vptr (vtable placed after it inside the same allocation): guest direct field accesses on list objects (begin/limit near +0x18/+0x30) no longer alias inline vtable slots and dereference trampoline addresses. Fence and D3D12 graphics suites pass locally.
 - Added a production-binary 120-frame Metal test (`phoenix_first_light_cli`): `xenora run --pixels` on the authored 120-frame guest verifies all 120 frames' exact pixels derived from the fixture source formula, pairwise-distinct SHA-256 per frame, and emitted-hash self-consistency; wired into `scripts/test-gpu.sh` and passing locally with Metal validation requested.
 - Tolerated CLAMP on FP arithmetic VOP3 ops in the reference and independent reference (no-op there per guide §6.5; still refused for compares and integer ops), matching the decoder's guest-facing admission, and accepted native-form verify-stage refusals at the same offset in the float-arithmetic rejection suite. The suite now passes fully (1 ignored Metal variant not counted).

@@ -766,6 +766,15 @@ pub enum Instruction {
         src0: ScalarSource,
         src1: ScalarSource,
     },
+    /// SOP2 64-bit conditional select: even SGPR pair destination receives
+    /// src0 pair when SCC is set, else src1 pair. Sources are even SGPR
+    /// pairs (Register even, including EXEC 126) or one-dword immediates
+    /// (high half zero); literal 64-bit sources are not modeled.
+    ScalarCselectB64 {
+        dst: u8,
+        src0: ScalarSource,
+        src1: ScalarSource,
+    },
     /// SOPC integer compare writing only SCC (32-bit general scalar sources, or 64-bit SGPR pairs).
     ScalarCompare {
         op: ScalarCompareOp,
@@ -1336,6 +1345,7 @@ impl Instruction {
             | Self::VectorPackedFloatTernaryVop3 { op, .. } => op.assembly_name(),
             Self::ScalarUnary { op, .. } => op.mnemonic(),
             Self::ScalarAlu { op, .. } => op.mnemonic(),
+            Self::ScalarCselectB64 { .. } => "s_cselect_b64",
             Self::ScalarCompare { op, .. } => op.mnemonic(),
             Self::ScalarBitTest { op, .. } => op.mnemonic(),
             Self::ScalarImmediate { op, .. } => op.mnemonic(),
@@ -2086,6 +2096,11 @@ impl fmt::Display for Instruction {
             Self::ScalarAlu {
                 dst, src0, src1, ..
             } => write!(formatter, " {}, {src0}, {src1}", ScalarDestination(dst)),
+            Self::ScalarCselectB64 { dst, src0, src1 } => write!(
+                formatter,
+                " s[{dst}:{}], {src0}, {src1}",
+                u16::from(dst) + 1
+            ),
             Self::ScalarCompare {
                 op,
                 src0: ScalarSource::Register(b0),

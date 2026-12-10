@@ -1724,6 +1724,52 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let instruction = op.decode(|| branch_target(immediate, offset, op.mnemonic()))?;
         return Ok((instruction, 4));
     }
+    // S_CSELECT_B64 (SOP2 OP field 267): dst is an even-pair base in
+    // bits 16-22; sources are 8-bit SOP2 fields holding SGPR pair bases
+    // (even Register, incl. EXEC 126) or inline immediates. Literal
+    // 64-bit sources (selector 255) are not modeled.
+    if first & 0xff80_0000 == 0x8580_0000 {
+        let dst = ((first >> 16) & 0x7f) as u8;
+        if dst % 2 != 0 || dst > 104 {
+            return Err(unsupported(
+                "s_cselect_b64",
+                "expected an even normal SGPR pair destination",
+            ));
+        }
+        let src0_bits = first as u8;
+        let src1_bits = (first >> 8) as u8;
+        if src0_bits == 255 || src1_bits == 255 {
+            return Err(unsupported(
+                "s_cselect_b64",
+                "literal 64-bit sources are not modeled",
+            ));
+        }
+        // EXEC_LO (126) is the usual pair source and sits outside
+        // scalar_source's normal-SGPR range; map it directly.
+        let pair_source = |bits: u8| -> Result<(ScalarSource, u8), DecodeErrorKind> {
+            if bits == 126 {
+                Ok((ScalarSource::Register(126), 4))
+            } else {
+                scalar_source(bits, bytes, "s_cselect_b64")
+            }
+        };
+        let (src0, len0) = pair_source(src0_bits)?;
+        let (src1, len1) = pair_source(src1_bits)?;
+        for src in [&src0, &src1] {
+            if let ScalarSource::Register(r) = src {
+                if *r % 2 != 0 {
+                    return Err(unsupported(
+                        "s_cselect_b64",
+                        "expected an even SGPR pair source",
+                    ));
+                }
+            }
+        }
+        return Ok((
+            Instruction::ScalarCselectB64 { dst, src0, src1 },
+            len0.max(len1),
+        ));
+    }
     if let Some(op) = ScalarAluOp::from_word(first) {
         return scalar_alu(op, first, bytes);
     }

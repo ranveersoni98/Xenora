@@ -1144,7 +1144,7 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         // must never fire for decoded programs, or v0/v1 writes after
         // their last real read are refused wholesale.
         Instruction::NativeScalarAddF32 { .. } | Instruction::NativeCndmaskImmediate { .. }
-        | Instruction::NativeNullMove | Instruction::ScalarCompare { .. }
+        | Instruction::NativeNullMove | Instruction::ScalarCompare { .. } | Instruction::ScalarCselectB64 { .. }
         | Instruction::ScalarBitTest { .. } | Instruction::ScalarImmediate { .. }
         | Instruction::ScalarImmediateCompare { .. } | Instruction::Barrier
         | Instruction::Branch { .. } | Instruction::BranchSccZero { .. }
@@ -1472,6 +1472,10 @@ fn lift(
     let mut instructions = decoded.iter();
     let mut exporting = false;
     let mut lane_vcc:Option<Value>=None;
+    // V77-D SCC SSA: scalar condition code as a 0.0/1.0 float Value,
+    // written by modeled compares and nonzero-SCC scalar ALU ops,
+    // consumed by s_cselect and s_cbranch_scc. None = unknown/invalidated.
+    let mut scc_value:Option<Value>=None;
     // V77-D diagnostic ring: the last 16 decoded instructions, dumped when
     // XENORA_DIAG_UNINITIALIZED_VGPR is set and a read hits a register with
     // no recorded value. Shows whether a defining instruction (for example
@@ -1700,6 +1704,14 @@ fn lift(
                 let predicate = lane_vcc.ok_or_else(|| error("V70 branch-on-VCC without a preceding compare"))?;
                 if target <= offset {
                     return Err(error(if invert { "V70 BranchVccNonzero target must be forward" } else { "V70 BranchVccZero target must be forward" }));
+                }
+                exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
+            }
+            Instruction::BranchSccZero { target } | Instruction::BranchSccNonzero { target } => {
+                let invert = matches!(instruction, Instruction::BranchSccNonzero { .. });
+                let predicate = scc_value.ok_or_else(|| error("branch-on-SCC without a preceding scalar compare"))?;
+                if target <= offset {
+                    return Err(error(if invert { "BranchSccNonzero target must be forward" } else { "BranchSccZero target must be forward" }));
                 }
                 exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
             }
@@ -2052,6 +2064,131 @@ fn lift(
                 };
                 scalar_values[d]=value;scalar_immediate[d]=immediate;scalar_from_buffer[d]=from_buffer;scalar_computed[d]=computed;scalar_unknown[d]=unknown;
             }
+            Instruction::ScalarCompare{op,src0,src1}=>{
+                // V77-D SCC: 32-bit equality compares produce the SCC SSA
+                // value consumed by s_cselect/s_cbranch_scc. Other compare
+                // kinds invalidate SCC (their result is dead unless a later
+                // SCC consumer rejects it as unbound, which is honest).
+                if op.width()!=32 { scc_value=None; }
+                else {
+                    let mut poisoned=false;
+                    let mut operand=|src:xenora_decoder::ScalarSource|->Result<Value,CompileError>{
+                        Ok(match src{
+                            xenora_decoder::ScalarSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                            xenora_decoder::ScalarSource::Register(r) if r<=105=>{
+                                let r=usize::from(r);
+                                if scalar_pending[r]{return Err(error("scalar compare reads pending SGPR"));}
+                                if let Some(v)=scalar_computed[r]{v}
+                                else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
+                                else if let Some((slot,word))=scalar_values[r]{
+                                    if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
+                                    else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                                }else{poisoned=true;ir.push(Some(offset),Op::Constant(0))}
+                            }
+                            _=>return Err(error("scalar compare unsupported source")),
+                        })
+                    };
+                    let a=operand(src0)?;let b=operand(src1)?;
+                    if poisoned { scc_value=None; }
+                    else {
+                        use xenora_decoder::ScalarCompareOp::*;
+                        scc_value=match op{
+                            CmpEqI32|CmpEqU32=>Some(ir.push(Some(offset),Op::IntEquality(a,b))),
+                            CmpLgI32|CmpLgU32=>{
+                                let eq=ir.push(Some(offset),Op::IntEquality(a,b));
+                                let one=ir.push(None,Op::Constant(0x3f800000));
+                                Some(ir.push(Some(offset),Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32),one,eq)))
+                            }
+                            _=>None,
+                        };
+                    }
+                }
+            }
+            Instruction::ScalarAlu{op:xenora_decoder::ScalarAluOp::CselectB32,dst,src0,src1}=>{
+                let d=usize::from(dst);
+                if d>105||scalar_pending[d]{return Err(error("s_cselect_b32 invalid or pending destination"));}
+                let predicate=scc_value.ok_or_else(||error("s_cselect_b32 reads unbound SCC"))?;
+                let mut poisoned=false;
+                let mut operand=|src:xenora_decoder::ScalarSource|->Result<Value,CompileError>{
+                    Ok(match src{
+                        xenora_decoder::ScalarSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                        xenora_decoder::ScalarSource::Register(r) if r<=105=>{
+                            let r=usize::from(r);
+                            if scalar_pending[r]{return Err(error("s_cselect_b32 reads pending SGPR"));}
+                            if let Some(v)=scalar_computed[r]{v}
+                            else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
+                            else if let Some((slot,word))=scalar_values[r]{
+                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
+                                else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                            }else{poisoned=true;ir.push(Some(offset),Op::Constant(0))}
+                        }
+                        _=>return Err(error("s_cselect_b32 unsupported source")),
+                    })
+                };
+                let a=operand(src0)?;let b=operand(src1)?;
+                let value=ir.push(Some(offset),Op::LaneSelect(predicate,a,b));
+                scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;scalar_pending[d]=false;
+                if poisoned{scalar_computed[d]=None;scalar_unknown[d]=true;}else{scalar_computed[d]=Some(value);scalar_unknown[d]=false;}
+            }
+            Instruction::ScalarCselectB64{dst,src0,src1}=>{
+                let d=usize::from(dst);
+                if d>104||d%2!=0||scalar_pending[d]||scalar_pending[d+1]{return Err(error("s_cselect_b64 invalid or pending destination pair"));}
+                let predicate=scc_value.ok_or_else(||error("s_cselect_b64 reads unbound SCC"))?;
+                let mut poisoned=false;
+                let mut exec_derived=false;
+                // Resolve one SGPR half through the same bound-state rules
+                // as the V65 scalar operand resolution.
+                macro_rules! resolve_half {
+                    ($r:expr) => {{
+                        let r = usize::from($r);
+                        if scalar_pending[r] {
+                            return Err(error("s_cselect_b64 reads pending SGPR"));
+                        }
+                        if let Some(v) = scalar_computed[r] { v }
+                        else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
+                        else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
+                            else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                        } else { poisoned = true; ir.push(Some(offset), Op::Constant(0)) }
+                    }};
+                }
+                macro_rules! resolve_pair {
+                    ($src:expr) => {{
+                        match $src {
+                            xenora_decoder::ScalarSource::Register(126) => {
+                                exec_derived = true;
+                                // Full EXEC pair outside divergent regions.
+                                // The high half assumes wave64 (all-ones);
+                                // wave32 programs consuming the high half
+                                // through this select would observe ones
+                                // instead of zero.
+                                (
+                                    ir.push(Some(offset), Op::Constant(0xffff_ffff)),
+                                    ir.push(Some(offset), Op::Constant(0xffff_ffff)),
+                                )
+                            }
+                            xenora_decoder::ScalarSource::Register(r) if r <= 104 && r % 2 == 0 => {
+                                (resolve_half!(r), resolve_half!(r + 1))
+                            }
+                            xenora_decoder::ScalarSource::Immediate(bits) => (
+                                ir.push(Some(offset), Op::Constant(bits)),
+                                ir.push(Some(offset), Op::Constant(0)),
+                            ),
+                            _ => return Err(error("s_cselect_b64 unsupported pair source")),
+                        }
+                    }};
+                }
+                let (a_lo, a_hi) = resolve_pair!(src0);
+                let (b_lo, b_hi) = resolve_pair!(src1);
+                let lo = ir.push(Some(offset), Op::LaneSelect(predicate, a_lo, b_lo));
+                let hi = ir.push(Some(offset), Op::LaneSelect(predicate, a_hi, b_hi));
+                for (reg, value) in [(d, lo), (d + 1, hi)] {
+                    scalar_values[reg] = None; scalar_immediate[reg] = None; scalar_from_buffer[reg] = false; scalar_pending[reg] = false;
+                    if poisoned { scalar_computed[reg] = None; scalar_unknown[reg] = true; }
+                    else { scalar_computed[reg] = Some(value); scalar_unknown[reg] = false; }
+                }
+                if exec_derived { saved_exec[d / 2] = true; }
+            }
             Instruction::ScalarAlu{op,dst,src0,src1} if super::phoenix_v65_scalar_op(op)=>{
                 let d=usize::from(dst);
                 if d>105||scalar_pending[d]{return Err(error("V65 invalid or pending scalar ALU destination"));}
@@ -2079,7 +2216,21 @@ fn lift(
                 let value=ir.push(Some(offset),Op::ScalarAlu(op,a,b));
                 scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;
                 if poisoned{scalar_computed[d]=None;scalar_unknown[d]=true;}else{scalar_computed[d]=Some(value);scalar_unknown[d]=false;}
-                // SCC consumers remain outside this straight-line raster subset.
+                // SCC model (V77-D): ops whose SCC is the nonzero test of
+                // the result produce a fresh SCC value; carry/overflow/
+                // selected-source SCC definitions are not modeled and
+                // invalidate SCC rather than leaving a stale value live.
+                if op.writes_scc() {
+                    use xenora_decoder::ScalarAluOp::*;
+                    if poisoned || matches!(op, AddU32|SubU32|AddcU32|SubbU32|AddI32|SubI32|MinI32|MinU32|MaxI32|MaxU32|Lshl1AddU32|Lshl2AddU32|Lshl3AddU32|Lshl4AddU32) {
+                        scc_value=None;
+                    } else {
+                        let zero=ir.push(None,Op::Constant(0));
+                        let eq=ir.push(Some(offset),Op::IntEquality(value,zero));
+                        let one=ir.push(None,Op::Constant(0x3f800000));
+                        scc_value=Some(ir.push(Some(offset),Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32),one,eq)));
+                    }
+                }
             }
             Instruction::BufferLoad{data,index,resource,width:xenora_decoder::BufferLoadWidth::Dwordx4} =>{
                 if synthetic||!abi.indexed_cbvs.contains(&resource){return Err(error("V60 indexed load requires typed CBV contract"));}

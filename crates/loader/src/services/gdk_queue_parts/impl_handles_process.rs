@@ -1,0 +1,155 @@
+impl QueueHandles {
+    #[cfg(test)]
+    pub(super) fn process_queue(&self) -> u64 {
+        self.process_queue
+    }
+
+    pub(super) fn contains(&self, handle: u64) -> bool {
+        self.queues.contains_key(&handle)
+    }
+
+    /// Whether the given port of a live queue has no queued callbacks.
+    /// `None` for a handle this process never opened or a port index outside
+    /// the documented pair. A terminated queue's remaining callbacks still
+    /// count as pending work, exactly as dispatch would find them.
+    pub(super) fn port_is_empty(&self, handle: u64, port: u32) -> Option<bool> {
+        let queue = self.queues.get(&handle)?;
+        let port_handle = *queue.ports.get(port as usize)?;
+        Some(
+            self.pending
+                .get(&port_handle)
+                .is_none_or(|pending| pending.is_empty()),
+        )
+    }
+
+    pub(super) fn ensure_process_queue(&mut self) -> u64 {
+        if self.process_queue_configured {
+            return self.process_queue;
+        }
+
+        if self.queues.len() >= MAX_HANDLES {
+            return 0;
+        }
+
+        let Some(next) = self.last_id.checked_add(1).filter(|id| *id < (1 << 48)) else {
+            return 0;
+        };
+
+        let handle = 0x5144_0000_0000_0000 | next;
+
+        self.last_id = next;
+
+        self.queues.insert(
+            handle,
+            Queue {
+                id: handle,
+                ports: [0x5157_0000_0000_0000 | next, 0x5143_0000_0000_0000 | next],
+                modes: [THREAD_POOL, THREAD_POOL],
+            },
+        );
+
+        self.process_queue = handle;
+        self.process_queue_configured = true;
+
+        handle
+    }
+
+    pub(super) fn set_process_queue(&mut self, handle: u64) {
+        if handle == 0 {
+            self.process_queue_configured = true;
+            let previous = std::mem::take(&mut self.process_queue);
+            self.close(previous);
+            return;
+        }
+
+        let Some(&queue) = self.queues.get(&handle) else {
+            return;
+        };
+
+        if self.queues.len() >= MAX_HANDLES {
+            return;
+        }
+
+        let Some(next) = self.last_id.checked_add(1).filter(|id| *id < (1 << 48)) else {
+            return;
+        };
+
+        let owned = 0x5144_0000_0000_0000 | next;
+        self.last_id = next;
+        self.queues.insert(owned, queue);
+
+        self.process_queue_configured = true;
+        let previous = std::mem::replace(&mut self.process_queue, owned);
+
+        self.close(previous);
+    }
+
+    fn get_process_queue(&mut self, output: u64, memory: &mut GuestMemory) -> bool {
+        if output == 0 || memory.check_write(output, 8).is_err() {
+            return false;
+        }
+
+        let process = self.ensure_process_queue();
+        let Some(&queue) = self.queues.get(&process) else {
+            let _ = memory.write_u64(output, 0);
+            return false;
+        };
+
+        self.open(Some(queue), None, queue.modes, output, memory)
+            .is_ok()
+    }
+
+    /// XAsync queues the completion callback on the completion port with
+    /// the async block as its argument, as XAsyncCompletionRoutine takes it.
+    pub(super) fn schedule_completion(
+        &mut self,
+        block: u64,
+        handle: u64,
+        entry: u64,
+    ) -> Result<(), u32> {
+        let Some(queue) = self.queues.get(&handle) else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+        if queue.modes[1] != MANUAL {
+            return Err(ERROR_NOT_SUPPORTED);
+        }
+        let callback = ScheduledCallback {
+            owner: 0,
+            termination: false,
+            kind: CallbackKind::XAsyncCompletion,
+            ready_at: Instant::now(),
+            ready_ticks: None,
+            invoke_args: Some([block, 0, 0, 0]),
+            callback: GuestCallback {
+                entry,
+                context: 0,
+                cancelled: false,
+            },
+        };
+        self.submit(handle, 1, callback)
+    }
+
+    fn submit(
+        &mut self,
+        handle: u64,
+        selector: u32,
+        mut callback: ScheduledCallback,
+    ) -> Result<(), u32> {
+        let queue = self.queues.get(&handle).ok_or(ERROR_INVALID_HANDLE)?;
+        callback.owner = queue.id;
+        let port = queue
+            .ports
+            .get(selector as usize)
+            .ok_or(ERROR_INVALID_PARAMETER)?;
+        let queue = self.pending.entry(*port).or_default();
+        if queue.len() >= MAX_CALLBACKS_PER_PORT {
+            return Err(ERROR_OUTOFMEMORY);
+        }
+        let index = queue.partition_point(|item| match (item.ready_ticks, callback.ready_ticks) {
+            (Some(item), Some(callback)) => item <= callback,
+            _ => item.ready_at <= callback.ready_at,
+        });
+        queue.insert(index, callback);
+        Ok(())
+    }
+}

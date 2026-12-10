@@ -1,0 +1,150 @@
+struct DispatchTask {
+    state: Arc<ServicesState>,
+    owner: u64,
+    port: u32,
+    termination: bool,
+    kind: CallbackKind,
+    follow_up: VecDeque<(u64, [u64; 4])>,
+    in_follow_up: bool,
+}
+
+impl CallbackTask for DispatchTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        if self.in_follow_up {
+            if let Some((entry, args)) = self.follow_up.pop_front() {
+                return Ok(CallbackStep::Call { entry, args });
+            }
+            return Ok(CallbackStep::Return(1));
+        }
+        let now = Instant::now();
+        let now_ticks = self
+            .state
+            .hooks
+            .is_attached()
+            .then(|| self.state.clock.performance_count());
+        let changed = {
+            let mut queues = self
+                .state
+                .gdk_queues
+                .lock()
+                .expect("GDK queue handle table");
+            queues.callback_returned(
+                ReadyCallback {
+                    owner: self.owner,
+                    port: self.port,
+                    termination: self.termination,
+                    kind: self.kind,
+                    callback: GuestCallback {
+                        entry: 0,
+                        context: 0,
+                        cancelled: false,
+                    },
+                    invoke_args: None,
+                },
+                now,
+                now_ticks,
+            )
+        };
+        if changed {
+            self.state.gdk_queue_changed.notify_all();
+            self.state.hooks.signal();
+        }
+        if let CallbackKind::XAsyncRunWork { block } = self.kind {
+            let hr = result & 0xffff_ffff;
+            if hr != 0x8000_000A {
+                if let Some(outcome) =
+                    super::xasync::complete_from_run(&self.state, teb, memory, block, hr)?
+                {
+                    for monitor in outcome.monitors {
+                        self.follow_up.push_back(monitor);
+                    }
+                    if let Some((entry, args, _)) = outcome.immediate {
+                        self.follow_up.push_back((entry, args));
+                    }
+                }
+            }
+        }
+        if let Some((entry, args)) = self.follow_up.pop_front() {
+            self.in_follow_up = true;
+            return Ok(CallbackStep::Call { entry, args });
+        }
+        Ok(CallbackStep::Return(1))
+    }
+}
+
+fn dispatch_start(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<CallbackStart, ExitReason> {
+    let timeout = args.r8 as u32;
+    let scheduled = state
+        .threads
+        .lock()
+        .expect("guest thread table")
+        .id_of(teb)
+        .is_some();
+    let ready = if scheduled {
+        dispatch_scheduled(state, args, teb, timeout, memory)?
+    } else {
+        dispatch_host(state, args, timeout, memory)?
+    };
+    let Some(ready) = ready else {
+        return Ok(CallbackStart::Return(0));
+    };
+    if let CallbackKind::XAsyncRunWork { block } = ready.kind
+        && ready.callback.cancelled
+    {
+        let now = Instant::now();
+        let now_ticks = state
+            .hooks
+            .is_attached()
+            .then(|| state.clock.performance_count());
+        let changed = {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            queues.callback_returned(ready, now, now_ticks)
+        };
+        if changed {
+            state.gdk_queue_changed.notify_all();
+            state.hooks.signal();
+        }
+        let outcome = super::xasync::complete_from_run(state, teb, memory, block, E_ABORT)?;
+        return if let Some(outcome) = outcome {
+            finish_submission(state, outcome, None, 1)
+        } else {
+            Ok(CallbackStart::Return(1))
+        };
+    }
+    let args = ready.invoke_args.unwrap_or([
+        ready.callback.context,
+        u64::from(ready.callback.cancelled),
+        0,
+        0,
+    ]);
+    Ok(CallbackStart::Call {
+        task: Box::new(DispatchTask {
+            state: Arc::clone(state),
+            owner: ready.owner,
+            port: ready.port,
+            termination: ready.termination,
+            kind: ready.kind,
+            follow_up: VecDeque::new(),
+            in_follow_up: false,
+        }),
+        entry: ready.callback.entry,
+        args,
+    })
+}
+
+fn guest_hresult(result: Result<(), u32>) -> u64 {
+    match result {
+        Ok(()) => HResult::OK.guest_return(),
+        Err(error) => HResult::from_win32(error).guest_return(),
+    }
+}

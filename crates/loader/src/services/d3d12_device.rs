@@ -1442,6 +1442,22 @@ fn phoenix_v36_4_queue_sync_slots(){
     assert_eq!((q[10],q[18],q[19],q[35]),(10,18,19,35));
 }
 
+// Console newer layout inserts two methods before Signal, so Signal and
+// Wait also answer at 16/17. Desktop guests still use 14/15, so both
+// layouts stay wired; the strict-newer opt-in above clears 14/15.
+// ExecuteCommandLists is slot 10 in both layouts (12 is BeginEvent).
+fn phoenix_queue_dual_layout_slots(queue:&mut [u64]){
+    assert!(queue.len()>=18);
+    queue[16]=queue[14];queue[17]=queue[15];
+}
+#[cfg(test)]
+#[test]
+fn phoenix_queue_dual_layout_slots_keep_desktop(){
+    let mut q:Vec<u64>=(0..20).collect();
+    phoenix_queue_dual_layout_slots(&mut q);
+    assert_eq!((q[10],q[12],q[14],q[15],q[16],q[17],q[18],q[19]),(10,12,14,15,14,15,18,19));
+}
+
 // V36.5: XCL and ReVIctory agree on the one-plane prefix and
 // accept an opaque present-parameters pointer. No verified option layout
 // exists here. The opt-in only admits a readable, aligned pointer and
@@ -9105,6 +9121,8 @@ pub(super) fn register_objects(
     queue[15] = trampoline(registry, "QueueWait");
     queue[18] = trampoline(registry, "QueueGetTimestampFrequency");
     queue[19] = trampoline(registry, "QueueGetClockCalibration");
+    // Newer console layout: Signal/Wait also at 16/17; desktop 14/15 kept.
+    phoenix_queue_dual_layout_slots(&mut queue);
     if std::env::var_os("XENORA_PHOENIX_V36_1_QUEUE_X").is_some_and(|v|v=="1") {
         phoenix_v36_1_queue_table(&mut queue, unsupported, trampoline(registry, "QueueExecuteX"));
         eprintln!("[PHOENIX-V36.1-LAYOUT] extended queue slots=44 execute_x=35");

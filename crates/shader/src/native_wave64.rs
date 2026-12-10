@@ -380,10 +380,11 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
             // PHOENIX_V70_READFIRSTLANE: true lane-0 read via the lane
             // scratch exchange, for any source (uniform or varying).
             Instruction::NativeReadFirstLane{dst,src}=>{
+                if dst>105||pending[usize::from(dst)].is_some(){return Err("readfirstlane operand or pending SGPR");}
                 let value=source(src,&known,&scalar)?;
                 let name=format!("phoenix_v70_rfl_{lane_read_id}");lane_read_id+=1;
                 writeln!(out,"phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); uint {name}=phoenix_v16_lanes[0u]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
-                (dst,name)
+                scalar[usize::from(dst)]=Some(name);pointer_words[usize::from(dst)]=None;continue;
             }
             Instruction::NativeCmpxEqU32{src}=>{
                 let value=source(VectorSource::Register(src),&known,&scalar)?;

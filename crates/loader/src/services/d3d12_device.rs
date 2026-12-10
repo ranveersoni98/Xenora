@@ -1037,6 +1037,8 @@ fn fence_completed_cell(
         let mut g = state.graphics.lock().unwrap();
         g.phoenix_v33_pump(m)
             .map_err(|e| { eprintln!("[PHOENIX-V33-PUMP] {e:?}"); FAULT })?;
+        g.phoenix_v36_pump(m)
+            .map_err(|e| { eprintln!("[PHOENIX-V36-PUMP] {e:?}"); FAULT })?;
         let value = g.fence_completed_value(handle).map_err(|_| FAULT)?;
         let ready_events = g.poll_ready_fence_events().unwrap_or_default();
         (value, ready_events)
@@ -1467,6 +1469,52 @@ fn phoenix_queue_dual_layout_slots_keep_desktop(){
     assert_eq!((q[10],q[12],q[14],q[15],q[16],q[17],q[18],q[19]),(10,12,14,15,14,15,18,19));
 }
 
+// V36.9 Phase 1 (observability only): when XENORA_PHOENIX_V36_9_PLANE_LOG=1,
+// log the 72-byte plane records at desc (colour_space dword at +0x28,
+// first nine u64 words each), once per distinct (planes, colour_spaces,
+// plane0 words) up to 64 lines. Never admits planes>1; the V36.5 prefix
+// below still rejects planes!=1 exactly as before, and with the env unset
+// this returns before touching guest memory.
+fn phoenix_v36_9_log_planes(m:&GuestMemory,planes:u64,desc:u64){
+    if !std::env::var_os("XENORA_PHOENIX_V36_9_PLANE_LOG").is_some_and(|v|v=="1"){return;}
+    if planes==0||desc==0{return;}
+    let Some(bytes64)=planes.checked_mul(72) else{return;};
+    let Ok(bytes)=usize::try_from(bytes64) else{return;};
+    let Ok(count)=usize::try_from(planes) else{return;};
+    if bytes==0||!m.can_read(desc,bytes){return;}
+    static SEEN:std::sync::Mutex<Vec<String>>=std::sync::Mutex::new(Vec::new());
+    let mut colour_spaces:Vec<u32>=Vec::new();
+    let mut all_words:Vec<[u64;9]>=Vec::new();
+    for i in 0..count{
+        let Some(off)=(i as u64).checked_mul(72) else{return;};
+        let Some(base)=desc.checked_add(off) else{return;};
+        let mut words=[0u64;9];
+        for (j,w) in words.iter_mut().enumerate(){
+            let Some(addr)=base.checked_add((j as u64)*8) else{return;};
+            match m.read_u64(addr){Ok(v)=>*w=v,Err(_)=>return}
+        }
+        let Some(cs_addr)=base.checked_add(0x28) else{return;};
+        let cs=match m.read_u32(cs_addr){Ok(v)=>v,Err(_)=>return};
+        colour_spaces.push(cs);all_words.push(words);
+    }
+    let plane0=all_words.first().copied().unwrap_or([0u64;9]);
+    let key=format!("planes={planes}|cs={colour_spaces:?}|p0={plane0:?}");
+    {
+        let mut seen=match SEEN.lock(){Ok(g)=>g,Err(_)=>return};
+        if seen.contains(&key)||seen.len()>=64{return;}
+        seen.push(key);
+    }
+    let detail:Vec<String>=all_words.iter().enumerate().map(|(i,words)|{
+        let hex:Vec<String>=words.iter().map(|w|format!("{w:#x}")).collect();
+        format!("p{i}:cs={} w0={:#x} w1={:#x} words=[{}]",colour_spaces[i],words[0],words[1],hex.join(","))
+    }).collect();
+    if planes>1{
+        eprintln!("[PHOENIX-V36.9-PLANES] planes={planes} desc={desc:#x} colour_spaces={colour_spaces:?} {} multiplane-observed (still rejected by V36.5 prefix)",detail.join(" "));
+    }else{
+        eprintln!("[PHOENIX-V36.9-PLANES] planes={planes} desc={desc:#x} colour_spaces={colour_spaces:?} {}",detail.join(" "));
+    }
+}
+
 // V36.5: XCL and ReVIctory agree on the one-plane prefix and
 // accept an opaque present-parameters pointer. No verified option layout
 // exists here. The opt-in only admits a readable, aligned pointer and
@@ -1648,6 +1696,7 @@ fn command_method(
                 match g.queue_signal(obj.handle, fence_handle, a.r8) {
                     Ok(()) => {
                         g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
+                        g.phoenix_v36_pump(m).map_err(|e|{eprintln!("[PHOENIX-V36-PUMP] {e:?}");FAULT})?;
                         let value = g
                             .fence_completed_value(fence_handle)
                             .map_err(|_| FAULT)?;
@@ -1662,6 +1711,7 @@ fn command_method(
             }
             ("FenceCompleted", Kind::Fence) => {
                 g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
+                g.phoenix_v36_pump(m).map_err(|e|{eprintln!("[PHOENIX-V36-PUMP] {e:?}");FAULT})?;
                 let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                 sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
                 if let Ok(mut ready) = g.poll_ready_fence_events() {
@@ -1672,6 +1722,7 @@ fn command_method(
             ("FenceSignal", Kind::Fence) => match g.fence_signal(obj.handle, a.rdx) {
                 Ok(()) => {
                     g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
+                    g.phoenix_v36_pump(m).map_err(|e|{eprintln!("[PHOENIX-V36-PUMP] {e:?}");FAULT})?;
                     let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                     sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
                     if let Ok(mut ready) = g.poll_ready_fence_events() {
@@ -9144,6 +9195,7 @@ pub(super) fn register_objects(
         let st=Arc::clone(state);let obs=Arc::clone(&objects);
         registry.register_with_status(PRIVATE,"PhoenixV364PresentX",ServiceStatus::Partial,move |a,_,m|{
             eprintln!("[PHOENIX-V36.4-PRESENT-X] queue={:#x} planes={} desc={:#x} options={:#x}",a.rcx,a.rdx as u32,a.r8,a.r9);
+            phoenix_v36_9_log_planes(m,a.rdx,a.r8);
             let enabled=std::env::var_os("XENORA_PHOENIX_V36_5_PRESENT_OPTIONS").is_some_and(|v|v=="1");
             let (token,ptr)=phoenix_v36_5_present_prefix(m,a.rdx,a.r8,a.r9,enabled)?;
             let (qh,rh)={
@@ -9354,6 +9406,22 @@ pub(super) fn register_objects(
                 Ok(0)
             });
             cxx_vt[126] = trampoline(registry, "ListSlot126State");
+            // Console list slots 131/132/142: measured allocation-shaped
+            // and recorder-fallback methods (palmetto console_slots.md:
+            // 131 = size+alignment words, 132 = size word, 142 = state
+            // value word), each answered 0 and not forwarded on console.
+            for (slot, name, tag) in [(131usize, "ListSlot131Alloc", "SLOT131"), (132, "ListSlot132Alloc", "SLOT132"), (142, "ListSlot142State", "SLOT142")] {
+                let obs_s = Arc::clone(&objects);
+                let tag_s = tag.to_string();
+                registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
+                    let _ = m;
+                    let o = obs_s.lock().map_err(|_| FAULT)?;
+                    if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) { return Err(FAULT); }
+                    eprintln!("[PHOENIX-V36.9-{tag_s}] list={:#x} rdx={:#x} r8={:#x} r9={:#x}", a.rcx, a.rdx, a.r8, a.r9);
+                    Ok(0)
+                });
+                cxx_vt[slot] = trampoline(registry, name);
+            }
         }
         eprintln!("[PHOENIX-V33B-LAYOUT] newer console list: heaps=32 writes=71/72 waits=73/74 reset=139");
     }

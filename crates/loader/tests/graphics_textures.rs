@@ -1664,12 +1664,10 @@ fn native_metal_textured_draw_matches_references() {
                 operation: "unsupported fixture texture format",
                 detail: "this texture format is unsupported by the safe fixture backend".into(),
             }),
-            // Formats admitted by the resource layer (V70.5) but not by this
-            // safe fixture backend: refuse explicitly, never sample as RGBA8.
-            TextureFormat::R8Uint
-            | TextureFormat::Rgba16Float
-            | TextureFormat::R11G11B10Float
-            | TextureFormat::R32FloatX8X24Typeless => Err(xenora_metal::MetalError {
+            // All other formats admitted by the resource layer but not by
+            // this safe fixture backend: refuse explicitly, never sample
+            // as RGBA8.
+            _ => Err(xenora_metal::MetalError {
                 operation: "textured draw fixture backend",
                 detail: format!(
                     "texture format {:?} is unsupported by the safe fixture backend",

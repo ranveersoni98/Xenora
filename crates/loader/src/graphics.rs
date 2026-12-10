@@ -3325,9 +3325,13 @@ impl GraphicsContext {
 
     /// Execute `lists` on `queue`. When `v36_mixed_queue` is set, full
     /// graphics lists run through the cooperative scheduler with persistent
-    /// cursors; memory-only lists keep the V33 fast path.
+    /// cursors; memory-only lists keep the V33 fast path. A list containing
+    /// any `PhoenixV30WaitValue` always takes that branch, even with the
+    /// opt-in off: the synchronous path can only fail an unmet wait, while
+    /// the cooperative branch suspends and resumes it at service pumps.
     fn phoenix_v27_execute_guest_lists_with(&mut self,queue:GraphicsHandle,lists:&[GraphicsHandle],memory:&mut GuestMemory,v36_mixed_queue:bool)->Result<(),GraphicsError>{
-        if v36_mixed_queue {
+        let needs_coop=lists.iter().any(|&l|self.command_lists.get(&l).is_some_and(|cl|cl.commands.iter().any(|c|matches!(c,GraphicsCommand::PhoenixV30WaitValue{..}))));
+        if v36_mixed_queue || needs_coop {
             self.phoenix_v33_pump(memory)?;
             if !lists.is_empty() && lists.iter().all(|&l|self.phoenix_v33_memory_only(l)) {
                 self.phoenix_v33_enqueue(queue,lists)?;
@@ -7592,9 +7596,26 @@ impl GraphicsContext {
             // An unmet wait in the synchronous executor has no producer to
             // pump, so it stays the historical hard error. The cooperative
             // V36 queue suspends instead.
-            let satisfied = self.phoenix_v36_apply_command(&mut ctx, &mut st, &cmd, command_index)?;
-            if !satisfied {
-                return Err(GraphicsError::Unsupported("V30 pending memory wait requires asynchronous queue scheduling"));
+            let failure = match self.phoenix_v36_apply_command(&mut ctx, &mut st, &cmd, command_index) {
+                Ok(true) => None,
+                Ok(false) => Some((GraphicsError::Unsupported("V30 pending memory wait requires asynchronous queue scheduling"), true)),
+                Err(e) => Some((e, false)),
+            };
+            if let Some((e, unmet_wait)) = failure {
+                // Only an unmet wait drops this submission's in-flight entry
+                // (preflight made it unique for this list): no work ran for
+                // the wait itself, so nothing is poisoned. Real apply errors
+                // keep the historical contract — the failed submission stays
+                // in flight until list reset and a retry reports
+                // SubmissionFailed instead of re-running partial work.
+                if unmet_wait {
+                    if let Some(q) = self.queues.get_mut(&queue) {
+                        if let Some(position) = q.in_flight.iter().position(|submission| submission.list == list) {
+                            q.in_flight.remove(position);
+                        }
+                    }
+                }
+                return Err(e);
             }
         }
         self.phoenix_v36_finish_list(queue, list, &mut st, backend_id, live_memory, submission_started_ns)
@@ -12540,8 +12561,14 @@ fn phoenix_v30_unmet_wait_blocks_following_write() {
     g.phoenix_v30_record_wait(l,&m,0x10000,4,3,1,0xffffffff).unwrap();
     g.phoenix_v30_record_write(l,&m,0x10004,4,9).unwrap();
     g.close_command_list(l).unwrap();
-    assert!(g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).is_err());
+    // Wait-containing lists now suspend cooperatively instead of erroring:
+    // submission succeeds, the suffix write stays blocked behind the wait.
+    g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();
     assert_eq!(m.read_u32(0x10004).unwrap(),0);
+    // An external store satisfying the wait resumes the suffix on pump.
+    m.write_bytes(0x10000,&1u32.to_le_bytes()).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10004).unwrap(),9);
 }
 
 // PHOENIX_FIRST_LIGHT_V32: live-memory synchronization regression coverage.
@@ -12565,10 +12592,15 @@ fn phoenix_v32_wait_width_and_ordering() {
     g.phoenix_v30_record_wait(l,&m,0x10000,8,3,0,u64::MAX).unwrap();
     g.phoenix_v30_record_write(l,&m,0x1000c,4,99).unwrap();
     g.close_command_list(l).unwrap();
-    assert!(g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).is_err());
+    // Cooperative suspension: prefix and satisfied mid-wait run, suffix
+    // stays blocked behind the full-width wait64, submission returns Ok.
+    g.phoenix_v27_execute_guest_lists(q,&[l],&mut m).unwrap();
     assert_eq!(m.read_u64(0x10000).unwrap(),1u64<<32);
     assert_eq!(m.read_u32(0x10008).unwrap(),17);
     assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    m.write_bytes(0x10000,&0u64.to_le_bytes()).unwrap();
+    g.phoenix_v33_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x1000c).unwrap(),99);
 }
 #[cfg(test)]
 #[test]
@@ -12913,18 +12945,21 @@ fn phoenix_v36_ge_wait_service_shape_suspends() {
     assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
 }
 
-// PHOENIX_V36_MIXED_QUEUE: the opt-in routes full graphics lists through the
-// cooperative scheduler, while the default path stays the synchronous
-// executor and still refuses an unmet wait. The routing decision is passed
-// explicitly here because the environment is process-global.
+// PHOENIX_V36_MIXED_QUEUE routing: the opt-in routes full graphics lists
+// through the cooperative scheduler, and a wait-containing list takes that
+// branch even with the opt-in off, while wait-free lists keep the
+// synchronous default. The routing decision is passed explicitly here
+// because the environment is process-global.
 #[cfg(test)]
 #[test]
 fn phoenix_v36_mixed_queue_routing_is_opt_in() {
     let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
     let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
     let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let c=g.create_command_allocator(d,CommandListType::Direct).unwrap();
     let sync_list=g.create_command_list(d,a,CommandListType::Direct).unwrap();
     let coop_list=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let wait_free_list=g.create_command_list(d,c,CommandListType::Direct).unwrap();
     let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
     let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
     m.map_region(0x11000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
@@ -12939,25 +12974,110 @@ fn phoenix_v36_mixed_queue_routing_is_opt_in() {
         g.phoenix_v30_record_wait(list,memory,0x10000,8,3,1,u64::MAX).unwrap();
         g.close_command_list(list).unwrap();
     };
-    record(&mut g,sync_list,&m);
-    // Default path: the unmet wait is a synchronous error, not a suspend.
-    let err=g.phoenix_v27_execute_guest_lists_with(q,&[sync_list],&mut m,false).unwrap_err();
-    assert!(matches!(err,GraphicsError::Unsupported(_)));
-    assert!(!g.phoenix_v36_pending(q));
-    record(&mut g,coop_list,&m);
-    // Opt-in path: the same shape of list suspends with its cursor intact.
-    g.phoenix_v27_execute_guest_lists_with(q,&[coop_list],&mut m,true).unwrap();
-    assert!(g.phoenix_v36_pending(q));
-    assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
-    assert_eq!(g.last_presentation.lock().unwrap().frame_index,0);
-    // Satisfying the cell lets the same job retire exactly once.
-    m.write_bytes(0x10000,&1u64.to_le_bytes()).unwrap();
-    g.phoenix_v27_execute_guest_lists_with(q,&[],&mut m,true).unwrap();
+    // Wait-free list with the opt-in off: the synchronous default runs it
+    // to completion (one retired submission, one presented frame).
+    g.cmd_set_vertex_buffer(wait_free_list,vb,0,16).unwrap();
+    g.cmd_draw_instanced(wait_free_list,3,1,0,0).unwrap();
+    g.close_command_list(wait_free_list).unwrap();
+    g.phoenix_v27_execute_guest_lists_with(q,&[wait_free_list],&mut m,false).unwrap();
     assert!(!g.phoenix_v36_pending(q));
     assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
     assert_eq!(g.last_presentation.lock().unwrap().frame_index,1);
+    record(&mut g,sync_list,&m);
+    // Wait-containing list with the opt-in off: now cooperative, so the
+    // unmet wait suspends with its cursor intact instead of erroring.
+    g.phoenix_v27_execute_guest_lists_with(q,&[sync_list],&mut m,false).unwrap();
+    assert!(g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index,1);
+    record(&mut g,coop_list,&m);
+    // Opt-in path: the same shape of list suspends behind the first job.
+    g.phoenix_v27_execute_guest_lists_with(q,&[coop_list],&mut m,true).unwrap();
+    assert!(g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index,1);
+    // Satisfying the cell lets both suspended jobs retire exactly once, in
+    // order, on top of the wait-free list's frame and retirement.
+    m.write_bytes(0x10000,&1u64.to_le_bytes()).unwrap();
+    g.phoenix_v27_execute_guest_lists_with(q,&[],&mut m,true).unwrap();
+    assert!(!g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),3);
+    assert_eq!(g.last_presentation.lock().unwrap().frame_index,3);
 }
 
+// PHOENIX_V36_MIXED_QUEUE / Wait64 overlap: a 64-bit prefix store to the
+// waited cell satisfies a following GREATER_EQUAL wait on that same cell in
+// a single pump, and the suffix overwrite is the final value. With a zero
+// prefix the same shape suspends at the wait until an external store of 1
+// satisfies it, after which the suffix still overwrites the cell with 2.
+#[cfg(test)]
+#[test]
+fn phoenix_v36_wait_prefix_satisfies_overlapping_wait() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let b=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let p=g.create_command_list(d,b,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    // Prefix writes 1 to the cell, Wait64 >= 1 reads it back, suffix writes 2.
+    g.phoenix_v30_record_write(l,&m,0x10000,8,1).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,7,1,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10000,8,2).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(m.read_u64(0x10000).unwrap(),2);
+    assert!(!g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    // Prefix 0 does not satisfy the wait: the list suspends before the suffix.
+    g.phoenix_v30_record_write(p,&m,0x10000,8,0).unwrap();
+    g.phoenix_v30_record_wait(p,&m,0x10000,8,7,1,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(p,&m,0x10000,8,2).unwrap();
+    g.close_command_list(p).unwrap();
+    g.phoenix_v36_enqueue(q,&[p]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(m.read_u64(0x10000).unwrap(),0);
+    assert!(g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),1);
+    // An external store of exactly the reference completes the wait; the
+    // suffix overwrite is again the final value.
+    m.write_bytes(0x10000,&1u64.to_le_bytes()).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(m.read_u64(0x10000).unwrap(),2);
+    assert!(!g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),2);
+}
+
+// PHOENIX_V36_MIXED_QUEUE / Wait64 NEVER pinning: comparison 1 is NEVER, so
+// it is never satisfied regardless of the cell value. Current semantics are
+// pinned here: the list suspends at the wait, the suffix write never lands,
+// and nothing retires, even after the cell changes externally.
+#[cfg(test)]
+#[test]
+fn phoenix_v36_never_wait_blocks_suffix() {
+    let mut g=GraphicsContext::new();let d=g.create_device().unwrap();
+    let a=g.create_command_allocator(d,CommandListType::Direct).unwrap();
+    let l=g.create_command_list(d,a,CommandListType::Direct).unwrap();
+    let q=g.create_command_queue(d,CommandListType::Direct).unwrap();
+    let mut m=GuestMemory::new();m.map_region(0x10000,4096,crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x10008,4,7).unwrap();
+    g.phoenix_v30_record_wait(l,&m,0x10000,8,1,1,u64::MAX).unwrap();
+    g.phoenix_v30_record_write(l,&m,0x1000c,4,91).unwrap();
+    g.close_command_list(l).unwrap();
+    g.phoenix_v36_enqueue(q,&[l]).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(),7);
+    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert!(g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
+    m.write_bytes(0x10000,&999u64.to_le_bytes()).unwrap();
+    g.phoenix_v36_pump(&mut m).unwrap();
+    assert_eq!(m.read_u32(0x10008).unwrap(),7);
+    assert_eq!(m.read_u32(0x1000c).unwrap(),0);
+    assert!(g.phoenix_v36_pending(q));
+    assert_eq!(g.queue_retired_submissions(q).unwrap(),0);
+}
 
 fn phoenix_v369_expand_alpha(a:&[u8])->Vec<u8>{a.iter().flat_map(|&x|[0,0,0,x]).collect()}
 #[cfg(test)]

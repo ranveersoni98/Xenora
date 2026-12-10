@@ -7,6 +7,9 @@ exact revision and known limitations.
 ## [Unreleased]
 
 - Correct the Phoenix V76-D public-reference license record and identify the ported LZMS codec's exact wimlib source revision, per-file licenses, upstream notices and Rust modifications for contributor review.
+- Added opt-in pixel-shader diagnostics (`XENORA_DIAG_UNINITIALIZED_VGPR`) that report the stage, byte offset and register when verification rejects an uninitialized vector register; this does not change shader acceptance.
+- Added bounded creation of a plane-one `X32_TYPELESS_G8X24_UINT` shader resource view over a single-sample `R32G8X24_TYPELESS` placed texture. Stencil shader loads remain explicitly unsupported.
+- Added an original PE32+ persistent-session fixture that draws nine guest-controlled intro, menu and selected-scene frames. Reference and native Metal tests check frame pixels and input-driven selection locally; this is synthetic session validation, not real-time or commercial application acceptance.
 
 - IRONHEART V1 native-infrastructure campaign (based on `4602772c9`, the SKYFALL #3093 merge on `fix/wave101-109-recovery`; PR #3094 code is on `origin/main` and its branch integration is recorded in `docs/ironheart-v1-baseline.md`):
   - Doctor 3.0: macOS build, swap-in-use, and raw memory-pressure facts; guarded Metal capability detection (unified memory, low-power class, raytracing support, argument-buffer tier) reported as detection only, never execution; effective-configuration reporting (audio interpolation validity, save/profile root override presence without values). `--self-test` grew from 3 to 9 bounded probes (media clock, input transitions, filesystem round-trip, configuration validation, profile fixture, cache roots added). Verified live on Apple M5: 43 pass / 0 fail with `--self-test`, exit 0.

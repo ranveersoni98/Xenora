@@ -653,6 +653,7 @@ version = "0.1.0"
 name = "xenora-metal"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",

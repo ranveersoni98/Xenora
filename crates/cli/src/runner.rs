@@ -27,7 +27,7 @@ use xenora_loader::{
     ExitReason, ImportRegistry, InitializationOutcome, PackageStartupError, ParsedPe,
     ProvisionedModuleStore, Register, ServicesState, SystemClock, register_standard_services,
 };
-use xenora_metal::NativeCompute;
+use xenora_metal::{MetalFxMode, NativeCompute};
 use xenora_shader::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT};
 
 #[path = "runner_diagnostics.rs"]
@@ -58,7 +58,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--metalfx <off|temporal|interpolation>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
        --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
        --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
@@ -71,6 +71,7 @@ const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--micro
        --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
+       --metalfx selects MetalFX present-window scaling (off|temporal|interpolation; interpolation is parsed but refused in this slice); --metalfx-temporal is shorthand for temporal; default is off or $XENORA_METALFX
        a hosted export copies up to 16 MiB from the synthetic C: drive to a new UTF-8 filename in an existing directory
        an embedded fixture takes --metal-hud instead of --wall-seconds, and its --max-steps is in 1..=10000";
 
@@ -260,11 +261,18 @@ fn install_asset_snapshot(state: &ServicesState) -> Result<(), Box<dyn Error>> {
     let mut names = std::collections::BTreeSet::new();
     let mut total = 0usize;
     for path in paths {
-        let name = path.file_name().and_then(|n| n.to_str())
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
             .ok_or("asset snapshot requires a UTF-8 basename")?;
-        if name.is_empty() || name.len() > 128 || name.starts_with('.')
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            || !name.to_ascii_lowercase().ends_with(".rpf") {
+        if name.is_empty()
+            || name.len() > 128
+            || name.starts_with('.')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || !name.to_ascii_lowercase().ends_with(".rpf")
+        {
             return Err("asset snapshot requires an ordinary .rpf basename".into());
         }
         if !names.insert(name.to_ascii_lowercase()) {
@@ -273,11 +281,19 @@ fn install_asset_snapshot(state: &ServicesState) -> Result<(), Box<dyn Error>> {
         let mut file = open_regular(&path, None, "asset snapshot must be a regular file")?;
         let remaining = TOTAL.saturating_sub(total);
         let bytes = read_program_snapshot(&mut file, PER_FILE.min(remaining) as _)?;
-        total = total.checked_add(bytes.len()).filter(|n| *n <= TOTAL)
+        total = total
+            .checked_add(bytes.len())
+            .filter(|n| *n <= TOTAL)
             .ok_or("asset snapshots exceed aggregate admission limit")?;
         state.provision_asset_snapshot(name, &bytes)?;
-        eprintln!("[phoenix-cvi-asset] admitted name={name:?} bytes={} mode=snapshot", bytes.len());
-        eprintln!("[phoenix-cxii] admitted name={name:?} bytes={} total={total}", bytes.len());
+        eprintln!(
+            "[phoenix-cvi-asset] admitted name={name:?} bytes={} mode=snapshot",
+            bytes.len()
+        );
+        eprintln!(
+            "[phoenix-cxii] admitted name={name:?} bytes={} total={total}",
+            bytes.len()
+        );
     }
     Ok(())
 }
@@ -286,25 +302,40 @@ fn install_asset_snapshot(state: &ServicesState) -> Result<(), Box<dyn Error>> {
 // No guest path is ever concatenated with a host path. Descriptors are
 // opened once, read-only; data is fetched by the existing bounded ReadFile.
 fn install_asset_streams(state: &ServicesState) -> Result<(), Box<dyn Error>> {
-    let Some(root) = std::env::var_os("XENORA_ASSET_STREAM_ROOT") else { return Ok(()); };
+    let Some(root) = std::env::var_os("XENORA_ASSET_STREAM_ROOT") else {
+        return Ok(());
+    };
     if std::env::var_os("XENORA_ASSET_SNAPSHOT").is_some()
-        || std::env::var_os("XENORA_ASSET_SNAPSHOT_EXTRA").is_some() {
+        || std::env::var_os("XENORA_ASSET_SNAPSHOT_EXTRA").is_some()
+    {
         return Err("choose archive streams OR snapshots, not both".into());
     }
     let root = fs::canonicalize(PathBuf::from(root))?;
-    if !root.is_dir() { return Err("asset stream root must be a directory".into()); }
+    if !root.is_dir() {
+        return Err("asset stream root must be a directory".into());
+    }
     let mut archives = Vec::new();
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue; };
-        if !name.to_ascii_lowercase().ends_with(".rpf") { continue; }
-        if !entry.file_type()?.is_file() { continue; }
-        if archives.len() >= 32 { return Err("too many root RPF archives".into()); }
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".rpf") {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if archives.len() >= 32 {
+            return Err("too many root RPF archives".into());
+        }
         archives.push((name.to_owned(), entry.path()));
     }
     archives.sort_by(|a, b| a.0.cmp(&b.0));
-    if archives.is_empty() { return Err("no regular RPF archives found at stream root".into()); }
+    if archives.is_empty() {
+        return Err("no regular RPF archives found at stream root".into());
+    }
     let mut total = 0u64;
     for (name, path) in archives {
         let mut options = fs::OpenOptions::new();
@@ -353,6 +384,8 @@ struct Options {
     width: Option<usize>,
     height: Option<usize>,
     fullscreen: bool,
+    metalfx: MetalFxMode,
+    metalfx_from_cli: bool,
     gdk_runtime: xenora_loader::services::gaming_runtime::RuntimeBackend,
     runtime_fixture: xenora_loader::services::gaming_runtime::RuntimeFixture,
     refuse_private_runtime_exports: bool,
@@ -407,6 +440,9 @@ impl Options {
         let mut width = None;
         let mut height = None;
         let mut fullscreen = false;
+        let env_metalfx = MetalFxMode::from_env()?;
+        let mut metalfx_value: Option<MetalFxMode> = None;
+        let mut metalfx_temporal_flag = false;
         let mut gdk_runtime = None;
         let mut runtime_fixture = None;
         let mut refuse_private_runtime_exports = false;
@@ -532,6 +568,16 @@ impl Options {
                         .filter(|&h| (1..=xenora_metal::MAX_PRESENT_DIMENSION).contains(&h))
                         .ok_or("--height needs an integer in 1..=4096")?;
                     height = Some(parsed);
+                }
+                Some("--metalfx") if metalfx_value.is_none() && !metalfx_temporal_flag => {
+                    let raw = args
+                        .next()
+                        .and_then(|arg| arg.to_str().map(str::to_owned))
+                        .ok_or("--metalfx needs off, temporal or interpolation")?;
+                    metalfx_value = Some(MetalFxMode::parse(&raw)?);
+                }
+                Some("--metalfx-temporal") if !metalfx_temporal_flag && metalfx_value.is_none() => {
+                    metalfx_temporal_flag = true;
                 }
                 Some("--gdk-runtime") if gdk_runtime.is_none() => {
                     gdk_runtime = Some(
@@ -685,6 +731,13 @@ impl Options {
         if width.is_some() != height.is_some() {
             return Err("--width and --height must be specified together".into());
         }
+        let (metalfx, metalfx_from_cli) = if metalfx_temporal_flag {
+            (MetalFxMode::Temporal, true)
+        } else if let Some(value) = metalfx_value {
+            (value, true)
+        } else {
+            (env_metalfx, false)
+        };
         Ok(Self {
             path: path.ok_or("missing --pe path")?,
             package,
@@ -711,6 +764,8 @@ impl Options {
             width,
             height,
             fullscreen,
+            metalfx,
+            metalfx_from_cli,
             gdk_runtime: gdk_runtime.unwrap_or_default(),
             runtime_fixture,
             refuse_private_runtime_exports,
@@ -751,6 +806,9 @@ impl Options {
             if self.present_window {
                 return Err("--present-window applies to a hosted program".into());
             }
+            if self.metalfx.requested() {
+                return Err("--metalfx applies to a hosted program with --present-window".into());
+            }
             if self.pixels {
                 return Err("--pixels applies to a hosted program".into());
             }
@@ -770,6 +828,12 @@ impl Options {
         }
         if self.pixels && self.present_window {
             return Err("--pixels cannot be combined with --present-window".into());
+        }
+        if self.metalfx.requested() && self.pixels {
+            return Err("--metalfx cannot be combined with --pixels".into());
+        }
+        if self.metalfx.requested() && !self.present_window {
+            return Err("--metalfx requires --present-window".into());
         }
         if self.pixels
             && (self.resolution.is_some() || self.width.is_some() || self.height.is_some())
@@ -929,6 +993,9 @@ fn launch_worker(
         }
         if options.fullscreen {
             command.arg("--fullscreen");
+        }
+        if options.metalfx_from_cli {
+            command.arg("--metalfx").arg(options.metalfx.name());
         }
         command.arg("--gdk-runtime").arg(options.gdk_runtime.name());
         command
@@ -1338,10 +1405,8 @@ fn run_program(
                 );
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 for byte in rgba {
-                    let _ = stdout.write_all(&[
-                        HEX[usize::from(byte >> 4)],
-                        HEX[usize::from(byte & 15)],
-                    ]);
+                    let _ = stdout
+                        .write_all(&[HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]);
                 }
                 let _ = writeln!(stdout);
                 let _ = stdout.flush();
@@ -1364,6 +1429,7 @@ impl Options {
             resolution,
             fullscreen: self.fullscreen,
             explicit_output_resolution: self.resolution.is_some() || self.width.is_some(),
+            metalfx: self.metalfx,
         }
     }
 }

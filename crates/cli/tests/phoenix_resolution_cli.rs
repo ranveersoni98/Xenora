@@ -172,9 +172,15 @@ fn cli_present_window_defaults_to_1080p_and_supports_1440p() {
     );
     // Latest-wins drain: presented count is timing-dependent; the
     // invariant is presented + dropped == all 120 guest frames.
-    let parse_num = |stderr: &str, needle: &str| -> Option<u64> {
-        stderr
-            .split(needle)
+    // Anchor on the summary line: earlier log lines also contain the word
+    // "presented" (e.g. the first-frame notice), which would poison a
+    // naive first-occurrence scan.
+    let summary = stderr_default
+        .split("window presentation: presented ")
+        .nth(1)
+        .unwrap_or_default();
+    let parse_num = |text: &str, needle: &str| -> Option<u64> {
+        text.split(needle)
             .nth(1)
             .and_then(|rest| {
                 rest.trim_start()
@@ -183,8 +189,12 @@ fn cli_present_window_defaults_to_1080p_and_supports_1440p() {
             })
             .and_then(|digits| digits.parse().ok())
     };
-    let presented_default = parse_num(&stderr_default, "presented ");
-    let dropped_default = parse_num(&stderr_default, "dropped ");
+    let presented_default = summary
+        .trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|digits| digits.parse().ok());
+    let dropped_default = parse_num(summary, "dropped ");
     assert_eq!(
         presented_default.zip(dropped_default).map(|(p, d)| p + d),
         Some(120),
@@ -218,8 +228,16 @@ fn cli_present_window_defaults_to_1080p_and_supports_1440p() {
         out_1440p.status.success(),
         "1440p window failed: {stderr_1440p}"
     );
-    let presented_1440p = parse_num(&stderr_1440p, "presented ");
-    let dropped_1440p = parse_num(&stderr_1440p, "dropped ");
+    let summary_1440p = stderr_1440p
+        .split("window presentation: presented ")
+        .nth(1)
+        .unwrap_or_default();
+    let presented_1440p = summary_1440p
+        .trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|digits| digits.parse().ok());
+    let dropped_1440p = parse_num(summary_1440p, "dropped ");
     assert_eq!(
         presented_1440p.zip(dropped_1440p).map(|(p, d)| p + d),
         Some(120),

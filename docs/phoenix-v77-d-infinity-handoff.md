@@ -270,6 +270,28 @@ investigation step. `larpcity/larp` was checked at arm's length only
 (public issue titles; Windows compatibility layer) — no code cloned or
 ported, per the clean-room rule in AGENTS.md.
 
+Runs 18–21 (same INT3 every run): DECODE fell 336 → 12 attempts after
+decoding `V_MAC_F32` (VOP2 opcode 31, previously missing entirely and
+desyncing every following instruction) and accepting the CLAMP bit on
+float VOP3 ops and float-inline-constant selectors (240–248) in the
+generic VOP2 source decoder. The two remaining DECODE identities are
+the two largest pixel shaders (4352/4416-byte allocations), now failing
+at an NSA2 `image_sample` (DIM_2D_ARRAY, three-coordinate form
+`0xf0800a2a`) that needs a decoder variant plus array-sample lifter
+support. SCC tracking and `s_cselect_b64` were implemented in the
+lifter (ScalarCompare eq/lg, nonzero-SCC scalar ALU ops, BranchScc
+regions) clearing the V63-family rejects that preceded them. EXECUTION
+rejects stand at 72 attempts (V58 ×4 identities in other shaders,
+entry-SGPR singleton, interp-clobber singleton). RELOCATE loop support
+remains the largest single blocker (660 attempts / 104 identities) and
+the INT3 assert condition is still unidentified — SEH dumps show
+`rax=0` with a heap-object `rcx`, and the only non-22xxx service errors
+are expected `E_NOTIMPL` fallbacks from precompiled-pipeline calls
+(10,241×) that the guest demonstrably tolerates via Slot86. Next steps
+in order: (1) NSA2 array-sample decode+lift for the last DECODE pair,
+(2) loop-aware V50 relocation or a bounded backward-branch lifter
+subset, (3) INT3 condition via guest-stack/object dumps at the fault.
+
 ## Remaining work (explicit, not complete)
 
 1. Full-workspace results: classify any remaining failures individually

@@ -1159,8 +1159,11 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
             phoenix_v70_source_reads(src0, &mut out); out.push(src1);
         }
         Instruction::NativeExpF32 { src, .. } | Instruction::NativeLogF32 { src, .. } => phoenix_v70_source_reads(src, &mut out),
-        Instruction::VectorBinaryVop3 { src0, src1, .. } | Instruction::VectorCndmaskVop3 { src0, src1, .. }
+        Instruction::VectorBinaryVop3 { src0, src1, .. }
         | Instruction::VectorCarryVop3 { src0, src1, .. } => out.extend([src0, src1]),
+        Instruction::VectorCndmaskVop3 { src0, src1, .. } => {
+            phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out);
+        }
         Instruction::VectorTernaryVop3 { src0, src1, src2, .. } => {
             phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out); phoenix_v70_source_reads(src2, &mut out);
         }
@@ -2259,8 +2262,26 @@ fn lift(
                     return Err(error("reserved pixel VGPR"));
                 }
                 let predicate = lane_vcc.ok_or_else(|| error("V70 cndmask reads unbound VCC"))?;
-                let a = read(src0)?;
-                let b = read(src1)?;
+                let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {
+                    Ok(match src {
+                        VectorSource::Register(r) => read(r)?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r <= 105 => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] { return Err(error("V70 cndmask reads pending scalar")); }
+                            if let Some(value) = scalar_computed[r] { value }
+                            else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
+                            else {
+                                let Some((slot, word)) = scalar_values[r] else { return Err(error("V70 cndmask reads unbound scalar")); };
+                                if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
+                                else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                            }
+                        }
+                        _ => return Err(error("V70 cndmask unsupported source")),
+                    })
+                };
+                let a = resolve(src0, &mut ir)?;
+                let b = resolve(src1, &mut ir)?;
                 registers[usize::from(dst)] =
                     Some(ir.push(Some(offset), Op::LaneSelect(predicate, a, b)));
             }

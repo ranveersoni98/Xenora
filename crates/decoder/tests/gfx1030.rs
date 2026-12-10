@@ -2106,8 +2106,18 @@ fn reference_op(instruction: Instruction) -> Op {
         } => Op::VectorInteger(
             reference_vector_integer(op.base()),
             dst,
-            CompareSource::Vector(src0),
-            src1,
+            match src0 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
+            },
+            match src1 {
+                VectorSource::Register(reg) => reg,
+                _ => panic!("non-VGPR cndmask src1 has no reference Op representation"),
+            },
         ),
         Instruction::VectorCarryVop3 {
             op,

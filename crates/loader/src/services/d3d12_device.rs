@@ -1815,6 +1815,52 @@ fn phoenix_v36_8_placed_shape(){
     assert!(phoenix_v368_placed_shape(&r,&cv,6).is_some_and(|(_,z)|z));
 }
 
+// PHOENIX_V79_PLACED_LINEAR: the guest places a clear-less 2D texture whose
+// descriptor layout word is 0x100 (console layout mode 0, linear; the same
+// word phoenix_v11_shape already sizes for allocation-info, matching the
+// palmetto slot-70 acceptance of layouts 0/1/0x100 as linear) with flags
+// 0x300000 (Xbox extension bits only, no RT/DS/UAV bits) and initial layout
+// r9 3 or 6 (the guest-observed values the sibling branches above accept).
+// It fell through every texture branch (0x102/UAV for 256B_D, clear+RT for
+// V36.8) into the buffer fallthrough, which mislabels any r9 != u32::MAX as
+// "initial-layout". Admission mirrors the 256B_D clear==0 branch: the format
+// rides in clear[0..4] for the placement factory, sizing stays with
+// phoenix_v11_shape, and unobserved flag/layout combinations still reject.
+fn phoenix_v79_placed_linear_0x100_shape(raw:&[u8;64],layout:u64)->bool{
+    let flags=read32(raw,48);
+    read32(raw,0)==3&&read32(raw,36)==1&&read32(raw,44)==0x100&&matches!(layout,3|6)
+        &&(1..=4096).contains(&read64(raw,16))&&(1..=4096).contains(&u64::from(read32(raw,24)))
+        &&flags&!0x300007==0&&flags&7==0&&!matches!(read32(raw,32),19|20)
+        &&raw[56..60].iter().all(|&b|b==0)
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v79_placed_linear_0x100_gate(){
+    // Exact pe-barrierfix1 witness: fmt65 2048x2048, layout word 0x100,
+    // flags 0x300000, r9=6 (and the 1024x1024 retry). Sizing for this desc
+    // is already covered by phoenix_v11_layout_0x100_linear_a8_shape.
+    let mut r=[0u8;64];
+    for (o,v) in [(0,3u32),(16,2048),(24,2048),(28,0x10001),(32,65),(36,1),(44,0x100),(48,0x300000)]{r[o..o+4].copy_from_slice(&v.to_le_bytes());}
+    assert!(phoenix_v79_placed_linear_0x100_shape(&r,6));
+    assert!(phoenix_v79_placed_linear_0x100_shape(&r,3));
+    assert!(!phoenix_v79_placed_linear_0x100_shape(&r,0));
+    assert!(!phoenix_v79_placed_linear_0x100_shape(&r,4));
+    assert!(!phoenix_v79_placed_linear_0x100_shape(&r,u32::MAX as u64));
+    // The 0x102 and layout-0 classes stay owned by their existing branches.
+    let mut other=r;other[44..48].copy_from_slice(&0x102u32.to_le_bytes());
+    assert!(!phoenix_v79_placed_linear_0x100_shape(&other,6));
+    other.copy_from_slice(&r);other[44..48].copy_from_slice(&0u32.to_le_bytes());
+    assert!(!phoenix_v79_placed_linear_0x100_shape(&other,6));
+    // Any usage bit (RT/DS/UAV) or depth format is outside the witness class.
+    for (o,v) in [(48,0x300001u32),(48,0x300002),(48,0x300004),(32,19),(32,20),(36,4),(0,1)]{
+        let mut bad=r;bad[o..o+4].copy_from_slice(&v.to_le_bytes());
+        assert!(!phoenix_v79_placed_linear_0x100_shape(&bad,6),"offset {o} value {v:#x}");
+    }
+    let mut bad=r;bad[56]=1;assert!(!phoenix_v79_placed_linear_0x100_shape(&bad,6));
+    let mut bad=r;bad[16..20].copy_from_slice(&4097u32.to_le_bytes());
+    assert!(!phoenix_v79_placed_linear_0x100_shape(&bad,6));
+}
+
 fn cxxviii_create_placed_resource_x(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -1950,6 +1996,38 @@ fn cxxviii_create_placed_resource_x(
                     obj.resource=Some(ResourceInfo{bytes:size as usize,upload:None,dimension:ResourceDimension::Texture2D,width,height,mip_levels:u16::try_from(levels).unwrap_or(u16::MAX),format,initial_state:0xc0,flags,device_ptr:a.rcx,maps:0});
                     if let Err(e)=m.write_u64(out,ptr){g.destroy_resource(h).map_err(|_|FAULT)?;o.0.remove(&ptr);o.0.get_mut(&a.rcx).ok_or(FAULT)?.references-=1;m.release_heap_allocation(PROCESS_HEAP,ptr);return Err(ExitReason::MemoryFault(e));}
                     eprintln!("[PHOENIX-V70-PLACED-256BD] object={ptr:#x} dxgi={format} bytes={size} samples=1 mips={levels} layout=0x102 native=true; no optimized clear");return Ok(0);
+                }
+                other=>{g.destroy_resource(h).map_err(|_|FAULT)?;return match other{Err(e)=>Err(e),_=>Ok(OUT_OF_MEMORY)};}
+            }
+        }
+    }
+
+    // PHOENIX_V79_PLACED_LINEAR_0X100: clear-less linear-layout (word 0x100)
+    // sibling of the 256B_D branch above for the pe-barrierfix1 witness
+    // (fmt65 2048x2048/1024x1024, flags 0x300000, r9=6). Same env gate,
+    // sizing (phoenix_v11_shape, already linear-aware), backing checks and
+    // factory path as 256B_D; only the layout-word/flags class differs.
+    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&clear==0&&phoenix_v79_placed_linear_0x100_shape(&raw,a.r9) {
+        let base56:&[u8;56]=raw[..56].try_into().unwrap();
+        if let Some((size,align))=phoenix_v11_shape(base56).filter(|(size,align)|*align==65536&&*size>0&&*size<=128*1024*1024) {
+            if a.rdx%65536!=0||overlaps(a.rdx,size)||(!m.cxxviii_is_physical_span(a.rdx,size)&&m.clxxvii_sparse_backing(a.rdx,size).is_none()){return Ok(INVALID);}
+            let Some(dev)=o.0.get(&a.rcx).filter(|d|d.kind==Kind::Device&&d.references<u32::MAX)else{return Ok(INVALID);};
+            let dev=dev.handle;let vt=o.2.clone();if vt.len()<12{return Err(FAULT);}
+            let format=read32(&raw,32);let height=read32(&raw,24);
+            let mips_field=u32::from(read16(&raw,30));
+            let natural=64-width.max(u64::from(height)).leading_zeros();
+            let levels=if mips_field==0{natural}else{mips_field};
+            let mut cv=[0u8;20];cv[..4].copy_from_slice(&format.to_le_bytes());
+            let desc=crate::graphics::PhoenixV16MsaaDesc{base:a.rdx,bytes:size,width:width as usize,height:height as usize,samples:1,mip_levels:levels,depth:false,clear:cv};
+            let mut g=state.graphics.lock().unwrap();
+            let h=match g.create_phoenix_v16_msaa(dev,desc){Ok(h)=>h,Err(e)=>{eprintln!("[PHOENIX-V79-PLACED-LINEAR0X100-REJECT] native={e:?}");return Ok(UNSUPPORTED);}};
+            raw[4..8].fill(0);raw[52..56].fill(0);
+            match allocate(m,&mut o,Kind::Resource,h,Some(a.rcx),&vt){
+                Ok(Some(ptr))=>{
+                    let obj=o.0.get_mut(&ptr).ok_or(FAULT)?;obj.cxxviii_placed_desc=Some(raw);
+                    obj.resource=Some(ResourceInfo{bytes:size as usize,upload:None,dimension:ResourceDimension::Texture2D,width,height,mip_levels:u16::try_from(levels).unwrap_or(u16::MAX),format,initial_state:0xc0,flags,device_ptr:a.rcx,maps:0});
+                    if let Err(e)=m.write_u64(out,ptr){g.destroy_resource(h).map_err(|_|FAULT)?;o.0.remove(&ptr);o.0.get_mut(&a.rcx).ok_or(FAULT)?.references-=1;m.release_heap_allocation(PROCESS_HEAP,ptr);return Err(ExitReason::MemoryFault(e));}
+                    eprintln!("[PHOENIX-V79-PLACED-LINEAR0X100] object={ptr:#x} dxgi={format} bytes={size} samples=1 mips={levels} layout=0x100 native=true; no optimized clear");return Ok(0);
                 }
                 other=>{g.destroy_resource(h).map_err(|_|FAULT)?;return match other{Err(e)=>Err(e),_=>Ok(OUT_OF_MEMORY)};}
             }
@@ -9406,11 +9484,13 @@ pub(super) fn register_objects(
                 Ok(0)
             });
             cxx_vt[126] = trampoline(registry, "ListSlot126State");
-            // Console list slots 131/132/142: measured allocation-shaped
-            // and recorder-fallback methods (palmetto console_slots.md:
-            // 131 = size+alignment words, 132 = size word, 142 = state
-            // value word), each answered 0 and not forwarded on console.
-            for (slot, name, tag) in [(131usize, "ListSlot131Alloc", "SLOT131"), (132, "ListSlot132Alloc", "SLOT132"), (142, "ListSlot142State", "SLOT142")] {
+            // Console list slot 142: measured recorder fallback (palmetto
+            // console_slots.md: 142 = state value word from console body
+            // +0x12360), answered 0 and not forwarded on console. Slots
+            // 131/132 are NOT shadowed here: they already carry the
+            // flush-cache-range handlers above, which record into the
+            // list; a no-op shadow once left submitted lists empty.
+            for (slot, name, tag) in [(142usize, "ListSlot142State", "SLOT142")] {
                 let obs_s = Arc::clone(&objects);
                 let tag_s = tag.to_string();
                 registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {

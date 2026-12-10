@@ -466,6 +466,66 @@ pub enum TextureFormat {
     Rg32Float,
     /// DXGI R32_FLOAT (41), 4 bytes per texel (one float32).
     R32Float,
+    /// DXGI R32G32B32A32_FLOAT (2), 16 bytes per texel.
+    Rgba32Float,
+    /// DXGI R32G32B32A32_UINT (3), 16 bytes per texel.
+    Rgba32Uint,
+    /// DXGI R32G32B32A32_SINT (4), 16 bytes per texel.
+    Rgba32Sint,
+    /// DXGI R16G16B16A16_UNORM (11), 8 bytes per texel.
+    Rgba16Unorm,
+    /// DXGI R16G16B16A16_UINT (12), 8 bytes per texel.
+    Rgba16Uint,
+    /// DXGI R16G16B16A16_SNORM (13), 8 bytes per texel.
+    Rgba16Snorm,
+    /// DXGI R16G16B16A16_SINT (14), 8 bytes per texel.
+    Rgba16Sint,
+    /// DXGI R32G32_UINT (17), 8 bytes per texel.
+    Rg32Uint,
+    /// DXGI R32G32_SINT (18), 8 bytes per texel.
+    Rg32Sint,
+    /// DXGI R10G10B10A2_UNORM (24), 4 bytes per texel.
+    Rgb10A2Unorm,
+    /// DXGI R10G10B10A2_UINT (25), 4 bytes per texel.
+    Rgb10A2Uint,
+    /// DXGI R8G8B8A8_UNORM_SRGB (29), 4 bytes per texel.
+    Rgba8UnormSrgb,
+    /// DXGI R8G8B8A8_UINT (30), 4 bytes per texel.
+    Rgba8Uint,
+    /// DXGI R8G8B8A8_SNORM (31), 4 bytes per texel.
+    Rgba8Snorm,
+    /// DXGI R8G8B8A8_SINT (32), 4 bytes per texel.
+    Rgba8Sint,
+    /// DXGI R16G16_UINT (36), 4 bytes per texel.
+    Rg16Uint,
+    /// DXGI R16G16_SNORM (37), 4 bytes per texel.
+    Rg16Snorm,
+    /// DXGI R16G16_SINT (38), 4 bytes per texel.
+    Rg16Sint,
+    /// DXGI R32_SINT (43), 4 bytes per texel.
+    R32Sint,
+    /// DXGI R8G8_UNORM (49), 2 bytes per texel.
+    Rg8Unorm,
+    /// DXGI R8G8_UINT (50), 2 bytes per texel.
+    Rg8Uint,
+    /// DXGI R8G8_SNORM (51), 2 bytes per texel.
+    Rg8Snorm,
+    /// DXGI R8G8_SINT (52), 2 bytes per texel.
+    Rg8Sint,
+    /// DXGI R16_FLOAT (54), 2 bytes per texel.
+    R16Float,
+    /// DXGI R16_UNORM (56), 2 bytes per texel.
+    R16Unorm,
+    /// DXGI R16_UINT (57), 2 bytes per texel.
+    R16Uint,
+    /// DXGI R16_SNORM (58), 2 bytes per texel.
+    R16Snorm,
+    /// DXGI R16_SINT (59), 2 bytes per texel.
+    R16Sint,
+    /// DXGI R8_SNORM (63), 1 bytes per texel.
+    R8Snorm,
+    /// DXGI R8_SINT (64), 1 bytes per texel.
+    R8Sint,
     /// DXGI R11G11B10_FLOAT (26), 4 bytes per texel (packed 11/11/10
     /// floats). Distinct from R9G9B9E5_SHAREDEXP (67), which has no
     /// TextureFormat variant: it is only admitted as a null descriptor.
@@ -493,6 +553,36 @@ impl TextureFormat {
             35 => Some(Self::Rg16Unorm),
             16 => Some(Self::Rg32Float),
             41 => Some(Self::R32Float),
+            2 => Some(Self::Rgba32Float),
+            3 => Some(Self::Rgba32Uint),
+            4 => Some(Self::Rgba32Sint),
+            11 => Some(Self::Rgba16Unorm),
+            12 => Some(Self::Rgba16Uint),
+            13 => Some(Self::Rgba16Snorm),
+            14 => Some(Self::Rgba16Sint),
+            17 => Some(Self::Rg32Uint),
+            18 => Some(Self::Rg32Sint),
+            24 => Some(Self::Rgb10A2Unorm),
+            25 => Some(Self::Rgb10A2Uint),
+            29 => Some(Self::Rgba8UnormSrgb),
+            30 => Some(Self::Rgba8Uint),
+            31 => Some(Self::Rgba8Snorm),
+            32 => Some(Self::Rgba8Sint),
+            36 => Some(Self::Rg16Uint),
+            37 => Some(Self::Rg16Snorm),
+            38 => Some(Self::Rg16Sint),
+            43 => Some(Self::R32Sint),
+            49 => Some(Self::Rg8Unorm),
+            50 => Some(Self::Rg8Uint),
+            51 => Some(Self::Rg8Snorm),
+            52 => Some(Self::Rg8Sint),
+            54 => Some(Self::R16Float),
+            56 => Some(Self::R16Unorm),
+            57 => Some(Self::R16Uint),
+            58 => Some(Self::R16Snorm),
+            59 => Some(Self::R16Sint),
+            63 => Some(Self::R8Snorm),
+            64 => Some(Self::R8Sint),
             26 => Some(Self::R11G11B10Float),
             21 => Some(Self::R32FloatX8X24Typeless),
             22 => Some(Self::X32TypelessG8X24Uint),
@@ -503,9 +593,11 @@ impl TextureFormat {
     /// Bytes of one level of `width` × `height` texels.
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
-            Self::Rgba8Unorm | Self::R32Uint | Self::R11G11B10Float | Self::Rg16Float | Self::Rg16Unorm | Self::R32Float => width as usize * height as usize * 4,
-            Self::Rgba16Float | Self::Rg32Float | Self::R32FloatX8X24Typeless | Self::X32TypelessG8X24Uint => width as usize * height as usize * 8,
-            Self::R8Unorm | Self::R8Uint => width as usize * height as usize,
+            Self::Rgba8Unorm | Self::R32Uint | Self::R11G11B10Float | Self::Rg16Float | Self::Rg16Unorm | Self::R32Float | Self::Rgb10A2Unorm | Self::Rgb10A2Uint | Self::Rgba8UnormSrgb | Self::Rgba8Uint | Self::Rgba8Snorm | Self::Rgba8Sint | Self::Rg16Uint | Self::Rg16Snorm | Self::Rg16Sint | Self::R32Sint => width as usize * height as usize * 4,
+            Self::Rgba16Float | Self::Rg32Float | Self::Rgba16Unorm | Self::Rgba16Uint | Self::Rgba16Snorm | Self::Rgba16Sint | Self::Rg32Uint | Self::Rg32Sint | Self::R32FloatX8X24Typeless | Self::X32TypelessG8X24Uint => width as usize * height as usize * 8,
+            Self::Rgba32Float | Self::Rgba32Uint | Self::Rgba32Sint => width as usize * height as usize * 16,
+            Self::Rg8Unorm | Self::Rg8Uint | Self::Rg8Snorm | Self::Rg8Sint | Self::R16Float | Self::R16Unorm | Self::R16Uint | Self::R16Snorm | Self::R16Sint => width as usize * height as usize * 2,
+            Self::R8Unorm | Self::R8Uint | Self::R8Snorm | Self::R8Sint => width as usize * height as usize,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
     }
@@ -4080,6 +4172,36 @@ impl GraphicsContext {
                     TextureFormat::Rg16Unorm => 35,
                     TextureFormat::Rg32Float => 16,
                     TextureFormat::R32Float => 41,
+                    TextureFormat::Rgba32Float => 2,
+                    TextureFormat::Rgba32Uint => 3,
+                    TextureFormat::Rgba32Sint => 4,
+                    TextureFormat::Rgba16Unorm => 11,
+                    TextureFormat::Rgba16Uint => 12,
+                    TextureFormat::Rgba16Snorm => 13,
+                    TextureFormat::Rgba16Sint => 14,
+                    TextureFormat::Rg32Uint => 17,
+                    TextureFormat::Rg32Sint => 18,
+                    TextureFormat::Rgb10A2Unorm => 24,
+                    TextureFormat::Rgb10A2Uint => 25,
+                    TextureFormat::Rgba8UnormSrgb => 29,
+                    TextureFormat::Rgba8Uint => 30,
+                    TextureFormat::Rgba8Snorm => 31,
+                    TextureFormat::Rgba8Sint => 32,
+                    TextureFormat::Rg16Uint => 36,
+                    TextureFormat::Rg16Snorm => 37,
+                    TextureFormat::Rg16Sint => 38,
+                    TextureFormat::R32Sint => 43,
+                    TextureFormat::Rg8Unorm => 49,
+                    TextureFormat::Rg8Uint => 50,
+                    TextureFormat::Rg8Snorm => 51,
+                    TextureFormat::Rg8Sint => 52,
+                    TextureFormat::R16Float => 54,
+                    TextureFormat::R16Unorm => 56,
+                    TextureFormat::R16Uint => 57,
+                    TextureFormat::R16Snorm => 58,
+                    TextureFormat::R16Sint => 59,
+                    TextureFormat::R8Snorm => 63,
+                    TextureFormat::R8Sint => 64,
                     TextureFormat::R11G11B10Float => 26,
                 TextureFormat::R32FloatX8X24Typeless => 21,
                 TextureFormat::X32TypelessG8X24Uint => 22,
@@ -4875,6 +4997,36 @@ impl GraphicsContext {
                     TextureFormat::Rg16Unorm => 35,
                     TextureFormat::Rg32Float => 16,
                     TextureFormat::R32Float => 41,
+                    TextureFormat::Rgba32Float => 2,
+                    TextureFormat::Rgba32Uint => 3,
+                    TextureFormat::Rgba32Sint => 4,
+                    TextureFormat::Rgba16Unorm => 11,
+                    TextureFormat::Rgba16Uint => 12,
+                    TextureFormat::Rgba16Snorm => 13,
+                    TextureFormat::Rgba16Sint => 14,
+                    TextureFormat::Rg32Uint => 17,
+                    TextureFormat::Rg32Sint => 18,
+                    TextureFormat::Rgb10A2Unorm => 24,
+                    TextureFormat::Rgb10A2Uint => 25,
+                    TextureFormat::Rgba8UnormSrgb => 29,
+                    TextureFormat::Rgba8Uint => 30,
+                    TextureFormat::Rgba8Snorm => 31,
+                    TextureFormat::Rgba8Sint => 32,
+                    TextureFormat::Rg16Uint => 36,
+                    TextureFormat::Rg16Snorm => 37,
+                    TextureFormat::Rg16Sint => 38,
+                    TextureFormat::R32Sint => 43,
+                    TextureFormat::Rg8Unorm => 49,
+                    TextureFormat::Rg8Uint => 50,
+                    TextureFormat::Rg8Snorm => 51,
+                    TextureFormat::Rg8Sint => 52,
+                    TextureFormat::R16Float => 54,
+                    TextureFormat::R16Unorm => 56,
+                    TextureFormat::R16Uint => 57,
+                    TextureFormat::R16Snorm => 58,
+                    TextureFormat::R16Sint => 59,
+                    TextureFormat::R8Snorm => 63,
+                    TextureFormat::R8Sint => 64,
                     TextureFormat::R11G11B10Float => 26,
                 TextureFormat::R32FloatX8X24Typeless => 21,
                 TextureFormat::X32TypelessG8X24Uint => 22,
@@ -7715,13 +7867,15 @@ impl GraphicsContext {
                     let (w, h) = (dst_res.desc.width as u32, dst_res.desc.height);
                     let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
                     let min_row_bytes = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R11G11B10Float | TextureFormat::Rg16Float | TextureFormat::Rg16Unorm | TextureFormat::R32Float => lw as usize * 4,
-                        TextureFormat::Rgba16Float | TextureFormat::Rg32Float | TextureFormat::R32FloatX8X24Typeless | TextureFormat::X32TypelessG8X24Uint => lw as usize * 8,
-                        TextureFormat::R8Unorm | TextureFormat::R8Uint => lw as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R11G11B10Float | TextureFormat::Rg16Float | TextureFormat::Rg16Unorm | TextureFormat::R32Float | TextureFormat::Rgb10A2Unorm | TextureFormat::Rgb10A2Uint | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Uint | TextureFormat::Rgba8Snorm | TextureFormat::Rgba8Sint | TextureFormat::Rg16Uint | TextureFormat::Rg16Snorm | TextureFormat::Rg16Sint | TextureFormat::R32Sint => lw as usize * 4,
+                        TextureFormat::Rgba16Float | TextureFormat::Rg32Float | TextureFormat::Rgba16Unorm | TextureFormat::Rgba16Uint | TextureFormat::Rgba16Snorm | TextureFormat::Rgba16Sint | TextureFormat::Rg32Uint | TextureFormat::Rg32Sint | TextureFormat::R32FloatX8X24Typeless | TextureFormat::X32TypelessG8X24Uint => lw as usize * 8,
+                        TextureFormat::Rgba32Float | TextureFormat::Rgba32Uint | TextureFormat::Rgba32Sint => lw as usize * 16,
+                        TextureFormat::Rg8Unorm | TextureFormat::Rg8Uint | TextureFormat::Rg8Snorm | TextureFormat::Rg8Sint | TextureFormat::R16Float | TextureFormat::R16Unorm | TextureFormat::R16Uint | TextureFormat::R16Snorm | TextureFormat::R16Sint => lw as usize * 2,
+                        TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::R8Snorm | TextureFormat::R8Sint => lw as usize,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::Rgba16Float | TextureFormat::Rg16Float | TextureFormat::Rg16Unorm | TextureFormat::Rg32Float | TextureFormat::R32Float | TextureFormat::R11G11B10Float | TextureFormat::R32FloatX8X24Typeless | TextureFormat::X32TypelessG8X24Uint => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint | TextureFormat::R8Unorm | TextureFormat::R8Uint | TextureFormat::Rgba16Float | TextureFormat::Rg16Float | TextureFormat::Rg16Unorm | TextureFormat::Rgba32Float | TextureFormat::Rgba32Uint | TextureFormat::Rgba32Sint | TextureFormat::Rgba16Unorm | TextureFormat::Rgba16Uint | TextureFormat::Rgba16Snorm | TextureFormat::Rgba16Sint | TextureFormat::Rg32Uint | TextureFormat::Rg32Sint | TextureFormat::Rgb10A2Unorm | TextureFormat::Rgb10A2Uint | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Uint | TextureFormat::Rgba8Snorm | TextureFormat::Rgba8Sint | TextureFormat::Rg16Uint | TextureFormat::Rg16Snorm | TextureFormat::Rg16Sint | TextureFormat::R32Sint | TextureFormat::Rg8Unorm | TextureFormat::Rg8Uint | TextureFormat::Rg8Snorm | TextureFormat::Rg8Sint | TextureFormat::R16Float | TextureFormat::R16Unorm | TextureFormat::R16Uint | TextureFormat::R16Snorm | TextureFormat::R16Sint | TextureFormat::R8Snorm | TextureFormat::R8Sint | TextureFormat::Rg32Float | TextureFormat::R32Float | TextureFormat::R11G11B10Float | TextureFormat::R32FloatX8X24Typeless | TextureFormat::X32TypelessG8X24Uint => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -9968,6 +10122,96 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
         )),
         TextureFormat::R32Float => Err(GraphicsError::Unsupported(
             "single-component float (R32_FLOAT) texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba32Float => Err(GraphicsError::Unsupported(
+            "r32g32b32a32_float texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba32Uint => Err(GraphicsError::Unsupported(
+            "r32g32b32a32_uint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba32Sint => Err(GraphicsError::Unsupported(
+            "r32g32b32a32_sint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba16Unorm => Err(GraphicsError::Unsupported(
+            "r16g16b16a16_unorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba16Uint => Err(GraphicsError::Unsupported(
+            "r16g16b16a16_uint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba16Snorm => Err(GraphicsError::Unsupported(
+            "r16g16b16a16_snorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba16Sint => Err(GraphicsError::Unsupported(
+            "r16g16b16a16_sint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg32Uint => Err(GraphicsError::Unsupported(
+            "r32g32_uint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg32Sint => Err(GraphicsError::Unsupported(
+            "r32g32_sint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgb10A2Unorm => Err(GraphicsError::Unsupported(
+            "r10g10b10a2_unorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgb10A2Uint => Err(GraphicsError::Unsupported(
+            "r10g10b10a2_uint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba8UnormSrgb => Err(GraphicsError::Unsupported(
+            "r8g8b8a8_unorm_srgb texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba8Uint => Err(GraphicsError::Unsupported(
+            "r8g8b8a8_uint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba8Snorm => Err(GraphicsError::Unsupported(
+            "r8g8b8a8_snorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rgba8Sint => Err(GraphicsError::Unsupported(
+            "r8g8b8a8_sint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg16Uint => Err(GraphicsError::Unsupported(
+            "r16g16_uint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg16Snorm => Err(GraphicsError::Unsupported(
+            "r16g16_snorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg16Sint => Err(GraphicsError::Unsupported(
+            "r16g16_sint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R32Sint => Err(GraphicsError::Unsupported(
+            "r32_sint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg8Unorm => Err(GraphicsError::Unsupported(
+            "r8g8_unorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg8Uint => Err(GraphicsError::Unsupported(
+            "r8g8_uint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg8Snorm => Err(GraphicsError::Unsupported(
+            "r8g8_snorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::Rg8Sint => Err(GraphicsError::Unsupported(
+            "r8g8_sint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R16Float => Err(GraphicsError::Unsupported(
+            "r16_float texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R16Unorm => Err(GraphicsError::Unsupported(
+            "r16_unorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R16Uint => Err(GraphicsError::Unsupported(
+            "r16_uint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R16Snorm => Err(GraphicsError::Unsupported(
+            "r16_snorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R16Sint => Err(GraphicsError::Unsupported(
+            "r16_sint texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R8Snorm => Err(GraphicsError::Unsupported(
+            "r8_snorm texture sampling in the RGBA8 reference renderer",
+        )),
+        TextureFormat::R8Sint => Err(GraphicsError::Unsupported(
+            "r8_sint texture sampling in the RGBA8 reference renderer",
         )),
         // The software reference renders RGBA8 only. An integer texel cannot be
         // reinterpreted as colour without inventing a conversion, so sampling a

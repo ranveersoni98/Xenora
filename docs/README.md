@@ -133,6 +133,7 @@ retired prototype's fixture and coverage record is in
 - [Phoenix V78 Apple performance research](research/phoenix-v78-apple-performance.md) — Official platform guidance and queried host capabilities.
 - [Phoenix V78 master report](architecture/phoenix-v78-hypervelocity-master-report.md) and [work ledger](architecture/phoenix-v78-work-items.csv) — Synchronized baseline, reproduced failures, priorities and acceptance conditions.
 - [Phoenix V78 handoff](phoenix-v78-hypervelocity-handoff.md) — Integrated commits, actual validation and remaining blockers for the next campaign.
+- [Phoenix V79 First Light handoff](architecture/phoenix-v79-first-light-handoff.md) and [work ledger](architecture/phoenix-v79-work-items.csv) — DeepSeek takeover batches: P0-A oracle alignment, P0-B SMEM width contract, P0-C MUBUF load audit, P0-D descriptor blocker, and M0–M6 milestone evidence.
 - [IRONHEART V1 baseline](ironheart-v1-baseline.md) — Post-SKYFALL integration base determined by Git ancestry, the supporting-systems ownership ledger, the SKYFALL requirement matrix, and this campaign's verification evidence.
 - [SKYFALL V73 handoff](skyfall-v73-handoff.md) — Supporting-crate ownership ledger, Phoenix integration requests, and targeted verification evidence for save, import generation, FFI, decoder validation, and media clocks.
 - [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) — What the supporting-crate campaign examined, which external references were not inspected, and the provenance of each fix.

@@ -761,20 +761,25 @@ fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState
     // the Universal CRT exports it as well.
     for module in [UCRT, "msvcrt.dll"] {
         let s = Arc::clone(state);
-        registry.register(module, "_onexit", move |args, _, _| {
-            let mut functions = s.atexit.lock().expect("guest atexit functions");
-            if args.rcx == 0 || functions.len() as u64 >= MAX_ONEXIT_ENTRIES {
-                return Ok(0);
-            }
-            functions.push(args.rcx);
-            Ok(args.rcx)
-        });
+        registry.register_with_status(
+            module,
+            "_onexit",
+            ServiceStatus::Implemented,
+            move |args, _, _| {
+                let mut functions = s.atexit.lock().expect("guest atexit functions");
+                if args.rcx == 0 || functions.len() as u64 >= MAX_ONEXIT_ENTRIES {
+                    return Ok(0);
+                }
+                functions.push(args.rcx);
+                Ok(args.rcx)
+            },
+        );
     }
     registry.alias("api-ms-win-crt-runtime-l1-1-0.dll", UCRT, "_onexit");
 
     // The void quick-cleanup form returns with exit registrations and open
     // streams intact. The hosted CRT has no additional quick-cleanup state.
-    registry.register(UCRT, "_c_exit", |_, _, _| Ok(0));
+    registry.register_with_status(UCRT, "_c_exit", ServiceStatus::Implemented, |_, _, _| Ok(0));
     registry.alias(CRT_RUNTIME_API, UCRT, "_c_exit");
 
     for symbol in [

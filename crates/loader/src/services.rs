@@ -2317,9 +2317,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     cxx::register(registry, &state);
 
     let s = state.clone();
-    registry.register(
+    registry.register_with_status(
         KERNEL32,
         "QueryPerformanceCounter",
+        ServiceStatus::Implemented,
         move |args, cpu, mem| {
             let ptr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
             if ptr == 0 || mem.write_u64(ptr, s.clock.performance_count()).is_err() {
@@ -2330,9 +2331,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     );
 
     let s = state.clone();
-    registry.register(
+    registry.register_with_status(
         KERNEL32,
         "QueryPerformanceFrequency",
+        ServiceStatus::Implemented,
         move |args, cpu, mem| {
             let ptr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
             if ptr == 0 || mem.write_u64(ptr, PERFORMANCE_FREQUENCY).is_err() {
@@ -2347,14 +2349,20 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     }
 
     let s = state.clone();
-    registry.register(KERNEL32, "GetTickCount", move |_, _, _| {
-        Ok(u64::from(s.uptime_millis() as u32))
-    });
+    registry.register_with_status(
+        KERNEL32,
+        "GetTickCount",
+        ServiceStatus::Implemented,
+        move |_, _, _| Ok(u64::from(s.uptime_millis() as u32)),
+    );
 
     let s = state.clone();
-    registry.register(KERNEL32, "GetTickCount64", move |_, _, _| {
-        Ok(s.uptime_millis())
-    });
+    registry.register_with_status(
+        KERNEL32,
+        "GetTickCount64",
+        ServiceStatus::Implemented,
+        move |_, _, _| Ok(s.uptime_millis()),
+    );
 
     for symbol in ["GetTickCount", "GetTickCount64"] {
         registry.alias(SYSINFO_API, KERNEL32, symbol);
@@ -16111,6 +16119,7 @@ mod wave87b_crt {
     use crate::memory::{GuestMemory, MemoryError};
 
     const MODULE: &str = "api-ms-win-crt-private-l1-1-0.dll";
+    const UCRT: &str = "ucrtbase.dll";
 
     fn advance(ptr: u64) -> Result<u64, ExitReason> {
         ptr.checked_add(2)
@@ -16172,26 +16181,36 @@ mod wave87b_crt {
     }
 
     pub(super) fn register(registry: &mut ImportRegistry) {
-        if registry.is_image_provider(MODULE) {
+        if registry.is_image_provider(UCRT) {
             return;
         }
 
-        if !registry.has_binding(MODULE, "wcschr") {
+        if !registry.has_binding(UCRT, "wcschr") {
             registry.register_with_status(
-                MODULE,
+                UCRT,
                 "wcschr",
                 ServiceStatus::Implemented,
                 |args, _, memory| wcschr(memory, args.rcx, args.rdx as u16),
             );
         }
 
-        if !registry.has_binding(MODULE, "wcsstr") {
+        if !registry.has_binding(UCRT, "wcsstr") {
             registry.register_with_status(
-                MODULE,
+                UCRT,
                 "wcsstr",
                 ServiceStatus::Implemented,
                 |args, _, memory| wcsstr(memory, args.rcx, args.rdx),
             );
+        }
+
+        if registry.is_image_provider(MODULE) {
+            return;
+        }
+
+        for symbol in ["wcschr", "wcsstr"] {
+            if !registry.has_binding(MODULE, symbol) {
+                registry.alias(MODULE, UCRT, symbol);
+            }
         }
     }
 

@@ -5853,6 +5853,46 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "twinapi.appcore.dll",
+      "canonical_symbol": "RegisterAppStateChangeNotification",
+      "kind": "name",
+      "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RegisterAppStateChangeNotification"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "twinapi.appcore.dll",
+      "canonical_symbol": "UnregisterAppStateChangeNotification",
+      "kind": "name",
+      "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "UnregisterAppStateChangeNotification"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "twinapi.appcore.dll",
+      "canonical_symbol": "RegisterAppConstrainedChangeNotification",
+      "kind": "name",
+      "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "RegisterAppConstrainedChangeNotification"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "twinapi.appcore.dll",
+      "canonical_symbol": "UnregisterAppConstrainedChangeNotification",
+      "kind": "name",
+      "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "UnregisterAppConstrainedChangeNotification"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
       "canonical_symbol": "QueryUnbiasedInterruptTime",
       "kind": "name",
@@ -9729,6 +9769,26 @@
       "library": "api-ms-win-crt-private-l1-1-0.dll",
       "status": "partial",
       "symbol": "strrchr"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "wcschr",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "wcschr"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "wcsstr",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "wcsstr"
     },
     {
       "api_set": true,
@@ -14913,6 +14973,46 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "twinapi.appcore.dll",
+      "canonical_symbol": "RegisterAppConstrainedChangeNotification",
+      "kind": "name",
+      "library": "twinapi.core.dll",
+      "status": "partial",
+      "symbol": "RegisterAppConstrainedChangeNotification"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "twinapi.appcore.dll",
+      "canonical_symbol": "RegisterAppStateChangeNotification",
+      "kind": "name",
+      "library": "twinapi.core.dll",
+      "status": "partial",
+      "symbol": "RegisterAppStateChangeNotification"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "twinapi.appcore.dll",
+      "canonical_symbol": "UnregisterAppConstrainedChangeNotification",
+      "kind": "name",
+      "library": "twinapi.core.dll",
+      "status": "partial",
+      "symbol": "UnregisterAppConstrainedChangeNotification"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "twinapi.appcore.dll",
+      "canonical_symbol": "UnregisterAppStateChangeNotification",
+      "kind": "name",
+      "library": "twinapi.core.dll",
+      "status": "partial",
+      "symbol": "UnregisterAppStateChangeNotification"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "__C_specific_handler",
       "kind": "name",
@@ -15353,189 +15453,12 @@
   ],
   "findings": {
     "aliases_missing_target": [],
-    "api_set_canonical_services": [
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "RegisterAppStateChangeNotification"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "UnregisterAppStateChangeNotification"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "RegisterAppConstrainedChangeNotification"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "UnregisterAppConstrainedChangeNotification"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-private-l1-1-0.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "wcschr"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-private-l1-1-0.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "wcsstr"
-      }
-    ],
+    "api_set_canonical_services": [],
     "conflicting_resolution_keys": [],
     "duplicate_registrations": [],
     "duplicate_resolution_keys": [],
     "duplicate_typed_entries": [],
-    "implicit_status_services": [
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetTickCount"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetTickCount64"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "QueryPerformanceCounter"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "QueryPerformanceFrequency"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_onexit"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_vscprintf"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_vsnprintf"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "fprintf"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "sprintf"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "sscanf"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "vfprintf"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_c_exit"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_onexit"
-      },
-      {
-        "kind": "name",
-        "library": "ws2_32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "WSAGetLastError"
-      },
-      {
-        "kind": "name",
-        "library": "ws2_32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "WSASetLastError"
-      },
-      {
-        "kind": "name",
-        "library": "ws2_32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "htonl"
-      },
-      {
-        "kind": "name",
-        "library": "ws2_32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "htons"
-      },
-      {
-        "kind": "name",
-        "library": "ws2_32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "ntohl"
-      },
-      {
-        "kind": "name",
-        "library": "ws2_32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "ntohs"
-      }
-    ],
+    "implicit_status_services": [],
     "source_mismatches": [],
     "typed_aliases_missing": [],
     "typed_entries_missing_live": [],
@@ -16942,66 +16865,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ffxQuery"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "RegisterAppStateChangeNotification"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "UnregisterAppStateChangeNotification"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "RegisterAppConstrainedChangeNotification"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "UnregisterAppConstrainedChangeNotification"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-private-l1-1-0.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": true,
-      "symbol": "wcschr"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-private-l1-1-0.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": true,
-      "symbol": "wcsstr"
     },
     {
       "data_import": false,
@@ -23910,7 +23773,7 @@
       "library": "kernel32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "GetTickCount"
     },
     {
@@ -23920,7 +23783,7 @@
       "library": "kernel32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "GetTickCount64"
     },
     {
@@ -25540,7 +25403,7 @@
       "library": "kernel32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "QueryPerformanceCounter"
     },
     {
@@ -25550,7 +25413,7 @@
       "library": "kernel32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "QueryPerformanceFrequency"
     },
     {
@@ -31880,7 +31743,7 @@
       "library": "msvcrt.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "_onexit"
     },
     {
@@ -31949,8 +31812,8 @@
       "kind": "name",
       "library": "msvcrt.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_vscprintf"
     },
     {
@@ -31959,8 +31822,8 @@
       "kind": "name",
       "library": "msvcrt.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_vsnprintf"
     },
     {
@@ -32029,8 +31892,8 @@
       "kind": "name",
       "library": "msvcrt.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "fprintf"
     },
     {
@@ -32059,8 +31922,8 @@
       "kind": "name",
       "library": "msvcrt.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "sprintf"
     },
     {
@@ -32079,8 +31942,8 @@
       "kind": "name",
       "library": "msvcrt.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "sscanf"
     },
     {
@@ -32089,8 +31952,8 @@
       "kind": "name",
       "library": "msvcrt.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "vfprintf"
     },
     {
@@ -35455,6 +35318,46 @@
     },
     {
       "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "twinapi.appcore.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegisterAppConstrainedChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "twinapi.appcore.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegisterAppStateChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "twinapi.appcore.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UnregisterAppConstrainedChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "twinapi.appcore.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UnregisterAppStateChangeNotification"
+    },
+    {
+      "data_import": false,
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
@@ -35690,7 +35593,7 @@
       "library": "ucrtbase.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "_c_exit"
     },
     {
@@ -36360,7 +36263,7 @@
       "library": "ucrtbase.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "_onexit"
     },
     {
@@ -38858,6 +38761,16 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "wcschr"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -38952,6 +38865,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "wcsrtombs"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "wcsstr"
     },
     {
       "data_import": false,
@@ -41270,7 +41193,7 @@
       "library": "ws2_32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "WSAGetLastError"
     },
     {
@@ -41410,7 +41333,7 @@
       "library": "ws2_32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "WSASetLastError"
     },
     {
@@ -41660,7 +41583,7 @@
       "library": "ws2_32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "htonl"
     },
     {
@@ -41670,7 +41593,7 @@
       "library": "ws2_32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "htons"
     },
     {
@@ -41740,7 +41663,7 @@
       "library": "ws2_32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "ntohl"
     },
     {
@@ -41750,7 +41673,7 @@
       "library": "ws2_32.dll",
       "source": "manual",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "ntohs"
     },
     {
@@ -76685,18 +76608,18 @@
     }
   ],
   "summary": {
-    "aliases": 1535,
-    "api_set_aliases": 1242,
+    "aliases": 1545,
+    "api_set_aliases": 1248,
     "canonical_services": 6114,
     "data_import_services": 24,
     "duplicate_registrations": 0,
-    "implemented": 560,
-    "implicit_status_services": 19,
-    "libraries": 115,
+    "implemented": 554,
+    "implicit_status_services": 0,
+    "libraries": 113,
     "manual_services": 3979,
     "ordinal_aliases": 36,
-    "partial": 5464,
-    "structural_consistency_findings": 6,
+    "partial": 5470,
+    "structural_consistency_findings": 0,
     "stub": 90,
     "typed_registry_entries": 2135,
     "typed_services": 2135,

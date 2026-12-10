@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 /// The legacy CRT module that pre-UCRT mingw binaries import directly.
 const MSVCRT: &str = "msvcrt.dll";
-use crate::imports::{ImportRegistry, Win64Args};
+use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 
 /// The exit for a request the runtime does not model.
@@ -3263,149 +3263,180 @@ fn printf_answer(
 pub(super) const LEGACY_FILE_BYTES: u64 = 48;
 
 pub(super) fn register_legacy(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    registry.register(MSVCRT, "_vsnprintf", |args, cpu, memory| {
-        let outcome = print_to_buffer(
-            memory,
-            LEGACY_PRINTF_OPTIONS,
-            args.rcx,
-            args.rdx,
-            args.r8,
-            0,
-            args.r9,
-        );
-        printf_answer(memory, cpu.gs_base, outcome)
-    });
-    registry.register(MSVCRT, "_vscprintf", |args, cpu, memory| {
-        let outcome = print_to_buffer(memory, LEGACY_PRINTF_OPTIONS, 0, 0, args.rcx, 0, args.rdx);
-        printf_answer(memory, cpu.gs_base, outcome)
-    });
-    registry.register(MSVCRT, "sprintf", |args, cpu, memory| {
-        if args.rcx == 0 || args.rdx == 0 {
-            super::crt::set_errno(memory, cpu.gs_base, EINVAL)?;
-            return Ok(u64::from(u32::MAX));
-        }
-        let formatted = {
-            let mut source = VariadicArguments {
-                args,
-                memory,
-                next: 2,
-            };
-            format_with(
+    registry.register_with_status(
+        MSVCRT,
+        "_vsnprintf",
+        ServiceStatus::Partial,
+        |args, cpu, memory| {
+            let outcome = print_to_buffer(
                 memory,
                 LEGACY_PRINTF_OPTIONS,
+                args.rcx,
                 args.rdx,
+                args.r8,
                 0,
-                &mut source,
-                true,
-            )?
-        };
-        let mut text = match formatted {
-            Formatted::Invalid => {
+                args.r9,
+            );
+            printf_answer(memory, cpu.gs_base, outcome)
+        },
+    );
+    registry.register_with_status(
+        MSVCRT,
+        "_vscprintf",
+        ServiceStatus::Partial,
+        |args, cpu, memory| {
+            let outcome =
+                print_to_buffer(memory, LEGACY_PRINTF_OPTIONS, 0, 0, args.rcx, 0, args.rdx);
+            printf_answer(memory, cpu.gs_base, outcome)
+        },
+    );
+    registry.register_with_status(
+        MSVCRT,
+        "sprintf",
+        ServiceStatus::Partial,
+        |args, cpu, memory| {
+            if args.rcx == 0 || args.rdx == 0 {
                 super::crt::set_errno(memory, cpu.gs_base, EINVAL)?;
                 return Ok(u64::from(u32::MAX));
             }
-            Formatted::Text(text) => text,
-        };
-        let len = text.len() as u32;
-        text.push(0);
-        memory.write_bytes(args.rcx, &text).map_err(fault)?;
-        Ok(u64::from(len))
-    });
+            let formatted = {
+                let mut source = VariadicArguments {
+                    args,
+                    memory,
+                    next: 2,
+                };
+                format_with(
+                    memory,
+                    LEGACY_PRINTF_OPTIONS,
+                    args.rdx,
+                    0,
+                    &mut source,
+                    true,
+                )?
+            };
+            let mut text = match formatted {
+                Formatted::Invalid => {
+                    super::crt::set_errno(memory, cpu.gs_base, EINVAL)?;
+                    return Ok(u64::from(u32::MAX));
+                }
+                Formatted::Text(text) => text,
+            };
+            let len = text.len() as u32;
+            text.push(0);
+            memory.write_bytes(args.rcx, &text).map_err(fault)?;
+            Ok(u64::from(len))
+        },
+    );
 
     // `vfprintf` formats through the argument pointer the caller passes, in
     // the same shape the modern common entry point receives — the Win64
     // `va_list` is that pointer in both CRTs.
     let vfprintf_state = Arc::clone(state);
-    registry.register(MSVCRT, "vfprintf", move |args, cpu, memory| {
-        let outcome = {
-            let mut streams = vfprintf_state.crt_streams();
-            let mut drive = vfprintf_state.objects.lock().expect("guest object state");
-            streams.print(
-                memory,
-                &mut drive,
-                LEGACY_STREAM_PRINTF_OPTIONS,
-                args.rcx,
-                args.rdx,
-                0,
-                args.r8,
-            )
-        };
-        printf_answer(memory, cpu.gs_base, outcome)
-    });
+    registry.register_with_status(
+        MSVCRT,
+        "vfprintf",
+        ServiceStatus::Partial,
+        move |args, cpu, memory| {
+            let outcome = {
+                let mut streams = vfprintf_state.crt_streams();
+                let mut drive = vfprintf_state.objects.lock().expect("guest object state");
+                streams.print(
+                    memory,
+                    &mut drive,
+                    LEGACY_STREAM_PRINTF_OPTIONS,
+                    args.rcx,
+                    args.rdx,
+                    0,
+                    args.r8,
+                )
+            };
+            printf_answer(memory, cpu.gs_base, outcome)
+        },
+    );
 
     // `fprintf` reads its variadic arguments from the calling convention:
     // the stream and the format take the first two slots, so the arguments
     // start at the third. The formatted text is then written as the modern
     // entry point writes it.
     let fprintf_state = Arc::clone(state);
-    registry.register(MSVCRT, "fprintf", move |args, cpu, memory| {
-        if args.rcx == 0 || args.rdx == 0 {
-            super::crt::set_errno(memory, cpu.gs_base, EINVAL)?;
-            return Ok(u64::from(u32::MAX));
-        }
-        let formatted = {
-            let mut source = VariadicArguments {
-                args,
-                memory,
-                next: 2,
-            };
-            format_with(
-                memory,
-                LEGACY_STREAM_PRINTF_OPTIONS,
-                args.rdx,
-                0,
-                &mut source,
-                false,
-            )?
-        };
-        let text = match formatted {
-            Formatted::Invalid => {
+    registry.register_with_status(
+        MSVCRT,
+        "fprintf",
+        ServiceStatus::Partial,
+        move |args, cpu, memory| {
+            if args.rcx == 0 || args.rdx == 0 {
                 super::crt::set_errno(memory, cpu.gs_base, EINVAL)?;
                 return Ok(u64::from(u32::MAX));
             }
-            Formatted::Text(text) => text,
-        };
-        let outcome = {
-            let mut streams = fprintf_state.crt_streams();
-            let mut drive = fprintf_state.objects.lock().expect("guest object state");
-            streams.write_formatted(&mut drive, args.rcx, &text)
-        };
-        printf_answer(memory, cpu.gs_base, outcome)
-    });
+            let formatted = {
+                let mut source = VariadicArguments {
+                    args,
+                    memory,
+                    next: 2,
+                };
+                format_with(
+                    memory,
+                    LEGACY_STREAM_PRINTF_OPTIONS,
+                    args.rdx,
+                    0,
+                    &mut source,
+                    false,
+                )?
+            };
+            let text = match formatted {
+                Formatted::Invalid => {
+                    super::crt::set_errno(memory, cpu.gs_base, EINVAL)?;
+                    return Ok(u64::from(u32::MAX));
+                }
+                Formatted::Text(text) => text,
+            };
+            let outcome = {
+                let mut streams = fprintf_state.crt_streams();
+                let mut drive = fprintf_state.objects.lock().expect("guest object state");
+                streams.write_formatted(&mut drive, args.rcx, &text)
+            };
+            printf_answer(memory, cpu.gs_base, outcome)
+        },
+    );
 
     // `sscanf` scans the string its first argument names through the
     // variadic pointers the calling convention passes after the format.
-    registry.register(MSVCRT, "sscanf", |args, _, memory| {
-        if args.rcx == 0 || args.rdx == 0 {
-            return Ok(u64::from(u32::MAX));
-        }
-        let input = crt_scan::scan_input_string(memory, args.rcx)?;
-        let format = crt_scan::scan_input_string(memory, args.rdx)?;
-        // The scan writes through the same memory the variadic reader
-        // reads, so the slots are read first — as many as the format
-        // consumes, no more.
-        let needed = crt_scan::count_assignments(&format);
-        let mut slots = Vec::with_capacity(needed);
-        {
-            let mut source = VariadicArguments {
-                args,
-                memory,
-                next: 2,
-            };
-            for _ in 0..needed {
-                slots.push(source.argument().map_err(fault)?);
+    registry.register_with_status(
+        MSVCRT,
+        "sscanf",
+        ServiceStatus::Partial,
+        |args, _, memory| {
+            if args.rcx == 0 || args.rdx == 0 {
+                return Ok(u64::from(u32::MAX));
             }
-        }
-        let mut next_slot = slots.iter();
-        let scan = crt_scan::scan(memory, input, &format, || {
-            Ok(*next_slot.next().unwrap_or(&0))
-        });
-        match scan {
-            Ok(count) => Ok(count as u32 as u64),
-            Err(crt_scan::ScanError::Unsupported) => Err(RUNTIME_LIMIT),
-            Err(crt_scan::ScanError::Memory(error)) => Err(fault(error)),
-        }
-    });
+            let input = crt_scan::scan_input_string(memory, args.rcx)?;
+            let format = crt_scan::scan_input_string(memory, args.rdx)?;
+            // The scan writes through the same memory the variadic reader
+            // reads, so the slots are read first — as many as the format
+            // consumes, no more.
+            let needed = crt_scan::count_assignments(&format);
+            let mut slots = Vec::with_capacity(needed);
+            {
+                let mut source = VariadicArguments {
+                    args,
+                    memory,
+                    next: 2,
+                };
+                for _ in 0..needed {
+                    slots.push(source.argument().map_err(fault)?);
+                }
+            }
+            let mut next_slot = slots.iter();
+            let scan = crt_scan::scan(memory, input, &format, || {
+                Ok(*next_slot.next().unwrap_or(&0))
+            });
+            match scan {
+                Ok(count) => Ok(count as u32 as u64),
+                Err(crt_scan::ScanError::Unsupported) => Err(RUNTIME_LIMIT),
+                Err(crt_scan::ScanError::Memory(error)) => Err(fault(error)),
+            }
+        },
+    );
 }
 
 #[cfg(test)]

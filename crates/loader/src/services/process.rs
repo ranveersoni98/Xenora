@@ -19,6 +19,11 @@ use crate::module_runtime::{RuntimeProcessExitTask, release_process_modules};
 use std::sync::Arc;
 
 const PROCESS_THREADS_API: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
+/// The process state manager exports the app-notification services from the
+/// app-core module; `twinapi.core.dll` is the contract name that forwards to
+/// it (Microsoft Learn, appnotify.h requirements and API locations).
+const PSM_APP_HOST: &str = "twinapi.appcore.dll";
+const PSM_APP_CONTRACT: &str = "twinapi.core.dll";
 const UCRT: &str = "ucrtbase.dll";
 const CRT_RUNTIME_API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
 /// The exit code `abort` ends the process with (Microsoft Learn, "abort").
@@ -711,7 +716,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     registry.alias("msvcrt.dll", UCRT, "abort");
 
     // Probe 220445 bounded app notification registration: no package lifecycle broker.
-    for (module, symbol) in [
+    // The API sets and the contract DLL forward to the app-core module, which
+    // owns the canonical service. Both registration forms return a Win32 status
+    // code, so success is zero, and the registration out pointer is R8. An
+    // image that provides the host module owns these exports itself.
+    if registry.is_image_provider(PSM_APP_HOST) {
+        return;
+    }
+    for (api_set, symbol) in [
         (
             "api-ms-win-core-psm-appnotify-l1-1-0.dll",
             "RegisterAppStateChangeNotification",
@@ -730,20 +742,28 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         ),
     ] {
         registry.register_with_status(
-            module,
+            PSM_APP_HOST,
             symbol,
             ServiceStatus::Partial,
             move |args, _cpu, mem| {
                 if symbol.starts_with("Unregister") {
                     return Ok(0);
                 }
-                let cookie_out = args.rdx;
-                if cookie_out != 0 {
-                    let _ = mem.write_u64(cookie_out, 0);
+                let registration_out = args.r8;
+                if registration_out == 0 {
+                    return Ok(u64::from(ERROR_INVALID_PARAMETER));
                 }
-                Ok(1)
+                if mem.write_u64(registration_out, 1).is_err() {
+                    return Ok(u64::from(ERROR_NOACCESS));
+                }
+                Ok(0)
             },
         );
+        for module in [api_set, PSM_APP_CONTRACT] {
+            if !registry.is_image_provider(module) && !registry.has_binding(module, symbol) {
+                registry.alias(module, PSM_APP_HOST, symbol);
+            }
+        }
     }
 }
 
@@ -789,6 +809,85 @@ mod tests {
             read_environment_block(&memory, 0x1000, false).expect("parse"),
             vec![("AFTER".to_owned(), "yes".to_owned())]
         );
+    }
+
+    /// The registration out pointer is the third argument (R8), not the
+    /// caller's context (RDX), and a successful registration returns
+    /// `ERROR_SUCCESS` rather than a Boolean. The unregister form is void.
+    #[test]
+    fn app_notification_registration_writes_the_out_pointer_and_returns_success() {
+        use crate::cpu::Register;
+        use crate::services::{MockClock, ServicesState};
+        use std::sync::Arc;
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        super::register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(0x1100, 0xAA).unwrap();
+
+        let call = |registry: &ImportRegistry,
+                    memory: &mut GuestMemory,
+                    symbol: &str,
+                    registration_out: u64| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, 0x1_4000_1000);
+            cpu.set(Register::Rdx, 0x1100);
+            cpu.set(Register::R8, registration_out);
+            let args = Win64Args::new(&cpu);
+            let service = registry
+                .binding(super::PSM_APP_HOST, symbol)
+                .unwrap_or_else(|| panic!("missing {symbol}"));
+            (service.handler)(&args, &mut cpu, memory)
+        };
+
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "RegisterAppStateChangeNotification",
+                0x1000
+            ),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(0x1000).unwrap(), 1);
+        assert_eq!(memory.read_u64(0x1100).unwrap(), 0xAA);
+
+        // A required out pointer that is null or unwritable fails with the
+        // documented Win32 status, not a Boolean.
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "RegisterAppStateChangeNotification",
+                0
+            ),
+            Ok(u64::from(super::ERROR_INVALID_PARAMETER))
+        );
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "RegisterAppStateChangeNotification",
+                0x1FFF_FFFF
+            ),
+            Ok(u64::from(super::ERROR_NOACCESS))
+        );
+
+        memory.write_u64(0x1000, 0xBB).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "UnregisterAppStateChangeNotification",
+                0
+            ),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(0x1000).unwrap(), 0xBB);
     }
 
     #[test]

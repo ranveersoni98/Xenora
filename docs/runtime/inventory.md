@@ -15,17 +15,17 @@ independent acceptance or compatibility claims.
 | Canonical services | 6114 |
 | Typed registry services | 2135 |
 | Manual code registrations | 3979 |
-| Canonical libraries | 115 |
-| Implemented | 560 |
-| Partial | 5464 |
+| Canonical libraries | 113 |
+| Implemented | 554 |
+| Partial | 5470 |
 | Stub | 90 |
 | Data-import services | 24 |
-| Aliases of every kind | 1535 |
-| API-set aliases | 1242 |
+| Aliases of every kind | 1545 |
+| API-set aliases | 1248 |
 | Ordinal aliases | 36 |
-| Statuses never explicitly set | 19 |
+| Statuses never explicitly set | 0 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 6 |
+| Structural consistency findings | 0 |
 
 ## Canonical services by library
 
@@ -34,9 +34,6 @@ independent acceptance or compatibility claims.
 | <code>acphal.dll</code> | <code>other</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 127 | 127 | 0 | 0 | 2 | 125 | 0 | 0 |
 | <code>amd_fidelityfx_loader_xbox.dll</code> | <code>other</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
-| <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 25 | 25 | 0 | 0 | 5 | 20 | 0 | 0 |
 | <code>bink2scarlett.dll</code> | <code>other</code> | 27 | 0 | 27 | 0 | 0 | 27 | 0 | 0 |
 | <code>cabinet.dll</code> | <code>other</code> | 21 | 21 | 0 | 0 | 0 | 21 | 0 | 0 |
@@ -60,7 +57,7 @@ independent acceptance or compatibility claims.
 | <code>gdi32.dll</code> | <code>other</code> | 98 | 98 | 0 | 0 | 0 | 98 | 0 | 0 |
 | <code>hid.dll</code> | <code>other</code> | 27 | 27 | 0 | 0 | 0 | 27 | 0 | 0 |
 | <code>iphlpapi.dll</code> | <code>other</code> | 27 | 27 | 0 | 0 | 20 | 7 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 611 | 532 | 79 | 0 | 36 | 569 | 6 | 4 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 611 | 532 | 79 | 0 | 36 | 569 | 6 | 0 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libhttpclient.gdk.dll</code> | <code>other</code> | 58 | 0 | 58 | 0 | 0 | 58 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
@@ -73,7 +70,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_2.dll</code> | <code>other</code> | 12 | 2 | 10 | 0 | 2 | 10 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 12 | 12 | 0 | 0 | 3 | 9 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
-| <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
+| <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 7 | 32 | 0 | 0 |
 | <code>ncrypt.dll</code> | <code>other</code> | 23 | 23 | 0 | 0 | 0 | 22 | 1 | 0 |
 | <code>normaliz.dll</code> | <code>other</code> | 5 | 5 | 0 | 0 | 0 | 5 | 0 | 0 |
 | <code>ntdll.dll</code> | <code>other</code> | 51 | 47 | 4 | 0 | 16 | 35 | 0 | 0 |
@@ -86,7 +83,8 @@ independent acceptance or compatibility claims.
 | <code>setupapi.dll</code> | <code>other</code> | 9 | 9 | 0 | 0 | 0 | 9 | 0 | 0 |
 | <code>shell32.dll</code> | <code>other</code> | 6 | 6 | 0 | 0 | 1 | 5 | 0 | 0 |
 | <code>shlwapi.dll</code> | <code>other</code> | 51 | 51 | 0 | 0 | 34 | 17 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 359 | 331 | 28 | 0 | 117 | 242 | 0 | 2 |
+| <code>twinapi.appcore.dll</code> | <code>other</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 361 | 331 | 30 | 0 | 119 | 242 | 0 | 0 |
 | <code>user32.dll</code> | <code>other</code> | 69 | 19 | 50 | 0 | 0 | 69 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 17 | 1 | 16 | 0 | 0 | 17 | 0 | 0 |
 | <code>vcruntime140_1.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
@@ -96,7 +94,7 @@ independent acceptance or compatibility claims.
 | <code>winmm.dll</code> | <code>other</code> | 85 | 85 | 0 | 0 | 10 | 75 | 0 | 0 |
 | <code>wintrust.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>wintypes.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
-| <code>ws2_32.dll</code> | <code>windows-networking</code> | 71 | 8 | 63 | 0 | 7 | 64 | 0 | 6 |
+| <code>ws2_32.dll</code> | <code>windows-networking</code> | 71 | 8 | 63 | 0 | 7 | 64 | 0 | 0 |
 | <code>x3daudio1_7.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>xapofx1_5.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>xapu.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
@@ -154,9 +152,9 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 1242 |
+| API-set | 1248 |
 | Ordinal | 36 |
-| Other module | 257 |
+| Other module | 261 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 
@@ -168,27 +166,7 @@ before analysis; structurally valid discrepancies remain visible here.
 
 ### Status never explicitly set
 
-| Service | Status | Source |
-| --- | --- | --- |
-| <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
-| <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |
-| <code>kernel32.dll!QueryPerformanceFrequency (name)</code> | implemented | manual |
-| <code>msvcrt.dll!_onexit (name)</code> | implemented | manual |
-| <code>msvcrt.dll!_vscprintf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!_vsnprintf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!fprintf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!sprintf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!sscanf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!vfprintf (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!_c_exit (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!_onexit (name)</code> | implemented | manual |
-| <code>ws2_32.dll!WSAGetLastError (name)</code> | implemented | manual |
-| <code>ws2_32.dll!WSASetLastError (name)</code> | implemented | manual |
-| <code>ws2_32.dll!htonl (name)</code> | implemented | manual |
-| <code>ws2_32.dll!htons (name)</code> | implemented | manual |
-| <code>ws2_32.dll!ntohl (name)</code> | implemented | manual |
-| <code>ws2_32.dll!ntohs (name)</code> | implemented | manual |
+None.
 
 ### Duplicate canonical registrations
 
@@ -228,14 +206,7 @@ None.
 
 ### Canonical registrations on API-set modules
 
-| Row | Detail |
-| --- | --- |
-| 1 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppStateChangeNotification"}</code> |
-| 2 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppStateChangeNotification"}</code> |
-| 3 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppConstrainedChangeNotification"}</code> |
-| 4 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppConstrainedChangeNotification"}</code> |
-| 5 | <code>{"kind": "name", "library": "api-ms-win-crt-private-l1-1-0.dll", "source": "manual", "status": "implemented", "symbol": "wcschr"}</code> |
-| 6 | <code>{"kind": "name", "library": "api-ms-win-crt-private-l1-1-0.dll", "source": "manual", "status": "implemented", "symbol": "wcsstr"}</code> |
+None.
 
 ## Wanted imports
 

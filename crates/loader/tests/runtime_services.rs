@@ -27,9 +27,9 @@ use xenora_loader::services::{
 
 const BASE: u64 = 0x1_4000_0000;
 const CODE_RVA: u32 = 0x1000;
-const IDATA_RVA: u32 = 0x10000;
-/// One 16-byte call stub per import: room for 2048 imports.
-const CODE_LEN: usize = 0x8000;
+const IDATA_RVA: u32 = 0x12000;
+/// One 16-byte call stub per import: room for 4096 imports.
+const CODE_LEN: usize = 0x10000;
 const IDATA_RAW: usize = 0x200 + CODE_LEN;
 const IDATA_LEN: usize = 0x40000;
 const SCRATCH: u64 = 0x5_0000;
@@ -170,6 +170,63 @@ fn standard_with_state(clock: u64) -> (ImportRegistry, Arc<MockClock>, Arc<Servi
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, state.clone());
     (registry, clock, state)
+}
+
+/// Every canonical registration carries a reviewed status. The default of
+/// `ImportRegistry::register` stays implicit, so a new defaulted registration
+/// fails this check until it names its status.
+#[test]
+fn every_standard_service_status_is_explicit() {
+    let (registry, _) = standard(0);
+    let implicit: Vec<_> = registry
+        .iter_service_descriptors()
+        .filter(|service| !service.status_explicit)
+        .map(|service| format!("{}!{}", service.module, service.symbol))
+        .collect();
+    assert!(implicit.is_empty(), "{implicit:?}");
+}
+
+/// An API-set name resolves to the service of its documented host module, not
+/// to a separate registration on the forwarding module.
+#[test]
+fn api_set_forwarders_resolve_to_the_host_service() {
+    let (registry, _) = standard(0);
+    for (api_set, host, symbol) in [
+        (
+            "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+            "twinapi.appcore.dll",
+            "RegisterAppStateChangeNotification",
+        ),
+        (
+            "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+            "twinapi.appcore.dll",
+            "RegisterAppConstrainedChangeNotification",
+        ),
+        (
+            "twinapi.core.dll",
+            "twinapi.appcore.dll",
+            "RegisterAppStateChangeNotification",
+        ),
+        (
+            "api-ms-win-crt-private-l1-1-0.dll",
+            "ucrtbase.dll",
+            "wcschr",
+        ),
+        (
+            "api-ms-win-crt-private-l1-1-0.dll",
+            "ucrtbase.dll",
+            "wcsstr",
+        ),
+    ] {
+        let canonical = registry
+            .binding(host, symbol)
+            .unwrap_or_else(|| panic!("missing {host}!{symbol}"));
+        assert_eq!(canonical.module, host, "{api_set}!{symbol}");
+        let forwarder = registry
+            .binding(api_set, symbol)
+            .unwrap_or_else(|| panic!("missing {api_set}!{symbol}"));
+        assert!(std::ptr::eq(canonical, forwarder), "{api_set}!{symbol}");
+    }
 }
 
 /// A guest whose image imports every generated service from its own library,

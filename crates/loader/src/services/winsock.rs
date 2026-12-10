@@ -1707,14 +1707,22 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     register_select(registry, state);
 
     let get = Arc::clone(state);
-    registry.register(MODULE, "WSAGetLastError", move |_, cpu, _| {
-        Ok(u64::from(get.last_error(cpu.gs_base)))
-    });
+    registry.register_with_status(
+        MODULE,
+        "WSAGetLastError",
+        ServiceStatus::Implemented,
+        move |_, cpu, _| Ok(u64::from(get.last_error(cpu.gs_base))),
+    );
     let set = Arc::clone(state);
-    registry.register(MODULE, "WSASetLastError", move |args, cpu, _| {
-        set.set_last_error(cpu.gs_base, args.rcx as u32);
-        Ok(0)
-    });
+    registry.register_with_status(
+        MODULE,
+        "WSASetLastError",
+        ServiceStatus::Implemented,
+        move |args, cpu, _| {
+            set.set_last_error(cpu.gs_base, args.rcx as u32);
+            Ok(0)
+        },
+    );
     // Published desktop AMD64 export tables agree on these ordinal slots.
     // They are aliases of the same named implementations, not separate ABI
     // surfaces; ordinals without a named implementation stay unresolved.
@@ -1867,12 +1875,12 @@ fn write_inet_output(
 
 fn register_address_conversion(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     for symbol in ["htons", "ntohs"] {
-        registry.register(MODULE, symbol, |args, _, _| {
+        registry.register_with_status(MODULE, symbol, ServiceStatus::Implemented, |args, _, _| {
             Ok(u64::from((args.rcx as u16).swap_bytes()))
         });
     }
     for symbol in ["htonl", "ntohl"] {
-        registry.register(MODULE, symbol, |args, _, _| {
+        registry.register_with_status(MODULE, symbol, ServiceStatus::Implemented, |args, _, _| {
             Ok(u64::from((args.rcx as u32).swap_bytes()))
         });
     }

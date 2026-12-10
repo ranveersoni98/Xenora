@@ -65,7 +65,7 @@ Windows or Xbox, and independent acceptance is pending.
 
 The typed table is only part of the standard registry. Manual code also registers services in the same `ImportRegistry`: Win32 services that do not yet have typed adapters, legacy CRT entry points and data imports, Winsock, C++ support libraries, module-loader services, the fixture graphics, task and platform services, `XMemAlloc` and exact-base XMem-owned `XMemFree` release. The Itanium C++ ABI guard-variable services are typed entries, not manual C++ support registrations. The generated live inventory is the authoritative current list; do not maintain a second list here.
 
-`ImportRegistry::register` keeps its historical default status of `implemented`. A status is explicit only when registration uses `try_register` or `register_with_status`, or when `set_status` is applied later. The inventory's `status_explicit=false` rows therefore identify metadata that was never explicitly chosen. That is an audit finding, not by itself a claim that the implementation is wrong.
+`ImportRegistry::register` keeps its historical default status of `implemented`. A status is explicit only when registration uses `try_register` or `register_with_status`, or when `set_status` is applied later. The inventory's `status_explicit=false` rows therefore identify metadata that was never explicitly chosen. That is an audit finding, not by itself a claim that the implementation is wrong. The standard registry keeps this count at zero; `every_standard_service_status_is_explicit` in `crates/loader/tests/runtime_services.rs` fails when a new registration takes the default.
 
 The inventory covers the registry built by `register_standard_services`, which is the normal guest service registry. The opt-in synthetic Gaming Runtime lifecycle registered by `services::gaming_runtime::register_synthetic_lifecycle` is outside that default profile and is not counted as available unless a host explicitly registers it.
 
@@ -83,7 +83,7 @@ Check that they are current with:
 python3 scripts/audit/runtime_inventory.py --check
 ```
 
-The command writes `docs/runtime/inventory.json` and `docs/runtime/inventory.md`. JSON carries the full sorted service, alias, finding and wanted-import rows. Markdown carries the concise counts and findings. Neither file contains a timestamp, host identifier or guest execution result. The Cargo example only constructs the registry; it does not execute guest instructions or call service handlers.
+The command writes `docs/runtime/inventory.json` and `docs/runtime/inventory.md`. JSON carries the full sorted service, alias, finding and wanted-import rows. Markdown carries the concise counts and findings. Neither file contains a timestamp, host identifier or guest execution result. The Cargo example only constructs the registry; it does not execute guest instructions or call service handlers. The ordered stub and migration work list is in [campaign-checklist.md](campaign-checklist.md).
 
 Service rows carry `kind` (`name` or `ordinal`) and `data_import` as well as their status metadata. Alias rows carry both the resolving key kind and `canonical_kind`, so the literal name `Ordinal#7` cannot be conflated with ordinal 7. Typed-registry rows are always names. The audit-script tests are discoverable with:
 

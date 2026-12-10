@@ -312,3 +312,74 @@ Read the full-workspace log tail, append totals + remaining failure
 classification to this file, then run the gate checks
 (`cargo fmt --check` on touched files, clippy on touched packages,
 `scripts/demo.sh`) before committing coherent batches.
+
+## Status update — maintainer PE runs 34–44 (2026-12-10, local only)
+
+Branch `feat/phoenix-v77-d-infinity`, draft PR #3103 against
+`fix/wave101-109-recovery`. All fixes below are committed and pushed
+except this handoff file. PE runs use `artifacts/v77/launch-v77.sh`
+(Metal HUD, VGPR + SLOT86 traces, 3600s wall). Every run still ends
+with the same guest INT3 (`0x80000003` at `0x150cc2834`, `frames=1`,
+`last_draws=0`); **no sustained-frame or 30fps claim is made** — the
+10-minute continuous-run goal is unmet and the INT3 condition remains
+the gate. Run 45 adds SEH guest-string dumping
+(`[seh-strings]`, commit `3fb92f5f3`) to identify the assert text.
+
+Reject census progression (attempts per run):
+
+| Run | DECODE | RELOCATE | POINTER | RESOURCE | EXECUTION |
+| --- | --- | --- | --- | --- | --- |
+| 33 | 0 | 678 | 0 | 0 | 48 |
+| 34 | 0 | 666 | 0 | 12 | 48 |
+| 37 | 0 | 666 | 0 | 648 | 48 |
+| 39 | 0 | 30 | 12 | 0 | 648 |
+| 42 | 0 | 30 | 12 | 0 | 648 |
+| 44 | 0 | 30 | 12 | 0 | 48 |
+
+Landed in this window, each from PE-log evidence plus public AMD/LLVM
+encodings (no code copied or adapted from other emulator projects):
+
+- Loop-bearing pixel shaders: V50/V58 relocation admits single and
+  nested backward conditional branches with snapshot-merged descriptor
+  provenance; the graphics lifter lowers them to structured MSL
+  do-while loops with mutable phi variables (only upward-exposed and
+  live-out registers get phis). Dynamic (soffset) pointer loads are
+  admitted in loop bodies; immediate table transfers in bodies stay
+  refused at relocation. Forward unconditional branches and SCC
+  regions ride the existing structured merge; forward VCC regions are
+  admitted generally (lifter judges the predicate).
+- Compare/branch scheduling gaps closed: waits/nops between compares
+  and their branches (relocation prev-flags sticky, lifter immediacy
+  tolerant), mixed-compare provenance sticky across scheduled vector
+  work, `NativeCmpxF32` in the EXEC-compare set, full F32 compare op
+  sets for e32 and mixed VOP3 compares.
+- Mask state: exec-save `s_andn2_b64` provenance, mask-pair→VCC
+  predicate restoration (`1−cmp` / exec-copy values), masklogic-to-VCC
+  inside regions and after e32 compares, `s_mov_b64 exec,exec` no-op.
+- Wave64 gate (`phoenix_v33b_graphics_code`): admits masklogic-to-VCC,
+  exec-save masklogic, E64 cndmask, float cmpx, scalar compare/select,
+  SCC branches, forward unconditional branches, readlane, NSA2 array
+  samples, null move — each backed by an existing lifter arm.
+  RESOURCE 648 → 0.
+- Timed/dynamic descriptor tags inside loop bodies: allowed in the
+  lifter; the V66 tracker records an in-loop transfer only when root
+  pair and index-expression entry leaves are loop-invariant.
+- Stage-pointer analysis tracks per-SGPR entry origins through moves
+  with region/loop snapshot merges.
+
+Remaining, in order:
+
+1. INT3 assert identification (run 45 SEH strings; then service-side
+   fix if the condition is a Xenora service result).
+2. RELOCATE=30: SRV dynamic descriptor loads (8-word dynamic SMEM,
+   needs a dynamic-SRV planner variant — deferred, larger work) and
+   one index-provenance gap (`index_unbound`, root s11).
+3. POINTER=12: two identities whose dynamic SMEM base is a genuinely
+   derived pointer (origin tracking still rejects; needs capture-level
+   provenance study).
+4. EXECUTION=48: two singletons — entry SGPR1 consumption not bound by
+   the explicit ABI, and an interpolation p1/p2 destination overwrite
+   whose J-term cannot be expressed from Metal's fully-interpolated
+   parameters. Both currently refuse honestly.
+5. Only after a continuous log evidences sustained ~30fps frames over
+   10+ minutes: resume any broader handoff/documentation updates.

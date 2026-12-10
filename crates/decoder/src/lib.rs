@@ -3,7 +3,7 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DataShareArithmeticOp,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CndmaskCondition, CompareRelation, DataShareArithmeticOp,
     DataShareBitwiseOp, DataShareD16ReadWidth, DataShareExchangeOp, DataShareMinMaxOp, DataShareOp,
     DataSharePairStride, DataShareReadWidth, DataShareWideWidth, DataShareWriteWidth, Dpp16Control,
     DppKind, DppSource, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect,
@@ -3276,14 +3276,25 @@ fn vop3_cndmask_vgpr(
     let src0 = second & 0x1ff;
     let src1 = (second >> 9) & 0x1ff;
     let src2 = (second >> 18) & 0x1ff;
-    // SRC2 carries the vcc_lo lane mask. Guest encodings write it as the
-    // single bit 18 (0 = vcc_lo, 1 = vcc_hi in the 9-bit field); the
-    // selector form (106 = vcc_lo) is also accepted as the same mask.
-    // vcc_hi (1/107) is not modeled by the lifter's single predicate and
-    // stays rejected. Sources use the full VOP3 selector space: VGPR
-    // (256+), normal SGPR, float inline constants (240-248), and inline
-    // zero (128). Literal-source forms (selector 255, 12 bytes) stay
-    // rejected here.
+    // SRC2 carries the condition: vcc_lo lane mask (bit-18 form 0 or
+    // selector 106), or an even SGPR pair holding a uniform condition
+    // mask built by earlier cselect/or sequences. vcc_hi (1/107) is not
+    // modeled by the lifter's single predicate and stays rejected.
+    // Sources use the full VOP3 selector space: VGPR (256+), normal
+    // SGPR, float inline constants (240-248), and inline zero (128).
+    // Literal-source forms (selector 255, 12 bytes) stay rejected here.
+    let cond = match src2 {
+        0 | 106 => xenora_isa::CndmaskCondition::VccLo,
+        even if even % 2 == 0 && (even <= 104 || even == 126) => {
+            xenora_isa::CndmaskCondition::ScalarPair(even as u8)
+        }
+        _ => {
+            return Err(unsupported(
+                op.assembly_name(),
+                "expected vcc_lo or an even SGPR pair as SRC2 condition",
+            ))
+        }
+    };
     fn cndmask_source(
         mnemonic: &'static str,
         selector: u32,
@@ -3303,10 +3314,7 @@ fn vop3_cndmask_vgpr(
             }
         })
     }
-    if first & 0xff00 != 0
-        || second >> 27 != 0
-        || !(src2 == 0 || src2 == u32::from(VCC_LO))
-    {
+    if first & 0xff00 != 0 || second >> 27 != 0 {
         return Err(unsupported(
             op.assembly_name(),
             "expected two VGPR numeric sources, vcc_lo as SRC2, and no modifiers",
@@ -3317,6 +3325,7 @@ fn vop3_cndmask_vgpr(
         dst: first as u8,
         src0: cndmask_source(op.assembly_name(), src0)?,
         src1: cndmask_source(op.assembly_name(), src1)?,
+        cond,
     })
 }
 

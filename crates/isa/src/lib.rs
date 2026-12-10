@@ -279,6 +279,16 @@ impl fmt::Display for VectorSource {
     }
 }
 
+/// Condition operand of a VOP3 conditional select.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CndmaskCondition {
+    /// Per-lane `vcc_lo` mask (SRC2 encoding 0 or selector 106).
+    VccLo,
+    /// Even SGPR pair holding a uniform 64-bit condition mask
+    /// (nonzero selects src1 on every lane). EXEC (126) is the full mask.
+    ScalarPair(u8),
+}
+
 /// A scalar 32-bit source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScalarSource {
@@ -624,14 +634,17 @@ pub enum Instruction {
         src0: u8,
         src1: u8,
     },
-    /// VOP3A conditional select with an explicit vcc_lo lane mask in SRC2.
-    /// Sources use the full VOP3 selector space (VGPR, normal SGPR, and
-    /// float inline constants); all modifiers are clear.
+    /// VOP3A conditional select with an explicit condition in SRC2:
+    /// either the vcc_lo lane mask or an even SGPR pair holding a
+    /// uniform 64-bit condition mask. Sources use the full VOP3
+    /// selector space (VGPR, normal SGPR, and float inline constants);
+    /// all modifiers are clear.
     VectorCndmaskVop3 {
         op: VectorCndmaskVop3Op,
         dst: u8,
         src0: VectorSource,
         src1: VectorSource,
+        cond: CndmaskCondition,
     },
     /// VOP3_SDST carry arithmetic with vcc_lo as both the explicit carry-out
     /// destination and the SRC2 carry-in mask. Numeric sources are VGPRs.
@@ -2078,9 +2091,12 @@ impl fmt::Display for Instruction {
                 write!(formatter, " v{dst}, v{src0}, v{src1}")
             }
             Self::VectorCndmaskVop3 {
-                dst, src0, src1, ..
+                dst, src0, src1, cond, ..
             } => {
-                write!(formatter, " v{dst}, {src0}, {src1}, vcc_lo")
+                match cond {
+                    CndmaskCondition::VccLo => write!(formatter, " v{dst}, {src0}, {src1}, vcc_lo"),
+                    CndmaskCondition::ScalarPair(base) => write!(formatter, " v{dst}, {src0}, {src1}, s[{base}:{}]", u16::from(base) + 1),
+                }
             }
             Self::VectorCarryVop3 {
                 dst,

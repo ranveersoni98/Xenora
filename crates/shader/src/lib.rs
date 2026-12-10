@@ -6690,10 +6690,16 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         dst,
                         src0,
                         src1,
+                        cond,
                     } => {
-                        // Wave path: only VGPR cndmask sources are modeled
-                        // here; scalar/immediate sources are refused rather
-                        // than miscompiled (the graphics lifter handles them).
+                        // Wave path: only VGPR cndmask sources with a vcc_lo
+                        // condition are modeled here; scalar/immediate
+                        // sources and scalar-pair conditions are refused
+                        // rather than miscompiled (the graphics lifter
+                        // handles them).
+                        if cond != xenora_decoder::CndmaskCondition::VccLo {
+                            return Err(error("wave cndmask scalar-pair condition not modeled"));
+                        }
                         let reg = |s: VectorSource| match s {
                             VectorSource::Register(r) => Ok(r),
                             _ => Err(error("wave cndmask requires VGPR sources")),

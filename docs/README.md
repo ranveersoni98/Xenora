@@ -128,6 +128,7 @@ retired prototype's fixture and coverage record is in
 - [Phoenix V78 GitHub audit](research/phoenix-v78-github-audit.md) and [issue ledger](research/phoenix-v78-github-issues.csv) — Eleven public repository dispositions, bounded engineering findings and explicit issue-coverage limits.
 - [Phoenix V78 Apple performance research](research/phoenix-v78-apple-performance.md) — Official platform guidance and queried host capabilities.
 - [Phoenix V78 master report](architecture/phoenix-v78-hypervelocity-master-report.md) and [work ledger](architecture/phoenix-v78-work-items.csv) — Synchronized baseline, reproduced failures, priorities and acceptance conditions.
+- [Phoenix V78 handoff](phoenix-v78-hypervelocity-handoff.md) — Integrated commits, actual validation and remaining blockers for the next campaign.
 - [IRONHEART V1 baseline](ironheart-v1-baseline.md) — Post-SKYFALL integration base determined by Git ancestry, the supporting-systems ownership ledger, the SKYFALL requirement matrix, and this campaign's verification evidence.
 - [SKYFALL V73 handoff](skyfall-v73-handoff.md) — Supporting-crate ownership ledger, Phoenix integration requests, and targeted verification evidence for save, import generation, FFI, decoder validation, and media clocks.
 - [SKYFALL V73 reference audit](skyfall-v73-reference-audit.md) — What the supporting-crate campaign examined, which external references were not inspected, and the provenance of each fix.

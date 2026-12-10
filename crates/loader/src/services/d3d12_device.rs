@@ -9341,6 +9341,19 @@ pub(super) fn register_objects(
                 phoenix_v36_2_barrier146(&st,&obs,a,m,enabled)
             });
             cxx_vt[146] = trampoline(registry, "ListBarrier146X");
+            // Console list slot 126: recorder fallback for the packed
+            // state word + 16-byte block (measured shape: packed dword
+            // in rdx, block pointer in r8). The recorder's inline packet
+            // path already recorded the underlying state; answer void.
+            let obs126 = Arc::clone(&objects);
+            registry.register_with_status(PRIVATE, "ListSlot126State", ServiceStatus::Partial, move |a, _, m| {
+                let _ = m;
+                let o = obs126.lock().map_err(|_| FAULT)?;
+                if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) { return Err(FAULT); }
+                eprintln!("[PHOENIX-V36.9-SLOT126] list={:#x} packed={:#x} block={:#x}", a.rcx, a.rdx, a.r8);
+                Ok(0)
+            });
+            cxx_vt[126] = trampoline(registry, "ListSlot126State");
         }
         eprintln!("[PHOENIX-V33B-LAYOUT] newer console list: heaps=32 writes=71/72 waits=73/74 reset=139");
     }

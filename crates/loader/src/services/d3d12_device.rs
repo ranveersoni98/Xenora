@@ -204,6 +204,9 @@ pub(super) struct Object {
     pub(super) resource: Option<ResourceInfo>,
     rtv: Option<RtvInfo>,
     descriptor_backing: Option<u64>,
+    /// Guest address of the lazily allocated slot-12 completed-value cell
+    /// (`Kind::Fence` only); freed with the fence object.
+    fence_completed_cell: Option<u64>,
     dxil_pipeline: Option<u32>,
     dxil_mode: bool,
     cxviii_queue_desc: Option<[u8; 16]>,
@@ -294,6 +297,7 @@ pub(super) fn allocate(
             resource: None,
             rtv: None,
             descriptor_backing: None,
+            fence_completed_cell: None,
             dxil_pipeline: None,
             dxil_mode: false,
             cxviii_queue_desc: None,
@@ -433,6 +437,7 @@ pub(super) fn release(
                 None
             };
             let descriptor_backing = object.descriptor_backing;
+            let fence_completed_cell = object.fence_completed_cell;
             objects.0.remove(&cur);
             if let Some(address) = descriptor_backing
                 && !memory.release_heap_allocation(PROCESS_HEAP, address)
@@ -441,6 +446,11 @@ pub(super) fn release(
             }
             if let Some(backing) = backing
                 && !memory.release_heap_allocation(PROCESS_HEAP, backing)
+            {
+                return Err(FAULT);
+            }
+            if let Some(cell) = fence_completed_cell
+                && !memory.release_heap_allocation(PROCESS_HEAP, cell)
             {
                 return Err(FAULT);
             }
@@ -984,6 +994,72 @@ fn fence_set_event(
     Ok(result)
 }
 
+/// Write the current completed value into a fence's slot-12 cell, if one
+/// has been allocated. No-op before the first slot-12 call.
+fn sync_fence_completed_cell(
+    cell: Option<u64>,
+    m: &mut GuestMemory,
+    value: u64,
+) -> Result<(), ExitReason> {
+    if let Some(cell) = cell {
+        m.write_u64(cell, value)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(())
+}
+
+/// Console fence slot 12: return the address of the per-fence 64-bit cell
+/// holding the completed value, which the guest polls in memory. The cell
+/// is allocated lazily on the first slot-12 call for a fence.
+fn fence_completed_cell(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let (handle, existing) = {
+        let o = objects.lock().unwrap();
+        let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
+            return Err(FAULT);
+        };
+        (obj.handle, obj.fence_completed_cell)
+    };
+    let (value, ready_events) = {
+        let mut g = state.graphics.lock().unwrap();
+        g.phoenix_v33_pump(m)
+            .map_err(|e| { eprintln!("[PHOENIX-V33-PUMP] {e:?}"); FAULT })?;
+        let value = g.fence_completed_value(handle).map_err(|_| FAULT)?;
+        let ready_events = g.poll_ready_fence_events().unwrap_or_default();
+        (value, ready_events)
+    };
+    for ev in ready_events {
+        super::events::signal_event_handle(state, ev);
+    }
+    if let Some(cell) = existing {
+        sync_fence_completed_cell(Some(cell), m, value)?;
+        return Ok(cell);
+    }
+    let cell = m
+        .map_heap_allocation(PROCESS_HEAP, 8)
+        .map_err(|_| FAULT)?;
+    if let Err(error) = m.write_u64(cell, value) {
+        m.release_heap_allocation(PROCESS_HEAP, cell);
+        return Err(ExitReason::MemoryFault(error));
+    }
+    let mut o = objects.lock().unwrap();
+    let Some(obj) = o.0.get_mut(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
+        m.release_heap_allocation(PROCESS_HEAP, cell);
+        return Err(FAULT);
+    };
+    if let Some(existing) = obj.fence_completed_cell {
+        m.release_heap_allocation(PROCESS_HEAP, cell);
+        sync_fence_completed_cell(Some(existing), m, value)?;
+        return Ok(existing);
+    }
+    obj.fence_completed_cell = Some(cell);
+    Ok(cell)
+}
+
 fn list_resource_barrier(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -1428,6 +1504,9 @@ fn command_method(
     if name == "FenceSetEvent" {
         return fence_set_event(state, objects, a);
     }
+    if name == "FenceCompletedCell" {
+        return fence_completed_cell(state, objects, a, m);
+    }
     if name == "ListResourceBarrier" {
         return list_resource_barrier(state, objects, a, m);
     }
@@ -1539,9 +1618,15 @@ fn command_method(
                 if f.kind != Kind::Fence {
                     return Ok(INVALID);
                 }
-                match g.queue_signal(obj.handle, f.handle, a.r8) {
+                let fence_handle = f.handle;
+                let fence_cell = f.fence_completed_cell;
+                match g.queue_signal(obj.handle, fence_handle, a.r8) {
                     Ok(()) => {
                         g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
+                        let value = g
+                            .fence_completed_value(fence_handle)
+                            .map_err(|_| FAULT)?;
+                        sync_fence_completed_cell(fence_cell, m, value)?;
                         if let Ok(mut ready) = g.poll_ready_fence_events() {
                             ready_events.append(&mut ready);
                         }
@@ -1553,6 +1638,7 @@ fn command_method(
             ("FenceCompleted", Kind::Fence) => {
                 g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
                 let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
+                sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
                 if let Ok(mut ready) = g.poll_ready_fence_events() {
                     ready_events.append(&mut ready);
                 }
@@ -1561,6 +1647,8 @@ fn command_method(
             ("FenceSignal", Kind::Fence) => match g.fence_signal(obj.handle, a.rdx) {
                 Ok(()) => {
                     g.phoenix_v33_pump(m).map_err(|e|{eprintln!("[PHOENIX-V33-PUMP] {e:?}");FAULT})?;
+                    let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
+                    sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
                     if let Ok(mut ready) = g.poll_ready_fence_events() {
                         ready_events.append(&mut ready);
                     }
@@ -7559,6 +7647,7 @@ pub(super) fn create_xbox_device_object(
             resource: None,
             rtv: None,
             descriptor_backing: None,
+            fence_completed_cell: None,
             dxil_pipeline: None,
             dxil_mode: false,
             cxviii_queue_desc: None,
@@ -8504,6 +8593,7 @@ pub(super) fn register_objects(
         "FenceCompleted",
         "FenceSetEvent",
         "FenceSignal",
+        "FenceCompletedCell",
         "ListResourceBarrier",
     ] {
         let state = Arc::clone(state);
@@ -9120,13 +9210,16 @@ pub(super) fn register_objects(
         list[24]=trampoline(registry,"PhoenixV371StencilRef");
     }
 
-    let mut fence = vec![unsupported; 11];
+    // Console fence slot 12 returns the address of the per-fence cell
+    // holding the completed value; slot 11 stays unsupported.
+    let mut fence = vec![unsupported; 13];
     fence[..3].copy_from_slice(&base);
     fence[6] = set_name;
     fence[7] = get_device;
     fence[8] = trampoline(registry, "FenceCompleted");
     fence[9] = trampoline(registry, "FenceSetEvent");
     fence[10] = trampoline(registry, "FenceSignal");
+    fence[12] = trampoline(registry, "FenceCompletedCell");
     for (name, kind, methods) in [
         ("CreateCommandQueue", Kind::Queue, queue.clone()),
         ("CreateCommandAllocator", Kind::Allocator, allocator),
@@ -11567,6 +11660,20 @@ mod phoenix_iv_tests {
         assert_eq!(call(&r, PRIVATE, "FenceCompleted", &mut m, [f, 0, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "QueueSignal", &mut m, [q, f, 7, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "FenceCompleted", &mut m, [f, 0, 0, 0]), 7);
+        // Slot 12: stable per-fence cell address holding the completed value.
+        let cell = call(&r, PRIVATE, "FenceCompletedCell", &mut m, [f, 0, 0, 0]);
+        assert_ne!(cell, 0);
+        assert_eq!(m.read_u64(cell).unwrap(), 7);
+        assert_eq!(
+            call(&r, PRIVATE, "FenceCompletedCell", &mut m, [f, 0, 0, 0]),
+            cell
+        );
+        assert_eq!(call(&r, PRIVATE, "QueueSignal", &mut m, [q, f, 9, 0]), 0);
+        assert_eq!(m.read_u64(cell).unwrap(), 9);
+        assert_eq!(call(&r, PRIVATE, "FenceSignal", &mut m, [f, 11, 0, 0]), 0);
+        assert_eq!(m.read_u64(cell).unwrap(), 11);
+        assert_eq!(call(&r, PRIVATE, "FenceCompleted", &mut m, [f, 0, 0, 0]), 11);
+        assert_eq!(m.read_u64(cell).unwrap(), 11);
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [f, 0, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [q, 0, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [d, 0, 0, 0]), 0);

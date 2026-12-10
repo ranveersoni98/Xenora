@@ -266,16 +266,25 @@ pub(super) fn allocate(
             PHOENIX_CXXIII_MAX_COM_OBJECTS
         );
     }
-    let Ok(at) = memory.map_com_object_allocation(8 + vtable.len() * 8) else {
+    // Header-separated layout: guest code performs direct field accesses
+    // on list objects (begin/limit pointers at +0x18/+0x30) that must not
+    // alias inline vtable slots. Zero a header area after the vptr and
+    // place the vtable after it, inside the same single allocation.
+    const HEADER: usize = 0x38;
+    let Ok(at) = memory.map_com_object_allocation(8 + HEADER + vtable.len() * 8) else {
         return Ok(None);
     };
+    let table = at + 8 + HEADER as u64;
     let write = (|| {
         memory
-            .write_u64(at, at + 8)
+            .write_u64(at, table)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_bytes(at + 8, &[0u8; HEADER])
             .map_err(ExitReason::MemoryFault)?;
         for (i, entry) in vtable.iter().enumerate() {
             memory
-                .write_u64(at + 8 + i as u64 * 8, *entry)
+                .write_u64(table + i as u64 * 8, *entry)
                 .map_err(ExitReason::MemoryFault)?;
         }
         Ok::<_, ExitReason>(())
@@ -285,7 +294,7 @@ pub(super) fn allocate(
         return Err(error);
     }
     if std::env::var_os("XENORA_PHOENIX_V27_OBJECTS").is_some(){
-        eprintln!("[PHOENIX-V27-OBJECT] at={at:#x} table={:#x} kind={kind:?} parent={parent:0x?} slots={} slot9={:0x?}",at+8,vtable.len(),vtable.get(9));
+        eprintln!("[PHOENIX-V27-OBJECT] at={at:#x} table={:#x} kind={kind:?} parent={parent:0x?} slots={} slot9={:0x?}",table,vtable.len(),vtable.get(9));
     }
     objects.0.insert(
         at,

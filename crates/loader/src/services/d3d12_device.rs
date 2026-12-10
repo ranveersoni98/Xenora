@@ -1040,7 +1040,7 @@ fn fence_completed_cell(
         return Ok(cell);
     }
     let cell = m
-        .map_heap_allocation(PROCESS_HEAP, 8)
+        .map_com_object_allocation(8)
         .map_err(|_| FAULT)?;
     if let Err(error) = m.write_u64(cell, value) {
         m.release_heap_allocation(PROCESS_HEAP, cell);
@@ -2518,7 +2518,7 @@ fn new_resource(
         return Ok(OUT_OF_MEMORY);
     }
     let backing = if matches!(heap_type, 2 | 3) {
-        let Ok(at) = m.map_heap_allocation(PROCESS_HEAP, bytes) else {
+        let Ok(at) = m.map_com_object_allocation(bytes) else {
             return Ok(OUT_OF_MEMORY);
         };
         Some(at)
@@ -3167,7 +3167,7 @@ fn new_rtv_heap_core(
         let Ok(size) = usize::try_from(byte_span) else {
             reject!(INVALID, "byte span does not fit host size");
         };
-        match m.map_heap_allocation(PROCESS_HEAP, size) {
+        match m.map_com_object_allocation(size) {
             Ok(address) => Some(address),
             Err(_) => reject!(OUT_OF_MEMORY, "writable guest backing allocation failed"),
         }
@@ -6853,7 +6853,7 @@ fn resource_desc_size(raw: &[u8; 56]) -> u64 {
     }
 
     let layout = read32(raw, 44);
-    if matches!(layout, 0x101 | 0x105 | 0x109) {
+    if matches!(layout, 0x101 | 0x105 | 0x106 | 0x109 | 0x10a) {
         if let Some((bytes, align)) =
             crate::services::xg_linear_computer::compute_surface_allocation(raw)
         {
@@ -7068,7 +7068,7 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
     if samples==1 && layout==0x102 && dim==3 {
         return phoenix_v70_sw256bd_shape(raw);
     }
-    if samples==1 && matches!(layout,0x101|0x105|0x109) {
+    if samples==1 && matches!(layout,0x101|0x105|0x106|0x109|0x10a) {
         return super::xg_linear_computer::compute_surface_allocation(raw);
     }
     // Console layout word 0x100 = mode 0 (linear): same standard
@@ -7644,7 +7644,7 @@ pub(super) fn create_xbox_device_object(
     let handle = g.create_device().map_err(|_| FAULT)?;
     // 0x58-byte Xbox Device header (vtable at 0x00, out_of_line[0]=1 at 0x18) followed by vtable.
     let total_bytes = 0x58 + vtable.len() * 8;
-    let Ok(at) = memory.map_heap_allocation(PROCESS_HEAP, total_bytes) else {
+    let Ok(at) = memory.map_com_object_allocation(total_bytes) else {
         g.destroy_device(handle).map_err(|_| FAULT)?;
         return Ok(OUT_OF_MEMORY);
     };

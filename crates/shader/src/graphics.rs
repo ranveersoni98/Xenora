@@ -1354,26 +1354,28 @@ fn lift(
     let pending_interp: [std::cell::Cell<Option<(u8, u8)>>; 256] =
         std::array::from_fn(|_| std::cell::Cell::new(None));
     // PHOENIX_V70_PIXEL_VGPR_LIVENESS: byte offset of the last read of each
-    // reserved pixel input VGPR (0 = I, 1 = J); usize::MAX when a read shape
-    // is unrecognized, so the input stays live for the whole program.
-    let mut pixel_last_read = [0usize; 2];
-    // PHOENIX_V70_BARYCENTRIC: VGPR0/1 read before any write (the hardware
+    // reserved pixel input VGPR. Per AMD's public RDNA ISA
+    // (SPI_PS_INPUT_ENA/ADDR): VGPR0/1 = PERSP_SAMPLE I/J, VGPR2/3 =
+    // PERSP_CENTER I/J. usize::MAX when a read shape is unrecognized, so
+    // the input stays live for the whole program.
+    let mut pixel_last_read = [0usize; 4];
+    // PHOENIX_V70_BARYCENTRIC: VGPR0-3 read before any write (the hardware
     // barycentric inputs). Seeded below only when actually read.
-    let mut bary_read = [false; 2];
+    let mut bary_read = [false; 4];
     if stage == Stage::Pixel {
         // Flow-sensitive: only reads before the first write consume the
         // original barycentric input; later reads see the new definition.
-        let mut written = [false; 2];
+        let mut written = [false; 4];
         for node in decoded {
             let (reads, complete) = phoenix_v70_vgpr_reads(node.instruction);
-            if !complete { pixel_last_read = [usize::MAX; 2]; bary_read = [true; 2]; break; }
+            if !complete { pixel_last_read = [usize::MAX; 4]; bary_read = [true; 4]; break; }
             // Interpolation coordinates always consume the hardware
             // barycentric input: the lifter maps the pair to rasterizer
             // interpolation and ignores the source register, so a prior
             // write must not make such a read invisible here.
             let hardware_read = matches!(node.instruction, Instruction::Interpolate { .. });
             for &r in &reads {
-                if r < 2 && (hardware_read || !written[usize::from(r)]) {
+                if r < 4 && (hardware_read || !written[usize::from(r)]) {
                     pixel_last_read[usize::from(r)] = pixel_last_read[usize::from(r)].max(node.offset);
                     if !hardware_read {
                         bary_read[usize::from(r)] = true;
@@ -1381,7 +1383,7 @@ fn lift(
                 }
             }
             if let Some((dst, span)) = phoenix_v70_vgpr_write_span(node.instruction) {
-                for r in u16::from(dst)..u16::from(dst).saturating_add(span).min(2) {
+                for r in u16::from(dst)..u16::from(dst).saturating_add(span).min(4) {
                     written[usize::from(r)] = true;
                 }
             }
@@ -1396,6 +1398,21 @@ fn lift(
         }
         if bary_read[1] {
             registers[1] = Some(ir.push(None, Op::Barycentric(1)));
+        }
+        // V77-D: VGPR2/3 are PERSP_CENTER I/J (AMD RDNA ISA,
+        // SPI_PS_INPUT_ADDR with PERSP_CENTER at VGPR2/3). Guest pixel
+        // shaders read them directly without any defining instruction
+        // (maintainer PE log: v_cvt/v_mul on v2/v3 with last_write=0).
+        // Seeded with the same barycentric op: at one sample per pixel
+        // center and sample positions coincide; at multiple samples the
+        // Metal barycentric_coord remains the sample position, so center
+        // reads are approximated by sample values there (previously such
+        // shaders were rejected outright).
+        if bary_read[2] {
+            registers[2] = Some(ir.push(None, Op::Barycentric(0)));
+        }
+        if bary_read[3] {
+            registers[3] = Some(ir.push(None, Op::Barycentric(1)));
         }
     }
     // PHOENIX_V70_READFIRSTLANE: VGPRs proven lane-uniform (defined from
@@ -1430,8 +1447,13 @@ fn lift(
     {
         if diag_vgpr {
             let (reads, _) = phoenix_v70_vgpr_reads(instruction);
+            // Interpolation coordinate sources (v0/v1) are consumed
+            // implicitly by the interpolation arms, never via read(), so
+            // they are not uninitialized reads.
+            let is_interp = matches!(instruction, Instruction::Interpolate { .. });
             for r in reads {
-                if registers[usize::from(r)].is_none()
+                if !is_interp
+                    && registers[usize::from(r)].is_none()
                     && pending_interp[usize::from(r)].get().is_none()
                 {
                     eprintln!(
@@ -1439,10 +1461,13 @@ fn lift(
                         stage.name(),
                         vgpr_last_write[usize::from(r)]
                     );
-                    for line in &recent_instructions {
-                        eprintln!("[shader-vgpr-context]   {line}");
+                    for node in decoded {
+                        let marker = if node.offset == offset { ">>" } else { "  " };
+                        eprintln!(
+                            "[shader-vgpr-context] {marker} {:#x}: {}",
+                            node.offset, node.instruction
+                        );
                     }
-                    eprintln!("[shader-vgpr-context]   {offset:#x}: {instruction}");
                 }
             }
         }
@@ -1467,13 +1492,14 @@ fn lift(
             }
         }
         let error = |reason| CompileError::Verify { offset, reason };
-        // PHOENIX_V70_PIXEL_VGPR_LIVENESS: VGPR0/1 are the barycentric
-        // inputs. A write is legal once no later instruction reads the
-        // original value (an accumulator read in the writing instruction
-        // itself happens first). Span starts below 2 check their first
-        // reserved register; callers with wider spans use the span form.
+        // PHOENIX_V70_PIXEL_VGPR_LIVENESS: VGPR0-3 are the barycentric
+        // inputs (sample I/J, center I/J). A write is legal once no later
+        // instruction reads the original value (an accumulator read in the
+        // writing instruction itself happens first). Span starts below 4
+        // check their first reserved register; callers with wider spans
+        // use the span form.
         let pixel_reserved = |dst: u8| {
-            stage == Stage::Pixel && dst < 2 && offset < pixel_last_read[usize::from(dst)]
+            stage == Stage::Pixel && dst < 4 && offset < pixel_last_read[usize::from(dst)]
         };
         let pixel_span_reserved = |dst: u8, span: u16| {
             (0..span).any(|i| pixel_reserved(dst.wrapping_add(i as u8)))
@@ -1696,7 +1722,7 @@ fn lift(
                 if graphics_unary(op.base()) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 registers[usize::from(dst)] =
                     Some(ir.push(Some(offset), Op::Unary(op.base().lowering(), read(src)?)));
@@ -1709,7 +1735,7 @@ fn lift(
             } if graphics_unary(op) => {
                 // PHOENIX_FIRST_LIGHT_V32: existing unary helpers also accept explicit scalar operands.
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let source=match src {
                     VectorSource::Register(r)=>read(r)?,
@@ -1739,7 +1765,7 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1758,7 +1784,7 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1786,7 +1812,7 @@ fn lift(
                 ) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let node = match op {
                     VectorF16TernaryVop3Op::Min3F16 => Op::F16Min3,
@@ -1804,7 +1830,7 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let first = read(src0)?;
                 let second = read(src1)?;
@@ -1838,7 +1864,7 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1865,7 +1891,7 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1889,7 +1915,7 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1912,7 +1938,7 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1934,7 +1960,7 @@ fn lift(
                 src2,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -2105,7 +2131,7 @@ fn lift(
             }
             Instruction::MoveB32 { dst, src } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = match src {
                     VectorSource::Register(register) => read(register)?,
@@ -2233,7 +2259,7 @@ fn lift(
                 && matches!(op.lowering(), VectorLowering::Binary(operation) if operation.is_f16()) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
@@ -2286,7 +2312,7 @@ fn lift(
                     && !operation.is_pack_f16()) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
@@ -2422,7 +2448,7 @@ fn lift(
             // a varying VGPR source is rejected rather than approximated --
             // the wave compilers execute the true cross-lane exchange.
             Instruction::NativeReadFirstLane{dst,src}=>{
-                if pixel_reserved(dst){return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));}
+                if pixel_reserved(dst){return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));}
                 let value=match src{
                     VectorSource::Register(r)=>{
                         if !uniform_vgpr[usize::from(r)]{return Err(error("V70 readfirstlane source VGPR is not lane-uniform"));}
@@ -2979,7 +3005,7 @@ fn lift(
         }
         if diag_vgpr {
             recent_instructions.push(format!("{offset:#x}: {instruction}"));
-            if recent_instructions.len() > 16 {
+            if recent_instructions.len() > 512 {
                 recent_instructions.remove(0);
             }
         }
@@ -4101,7 +4127,9 @@ mod tests {
             (252, 255, 0, "image sample coordinate pair exceeds v255"),
             (253, 254, 0, "image sample result span exceeds v255"),
             (255, 2, 0, "image sample result span exceeds v255"),
-            (252, 2, 0, "source VGPR is uninitialized or reserved"),
+            // v200 is neither written nor a seeded pixel input (VGPR0-3
+            // are sample/center barycentrics), so the read still rejects.
+            (252, 200, 0, "source VGPR is uninitialized or reserved"),
             (
                 253,
                 255,

@@ -4150,6 +4150,17 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     && abs & 4 == 0
                     && neg & 4 == 0
                     && (float || (abs == 0 && neg == 0));
+                // FP arithmetic ops tolerate CLAMP (modifier_byte bit 7):
+                // per §6.5 clamp is integer saturation / FP-compare
+                // exception behaviour, a no-op on FP ALU results — the
+                // decoder's vop3_vgpr2_sources admits it there for guest
+                // LLPC output. Compares and integer ops stay strict.
+                let modifiers_valid_float_clamp = matches!(flags & 0x9f, 0x00 | 0x02)
+                    && hi & 0xfc == 0
+                    && modifier_byte & 0x78 == 0
+                    && abs & 4 == 0
+                    && neg & 4 == 0
+                    && (float || (abs == 0 && neg == 0));
                 match tag {
                     0xd5 if opcode == 257
                         && *modifier_byte == 0
@@ -4242,7 +4253,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             8,
                         )
                     }
-                    0xd5 if modifiers_valid
+                    0xd5 if modifiers_valid_float_clamp
                         && hi & 2 != 0
                         && abs == 0
                         && neg == 0

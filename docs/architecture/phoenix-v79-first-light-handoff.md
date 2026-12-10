@@ -251,6 +251,50 @@ the log under ignored `artifacts/phoenix-v79/`).
 | crt heap-fill + process-heap filtered runs (`gate-crt.log`, `gate-x15heap.log`) | `bb18c7fd4` | 1 passed each; guest heap contracts unchanged |
 | Full `cargo test --locked -p xenora-semantic-review` | Batch 1 | pending full rerun after PE GPU job clears |
 
+## Scout integration (public prior art, facts only)
+
+Two scout rounds over larpcity/larp (+gamingwithhomie redirect, identical
+lineage), larp-amd, xcl-mac, ScarlettMac, ReVictory-RDNA3, VIctory-xmem,
+ReVIctory, longroad, MiniXS, victory-bogdy, plus Leonida/palmetto/five-star
+measured docs. No code copied; mechanisms reimplemented independently.
+Dispositions for Xenora:
+
+- Descriptor heaps: title requests 1,245,184 slots. Layouts are exactly
+  1M (title end 606,782, null-clamp past it) or 2M uncapped (title end
+  1,703,934) with SINGLES 131,072 + STAGED 262,144 reserves; intermediate
+  sizes are invalid because replacement shaders bake the constants. Our
+  cap is already the 2M uncapped size and the title's Extended32 heap
+  (guest-supplied address) works; no probe needed on Metal.
+- Fence slot 12 (done): returns address of the completed-value cell
+  (LARP keeps value at object+0x10 with a 16-byte header; title uses the
+  returned address, not the offset). Our separate cell matches the
+  observable contract; barrier header fields at +0x18/+0x30 are zeroed.
+- Queue slots (done dual): console inserts two methods before Signal
+  (Signal 16, Wait 17); ExecuteCommandLists is slot 10 in both layouts.
+  PresentX sits at older slot 30 / newer slot 32 (ours: slot 32 gated).
+- PresentX planes (future): 72-byte plane records, colour_space at +0x28;
+  base plane = first colour-space-12 plane with a resource, else plane 0;
+  others composite premultiplied over in order; placement is constant
+  full-screen for this title. Our single-resource gate will need this
+  when real present frames arrive.
+- Precompiled PSO (deferred, keep E_NOTIMPL): slot 57/67 descriptors are
+  measured (0x108/0x48 records, state/layout/stage blobs) but the state
+  blob is undecoded in all public sources; returning success without it
+  would suppress the guest's working slot-86 fallback. Revisit only with
+  cross-validation oracles from slot-86 streams for the same pipelines.
+- Shader-cache sessions: no surface in Xenora yet; if added, miss =
+  DXGI_ERROR_NOT_FOUND with *valueSize set to 0 (null-safe), and session
+  discrimination by explicit Session/Session1 IIDs only.
+- PSO-wait watchdog: title kills a frame thread whose heartbeat stalls
+  ~30 s (many small pipeline waits can sum past it). Ours are synchronous
+  on the guest thread, so no wait-budget analogue is needed today.
+- Wave64: we execute native wave64 lockstep; halves-splitting hazards in
+  prior art (LDS ordering, cross-half reads) do not apply, but exact
+  cross-lane semantics (ballot/readlane/bcnt) remain correctness-critical.
+- XMem physical pools: 0x380 flag + 0x2004 cached / 0x2404 write-combine
+  protections are already admitted shapes here (env gates on); address
+  windows ≠ commits ≈ resident backing — keep counters separate.
+
 ## Limits
 
 - No commercial-title execution claim is made by V79 batches.

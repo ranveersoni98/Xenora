@@ -537,3 +537,9 @@ in tree: `[v77d-int3]` DBT gate witness, `[seh-ret]`/`[seh-strings]`.
 - Run 60 launched 18:54 (`artifacts/v77/pe-run60.log`); outcome pending
   at this writing. Next-blocker loop continues from its first terminal
   service error, same method.
+- Run 60: typed R32 buffer SRV admitted; next terminal was `CreateUav`
+  typed buffer ("typed buffer UAVs are unsupported", format 42 count 4
+  stride 0 over the same 16-byte buffer) → fixed in `9412b8a68`'s
+  successor commit (typed UAV desc stride=4). Release build Finished
+  18:57; loader test suite not rerun in the final minutes. Run 61 is the
+  next step. Still frames=1, last_draws=0.

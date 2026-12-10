@@ -48,8 +48,9 @@ Logs are kept under ignored `artifacts/nexus/`.
 Command:
 `swift test --package-path app -c release --arch arm64 --jobs 2 -Xlinker -L -Xlinker "$PWD/target/aarch64-apple-darwin/release"`
 
-Result (pre-gate run, before the final two micro-fixes):
-**330 tests passed, 0 failed**, 59 suites. Skipped tests are the
+Result: **331 tests passed, 0 failed**, 60 suites (final run,
+`artifacts/nexus/swift-test-2.log`, exit 0; includes the interactive
+process test below). Skipped tests are the
 pre-existing environment/hardware-gated ones (Metal bundle tests need
 authored fixtures + `XENORA_PE_SESSION_TEST_DIRECTORY`; worker-backed
 program tests need the bundled/override worker; MetalFX benchmark
@@ -116,16 +117,28 @@ No emulator-performance claim is made from GUI changes.
   512 KiB/stream, live buffers mirror the program cap; overflow sets
   the truncated flag instead of growing memory.
 - GUI launch: `open build/Xenora.app` reached the main window and quit
-  cleanly (screenshot in `artifacts/nexus/app-launch.png`, baseline
-  bundle). UI automation beyond launch (clicking through Tools) is
-  manual-only; see handoff limitations.
+  cleanly (baseline bundle screenshot in `artifacts/nexus/app-launch.png`).
+  On the NEXUS bundle, File → "Open Diagnostics & Tools" was clicked
+  via AppleScript and the window rendered correctly (Doctor and Guest
+  profiles sections; screenshot `artifacts/nexus/app-tools.png`).
 
 ## Gate build (`scripts/build-app.sh --test`)
 
-PENDING — updated when the background gate build completes. It rebuilds
-the pulled V78 Rust sources, bundles `xenora-session`, builds authored
-fixtures, runs all smokes, and runs the full Swift suite with
-`XENORA_PE_SESSION_TEST_DIRECTORY` set.
+First gate run (after pulling V78 @ `8c9d976c5`): bundle built with
+`xenora-session` included (ARM64, system-library-only link verified by
+the script), all smokes passed (`--smoke`, inspection order, compat
+report, import result, HUD, run-program expected-125). The run exited 1
+only because the Swift **test target** failed to compile: the new
+interactive-process test used `NSLock.lock()` from an async context.
+Fixed with scoped `withLock` locking; the direct suite then passed
+331/331 (above).
+
+Clean re-run (`artifacts/nexus/gate2-build-app-test.log`):
+**`scripts/build-app.sh --test` exit 0** — bundle rebuilt with all
+four ARM64 helpers, every smoke passes including
+`--smoke-loop-lifecycle` and `--smoke-audio-vfs-controls`, the
+authored-session Python smoke passes, and the Swift suite passes
+331/331 with `XENORA_PE_SESSION_TEST_DIRECTORY` set.
 
 ## Manual-only checks
 

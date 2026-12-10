@@ -11,8 +11,10 @@
   build-script surface, so the parity matrix needed no regeneration.
 - Branch: `feat/nexus-swift-cli-parity` in worktree
   `~/Developer/Xenora-nexus`. The `~/Developer/Xenora-phoenix` worktree
-  and V78 work were never modified. Nothing has been pushed from this
-  branch yet (see Integration below).
+  and V78 work were never modified. Draft PR #3104 targets
+  `fix/wave101-109-recovery`; the maintainer merges when ready (after
+  the integrated evidence in validation.md, including the clean
+  `scripts/build-app.sh --test` exit 0).
 
 ## What changed
 
@@ -56,9 +58,8 @@ Modified files:
 
 ## Feature counts
 
-Final matrix: 105 entries — complete / partial / not-applicable /
-missing / backend-unsupported counts are printed at the top of
-`cli-app-parity-matrix.md` (regenerate with
+Final matrix: 105 entries — **93 complete, 3 partial, 9
+not-applicable, 0 missing, 0 backend-unsupported** (regenerate with
 `python3 scripts/audit/nexus_parity.py`). By design there are no
 `missing` entries for public CLI options and no
 `backend-unsupported` entries; the 3 `partial` entries (interactive
@@ -118,6 +119,7 @@ app executable; `$XENORA_CLI` etc. override for `swift run` sessions.
   stopped via token; authored/live sessions via window-close). If the
   app itself is SIGKILLed, child cleanup depends on the helpers' own
   stdin/deadline behavior (R2 UNKNOWN, unchanged).
-- `docs/nexus/validation.md` gate-build section must be filled with
-  the final `scripts/build-app.sh --test` result before declaring the
-  branch complete.
+- Gate evidence is complete (`scripts/build-app.sh --test` exit 0,
+  331/331 Swift tests, all smokes); independent acceptance by the
+  reviewers in AGENTS.md section 5 is still outstanding and is not
+  claimed by this handoff.

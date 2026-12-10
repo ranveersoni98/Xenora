@@ -4838,15 +4838,23 @@ fn rtv_method(
                         if fields[4] == 0 {
                             return Err("buffer UAV requires a nonzero element count");
                         }
-                        if format != 0 {
+                        // PHOENIX_V77_TYPED_BUFFER_UAV: R32_UINT typed view
+                        // (zeroDxbc stride word, 4-byte elements; run 60
+                        // witness over the 16-byte placed buffer).
+                        if format == 42 && fields[5] == 0 {
+                            UnorderedAccessViewDesc {
+                                element_count: fields[4],
+                                stride_bytes: 4,
+                            }
+                        } else if format != 0 {
                             return Err("typed buffer UAVs are unsupported");
-                        }
-                        if fields[5] == 0 {
+                        } else if fields[5] == 0 {
                             return Err("buffer UAV requires a nonzero structure stride");
-                        }
-                        UnorderedAccessViewDesc {
-                            element_count: fields[4],
-                            stride_bytes: fields[5],
+                        } else {
+                            UnorderedAccessViewDesc {
+                                element_count: fields[4],
+                                stride_bytes: fields[5],
+                            }
                         }
                     }
                     (4, ResourceDimension::Texture2D) => UnorderedAccessViewDesc {

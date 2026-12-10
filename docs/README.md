@@ -140,7 +140,7 @@ retired prototype's fixture and coverage record is in
 ## Security, licensing, and contributions
 
 - [Threat model](threat-model.md) and [security reporting](../SECURITY.md) — Execution limits and disclosure instructions.
-- [Legal scope](legal.md), [dependency licensing](licenses.md), and [third-party notices](../THIRD_PARTY_NOTICES.md) — Input policy, attribution, and redistribution findings.
+- [Legal scope](legal.md), [dependency licensing](licenses.md), [LZMS upstream record](../crates/compress/src/lzms/UPSTREAM.md), and [third-party notices](../THIRD_PARTY_NOTICES.md) — Input policy, attribution, and redistribution findings.
 - [Contribution guidelines](../CONTRIBUTING.md) — Original authorship, Developer Certificate of Origin sign-off, and evidence requirements.
 - [Agent task queue](coordination/agent-tasks.md) — Areas, claiming, leases, upstream sync, verification and the security model for parallel contributors and coding agents.
 - [Operation Ascension campaign tracker](coordination/ascension-tracker.json) — Machine-readable work packages with ownership state, assignment side, state, evidence class, dependencies, tests and limitations. It separates the maintainer’s CPU, DBT, startup-research, XTRE, Metal and vertical lanes from runtime work transferred to Catminou. Use `python3 scripts/audit/campaign_tracker.py --check` locally, `--sync` to reconcile PR and issue states from upstream, and `--dashboard` for state and completion counts.

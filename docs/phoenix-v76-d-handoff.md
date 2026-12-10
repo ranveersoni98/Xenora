@@ -139,11 +139,11 @@ Checked via `gh repo view` 2026-12-10: `Androtim/MiniXS` (= MiniVI, same
 repo), `utkarshxdev/xcl-mac`, `VGLALALA/ReVictory-RDNA3`,
 `gamingwithhomie/larp`, `larpcity/larp`, `lobomfz/VIctory-xmem`,
 `ReTerryDavis/ReVIctory`, `Lesloo/longroad`, `ByBogdy/victory-bogdy`,
-`iceboerg00/larp-amd` are accessible; `pavedelits/ScarlettMac` does not
-resolve (recorded once, not retried). GitHub reports no detected licence for
-any of them (`licenseInfo` null) even where descriptions claim GPL — so no
-code may be copied from them under Xenora's licence rules, and consistent
-with the clean-room rule no emulator source from these projects is ported,
+`iceboerg00/larp-amd` and `paveledits/ScarlettMac` are accessible. The
+earlier `pavedelits` lookup misspelled the owner. GitHub identifies
+`xcl-mac` and `ScarlettMac` as GPL-2.0 and `ReVictory-RDNA3` as GPL-3.0;
+these repository-level labels do not establish the license of each file.
+No emulator source from these projects is ported,
 translated or adapted. Several describe themselves as builds of the `larp`
 codebase for running commercial copies; that provenance is incompatible
 with Xenora's authorised-materials constraint. No transferable code is

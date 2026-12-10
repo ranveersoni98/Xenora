@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Correct the Phoenix V76-D public-reference license record and identify the ported LZMS codec's exact wimlib source revision, per-file licenses, upstream notices and Rust modifications for contributor review.
+
 - IRONHEART V1 native-infrastructure campaign (based on `4602772c9`, the SKYFALL #3093 merge on `fix/wave101-109-recovery`; PR #3094 code is on `origin/main` and its branch integration is recorded in `docs/ironheart-v1-baseline.md`):
   - Doctor 3.0: macOS build, swap-in-use, and raw memory-pressure facts; guarded Metal capability detection (unified memory, low-power class, raytracing support, argument-buffer tier) reported as detection only, never execution; effective-configuration reporting (audio interpolation validity, save/profile root override presence without values). `--self-test` grew from 3 to 9 bounded probes (media clock, input transitions, filesystem round-trip, configuration validation, profile fixture, cache roots added). Verified live on Apple M5: 43 pass / 0 fail with `--self-test`, exit 0.
   - Media (`xenora-media`): `seek_units` resets the completed-loop budget, resolving SKYFALL V73's open loop-after-seek policy question; regression test covers loop exhaustion, seek, and replay.

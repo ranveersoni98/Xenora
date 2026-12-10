@@ -15,7 +15,7 @@
 //! memory, SCC-dependent operations, control flow, or derived table pointers.
 
 use crate::{phoenix_v47_graphics_extent, phoenix_v65_scalar_op};
-use xenora_decoder::{Architecture, Instruction, ScalarAluOp, ScalarSource, ScalarUnaryOp};
+use xenora_decoder::{Architecture, Instruction, ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp};
 
 /// Maximum number of postfix steps in one index program.
 pub const PHOENIX_V66_MAX_STEPS: usize = 16;
@@ -258,7 +258,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                 if compact_roots.contains(&o) { zero[lo + 1] } else { origin[lo + 1] == Some(o + 1) }
             });
             if let (Some(root), true) = (root, pair_ok) {
-                if dwords != 4 || dst % 4 != 0 || u16::from(dst) + 4 > 106 || offset % 4 != 0 || item.byte_len != 8 || soffset > 105 {
+                if !matches!(dwords, 4 | 8) || dst % 4 != 0 || u16::from(dst) + u16::from(dwords) > 106 || offset % 4 != 0 || item.byte_len != 8 || soffset > 105 {
                     if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                         eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} offset={offset} byte_len={} soffset=s{soffset} root=s{root}", item.offset, item.byte_len);
                     }
@@ -329,6 +329,17 @@ pub fn phoenix_v66_dynamic_table_loads(
                             _ => None,
                         };
                     }
+                    Instruction::ScalarImmediate { op, dst, simm16 } if dst <= 105 => {
+                        let imm = PhoenixV66Index::leaf(PhoenixV66Step::Const(i32::from(simm16 as i16) as u32));
+                        value[usize::from(dst)] = match op {
+                            ScalarImmediateOp::MovkI32 => Some(imm),
+                            ScalarImmediateOp::AddkI32 => prior[usize::from(dst)]
+                                .and_then(|p| PhoenixV66Index::combine(ScalarAluOp::AddI32, &p, &imm)),
+                            ScalarImmediateOp::MulkI32 => prior[usize::from(dst)]
+                                .and_then(|p| PhoenixV66Index::combine(ScalarAluOp::MulI32, &p, &imm)),
+                            ScalarImmediateOp::CmovkI32 => None,
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -379,7 +390,7 @@ pub fn phoenix_v66_apply_dynamic_transfers(
         if bytes != t.original {
             continue;
         }
-        if t.dst % 4 != 0 || t.dwords != 4 {
+        if t.dst % 4 != 0 || !matches!(t.dwords, 4 | 8) || u16::from(t.dst) + u16::from(t.dwords) > 106 {
             return Err("V66 invalid dynamic transfer");
         }
         let tag = 0xbf80_8000u32 | (u32::from(t.dwords) << 7) | u32::from(t.dst);
@@ -441,9 +452,39 @@ mod tests {
         assert!(phoenix_v66_dynamic_table_loads(&raw(&PROGRAM), &[16], &[16]).unwrap().is_empty());
         let compact = raw(&[0xbe910380, 0x8f0e8502, 0xf4080108, 0x1c000020, 0xbf8cc07f, 0xbf810000]);
         assert_eq!(phoenix_v66_dynamic_table_loads(&compact, &[16], &[16]).unwrap().len(), 1);
-        // Two descriptors (dwordx8) are not one buffer descriptor.
+        // Two descriptors (dwordx8) are recorded as one wide transfer.
         let wide = raw(&[0x8f0e8502, 0xf40c0108, 0x1c000020, 0xbf8cc07f, 0xbf810000]);
-        assert!(phoenix_v66_dynamic_table_loads(&wide, &[16], &[]).is_err());
+        let t = phoenix_v66_dynamic_table_loads(&wide, &[16], &[]).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].dst, t[0].dwords), (4, 8));
+    }
+
+    #[test]
+    fn sopk_immediate_index_tracking() {
+        // s_mulk_i32 s14, 3 ; s_addk_i32 s14, -2 ;
+        // s_load_dwordx4 s[4:7], s[16:17], s14 offset:0x20 ; wait ; end
+        let mulk = 0xb000_0000 | (16 << 23) | (14 << 16) | 3;
+        let addk = 0xb000_0000 | (15 << 23) | (14 << 16) | 0xfffe;
+        let code = raw(&[mulk, addk, 0xf4080108, 0x1c000020, 0xbf8cc07f, 0xbf810000]);
+        let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].index.steps(), [
+            PhoenixV66Step::Entry(14),
+            PhoenixV66Step::Const(3),
+            PhoenixV66Step::Alu(ScalarAluOp::MulI32),
+            PhoenixV66Step::Const(0xffff_fffe),
+            PhoenixV66Step::Alu(ScalarAluOp::AddI32),
+        ]);
+        let bound = t[0].index.bind_entries(|r| (r == 14).then_some((2, 0))).unwrap();
+        assert_eq!(bound.eval(|slot, word| (slot == 2 && word == 0).then_some(2)).unwrap(), 4);
+        // s_movk_i32 s0, -1 ; s_addk_i32 s0, 1 ; load via s0 (soffset word carries only the offset).
+        let code = raw(&[0xb000_ffff, 0xb000_0000 | (15 << 23) | 1, 0xf4080108, 0x0000_0020, 0xbf8cc07f, 0xbf810000]);
+        let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(t[0].index.steps(), [PhoenixV66Step::Const(u32::MAX), PhoenixV66Step::Const(1), PhoenixV66Step::Alu(ScalarAluOp::AddI32)]);
+        assert_eq!(t[0].index.eval(|_, _| Some(0)).unwrap(), 0);
+        // s_cmovk_i32 is SCC-dependent: the index stays unproven.
+        let code = raw(&[0xb000_0000 | (2 << 23) | 1, 0xf4080108, 0x0000_0020, 0xbf8cc07f, 0xbf810000]);
+        assert_eq!(phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap_err(), "V66 descriptor index is not a function of user data");
     }
 
     #[test]

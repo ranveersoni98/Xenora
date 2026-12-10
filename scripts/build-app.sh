@@ -76,7 +76,7 @@ rust_release="$cargo_target_dir/$target/release"
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release -p xenora-ffi --target "$target"
 # Reuse the same bounded runners as the command line for the app's PE tools.
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release -p xenora --target "$target" \
-    --bin xenora --bin xenora-pe-session
+    --bin xenora --bin xenora-pe-session --bin xenora-session
 swift build --package-path app -c release --arch arm64 \
     -Xlinker -L -Xlinker "$rust_release"
 
@@ -86,6 +86,7 @@ mkdir -p "$bundle/Contents/MacOS"
 cp "$(swift build --package-path app -c release --arch arm64 --show-bin-path)/Xenora" "$bundle/Contents/MacOS/Xenora"
 cp "$rust_release/xenora" "$bundle/Contents/MacOS/xenora-cli"
 cp "$rust_release/xenora-pe-session" "$bundle/Contents/MacOS/xenora-pe-session"
+cp "$rust_release/xenora-session" "$bundle/Contents/MacOS/xenora-session"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -116,12 +117,14 @@ PLIST
 # Runtime off, so they need no JIT entitlement here.
 worker="$bundle/Contents/MacOS/xenora-cli"
 session="$bundle/Contents/MacOS/xenora-pe-session"
+embedded="$bundle/Contents/MacOS/xenora-session"
 codesign --force --sign - "$worker"
 codesign --force --sign - "$session"
+codesign --force --sign - "$embedded"
 codesign --force --sign - "$bundle"
 
 binary="$bundle/Contents/MacOS/Xenora"
-for executable in "$binary" "$worker" "$session"; do
+for executable in "$binary" "$worker" "$session" "$embedded"; do
     codesign --verify --strict "$executable"
     [ "$(lipo -archs "$executable")" = arm64 ] || fail "executable is not arm64-only: $(lipo -archs "$executable")"
     file "$executable"

@@ -36,6 +36,15 @@ struct AuthoredPESessionView: View {
     @State private var exportingResult = false
     @State private var resultExportError: String?
     @State private var input = ""
+    @State private var advSHA256 = ""
+    @State private var advDigests: [String] = []
+    @State private var advStartupFiles: [StartupFileEntry] = []
+    @State private var advGdkSynthetic = false
+    @State private var advPhaseText = ""
+    @State private var advStepsText = ""
+    @State private var advFrameProfile = false
+    @State private var advDeterministic = true
+    @State private var advRecordReplay: URL?
 
     private var executable: URL? { selectedExecutable ?? inspectedExecutable }
 
@@ -60,20 +69,43 @@ struct AuthoredPESessionView: View {
         return ProgramGuestFileExport.validationError(guestPath: guestFilePath, destination: guestFileDestination)
     }
 
+    private var advPhaseSeconds: Int? {
+        advPhaseText.isEmpty ? nil : Int(advPhaseText)
+    }
+
+    private var advMaxSteps: Int? {
+        advStepsText.isEmpty ? nil : Int(advStepsText)
+    }
+
+    private var advParseError: String? {
+        if !advPhaseText.isEmpty, advPhaseSeconds == nil { return "Phase seconds must be a whole number." }
+        if !advStepsText.isEmpty, advMaxSteps == nil { return "Max steps must be a whole number." }
+        return nil
+    }
+
     private var configuration: AuthoredPESessionConfiguration? {
-        guard let executable, guestFileExportError == nil,
+        guard let executable, guestFileExportError == nil, advParseError == nil,
               GuestEnvironmentEntry.validationError(environment) == nil else { return nil }
         return AuthoredPESessionConfiguration(
             executable: AuthoredPESessionImage(url: executable),
             companions: companions.map { AuthoredPESessionImage(url: $0.url) },
             backend: backend,
+            deterministicClock: advDeterministic,
             environment: environment,
             guestFileExport: guestFileDestination.map {
                 ProgramGuestFileExport(guestPath: guestFilePath, destination: $0)
             },
             replayInputFile: replayInputFile,
             programArguments: programArguments.map(\.value),
-            standardInputFile: standardInputFile
+            standardInputFile: standardInputFile,
+            sha256: advSHA256.isEmpty ? nil : advSHA256,
+            packageDigests: advDigests,
+            startupFiles: advStartupFiles,
+            gdkRuntimeSynthetic: advGdkSynthetic,
+            phaseSeconds: advPhaseSeconds,
+            maxSteps: advMaxSteps,
+            frameProfile: advFrameProfile,
+            recordReplayFile: advRecordReplay
         )
     }
 
@@ -273,6 +305,80 @@ struct AuthoredPESessionView: View {
                 .disabled(executable == nil)
             guestFileExportEditor
                 .disabled(executable == nil)
+            advancedEditor
+                .disabled(executable == nil)
+        }
+    }
+
+    private var advancedEditor: some View {
+        DisclosureGroup("Advanced session options") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    TextField("SHA-256 pin (64 hex, optional)", text: $advSHA256)
+                        .font(.system(.body, design: .monospaced))
+                    Button("Use executable hash") {
+                        guard let executable,
+                              let hash = try? LaunchConfiguration.sha256Hex(ofFileAt: executable) else { return }
+                        advSHA256 = hash
+                    }
+                    .disabled(executable == nil)
+                }
+                ForEach(companions.indices, id: \.self) { index in
+                    HStack {
+                        Text(companions[index].url.lastPathComponent).lineLimit(1)
+                        Spacer()
+                        TextField("companion SHA-256 (optional)", text: digestBinding(index))
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(width: 280)
+                    }
+                }
+                Toggle("Synthetic gaming runtime (--gdk-runtime synthetic)", isOn: $advGdkSynthetic)
+                Toggle("Deterministic clock", isOn: $advDeterministic)
+                Toggle("Frame profile", isOn: $advFrameProfile)
+                TextField("Phase seconds (1...60, blank = 15)", text: $advPhaseText)
+                TextField("Max steps (1...10000000, blank = 2000000)", text: $advStepsText)
+                LabeledContent("Record replay to") {
+                    HStack {
+                        Text(advRecordReplay?.lastPathComponent ?? "Not recording").lineLimit(1)
+                        Button("Choose…") { chooseRecordReplay() }
+                        if advRecordReplay != nil {
+                            Button("Clear") { advRecordReplay = nil }
+                        }
+                    }
+                }
+                .disabled(replayInputFile != nil)
+                ForEach($advStartupFiles) { $file in
+                    HStack {
+                        TextField("guest path", text: $file.guestPath).frame(width: 170)
+                        TextField("host path", text: $file.hostPath)
+                        Button("Remove") { advStartupFiles.removeAll { $0.id == file.id } }
+                            .accessibilityLabel("Remove startup file")
+                    }
+                }
+                Button("Add startup file") { advStartupFiles.append(StartupFileEntry()) }
+                if let advParseError {
+                    Text(advParseError).font(.callout).foregroundStyle(.red)
+                }
+            }
+        }
+    }
+
+    private func digestBinding(_ index: Int) -> Binding<String> {
+        Binding(get: { index < advDigests.count ? advDigests[index] : "" },
+                set: { value in
+                    if advDigests.count <= index {
+                        advDigests.append(contentsOf: repeatElement("", count: index - advDigests.count + 1))
+                    }
+                    advDigests[index] = value
+                })
+    }
+
+    private func chooseRecordReplay() {
+        let panel = NSSavePanel()
+        panel.title = "Choose Replay Recording Path"
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            advRecordReplay = url
         }
     }
 

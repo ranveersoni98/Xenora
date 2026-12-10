@@ -2603,7 +2603,11 @@ impl GuestMemory {
 
     pub(crate) fn heap_allocation_size(&self, heap: u64, base: u64) -> Option<usize> {
         self.regions.iter().find(|region| {
-            region.base == base && region.allocation == AllocationKind::Heap(heap)
+            region.base == base
+                && (region.allocation == AllocationKind::Heap(heap)
+                    // Host COM vtables are recorded under PROCESS_HEAP in
+                    // the exact-size table (see map_com_object_allocation).
+                    || (heap == PROCESS_HEAP && region.allocation == AllocationKind::HostCom))
         })?;
         self.heap_exact_bytes.get(&(heap, base)).copied()
     }

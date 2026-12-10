@@ -2054,7 +2054,7 @@ impl PreparedRenderTargetFormat {
             28 => Some(Self::Rgba8Unorm),
             87 => Some(Self::Bgra8Unorm),
             10 => Some(Self::Rgba16Float),
-            61 => Some(Self::R8Unorm),
+            61 | 65 => Some(Self::R8Unorm),
             29 => Some(Self::Rgba8Srgb),
             91 => Some(Self::Bgra8Srgb),
             24 => Some(Self::Rgb10A2Unorm),

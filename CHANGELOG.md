@@ -6,6 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Fixed the indexed-draw regression fixture to check wrapping guest GPU backing ranges at resource creation, where the current address-space contract rejects them. The original indexed-draw graphics suite passes locally with native Metal validation requested; no production address validation was relaxed.
 - Added the Phoenix V78 research audit, host-capability report, and implementation ledger. On the synchronized baseline, original fixture checks reproduced two compressed-texture GPU failures, two independent shader-semantic failures and the known graphics virtual-memory descriptor conflict; these remain open pending implementation and independent review. Battery-powered benchmark timings are recorded as exploratory, not protocol-compliant performance evidence.
 - Changed LZ4 frame decoding to write compressed blocks directly into the bounded output buffer, avoiding a separate block buffer and copy. An original mixed compressed/uncompressed block fixture and the streaming crate tests pass locally; throughput and peak memory have not been measured.
 - Fixed decoder admission for integer vector compares with floating inline constants and multiword buffer loads with misaligned vector destinations. Decoder tests and the focused independent compare/branch test pass locally; the independent single-bit mutation test still fails on a separate supported integer-add opcode/reference mismatch.

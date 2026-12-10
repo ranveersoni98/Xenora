@@ -891,8 +891,28 @@ fn self_test_checks() -> Vec<Check> {
 }
 
 fn probe_dir(tag: &str) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("xenora-doctor-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok().map(|()| dir)
+    probe_dir_in(&std::env::temp_dir(), tag, std::process::id())
+}
+
+/// Create a probe directory exclusively: a pre-existing path (leftover,
+/// PID reuse, or planted by another process — possibly a symlink) is
+/// never reused and never later deleted by cleanup, because cleanup may
+/// only remove what this call created. Suffixes disambiguate collisions.
+fn probe_dir_in(root: &Path, tag: &str, pid: u32) -> Option<PathBuf> {
+    for attempt in 0..16u32 {
+        let name = if attempt == 0 {
+            format!("xenora-doctor-{tag}-{pid}")
+        } else {
+            format!("xenora-doctor-{tag}-{pid}-{attempt}")
+        };
+        let dir = root.join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Some(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn self_test_save_roundtrip() -> bool {
@@ -1054,6 +1074,63 @@ fn xenora_cache_roots() -> Vec<PathBuf> {
     vec![xdg.join("xenora"), home.join("Library/Caches/Xenora")]
 }
 
+/// Hard cap on bytes kept from any probe subprocess. Version banners,
+/// `df`, `sw_vers` and `sysctl` answers are all far smaller; anything
+/// larger is a malfunctioning or hostile tool and is discarded whole.
+const PROBE_OUTPUT_CAP: usize = 8 * 1024;
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a probe tool with bounded output and bounded time: the child's
+/// stdout is read through an 8 KiB cap on a side thread while the main
+/// thread polls `try_wait`; on timeout the child is killed and reaped.
+/// Returns `None` on spawn failure, timeout, or oversized output, so
+/// callers keep their existing Unknown/Skip mapping. Nothing is read
+/// into memory unboundedly, whatever the tool in PATH does.
+fn run_probe<I, S>(program: &str, args: I) -> Option<(bool, Vec<u8>)>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .by_ref()
+            .take((PROBE_OUTPUT_CAP + 1) as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    let _ = child.wait();
+    let bytes = reader.join().ok()?;
+    let status = status?;
+    if bytes.len() > PROBE_OUTPUT_CAP {
+        return None;
+    }
+    Some((status.success(), bytes))
+}
+
 fn dev_tool_checks() -> Vec<Check> {
     let mut checks = Vec::new();
     for (name, program, args) in [
@@ -1063,12 +1140,9 @@ fn dev_tool_checks() -> Vec<Check> {
         ("clang", "clang", ["--version"].as_slice()),
         ("xcodebuild", "xcodebuild", ["-version"].as_slice()),
     ] {
-        let version = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| first_safe_line(&output.stdout));
+        let version = run_probe(program, args.iter().copied())
+            .filter(|(success, _)| *success)
+            .and_then(|(_, stdout)| first_safe_line(&stdout));
         checks.push(match version {
             Some(version) => Check::new("development", name, Status::Pass, version),
             None => Check::new("development", name, Status::Skip, "not available"),
@@ -1097,15 +1171,11 @@ fn safe_label(text: &str) -> bool {
 /// but never appears in the report.
 fn storage_free_kib() -> Option<u64> {
     let dir = std::env::temp_dir();
-    let output = std::process::Command::new("/bin/df")
-        .arg("-k")
-        .arg(&dir)
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let (success, stdout) = run_probe("/bin/df", [std::ffi::OsStr::new("-k"), dir.as_os_str()])?;
+    if !success {
         return None;
     }
-    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let text = std::str::from_utf8(&stdout).ok()?;
     for line in text.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         // df columns: Filesystem 1024-blocks Used Available Capacity Mounted-on
@@ -1119,12 +1189,40 @@ fn storage_free_kib() -> Option<u64> {
 }
 
 fn temp_writable_probe() -> bool {
-    let path = std::env::temp_dir().join(format!("xenora-doctor-probe-{}", std::process::id()));
-    let written = std::fs::write(&path, b"x").is_ok();
-    if written {
-        let _ = std::fs::remove_file(&path);
+    temp_writable_probe_in(&std::env::temp_dir(), std::process::id())
+}
+
+/// Exclusive-create variant: a file already at the probe path is never
+/// truncated, and only a file this probe created is removed afterwards,
+/// so a default (non-self-test) doctor run cannot delete a pre-existing
+/// user file that happens to sit at the predictable path.
+fn temp_writable_probe_in(root: &Path, pid: u32) -> bool {
+    use std::io::Write;
+    for attempt in 0..16u32 {
+        let name = if attempt == 0 {
+            format!("xenora-doctor-probe-{pid}")
+        } else {
+            format!("xenora-doctor-probe-{pid}-{attempt}")
+        };
+        let path = root.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let written = file.write_all(b"x").is_ok();
+                drop(file);
+                if written {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return written;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
     }
-    written
+    false
 }
 
 fn target_triple() -> String {
@@ -1325,14 +1423,11 @@ fn usage_error() -> ExitCode {
 
 #[cfg(target_os = "macos")]
 fn macos_release() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()?;
-    let release = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let (success, stdout) = run_probe("/usr/bin/sw_vers", ["-productVersion"])?;
+    let release = std::str::from_utf8(&stdout).ok()?.trim();
     // Only print the dotted numeric release, even if the command fails or
     // returns unexpected output.
-    (output.status.success()
+    (success
         && !release.is_empty()
         && release.len() <= 32
         && release
@@ -1371,14 +1466,11 @@ fn audio_interpolation_policy() -> &'static str {
 
 #[cfg(target_os = "macos")]
 fn macos_build() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-buildVersion")
-        .output()
-        .ok()?;
-    let build = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let (success, stdout) = run_probe("/usr/bin/sw_vers", ["-buildVersion"])?;
+    let build = std::str::from_utf8(&stdout).ok()?.trim();
     // Build identifiers such as "26C60" are short alphanumeric labels; only
     // that shape is reportable.
-    (output.status.success()
+    (success
         && !build.is_empty()
         && build.len() <= 32
         && build
@@ -1397,15 +1489,11 @@ fn macos_build() -> Option<String> {
 /// Only the numeric `used` amount and its unit suffix are consumed.
 #[cfg(target_os = "macos")]
 fn swap_used_mib() -> Option<u64> {
-    let output = std::process::Command::new("/usr/sbin/sysctl")
-        .arg("-n")
-        .arg("vm.swapusage")
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let (success, stdout) = run_probe("/usr/sbin/sysctl", ["-n", "vm.swapusage"])?;
+    if !success {
         return None;
     }
-    parse_swap_used_mib(std::str::from_utf8(&output.stdout).ok()?)
+    parse_swap_used_mib(std::str::from_utf8(&stdout).ok()?)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1434,29 +1522,21 @@ fn parse_swap_used_mib(text: &str) -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn sysctl_string(key: &str) -> Option<String> {
-    let output = std::process::Command::new("/usr/sbin/sysctl")
-        .arg("-n")
-        .arg(key)
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let (success, stdout) = run_probe("/usr/sbin/sysctl", ["-n", key])?;
+    if !success {
         return None;
     }
-    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let text = std::str::from_utf8(&stdout).ok()?.trim();
     safe_label(text).then(|| text.to_owned())
 }
 
 #[cfg(target_os = "macos")]
 fn sysctl_u64(key: &str) -> Option<u64> {
-    let output = std::process::Command::new("/usr/sbin/sysctl")
-        .arg("-n")
-        .arg(key)
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let (success, stdout) = run_probe("/usr/sbin/sysctl", ["-n", key])?;
+    if !success {
         return None;
     }
-    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let text = std::str::from_utf8(&stdout).ok()?.trim();
     (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| text.parse().ok())
         .flatten()
@@ -1547,6 +1627,56 @@ mod tests {
         );
         assert_eq!(parse_swap_used_mib("no swap here"), None);
         assert_eq!(parse_swap_used_mib("used = bogus"), None);
+    }
+
+    #[test]
+    fn probe_locations_never_clobber_preexisting_paths() {
+        let root = std::env::temp_dir().join(format!("xenora-doctor-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Pre-planted directory and file at the predictable first-choice
+        // paths must survive: probes create exclusively and only remove
+        // what they created.
+        let planted_dir = root.join("xenora-doctor-save-4242");
+        std::fs::create_dir(&planted_dir).unwrap();
+        std::fs::write(planted_dir.join("keep.txt"), b"sentinel").unwrap();
+        let planted_file = root.join("xenora-doctor-probe-4242");
+        std::fs::write(&planted_file, b"sentinel").unwrap();
+
+        let dir = probe_dir_in(&root, "save", 4242).unwrap();
+        assert_ne!(dir, planted_dir);
+        assert_eq!(
+            std::fs::read(planted_dir.join("keep.txt")).unwrap(),
+            b"sentinel"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(temp_writable_probe_in(&root, 4242));
+        assert_eq!(std::fs::read(&planted_file).unwrap(), b"sentinel");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_runner_bounds_output_and_returns_small_output() {
+        let (success, stdout) = run_probe("/bin/echo", ["hello"]).unwrap();
+        assert!(success);
+        assert_eq!(stdout, b"hello\n");
+        // A missing binary is a clean None, not a panic.
+        assert!(run_probe("/nonexistent/xenora-probe-missing", [] as [&str; 0]).is_none());
+        // Oversized output is discarded whole rather than buffered.
+        let big = run_probe("/bin/sh", ["-c", "head -c 100000 /dev/zero | tr '\\0' 'x'"]);
+        assert!(big.is_none());
+    }
+
+    #[test]
+    fn probe_runner_kills_a_hanging_tool() {
+        let started = std::time::Instant::now();
+        assert!(run_probe("/bin/sh", ["-c", "sleep 30"]).is_none());
+        assert!(
+            started.elapsed() < PROBE_TIMEOUT + std::time::Duration::from_secs(5),
+            "hanging probe must be killed near the deadline, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -177,14 +177,37 @@ fn closing_a_crt_writer_keeps_the_duplicated_writer_connected_until_its_close() 
 fn peek_reports_without_taking() {
     let mut guest = Guest::new(IMPORTS, &[]);
     let (read_end, write_end) = pipe(&mut guest);
-    assert_eq!(write(&mut guest, write_end, b"peek"), 1);
     // Total bytes available at the fifth argument; the pipe keeps its bytes.
     const TOTAL: u64 = SCRATCH + 0x308;
+    const COPIED: u64 = SCRATCH + 0x30c;
+    const LEFT: u64 = SCRATCH + 0x310;
+    // A live but empty pipe peeks successfully with zero everywhere:
+    // polling with PeekNamedPipe is the canonical nonblocking idiom, and
+    // ERROR_BROKEN_PIPE is reserved for a closed write end.
+    for address in [TOTAL, COPIED, LEFT] {
+        guest.memory.write_u32(address, u32::MAX).unwrap();
+    }
+    assert_eq!(
+        guest.call("PeekNamedPipe", &[read_end, 0, 0, COPIED, TOTAL, LEFT]),
+        1
+    );
+    assert_eq!(guest.u32_at(COPIED), 0);
+    assert_eq!(guest.u32_at(TOTAL), 0);
+    assert_eq!(guest.u32_at(LEFT), 0);
+    assert_eq!(write(&mut guest, write_end, b"peek"), 1);
     assert_eq!(
         guest.call("PeekNamedPipe", &[read_end, 0, 0, 0, TOTAL, 0]),
         1
     );
     assert_eq!(guest.u32_at(TOTAL), 4);
+    // With a 2-byte buffer the peek copies 2 and reports 2 bytes left.
+    assert_eq!(
+        guest.call("PeekNamedPipe", &[read_end, BUFFER, 2, COPIED, TOTAL, LEFT]),
+        1
+    );
+    assert_eq!(guest.u32_at(COPIED), 2);
+    assert_eq!(guest.u32_at(TOTAL), 4);
+    assert_eq!(guest.u32_at(LEFT), 2);
     assert_eq!(read(&mut guest, read_end, 8), 1);
     assert_eq!(guest.u32_at(COUNT), 4, "the peek took nothing");
     // The write end cannot peek, and a file handle is not a pipe.

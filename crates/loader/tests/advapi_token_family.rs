@@ -105,7 +105,8 @@ fn duplicate_and_membership_answer_the_one_identity() {
     );
     assert_eq!(last_error(&mut harness), ERROR_INVALID_HANDLE);
 
-    // Duplicating the machine token answers the machine token.
+    // Duplicating the machine token answers a distinct, live handle:
+    // never the source handle again, so each token closes independently.
     assert_eq!(
         invoke(
             &mut harness,
@@ -115,7 +116,21 @@ fn duplicate_and_membership_answer_the_one_identity() {
         ),
         1
     );
-    assert_eq!(harness.memory.read_u64(OUT).unwrap(), MACHINE_TOKEN);
+    let duplicate = harness.memory.read_u64(OUT).unwrap();
+    assert_ne!(duplicate, 0);
+    assert_ne!(duplicate, MACHINE_TOKEN);
+
+    // An out-of-range impersonation level is ERROR_INVALID_PARAMETER.
+    assert_eq!(
+        invoke(
+            &mut harness,
+            "DuplicateToken",
+            [MACHINE_TOKEN, 99, OUT, 0],
+            [0; 4]
+        ),
+        0
+    );
+    assert_eq!(last_error(&mut harness), ERROR_INVALID_PARAMETER);
 
     // The machine user's own SID is a member of the machine token.
     assert_eq!(

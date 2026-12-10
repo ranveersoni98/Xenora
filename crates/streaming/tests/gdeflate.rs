@@ -227,6 +227,33 @@ fn rejects_bad_headers_tables_and_truncation() {
 }
 
 #[test]
+fn trailing_bytes_after_the_final_tile_are_rejected() {
+    // Exact consumption, like the LZ4/zlib sibling decoders: a valid
+    // stream plus any trailing byte is a corrupt source range, for both
+    // the single-tile and multi-tile reference vectors.
+    for vector in [
+        &include_bytes!("gdeflate-vectors/small.gd")[..],
+        &include_bytes!("gdeflate-vectors/multi.gd")[..],
+    ] {
+        assert!(decode_gdeflate(vector).is_ok(), "vector decodes unmodified");
+        let mut bad = vector.to_vec();
+        bad.push(0x00);
+        assert_eq!(
+            decode_gdeflate(&bad),
+            Err(GDeflateError::InvalidTileTable),
+            "one trailing byte"
+        );
+        let mut bad = vector.to_vec();
+        bad.extend_from_slice(b"trailing-garbage");
+        assert_eq!(
+            decode_gdeflate(&bad),
+            Err(GDeflateError::InvalidTileTable),
+            "trailing garbage"
+        );
+    }
+}
+
+#[test]
 fn corruption_is_bounded_and_never_panics() {
     let compressed = include_bytes!("gdeflate-vectors/multi.gd");
     let mut accepted = 0usize;

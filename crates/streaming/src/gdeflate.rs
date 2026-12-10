@@ -576,6 +576,19 @@ pub fn decode_gdeflate(input: &[u8]) -> Result<Vec<u8>> {
     if tiles > 1 && !entries[1..].windows(2).all(|pair| pair[0] < pair[1]) {
         return Err(GDeflateError::InvalidTileTable);
     }
+    // Exact consumption, like every sibling decoder in this crate: the
+    // final tile starts at entries[tiles - 1] (0 for a single tile) and
+    // is entries[0] bytes long, so the stream must end exactly there.
+    // Trailing bytes mean a corrupt or mis-sized source range, not a
+    // longer stream to ignore silently.
+    let last_start = if tiles == 1 { 0 } else { entries[tiles - 1] };
+    let expected_end = table_end
+        .checked_add(last_start)
+        .and_then(|start| start.checked_add(entries[0]))
+        .ok_or(GDeflateError::InvalidTileTable)?;
+    if expected_end != input.len() {
+        return Err(GDeflateError::InvalidTileTable);
+    }
     let mut output = Vec::new();
     output
         .try_reserve_exact(output_size)

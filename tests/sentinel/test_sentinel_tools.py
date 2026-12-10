@@ -144,6 +144,23 @@ class IronheartDiagnosticsTest(unittest.TestCase):
         self.assertIn("[REDACTED]", blob)
         self.assertNotIn("supersecretvalue123", log_analyzer.redact(lines[0]))
 
+    def test_categorized_secret_lines_never_leak_the_secret(self):
+        # Each line carries a failure-category marker so it is promoted to
+        # a signature example — the path that previously leaked Bearer
+        # tokens (key=value consumed only "Bearer"), quoted JSON-style
+        # passwords, and URL userinfo passwords.
+        lines = [
+            "thread 'main' panicked at mod.rs:1:1 Authorization: Bearer abcdefghij0123456789\n",
+            'thread \'main\' panicked at mod.rs:1:1 {"password": "hunter2hunter2"}\n',
+            "thread 'main' panicked at mod.rs:1:1 https://user:hunter2hunter2@example.com/x\n",
+            "MemoryFault(UnmappedAddress(0)) api_key='singlequotedsecret99'\n",
+        ]
+        summary = log_analyzer.analyze(iter(lines))
+        blob = log_analyzer.render_markdown(summary) + str(summary["top_repeated_failures"])
+        for secret in ("abcdefghij0123456789", "hunter2hunter2", "singlequotedsecret99"):
+            self.assertNotIn(secret, blob)
+        self.assertIn("[REDACTED]", blob)
+
 
 class BenchTest(unittest.TestCase):
     def test_measure_records_samples_and_failures(self):

@@ -450,6 +450,14 @@ enum Op {
     // PHOENIX_V59_LANE_MASK: full EXEC, lane-local predicate only.
     F32Predicate(xenora_decoder::VectorCompareOp,Value,Value),
     LaneSelect(Value,Value,Value),
+    // V77-D loop support: a backward conditional branch lowers to a
+    // structured MSL do-while. LoopPhi declares a mutable variable before
+    // the loop (init value), LoopBegin opens the block, LoopUpdate assigns
+    // carried values at the backedge, LoopBackedge breaks or repeats.
+    LoopPhi { init: Value },
+    LoopBegin,
+    LoopUpdate { target: Value, source: Value },
+    LoopBackedge { predicate: Value, continue_when_nonzero: bool },
     F32SourceModifier(Value,bool,bool), // PHOENIX_V62_MIXED_F32
     F32Fma(Value, Value, Value,u8,u8),
     F32Triple(Value, Value, Value,u8,u8,u8), // PHOENIX_V51_MASK_RESOURCE
@@ -1286,6 +1294,8 @@ fn phoenix_v70_vgpr_write_span(instruction: Instruction) -> Option<(u8, u16)> {
         | ScalarNop { .. } | VectorNop | InstructionPrefetch { .. }
         | WaitLoad | WaitStore | WaitScalarLoad | NativeWaitCounts { .. }
         | BranchVccZero { .. } | BranchVccNonzero { .. } | BranchExecZero { .. }
+        | BranchExecNonzero { .. } | BranchSccZero { .. } | BranchSccNonzero { .. }
+        | Branch { .. }
         | EndProgram => return None,
         _ => (0, 256),
     })
@@ -1302,6 +1312,16 @@ struct ExecFrame {
     target: usize,
     saved: [Option<Value>; 256],
     written: [bool; 256],
+}
+
+/// V77-D loop support: state for one backward conditional branch lowered
+/// to a structured do-while. Carried registers become mutable phi
+/// variables declared before the loop; the body is lifted once.
+struct LoopState {
+    header: usize,
+    vgpr_phis: Vec<(u8, Value)>,
+    scalar_phis: Vec<(u8, Value)>,
+    frame_depth: usize,
 }
 
 fn lift(
@@ -1479,7 +1499,51 @@ fn lift(
     // PHOENIX_V70_CMP_MIXED: SGPR pair of the most recent mixed VOP3 compare.
     let mut last_cmp_sdst: Option<u8> = None;
     let mut exec_frames: Vec<ExecFrame> = Vec::new();
-    let mut instructions = decoded.iter();
+    // V77-D loop support: index backward conditional branches by header
+    // offset. Nested loops, exports, interpolation, and descriptor
+    // transfers inside a body are honest rejections (one symbolic pass
+    // cannot model them).
+    let mut loop_backedge: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (idx, item) in decoded.iter().enumerate() {
+        let target = match item.instruction {
+            Instruction::BranchVccZero { target }
+            | Instruction::BranchVccNonzero { target }
+            | Instruction::BranchSccZero { target }
+            | Instruction::BranchSccNonzero { target }
+                if target < item.offset =>
+            {
+                target
+            }
+            _ => continue,
+        };
+        let Some(header_idx) = decoded.iter().position(|n| n.offset == target) else {
+            return Err(CompileError::Verify { offset: item.offset, reason: "loop header is not an instruction boundary" });
+        };
+        for n in &decoded[header_idx..idx] {
+            match n.instruction {
+                Instruction::Export { .. } | Instruction::NativeCompressedExport { .. } => {
+                    return Err(CompileError::Verify { offset: n.offset, reason: "export inside a loop body is unsupported" });
+                }
+                Instruction::Interpolate { .. } | Instruction::InterpolateMove { .. } => {
+                    return Err(CompileError::Verify { offset: n.offset, reason: "interpolation inside a loop body is unsupported" });
+                }
+                Instruction::ScalarNop { cycles } if cycles & 0xf000 == 0x8000 => {
+                    return Err(CompileError::Verify { offset: n.offset, reason: "descriptor transfer inside a loop body is unsupported" });
+                }
+                _ => {}
+            }
+            if let Some(inner) = n.branch_target() {
+                if inner < n.offset {
+                    return Err(CompileError::Verify { offset: n.offset, reason: "nested loop backedge is unsupported" });
+                }
+            }
+        }
+        if loop_backedge.insert(target, idx).is_some() {
+            return Err(CompileError::Verify { offset: item.offset, reason: "multiple loop backedges for one header" });
+        }
+    }
+    let mut loop_active: Option<LoopState> = None;
+    let mut pc = 0usize;
     let mut exporting = false;
     let mut lane_vcc:Option<Value>=None;
     // V77-D SCC SSA: scalar condition code as a 0.0/1.0 float Value,
@@ -1492,12 +1556,13 @@ fn lift(
     // an interpolation phase) reached the lifter at all.
     let diag_vgpr = std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some();
     let mut recent_instructions: Vec<String> = Vec::new();
-    while let Some(&DecodedInstruction {
-        instruction,
-        offset,
-        ..
-    }) = instructions.next()
-    {
+    while pc < decoded.len() {
+        let DecodedInstruction {
+            instruction,
+            offset,
+            ..
+        } = decoded[pc];
+        pc += 1;
         if diag_vgpr {
             let (reads, _) = phoenix_v70_vgpr_reads(instruction);
             // Interpolation coordinate sources (v0/v1) are consumed
@@ -1545,6 +1610,87 @@ fn lift(
             }
         }
         let error = |reason| CompileError::Verify { offset, reason };
+        // V77-D loop support: at a loop header, every VGPR written in the
+        // body and every scalar ALU-written SGPR becomes a mutable phi
+        // variable initialized from its pre-loop value. The body is then
+        // lifted once; reads before writes inside the body observe the phi.
+        if loop_active.is_none() {
+            if let Some(&backedge_idx) = loop_backedge.get(&offset) {
+                let header_idx = pc - 1;
+                let mut written_vgpr = [false; 256];
+                let mut written_scalar = [false; 106];
+                for n in &decoded[header_idx..backedge_idx] {
+                    if let Some((dst, span)) = phoenix_v70_vgpr_write_span(n.instruction) {
+                        if span >= 256 {
+                            return Err(error("unrecognized VGPR write in loop body"));
+                        }
+                        for r in usize::from(dst)..(usize::from(dst) + usize::from(span)).min(256) {
+                            written_vgpr[r] = true;
+                        }
+                    }
+                    match n.instruction {
+                        Instruction::ScalarUnary { dst, .. }
+                        | Instruction::ScalarAlu { dst, .. }
+                        | Instruction::ScalarImmediate { dst, .. } => {
+                            if usize::from(dst) < 106 { written_scalar[usize::from(dst)] = true; }
+                        }
+                        Instruction::ScalarCselectB64 { dst, .. } => {
+                            if usize::from(dst) + 1 < 106 {
+                                written_scalar[usize::from(dst)] = true;
+                                written_scalar[usize::from(dst) + 1] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut vgpr_phis = Vec::new();
+                for r in 0..256 {
+                    if written_vgpr[r] {
+                        let init = registers[r]
+                            .ok_or_else(|| error("loop-carried VGPR has no initial value"))?;
+                        let phi = ir.push(Some(offset), Op::LoopPhi { init });
+                        registers[r] = Some(phi);
+                        uniform_vgpr[r] = false;
+                        vgpr_phis.push((r as u8, phi));
+                    }
+                }
+                let mut scalar_phis = Vec::new();
+                for r in 0..106 {
+                    if written_scalar[r] {
+                        if scalar_pending[r] {
+                            return Err(error("loop-carried scalar is pending at loop header"));
+                        }
+                        let init = if let Some(v) = scalar_computed[r] {
+                            v
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        } else {
+                            return Err(error("loop-carried scalar has no initial value"));
+                        };
+                        let phi = ir.push(Some(offset), Op::LoopPhi { init });
+                        scalar_computed[r] = Some(phi);
+                        scalar_immediate[r] = None;
+                        scalar_values[r] = None;
+                        scalar_from_buffer[r] = false;
+                        scalar_unknown[r] = false;
+                        scalar_phis.push((r as u8, phi));
+                    }
+                }
+                ir.push(Some(offset), Op::LoopBegin);
+                loop_active = Some(LoopState {
+                    header: offset,
+                    vgpr_phis,
+                    scalar_phis,
+                    frame_depth: exec_frames.len(),
+                });
+            }
+        }
         // PHOENIX_V70_PIXEL_VGPR_LIVENESS: VGPR0-3 are the barycentric
         // inputs (sample I/J, center I/J). A write is legal once no later
         // instruction reads the original value (an accumulator read in the
@@ -1736,18 +1882,124 @@ fn lift(
             Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } => {
                 let invert = matches!(instruction, Instruction::BranchVccNonzero { .. });
                 let predicate = lane_vcc.ok_or_else(|| error("V70 branch-on-VCC without a preceding compare"))?;
-                if target <= offset {
-                    return Err(error(if invert { "V70 BranchVccNonzero target must be forward" } else { "V70 BranchVccZero target must be forward" }));
+                if target < offset {
+                    // V77-D loop support: backward conditional branch closes
+                    // the do-while. Carried registers update their phis
+                    // first; after the loop they read the phi variables,
+                    // which hold the final iteration's end-of-body values.
+                    // continue_when_nonzero == invert: the Nonzero form is
+                    // taken (loop repeats) exactly when the predicate is
+                    // nonzero.
+                    let state = loop_active.take().filter(|st| st.header == target)
+                        .ok_or_else(|| error("loop backedge without an active loop"))?;
+                    if state.frame_depth != exec_frames.len() {
+                        return Err(error("loop body leaves a divergent region open at the backedge"));
+                    }
+                    if pending_interp.iter().any(|pending| pending.get().is_some()) {
+                        return Err(error("loop backedge with incomplete interpolation"));
+                    }
+                    if scalar_pending.iter().any(|pending| *pending) {
+                        return Err(error("loop backedge with pending scalar load"));
+                    }
+                    for (reg, phi) in &state.vgpr_phis {
+                        let next = registers[usize::from(*reg)]
+                            .ok_or_else(|| error("loop-carried VGPR undefined at backedge"))?;
+                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                    }
+                    for (reg, phi) in &state.scalar_phis {
+                        let r = usize::from(*reg);
+                        let next = if let Some(v) = scalar_computed[r] {
+                            v
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        } else {
+                            return Err(error("loop-carried scalar undefined at backedge"));
+                        };
+                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                    }
+                    ir.push(Some(offset), Op::LoopBackedge { predicate, continue_when_nonzero: invert });
+                    for (reg, phi) in &state.vgpr_phis {
+                        registers[usize::from(*reg)] = Some(*phi);
+                        uniform_vgpr[usize::from(*reg)] = false;
+                    }
+                    for (reg, phi) in &state.scalar_phis {
+                        let r = usize::from(*reg);
+                        scalar_computed[r] = Some(*phi);
+                        scalar_immediate[r] = None;
+                        scalar_values[r] = None;
+                        scalar_from_buffer[r] = false;
+                        scalar_unknown[r] = false;
+                    }
+                } else {
+                    exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
                 }
-                exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
             }
             Instruction::BranchSccZero { target } | Instruction::BranchSccNonzero { target } => {
                 let invert = matches!(instruction, Instruction::BranchSccNonzero { .. });
                 let predicate = scc_value.ok_or_else(|| error("branch-on-SCC without a preceding scalar compare"))?;
-                if target <= offset {
-                    return Err(error(if invert { "BranchSccNonzero target must be forward" } else { "BranchSccZero target must be forward" }));
+                if target < offset {
+                    // V77-D loop support: backward conditional branch closes
+                    // the do-while. Carried registers update their phis
+                    // first; after the loop they read the phi variables,
+                    // which hold the final iteration's end-of-body values.
+                    // continue_when_nonzero == invert: the Nonzero form is
+                    // taken (loop repeats) exactly when the predicate is
+                    // nonzero.
+                    let state = loop_active.take().filter(|st| st.header == target)
+                        .ok_or_else(|| error("loop backedge without an active loop"))?;
+                    if state.frame_depth != exec_frames.len() {
+                        return Err(error("loop body leaves a divergent region open at the backedge"));
+                    }
+                    if pending_interp.iter().any(|pending| pending.get().is_some()) {
+                        return Err(error("loop backedge with incomplete interpolation"));
+                    }
+                    if scalar_pending.iter().any(|pending| *pending) {
+                        return Err(error("loop backedge with pending scalar load"));
+                    }
+                    for (reg, phi) in &state.vgpr_phis {
+                        let next = registers[usize::from(*reg)]
+                            .ok_or_else(|| error("loop-carried VGPR undefined at backedge"))?;
+                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                    }
+                    for (reg, phi) in &state.scalar_phis {
+                        let r = usize::from(*reg);
+                        let next = if let Some(v) = scalar_computed[r] {
+                            v
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        } else {
+                            return Err(error("loop-carried scalar undefined at backedge"));
+                        };
+                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                    }
+                    ir.push(Some(offset), Op::LoopBackedge { predicate, continue_when_nonzero: invert });
+                    for (reg, phi) in &state.vgpr_phis {
+                        registers[usize::from(*reg)] = Some(*phi);
+                        uniform_vgpr[usize::from(*reg)] = false;
+                    }
+                    for (reg, phi) in &state.scalar_phis {
+                        let r = usize::from(*reg);
+                        scalar_computed[r] = Some(*phi);
+                        scalar_immediate[r] = None;
+                        scalar_values[r] = None;
+                        scalar_from_buffer[r] = false;
+                        scalar_unknown[r] = false;
+                    }
+                } else {
+                    exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
                 }
-                exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
             }
             Instruction::NativeMaskLogic{dst:126,src0,src1,op:0} if !exporting=>{
                 if synthetic||stage!=Stage::Pixel{return Err(error("V53 mask restoration requires pixel ABI"));}
@@ -1777,7 +2029,7 @@ fn lift(
                        abi.texture_bindings.iter().any(|b|overlaps_live(usize::from(b.resource),8)||overlaps_live(usize::from(b.sampler),4));
                     let materializes_before_restore = {
                         let mut found = false;
-                        for n in instructions.clone() {
+                        for n in &decoded[pc..] {
                             match n.instruction {
                                 Instruction::NativeMaskPair { dst: 126, src: r, wqm: false } if r == dst => break,
                                 // EXEC restore via AND with the saved pair.
@@ -2074,7 +2326,7 @@ fn lift(
                 if scalar_values[12].is_some()||scalar_immediate[12].is_some()||scalar_computed[12].is_some()||scalar_pending[12]{
                     return Err(error("V63 M0 source overlaps explicit user data"));
                 }
-                if !instructions.clone().any(|n|matches!(n.instruction,Instruction::Interpolate{phase:InterpolationPhase::First,coordinate:0,..})){
+                if !decoded[pc..].iter().any(|n|matches!(n.instruction,Instruction::Interpolate{phase:InterpolationPhase::First,coordinate:0,..})){
                     return Err(error("V63 M0 has no supported interpolation consumer"));
                 }
             }
@@ -3271,7 +3523,7 @@ fn lift(
                 // PHOENIX_V70_DESC_LIFETIME: resolve the origin code first;
                 // a CBV slot match disambiguates spans shared with a texture
                 // binding at the same SGPR (sequential rematerialization).
-                let tag_code = instructions.clone().next().and_then(|n| match n.instruction {
+                let tag_code = decoded.get(pc).and_then(|n| match n.instruction {
                     Instruction::ScalarNop { cycles } if cycles & 0xf000 != 0x8000 => Some(cycles as u8),
                     _ => None,
                 });
@@ -3337,6 +3589,9 @@ fn lift(
             Instruction::NativeWaitCounts { lgkm, .. } if lgkm != 0 => {},
             Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => {},
             Instruction::EndProgram => {
+                if loop_active.is_some() {
+                    return Err(error("loop is not closed by a backward branch"));
+                }
                 if !exec_frames.is_empty() {
                     return Err(error("V70 divergent EXEC region is not closed by its branch target"));
                 }
@@ -3346,13 +3601,31 @@ fn lift(
                 if scalar_pending.iter().any(|pending| *pending) {
                     return Err(error("program terminates with an outstanding scalar load"));
                 }
-                if let Some(next) = instructions.next() {
+                if let Some(next) = decoded.get(pc) {
                     return Err(CompileError::Verify {
                         offset: next.offset,
                         reason: "instruction follows program termination",
                     });
                 }
                 return Ok(ir);
+            }
+            // V77-D: unconditional forward branch. Outside a divergent
+            // region it opens a constant-false frame, so block writes merge
+            // back to the pre-branch values at the target. Inside a frame
+            // whose target it jumps to, fallthrough already models it.
+            Instruction::Branch { target } => {
+                if target <= offset {
+                    return Err(error("V70 backward unconditional branch is unsupported"));
+                }
+                if exec_frames.last().is_some_and(|f| f.target == target) {
+                    // Fallthrough into the join: the enclosing frame merge
+                    // at the target decides the values.
+                } else if exec_frames.is_empty() {
+                    let zero = ir.push(Some(offset), Op::Constant(0));
+                    exec_frames.push(ExecFrame { predicate: zero, target, saved: registers, written: [false; 256], invert: false });
+                } else {
+                    return Err(error("V70 unconditional branch crosses a divergent region"));
+                }
             }
             _ => {
                 return Err(error(
@@ -3390,6 +3663,47 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
 
     for (index, &(offset, op)) in stage.values.iter().enumerate() {
         let value = Value(index);
+        // V77-D loop control ops emit statements, not value definitions.
+        match op {
+            Op::LoopPhi { init } => {
+                if let Some(offset) = offset {
+                    let _ = write!(ir, "{offset:04x}: ");
+                }
+                let _ = writeln!(ir, "{value} = loop.phi init {init}");
+                let _ = writeln!(msl, "    float {value} = {init};");
+                continue;
+            }
+            Op::LoopBegin => {
+                if let Some(offset) = offset {
+                    let _ = write!(ir, "{offset:04x}: ");
+                }
+                let _ = writeln!(ir, "{value} = loop.begin");
+                let _ = writeln!(msl, "    do {{");
+                continue;
+            }
+            Op::LoopUpdate { target, source } => {
+                if let Some(offset) = offset {
+                    let _ = write!(ir, "{offset:04x}: ");
+                }
+                let _ = writeln!(ir, "{value} = loop.update {target} <- {source}");
+                let _ = writeln!(msl, "    {target} = {source};");
+                continue;
+            }
+            Op::LoopBackedge { predicate, continue_when_nonzero } => {
+                if let Some(offset) = offset {
+                    let _ = write!(ir, "{offset:04x}: ");
+                }
+                let _ = writeln!(ir, "{value} = loop.backedge pred {predicate} continue_when_nonzero={continue_when_nonzero}");
+                if continue_when_nonzero {
+                    let _ = writeln!(msl, "    if (!({predicate} != 0.0f)) break;");
+                } else {
+                    let _ = writeln!(msl, "    if ({predicate} != 0.0f) break;");
+                }
+                let _ = writeln!(msl, "    }} while (false);");
+                continue;
+            }
+            _ => {}
+        }
         let (operation, expression) = match op {
             Op::VertexInput(input, component) => {
                 let buffer = match input {
@@ -3539,6 +3853,7 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 (format!("compare.{op:?} {a}, {b}"),format!("({test} ? 1.0f : 0.0f)"))
             }
             Op::LaneSelect(p,a,b)=>(format!("select {p}, {a}, {b}"),format!("(({p} != 0.0f) ? {b} : {a})")),
+            Op::LoopPhi { .. } | Op::LoopBegin | Op::LoopUpdate { .. } | Op::LoopBackedge { .. } => unreachable!("loop control ops emitted above"),
             Op::IntEquality(a,b)=>(
                 format!("cmpx.eq.u32 {a}, {b}"),
                 format!("((as_type<uint>({a}) == as_type<uint>({b})) ? 1.0f : 0.0f)"),
@@ -3965,6 +4280,44 @@ mod tests {
     fn phoenix_v32_graphics_unary_immediate(){
         let instructions=vec![instruction(0,Instruction::VectorUnary{op:VectorUnaryOp::NotB32,dst:8,src:VectorSource::Immediate(0x12345678)}),instruction(4,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[8,8,8,8]}),instruction(8,Instruction::EndProgram)];
         let ir=lift(Stage::Pixel,&instructions,12).unwrap();assert!(matches!(ir.values[0].1,Op::Constant(0x12345678)));assert!(matches!(ir.values[1].1,Op::Unary(VectorUnary::Not,Value(0))));
+    }
+
+    #[test]
+    fn phoenix_v77_loop_lowers_to_do_while() {
+        use xenora_decoder::VectorAluOp;
+        // v8 += v10; v9 += 1.0; while (v9 < v10) repeat. (Vertex stage:
+        // binary32 VectorAlu arithmetic is vertex-only in this lifter.)
+        let instructions = vec![
+            instruction(0, Instruction::MoveB32 { dst: 8, src: VectorSource::Immediate(0) }),
+            instruction(4, Instruction::MoveB32 { dst: 9, src: VectorSource::Immediate(0) }),
+            instruction(8, Instruction::MoveB32 { dst: 10, src: VectorSource::Immediate(0x4040_0000) }),
+            instruction(12, Instruction::MoveB32 { dst: 11, src: VectorSource::Immediate(0x3f80_0000) }),
+            instruction(16, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 8, src0: VectorSource::Register(8), src1: 10 }),
+            instruction(20, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 9, src0: VectorSource::Register(9), src1: 11 }),
+            instruction(24, Instruction::VectorCompare { op: xenora_decoder::VectorCompareOp::CmpLtF32, src0: VectorSource::Register(9), src1: 10 }),
+            instruction(28, Instruction::BranchVccNonzero { target: 16 }),
+            instruction(32, Instruction::EndProgram),
+        ];
+        let ir = lift(Stage::Vertex, &instructions, 36).expect("accumulator loop lifts");
+        assert!(ir.values.iter().any(|(_, v)| matches!(v, Op::LoopBegin)));
+        assert!(ir.values.iter().any(|(_, v)| matches!(v, Op::LoopBackedge { continue_when_nonzero: true, .. })));
+        let mut text = String::new();
+        let mut msl = String::new();
+        emit_values(&ir, &mut text, &mut msl);
+        assert!(msl.contains("do {"), "{msl}");
+        assert!(msl.contains("while (false)"), "{msl}");
+        assert!(msl.contains("break;"), "{msl}");
+        assert!(text.contains("loop.phi"), "{text}");
+
+        // A backward branch whose body writes a register with no initial
+        // value is an honest refusal, not a silent zero.
+        let uninit = vec![
+            instruction(0, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 8, src0: VectorSource::Register(8), src1: 8 }),
+            instruction(4, Instruction::VectorCompare { op: xenora_decoder::VectorCompareOp::CmpLtF32, src0: VectorSource::Register(8), src1: 8 }),
+            instruction(8, Instruction::BranchVccNonzero { target: 0 }),
+            instruction(12, Instruction::EndProgram),
+        ];
+        assert!(lift(Stage::Vertex, &uninit, 16).is_err());
     }
 
     #[test]

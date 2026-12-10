@@ -1,0 +1,299 @@
+impl GraphicsContext {
+    pub(crate) fn phoenix_v27_execute_guest_lists(&mut self,queue:GraphicsHandle,lists:&[GraphicsHandle],memory:&mut GuestMemory)->Result<(),GraphicsError>{
+        // PHOENIX_V36_MIXED_QUEUE is opt-in and default off. `cargo test`
+        // cannot mutate the process environment safely in parallel, so the
+        // routing decision is a parameter of the implementation below and
+        // this wrapper only reads the variable.
+        let v36_mixed_queue=std::env::var_os("XENORA_PHOENIX_V36_MIXED_QUEUE").is_some_and(|v|v=="1");
+        self.phoenix_v27_execute_guest_lists_with(queue,lists,memory,v36_mixed_queue)
+    }
+
+    /// Execute `lists` on `queue`. When `v36_mixed_queue` is set, full
+    /// graphics lists run through the cooperative scheduler with persistent
+    /// cursors; memory-only lists keep the V33 fast path. A list containing
+    /// any `PhoenixV30WaitValue` always takes that branch, even with the
+    /// opt-in off: the synchronous path can only fail an unmet wait, while
+    /// the cooperative branch suspends and resumes it at service pumps.
+    fn phoenix_v27_execute_guest_lists_with(&mut self,queue:GraphicsHandle,lists:&[GraphicsHandle],memory:&mut GuestMemory,v36_mixed_queue:bool)->Result<(),GraphicsError>{
+        let needs_coop=lists.iter().any(|&l|self.command_lists.get(&l).is_some_and(|cl|cl.commands.iter().any(|c|matches!(c,GraphicsCommand::PhoenixV30WaitValue{..}))));
+        if v36_mixed_queue || needs_coop {
+            self.phoenix_v33_pump(memory)?;
+            if !lists.is_empty() && lists.iter().all(|&l|self.phoenix_v33_memory_only(l)) {
+                self.phoenix_v33_enqueue(queue,lists)?;
+                return self.phoenix_v33_pump(memory);
+            }
+            if self.phoenix_v33_pending(queue){return Err(GraphicsError::Unsupported("V33 mixed list behind a suspended memory queue"));}
+            self.phoenix_v36_pump(memory)?;
+            self.phoenix_v36_enqueue(queue,lists)?;
+            return self.phoenix_v36_pump(memory);
+        }
+        if std::env::var_os("XENORA_PHOENIX_V33_MEMORY_QUEUE").is_some_and(|v|v=="1") {
+            self.phoenix_v33_pump(memory)?;
+            if !lists.is_empty() && lists.iter().all(|&l|self.phoenix_v33_memory_only(l)) {
+                self.phoenix_v33_enqueue(queue,lists)?;
+                return self.phoenix_v33_pump(memory);
+            }
+            if self.phoenix_v33_pending(queue){return Err(GraphicsError::Unsupported("V33 mixed list behind a suspended memory queue"));}
+        }
+        if lists.len()>64{return Err(GraphicsError::Unsupported("more than 64 command lists per submission"));}
+        if !self.queues.contains_key(&queue){return Err(GraphicsError::InvalidQueueHandle);}
+        for (i,&list) in lists.iter().enumerate(){self.preflight_command_submission(queue,list)?;if lists[..i].contains(&list){return Err(GraphicsError::Unsupported("duplicate command list"));}}
+        let closure=self.backend.clone();let id=self.backend_id;
+        let renderer:Option<&BackendRenderer<'_>>=match &closure {
+            Some(r)=>{let renderer:&BackendRenderer<'_>=r.as_ref();Some(renderer)},
+            None=>None,
+        };
+        for &list in lists{self.execute_command_list_internal(queue,list,PhoenixV27Memory::Live(&mut *memory),renderer,id)?;}
+        Ok(())
+    }
+
+    fn parse_xr2s_container(bytes: &[u8], expected_stage: u32) -> Result<&[u8], GraphicsError> {
+        if bytes.len() < 20 || &bytes[0..4] != b"XR2S" {
+            return Err(GraphicsError::Unsupported("invalid XR2S shader header"));
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let stage = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let code_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        if version != 1
+            || stage != expected_stage
+            || code_len == 0
+            || !code_len.is_multiple_of(4)
+            || code_len > 1024 * 1024
+            || bytes.len() != 16 + code_len
+        {
+            return Err(GraphicsError::Unsupported("malformed XR2S shader payload"));
+        }
+        Ok(&bytes[16..])
+    }
+
+    pub(crate) fn cmd_set_pipeline_state(
+        &mut self,
+        list: GraphicsHandle,
+        pipeline: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        let entry = self
+            .rdna2_pipelines
+            .get(&pipeline)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
+        if entry.device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "pipeline belongs to another device",
+            ));
+        }
+        let cl = self.recording_list(list)?;
+        if cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported(
+                "graphics pipeline requires direct list",
+            ));
+        }
+        cl.commands
+            .push(GraphicsCommand::SetRdna2Pipeline { pipeline });
+        Ok(())
+    }
+
+    /// Record an explicit-ABI triangle-list draw.
+    ///
+    /// The pipeline must have been created with
+    /// [`Self::create_rdna2_pipeline_from_native`] and belong to the list's
+    /// device. Every vertex buffer and constant buffer the ABI declares must be
+    /// supplied exactly once, and every stream must cover the bytes the ABI
+    /// requires for the vertex count. Nothing is recorded when a check fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_abi_geometry(
+        &mut self,
+        list: GraphicsHandle,
+        pipeline: GraphicsHandle,
+        vertex_buffers: Vec<AbiBufferStream>,
+        constant_buffers: Vec<AbiBufferStream>,
+        vertex_count: u32,
+    ) -> Result<(), GraphicsError> {
+        let entry = self
+            .rdna2_pipelines
+            .get(&pipeline)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let abi = entry
+            .abi
+            .as_ref()
+            .ok_or(GraphicsError::Unsupported("pipeline has no explicit ABI"))?;
+        if entry.compiled.is_none() {
+            return Err(GraphicsError::Unsupported(
+                "pipeline has no compiled program",
+            ));
+        }
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
+        if entry.device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "pipeline belongs to another device",
+            ));
+        }
+        if vertex_count == 0 || vertex_count > 65_535 || vertex_count % 3 != 0 {
+            return Err(GraphicsError::Unsupported(
+                "explicit-ABI draw expects a nonzero triangle-list vertex count",
+            ));
+        }
+        for buffer in &abi.vertex_buffers {
+            let stream = vertex_buffers
+                .iter()
+                .find(|stream| stream.slot == buffer.slot)
+                .ok_or(GraphicsError::Unsupported(
+                    "a declared vertex buffer stream is not bound",
+                ))?;
+            if stream.bytes.len() % 4 != 0 {
+                return Err(GraphicsError::Unsupported(
+                    "vertex buffer stream is not word aligned",
+                ));
+            }
+            let instances = match buffer.step_rate {
+                xenora_shader::InputRate::PerVertex => vertex_count,
+                xenora_shader::InputRate::PerInstance => 1,
+            };
+            let needed = u64::from(buffer.stride) * u64::from(instances);
+            if stream.bytes.len() as u64 != needed {
+                return Err(GraphicsError::Unsupported(
+                    "vertex buffer stream does not match the ABI stride and count",
+                ));
+            }
+        }
+        if vertex_buffers.len() != abi.vertex_buffers.len() {
+            return Err(GraphicsError::Unsupported(
+                "explicit-ABI draw bound an undeclared vertex buffer",
+            ));
+        }
+        for buffer in &abi.constant_buffers {
+            let stream = constant_buffers
+                .iter()
+                .find(|stream| stream.slot == buffer.slot)
+                .ok_or(GraphicsError::Unsupported(
+                    "a declared constant buffer stream is not bound",
+                ))?;
+            if stream.bytes.len() != buffer.size as usize {
+                return Err(GraphicsError::Unsupported(
+                    "constant buffer stream does not match the ABI size",
+                ));
+            }
+        }
+        if constant_buffers.len() != abi.constant_buffers.len() {
+            return Err(GraphicsError::Unsupported(
+                "explicit-ABI draw bound an undeclared constant buffer",
+            ));
+        }
+        let cl = self.recording_list(list)?;
+        if cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported(
+                "explicit-ABI draw requires a direct list",
+            ));
+        }
+        cl.commands.push(GraphicsCommand::DrawAbiGeometry {
+            pipeline,
+            vertex_buffers,
+            constant_buffers,
+            vertex_count,
+        });
+        Ok(())
+    }
+
+    pub fn destroy_rdna2_pipeline(
+        &mut self,
+        pipeline: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.rdna2_pipelines.contains_key(&pipeline) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bound = self.command_lists.values().any(|list| {
+            list.commands.iter().any(|cmd| {
+                matches!(cmd, GraphicsCommand::SetRdna2Pipeline { pipeline: p } if *p == pipeline)
+            })
+        });
+        if bound {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.rdna2_pipelines.remove(&pipeline);
+        Ok(())
+    }
+
+    /// Retrieve the currently configured backend ID.
+    pub fn current_backend_id(&self) -> GraphicsBackendId {
+        self.backend_id
+    }
+
+    /// Install a trusted host renderer for a finite collection of exact DXIL
+    /// pairs. Only resource-free, SV_VertexID triangle fixtures are admitted by
+    /// the COM layer. The caller must compile these exact shaders ahead of time.
+    pub fn set_provisioned_dxil_renderer<F>(
+        &mut self,
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+        render: F,
+    ) -> Result<(), GraphicsError>
+    where
+        F: Fn(u32, (usize, usize), &[u8]) -> Result<Vec<u8>, GraphicsError> + Send + Sync + 'static,
+    {
+        if self.provisioned_dxil.is_some()
+            || !self.command_lists.is_empty()
+            || pairs.is_empty()
+            || pairs.len() > 8
+            || pairs.iter().any(|(v, p)| {
+                [v, p]
+                    .into_iter()
+                    .any(|b| b.len() < 32 || b.len() > 1024 * 1024 || !b.starts_with(b"DXBC"))
+            })
+        {
+            return Err(GraphicsError::Unsupported(
+                "provisioned DXIL renderer configuration",
+            ));
+        }
+        self.provisioned_dxil = Some(ProvisionedDxil {
+            pairs,
+            render: Arc::new(render),
+        });
+        self.backend_id = GraphicsBackendId::MetalNative;
+        Ok(())
+    }
+    pub(crate) fn provisioned_dxil_id(&self, vs: &[u8], ps: &[u8]) -> Option<u32> {
+        self.provisioned_dxil
+            .as_ref()?
+            .pairs
+            .iter()
+            .position(|(v, p)| v.as_slice() == vs && p.as_slice() == ps)
+            .map(|n| n as u32)
+    }
+    pub(crate) fn record_provisioned_dxil(
+        &mut self,
+        list: GraphicsHandle,
+        cmd: GraphicsCommand,
+    ) -> Result<(), GraphicsError> {
+        if self.provisioned_dxil.is_none() {
+            return Err(GraphicsError::NativeMetalRequired);
+        }
+        let cl = self.recording_list(list)?;
+        if cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported("DXIL requires a direct list"));
+        }
+        cl.commands.push(cmd);
+        Ok(())
+    }
+
+    pub fn cmd_set_primitive_topology(
+        &mut self,
+        list: GraphicsHandle,
+        topology: u32,
+    ) -> Result<(), GraphicsError> {
+        if topology != 4 {
+            return Err(GraphicsError::Unsupported("primitive topology"));
+        }
+        let cl = self.recording_list(list)?;
+        if cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported("topology requires direct list"));
+        }
+        Ok(())
+    }
+
+}

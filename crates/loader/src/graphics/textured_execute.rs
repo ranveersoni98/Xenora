@@ -1,0 +1,1115 @@
+impl GraphicsContext {
+    /// Explicit host-selected standard GFX10 tiled RGBA8 backing.
+    /// Only one mip and one slice. No Scarlett enum or resource flag is inferred.
+    pub fn create_committed_standard_texture2d(
+        &mut self,
+        device: GraphicsHandle,
+        width: u32,
+        height: u32,
+        swizzle: xenora_texture::SwizzleMode,
+        tiled_bytes: &[u8],
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        self.create_committed_standard_texture2d_format(device, width, height, TextureFormat::Rgba8Unorm, swizzle, tiled_bytes)
+    }
+
+    pub(crate) fn create_committed_standard_texture2d_format(
+        &mut self,
+        device: GraphicsHandle,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        swizzle: xenora_texture::SwizzleMode,
+        tiled_bytes: &[u8],
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
+        let elem = match format {
+            TextureFormat::R8Unorm => 1,
+            TextureFormat::Rgba8Unorm => 4,
+            _ => return Err(GraphicsError::Unsupported("standard texture format")),
+        };
+        if !matches!(swizzle, SwizzleMode::Micro256BS | SwizzleMode::Block4KBS | SwizzleMode::Block64KBS)
+            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&width)
+            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&height)
+        {
+            return Err(GraphicsError::Unsupported("standard texture layout or extent"));
+        }
+        let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
+            width: width as usize,
+            height: height as usize,
+            element: ElementLayout::from_bytes(elem).map_err(|_| GraphicsError::InvalidDescriptor)?,
+            swizzle,
+            pipe_bank_xor: 0,
+        }).map_err(|_| GraphicsError::Unsupported("standard texture layout"))?;
+        if tiled_bytes.len() != layout.tiled_byte_len() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let mut backing = Vec::new();
+        backing.try_reserve_exact(tiled_bytes.len())
+            .map_err(|_| GraphicsError::Unsupported("standard texture backing allocation"))?;
+        backing.extend_from_slice(tiled_bytes);
+        let resource = self.create_committed_resource_with_texture_format(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width: u64::from(width),
+                height,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: format == TextureFormat::Rgba8Unorm,
+            },
+            Some(format),
+            ResourceStates::COMMON,
+            None,
+        )?;
+        self.resources.get_mut(&resource)
+            .expect("newly created resource").data = backing;
+        self.swizzle_modes.insert(resource, swizzle);
+        Ok(resource)
+    }
+
+    /// Experimental borrowed-memory standard texture.
+    /// Host backing model only; not a verified Xbox VIDMM contract.
+    fn reap_address_r8_resources(&mut self) {
+        let candidates = self.address_r8_resources.clone();
+
+        for handle in candidates {
+            if self.resource_reference_count(handle) == 0 {
+                let _ = self.destroy_resource(handle);
+            }
+        }
+    }
+
+    // PHOENIX_GRAPHICS_BATCH_V6: same lifetime and backing checks for both sampled formats.
+    pub(crate) fn create_address_texture_srv(
+        &mut self,
+        device: GraphicsHandle,
+        memory: &GuestMemory,
+        base: u64,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !matches!(format, TextureFormat::R8Unorm | TextureFormat::Rgba8Unorm) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.reap_address_r8_resources();
+
+        let existing = self.address_r8_resources.iter()
+            .copied()
+            .find(|h| {
+                self.resources.get(h).is_some_and(|r| {
+                    r.device == device
+                        && r.guest_backing_addr == Some(base)
+                        && r.desc.width == u64::from(width)
+                        && r.desc.height == height
+                        && r.texture_format == Some(format)
+                })
+            });
+
+        let (handle, created) = match existing {
+            Some(h) => (h, false),
+            None => {
+                if self.address_r8_resources.len() >= 256 {
+                    return Err(GraphicsError::Unsupported(
+                        "address-backed texture capacity"
+                    ));
+                }
+
+                let h = self.create_borrowed_standard_texture(
+                    device, memory, base, width, height, format
+                )?;
+
+                self.address_r8_resources.push(h);
+                (h, true)
+            }
+        };
+
+        let result = self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Srv {
+                resource: handle,
+                format,
+                level: 0,
+            },
+            Some(device),
+        );
+
+        if result.is_err() && created {
+            self.destroy_resource(handle)?;
+        }
+
+        result
+    }
+
+    pub fn create_borrowed_standard_r8(
+        &mut self, device: GraphicsHandle, memory: &GuestMemory,
+        base: u64, width: u32, height: u32,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        self.create_borrowed_standard_texture(device, memory, base, width, height, TextureFormat::R8Unorm)
+    }
+
+    pub(crate) fn create_borrowed_standard_texture(
+        &mut self,
+        device: GraphicsHandle,
+        memory: &GuestMemory,
+        base: u64,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        let element_bytes = match format {
+            TextureFormat::R8Unorm => 1,
+            TextureFormat::Rgba8Unorm => 4,
+            _ => return Err(GraphicsError::InvalidDescriptor),
+        };
+        use xenora_texture::{
+            ElementLayout, SwizzleMode,
+            TiledSurfaceDesc, TiledSurfaceLayout,
+        };
+
+        if base == 0 || base % 4096 != 0
+            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&width)
+            || !(1..=MAX_STANDARD_TILED_DIMENSION).contains(&height)
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let swizzle = SwizzleMode::Block4KBS;
+        let layout = TiledSurfaceLayout::new(TiledSurfaceDesc {
+            width: width as usize,
+            height: height as usize,
+            element: ElementLayout::from_bytes(element_bytes)
+                .map_err(|_| GraphicsError::InvalidDescriptor)?,
+            swizzle,
+            pipe_bank_xor: 0,
+        }).map_err(|_| GraphicsError::InvalidDescriptor)?;
+
+        let size = layout.tiled_byte_len();
+        let end = base.checked_add(size as u64)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        memory.validate_access(base, size, "read")?;
+
+        for resource in self.resources.values() {
+            if let Some(other) = resource.guest_backing_addr {
+                let limit = other.checked_add(resource.data.len() as u64)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                if base < limit && other < end {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+            }
+        }
+
+        let mut shadow = Vec::new();
+        shadow.try_reserve_exact(size)
+            .map_err(|_| GraphicsError::InvalidDescriptor)?;
+        shadow.resize(size, 0);
+
+        let handle = self.create_committed_standard_texture2d_format(
+            device, width, height, format,
+            swizzle, &shadow,
+        )?;
+
+        self.resources.get_mut(&handle)
+            .expect("new texture")
+            .guest_backing_addr = Some(base);
+
+        Ok(handle)
+    }
+
+    /// Common sample readback for ordinary and explicit-ABI render paths.
+    fn read_sampled_texture_level(
+        &self,
+        resource: GraphicsHandle,
+        memory: &GuestMemory,
+        format: TextureFormat,
+        level: u32,
+    ) -> Result<(TextureFormat, u32, u32, Vec<u8>), GraphicsError> {
+        // PHOENIX_V70_PLACED_FMT10: placed resources retained by the V16/V36.8
+        // placement path live in phoenix_v16_msaa, not resources; read their
+        // single level directly from the placed guest VA range.
+        if !self.resources.contains_key(&resource) {
+            if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+                if entry.desc.samples != 1 || level != 0 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                let w = u32::try_from(entry.desc.width).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                let h = u32::try_from(entry.desc.height).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                let size = format.level_size(w, h);
+                if size > entry.desc.bytes as usize {
+                    return Err(GraphicsError::IndexOutOfRange);
+                }
+                let mut bytes = vec![0u8; size];
+                memory.read_bytes(entry.desc.base, &mut bytes).map_err(|_| GraphicsError::InvalidDescriptor)?;
+                return Ok((format, w, h, bytes));
+            }
+        }
+        let texture = self.resources.get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if texture.desc.dimension != ResourceDimension::Texture2D
+            || texture.desc.depth_or_array_size != 1
+            || texture.texture_format != Some(format)
+            || level >= u32::from(texture.desc.mip_levels)
+            || level >= 32
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let full_width = u32::try_from(texture.desc.width)
+            .map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let full_height = texture.desc.height;
+        let (width, height) = TextureFormat::level_extent(full_width, full_height, level);
+        if let Some(&swizzle) = self.swizzle_modes.get(&resource) {
+            if level != 0 || texture.desc.mip_levels != 1 || !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm) {
+                return Err(GraphicsError::Unsupported("unverified tiled subresource layout"));
+            }
+            let layout = xenora_texture::TiledSurfaceLayout::new(xenora_texture::TiledSurfaceDesc {
+                width: width as usize,
+                height: height as usize,
+                element: xenora_texture::ElementLayout::from_bytes(if format == TextureFormat::R8Unorm { 1 } else { 4 }).map_err(|_| GraphicsError::InvalidDescriptor)?,
+                swizzle,
+                pipe_bank_xor: 0,
+            }).map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
+            if texture.data.len() != layout.tiled_byte_len() {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let mut tiled = Vec::new();
+            tiled.try_reserve_exact(layout.tiled_byte_len())
+                .map_err(|_| GraphicsError::Unsupported("tiled sample allocation"))?;
+            tiled.resize(layout.tiled_byte_len(), 0);
+            Self::read_resource(texture, memory, 0, &mut tiled)?;
+            let linear = layout.detile_to_linear(&tiled)
+                .map_err(|_| GraphicsError::Unsupported("detile texture"))?;
+            return Ok((format, width, height, linear));
+        }
+        let size = format.level_size(width, height);
+        let offset = format.level_offset(full_width, full_height, level);
+        if offset.checked_add(size).is_none_or(|end| end > texture.data.len()) {
+            return Err(GraphicsError::IndexOutOfRange);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size)
+            .map_err(|_| GraphicsError::Unsupported("sample allocation"))?;
+        bytes.resize(size, 0);
+        Self::read_resource(texture, memory, offset, &mut bytes)?;
+        Ok((format, width, height, bytes))
+    }
+
+    /// Whether a root signature declares both an SRV and a sampler table.
+    pub(crate) fn root_signature_has_srv_and_sampler(&self, root_sig: GraphicsHandle) -> bool {
+        self.root_signatures
+            .get(&root_sig)
+            .is_some_and(|layout| layout.srv.is_some() && layout.sampler.is_some())
+    }
+
+    /// Resolve a sampled 2D texture and sampler when an explicit-ABI pipeline
+    /// declares `texture_bindings`, detiling tiled resources when recorded.
+    fn resolve_explicit_abi_sampled(
+        &self,
+        memory: &GuestMemory,
+        bindings: &TableBindings,
+        abi: &GraphicsAbi,
+    ) -> Result<Option<(TextureFormat, u32, u32, Vec<u8>, SamplerDesc)>, GraphicsError> {
+        if abi.texture_bindings.is_empty() {
+            return Ok(None);
+        }
+        if abi.texture_bindings.len() != 1
+            || abi.texture_bindings[0].texture != 0
+            || abi.texture_bindings[0].sampler_index != 0
+        {
+            return Err(GraphicsError::Unsupported("explicit ABI texture/sampler slot subset"));
+        }
+        let (_, root_signature) = bindings
+            .root_signature
+            .as_ref()
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let srv_req = root_signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
+        let sampler_req = root_signature
+            .sampler
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
+        let sampler = self.resolve_table(bindings, sampler_req, bindings.sampler_heap)?;
+        let Descriptor::Sampler(mut sampler) = sampler else {
+            return Err(GraphicsError::InvalidDescriptor);
+        };
+        let (format, width, height, bytes) = match srv {
+            Descriptor::NullSrv { dimension, format } => {
+                if !dimension.supports_texture2d_sample()
+                    || !float_sample_compatible_format(format)
+                {
+                    return Err(GraphicsError::Unsupported(
+                        "null SRV is incompatible with the 2D float sample pipeline",
+                    ));
+                }
+                sampler.border_color = [0.0; 4];
+                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4])
+            }
+            Descriptor::PhoenixV17MsaaSrv {resource,format:87} => {
+                if self.backend_id!=GraphicsBackendId::MetalNative{return Err(GraphicsError::NativeMetalRequired);}
+                self.phoenix_v370_sample_bgra(resource,root_signature.device,memory)?
+            }
+            Descriptor::PhoenixV17MsaaSrv {resource,format:65} => {
+                if self.backend_id!=GraphicsBackendId::MetalNative{return Err(GraphicsError::NativeMetalRequired);}
+                self.phoenix_v369_sample_alpha(resource,root_signature.device,memory)?
+            }
+            Descriptor::Srv {
+                resource,
+                format,
+                level,
+            } => {
+                let texture = self
+                    .resources
+                    .get(&resource)
+                    .ok_or(GraphicsError::InvalidResourceHandle)?;
+                let state = texture.state.0;
+                if state != ResourceStates::COMMON.0
+                    && (state & ResourceStates::PIXEL_SHADER_RESOURCE.0 == 0
+                        || state & !READ_STATES != 0)
+                {
+                    return Err(GraphicsError::ResourceLifetimeViolation);
+                }
+                self.read_sampled_texture_level(resource, memory, format, level)?
+            }
+            _ => return Err(GraphicsError::InvalidDescriptor),
+        };
+        Ok(Some((format, width, height, bytes, sampler)))
+    }
+
+    /// Resolve constant-buffer streams declared by an explicit-ABI pipeline
+    /// from bound root constants, root CBVs, or descriptor-table CBVs.
+    fn resolve_explicit_abi_constants(
+        &self,
+        memory: &GuestMemory,
+        bindings: &TableBindings,
+        device: GraphicsHandle,
+        declared: &[xenora_shader::ConstantBuffer],
+    ) -> Result<Vec<AbiBufferStream>, GraphicsError> {
+        if declared.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (_, layout) = bindings
+            .root_signature
+            .as_ref()
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let mut streams = Vec::with_capacity(declared.len());
+        for cb in declared {
+            let need = cb.size as usize;
+            let mut resolved = None;
+
+            // 1. Root 32-bit constants.
+            for (param_idx, param) in layout.model.parameters.iter().enumerate() {
+                if matches!(param.binding, Binding::Constants { .. })
+                    && let Some(vals) = bindings.root_constants.get(&param_idx)
+                {
+                    let mut bytes = vec![0u8; need];
+                    for (i, word) in vals.iter().enumerate() {
+                        let off = i * 4;
+                        if off + 4 <= need {
+                            bytes[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                    resolved = Some(bytes);
+                    break;
+                }
+            }
+
+            // 2. Root CBV descriptor (`SetGraphicsRootConstantBufferView`).
+            if resolved.is_none() {
+                for (param_idx, param) in layout.model.parameters.iter().enumerate() {
+                    if matches!(param.binding, Binding::Descriptor { kind: 2, .. })
+                        && let Some(&va) = bindings.root_cbvs.get(&param_idx)
+                    {
+                        let (res_handle, offset) =
+                            self.translate_gpu_address(device, va, u64::from(cb.size))?;
+                        let res = self
+                            .resources
+                            .get(&res_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let mut bytes = vec![0u8; need];
+                        Self::read_resource(res, memory, offset as usize, &mut bytes)?;
+                        resolved = Some(bytes);
+                        break;
+                    }
+                }
+            }
+
+            // 3. Descriptor table CBV (including 128-byte experimental CBVs).
+            if resolved.is_none()
+                && let Some(heap_id) = bindings.srv_heap
+                && let Some(heap) = self.descriptor_heaps.get(&heap_id)
+            {
+                for (param_idx, param) in layout.model.parameters.iter().enumerate() {
+                    let Binding::Table(ranges) = &param.binding else {
+                        continue;
+                    };
+                    if ranges.iter().all(|r| r.kind != 2) {
+                        continue;
+                    }
+                    let Some(base) = bindings.tables[param_idx] else {
+                        continue;
+                    };
+                    if bindings.table_revisions[param_idx] != Some(heap.revision) {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
+                    let Some((_, base_index)) = Self::decode_descriptor_handle(base.0, true) else {
+                        continue;
+                    };
+                    if let Some(Descriptor::Cbv {
+                        resource,
+                        offset,
+                        size: cbv_size,
+                    }) = heap.slots.get(base_index)
+                    {
+                        let res = self
+                            .resources
+                            .get(&resource)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        if (cbv_size as usize)<need || res.device!=device {return Err(GraphicsError::InvalidDescriptor);}
+                        let mut bytes = vec![0u8; need];
+                        Self::read_resource(res, memory, offset as usize, &mut bytes)?;
+                        resolved = Some(bytes);
+                        break;
+                    }
+                }
+            }
+
+            let bytes = resolved.ok_or(GraphicsError::InvalidDescriptor)?;
+            streams.push(AbiBufferStream {
+                slot: cb.slot,
+                bytes,
+            });
+        }
+        Ok(streams)
+    }
+
+    /// Copy the intersection of two packed RGBA images from their top left.
+    fn copy_rgba_rows(source: &[u8], source_width: usize, target: &mut [u8], target_width: usize) {
+        let source_stride = source_width * 4;
+        let target_stride = target_width * 4;
+        let copy_bytes = source_stride.min(target_stride);
+        for (source_row, target_row) in source
+            .chunks_exact(source_stride)
+            .zip(target.chunks_exact_mut(target_stride))
+        {
+            target_row[..copy_bytes].copy_from_slice(&source_row[..copy_bytes]);
+        }
+    }
+
+    /// Decode three indices from the bound view and apply the signed base vertex.
+    fn resolve_triangle_indices(
+        memory: &GuestMemory,
+        (index_res, index_offset, format): (&GraphicsResource, usize, IndexFormat),
+        (start, base_vertex): (u32, i32),
+    ) -> Result<[usize; 3], GraphicsError> {
+        let size = format.size();
+        let mut raw_indices = [0u8; 12];
+        let raw_indices = &mut raw_indices[..3 * size];
+        let first = (start as usize)
+            .checked_mul(size)
+            .and_then(|bytes| bytes.checked_add(index_offset))
+            .ok_or(GraphicsError::IndexOutOfRange)?;
+        Self::read_resource(index_res, memory, first, raw_indices)?;
+        let mut indices = [0; 3];
+        for (vertex, encoded) in indices.iter_mut().zip(raw_indices.chunks_exact(size)) {
+            let index = match format {
+                IndexFormat::R16Uint => u32::from(u16::from_le_bytes(encoded.try_into().unwrap())),
+                IndexFormat::R32Uint => u32::from_le_bytes(encoded.try_into().unwrap()),
+            };
+            *vertex = usize::try_from(i64::from(index) + i64::from(base_vertex))
+                .map_err(|_| GraphicsError::IndexOutOfRange)?;
+        }
+        Ok(indices)
+    }
+
+    /// Fetch the float4 position of each vertex selected by the index view.
+    fn fetch_indexed_positions(
+        &self,
+        memory: &GuestMemory,
+        (vertex_resource, vertex_offset, vertex_stride): (Option<GraphicsHandle>, usize, usize),
+        index_view: (&GraphicsResource, usize, IndexFormat),
+        index_range: (u32, i32),
+    ) -> Result<[[f32; 4]; 3], GraphicsError> {
+        let vertex_res = vertex_resource
+            .and_then(|handle| self.resources.get(&handle))
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if vertex_stride < 16 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        // Preserve flat draws' binding validation before reading index data.
+        let indices = Self::resolve_triangle_indices(memory, index_view, index_range)?;
+        let mut vertices = [[0.0f32; 4]; 3];
+        for (row, vertex) in vertices.iter_mut().zip(indices) {
+            let at = vertex
+                .checked_mul(vertex_stride)
+                .and_then(|bytes| bytes.checked_add(vertex_offset))
+                .ok_or(GraphicsError::IndexOutOfRange)?;
+            let mut raw = [0u8; 16];
+            Self::read_resource(vertex_res, memory, at, &mut raw)?;
+            for (value, bytes) in row.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *value = f32::from_le_bytes(*bytes);
+            }
+        }
+        Ok(vertices)
+    }
+
+    /// Reject a sampled texture on another device or bound as the target.
+    fn validate_sampled_texture_binding(
+        &self,
+        bindings: &TableBindings,
+        signature: &RootSignature,
+        device: GraphicsHandle,
+        target: Option<GraphicsHandle>,
+    ) -> Result<(), GraphicsError> {
+        let srv_req = signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
+        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
+        // A null view owns no resource, but its declared dimension and format
+        // still have to match the executing sample contract. Descriptor
+        // creation accepts every documented dimension; shader binding does not.
+        if let Descriptor::NullSrv { dimension, format } = srv {
+            if !dimension.supports_texture2d_sample() {
+                return Err(GraphicsError::Unsupported(
+                    "null SRV dimension is incompatible with the 2D texture sample binding",
+                ));
+            }
+            if !float_sample_compatible_format(format) {
+                return Err(GraphicsError::Unsupported(
+                    "null SRV format is incompatible with the 2D float sample binding",
+                ));
+            }
+            return Ok(());
+        }
+        if let Descriptor::PhoenixV17MsaaSrv{resource,format:87}=srv {
+            if target==Some(resource)||self.phoenix_v370_color_entry(resource,87)?.device!=device{return Err(GraphicsError::InvalidDescriptor);}
+            return Ok(());
+        }
+        if let Descriptor::PhoenixV17MsaaSrv{resource,format:65}=srv {
+            if target==Some(resource)||self.phoenix_v369_alpha_entry(resource)?.device!=device{return Err(GraphicsError::InvalidDescriptor);}
+            return Ok(());
+        }
+        let Descriptor::Srv { resource, .. } = srv else {
+            return Err(GraphicsError::InvalidDescriptor);
+        };
+        if target == Some(resource) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let texture = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if texture.device != device {
+            return Err(GraphicsError::Unsupported(
+                "sampled texture belongs to another device",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate every position and texture coordinate before a list renders.
+    fn preflight_textured_vertices(
+        &self,
+        memory: &GuestMemory,
+        vertex_view: (Option<GraphicsHandle>, usize, usize),
+        indices: [usize; 3],
+        software: bool,
+    ) -> Result<(), GraphicsError> {
+        let (positions, texcoords) = self.fetch_textured_vertices(memory, vertex_view, indices)?;
+        if positions
+            .iter()
+            .chain(&texcoords)
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if software && positions.iter().any(|position| position[3] != 1.0) {
+            return Err(GraphicsError::Unsupported(
+                "software textured draw with w other than 1",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read the position and texture coordinate for each selected vertex.
+    fn fetch_textured_vertices(
+        &self,
+        memory: &GuestMemory,
+        (vertex_resource, vertex_offset, vertex_stride): (Option<GraphicsHandle>, usize, usize),
+        vertex_indices: [usize; 3],
+    ) -> Result<TexturedTriangleVertices, GraphicsError> {
+        let vertex_res = vertex_resource
+            .and_then(|handle| self.resources.get(&handle))
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if vertex_stride < 32 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let mut positions = [[0.0f32; 4]; 3];
+        let mut texcoords = [[0.0f32; 4]; 3];
+        for ((position, texcoord), vertex) in
+            positions.iter_mut().zip(&mut texcoords).zip(vertex_indices)
+        {
+            let at = vertex
+                .checked_mul(vertex_stride)
+                .and_then(|bytes| bytes.checked_add(vertex_offset))
+                .ok_or(GraphicsError::IndexOutOfRange)?;
+            let mut raw = [0u8; 32];
+            Self::read_resource(vertex_res, memory, at, &mut raw)?;
+            for (value, bytes) in position
+                .iter_mut()
+                .chain(texcoord.iter_mut())
+                .zip(raw.as_chunks::<4>().0)
+            {
+                *value = f32::from_le_bytes(*bytes);
+            }
+        }
+
+        Ok((positions, texcoords))
+    }
+
+    /// Resolve the SRV and sampler tables, fetch one textured triangle and
+    /// draw it on the custom RDNA2->Metal pipeline, textured backend, or
+    /// software reference. Every check runs before any drawing.
+    #[allow(clippy::too_many_arguments)]
+    fn textured_draw_with_pipeline(
+        &self,
+        memory: &GuestMemory,
+        bindings: &TableBindings,
+        root_signature: &RootSignature,
+        (vertex_resource, vertex_offset, vertex_stride): (Option<GraphicsHandle>, usize, usize),
+        vertex_indices: [usize; 3],
+        (viewport, clear_color): ((usize, usize), [u8; 4]),
+        (renderer, backend_id): (Option<&TexturedBackendRenderer<'_>>, GraphicsBackendId),
+        custom_msl: Option<(&str, &Rdna2PipelineRenderer)>,
+    ) -> Result<(Vec<u8>, Vec<bool>), GraphicsError> {
+        let srv_req = root_signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
+        let sampler_req = root_signature
+            .sampler
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
+        let sampler = self.resolve_table(bindings, sampler_req, bindings.sampler_heap)?;
+        let Descriptor::Sampler(mut sampler) = sampler else {
+            return Err(GraphicsError::InvalidDescriptor);
+        };
+        let (format, width, height, bytes) = match srv {
+            Descriptor::NullSrv { dimension, format } => {
+                // A null view reads zero, but only under a compatible access
+                // contract. Revalidate here so a direct call path cannot feed a
+                // mismatched view into the 2D float sampler.
+                if !dimension.supports_texture2d_sample()
+                    || !float_sample_compatible_format(format)
+                {
+                    return Err(GraphicsError::Unsupported(
+                        "null SRV is incompatible with the 2D float sample pipeline",
+                    ));
+                }
+                sampler.border_color = [0.0; 4];
+                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4])
+            }
+            Descriptor::PhoenixV17MsaaSrv {resource,format:87} => {
+                if self.backend_id!=GraphicsBackendId::MetalNative{return Err(GraphicsError::NativeMetalRequired);}
+                self.phoenix_v370_sample_bgra(resource,root_signature.device,memory)?
+            }
+            Descriptor::PhoenixV17MsaaSrv {resource,format:65} => {
+                if self.backend_id!=GraphicsBackendId::MetalNative{return Err(GraphicsError::NativeMetalRequired);}
+                self.phoenix_v369_sample_alpha(resource,root_signature.device,memory)?
+            }
+            Descriptor::Srv {
+                resource,
+                format,
+                level,
+            } => {
+                let texture = self
+                    .resources
+                    .get(&resource)
+                    .ok_or(GraphicsError::InvalidResourceHandle)?;
+                let state = texture.state.0;
+                if state != ResourceStates::COMMON.0
+                    && (state & ResourceStates::PIXEL_SHADER_RESOURCE.0 == 0
+                        || state & !READ_STATES != 0)
+                {
+                    return Err(GraphicsError::ResourceLifetimeViolation);
+                }
+                self.read_sampled_texture_level(resource, memory, format, level)?
+            }
+            _ => return Err(GraphicsError::InvalidDescriptor),
+        };
+
+        let (positions, texcoords) = self.fetch_textured_vertices(
+            memory,
+            (vertex_resource, vertex_offset, vertex_stride),
+            vertex_indices,
+        )?;
+        let coverage = Self::triangle_coverage(&positions, viewport)?;
+        let tex_view = TextureView {
+            format,
+            width,
+            height,
+            bytes: &bytes,
+        };
+        let draw = TexturedDraw {
+            positions,
+            texcoords,
+            viewport,
+            clear_color,
+            texture: tex_view,
+            sampler,
+        };
+        let pixels = if let Some((msl, r)) = custom_msl {
+            r(&Rdna2Draw {
+                msl,
+                positions,
+                texcoords: Some(texcoords),
+                viewport,
+                clear_color,
+                texture: Some(TextureView {
+                    format,
+                    width,
+                    height,
+                    bytes: &bytes,
+                }),
+                sampler: Some(sampler),
+            })
+        } else if let Some(renderer) = renderer {
+            renderer(&draw)
+        } else if backend_id == GraphicsBackendId::MetalNative {
+            return Err(GraphicsError::NativeMetalRequired);
+        } else {
+            Self::execute_software_reference_textured_draw(&draw)
+        }?;
+        Ok((pixels, coverage))
+    }
+
+    /// Validate that every descriptor in a table range lies inside the heap
+    /// whose base slot is `base_index`. APPEND is resolved in declaration
+    /// order, matching the creation-time layout validation.
+    fn validate_table_capacity(
+        ranges: &[Rts0Range],
+        base_index: usize,
+        heap_len: usize,
+    ) -> Result<(), GraphicsError> {
+        let mut cursor = 0u32;
+        for range in ranges {
+            let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                cursor
+            } else {
+                range.offset
+            };
+            let end = start
+                .checked_add(range.count)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            let heap_end = base_index
+                .checked_add(end as usize)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            if heap_end > heap_len {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            cursor = end;
+        }
+        Ok(())
+    }
+
+    /// The descriptor that the table binding for the current shader input
+    /// names in the bound heap.
+    fn resolve_table(
+        &self,
+        bindings: &TableBindings,
+        required: RequiredTableBinding,
+        bound_heap: Option<u32>,
+    ) -> Result<Descriptor, GraphicsError> {
+        let base = bindings.tables[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
+        let recorded_revision =
+            bindings.table_revisions[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
+        let handle = base
+            .offset(required.descriptor_offset)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let (heap_id, index) = Self::decode_descriptor_handle(handle.0, true)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if bound_heap != Some(heap_id) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let heap = self
+            .descriptor_heaps
+            .get(&heap_id)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        // A guest may rewrite or copy the slot after recording the table.
+        // Execution always reads the live slot, so the descriptor the draw
+        // observes is the current one. The recorded revision is checked here
+        // to make that invalidation explicit: no resolved host binding from a
+        // previous revision is reused.
+        if heap.revision != recorded_revision {
+            debug_assert!(heap.revision > recorded_revision);
+        }
+        let d=heap.slots.get(index).ok_or(GraphicsError::InvalidDescriptor)?;
+        if self.backend_id==GraphicsBackendId::MetalNative&&std::env::var_os("XENORA_PHOENIX_V36_8_SAMPLERS").is_some_and(|v|v=="1") {
+            if let Descriptor::ConsoleSampler{_words,..}=&d{return Ok(Descriptor::Sampler(phoenix_v368_sampler(_words)?));}
+        }
+        Ok(d)
+    }
+
+    /// Software reference for a textured triangle: the coverage rule of
+    /// [`Self::execute_software_reference_draw`], affine interpolation of the
+    /// texture coordinate at each pixel center, and point sampling with the
+    /// sampler address mode. The texel index is `floor(coord * size)` and the
+    /// D3D12 address mode is applied to it in texel space: wrap is
+    /// `index rem_euclid(size)`, mirror is `index rem_euclid(2 * size)`
+    /// reflected around the far edge, and clamp is
+    /// `index.clamp(0, size - 1)`. Mirror-once is the absolute value of the
+    /// coordinate, so the texel index is `floor(|coord| * size)`, clamped to
+    /// the texture. Border reads the border colour instead of a texel when
+    /// the index is outside the texture.
+    /// BC1 levels are decoded with `xenora_texture::decode_bc1`. Positions
+    /// must have `w == 1`.
+    pub fn execute_software_reference_textured_draw(
+        draw: &TexturedDraw<'_>,
+    ) -> Result<Vec<u8>, GraphicsError> {
+        draw.sampler.validate()?;
+        if draw.positions.iter().any(|position| position[3] != 1.0) {
+            return Err(GraphicsError::Unsupported(
+                "software textured draw with w other than 1",
+            ));
+        }
+        if draw
+            .positions
+            .iter()
+            .chain(&draw.texcoords)
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let max = MAX_TEXTURE_DIMENSION;
+        if !(1..=max).contains(&draw.texture.width) || !(1..=max).contains(&draw.texture.height) {
+            return Err(GraphicsError::Unsupported("texture size"));
+        }
+        let texels = decode_texture(&draw.texture)?;
+        let (tex_w, tex_h) = (draw.texture.width as usize, draw.texture.height as usize);
+        let (w, h) = draw.viewport;
+        let count = w
+            .checked_mul(h)
+            .filter(|&count| (1..=MAX_SOFTWARE_TEXTURED_PIXELS).contains(&count))
+            .ok_or(GraphicsError::InvalidViewport)?;
+        let mut pixels = draw.clear_color.repeat(count);
+        let window = |p: [f32; 4]| [(p[0] + 1.0) * 0.5 * w as f32, (1.0 - p[1]) * 0.5 * h as f32];
+        let [p0, p1, p2] = draw.positions.map(window);
+        let edge = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
+            (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
+        };
+        let area = edge(p0, p1, p2);
+        if area.abs() < 1e-5 {
+            return Ok(pixels);
+        }
+        // `None` means the sample reads the border colour rather than a texel.
+        let nearest = |coord: f32, size: usize, mode: u32| -> Option<usize> {
+            let scaled = (f64::from(coord) * size as f64)
+                .clamp(-MAX_SAFE_TEXTURE_COORD, MAX_SAFE_TEXTURE_COORD);
+            let index = scaled.floor() as i64;
+            let extent = size as i64;
+            let texel = match mode {
+                D3D12_TEXTURE_ADDRESS_MODE_WRAP => index.rem_euclid(extent),
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR => {
+                    let mirrored = index.rem_euclid(2 * extent);
+                    if mirrored < extent {
+                        mirrored
+                    } else {
+                        2 * extent - 1 - mirrored
+                    }
+                }
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => {
+                    // The coordinate is mirrored once about zero, so the
+                    // absolute value of the scaled coordinate picks the
+                    // texel before the clamp.
+                    scaled.abs().floor().clamp(0.0, (extent - 1) as f64) as i64
+                }
+                D3D12_TEXTURE_ADDRESS_MODE_BORDER => {
+                    // A texel index outside the texture reads the border
+                    // colour, on this axis and on any other border axis.
+                    if !(0..extent).contains(&index) {
+                        return None;
+                    }
+                    index
+                }
+                // The sampler was validated, so this is the clamp mode.
+                _ => index.clamp(0, extent - 1),
+            };
+            Some(texel as usize)
+        };
+        let border = draw
+            .sampler
+            .border_color
+            .map(|value| (value * 255.0).round() as u8);
+        for y in 0..h {
+            for x in 0..w {
+                let pt = [x as f32 + 0.5, y as f32 + 0.5];
+                let b = [edge(p1, p2, pt), edge(p2, p0, pt), edge(p0, p1, pt)];
+                let inside = if area > 0.0 {
+                    b.iter().all(|&e| e >= 0.0)
+                } else {
+                    b.iter().all(|&e| e <= 0.0)
+                };
+                if !inside {
+                    continue;
+                }
+                let [u, v] = [0, 1].map(|axis| {
+                    (0..3)
+                        .map(|k| b[k] / area * draw.texcoords[k][axis])
+                        .sum::<f32>()
+                });
+                let idx = (y * w + x) * 4;
+                match (
+                    nearest(u, tex_w, draw.sampler.address_u),
+                    nearest(v, tex_h, draw.sampler.address_v),
+                ) {
+                    (Some(u_texel), Some(v_texel)) => {
+                        let texel = (v_texel * tex_w + u_texel) * 4;
+                        pixels[idx..idx + 4].copy_from_slice(&texels[texel..texel + 4]);
+                    }
+                    // A border axis outside the texture reads the border
+                    // colour, whichever axis it is.
+                    _ => pixels[idx..idx + 4].copy_from_slice(&border),
+                }
+            }
+        }
+        Ok(pixels)
+    }
+
+    /// Read `out.len()` bytes at `offset` of a resource, from its guest backing
+    /// when it has one. The range must lie inside the resource's size.
+    fn read_resource(
+        res: &GraphicsResource,
+        memory: &GuestMemory,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<(), GraphicsError> {
+        let end = offset
+            .checked_add(out.len())
+            .filter(|&end| end <= res.data.len())
+            .ok_or(GraphicsError::IndexOutOfRange)?;
+        match res.guest_backing_addr {
+            Some(guest_addr) => {
+                let address = guest_addr
+                    .checked_add(offset as u64)
+                    .filter(|address| address.checked_add(out.len() as u64).is_some())
+                    .ok_or(GraphicsError::IndexOutOfRange)?;
+                memory.read_bytes(address, out)?;
+            }
+            None => out.copy_from_slice(&res.data[offset..end]),
+        }
+        Ok(())
+    }
+
+    /// Pixel centres covered by one triangle under the Direct3D 11.3
+    /// rasterisation rules, including the top-left fill rule. Draw
+    /// composition uses this mask so a backend image contributes only its
+    /// triangle pixels to a persistent framebuffer.
+    fn triangle_coverage(
+        vertices: &[[f32; 4]; 3],
+        viewport: (usize, usize),
+    ) -> Result<Vec<bool>, GraphicsError> {
+        let (w, h) = viewport;
+        let count = w.checked_mul(h).ok_or(GraphicsError::InvalidViewport)?;
+        if vertices.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let window = |p: [f32; 4]| [(p[0] + 1.0) * 0.5 * w as f32, (1.0 - p[1]) * 0.5 * h as f32];
+        let [p0, p1, p2] = vertices.map(window);
+        let edge = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
+            (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
+        };
+        let area = edge(p0, p1, p2);
+        let mut coverage = vec![false; count];
+        if area.abs() < 1e-5 {
+            return Ok(coverage);
+        }
+        // Direct3D 11.3 top-left fill rule (#1777): a pixel centre that lies
+        // exactly on an edge is covered only when that edge is a top edge
+        // (exactly horizontal, with the rest of the triangle below it) or a
+        // left edge (with the triangle interior to its right). The rule does
+        // not depend on the winding, so the winding is normalised first and
+        // every edge is then classified from its direction.
+        let mut triangle = [p0, p1, p2];
+        if area < 0.0 {
+            triangle.swap(1, 2);
+        }
+        let [t0, t1, t2] = triangle;
+        // Each directed edge runs the same way round the normalised
+        // triangle, so the interior lies to its right and the edge functions
+        // below are positive inside the triangle for every pixel centre.
+        let top_or_left = [(t1, t2, t0), (t2, t0, t1), (t0, t1, t2)].map(|(a, b, c)| {
+            if a[1] == b[1] {
+                // Horizontal: a top edge when the triangle lies below it.
+                c[1] > a[1]
+            } else {
+                // The interior is to the right of the edge, so an edge that
+                // runs downwards is a left edge.
+                b[1] > a[1]
+            }
+        });
+        for y in 0..h {
+            for x in 0..w {
+                let pt = [x as f32 + 0.5, y as f32 + 0.5];
+                let b = [edge(t1, t2, pt), edge(t2, t0, pt), edge(t0, t1, pt)];
+                coverage[y * w + x] = b
+                    .iter()
+                    .zip(top_or_left)
+                    .all(|(&value, keep)| value > 0.0 || (value == 0.0 && keep));
+            }
+        }
+        Ok(coverage)
+    }
+
+    /// Software reference rasterizer for deterministic test verification when GPU tests are off.
+    pub fn execute_software_reference_draw(
+        vertices: &[[f32; 4]; 3],
+        viewport: (usize, usize),
+        clear_color: [u8; 4],
+    ) -> Result<Vec<u8>, GraphicsError> {
+        let (w, h) = viewport;
+        let mut pixels = clear_color.repeat(w * h);
+
+        // Convert clip-space coordinates to window pixels [0, w-1] x [0, h-1]
+        let p0 = [
+            (vertices[0][0] + 1.0) * 0.5 * w as f32,
+            (1.0 - vertices[0][1]) * 0.5 * h as f32,
+        ];
+        let p1 = [
+            (vertices[1][0] + 1.0) * 0.5 * w as f32,
+            (1.0 - vertices[1][1]) * 0.5 * h as f32,
+        ];
+        let p2 = [
+            (vertices[2][0] + 1.0) * 0.5 * w as f32,
+            (1.0 - vertices[2][1]) * 0.5 * h as f32,
+        ];
+
+        // 2D barycentric edge functions
+        let edge = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
+            (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
+        };
+
+        let area = edge(p0, p1, p2);
+        if area.abs() < 1e-5 {
+            return Ok(pixels);
+        }
+
+        for y in 0..h {
+            for x in 0..w {
+                let pt = [x as f32 + 0.5, y as f32 + 0.5];
+                let w0 = edge(p1, p2, pt);
+                let w1 = edge(p2, p0, pt);
+                let w2 = edge(p0, p1, pt);
+
+                let inside = if area > 0.0 {
+                    w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0
+                } else {
+                    w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0
+                };
+
+                if inside {
+                    let idx = (y * w + x) * 4;
+                    pixels[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+        }
+
+        Ok(pixels)
+    }
+}

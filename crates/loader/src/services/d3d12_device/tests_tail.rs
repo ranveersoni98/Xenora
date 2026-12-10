@@ -1,0 +1,466 @@
+#[cfg(test)]
+mod phoenix_slot86_tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::graphics::CompiledRdna2Pipeline;
+    use crate::memory::MemoryPermissions;
+    use xenora_shader::{Architecture, CompileError, GraphicsAbi};
+
+    const VERTEX_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-vs.bin");
+    const PIXEL_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-ps.bin");
+
+    fn call(
+        registry: &ImportRegistry,
+        module: &str,
+        name: &str,
+        memory: &mut GuestMemory,
+        args: [u64; 4],
+    ) -> u64 {
+        let binding = registry.binding(module, name).unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        (binding.handler)(
+            &Win64Args {
+                rcx: args[0],
+                rdx: args[1],
+                r8: args[2],
+                r9: args[3],
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            memory,
+        )
+        .unwrap()
+    }
+
+    /// Two `D3D12_INPUT_ELEMENT_DESC` records: position then colour, both
+    /// `R32G32B32A32_FLOAT` in vertex buffer 0.
+    fn input_elements() -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (index, offset) in [(0usize, 0u32), (1, 16)] {
+            let at = index * 32;
+            out[at + 12..at + 16].copy_from_slice(&2u32.to_le_bytes());
+            out[at + 16..at + 20].copy_from_slice(&0u32.to_le_bytes());
+            out[at + 20..at + 24].copy_from_slice(&offset.to_le_bytes());
+        }
+        out
+    }
+
+    /// Offsets of the shader records in the authored stream.
+    ///
+    /// Record 0 is the root signature: the type word is at 0 and its
+    /// eight-byte payload at 8. Record 1 is the vertex stage: type at 16 and
+    /// payload at 24. Record 2 is the pixel stage: type at 40 and payload at
+    /// 48.
+    const PIXEL_SHADER_TYPE: usize = 40;
+
+    fn pipeline_stream(
+        vertex: (u64, u64),
+        pixel: (u64, u64),
+        input_pointer: u64,
+        input_count: u32,
+    ) -> Vec<u8> {
+        crate::pipeline_stream::PipelineStreamBuilder::new()
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::RootSignature,
+                &crate::pipeline_stream::root_signature_payload(0),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::VertexShader,
+                &crate::pipeline_stream::shader_payload(vertex.0, vertex.1),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::PixelShader,
+                &crate::pipeline_stream::shader_payload(pixel.0, pixel.1),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::Blend,
+                &crate::pipeline_stream::blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::SampleMask,
+                &u32::MAX.to_le_bytes(),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::Rasterizer,
+                &crate::pipeline_stream::rasterizer_payload(3, 1, true),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::SampleDesc,
+                &crate::pipeline_stream::sample_desc_payload(1, 0),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::InputLayout,
+                &crate::pipeline_stream::input_layout_payload(input_pointer, input_count),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::PrimitiveTopology,
+                &3u32.to_le_bytes(),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::RenderTargetFormats,
+                &crate::pipeline_stream::render_target_formats_payload(&[28]),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::DepthStencilFormat,
+                &0u32.to_le_bytes(),
+            )
+            .build()
+    }
+
+    fn write_blob(memory: &mut GuestMemory, at: u64, bytes: &[u8]) -> u64 {
+        memory.write_bytes(at, bytes).unwrap();
+        at + bytes.len() as u64
+    }
+
+    fn install_backend(state: &ServicesState) {
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                |vs, ps, abi: &GraphicsAbi| {
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl,
+                        prepared: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
+    }
+
+    #[test]
+    fn phoenix_v8_compute_extended_abi_clears_output() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        for base in [0x8000u64, 0x10000, 0x20000] {
+            m.map_region(base, 0x2000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        m.write_bytes(0x10000, &DEVICE).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let dev = m.read_u64(0x10100).unwrap();
+        let cs = crate::cci::ContainerBuilder::new()
+            .part(*b"TEST", vec![1, 2, 3, 4])
+            .build();
+        m.write_bytes(0x20800, &cs).unwrap();
+        m.write_u64(0x20700, 0).unwrap();
+        m.write_u64(0x20708, 0x20800).unwrap();
+        m.write_u64(0x20710, cs.len() as u64).unwrap();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        m.write_u64(0x8028, 0x20900).unwrap();
+        m.write_u64(0x8030, 0x20920).unwrap();
+        let before = objects.lock().unwrap().0.len();
+        m.write_u64(0x20920, 0xdeadbeef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreateComputePipelineStateX",
+                &mut m,
+                [dev, 0x20700, 0, 0]
+            ),
+            0x80004001
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        m.write_u64(0x20920, 0xdeadbeef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreateComputePipelineState",
+                &mut m,
+                [dev, 0x20700, 0x20900, 0x20920]
+            ),
+            0x80004001
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        m.write_u64(0x8030, 0x20800).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreateComputePipelineStateX",
+                &mut m,
+                [dev, 0x20700, 0, 0]
+            ),
+            INVALID
+        );
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+    }
+
+    #[test]
+    fn phoenix_v5_precompiled_cache_returns_failure_without_object() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        for base in [0x8000u64, 0x10000, 0x20000] {
+            m.map_region(base, 0x2000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        m.write_bytes(0x10000, &DEVICE).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let dev = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        let before = objects.lock().unwrap().0.len();
+        for name in [
+            "CreatePrecompiledGraphicsPipelineX",
+            "CreatePrecompiledComputePipelineX",
+        ] {
+            m.write_u64(0x20920, 0xdead_beef).unwrap();
+            assert_eq!(
+                call(
+                    &registry,
+                    PRIVATE,
+                    name,
+                    &mut m,
+                    [dev, 0x20800, 0x20900, 0x20920]
+                ),
+                0x8000_4001
+            );
+            assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+            assert_eq!(objects.lock().unwrap().0.len(), before);
+            assert_eq!(
+                call(&registry, PRIVATE, name, &mut m, [dev, 0x20800, 0x20900, 0]),
+                0x8000_4003
+            );
+        }
+    }
+
+    #[test]
+    fn slot86_creates_only_executable_pipelines() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        for base in [0x8000u64, 0x10000, 0x20000] {
+            m.map_region(base, 0x2000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        m.write_bytes(0x10000, &DEVICE).unwrap();
+        m.write_bytes(0x10020, &QUEUE).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let device = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        m.write_bytes(0x20400, &input_elements()).unwrap();
+
+        // A vertex and a pixel container that carry a native RDNA2 program.
+        let vs =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        write_blob(&mut m, 0x20000, &vs);
+        write_blob(&mut m, ps_at, &ps);
+        let containers = ((0x20000, vs.len() as u64), (ps_at, ps.len() as u64));
+
+        // Case 1: no explicit-ABI compiler. The containers are valid but the
+        // runtime cannot build an executable pipeline, so nothing is created.
+        let stream = pipeline_stream(containers.0, containers.1, 0x20400, 2);
+        m.write_bytes(0x21000, &stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        m.write_u64(0x20808, 0x21000).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        let before = objects.lock().unwrap().0.len();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+
+        // Case 2: containers without a native program. The DXIL directory is
+        // structurally valid but carries only metadata, so no pipeline exists.
+        let metadata = |stage| {
+            let xdat = crate::cci::build_xdat(&[(
+                crate::cci::FSSM_MAGIC,
+                crate::cci::build_fssm(stage, 0, 0),
+            )]);
+            crate::cci::ContainerBuilder::new()
+                .part(*b"DXIL", crate::cci::build_dxil_part(stage, 6, &xdat))
+                .build()
+        };
+        let vs_metadata = metadata(crate::cci::ShaderStage::Vertex);
+        let ps_metadata = metadata(crate::cci::ShaderStage::Pixel);
+        let vs_at = 0x21800;
+        let ps_metadata_at = vs_at + vs_metadata.len() as u64;
+        m.write_bytes(vs_at, &vs_metadata).unwrap();
+        m.write_bytes(ps_metadata_at, &ps_metadata).unwrap();
+        let stream = pipeline_stream(
+            (vs_at, vs_metadata.len() as u64),
+            (ps_metadata_at, ps_metadata.len() as u64),
+            0x20400,
+            2,
+        );
+        m.write_bytes(0x21000, &stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+
+        // Case 3: a stream that repeats a subobject is rejected before any
+        // shader is read.
+        let mut duplicate = pipeline_stream(containers.0, containers.1, 0x20400, 2);
+        duplicate[PIXEL_SHADER_TYPE] = 1;
+        m.write_bytes(0x21000, &duplicate).unwrap();
+        m.write_u64(0x20800, duplicate.len() as u64).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            INVALID
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+
+        // Case 4: a wrong IID is not an interface.
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x100c0, 0x20920]
+            ),
+            NO_INTERFACE
+        );
+
+        // Case 5: a null pipeline-state output cannot receive the handle, so
+        // creation is refused before the shaders are read.
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0]
+            ),
+            INVALID
+        );
+        assert_eq!(objects.lock().unwrap().0.len(), before);
+
+        // Case 6: with the real translator attached the same stream creates an
+        // executable pipeline and a COM object that refers to it.
+        install_backend(&state);
+        let stream = pipeline_stream(containers.0, containers.1, 0x20400, 2);
+        m.write_bytes(0x21000, &stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            0
+        );
+        let pointer = m.read_u64(0x20920).unwrap();
+        assert_ne!(pointer, 0);
+        let (kind, handle) = {
+            let objects = objects.lock().unwrap();
+            let object = objects.0.get(&pointer).expect("the pipeline object");
+            (object.kind, object.handle)
+        };
+        assert_eq!(kind, Kind::Rdna2Pipeline);
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .destroy_rdna2_pipeline(handle)
+            .expect("the pipeline was executable");
+    }
+}
+
+#[cfg(test)]
+mod phoenix_allocation_info_tests {
+    use super::*;
+
+    #[test]
+    fn allocation_info_sizes_r8_arrays_3d_and_buffers_cleanly() {
+        let mut r8 = [0u8; 56];
+        r8[0..4].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+        r8[16..24].copy_from_slice(&256u64.to_le_bytes());
+        r8[24..28].copy_from_slice(&128u32.to_le_bytes());
+        r8[28..30].copy_from_slice(&1u16.to_le_bytes());
+        r8[30..32].copy_from_slice(&1u16.to_le_bytes());
+        r8[32..36].copy_from_slice(&61u32.to_le_bytes()); // R8_UNORM
+        // 256 * 128 * 1 = 32768 -> 64 KiB aligned.
+        assert_eq!(resource_desc_size(&r8), 65536);
+
+        // 4 array slices -> 4 * 32768 = 131072.
+        r8[28..30].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(resource_desc_size(&r8), 131072);
+
+        // Buffer > 64 KiB aligns to 64 KiB.
+        let mut buf = [0u8; 56];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&70000u64.to_le_bytes());
+        assert_eq!(resource_desc_size(&buf), 131072);
+    }
+}
+

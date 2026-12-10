@@ -1,0 +1,4250 @@
+    const ENTRY: u64 = 0x1000;
+
+    fn fixture(code: &[u8]) -> (DbtEngine, CpuState, GuestMemory) {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, code)
+            .unwrap();
+        (
+            DbtEngine::new(64 * 1024).unwrap(),
+            CpuState::new(ENTRY, 0),
+            memory,
+        )
+    }
+
+    /// `mov eax, imm32; hlt`, with the immediate at `ENTRY + 1`.
+    fn mov_eax(imm: u8) -> [u8; 6] {
+        [0xB8, imm, 0x00, 0x00, 0x00, 0xF4]
+    }
+
+    fn writable_fixture(code: &[u8]) -> (DbtEngine, GuestMemory) {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                ENTRY,
+                code.len(),
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                code,
+            )
+            .unwrap();
+        (DbtEngine::new(64 * 1024).unwrap(), memory)
+    }
+
+    fn rax_after_run(engine: &mut DbtEngine, memory: &mut GuestMemory, limit: usize) -> u64 {
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, memory, limit);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        cpu.get(Register::Rax)
+    }
+
+    #[test]
+    fn decode_block_captures_only_the_complete_instructions_in_its_budget() {
+        let mov_rax = [0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut code = mov_rax.repeat(MAX_BLOCK_INSTRUCTIONS);
+        code.extend_from_slice(&mov_rax[..4]);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+
+        let mut insns = Vec::new();
+        for limit in [1, MAX_BLOCK_INSTRUCTIONS] {
+            let block = decode_block(&memory, ENTRY, limit, &mut insns).unwrap();
+            let len = limit * mov_rax.len();
+            assert_eq!(insns.len(), limit);
+            assert_eq!(block.next_rip, ENTRY + len as u64);
+            assert_eq!(block.source.as_ref(), &code[..len]);
+        }
+
+        let partial = ENTRY + (MAX_BLOCK_INSTRUCTIONS * mov_rax.len()) as u64;
+        assert!(matches!(
+            decode_block(&memory, partial, 1, &mut insns),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address)))
+                if address == ENTRY + code.len() as u64
+        ));
+    }
+
+    #[test]
+    fn cached_block_rechecks_execute_and_guard_on_byte_identical_mappings() {
+        let code = mov_eax(7);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, 0x1000, MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+
+        let execute_only = MemoryPermissions {
+            read: false,
+            ..MemoryPermissions::READ_EXECUTE
+        };
+        let end = ENTRY + 0x1000;
+        memory
+            .protect_committed_range(ENTRY, end, execute_only)
+            .unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+        assert_eq!(engine.metrics.cache_hits, 2);
+
+        for (permissions, guard, required) in [
+            (MemoryPermissions::READ_EXECUTE, true, "guard"),
+            (MemoryPermissions::READ_ONLY, false, "execute"),
+        ] {
+            memory
+                .protect_committed_range_with_guard(ENTRY, end, permissions, guard)
+                .unwrap();
+            let mut cpu = CpuState::new(ENTRY, 0);
+            let result = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                    address: ENTRY,
+                    required,
+                })
+            );
+        }
+        assert_eq!(engine.metrics.cache_hits, 2);
+    }
+
+    #[test]
+    fn cached_block_rechecks_execute_after_first_overlapping_mapping_ends() {
+        use crate::memory::PROCESS_HEAP;
+
+        const BASE: u64 = 0x0000_0003_0000_0000;
+        let code = mov_eax(7);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, 2, MemoryPermissions::READ_EXECUTE, &code[..2])
+            .unwrap();
+        memory
+            .map_region_with_data(
+                BASE + 2,
+                code.len() - 2,
+                MemoryPermissions::READ_EXECUTE,
+                &code[2..],
+            )
+            .unwrap();
+
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        for _ in 0..2 {
+            let mut cpu = CpuState::new(BASE, 0);
+            let result = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(cpu.get(Register::Rax), 7);
+        }
+        assert_eq!(engine.metrics.cache_hits, 1);
+
+        // Growing an empty heap block at a shared base leaves the first mapping
+        // in place. The heap supplies the byte-identical tail without execute
+        // permission.
+        let mut overlap = GuestMemory::new();
+        overlap
+            .map_region(ENTRY, 1, MemoryPermissions::NO_ACCESS)
+            .unwrap();
+        overlap
+            .map_region_with_data(BASE, 2, MemoryPermissions::READ_EXECUTE, &code[..2])
+            .unwrap();
+        assert_eq!(overlap.map_heap_allocation(PROCESS_HEAP, 0), Ok(BASE));
+        assert_eq!(
+            overlap.resize_heap_allocation(PROCESS_HEAP, BASE, code.len(), true),
+            Ok(BASE)
+        );
+        overlap.write_bytes(BASE + 2, &code[2..]).unwrap();
+        let mut bytes = [0; 6];
+        overlap.read_bytes(BASE, &mut bytes).unwrap();
+        assert_eq!(bytes, code);
+
+        let mut cpu = CpuState::new(BASE, 0);
+        let result = engine.run(&mut cpu, &mut overlap, 16);
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: BASE + 2,
+                required: "execute",
+            })
+        );
+        assert_eq!(engine.metrics.cache_hits, 1);
+    }
+
+    #[test]
+    fn profile_reports_translation_cache_and_native_activity() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
+        engine.set_profiling(true);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        let profile = engine.profile();
+        assert_eq!(profile.translations, 1);
+        assert_eq!(
+            engine.metrics.blocks_compiled,
+            profile.translations as usize
+        );
+        assert_eq!(profile.translated_guest_instructions, 2);
+        assert_eq!(profile.verified_cache_bytes, mov_eax(1).len() as u64);
+        assert_eq!(profile.guest_memory_helper_calls, 0);
+        assert!(profile.block_selection_ns >= profile.translation_ns);
+        assert!(
+            profile.translation_ns
+                >= profile.decode_ns + profile.codegen_ns + profile.jit_publish_ns
+        );
+        assert!(profile.translation_ns > 0);
+        // Very short native dispatches can fall below clock resolution.
+        // Accumulate additional verified executions before requiring
+        // a nonzero elapsed duration.
+        for _ in 0..1024 {
+            if engine.profile().dispatch_ns > 0 {
+                break;
+            }
+            assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        }
+        assert!(engine.profile().dispatch_ns > 0);
+    }
+
+    /// `mov eax, 1`: no helper call, memory operand or static successor. With
+    /// a one-instruction block limit the emitted code is position-independent
+    /// and safe to persist.
+    fn portable_program() -> [u8; 5] {
+        [0xB8, 1, 0, 0, 0]
+    }
+
+    fn portable_result(engine: &mut DbtEngine, memory: &mut GuestMemory) -> ExecutionResult {
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, memory, 1);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.get(Register::Rax), 1);
+        result
+    }
+
+    fn cache_root(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "xenora-dbt-engine-cache-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn persistent_cache_restores_a_verified_block_with_equal_results() {
+        let root = cache_root("warm-equivalence");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        let cold_result = portable_result(&mut cold, &mut memory);
+        assert_eq!(cold.persistent_cache_snapshot().unwrap().writes, 1);
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let warm_result = portable_result(&mut warm, &mut memory);
+        assert_eq!(warm_result.exit_reason, cold_result.exit_reason);
+        assert_eq!(
+            warm_result.instructions_executed,
+            cold_result.instructions_executed
+        );
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().hits, 1);
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().writes, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn modified_guest_code_rejects_the_cached_block() {
+        let root = cache_root("modified-code");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                ENTRY,
+                code.len(),
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &code,
+            )
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        portable_result(&mut cold, &mut memory);
+        memory.write_u8(ENTRY, 0x90).unwrap();
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        assert_eq!(
+            warm.run(&mut cpu, &mut memory, 1).exit_reason,
+            ExitReason::PersistentCacheRejected
+        );
+        assert!(warm.persistent_cache_error().unwrap().contains("changed"));
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().rejections, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_cached_code_is_rejected_instead_of_executed() {
+        let root = cache_root("corrupt-code");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        portable_result(&mut cold, &mut memory);
+        let entry = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "bin"))
+            .unwrap();
+        let mut bytes = std::fs::read(&entry).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&entry, bytes).unwrap();
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        assert_eq!(
+            warm.run(&mut cpu, &mut memory, 1).exit_reason,
+            ExitReason::PersistentCacheRejected
+        );
+        assert!(warm.persistent_cache_error().unwrap().contains("malformed"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tampered_native_words_with_recomputed_digests_are_not_executed() {
+        let root = cache_root("tampered-recomputed");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        portable_result(&mut cold, &mut memory);
+        let entry = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "bin"))
+            .unwrap();
+        let mut bytes = std::fs::read(&entry).unwrap();
+        tamper_native_with_valid_digests(&mut bytes);
+        std::fs::write(&entry, bytes).unwrap();
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = warm.run(&mut cpu, &mut memory, 1);
+        assert_eq!(result.exit_reason, ExitReason::PersistentCacheRejected);
+        assert_eq!(result.instructions_executed, 0);
+        assert!(
+            warm.persistent_cache_error()
+                .unwrap()
+                .contains("fresh translation")
+        );
+        let snapshot = warm.persistent_cache_snapshot().unwrap();
+        assert_eq!(snapshot.hits, 0);
+        assert_eq!(snapshot.rejections, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocks_with_host_helpers_are_not_persisted() {
+        // mov eax, [0x2000]; add eax, 1; mov [0x2000], eax; hlt. Every
+        // guest-memory access calls a host helper, so the emitted words hold
+        // host code pointers and cannot be written to the portable cache.
+        let root = cache_root("helpers");
+        let code = [
+            0x8B, 0x05, 0xFA, 0x0F, 0x00, 0x00, 0x83, 0xC0, 0x01, 0x89, 0x05, 0xF1, 0x0F, 0x00,
+            0x00, 0xF4,
+        ];
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region(0x2000, 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(0x2000, 0x1122_3344).unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 0x1122_3345);
+        assert_eq!(engine.persistent_cache_snapshot().unwrap().writes, 0);
+        assert_eq!(engine.persistent_cache_error(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn profile_counts_each_checked_guest_memory_helper_once() {
+        // mov eax, [0x2000]; add eax, 1; mov [0x2000], eax; hlt.
+        let code = [
+            0x8B, 0x05, 0xFA, 0x0F, 0x00, 0x00, 0x83, 0xC0, 0x01, 0x89, 0x05, 0xF1, 0x0F, 0x00,
+            0x00, 0xF4,
+        ];
+        let (mut engine, mut memory) = writable_fixture(&code);
+        engine.set_profiling(true);
+        memory
+            .map_region(0x2000, 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(0x2000, 0x1122_3344).unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 0x1122_3345);
+        assert_eq!(memory.read_u32(0x2000).unwrap(), 0x1122_3345);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 0x1122_3346);
+        let profile = engine.profile();
+        assert_eq!(profile.guest_memory_helper_calls, 4);
+        assert_eq!(profile.translations, 1);
+        assert_eq!(profile.translated_guest_instructions, 4);
+        assert_eq!(profile.verified_cache_bytes, code.len() as u64);
+    }
+
+    #[test]
+    fn profile_ratios_match_the_code_cache_and_emitted_bytes() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(7));
+        engine.set_profiling(true);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 7);
+        let profile = engine.profile();
+        let used = engine.jit.used();
+        let capacity = engine.jit.capacity();
+        assert_eq!(profile.code_cache_used_bytes, used);
+        assert_eq!(profile.code_cache_capacity_bytes, capacity);
+        assert_eq!(
+            profile.code_cache_utilization_ppm,
+            (u128::from(used as u64) * 1_000_000 / u128::from(capacity as u64)) as u64
+        );
+        assert_eq!(
+            profile.emitted_native_bytes_per_guest_instruction_ppm,
+            (u128::from(engine.metrics.native_bytes_emitted as u64) * 1_000_000 / 2) as u64
+        );
+    }
+
+    #[test]
+    fn timing_collection_is_opt_in() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        let profile = engine.profile();
+        assert_eq!(profile.block_selection_ns, 0);
+        assert_eq!(profile.translation_ns, 0);
+        assert_eq!(profile.dispatch_ns, 0);
+        assert_eq!(profile.guest_memory_helper_calls, 0);
+        assert_eq!(profile.translations, 1);
+    }
+
+    #[test]
+    fn unchanged_code_stays_cached() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        assert_eq!(engine.metrics.blocks_compiled, 1);
+        assert_eq!(engine.metrics.cache_hits, 1);
+        assert_eq!(engine.metrics.blocks_invalidated, 0);
+    }
+
+    #[test]
+    fn hot_block_profiling_is_opt_in_and_resettable() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        let profile = engine.hot_block_profile();
+        assert!(!profile.enabled);
+        assert_eq!(profile.recorded_dispatches, 0);
+        assert!(profile.blocks.is_empty());
+
+        engine.set_hot_block_profiling(true);
+        engine.reset_hot_block_profile();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        let profile = engine.hot_block_profile();
+        assert!(profile.enabled);
+        assert_eq!(profile.recorded_dispatches, 1);
+        assert_eq!(profile.recorded_guest_instructions, 2);
+        assert_eq!(profile.untracked_dispatches, 0);
+        assert_eq!(profile.evicted_blocks, 0);
+        assert_eq!(profile.blocks.len(), 1);
+        let entry = profile.blocks[0];
+        assert_eq!(entry.start_rip, ENTRY);
+        assert_eq!(entry.block_limit, MAX_BLOCK_INSTRUCTIONS);
+        assert_eq!(entry.executions, 1);
+        assert_eq!(entry.guest_instructions, 2);
+        assert_eq!(entry.source_bytes, mov_eax(1).len());
+        assert!(entry.native_bytes > 0);
+
+        engine.reset_hot_block_profile();
+        let reset = engine.hot_block_profile();
+        assert!(reset.enabled);
+        assert_eq!(reset.recorded_dispatches, 0);
+        assert!(reset.blocks.is_empty());
+    }
+
+    #[test]
+    fn hot_block_profiling_counts_every_block_in_a_loop() {
+        let code = counted_loop(200);
+        let expected = interpreted(&code, MemoryPermissions::READ_EXECUTE, 10_000);
+        let mut memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        engine.set_block_linking(true);
+        engine.set_hot_block_profiling(true);
+        let mut cpu = link_cpu();
+        let result = engine.run(&mut cpu, &mut memory, 10_000);
+        assert_eq!(outcome(result, &memory), expected);
+        assert_eq!(engine.link_metrics.links_followed, 0);
+        assert_eq!(engine.link_metrics.links_installed, 0);
+
+        let profile = engine.hot_block_profile();
+        assert_eq!(engine.metrics.dbt_dispatches, 201);
+        assert_eq!(
+            profile.recorded_dispatches,
+            engine.metrics.dbt_dispatches as u64
+        );
+        assert_eq!(profile.recorded_guest_instructions, 603);
+        assert_eq!(profile.untracked_dispatches, 0);
+        assert_eq!(profile.evicted_blocks, 0);
+        assert_eq!(profile.blocks.len(), 3);
+        assert_eq!(profile.blocks[0].start_rip, ENTRY + 7);
+        assert_eq!(profile.blocks[0].executions, 199);
+        assert_eq!(profile.blocks[0].guest_instructions, 597);
+        assert_eq!(profile.blocks[0].source_bytes, 10);
+        for pair in profile.blocks.windows(2) {
+            assert!(pair[0].score() >= pair[1].score());
+        }
+    }
+
+    #[test]
+    fn hot_block_profile_is_bounded_and_sorted() {
+        let count = HOT_BLOCK_PROFILE_CAPACITY + 8;
+        let mut code = Vec::new();
+        for _ in 0..count {
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        }
+        code.push(0xF4);
+        for index in 0..count {
+            let next = ENTRY + ((index + 1) * 5) as u64;
+            let next_ip = ENTRY + (index * 5 + 5) as u64;
+            let displacement = (next as i64 - next_ip as i64) as i32;
+            code[index * 5 + 1..index * 5 + 5].copy_from_slice(&displacement.to_le_bytes());
+        }
+
+        let (mut engine, mut memory) = writable_fixture(&code);
+        engine.set_hot_block_profiling(true);
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, count + 1);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, count + 1);
+
+        let profile = engine.hot_block_profile();
+        assert_eq!(profile.recorded_dispatches, (count + 1) as u64);
+        assert_eq!(profile.recorded_guest_instructions, (count + 1) as u64);
+        assert_eq!(profile.blocks.len(), HOT_BLOCK_PROFILE_CAPACITY);
+        assert_eq!(profile.evicted_blocks, 9);
+        assert_eq!(profile.untracked_dispatches, 0);
+        for pair in profile.blocks.windows(2) {
+            assert!(pair[0].score() >= pair[1].score());
+        }
+    }
+
+    #[test]
+    fn hot_block_profiling_follows_retranslation_at_the_same_address() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
+        engine.set_hot_block_profiling(true);
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        memory.write_bytes(ENTRY + 1, &[2]).unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 2);
+        assert_eq!(engine.metrics.blocks_compiled, 2);
+        assert_eq!(engine.metrics.blocks_invalidated, 1);
+
+        let profile = engine.hot_block_profile();
+        assert_eq!(profile.recorded_dispatches, 2);
+        assert_eq!(profile.recorded_guest_instructions, 4);
+        assert_eq!(profile.blocks.len(), 1);
+        assert_eq!(profile.blocks[0].executions, 2);
+        assert_eq!(profile.blocks[0].guest_instructions, 4);
+        assert_eq!(profile.blocks[0].source_bytes, mov_eax(1).len());
+    }
+
+    #[test]
+    fn hot_block_profiling_restores_the_linking_preference() {
+        let code = counted_loop(200);
+        let (mut engine, mut memory) = writable_fixture(&code);
+        engine.set_hot_block_profiling(true);
+        let result = engine.run(&mut CpuState::new(ENTRY, 0), &mut memory, 10_000);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(engine.link_metrics.links_followed, 0);
+        assert_eq!(engine.link_metrics.links_installed, 0);
+
+        engine.set_hot_block_profiling(false);
+        let result = engine.run(&mut CpuState::new(ENTRY, 0), &mut memory, 10_000);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert!(
+            engine.link_metrics.links_followed >= 190,
+            "{:?}",
+            engine.link_metrics
+        );
+    }
+
+    #[test]
+    fn fault_guard_scratch_capacity_is_reused_without_stale_positions() {
+        // mov eax, [rip + 0]; hlt. The memory access emits a fault guard.
+        let code = [0x8B, 0x05, 0, 0, 0, 0, 0xF4];
+        let (mut engine, memory) = writable_fixture(&code);
+        assert_eq!(engine.fault_guard_scratch.len(), 0);
+        let first = engine.compile_block(ENTRY, &memory, 16).unwrap();
+        let capacity = engine.fault_guard_scratch.capacity();
+        assert!(capacity > 0);
+        assert_eq!(engine.fault_guard_scratch.len(), 0);
+
+        let second = engine.compile_block(ENTRY, &memory, 16).unwrap();
+        assert_eq!(engine.fault_guard_scratch.capacity(), capacity);
+        assert_eq!(engine.fault_guard_scratch.len(), 0);
+        assert_eq!(first.start, second.start);
+    }
+
+    #[test]
+    fn rewritten_code_is_translated_again() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        memory.write_bytes(ENTRY + 1, &[2]).unwrap();
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 2);
+        assert_eq!(engine.metrics.blocks_compiled, 2);
+        assert_eq!(engine.metrics.blocks_invalidated, 1);
+        // The new translation is cached in turn.
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 2);
+        assert_eq!(engine.metrics.blocks_compiled, 2);
+    }
+
+    #[test]
+    fn rewriting_the_last_byte_of_a_block_is_detected() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
+        assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        // HLT becomes NOP, so the block now runs off the end of the mapping.
+        memory.write_bytes(ENTRY + 5, &[0x90]).unwrap();
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(engine.metrics.blocks_invalidated, 1);
+    }
+
+    #[test]
+    fn budget_limited_block_is_checked_against_current_bytes() {
+        let (mut engine, mut memory) = writable_fixture(&mov_eax(1));
+        for expected in [1, 3] {
+            let mut cpu = CpuState::new(ENTRY, 0);
+            let result = engine.run(&mut cpu, &mut memory, 1);
+            assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+            assert_eq!(cpu.get(Register::Rax), expected);
+            memory.write_bytes(ENTRY + 1, &[3]).unwrap();
+        }
+        assert_eq!(engine.metrics.blocks_invalidated, 1);
+    }
+
+    #[test]
+    fn another_address_space_does_not_reuse_a_block() {
+        let (mut engine, mut first) = writable_fixture(&mov_eax(1));
+        let (_, mut second) = writable_fixture(&mov_eax(7));
+        assert_eq!(rax_after_run(&mut engine, &mut first, 16), 1);
+        assert_eq!(rax_after_run(&mut engine, &mut second, 16), 7);
+
+        let mut unmapped = GuestMemory::new();
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut unmapped, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+    }
+
+    #[test]
+    fn cached_block_obeys_remaining_budget() {
+        let code = [
+            0x48, 0x83, 0xC0, 0x80, // add rax, -128
+            0x48, 0x83, 0xE8, 0xFF, // sub rax, -1
+            0x48, 0x83, 0xE8, 0x02, // sub rax, 2
+            0xF4, // hlt
+        ];
+        let (mut engine, initial, mut memory) = fixture(&code);
+
+        let whole = engine.run(&mut initial.clone(), &mut memory, 16);
+        assert_eq!(whole.instructions_executed, 4);
+        assert_eq!(whole.exit_reason, ExitReason::Halt);
+        assert_eq!(whole.final_state.get(Register::Rax), (-129_i64) as u64);
+
+        for _ in 0..2 {
+            let mut cpu = initial.clone();
+            let limited = engine.run(&mut cpu, &mut memory, 2);
+            assert_eq!(limited.instructions_executed, 2);
+            assert_eq!(limited.exit_reason, ExitReason::StepLimitExceeded);
+            assert_eq!(cpu.rip, ENTRY + 8);
+            assert_eq!(cpu.get(Register::Rax), (-127_i64) as u64);
+
+            let resumed = engine.run(&mut cpu, &mut memory, 2);
+            assert_eq!(resumed.instructions_executed, 2);
+            assert_eq!(resumed.exit_reason, ExitReason::Halt);
+            assert_eq!(resumed.final_state, whole.final_state);
+        }
+        assert_eq!(engine.metrics.blocks_compiled, 3);
+        assert_eq!(engine.metrics.cache_misses, 3);
+        assert_eq!(engine.metrics.cache_hits, 2);
+    }
+
+    #[test]
+    fn budget_does_not_decode_a_later_unsupported_opcode() {
+        let code = [
+            0x48, 0x83, 0xC0, 0x01, // add rax, 1
+            0xCC, // int3 (unsupported)
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let limited = engine.run(&mut cpu, &mut memory, 1);
+        assert_eq!(limited.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(limited.instructions_executed, 1);
+        assert_eq!(cpu.rip, ENTRY + 4);
+        assert_eq!(cpu.get(Register::Rax), 1);
+        let unsupported = engine.run(&mut cpu, &mut memory, 1);
+        assert_eq!(
+            unsupported.exit_reason,
+            ExitReason::IllegalInstruction(0xCC)
+        );
+        assert_eq!(unsupported.instructions_executed, 0);
+    }
+
+    #[test]
+    fn breakpoint_fault_context_is_checked_and_does_not_change_execution() {
+        let (mut engine, mut cpu, mut memory) = fixture(&[0xcc]);
+        memory.map_region(0x3000, 16, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_u64(0x3000, 0x1234).unwrap();
+        memory.write_u64(0x3008, 0x5678).unwrap();
+        cpu.set(Register::Rsp, 0x3000);
+        cpu.set(Register::Rax, 0x8004_0154);
+        cpu.set(Register::Rcx, 0x42);
+        let report = guest_fault_context(&cpu, &memory);
+        assert!(report.contains("rip=0x1000 rsp=0x3000 rax=0x80040154"));
+        assert!(report.contains("rcx=0x42"));
+        assert!(report.contains("stack=[0x1234,0x5678,unreadable,unreadable]"));
+        let result = engine.run(&mut cpu, &mut memory, 1);
+        assert_eq!(result.exit_reason, ExitReason::IllegalInstruction(0xcc));
+        assert_eq!(cpu.rip, ENTRY);
+    }
+
+    #[test]
+    fn completed_store_survives_the_next_fault_or_budget_boundary() {
+        for native in [false, true] {
+            for (tail, fault) in [
+                (&[0xcc][..], ExitReason::IllegalInstruction(0xcc)),
+                (
+                    &[0xb8, 1][..],
+                    ExitReason::MemoryFault(MemoryError::UnmappedAddress(ENTRY + 5)),
+                ),
+                (
+                    &[0x48, 0x8b, 0x02, 0xf4][..],
+                    ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x4000)),
+                ),
+            ] {
+                for budget in [0, 1, 16] {
+                    // mov [rcx], rax; then an illegal, truncated or faulting instruction.
+                    let code = [&[0x48, 0x89, 0x01][..], tail].concat();
+                    let (mut engine, mut cpu, mut memory) = fixture(&code);
+                    memory
+                        .map_region(0x3000, 8, MemoryPermissions::READ_WRITE)
+                        .unwrap();
+                    cpu.set(Register::Rax, 0x1234);
+                    cpu.set(Register::Rcx, 0x3000);
+                    cpu.set(Register::Rdx, 0x4000);
+                    let mut expected = cpu.clone();
+                    if budget > 0 {
+                        expected.rip += 3;
+                    }
+                    let result = if native {
+                        engine.run(&mut cpu, &mut memory, budget)
+                    } else {
+                        crate::cpu::Interpreter::new(cpu, &mut memory, budget).run()
+                    };
+                    assert_eq!(result.instructions_executed, budget.min(1));
+                    assert_eq!(
+                        result.exit_reason,
+                        if budget <= 1 {
+                            ExitReason::StepLimitExceeded
+                        } else {
+                            fault
+                        }
+                    );
+                    assert_eq!(result.final_state, expected);
+                    assert_eq!(
+                        memory.read_u64(0x3000).unwrap(),
+                        if budget == 0 { 0 } else { 0x1234 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hlt_preserves_first_memory_fault() {
+        let code = [
+            0x48, 0x8B, 0x01, // mov rax, [rcx]
+            0x48, 0x8B, 0x02, // mov rax, [rdx]
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rcx, 0x2000);
+        cpu.set(Register::Rdx, 0x3000);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x2000))
+        );
+    }
+
+    #[test]
+    fn no_base_sib_computes_displacement_without_base() {
+        // mov rax, [0x2000]; hlt
+        let code = [
+            0x48, 0x8B, 0x04, 0x25, 0x00, 0x20, 0, 0,    // mov rax, [0x2000]
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        memory
+            .map_region(0x2000, 16, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(0x2000, 0x1122_3344_5566_7788).unwrap();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn sib_store_executes_through_the_native_dbt() {
+        // mov [rsp + 0x20], rbx; hlt. The SIB store form that the static
+        // probe used to report as a startup blocker.
+        let code = [
+            0x48, 0x89, 0x5c, 0x24, 0x20, // mov [rsp + 0x20], rbx
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        const STACK: u64 = 0x4000;
+        const STORED_ADDR: u64 = 0x4020;
+        const STORED_VALUE: u64 = 0x1122_3344_5566_7788;
+        cpu.set(Register::Rsp, STACK);
+        cpu.set(Register::Rbx, STORED_VALUE);
+        memory
+            .map_region(STACK, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(memory.read_u64(STORED_ADDR).unwrap(), STORED_VALUE);
+    }
+
+    /// A 32-bit MOVSX destination holds a 32-bit result, so the upper half of
+    /// the register must be cleared.
+    ///
+    /// The encodings are `movsbl eax, bl` (0F BE C3) and
+    /// `movsbq rdx, bl` (48 0F BE D3), as produced by LLVM 23.1.6
+    /// `llvm-mc -show-encoding`. With `bl = 0xFF` the 32-bit destination holds
+    /// 0x00000000ffffffff while the 64-bit destination holds the sign
+    /// extension across all 64 bits.
+    ///
+    /// Per Intel SDM Volume 1, "Address Calculations in 64-Bit Mode": "32-bit
+    /// operands generate a 32-bit result, zero-extended to a 64-bit result in
+    /// the destination general-purpose register."
+    #[test]
+    fn movsx_to_a_32_bit_destination_clears_the_upper_half() {
+        // mov rbx, 0xffffffffffffffff (48 BB <imm64>)
+        // movsbl eax, bl (0F BE C3)
+        // movsbq rdx, bl (48 0F BE D3)
+        let mut code = vec![0x48, 0xBB];
+        code.extend_from_slice(&u64::MAX.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0xBE, 0xC3]);
+        code.extend_from_slice(&[0x48, 0x0F, 0xBE, 0xD3]);
+        code.push(0xF4); // hlt
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rbx, u64::MAX);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state.get(Register::Rax), 0x0000_0000_ffff_ffff);
+        assert_eq!(result.final_state.get(Register::Rdx), 0xffff_ffff_ffff_ffff);
+    }
+
+    /// A 32-bit MOVSX destination from a 16-bit source also holds a 32-bit
+    /// result.
+    ///
+    /// The encodings are `movswl eax, bx` (0F BF C3) and
+    /// `movswq rdx, bx` (48 0F BF D3), as produced by LLVM 23.1.6
+    /// `llvm-mc -show-encoding`.
+    #[test]
+    fn movsx_from_a_word_to_a_32_bit_destination_clears_the_upper_half() {
+        // mov rbx, 0xffffffffffffffff (48 BB <imm64>)
+        // movswl eax, bx (0F BF C3)
+        // movswq rdx, bx (48 0F BF D3)
+        let mut code = vec![0x48, 0xBB];
+        code.extend_from_slice(&u64::MAX.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0xBF, 0xC3]);
+        code.extend_from_slice(&[0x48, 0x0F, 0xBF, 0xD3]);
+        code.push(0xF4); // hlt
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rbx, u64::MAX);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state.get(Register::Rax), 0x0000_0000_ffff_ffff);
+        assert_eq!(result.final_state.get(Register::Rdx), 0xffff_ffff_ffff_ffff);
+    }
+
+    /// The same 32-bit destination rule applies to the memory source forms.
+    ///
+    /// The encodings are `movsbl eax, byte [rdi]` (0F BE 07) and
+    /// `movsbq rdx, byte [rdi]` (48 0F BE 17), as produced by LLVM 23.1.6
+    /// `llvm-mc -show-encoding`.
+    #[test]
+    fn movsx_from_memory_to_a_32_bit_destination_clears_the_upper_half() {
+        // mov rdi, 0x4000 (48 BF <imm64>)
+        // movsbl eax, byte [rdi] (0F BE 07)
+        // movsbq rdx, byte [rdi] (48 0F BE 17)
+        let mut code = vec![0x48, 0xBF];
+        code.extend_from_slice(&0x4000u64.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0xBE, 0x07]);
+        code.extend_from_slice(&[0x48, 0x0F, 0xBE, 0x17]);
+        code.push(0xF4); // hlt
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        memory
+            .map_region(0x4000, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u8(0x4000, 0xFF).unwrap();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state.get(Register::Rax), 0x0000_0000_ffff_ffff);
+        assert_eq!(result.final_state.get(Register::Rdx), 0xffff_ffff_ffff_ffff);
+    }
+
+    #[test]
+    fn indirect_call_target_fault_leaves_guest_stack_unchanged() {
+        // call qword ptr [rip + 0x1000]; hlt. The IAT slot is outside the
+        // mapped code region, so the read must fault before the push.
+        let code = [0xFF, 0x15, 0x00, 0x10, 0x00, 0x00, 0xF4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        memory
+            .map_region(0x3000, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        cpu.set(Register::Rsp, 0x3080);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(ENTRY + 0x1006))
+        );
+        assert_eq!(cpu.get(Register::Rsp), 0x3080);
+    }
+
+    #[test]
+    fn indirect_register_call_preserves_stack_and_target() {
+        // mov rax, 0x2000; call rax; hlt. 0x2000 is unmapped in this fixture,
+        // so the translated call must fault after pushing and leave RIP at the
+        // trampoline rather than executing translated bytes at an unknown address.
+        let code = [
+            0x48, 0xB8, 0x00, 0x20, 0, 0, 0, 0, 0, 0, // mov rax, 0x2000
+            0xFF, 0xD0, // call rax
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        memory
+            .map_region(0x3000, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        cpu.set(Register::Rsp, 0x3080);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        // The call itself succeeds; the next dispatch faults on unmapped code.
+        assert!(
+            matches!(result.exit_reason, ExitReason::MemoryFault(_)),
+            "unexpected exit: {:?}",
+            result.exit_reason
+        );
+        assert_eq!(cpu.get(Register::Rsp), 0x3078);
+        assert_eq!(memory.read_u64(0x3078).unwrap(), ENTRY + 12);
+    }
+
+    #[test]
+    fn wave55_hosted_capacity_is_bounded_and_configurable() {
+        assert_eq!(hosted_jit_capacity(Some(8u64 << 30), None), 32 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(16u64 << 30), None), 64 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(24u64 << 30), None), 96 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(64u64 << 30), None), 128 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(1), None), 8 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, None), 16 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, Some("1")), JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, Some("256")), 256 * JIT_MIB);
+        for invalid in ["0", "257", "garbage", "-1"] {
+            assert_eq!(hosted_jit_capacity(None, Some(invalid)), 16 * JIT_MIB);
+        }
+    }
+
+    #[test]
+    fn dbt_pressure_explicit_profile_caps_host_and_override() {
+        use std::ffi::OsStr;
+        for (requested, capacity_mib) in [("8gib", 32), ("16gib", 64), ("24gib", 96)] {
+            let profile = MemoryProfile::parse(Some(OsStr::new(requested))).unwrap();
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(32 << 30), Some("256")),
+                capacity_mib * JIT_MIB
+            );
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(6 << 30), None),
+                24 * JIT_MIB
+            );
+            assert_eq!(profiled_jit_capacity(profile, None, None), 16 * JIT_MIB);
+            assert_eq!(
+                profiled_jit_capacity(profile, Some(32 << 30), Some("1")),
+                JIT_MIB
+            );
+        }
+        assert_eq!(
+            MemoryProfile::parse(Some(OsStr::new("8gb"))),
+            Err(JitError::InvalidMemoryProfile)
+        );
+        assert_eq!(
+            profiled_jit_capacity(MemoryProfile::Auto, Some(48 << 30), Some("256")),
+            256 * JIT_MIB
+        );
+    }
+
+    #[test]
+    fn dbt_pressure_retires_and_rebuilds_linked_native_guest_code() {
+        use crate::dbt_pressure::Pressure;
+        use std::time::Duration;
+
+        let code = counted_loop(10_000);
+        let (_, initial, mut memory) = fixture(&code);
+        let budget = 60_000;
+        let expected = interpreted_with_cpu(
+            initial.clone(),
+            &code,
+            MemoryPermissions::READ_EXECUTE,
+            budget,
+        );
+        assert_eq!(expected.final_state.get(Register::Rax), 30_000);
+        let mut engine = DbtEngine::new_with_native_branch_publication(4 * JIT_MIB).unwrap();
+        let initial_pressure = PressureSample::default();
+        let now = Instant::now();
+        engine.cache_pressure = Some(CachePressure::new(initial_pressure));
+        let warning = initial_pressure.record(Pressure::Warning);
+        engine.simulated_pressure = [(initial_pressure, now), (warning, now)].into();
+
+        let mut cpu = initial.clone();
+        let first = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(first.final_state, expected.final_state);
+        assert!(engine.link_metrics.links_followed > 0);
+        assert!(engine.native_branch_publications() > 0);
+        assert!(
+            engine.pressure_polls > 1,
+            "long linked chains need safe points"
+        );
+        assert!(engine.pressure_retires_pending_link);
+        assert_eq!(engine.jit_recycles(), 1);
+
+        let mut cpu = initial.clone();
+        let rebuilt = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(
+            engine.profile().code_cache_publication_limit_bytes,
+            2 * JIT_MIB
+        );
+        assert_eq!(engine.jit_recycles(), 1);
+        assert_eq!(rebuilt.exit_reason, first.exit_reason);
+        assert_eq!(rebuilt.final_state, first.final_state);
+        assert_eq!(rebuilt.instructions_executed, first.instructions_executed);
+
+        let critical = warning.record(Pressure::Critical);
+        let mut cpu = initial.clone();
+        engine.simulated_pressure = [(critical, now)].into();
+        let stopped = engine.run_slice(&mut cpu, &mut memory, 5);
+        assert_eq!(stopped.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(engine.profile().code_cache_publication_limit_bytes, JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 2);
+
+        let normal = critical.record(Pressure::Normal);
+        engine.simulated_pressure = [(normal, now)].into();
+        let _ = engine.run_slice(&mut cpu, &mut memory, 5);
+        assert_eq!(engine.profile().code_cache_publication_limit_bytes, JIT_MIB);
+
+        let mut cpu = initial;
+        engine.simulated_pressure = [(normal, now + Duration::from_secs(30))].into();
+        let recovered = engine.run(&mut cpu, &mut memory, budget);
+        assert_eq!(engine.jit_recycles(), 2);
+        assert_eq!(
+            engine.profile().code_cache_publication_limit_bytes,
+            4 * JIT_MIB
+        );
+        assert_eq!(recovered.exit_reason, first.exit_reason);
+        assert_eq!(recovered.final_state, first.final_state);
+        assert_eq!(recovered.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
+        use crate::dbt_pressure::Pressure;
+
+        let (_, initial, mut memory) = fixture(&[0x04, 1, 0xF4]);
+        let mut engine = DbtEngine::new_with_native_branch_publication(4 * JIT_MIB).unwrap();
+        // A large prior epoch leaves written pages behind after ordinary
+        // recycling. Its padding is never entered.
+        engine
+            .jit
+            .emit_block(&vec![0xD503_201F; engine.jit.capacity() / size_of::<u32>()])
+            .unwrap();
+        engine.recycle_jit();
+        engine
+            .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        let cached = &engine.block_cache[&ENTRY];
+        let links = cached.links;
+        let code = cached.code;
+        assert!(!links.is_null());
+        // SAFETY: the link record belongs to the current epoch.
+        let handle = unsafe { (*links).target.native_block.unwrap() };
+        let operands = engine.decoded_blocks[0].as_ptr();
+        let used = engine.jit.used();
+
+        let initial_pressure = PressureSample::default();
+        engine.cache_pressure = Some(CachePressure::new(initial_pressure));
+        let warning = initial_pressure.record(Pressure::Warning);
+        let now = Instant::now();
+        // SAFETY: the current cached block owns this slot, just as on a
+        // dispatcher miss. The raw pointer is never dereferenced after retire.
+        let mut missed = unsafe { &raw mut (*links).slots[0] };
+        let live_slot = missed;
+        engine.apply_cache_pressure(warning, || now, &mut missed);
+
+        assert_eq!(missed, live_slot);
+        assert_eq!(engine.jit.publication_limit(), 2 * JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 1);
+        assert_eq!(engine.jit.used(), used);
+        assert_eq!(engine.jit.entry_ptr(handle), Ok(code));
+        assert_eq!(engine.block_cache[&ENTRY].links, links);
+        assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
+
+        // Poll the same pressure through run, so no host notification can
+        // interfere with the test.
+        engine.simulated_pressure = [(warning, now)].into();
+        let mut cpu = initial.clone();
+        cpu.set(Register::Rax, 41);
+        let hits = engine.metrics.cache_hits;
+        let outcome = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(outcome.exit_reason, ExitReason::Halt);
+        assert_eq!(outcome.instructions_executed, 2);
+        assert_eq!(outcome.final_state.get(Register::Rax), 42);
+        assert_eq!(engine.metrics.cache_hits, hits + 1);
+
+        // The prior suffix is gone. Escalation takes the full retirement
+        // path and must invalidate all routes into the old epoch.
+        let critical = warning.record(Pressure::Critical);
+        engine.apply_cache_pressure(critical, || now, &mut missed);
+        assert!(missed.is_null());
+        assert_eq!(engine.jit.publication_limit(), JIT_MIB);
+        assert_eq!(engine.jit_recycles(), 2);
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert_eq!(
+            engine.jit.entry_ptr(handle),
+            Err(JitError::InvalidCodeHandle)
+        );
+
+        engine.simulated_pressure = [(critical, now)].into();
+        let mut cpu = initial;
+        cpu.set(Register::Rax, 41);
+        let rebuilt = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(rebuilt.exit_reason, outcome.exit_reason);
+        assert_eq!(rebuilt.instructions_executed, outcome.instructions_executed);
+        assert_eq!(rebuilt.final_state, outcome.final_state);
+        assert_eq!(
+            engine.jit.entry_ptr(handle),
+            Err(JitError::InvalidCodeHandle)
+        );
+    }
+
+    #[test]
+    fn decode_scratch_survives_retry_without_overwriting_helper_operands() {
+        let code = [
+            0xB8, 7, 0, 0, 0, 0xF4, // mov eax, 7; hlt
+            0x04, 1, 0xF4, // shared ADD AL, 1; hlt
+            0x90, 0x48, 0xB8, 1, // nop; truncated mov rax, imm64
+        ];
+        let helper = ENTRY + 6;
+        let retry = ENTRY + 9;
+        let tail = ENTRY + code.len() as u64;
+        let (mut engine, _, mut memory) = fixture(&code);
+        engine
+            .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        let scratch = engine.decode_scratch.as_ptr();
+        assert!(engine.decoded_blocks.is_empty());
+
+        let code_used = engine.jit.used();
+        engine.jit.set_publication_limit(code_used);
+        assert!(matches!(
+            engine.select_block(helper, &memory, MAX_BLOCK_INSTRUCTIONS),
+            Err(ExitReason::JitCacheExhausted)
+        ));
+        assert!(engine.decoded_blocks.is_empty());
+        assert_eq!(engine.jit.used(), code_used);
+        engine.jit.set_publication_limit(engine.jit.capacity());
+        engine
+            .select_block(helper, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+        assert_eq!(engine.decoded_blocks.len(), 1);
+        let operands = engine.decoded_blocks[0].as_ptr();
+        assert_ne!(operands, scratch);
+
+        assert!(matches!(
+            engine.select_block(retry, &memory, MAX_BLOCK_INSTRUCTIONS),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address))) if address == tail
+        ));
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+        assert_eq!(engine.decode_scratch.len(), 1);
+
+        let remainder = [0, 0, 0, 0, 0, 0, 0, 0xF4];
+        memory
+            .map_region_with_data(
+                tail,
+                remainder.len(),
+                MemoryPermissions::READ_EXECUTE,
+                &remainder,
+            )
+            .unwrap();
+        let mut cpu = CpuState::new(retry, 0);
+        let result = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 3);
+        assert_eq!(result.final_state.get(Register::Rax), 1);
+        assert_eq!(engine.decode_scratch.as_ptr(), scratch);
+
+        let mut cpu = CpuState::new(helper, 0);
+        cpu.set(Register::Rax, 41);
+        let hits = engine.metrics.cache_hits;
+        let result = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(result.final_state.get(Register::Rax), 42);
+        assert_eq!(engine.metrics.cache_hits, hits + 1);
+        assert_eq!(engine.decoded_blocks.len(), 1);
+        assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
+    }
+
+    #[test]
+    fn only_shared_semantics_blocks_keep_decoded_instructions() {
+        // A linkable native block with a checked read, followed by a block whose
+        // 8-bit ADD calls the shared semantics with an instruction pointer.
+        let code = [
+            0x48, 0x8B, 0x05, 0x05, 0, 0, 0, // mov rax, [rip + 5]
+            0xEB, 0x00, // jmp to the next instruction
+            0x04, 0x01, // add al, 1
+            0xF4, // hlt
+            41, 0, 0, 0, 0, 0, 0, 0, // data
+        ];
+        let (mut engine, initial, mut memory) = fixture(&code);
+        let expected =
+            interpreted_with_cpu(initial.clone(), &code, MemoryPermissions::READ_EXECUTE, 100);
+        assert_eq!(expected.exit_reason, ExitReason::Halt);
+        assert_eq!(expected.final_state.get(Register::Rax), 42);
+        for _ in 0..2 {
+            let mut cpu = initial.clone();
+            let actual = engine.run(&mut cpu, &mut memory, 100);
+            assert_eq!(actual.exit_reason, expected.exit_reason);
+            assert_eq!(actual.final_state, expected.final_state);
+            assert_eq!(actual.instructions_executed, 4);
+            let profile = engine.profile();
+            assert_eq!(profile.cached_source_bytes, 12);
+            assert_eq!(profile.retained_instruction_bytes, 2 * size_of::<Insn>());
+        }
+        assert_eq!(engine.metrics.blocks_compiled, 2);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+
+        engine.recycle_jit();
+        assert_eq!(engine.profile().retained_instruction_bytes, 0);
+        assert_eq!(engine.profile().cached_source_bytes, 0);
+        let mut cpu = initial;
+        let actual = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(actual.exit_reason, expected.exit_reason);
+        assert_eq!(actual.final_state, expected.final_state);
+        assert_eq!(actual.instructions_executed, 4);
+    }
+
+    #[test]
+    fn wave55_recycle_discards_link_targets_and_recompiles() {
+        let code = counted_loop(200);
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let first = engine.run(&mut cpu, &mut memory, 10_000);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 600);
+        assert!(engine.link_metrics.links_followed > 0);
+        engine.recycle_jit();
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.limited_block_cache.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.code_pages.runs.is_empty());
+        assert_eq!(engine.jit.used(), 0);
+        let mut fresh = CpuState::new(ENTRY, 0);
+        let second = engine.run(&mut fresh, &mut memory, 10_000);
+        assert_eq!(second.exit_reason, ExitReason::Halt);
+        assert_eq!(second.final_state, first.final_state);
+        assert_eq!(second.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn failed_publications_release_only_unpublished_link_records() {
+        // Each block ends at a conditional jump with two distinct static
+        // successors. Outgoing links exercise the native branch emitter.
+        const BLOCK: [u8; 9] = [0xB8, 7, 0, 0, 0, 0x74, 1, 0x90, 0xF4];
+        let code = BLOCK.repeat(LINK_CHUNK + 1);
+        for native in [false, true] {
+            let (mut engine, mut cpu, mut memory) = fixture(&code);
+            engine.native_branch_publication = native;
+            let hard_limit = engine.jit.capacity();
+            for published in [0, 1, LINK_CHUNK] {
+                engine.jit.set_publication_limit(hard_limit);
+                for index in 0..published {
+                    let address = ENTRY + (index * BLOCK.len()) as u64;
+                    assert!(
+                        engine
+                            .select_block(address, &memory, MAX_BLOCK_INSTRUCTIONS)
+                            .is_ok()
+                    );
+                }
+                let chunks = engine.links.chunks.len();
+                let used = engine.links.used;
+                let jit_used = engine.jit.used();
+                let existing = engine.block_cache.get(&ENTRY).map(|block| block.links);
+                let failed_address = ENTRY + (published * BLOCK.len()) as u64;
+                engine.jit.set_publication_limit(jit_used);
+                for _ in 0..=LINK_CHUNK {
+                    assert!(matches!(
+                        engine.select_block(failed_address, &memory, MAX_BLOCK_INSTRUCTIONS),
+                        Err(ExitReason::JitCacheExhausted)
+                    ));
+                    assert_eq!(
+                        (engine.links.chunks.len(), engine.links.used),
+                        (chunks, used)
+                    );
+                    assert_eq!(engine.jit.used(), jit_used);
+                    assert!(!engine.block_cache.contains_key(&failed_address));
+                    assert_eq!(
+                        engine.block_cache.get(&ENTRY).map(|block| block.links),
+                        existing
+                    );
+                }
+            }
+
+            engine.jit.set_publication_limit(hard_limit);
+            cpu.rip = ENTRY + (LINK_CHUNK * BLOCK.len()) as u64;
+            let budget = MAX_BLOCK_INSTRUCTIONS * 2;
+            let result = engine.run(&mut cpu, &mut memory, budget);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(result.final_state.get(Register::Rax), 7);
+            let mut first = CpuState::new(ENTRY, 0);
+            let cache_hits = engine.metrics.cache_hits;
+            let result = engine.run(&mut first, &mut memory, budget);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(result.final_state.get(Register::Rax), 7);
+            assert!(engine.metrics.cache_hits > cache_hits);
+        }
+    }
+
+    #[test]
+    fn wave55_recycles_small_cache_without_losing_guest_state() {
+        const BLOCKS: usize = 128;
+        const ADDS: usize = 16;
+        let block_len = ADDS * 4 + 5;
+        let mut code = vec![0u8; BLOCKS * block_len];
+        for block in 0..BLOCKS {
+            let start = block * block_len;
+            for add in 0..ADDS {
+                let at = start + add * 4;
+                code[at..at + 4].copy_from_slice(&[0x48, 0x83, 0xC0, 0x01]);
+            }
+            let at = start + ADDS * 4;
+            if block + 1 == BLOCKS {
+                code[at] = 0xF4;
+            } else {
+                let next = (block + 1) * block_len;
+                let rel = next as i32 - (at + 5) as i32;
+                code[at] = 0xE9;
+                code[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+            }
+        }
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut engine = DbtEngine::new(16 * 1024).unwrap();
+        engine.set_jit_recycling(true);
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, BLOCKS * ADDS * 2);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), (BLOCKS * ADDS) as u64);
+        assert!(engine.jit_recycles() > 0);
+        assert!(engine.jit.used() <= engine.jit.capacity());
+    }
+
+    // Finite independently authored workload, no commercial program input.
+    fn wave104_finite_counted_workload(count: u32) {
+        let mut code = counted_loop(1);
+        code[1..5].copy_from_slice(&count.to_le_bytes());
+        let expected = 3 * count as usize + 3;
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let result = engine.run(&mut cpu, &mut memory, expected + 1);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, expected);
+        assert_eq!(cpu.get(Register::Rax), u64::from(count) * 3);
+        assert_eq!(cpu.get(Register::Rcx), 0);
+        eprintln!("wave104-retired={}", result.instructions_executed);
+    }
+
+    #[test]
+    fn wave104_finite_counter_correctness() {
+        wave104_finite_counted_workload(10000);
+    }
+
+    #[test]
+    #[ignore = "manual finite 186M-instruction software CPU stress test"]
+    fn wave104_long_retirement_stress() {
+        wave104_finite_counted_workload(62_000_000);
+    }
+
+    #[test]
+    fn wave90_native_branch_recycling_preserves_guest_state() {
+        let code = counted_loop(200);
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        engine.native_branch_publication = true;
+        let first = engine.run(&mut cpu, &mut memory, 10_000);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 600);
+        assert!(engine.link_metrics.links_followed > 0);
+        assert!(engine.native_branch_publications() > 0);
+        engine.recycle_jit();
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.limited_block_cache.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.code_pages.runs.is_empty());
+        assert_eq!(engine.jit.used(), 0);
+        let mut fresh = CpuState::new(ENTRY, 0);
+        let second = engine.run(&mut fresh, &mut memory, 10_000);
+        assert_eq!(second.exit_reason, ExitReason::Halt);
+        assert_eq!(second.final_state, first.final_state);
+        assert_eq!(second.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn exhausted_code_cache_reports_a_distinct_exit_reason() {
+        const BLOCKS: usize = 128;
+        const ADDS: usize = 16;
+        let block_len = ADDS * 4 + 5;
+        let mut code = vec![0u8; BLOCKS * block_len];
+        for block in 0..BLOCKS {
+            let start = block * block_len;
+            for add in 0..ADDS {
+                let at = start + add * 4;
+                code[at..at + 4].copy_from_slice(&[0x48, 0x83, 0xC0, 0x01]);
+            }
+            let at = start + ADDS * 4;
+            if block + 1 == BLOCKS {
+                code[at] = 0xF4;
+            } else {
+                let next = (block + 1) * block_len;
+                let rel = next as i32 - (at + 5) as i32;
+                code[at] = 0xE9;
+                code[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+            }
+        }
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut engine = DbtEngine::new(16 * 1024).unwrap();
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, BLOCKS * ADDS * 2);
+        assert_eq!(result.exit_reason, ExitReason::JitCacheExhausted);
+        assert!(engine.metrics.blocks_compiled < BLOCKS);
+    }
+
+    #[test]
+    fn translated_blocks_balance_a_48_byte_frame() {
+        let code = [0x48, 0x83, 0xC0, 0x01, 0xF4]; // add rax, 1; hlt
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        let emitted = engine.assembler.instructions();
+        assert_eq!(emitted[0], 0xa9bd7bfd); // stp x29, x30, [sp, #-48]!
+        assert_eq!(emitted[emitted.len() - 2], 0xa8c37bfd); // ldp x29, x30, [sp], #48
+        assert_eq!(*emitted.last().unwrap(), 0xd65f03c0); // ret
+    }
+
+    #[test]
+    fn phoenix_cxxxviii_clwb_execution() {
+        // mov r9, ENTRY; clwb [r9]; sfence; hlt
+        let mut code = vec![0x49, 0xB9];
+        code.extend_from_slice(&ENTRY.to_le_bytes());
+        code.extend_from_slice(&[
+            0x66, 0x41, 0x0F, 0xAE, 0x31,
+            0x0F, 0xAE, 0xF8,
+            0xF4,
+        ]);
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let outcome = engine.run(&mut cpu, &mut memory, 16);
+
+        assert_eq!(outcome.exit_reason, ExitReason::Halt);
+        assert_eq!(outcome.instructions_executed, 4);
+        assert_eq!(cpu.get(Register::R9), ENTRY);
+
+        agree_three_ways(
+            &code,
+            MemoryPermissions::READ_EXECUTE,
+            16,
+        );
+    }
+
+    #[test]
+    fn phoenix_cxxxix_clflushopt_execution() {
+        // mov r9, ENTRY; clflushopt [r9]; sfence; hlt
+        let mut code = vec![0x49, 0xB9];
+        code.extend_from_slice(&ENTRY.to_le_bytes());
+        code.extend_from_slice(&[
+            0x66, 0x41, 0x0F, 0xAE, 0x39,
+            0x0F, 0xAE, 0xF8,
+            0xF4,
+        ]);
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let outcome = engine.run(&mut cpu, &mut memory, 16);
+
+        assert_eq!(outcome.exit_reason, ExitReason::Halt);
+        assert_eq!(outcome.instructions_executed, 4);
+        assert_eq!(cpu.get(Register::R9), ENTRY);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+
+        agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 16);
+    }
+
+    #[test]
+    fn phoenix_cxxxix_clflushopt_unmapped_fault() {
+        let code = [
+            0x49, 0xB9,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x66, 0x41, 0x0F, 0xAE, 0x39,
+            0xF4,
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let outcome = engine.run(&mut cpu, &mut memory, 16);
+
+        assert!(matches!(
+            outcome.exit_reason,
+            ExitReason::MemoryFault(_)
+        ));
+    }
+
+    #[test]
+    fn phoenix_cxxxviii_clwb_unmapped_fault() {
+        let code = [
+            0x49, 0xB9,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x66, 0x41, 0x0F, 0xAE, 0x31,
+            0xF4,
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let outcome = engine.run(&mut cpu, &mut memory, 16);
+
+        assert!(matches!(
+            outcome.exit_reason,
+            ExitReason::MemoryFault(_)
+        ));
+    }
+
+    // PHOENIX_V25_CLZERO: actual DBT guest loop, shared semantics.
+    #[test]
+    fn phoenix_v25_clzero_dbt_loop() {
+        let code = [
+            0x0f, 0x01, 0xfc,       // clzero [rax] (implicit)
+            0x48, 0x83, 0xc0, 0x40, // add rax, 64
+            0x48, 0x39, 0xd0,       // cmp rax, rdx
+            0x72, 0xf4,             // jb -12
+            0xf4,                   // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let data = 0x4000_0000;
+        memory.map_region_with_data(data, 0x1000, MemoryPermissions::READ_WRITE, &[0x5a; 0x1000]).unwrap();
+        cpu.gpr[Register::Rax as usize] = data + 64;
+        cpu.gpr[Register::Rdx as usize] = data + 192;
+        let result = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 9);
+        assert_eq!(cpu.gpr[Register::Rax as usize], data + 192);
+        let mut bytes = [0u8; 256];
+        memory.read_bytes(data, &mut bytes).unwrap();
+        assert_eq!(&bytes[..64], &[0x5a; 64]);
+        assert_eq!(&bytes[64..192], &[0; 128]);
+        assert_eq!(&bytes[192..], &[0x5a; 64]);
+    }
+
+    #[test]
+    fn fences_lower_to_inner_shareable_barriers_without_fallbacks() {
+        let code = [
+            0x0F, 0xAE, 0xF0, // mfence
+            0x0F, 0xAE, 0xE8, // lfence
+            0x0F, 0xAE, 0xF8, // sfence
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let before = cpu.clone();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        let mut expected = before;
+        expected.rip = ENTRY + code.len() as u64;
+        assert_eq!(cpu, expected);
+        assert_eq!(
+            engine
+                .assembler
+                .instructions()
+                .iter()
+                .filter(|word| **word == 0xd5033bbf)
+                .count(),
+            3,
+            "each fence lowers to one DMB ISH"
+        );
+    }
+
+    #[test]
+    fn faulting_push_leaves_rsp_and_guest_memory_unchanged() {
+        // push rax with RSP aimed at an unmapped page. x86 raises the fault
+        // without decrementing RSP or writing the stack.
+        let code = [0x50, 0xF4]; // push rax; hlt
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rax, 0x1234_5678);
+        cpu.set(Register::Rsp, 0x9000);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x8FF8))
+        );
+        assert_eq!(cpu.get(Register::Rsp), 0x9000);
+        assert_eq!(cpu.rip, ENTRY);
+        assert_eq!(result.instructions_executed, 0);
+    }
+
+    #[test]
+    fn mid_block_fault_reports_only_completed_instructions() {
+        let code = [
+            0x48, 0x83, 0xC0, 0x01, // add rax, 1
+            0x48, 0x8B, 0x01, // mov rax, [rcx] (unmapped)
+            0x48, 0x83, 0xC0, 0x01, // add rax, 1 (must not run)
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rcx, 0x9000);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x9000))
+        );
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.get(Register::Rax), 1);
+        assert_eq!(cpu.rip, ENTRY + 4);
+    }
+
+    #[test]
+    fn rip_relative_immediate_store_uses_end_of_instruction() {
+        let code = [
+            0x48, 0xC7, 0x05, 0xFA, 0x0F, 0, 0, 0xEF, 0xFF, 0xFF,
+            0xFF, // mov [rip+0xffa], -17
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        memory
+            .map_region(0x2000, 16, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let result = engine.run(&mut cpu, &mut memory, 2);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        let mut stored = [0; 16];
+        memory.read_bytes(0x2000, &mut stored).unwrap();
+        assert_eq!(
+            stored,
+            [
+                0, 0, 0, 0, 0, 0xEF, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0
+            ]
+        );
+    }
+
+    /// Run one original fixture on the native DBT and on the interpreter, and
+    /// require the same architectural state and a clean halt from both.
+    fn assert_both_engines(code: &[u8], setup: impl Fn(&mut CpuState)) -> CpuState {
+        let (mut engine, mut native, mut native_memory) = fixture(code);
+        setup(&mut native);
+        let translated = engine.run(&mut native, &mut native_memory, 16);
+        assert_eq!(translated.exit_reason, ExitReason::Halt);
+
+        let (_, mut interpreted, mut memory) = fixture(code);
+        setup(&mut interpreted);
+        let result = crate::cpu::Interpreter::new(interpreted, &mut memory, 16).run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state, translated.final_state);
+        translated.final_state
+    }
+
+    /// Run one BMI2 lowering natively and through the interpreter. Unlike the
+    /// generic agreement helper, this requires that the instruction did not
+    /// fall back to the shared semantics.
+    fn assert_native_bmi(code: &[u8], setup: impl Fn(&mut CpuState, &mut GuestMemory)) -> CpuState {
+        let (mut engine, mut native, mut native_memory) = fixture(code);
+        setup(&mut native, &mut native_memory);
+        let translated = engine.run(&mut native, &mut native_memory, 16);
+        assert_eq!(translated.exit_reason, ExitReason::Halt);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+
+        let (_, mut interpreted, mut memory) = fixture(code);
+        setup(&mut interpreted, &mut memory);
+        let result = crate::cpu::Interpreter::new(interpreted, &mut memory, 16).run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state, translated.final_state);
+        translated.final_state
+    }
+
+    #[test]
+    fn bmi2_variable_shifts_and_rotates_are_native_and_match_the_interpreter() {
+        // shlx ebx, r9d, ecx: the 32-bit count masks to 33 & 31 = 1.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x71, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x2468_ACF0);
+
+        // shrx ebx, r9d, ecx.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x73, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x091A_2B3C);
+
+        // sarx ebx, r9d, ecx: arithmetic sign extension occurs inside the
+        // 32-bit result, which then zero-extends into RBX.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x72, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x0000_0000_EDCB_A988);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF6E5_D4C4);
+
+        // rorx ebx, r9d, 37: the immediate count is reduced modulo 32.
+        let state = assert_native_bmi(&[0xC4, 0xC3, 0x7B, 0xF0, 0xD9, 0x25, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678)
+        });
+        assert_eq!(state.get(Register::Rbx), 0xC091_A2B3);
+
+        // shlx rbx, r9, rcx: the 64-bit count masks to 65 & 63 = 1.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF1, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x2468_ACF1_3579_BDE0);
+
+        // shrx rbx, r9, rcx.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF3, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x091A_2B3C_4D5E_6F78);
+
+        // sarx rbx, r9, rcx: a negative 64-bit source keeps its sign through
+        // the arithmetic shift.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF2, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xEDCB_A987_6543_2110);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF6E5_D4C3_B2A1_9088);
+
+        // rorx rbx, r9, 69 rotates by 69 & 63 = 5.
+        let state = assert_native_bmi(&[0xC4, 0xC3, 0xFB, 0xF0, 0xD9, 0x45, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0)
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8091_A2B3_C4D5_E6F7);
+    }
+
+    #[test]
+    fn bmi2_variable_shift_aliases_destination_source_and_count() {
+        // shlx edx, edx, edx. Starting at one, the count and source are both
+        // one, so the result is two even though all three operands alias.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x69, 0xF7, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 1);
+        });
+        assert_eq!(state.get(Register::Rdx), 2);
+    }
+
+    #[test]
+    fn bmi2_memory_sources_use_checked_accesses_and_match_the_interpreter() {
+        // shlx r10d, dword [rsi + rdi*4 + 16], r12d.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x19, 0xF7, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 5);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 0x1234_5678).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x468A_CF00);
+
+        // sarx r10, qword [rsi + rdi*4 + 16], r12.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x9A, 0xF7, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 13);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0xEDCB_A987_6543_2110).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xFFFF_6E5D_4C3B_2A19);
+
+        // rorx r10d, dword [rsi + rdi*4 + 16], 37.
+        let state = assert_native_bmi(
+            &[0xC4, 0x63, 0x7B, 0xF0, 0x54, 0xBE, 0x10, 0x25, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 0x1234_5678).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xC091_A2B3);
+    }
+
+    #[test]
+    fn mulx_is_native_and_matches_the_interpreter() {
+        // mulx ebx, r9d, ecx. High bits of the implicit EDX multiplier and
+        // ECX multiplicand do not participate in the 32-bit product.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x33, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xAAAA_AAAA_FFFF_FFFF);
+            cpu.set(Register::Rcx, 0x5555_5555_FFFF_FFFF);
+        });
+        assert_eq!(state.get(Register::R9), 1);
+        assert_eq!(state.get(Register::Rbx), 0xFFFF_FFFE);
+
+        // mulx rbx, r9, rcx: RBX receives the high half and R9 the low half.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB3, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, u64::MAX);
+            cpu.set(Register::Rcx, u64::MAX);
+        });
+        assert_eq!(state.get(Register::R9), 1);
+        assert_eq!(state.get(Register::Rbx), u64::MAX - 1);
+    }
+
+    #[test]
+    fn mulx_aliased_destinations_write_low_before_high() {
+        // mulx ebx, ebx, ecx. When both destinations are EBX, the low write
+        // happens first and the high half remains visible.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x63, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, u64::MAX);
+            cpu.set(Register::Rcx, u64::MAX);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xFFFF_FFFE);
+    }
+
+    #[test]
+    fn mulx_memory_sources_are_checked_before_any_destination_write() {
+        // mulx r10d, r12d, dword [rsi + rdi*4 + 16].
+        let code = [0xC4, 0x62, 0x1B, 0xF6, 0x54, 0xBE, 0x10, 0xF4];
+        let state = assert_native_bmi(&code, |cpu, memory| {
+            cpu.set(Register::Rsi, 0x1FF0);
+            cpu.set(Register::Rdi, 0);
+            cpu.set(Register::Rdx, 0xAAAA_AAAA_FFFF_FFFF);
+            memory
+                .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory.write_u32(0x2000, 0xFFFF_FFFF).unwrap();
+        });
+        assert_eq!(state.get(Register::R12), 1);
+        assert_eq!(state.get(Register::R10), 0xFFFF_FFFE);
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x1FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::Rdx, u64::MAX);
+        cpu.set(Register::R10, 0x1111_2222_3333_4444);
+        cpu.set(Register::R12, 0x5555_6666_7777_8888);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x2000))
+        );
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        assert_eq!(result.final_state.get(Register::R10), 0x1111_2222_3333_4444);
+        assert_eq!(result.final_state.get(Register::R12), 0x5555_6666_7777_8888);
+    }
+
+    #[test]
+    fn pdep_pext_edge_masks_are_native_and_match_the_interpreter() {
+        // pdep ebx, r9d, ecx: low source bits deposit into the sparse mask.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x33, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF);
+            cpu.set(Register::Rcx, 0xAAAA_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xAAAA_AAAA);
+
+        // pext ebx, r9d, ecx compresses the alternating masked bits.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x32, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF);
+            cpu.set(Register::Rcx, 0xAAAA_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xFFFF);
+
+        // pdep rbx, r9, rcx: the low source bit reaches the top mask bit.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB3, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1);
+            cpu.set(Register::Rcx, 0x8000_0000_0000_0000);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8000_0000_0000_0000);
+
+        // pext rbx, r9, rcx: the top masked source bit compresses to bit zero.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB2, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x8000_0000_0000_0000);
+            cpu.set(Register::Rcx, 0x8000_0000_0000_0000);
+        });
+        assert_eq!(state.get(Register::Rbx), 1);
+
+        // A zero mask terminates either loop without touching flags or writing
+        // a nonzero destination.
+        for op in [0x33, 0x32] {
+            let state = assert_native_bmi(&[0xC4, 0xE2, op, 0xF5, 0xD9, 0xF4], |cpu, _| {
+                cpu.set(Register::R9, u64::MAX);
+                cpu.set(Register::Rcx, 0);
+                cpu.set(Register::Rbx, 0xFFFF_FFFF);
+            });
+            assert_eq!(state.get(Register::Rbx), 0);
+        }
+    }
+
+    #[test]
+    fn pdep_pext_alias_and_memory_mask_are_native() {
+        // pdep edx, edx, edx. The all-equal source/mask reads happen before the
+        // one destination write.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x6B, 0xF5, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xF0);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+
+        // pext edx, edx, edx compresses the four set bits to 0xF.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x6A, 0xF5, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xF0);
+        });
+        assert_eq!(state.get(Register::Rdx), 0xF);
+
+        // pext r10d, r12d, dword [rsi + rdi*4 + 16]. The checked memory mask is
+        // read before the destination write.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x1A, 0xF5, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 0xB);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 5).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 1);
+    }
+
+    #[test]
+    fn tzcnt_lzcnt_widths_zero_sources_and_flags_are_native() {
+        // tzcnt ebx, r9d: only the low 32 bits participate; their bit 4 gives
+        // count 4, so CF and ZF both clear.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF_0000_0010);
+        });
+        assert_eq!(state.get(Register::Rbx), 4);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // A zero low 32-bit source clamps the count to the operand width and
+        // sets CF. Bits above the operand must not make the source nonzero.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 32);
+        });
+        assert_eq!(state.get(Register::Rbx), 32);
+        assert!(state.flags.cf && !state.flags.zf);
+
+        // lzcnt bx, r9w counts in exactly 16 bits and preserves the upper 48
+        // destination bits, as a 16-bit register write requires.
+        let state = assert_native_bmi(&[0x66, 0xF3, 0x41, 0x0F, 0xBD, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1_0000_0008);
+            cpu.set(Register::Rbx, 0x1122_3344_5566_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x1122_3344_5566_000C);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // lzcnt rbx, r9 with the top bit set has count zero, so ZF is set and
+        // CF remains clear.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xBD, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 63);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // A zero 64-bit source counts the whole width and sets CF.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0);
+        });
+        assert_eq!(state.get(Register::Rbx), 64);
+        assert!(state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn tzcnt_memory_source_is_checked_before_any_commit() {
+        // tzcnt r10, qword [rsi + rdi*4 + 16].
+        let state = assert_native_bmi(
+            &[0xF3, 0x4C, 0x0F, 0xBC, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x8000).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 15);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // The same form at an unmapped address faults before the destination
+        // or flags change.
+        let code = [0xF3, 0x4C, 0x0F, 0xBC, 0x54, 0xBE, 0x10, 0xF4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x8FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::R10, 0x1122);
+        cpu.flags.cf = false;
+        cpu.flags.zf = false;
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(cpu.get(Register::R10), 0x1122);
+        assert!(!cpu.flags.cf && !cpu.flags.zf);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+    }
+
+    #[test]
+    fn popcnt_widths_dense_zero_sources_and_flags_are_native() {
+        // popcnt ebx, r9d: only the low 32 dense bits count, even when the
+        // architectural register has one bits above them.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+            cpu.flags.sf = true;
+            cpu.flags.pf = true;
+            cpu.flags.af = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 32);
+        assert!(!state.flags.zf);
+        assert!(!state.flags.cf && !state.flags.of && !state.flags.sf);
+        assert!(!state.flags.pf && !state.flags.af);
+
+        // A zero low 32-bit source counts zero, sets ZF, and clears the other
+        // five flags even though the high register bits are nonzero.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX << 32);
+            cpu.flags.cf = true;
+            cpu.flags.zf = false;
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.zf && !state.flags.cf);
+
+        // popcnt bx, r9w counts exactly 16 bits and preserves the upper 48
+        // destination bits.
+        let state = assert_native_bmi(&[0x66, 0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1_0000_F00F);
+            cpu.set(Register::Rbx, 0x1122_3344_5566_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x1122_3344_5566_0008);
+
+        // popcnt rbx, r9 counts both the low and high set bits of a 64-bit
+        // sparse source.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, (1u64 << 63) | 1);
+        });
+        assert_eq!(state.get(Register::Rbx), 2);
+        assert!(!state.flags.zf);
+    }
+
+    #[test]
+    fn popcnt_memory_source_is_checked_before_any_commit() {
+        // popcnt r10, qword [rsi + rdi*4 + 16].
+        let state = assert_native_bmi(
+            &[0xF3, 0x4C, 0x0F, 0xB8, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0xF0F0_F0F0_F0F0_F0F0).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 32);
+
+        // An unmapped source leaves the destination and every flag unchanged.
+        let code = [0xF3, 0x4C, 0x0F, 0xB8, 0x54, 0xBE, 0x10, 0xF4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x8FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::R10, 0x1122);
+        cpu.flags.cf = true;
+        cpu.flags.zf = false;
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(cpu.get(Register::R10), 0x1122);
+        assert!(cpu.flags.cf && !cpu.flags.zf);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+    }
+
+    #[test]
+    fn andn_register_memory_alias_widths_and_flags_are_native() {
+        // andn ebx, r9d, ecx = ~r9d & ecx.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x30, 0xF2, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF_0000_00F0);
+            cpu.set(Register::Rcx, 0x0000_0000_0000_0FFF);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF0F);
+        assert!(!state.flags.cf && !state.flags.of);
+        assert!(!state.flags.zf && !state.flags.sf);
+
+        // The same-register alias still uses the original value for both
+        // inputs, so the result is zero and ZF is set.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x68, 0xF2, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0x1234_5678);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+        assert!(state.flags.zf && !state.flags.sf);
+
+        // andn r10, r12, qword [rsi + rdi*4 + 16].
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x98, 0xF2, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::R12, 0x00FF_00FF_00FF_00FF);
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x8000_0000_F0F0_F0F0).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x8000_0000_F000_F000);
+        assert!(state.flags.sf && !state.flags.zf);
+    }
+
+    #[test]
+    fn bls_operations_flags_widths_alias_and_memory_are_native() {
+        // blsi ebx, r9d isolates bit 3 of 0x18 and sets CF for nonzero input.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x18);
+        });
+        assert_eq!(state.get(Register::Rbx), 8);
+        assert!(state.flags.cf && !state.flags.zf && !state.flags.sf && !state.flags.of);
+
+        // blsmsk ebx, r9d forms (source-1)^source. Its ZF is architecturally
+        // clear even though the operation is in the same group.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xD1, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 8);
+            cpu.flags.cf = false;
+            cpu.flags.zf = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 15);
+        assert!(!state.flags.cf && !state.flags.zf && !state.flags.sf);
+
+        // blsr ebx, r9d with a zero input produces zero, sets both CF and ZF,
+        // and respects the low 32 input bits rather than high register bits.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xC9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 32);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.cf && state.flags.zf && !state.flags.sf);
+
+        // blsi rbx, r9 keeps the full 64-bit high bit and reports it in SF.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xE0, 0xF3, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 63);
+        });
+        assert_eq!(state.get(Register::Rbx), 1u64 << 63);
+        assert!(state.flags.cf && !state.flags.zf && state.flags.sf);
+
+        // blsr edx, edx reads its source before overwriting the same register.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x68, 0xF3, 0xCA, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 8);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // blsi r10, qword [rsi + rdi*4 + 16] uses the checked memory source.
+        let state = assert_native_bmi(
+            &[0xC4, 0xE2, 0xA8, 0xF3, 0x5C, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x30).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x10);
+        assert!(state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn bextr_bzhi_boundaries_flags_memory_and_alias_are_native() {
+        // bextr ebx, r9d, ecx with START=4 and LENGTH=8 extracts the low
+        // byte beginning at bit 4.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xABCD_EF12);
+            cpu.set(Register::Rcx, 0x0804);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+            cpu.flags.sf = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF1);
+        assert!(!state.flags.cf && !state.flags.of && !state.flags.zf);
+        assert!(state.flags.sf, "BEXTR does not write SF");
+
+        // LENGTH zero is an empty extraction: zero result and ZF, with CF/OF
+        // clear regardless of the source.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.set(Register::Rcx, 0x0004);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.zf && !state.flags.cf && !state.flags.of);
+
+        // bzhi ebx, r9d, ecx with index 8 keeps exactly the low byte.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xABCD_EF12);
+            cpu.set(Register::Rcx, 8);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x12);
+        assert!(!state.flags.cf && !state.flags.zf && !state.flags.sf);
+
+        // Index zero clears every bit in range without setting CF.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.set(Register::Rcx, 0);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // Index 40 is outside a 32-bit operand, so the source is unchanged
+        // and CF is set.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x8000_0001);
+            cpu.set(Register::Rcx, 40);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8000_0001);
+        assert!(state.flags.cf && !state.flags.zf && state.flags.sf);
+
+        // bextr edx, edx, edx reads source and control before overwriting the
+        // shared destination.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x68, 0xF7, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0x0804);
+        });
+        assert_eq!(state.get(Register::Rdx), 0x80);
+
+        // bzhi r10, qword [rsi + rdi*4 + 16], r12 uses a checked memory source.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x98, 0xF5, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 16);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x0000_0000_0001_2345).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x2345);
+        assert!(!state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn crc32_widths_initial_values_aliases_and_memory_are_native() {
+        if !crc32_native_available() {
+            return;
+        }
+
+        // crc32 ebx, r9b uses only the low source byte and the low 32 bits of
+        // the initial destination CRC.
+        let state = assert_native_bmi(&[0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0xFFFF_FFFF_1234_5678);
+            cpu.set(Register::R9, 0xFFFF_FFFF_FFFF_FF9A);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x0219_ECBB);
+
+        // crc32 ebx, r9w consumes the word low byte first.
+        let state = assert_native_bmi(
+            &[0x66, 0xF2, 0x41, 0x0F, 0x38, 0xF1, 0xD9, 0xF4],
+            |cpu, _| {
+                cpu.set(Register::Rbx, 0x89AB_CDEF);
+                cpu.set(Register::R9, 0xFFFF_0000_BEAF);
+            },
+        );
+        assert_eq!(state.get(Register::Rbx), 0x9DDF_E856);
+
+        // crc32 ebx, r9d consumes all four bytes little-endian.
+        let state = assert_native_bmi(&[0xF2, 0x41, 0x0F, 0x38, 0xF1, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, u64::from(u32::MAX));
+            cpu.set(Register::R9, 0x1234_5678);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x4DEC_E20C);
+
+        // crc32 rbx, r9 consumes eight bytes and zero-extends the 32-bit CRC
+        // into the 64-bit destination.
+        let state = assert_native_bmi(&[0xF2, 0x49, 0x0F, 0x38, 0xF1, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0xFFFF_FFFF_1234_5678);
+            cpu.set(Register::R9, 0x0123_4567_89AB_CDEF);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xA3D2_07BE);
+
+        // crc32 edx, edx reads the initial CRC and source before overwriting
+        // the shared register.
+        let state = assert_native_bmi(&[0xF2, 0x0F, 0x38, 0xF1, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0x1234_5678);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+
+        // crc32 ebx, ah exercises the high-byte register path before masking.
+        let state = assert_native_bmi(&[0xF2, 0x0F, 0x38, 0xF0, 0xDC, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0);
+            cpu.set(Register::Rax, 0x7700);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xA552_30E6);
+
+        // crc32 r10, qword [rsi + rdi*4 + 16] uses the checked memory source.
+        let state = assert_native_bmi(
+            &[0xF2, 0x4C, 0x0F, 0x38, 0xF1, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::R10, 0);
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x0123_4567_89AB_CDEF).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xE998_6AA9);
+    }
+
+    #[test]
+    fn register_cmpxchg_widths_aliases_and_high_bytes_are_native() {
+        // cmpxchg ebx, ecx: mismatch loads the old destination into EAX.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1000);
+            cpu.set(Register::Rbx, 0x2000);
+            cpu.set(Register::Rcx, 0xDEAD_BEEF);
+        });
+        assert_eq!(state.get(Register::Rax), 0x2000);
+        assert_eq!(state.get(Register::Rbx), 0x2000);
+        assert!(!state.flags.zf);
+
+        // cmpxchg ebx, ecx: equality stores the source and sets ZF.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.set(Register::Rbx, 0x2000);
+            cpu.set(Register::Rcx, 0xDEAD_BEEF);
+        });
+        assert_eq!(state.get(Register::Rax), 0x2000);
+        assert_eq!(state.get(Register::Rbx), 0xDEAD_BEEF);
+        assert!(state.flags.zf);
+
+        // cmpxchg rbx, rcx: a 64-bit boundary comparison exercises SF/OF.
+        let state = assert_native_bmi(&[0x48, 0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x8000_0000_0000_0000);
+            cpu.set(Register::Rbx, 1);
+            cpu.set(Register::Rcx, 0x1234_5678_9ABC_DEF0);
+        });
+        assert_eq!(state.get(Register::Rax), 1);
+        assert_eq!(state.get(Register::Rbx), 1);
+        assert!(!state.flags.sf);
+        assert!(state.flags.of);
+
+        // cmpxchg bx, cx: word sign/overflow come from bit 15, not bit 31.
+        assert_native_bmi(&[0x66, 0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x8000);
+            cpu.set(Register::Rbx, 1);
+            cpu.set(Register::Rcx, 0xBEEF);
+        });
+
+        // cmpxchg ah, bl: the accumulator is AL while the destination is the
+        // high byte of RAX. The comparison and partial writes must stay apart.
+        let state = assert_native_bmi(&[0x0F, 0xB0, 0xDC, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1122_3344_5566_7777);
+            cpu.set(Register::Rbx, 0x99);
+        });
+        assert_eq!(state.get(Register::Rax), 0x1122_3344_5566_9977);
+        assert!(state.flags.zf);
+
+        // cmpxchg eax, edx aliases the accumulator and destination. Equality is
+        // certain and the shared register must end as the source, not the old
+        // accumulator value.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xD0, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1234_5678);
+            cpu.set(Register::Rdx, 0xCAFE_BABE);
+        });
+        assert_eq!(state.get(Register::Rax), 0xCAFE_BABE);
+        assert!(state.flags.zf);
+
+        // Memory destinations and locked forms deliberately remain on the
+        // shared semantics until guest memory has an atomic backing design.
+        let bytes = [0x0F, 0xB1, 0x08];
+        let memory_insn = decode(ENTRY, |address| {
+            bytes.get((address - ENTRY) as usize).copied().ok_or(())
+        })
+        .unwrap();
+        assert!(!is_native(&memory_insn));
+    }
+
+    #[test]
+    fn lea_widths_sib_and_segment_override_match_the_interpreter() {
+        // lea eax, [rbx+rcx*4-0x80]
+        let state = assert_both_engines(&[0x8D, 0x44, 0x8B, 0x80, 0xF4], |cpu| {
+            cpu.set(Register::Rax, u64::MAX);
+            cpu.set(Register::Rbx, 0x1000);
+            cpu.set(Register::Rcx, 3);
+        });
+        assert_eq!(state.get(Register::Rax), 0xF8C);
+
+        // lea ax, [rbx+rcx*8+0x1234]; the upper 48 bits are preserved.
+        let state = assert_both_engines(&[0x66, 0x8D, 0x84, 0xCB, 0x34, 0x12, 0, 0, 0xF4], |cpu| {
+            cpu.set(Register::Rax, 0x1122_3333_5555_AAAA);
+            cpu.set(Register::Rbx, 0x1000);
+            cpu.set(Register::Rcx, 2);
+        });
+        assert_eq!(state.get(Register::Rax), 0x1122_3333_5555_2244);
+
+        // lea rax, [r13+r12*4+0x10]: REX.X and REX.B extend the SIB indexes.
+        let state = assert_both_engines(&[0x4B, 0x8D, 0x44, 0xA5, 0x10, 0xF4], |cpu| {
+            cpu.set(Register::R12, 0x10);
+            cpu.set(Register::R13, 0x2000);
+        });
+        assert_eq!(state.get(Register::Rax), 0x2050);
+
+        // lea rax, fs:[rbx-0x10]: LEA computes an effective address and so
+        // ignores the segment base that a memory access would add.
+        let state = assert_both_engines(&[0x64, 0x48, 0x8D, 0x43, 0xF0, 0xF4], |cpu| {
+            cpu.set(Register::Rbx, 0x3000);
+            cpu.fs_base = 0x4000;
+        });
+        assert_eq!(state.get(Register::Rax), 0x2FF0);
+    }
+
+    #[test]
+    fn rip_relative_lea_uses_the_end_of_the_instruction_for_either_displacement() {
+        // lea rax, [rip+0x10]: end ENTRY+7, positive displacement.
+        let state = assert_both_engines(&[0x48, 0x8D, 0x05, 0x10, 0, 0, 0, 0xF4], |_| {});
+        assert_eq!(state.get(Register::Rax), ENTRY + 7 + 0x10);
+
+        // lea rax, [rip-0x10]: the sign-extended disp32 wraps below ENTRY.
+        let state = assert_both_engines(&[0x48, 0x8D, 0x05, 0xF0, 0xFF, 0xFF, 0xFF, 0xF4], |_| {});
+        assert_eq!(state.get(Register::Rax), ENTRY + 7 - 0x10);
+
+        // lea eax, [rip-8]: the 32-bit result zero-extends the wrapped address.
+        let state = assert_both_engines(&[0x8D, 0x05, 0xF8, 0xFF, 0xFF, 0xFF, 0xF4], |_| {});
+        assert_eq!(state.get(Register::Rax), ENTRY + 6 - 8);
+
+        // lea ax, [rip-0x200]: a 16-bit write keeps the upper 48 bits.
+        let state = assert_both_engines(&[0x66, 0x8D, 0x05, 0x00, 0xFE, 0xFF, 0xFF, 0xF4], |cpu| {
+            cpu.set(Register::Rax, 0x1122_3333_5555_AAAA)
+        });
+        assert_eq!(
+            state.get(Register::Rax),
+            0x1122_3333_5555_0000 | (ENTRY + 7 - 0x200)
+        );
+    }
+
+    // FS/GS segment override regression tests from #280 (#72), restored after a
+    // merge-conflict resolution dropped them.
+    /// A segment-relative store and load through the FS base.
+    ///
+    /// The encodings are `mov [fs:0x8], rbx` (64 48 89 1C 25 08 00 00 00)
+    /// and `mov rdx, [fs:0x8]` (64 48 8B 14 25 08 00 00 00), as produced by
+    /// LLVM 23.1.6 `llvm-mc -show-encoding`. The SIB byte 0x25 selects "no
+    /// index" and "no base", so the address is the FS base plus the
+    /// displacement 8.
+    ///
+    /// Per Intel SDM Volume 3A section 3.4.4 the linear address is
+    /// `(FS or GS).base + index + displacement`, so the store must land at
+    /// `FS_BASE + 8`.
+    #[test]
+    fn fs_segment_override_adds_the_fs_base_to_the_address() {
+        let code = [
+            0x64, 0x48, 0x89, 0x1C, 0x25, 0x08, 0x00, 0x00, 0x00, // mov [fs:0x8], rbx
+            0x64, 0x48, 0x8B, 0x14, 0x25, 0x08, 0x00, 0x00, 0x00, // mov rdx, [fs:0x8]
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        const FS_BASE: u64 = 0x7000;
+        const GS_BASE: u64 = 0x8000;
+        const STORED_VALUE: u64 = 0x1122_3344_5566_7788;
+        cpu.fs_base = FS_BASE;
+        cpu.gs_base = GS_BASE;
+        cpu.set(Register::Rbx, STORED_VALUE);
+        memory
+            .map_region(FS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(GS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        // The store landed at the FS base plus the displacement, not at the
+        // bare displacement and not at the GS base. The bare displacement
+        // address 8 is not mapped at all, so reaching it would have faulted.
+        assert_eq!(memory.read_u64(FS_BASE + 8).unwrap(), STORED_VALUE);
+        assert_eq!(memory.read_u64(GS_BASE + 8).unwrap(), 0);
+        // The load read back the same location.
+        assert_eq!(result.final_state.get(Register::Rdx), STORED_VALUE);
+    }
+
+    /// A RIP-relative segment-relative store adds the segment base too.
+    ///
+    /// The encoding is `mov [fs:(%rip)], rbx` (64 48 89 1D 00 00 00 00), as
+    /// produced by LLVM 23.1.6 `llvm-mc -show-encoding`. The displacement is
+    /// zero, so the address is the address of the next instruction plus the
+    /// FS base.
+    ///
+    /// The segment base is added to the effective address for every addressing
+    /// form, so this must land at `FS_BASE + ENTRY + 8` and not at the bare
+    /// RIP-relative address.
+    #[test]
+    fn rip_relative_segment_override_adds_the_segment_base() {
+        let code = [
+            0x64, 0x48, 0x89, 0x1D, 0x00, 0x00, 0x00, 0x00, // mov [fs:(%rip)], rbx
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        const FS_BASE: u64 = 0x7000;
+        const STORED_VALUE: u64 = 0x1122_3344_5566_7788;
+        cpu.fs_base = FS_BASE;
+        cpu.set(Register::Rbx, STORED_VALUE);
+        // The segment-adjusted address is FS_BASE + ENTRY + 8, so the region
+        // has to reach that far.
+        memory
+            .map_region(FS_BASE, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        // The instruction is 8 bytes long, so the next instruction is at
+        // ENTRY + 8 and the displacement of zero makes that the offset.
+        assert_eq!(memory.read_u64(FS_BASE + ENTRY + 8).unwrap(), STORED_VALUE);
+    }
+
+    /// The two execution paths must agree on segment-relative addressing.
+    ///
+    /// The native DBT translator and the software interpreter are separate
+    /// implementations of the same guest semantics, so a program that uses a
+    /// segment override must produce the same result and the same memory
+    /// writes under both.
+    ///
+    /// The encodings are `mov [fs:0x8], rbx` (64 48 89 1C 25 08 00 00 00),
+    /// `mov [gs:0x10], rbx` (65 48 89 1C 25 10 00 00 00),
+    /// `mov rdx, [fs:0x8]` (64 48 8B 14 25 08 00 00 00) and
+    /// `mov rsi, [gs:0x10]` (65 48 8B 34 25 10 00 00 00), as produced by
+    /// LLVM 23.1.6 `llvm-mc -show-encoding`.
+    #[test]
+    fn interpreter_and_native_dbt_agree_on_segment_relative_addressing() {
+        const CODE: [u8; 37] = [
+            0x64, 0x48, 0x89, 0x1C, 0x25, 0x08, 0x00, 0x00, 0x00, // mov [fs:0x8], rbx
+            0x65, 0x48, 0x89, 0x1C, 0x25, 0x10, 0x00, 0x00, 0x00, // mov [gs:0x10], rbx
+            0x64, 0x48, 0x8B, 0x14, 0x25, 0x08, 0x00, 0x00, 0x00, // mov rdx, [fs:0x8]
+            0x65, 0x48, 0x8B, 0x34, 0x25, 0x10, 0x00, 0x00, 0x00, // mov rsi, [gs:0x10]
+            0xF4, // hlt
+        ];
+        const FS_BASE: u64 = 0x7000;
+        const GS_BASE: u64 = 0x8000;
+        const STORED_VALUE: u64 = 0x1122_3344_5566_7788;
+
+        // The native DBT path.
+        let (mut engine, mut cpu, mut memory) = fixture(&CODE);
+        cpu.fs_base = FS_BASE;
+        cpu.gs_base = GS_BASE;
+        cpu.set(Register::Rbx, STORED_VALUE);
+        memory
+            .map_region(FS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(GS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let native = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(native.exit_reason, ExitReason::Halt);
+        let native_memory = memory;
+
+        // The software interpreter path over the same program.
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, CODE.len(), MemoryPermissions::READ_EXECUTE, &CODE)
+            .unwrap();
+        memory
+            .map_region(FS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(GS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(ENTRY, 0);
+        cpu.fs_base = FS_BASE;
+        cpu.gs_base = GS_BASE;
+        cpu.set(Register::Rbx, STORED_VALUE);
+        let mut interp = crate::cpu::Interpreter::new(cpu, &mut memory, 16);
+        let interpreted = interp.run();
+
+        assert_eq!(interpreted.exit_reason, native.exit_reason);
+        assert_eq!(interpreted.final_state, native.final_state);
+        assert_eq!(
+            memory.read_u64(FS_BASE + 8).unwrap(),
+            native.final_state.get(Register::Rbx)
+        );
+        assert_eq!(
+            memory.read_u64(GS_BASE + 0x10).unwrap(),
+            native.final_state.get(Register::Rbx)
+        );
+        // The bytes each path left in guest memory must be identical, not only the
+        // two words checked above.
+        for base in [FS_BASE, GS_BASE] {
+            assert_eq!(
+                region_bytes(&native_memory, base, 0x100),
+                region_bytes(&memory, base, 0x100),
+                "segment region at {base:#x}"
+            );
+        }
+    }
+
+    fn region_bytes(memory: &GuestMemory, base: u64, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        memory.read_bytes(base, &mut bytes).unwrap();
+        bytes
+    }
+
+    /// FS and GS RIP-relative loads and stores with positive and negative
+    /// displacements. The effective address is the segment base plus the address of
+    /// the next instruction plus the signed disp32 (AMD64 APM vol. 1, RIP-relative
+    /// addressing; FS/GS overrides still apply in 64-bit mode). Each expected address
+    /// below is worked out by hand from that rule.
+    const RIP_CODE: [u8; 33] = [
+        // 0x1000: mov fs:[rip - 0x100], rbx   -> FS + 0x1008 - 0x100 = FS + 0x0F08
+        0x64, 0x48, 0x89, 0x1D, 0x00, 0xFF, 0xFF, 0xFF,
+        // 0x1008: mov gs:[rip + 0x40], rbx    -> GS + 0x1010 + 0x40 = GS + 0x1050
+        0x65, 0x48, 0x89, 0x1D, 0x40, 0x00, 0x00, 0x00,
+        // 0x1010: mov rdx, fs:[rip - 0x28]    -> FS + 0x1018 - 0x28 = FS + 0x0FF0
+        0x64, 0x48, 0x8B, 0x15, 0xD8, 0xFF, 0xFF, 0xFF,
+        // 0x1018: mov rsi, gs:[rip + 0x20]    -> GS + 0x1020 + 0x20 = GS + 0x1040
+        0x65, 0x48, 0x8B, 0x35, 0x20, 0x00, 0x00, 0x00, // 0x1020: hlt
+        0xF4,
+    ];
+    const RIP_FS: u64 = 0x10_0000;
+    const RIP_GS: u64 = 0x20_0000;
+    const RIP_STORED: u64 = 0x0102_0304_0506_0708;
+    const RIP_FS_SEED: u64 = 0xA1A2_A3A4_A5A6_A7A8;
+    const RIP_GS_SEED: u64 = 0xB1B2_B3B4_B5B6_B7B8;
+
+    fn rip_setup(cpu: &mut CpuState, memory: &mut GuestMemory) {
+        cpu.fs_base = RIP_FS;
+        cpu.gs_base = RIP_GS;
+        cpu.set(Register::Rbx, RIP_STORED);
+        for base in [RIP_FS, RIP_GS] {
+            memory
+                .map_region(base, 0x2000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory.write_u64(RIP_FS + 0x0FF0, RIP_FS_SEED).unwrap();
+        memory.write_u64(RIP_GS + 0x1040, RIP_GS_SEED).unwrap();
+    }
+
+    fn check_rip_results(state: &CpuState, memory: &GuestMemory, path: &str) {
+        assert_eq!(
+            memory.read_u64(RIP_FS + 0x0F08).unwrap(),
+            RIP_STORED,
+            "{path}: FS store, negative disp"
+        );
+        assert_eq!(
+            memory.read_u64(RIP_GS + 0x1050).unwrap(),
+            RIP_STORED,
+            "{path}: GS store, positive disp"
+        );
+        assert_eq!(
+            state.get(Register::Rdx),
+            RIP_FS_SEED,
+            "{path}: FS load, negative disp"
+        );
+        assert_eq!(
+            state.get(Register::Rsi),
+            RIP_GS_SEED,
+            "{path}: GS load, positive disp"
+        );
+    }
+
+    #[test]
+    fn fs_and_gs_rip_relative_loads_and_stores_use_the_segment_base() {
+        let (mut engine, mut cpu, mut memory) = fixture(&RIP_CODE);
+        rip_setup(&mut cpu, &mut memory);
+        let native = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(native.exit_reason, ExitReason::Halt);
+        check_rip_results(&native.final_state, &memory, "native DBT");
+    }
+
+    #[test]
+    fn interpreter_and_native_dbt_agree_on_rip_relative_segment_accesses() {
+        let (mut engine, mut cpu, mut native_memory) = fixture(&RIP_CODE);
+        rip_setup(&mut cpu, &mut native_memory);
+        let native = engine.run(&mut cpu, &mut native_memory, 16);
+
+        let (_, mut cpu, mut memory) = fixture(&RIP_CODE);
+        rip_setup(&mut cpu, &mut memory);
+        let interpreted = crate::cpu::Interpreter::new(cpu, &mut memory, 16).run();
+
+        assert_eq!(interpreted.exit_reason, native.exit_reason);
+        assert_eq!(interpreted.final_state, native.final_state);
+        check_rip_results(&interpreted.final_state, &memory, "interpreter");
+        for base in [RIP_FS, RIP_GS] {
+            assert_eq!(
+                region_bytes(&native_memory, base, 0x2000),
+                region_bytes(&memory, base, 0x2000),
+                "segment region at {base:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn rip_relative_segment_faults_report_the_segment_adjusted_address() {
+        // One instruction per case, with nothing mapped at either segment base.
+        let cases: [(&[u8], u64); 4] = [
+            // mov fs:[rip - 0x10], rbx   -> FS + 0x1008 - 0x10
+            (
+                &[0x64, 0x48, 0x89, 0x1D, 0xF0, 0xFF, 0xFF, 0xFF, 0xF4],
+                RIP_FS + 0x0FF8,
+            ),
+            // mov gs:[rip + 0x30], rbx   -> GS + 0x1008 + 0x30
+            (
+                &[0x65, 0x48, 0x89, 0x1D, 0x30, 0x00, 0x00, 0x00, 0xF4],
+                RIP_GS + 0x1038,
+            ),
+            // mov rdx, fs:[rip - 0x800]  -> FS + 0x1008 - 0x800
+            (
+                &[0x64, 0x48, 0x8B, 0x15, 0x00, 0xF8, 0xFF, 0xFF, 0xF4],
+                RIP_FS + 0x0808,
+            ),
+            // mov rsi, gs:[rip + 0x8]    -> GS + 0x1008 + 0x8
+            (
+                &[0x65, 0x48, 0x8B, 0x35, 0x08, 0x00, 0x00, 0x00, 0xF4],
+                RIP_GS + 0x1010,
+            ),
+        ];
+        for (code, fault) in cases {
+            let expected = ExitReason::MemoryFault(MemoryError::UnmappedAddress(fault));
+            let (mut engine, mut cpu, mut memory) = fixture(code);
+            cpu.fs_base = RIP_FS;
+            cpu.gs_base = RIP_GS;
+            let native = engine.run(&mut cpu, &mut memory, 16);
+            assert_eq!(
+                native.exit_reason, expected,
+                "native DBT, fault at {fault:#x}"
+            );
+
+            let (_, mut cpu, mut memory) = fixture(code);
+            cpu.fs_base = RIP_FS;
+            cpu.gs_base = RIP_GS;
+            let interpreted = crate::cpu::Interpreter::new(cpu, &mut memory, 16).run();
+            assert_eq!(
+                interpreted.exit_reason, expected,
+                "interpreter, fault at {fault:#x}"
+            );
+        }
+    }
+
+    /// Both execution paths must agree when an instruction carries an FS and
+    /// a GS override together.
+    ///
+    /// The Intel SDM states that "the effect of redundant prefixes (more than
+    /// one prefix from a group) is undefined", and FS and GS are in the same
+    /// prefix group. The architecture therefore does not define which base
+    /// applies, so this test pins the local rule instead: both paths prefer
+    /// GS, and they must agree with each other.
+    ///
+    /// The encoding is `mov [fs:0x8], rbx` preceded by a GS override
+    /// (65 64 48 89 1C 25 08 00 00 00).
+    #[test]
+    fn redundant_fs_and_gs_overrides_are_handled_the_same_by_both_paths() {
+        const CODE: [u8; 11] = [
+            0x65, 0x64, 0x48, 0x89, 0x1C, 0x25, 0x08, 0x00, 0x00, 0x00, // mov [fs:0x8], rbx
+            0xF4, // hlt
+        ];
+        const FS_BASE: u64 = 0x7000;
+        const GS_BASE: u64 = 0x8000;
+        const STORED_VALUE: u64 = 0x1122_3344_5566_7788;
+
+        let (mut engine, mut cpu, mut memory) = fixture(&CODE);
+        cpu.fs_base = FS_BASE;
+        cpu.gs_base = GS_BASE;
+        cpu.set(Register::Rbx, STORED_VALUE);
+        memory
+            .map_region(FS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(GS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let native = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(native.exit_reason, ExitReason::Halt);
+
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, CODE.len(), MemoryPermissions::READ_EXECUTE, &CODE)
+            .unwrap();
+        memory
+            .map_region(FS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(GS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(ENTRY, 0);
+        cpu.fs_base = FS_BASE;
+        cpu.gs_base = GS_BASE;
+        cpu.set(Register::Rbx, STORED_VALUE);
+        let mut interp = crate::cpu::Interpreter::new(cpu, &mut memory, 16);
+        let interpreted = interp.run();
+
+        assert_eq!(interpreted.exit_reason, native.exit_reason);
+        assert_eq!(interpreted.final_state, native.final_state);
+        // The local rule prefers GS, so the store landed at the GS base.
+        assert_eq!(memory.read_u64(GS_BASE + 8).unwrap(), STORED_VALUE);
+        assert_eq!(memory.read_u64(FS_BASE + 8).unwrap(), 0);
+    }
+
+    /// The GS segment override adds the GS base, and distinct FS and GS bases
+    /// must not be confused with each other.
+    ///
+    /// The encodings are `mov [gs:0x8], rbx` (65 48 89 1C 25 08 00 00 00)
+    /// and `mov rdx, [gs:0x8]` (65 48 8B 14 25 08 00 00 00), as produced by
+    /// LLVM 23.1.6 `llvm-mc -show-encoding`.
+    #[test]
+    fn gs_segment_override_adds_the_gs_base_to_the_address() {
+        let code = [
+            0x65, 0x48, 0x89, 0x1C, 0x25, 0x08, 0x00, 0x00, 0x00, // mov [gs:0x8], rbx
+            0x65, 0x48, 0x8B, 0x14, 0x25, 0x08, 0x00, 0x00, 0x00, // mov rdx, [gs:0x8]
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        const FS_BASE: u64 = 0x7000;
+        const GS_BASE: u64 = 0x8000;
+        const STORED_VALUE: u64 = 0x1122_3344_5566_7788;
+        cpu.fs_base = FS_BASE;
+        cpu.gs_base = GS_BASE;
+        cpu.set(Register::Rbx, STORED_VALUE);
+        memory
+            .map_region(FS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(GS_BASE, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(memory.read_u64(GS_BASE + 8).unwrap(), STORED_VALUE);
+        // The FS base must be untouched.
+        assert_eq!(memory.read_u64(FS_BASE + 8).unwrap(), 0);
+        assert_eq!(result.final_state.get(Register::Rdx), STORED_VALUE);
+    }
+
+    /// A segment-relative access to an unmapped address must fault, and the
+    /// fault must report the segment-adjusted address.
+    ///
+    /// The encoding is `mov [fs:0x8], rbx` (64 48 89 1C 25 08 00 00 00).
+    /// The FS base points outside every mapped region, so the store faults at
+    /// `FS_BASE + 8`.
+    #[test]
+    fn segment_relative_access_to_an_unmapped_address_faults() {
+        let code = [
+            0x64, 0x48, 0x89, 0x1C, 0x25, 0x08, 0x00, 0x00, 0x00, // mov [fs:0x8], rbx
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        const FS_BASE: u64 = 0x7000;
+        cpu.fs_base = FS_BASE;
+        cpu.set(Register::Rbx, 0x1122_3344_5566_7788);
+        // No region is mapped at FS_BASE, so the segment-adjusted address
+        // FS_BASE + 8 is unmapped.
+
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(FS_BASE + 8))
+        );
+    }
+
+    /// Intel SDM Volume 1, section 3.4.3.1: for `SUB` and `CMP`, `CF` is the
+    /// borrow out of the most significant bit. `JB` is `CF = 1`, `JAE` is
+    /// `CF = 0`, `JBE` is `CF = 1 or ZF = 1` and `JA` is `CF = 0 and ZF = 0`.
+    ///
+    /// ARM64 reports the inverse: `SUBS` sets `C` when the subtraction does
+    /// *not* borrow, and its `HI`/`LS` conditions are defined on that same
+    /// inverted carry. These four x86 conditions therefore cannot be taken
+    /// from an ARM64 condition code without translating the borrow first,
+    /// which makes them the ones to pin at the boundaries.
+    /// One unsigned condition: the low nibble pair as encoded in the `0x70`
+    /// block, and the rule that decides it from CF and ZF.
+    type UnsignedCondition = (u8, fn(bool, bool) -> bool);
+
+    const UNSIGNED_CONDITIONS: [UnsignedCondition; 4] = [
+        (0x72, |cf, _zf| cf),        // JB, JC, JNAE
+        (0x73, |cf, _zf| !cf),       // JAE, JNB, JNC
+        (0x76, |cf, zf| cf || zf),   // JBE, JNA
+        (0x77, |cf, zf| !cf && !zf), // JA, JNBE
+    ];
+
+    /// Build `<op> eax, ebx` (or `rax, rbx`) followed by the short or near form
+    /// of `condition`. The not-taken path writes 1 to `ECX` and halts, the
+    /// taken path writes 2. A near branch targets offset 140, which a `disp8`
+    /// cannot reach, so the two encodings are exercised separately.
+    fn unsigned_branch_program(op: [u8; 2], condition: u8, wide: bool, near: bool) -> Vec<u8> {
+        let mut code = Vec::new();
+        if wide {
+            code.push(0x48); // REX.W
+        }
+        code.extend_from_slice(&op); // cmp/sub eax, ebx
+        let jcc = code.len();
+        if near {
+            // The near form is `0F 8x`, where x is the low nibble of the
+            // short form's opcode.
+            code.extend_from_slice(&[0x0F, 0x80 | (condition & 0x0F), 0, 0, 0, 0]);
+        } else {
+            code.extend_from_slice(&[condition, 0]);
+        }
+        code.extend_from_slice(&[0xB9, 1, 0, 0, 0]); // mov ecx, 1
+        code.push(0xF4); // hlt
+        let target = if near { 140 } else { code.len() };
+        while code.len() < target {
+            code.push(0x90); // nop
+        }
+        code.extend_from_slice(&[0xB9, 2, 0, 0, 0]); // mov ecx, 2
+        code.push(0xF4); // hlt
+        let next = jcc + if near { 6 } else { 2 };
+        let displacement = target as i64 - next as i64;
+        if near {
+            code[jcc + 2..jcc + 6].copy_from_slice(&(displacement as i32).to_le_bytes());
+        } else {
+            code[jcc + 1] = displacement as i8 as u8;
+        }
+        code
+    }
+
+    /// Run one branch program and return `(ecx, cf, zf)`.
+    fn run_unsigned_branch(code: &[u8], left: u64, right: u64) -> (u64, bool, bool) {
+        let (mut engine, mut cpu, mut memory) = fixture(code);
+        cpu.set(Register::Rax, left);
+        cpu.set(Register::Rbx, right);
+        let result = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        // Either the two-instruction taken path or the two-instruction
+        // not-taken path runs after the compare and the branch.
+        assert_eq!(result.instructions_executed, 4);
+        // The compare, the branch and the halting move all run as translated
+        // ARM64, not through the shared interpreter.
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        (cpu.get(Register::Rcx), cpu.flags.cf, cpu.flags.zf)
+    }
+
+    /// The four unsigned conditions, at both ends of the 32-bit and 64-bit
+    /// ranges, in the short and the near encoding. Expected flags and
+    /// outcomes come from the SDM rules above, not from the lowering.
+    #[test]
+    fn unsigned_branch_conditions_follow_the_borrow_at_every_boundary() {
+        const CMP: [u8; 2] = [0x39, 0xD8];
+        let cases: &[(bool, u64, u64)] = &[
+            // 32-bit: zero, one, equal operands, both ends of the range, and
+            // the pair where the sign bit flips but the unsigned order holds.
+            (false, 0, 0),
+            (false, 0, 1),
+            (false, 1, 0),
+            (false, 0xFFFF_FFFF, 0xFFFF_FFFF),
+            (false, 0xFFFF_FFFF, 0),
+            (false, 0, 0xFFFF_FFFF),
+            (false, 0x7FFF_FFFF, 0x8000_0000),
+            (false, 0x8000_0000, 0x7FFF_FFFF),
+            // The same boundaries at 64 bits, plus a subtraction that clears
+            // the sign bit without borrowing.
+            (true, 0, 0),
+            (true, 0, 1),
+            (true, 1, 0),
+            (true, u64::MAX, u64::MAX),
+            (true, u64::MAX, 0),
+            (true, 0, u64::MAX),
+            (true, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000),
+            (true, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF),
+            (true, 0x8000_0000_0000_0000, 1),
+        ];
+
+        for &(wide, left, right) in cases {
+            let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+            let (left, right) = (left & mask, right & mask);
+            // SDM: CF is the borrow out of the most significant bit, ZF is a
+            // zero result. Both follow from the operands alone.
+            let (cf, zf) = (left < right, left == right);
+            for &(condition, holds) in &UNSIGNED_CONDITIONS {
+                let taken = holds(cf, zf);
+                for &near in &[false, true] {
+                    let code = unsigned_branch_program(CMP, condition, wide, near);
+                    let (ecx, got_cf, got_zf) = run_unsigned_branch(&code, left, right);
+                    let case = format!(
+                        "{condition:#04x} {:#x} {:#x} {}",
+                        left,
+                        right,
+                        if near { "near" } else { "short" }
+                    );
+                    assert_eq!(got_cf, cf, "{case}: CF");
+                    assert_eq!(got_zf, zf, "{case}: ZF");
+                    assert_eq!(ecx, if taken { 2 } else { 1 }, "{case}: branch outcome");
+                }
+            }
+        }
+    }
+
+    /// `SUB` is the other producer of the carry these conditions read, and the
+    /// one where the ARM64 carry is inverted: `0 - 1` borrows, while
+    /// `0x8000_0000_0000_0000 - 1` does not borrow even though it clears the
+    /// sign bit.
+    #[test]
+    fn subtract_borrow_into_and_out_of_the_high_bit_feeds_the_unsigned_branches() {
+        const SUB: [u8; 2] = [0x29, 0xD8];
+        let cases: &[(bool, u64, u64)] = &[
+            (false, 0, 1),
+            (false, 0x8000_0000, 1),
+            (true, 0, 1),
+            (true, 0x8000_0000_0000_0000, 1),
+        ];
+
+        for &(wide, left, right) in cases {
+            let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+            let (left, right) = (left & mask, right & mask);
+            let (cf, zf) = (left < right, left == right);
+            for &(condition, holds) in &UNSIGNED_CONDITIONS {
+                let taken = holds(cf, zf);
+                for &near in &[false, true] {
+                    let code = unsigned_branch_program(SUB, condition, wide, near);
+                    let (ecx, got_cf, got_zf) = run_unsigned_branch(&code, left, right);
+                    let case = format!(
+                        "{condition:#04x} {:#x} {:#x} {}",
+                        left,
+                        right,
+                        if near { "near" } else { "short" }
+                    );
+                    assert_eq!(got_cf, cf, "{case}: CF");
+                    assert_eq!(got_zf, zf, "{case}: ZF");
+                    assert_eq!(ecx, if taken { 2 } else { 1 }, "{case}: branch outcome");
+                }
+            }
+        }
+    }
+
+    /// The carry these conditions read is produced in one translated block and
+    /// consumed in the next. A lowering that left it in the host's condition
+    /// flags would pass the single-block cases above and fail here.
+    #[test]
+    fn unsigned_branch_reads_flags_stored_by_a_previous_block() {
+        const CMP: [u8; 2] = [0x39, 0xD8];
+        let cases: &[(bool, u64, u64)] = &[
+            (false, 0, 0),                    // CF = 0, ZF = 1
+            (false, 0, 1),                    // CF = 1, ZF = 0
+            (false, 0xFFFF_FFFF, 0),          // CF = 0, ZF = 0
+            (true, 0x8000_0000_0000_0000, 1), // CF = 0 although the sign bit clears
+        ];
+
+        for &(wide, left, right) in cases {
+            let (cf, zf) = (left < right, left == right);
+            for &(condition, holds) in &UNSIGNED_CONDITIONS {
+                let taken = holds(cf, zf);
+                let code = unsigned_branch_program(CMP, condition, wide, false);
+                let (mut engine, mut cpu, mut memory) = fixture(&code);
+                cpu.set(Register::Rax, left);
+                cpu.set(Register::Rbx, right);
+
+                // One instruction per run: the compare is translated as a
+                // one-instruction block, so the branch is compiled separately
+                // and can only read the flags the first block stored.
+                let first = engine.run(&mut cpu, &mut memory, 1);
+                assert_eq!(first.exit_reason, ExitReason::StepLimitExceeded);
+                assert_eq!(cpu.rip, ENTRY + if wide { 3 } else { 2 });
+                assert_eq!((cpu.flags.cf, cpu.flags.zf), (cf, zf));
+
+                let second = engine.run(&mut cpu, &mut memory, 8);
+                assert_eq!(second.exit_reason, ExitReason::Halt);
+                assert_eq!(second.instructions_executed, 3);
+                assert_eq!(cpu.get(Register::Rcx), if taken { 2 } else { 1 });
+                assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+            }
+        }
+    }
+
+    // Direct block linking. Every program below is written for these tests;
+    // each runs on the interpreter and on fresh engines with and without links.
+
+    const LINK_DATA: u64 = 0x8000;
+    const LINK_DATA_LEN: usize = 0x40;
+    const LINK_STACK_TOP: u64 = 0x3_0000;
+
+    /// `code` at ENTRY, a small data region and a stack, all outside the code.
+    fn link_memory(code: &[u8], permissions: MemoryPermissions) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), permissions, code)
+            .unwrap();
+        let data: Vec<u8> = (0..LINK_DATA_LEN as u8).collect();
+        memory
+            .map_region_with_data(
+                LINK_DATA,
+                LINK_DATA_LEN,
+                MemoryPermissions::READ_WRITE,
+                &data,
+            )
+            .unwrap();
+        memory
+            .map_region(
+                LINK_STACK_TOP - 0x1000,
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        memory
+    }
+
+    /// One engine's run: its result, the data and stack bytes, and the link
+    /// counters (all zero for the interpreter).
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        exit_reason: ExitReason,
+        instructions_executed: usize,
+        final_state: CpuState,
+        data: Vec<u8>,
+        stack: Vec<u8>,
+    }
+
+    fn outcome(result: ExecutionResult, memory: &GuestMemory) -> Outcome {
+        Outcome {
+            exit_reason: result.exit_reason,
+            instructions_executed: result.instructions_executed,
+            final_state: result.final_state,
+            data: region_bytes(memory, LINK_DATA, LINK_DATA_LEN),
+            stack: region_bytes(memory, LINK_STACK_TOP - 0x1000, 0x1000),
+        }
+    }
+
+    fn link_cpu() -> CpuState {
+        CpuState::new(ENTRY, LINK_STACK_TOP)
+    }
+
+    fn interpreted(code: &[u8], permissions: MemoryPermissions, budget: usize) -> Outcome {
+        let mut memory = link_memory(code, permissions);
+        let result = crate::cpu::Interpreter::new(link_cpu(), &mut memory, budget).run();
+        outcome(result, &memory)
+    }
+
+    fn interpreted_with_cpu(
+        cpu: CpuState,
+        code: &[u8],
+        permissions: MemoryPermissions,
+        budget: usize,
+    ) -> Outcome {
+        let mut memory = link_memory(code, permissions);
+        let result = crate::cpu::Interpreter::new(cpu, &mut memory, budget).run();
+        outcome(result, &memory)
+    }
+
+    fn translated(
+        code: &[u8],
+        permissions: MemoryPermissions,
+        budget: usize,
+        linking: bool,
+    ) -> (Outcome, DbtEngine) {
+        translated_with_cpu(link_cpu(), code, permissions, budget, linking)
+    }
+
+    fn translated_with_cpu(
+        cpu: CpuState,
+        code: &[u8],
+        permissions: MemoryPermissions,
+        budget: usize,
+        linking: bool,
+    ) -> (Outcome, DbtEngine) {
+        let mut memory = link_memory(code, permissions);
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        engine.set_block_linking(linking);
+        let mut cpu = cpu;
+        let result = engine.run(&mut cpu, &mut memory, budget);
+        (outcome(result, &memory), engine)
+    }
+
+    /// Run `code` three ways, check that they agree, and return the linked
+    /// engine.
+    fn agree_three_ways(code: &[u8], permissions: MemoryPermissions, budget: usize) -> DbtEngine {
+        let expected = interpreted(code, permissions, budget);
+        let (unlinked, unlinked_engine) = translated(code, permissions, budget, false);
+        let (linked, linked_engine) = translated(code, permissions, budget, true);
+        assert_eq!(unlinked, expected, "unlinked DBT, budget {budget}");
+        assert_eq!(linked, expected, "linked DBT, budget {budget}");
+        assert_eq!(unlinked_engine.link_metrics.links_followed, 0);
+        assert_eq!(unlinked_engine.link_metrics.links_installed, 0);
+        linked_engine
+    }
+
+    /// `rel8` from the end of an instruction at `next` to `target`.
+    fn rel8(next: u64, target: u64) -> u8 {
+        let offset = target.wrapping_sub(next) as i64;
+        assert!((-128..=127).contains(&offset));
+        offset as i8 as u8
+    }
+
+    /// mov ecx, count; xor eax, eax; L: add rax, 3; sub rcx, 1; jnz L; hlt.
+    /// 2 + 3 * count + 1 instructions.
+    fn counted_loop(count: u32) -> Vec<u8> {
+        let mut code = vec![0xB9];
+        code.extend_from_slice(&count.to_le_bytes());
+        code.extend_from_slice(&[0x31, 0xC0]);
+        let head = ENTRY + code.len() as u64;
+        code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x03, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, head));
+        code.push(0xF4);
+        code
+    }
+
+    #[test]
+    fn wave89_native_branch_publication_obeys_exact_budget_and_rewrite() {
+        let code = [0xEB, 0xFE]; // jmp to self
+        let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
+        let mut engine = DbtEngine::new_with_native_branch_publication(256 * 1024).unwrap();
+        let mut memory = link_memory(&code, rwx);
+        for budget in [256, 17, 16, 1, 513] {
+            let actual = engine.run(&mut link_cpu(), &mut memory, budget);
+            assert_eq!(outcome(actual, &memory), interpreted(&code, rwx, budget));
+        }
+        assert!(engine.native_branch_publications() > 0);
+        assert!(engine.link_metrics.links_followed > 0);
+        memory.write_bytes(ENTRY, &[0xF4]).unwrap();
+        let actual = engine.run(&mut link_cpu(), &mut memory, 256);
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&[0xF4, 0xFE], rwx, 256)
+        );
+        assert!(engine.link_metrics.targets_retired > 0);
+    }
+
+    // XOR EAX,1; JNZ taken; ADD EBX,2; JMP entry;
+    // taken: ADD EBX,3; JMP entry. Both successors execute repeatedly.
+    const WAVE89B_CONDITIONAL: [u8; 15] = [
+        0x83, 0xF0, 1, 0x75, 5, 0x83, 0xC3, 2, 0xEB, 0xF6, 0x83, 0xC3, 3, 0xEB, 0xF1,
+    ];
+
+    fn wave89b_published_words(engine: &DbtEngine) -> [u32; 2] {
+        let cached = engine.block_cache.get(&ENTRY).unwrap();
+        assert!(!cached.links.is_null());
+        // SAFETY: engine owns this live link record; no guest is executing.
+        let records = unsafe { &*cached.links };
+        std::array::from_fn(|index| {
+            let word = records.branch_words[index].unwrap();
+            assert!(records.slots[index].branch_site.is_some());
+            assert_ne!(records.slots[index].target, 0);
+            assert!(word < cached.native_bytes / 4);
+            // SAFETY: reserved instruction is within the live emitted block.
+            let instruction = unsafe { cached.code.add(word * 4).cast::<u32>().read_unaligned() };
+            assert_eq!(instruction & 0xFC00_0000, 0x1400_0000);
+            instruction
+        })
+    }
+
+    // Manual timing only: run in release mode on an otherwise idle ARM64 host.
+    // Each sample verifies the full guest outcome outside the timed interval.
+    #[test]
+    #[ignore = "manual correctness-gated native branch publication benchmark"]
+    #[allow(clippy::needless_range_loop)] // one sample index feeds both mode arrays
+    fn wave89c_native_publication_benchmark() {
+        const BUDGET: usize = 300_000;
+        const SAMPLES: usize = 9;
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut counted = counted_loop(1);
+        counted[1..5].copy_from_slice(&90_000u32.to_le_bytes());
+        let cases: [(&str, &[u8]); 3] = [
+            ("single_successor", &[0xEB, 0xFE]),
+            ("alternating_successors", &WAVE89B_CONDITIONAL),
+            ("counted_loop", &counted),
+        ];
+        for (name, code) in cases {
+            let expected = interpreted(code, permissions, BUDGET);
+            let mut engines = [
+                DbtEngine::new(1024 * 1024).unwrap(),
+                DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap(),
+            ];
+            let mut memories = [
+                link_memory(code, permissions),
+                link_memory(code, permissions),
+            ];
+            for mode in 0..2 {
+                for _ in 0..2 {
+                    let result = engines[mode].run(&mut link_cpu(), &mut memories[mode], BUDGET);
+                    assert_eq!(
+                        outcome(result, &memories[mode]),
+                        expected,
+                        "{name} warmup mode {mode}"
+                    );
+                }
+                assert!(engines[mode].link_metrics.links_followed > 0);
+            }
+            assert_eq!(engines[0].native_branch_publications(), 0);
+            assert!(engines[1].native_branch_publications() > 0);
+            let before = [engines[0].metrics, engines[1].metrics];
+            let followed_before = [
+                engines[0].link_metrics.links_followed,
+                engines[1].link_metrics.links_followed,
+            ];
+            let mut samples = [[0u128; SAMPLES]; 2];
+            for sample in 0..SAMPLES {
+                // Alternate order to reduce systematic warmup and thermal bias.
+                for mode in [sample % 2, 1 - sample % 2] {
+                    let mut cpu = link_cpu();
+                    let started = Instant::now();
+                    let result = engines[mode].run(&mut cpu, &mut memories[mode], BUDGET);
+                    samples[mode][sample] = started.elapsed().as_nanos();
+                    assert_eq!(
+                        outcome(result, &memories[mode]),
+                        expected,
+                        "{name} sample {sample} mode {mode}"
+                    );
+                }
+            }
+            for mode in 0..2 {
+                samples[mode].sort_unstable();
+                let median = samples[mode][SAMPLES / 2];
+                let metrics = engines[mode].metrics;
+                assert_eq!(
+                    metrics.blocks_compiled, before[mode].blocks_compiled,
+                    "{name} mode {mode} was not warm"
+                );
+                println!(
+                    "WAVE89C case={name} mode={} steps={} samples={} min_ns={} median_ns={} max_ns={} dispatches={} followed={} publications={}",
+                    if mode == 0 { "indirect" } else { "native" },
+                    expected.instructions_executed,
+                    SAMPLES,
+                    samples[mode][0],
+                    median,
+                    samples[mode][SAMPLES - 1],
+                    metrics.dbt_dispatches - before[mode].dbt_dispatches,
+                    engines[mode].link_metrics.links_followed - followed_before[mode],
+                    engines[mode].native_branch_publications()
+                );
+            }
+            println!(
+                "WAVE89C case={name} speedup={:.4}x",
+                samples[0][SAMPLES / 2] as f64 / samples[1][SAMPLES / 2].max(1) as f64
+            );
+        }
+    }
+
+    #[test]
+    fn wave89b_conditional_native_branches_match_interpreter_at_every_budget() {
+        let code = WAVE89B_CONDITIONAL;
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap();
+        let mut memory = link_memory(&code, permissions);
+        let warm = engine.run(&mut link_cpu(), &mut memory, 256);
+        assert_eq!(outcome(warm, &memory), interpreted(&code, permissions, 256));
+        let _ = wave89b_published_words(&engine);
+        for budget in 0..=80 {
+            let actual = engine.run(&mut link_cpu(), &mut memory, budget);
+            assert_eq!(
+                outcome(actual, &memory),
+                interpreted(&code, permissions, budget),
+                "budget {budget}"
+            );
+        }
+        let before = engine.link_metrics.links_followed;
+        engine.set_block_linking(false);
+        let actual = engine.run(&mut link_cpu(), &mut memory, 256);
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 256)
+        );
+        assert_eq!(engine.link_metrics.links_followed, before);
+    }
+
+    #[test]
+    fn wave89b_conditional_successors_retarget_independently() {
+        let mut code = WAVE89B_CONDITIONAL;
+        let permissions = MemoryPermissions::READ_WRITE_EXECUTE;
+        let mut engine = DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap();
+        let mut memory = link_memory(&code, permissions);
+        let actual = engine.run(&mut link_cpu(), &mut memory, 256);
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 256)
+        );
+        let mut previous = wave89b_published_words(&engine);
+        // The taken edge is slot zero; the fallthrough edge is slot one.
+        for (offset, value, slot) in [(12usize, 9u8, 0usize), (7, 5, 1)] {
+            code[offset] = value;
+            memory.write_bytes(ENTRY + offset as u64, &[value]).unwrap();
+            let actual = engine.run(&mut link_cpu(), &mut memory, 256);
+            assert_eq!(
+                outcome(actual, &memory),
+                interpreted(&code, permissions, 256)
+            );
+            let current = wave89b_published_words(&engine);
+            assert_ne!(current[slot], previous[slot]);
+            assert_eq!(current[1 - slot], previous[1 - slot]);
+            previous = current;
+        }
+        assert!(engine.link_metrics.targets_retired >= 2);
+    }
+
+    #[test]
+    fn wave89_native_branch_retargets_after_guest_source_changes() {
+        let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
+        // jmp +0; add rax, K; jmp back to the entry.
+        let mut code = [0xEB, 0x00, 0x48, 0x83, 0xC0, 1, 0xEB, 0xF8];
+        let mut engine = DbtEngine::new_with_native_branch_publication(256 * 1024).unwrap();
+        let mut memory = link_memory(&code, rwx);
+        for value in [1, 5, 2] {
+            code[5] = value;
+            memory.write_bytes(ENTRY + 5, &[value]).unwrap();
+            let before = engine.native_branch_publications();
+            let actual = engine.run(&mut link_cpu(), &mut memory, 300);
+            assert_eq!(outcome(actual, &memory), interpreted(&code, rwx, 300));
+            assert!(engine.native_branch_publications() > before);
+        }
+        assert!(engine.link_metrics.targets_retired >= 2);
+    }
+
+    #[test]
+    fn linked_loop_agrees_with_the_interpreter_and_the_unlinked_dbt() {
+        let code = counted_loop(200);
+        let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 10_000);
+        let links = engine.link_metrics;
+        // The loop block links to itself once the dispatcher has installed
+        // that link: every later iteration but the last two, whose budget
+        // or exit leaves through the dispatcher, follows it.
+        assert!(links.links_followed >= 190, "{links:?}");
+        assert!(links.links_installed >= 1, "{links:?}");
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        // Followed links skip the dispatcher, so it entered native code far
+        // fewer times than blocks ran.
+        assert!(engine.metrics.dbt_dispatches < 20, "{:?}", engine.metrics);
+    }
+
+    #[test]
+    fn register_packed_float_helpers_keep_verified_loop_links() {
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut cpu = link_cpu();
+        cpu.gpr[Register::Rcx as usize] = 200;
+        cpu.gpr[Register::Rdx as usize] = ENTRY + 32;
+        cpu.xmm[1] = 0x3f80_0000_3f80_0000_3f80_0000_3f80_0000;
+        for (source, register_source) in [(0xc1, true), (0x02, false)] {
+            // ADDPS and MULPS read XMM1 or an aligned constant at [RDX].
+            // SUB ECX,1; JNZ back to ADDPS; HLT.
+            let mut code = vec![
+                0x0f, 0x58, source, 0x0f, 0x59, source, 0x83, 0xe9, 0x01, 0x75, 0xf5, 0xf4,
+            ];
+            code.resize(32, 0);
+            code.extend_from_slice(&cpu.xmm[1].to_le_bytes());
+
+            let expected = interpreted_with_cpu(cpu.clone(), &code, permissions, 10_000);
+            assert_eq!(expected.exit_reason, ExitReason::Halt);
+            assert_eq!(expected.instructions_executed, 801);
+            assert_eq!(expected.final_state.rip, ENTRY + 12);
+            assert_eq!(expected.final_state.gpr[Register::Rcx as usize], 0);
+            assert_eq!(
+                expected.final_state.xmm[0],
+                0x4348_0000_4348_0000_4348_0000_4348_0000
+            );
+            assert_eq!(expected.final_state.mxcsr, cpu.mxcsr);
+            assert_eq!(
+                expected.final_state.flags,
+                RFlags {
+                    zf: true,
+                    pf: true,
+                    ..RFlags::default()
+                }
+            );
+            for linking in [false, true] {
+                let (actual, engine) =
+                    translated_with_cpu(cpu.clone(), &code, permissions, 10_000, linking);
+                assert_eq!(actual, expected);
+                assert_eq!(engine.metrics.interpreter_fallbacks, 400);
+                let links = engine.link_metrics.links_followed;
+                if linking && register_source {
+                    assert!(links >= 190, "{links}");
+                } else {
+                    assert_eq!(links, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pushfq_and_popfq_run_on_the_dbt_shared_semantics() {
+        let mut cpu = link_cpu();
+        cpu.flags = RFlags {
+            cf: true,
+            pf: true,
+            af: false,
+            zf: true,
+            sf: false,
+            of: true,
+        };
+        cpu.df = true;
+
+        // PUSHFQ; POP RAX; HLT. Bit 1 and the six modelled status flags plus
+        // DF are visible in the pushed word; unmodelled bits read as zero.
+        let push_word = [0x9c, 0x58, 0xf4];
+        let expected =
+            interpreted_with_cpu(cpu.clone(), &push_word, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(expected.final_state.get(Register::Rax), 0xc47);
+        for linking in [false, true] {
+            let (got, engine) = translated_with_cpu(
+                cpu.clone(),
+                &push_word,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "PUSHFQ with linking {linking}");
+            assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+        }
+
+        // PUSHFQ; POPFQ; HLT. The modelled status flags and DF round-trip, and
+        // neither the stack pointer nor any other guest register changes.
+        let round_trip = [0x9c, 0x9d, 0xf4];
+        let expected =
+            interpreted_with_cpu(cpu.clone(), &round_trip, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(expected.final_state.flags, cpu.flags);
+        assert_eq!(expected.final_state.df, cpu.df);
+        assert_eq!(
+            expected.final_state.get(Register::Rsp),
+            cpu.get(Register::Rsp)
+        );
+        for linking in [false, true] {
+            let (got, engine) = translated_with_cpu(
+                cpu.clone(),
+                &round_trip,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "POPFQ with linking {linking}");
+            assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+        }
+    }
+
+    #[test]
+    fn a_faulting_popfq_keeps_the_flags_of_the_previous_instruction() {
+        // ADD EAX, EAX; POPFQ; HLT with RSP unmapped. POPFQ writes every
+        // status flag, but it faults before writing any, so the flags ADD
+        // produced must still be stored when the block stops.
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rax, 0x8000_0000);
+        cpu.set(Register::Rsp, 0x4000_0000);
+        let code = [0x01, 0xc0, 0x9d, 0xf4];
+        let expected = interpreted_with_cpu(cpu.clone(), &code, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(
+            expected.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x4000_0000))
+        );
+        assert_eq!(expected.final_state.rip, ENTRY + 2);
+        assert_eq!(
+            expected.final_state.get(Register::Rsp),
+            cpu.get(Register::Rsp)
+        );
+        assert_eq!(expected.final_state.get(Register::Rax), 0);
+        assert_eq!(
+            expected.final_state.flags,
+            RFlags {
+                cf: true,
+                pf: true,
+                af: false,
+                zf: true,
+                sf: false,
+                of: true,
+            }
+        );
+        for linking in [false, true] {
+            let (got, _) = translated_with_cpu(
+                cpu.clone(),
+                &code,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "POPFQ fault with linking {linking}");
+        }
+    }
+
+    #[test]
+    fn links_respect_every_exact_budget() {
+        let code = counted_loop(30);
+        let total = 2 + 3 * 30 + 1;
+        for budget in 0..=total + 3 {
+            let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, budget);
+            if budget > 48 {
+                assert!(engine.link_metrics.links_followed > 0, "budget {budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_cut_by_the_budget_resumes_to_the_uncut_result() {
+        let code = counted_loop(30);
+        let mut memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        let whole = engine.run(&mut link_cpu(), &mut memory, 1_000);
+        assert_eq!(whole.exit_reason, ExitReason::Halt);
+        for cut in [1, 15, 16, 17, 31, 32, 33, 50, 64, 80] {
+            let mut cpu = link_cpu();
+            let first = engine.run(&mut cpu, &mut memory, cut);
+            assert_eq!(first.exit_reason, ExitReason::StepLimitExceeded);
+            assert_eq!(first.instructions_executed, cut);
+            let rest = engine.run(&mut cpu, &mut memory, 1_000);
+            assert_eq!(rest.exit_reason, ExitReason::Halt);
+            assert_eq!(
+                cut + rest.instructions_executed,
+                whole.instructions_executed
+            );
+            assert_eq!(rest.final_state, whole.final_state);
+        }
+        assert!(engine.link_metrics.links_followed > 0);
+    }
+
+    #[test]
+    fn linked_slices_stop_where_unlinked_slices_stop() {
+        let code = counted_loop(30);
+        for budget in 1..=100 {
+            let mut results = [true, false].map(|linking| {
+                let mut memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+                let mut engine = DbtEngine::new(256 * 1024).unwrap();
+                engine.set_block_linking(linking);
+                let result = engine.run_slice(&mut link_cpu(), &mut memory, budget);
+                assert!(result.instructions_executed < budget + MAX_BLOCK_INSTRUCTIONS);
+                (outcome(result, &memory), engine.link_metrics.links_followed)
+            });
+            assert_eq!(results[1].1, 0);
+            // The loop block's link to itself is installed when the
+            // dispatcher selects that block again, on the third pass, and
+            // followed at its end, 5 + 3 + 3 instructions in.
+            if budget > 11 {
+                assert!(results[0].1 > 0, "budget {budget}");
+            }
+            results[0].1 = 0;
+            assert_eq!(results[0], results[1], "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn static_successors_cover_quota_jumps_calls_and_both_branch_sides() {
+        fn successors(code: &[u8]) -> Vec<u64> {
+            let fetch = |address: u64| {
+                let offset = address.wrapping_sub(ENTRY) as usize;
+                code.get(offset)
+                    .copied()
+                    .ok_or(MemoryError::UnmappedAddress(address))
+            };
+            let insn = decode(ENTRY, fetch).unwrap();
+            let (successors, count) = static_successors(&[insn], insn.next_rip());
+            successors[..count].to_vec()
+        }
+        let next = |len: u64| ENTRY + len;
+        assert_eq!(successors(&[0x48, 0x83, 0xC0, 0x01]), [next(4)]); // add rax, 1
+        assert_eq!(successors(&[0xEB, 0x10]), [next(2) + 0x10]); // jmp +16
+        assert_eq!(successors(&[0x75, 0xF0]), [next(2) - 0x10, next(2)]); // jnz -16
+        assert_eq!(successors(&[0x74, 0x00]), [next(2)]); // jz to the next insn
+        assert_eq!(successors(&[0xE8, 0x20, 0, 0, 0]), [next(5) + 0x20]); // call +32
+        assert!(successors(&[0xC3]).is_empty()); // ret
+        assert!(successors(&[0xFF, 0xE0]).is_empty()); // jmp rax
+        assert!(successors(&[0xFF, 0xD0]).is_empty()); // call rax
+        assert!(successors(&[0xF4]).is_empty()); // hlt
+    }
+
+    #[test]
+    fn quota_fallthrough_and_relative_calls_are_linked() {
+        // mov ecx, 5
+        // L: add rax, 1 (20 times; the loop body spans a block quota)
+        //    call F; sub rcx, 1; jnz L; hlt
+        // F: add rbx, 2; ret
+        let mut code = vec![0xB9, 5, 0, 0, 0];
+        let head = ENTRY + code.len() as u64;
+        for _ in 0..20 {
+            code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x01]);
+        }
+        let call = code.len();
+        code.extend_from_slice(&[0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let jnz_next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(jnz_next, head));
+        code.push(0xF4);
+        let function = code.len() as u32;
+        code[call + 1..call + 5].copy_from_slice(&(function - (call as u32 + 5)).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x83, 0xC3, 0x02, 0xC3]);
+
+        let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 10_000);
+        let expected = interpreted(&code, MemoryPermissions::READ_EXECUTE, 10_000);
+        assert_eq!(expected.final_state.get(Register::Rax), 100);
+        assert_eq!(expected.final_state.get(Register::Rbx), 10);
+        // From the third iteration on, the quota fallthrough, the call and
+        // the taken branch each follow a link; RET returns through the
+        // dispatcher.
+        assert!(
+            engine.link_metrics.links_followed >= 9,
+            "{:?}",
+            engine.link_metrics
+        );
+    }
+
+    #[test]
+    fn stack_stores_outside_translated_code_keep_links() {
+        // mov ecx, 10; L: push rcx; pop rbx; add rax, rbx; sub rcx, 1; jnz L; hlt
+        let mut code = vec![0xB9, 10, 0, 0, 0];
+        let head = ENTRY + code.len() as u64;
+        code.extend_from_slice(&[0x51, 0x5B, 0x48, 0x01, 0xD8, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, head));
+        code.push(0xF4);
+        let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 1_000);
+        // The first pass runs in the entry block, the second installs the
+        // loop block's link to itself, and passes 4 to 10 enter through it.
+        assert_eq!(
+            engine.link_metrics.links_followed, 7,
+            "{:?}",
+            engine.link_metrics
+        );
+    }
+
+    /// A second code page above the stack, so the hull of all translated
+    /// code spans the stack once both regions are cached.
+    const UPPER_CODE: u64 = 0x4_0000;
+
+    /// [`link_memory`] plus `upper` mapped at [`UPPER_CODE`].
+    fn split_code_memory(code: &[u8], upper: &[u8], permissions: MemoryPermissions) -> GuestMemory {
+        let mut memory = link_memory(code, permissions);
+        memory
+            .map_region_with_data(UPPER_CODE, upper.len(), permissions, upper)
+            .unwrap();
+        memory
+    }
+
+    /// `rel32` from the end of an instruction at `next` to `target`.
+    fn rel32(next: u64, target: u64) -> [u8; 4] {
+        let offset = i32::try_from(target.wrapping_sub(next) as i64).unwrap();
+        offset.to_le_bytes()
+    }
+
+    /// Run `code` and `upper` on the interpreter and twice on one DBT engine,
+    /// each time in fresh guest memory, and return the engine's link counters
+    /// for the cold and the warm run.
+    fn cold_and_warm(
+        code: &[u8],
+        upper: &[u8],
+        permissions: MemoryPermissions,
+    ) -> (Outcome, LinkMetrics, LinkMetrics) {
+        let mut memory = split_code_memory(code, upper, permissions);
+        let result = crate::cpu::Interpreter::new(link_cpu(), &mut memory, 10_000).run();
+        let expected = outcome(result, &memory);
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        let mut runs = Vec::new();
+        for run in ["cold", "warm"] {
+            let before = engine.link_metrics;
+            let mut memory = split_code_memory(code, upper, permissions);
+            let result = engine.run(&mut link_cpu(), &mut memory, 10_000);
+            assert_eq!(outcome(result, &memory), expected, "{run} DBT run");
+            let after = engine.link_metrics;
+            runs.push(LinkMetrics {
+                links_installed: after.links_installed - before.links_installed,
+                links_followed: after.links_followed - before.links_followed,
+                link_fallbacks: after.link_fallbacks - before.link_fallbacks,
+                epochs: after.epochs - before.epochs,
+                targets_retired: after.targets_retired - before.targets_retired,
+                bytes_verified: after.bytes_verified - before.bytes_verified,
+            });
+        }
+        (expected, runs[0], runs[1])
+    }
+
+    #[test]
+    fn a_warm_engine_keeps_links_when_code_lies_on_both_sides_of_the_stack() {
+        // mov ecx, 10; L: push rcx; pop rbx; add rax, rbx; sub rcx, 1; jnz L
+        // jmp UPPER; UPPER: hlt. Once UPPER is cached, the hull of all
+        // translated code covers the stack between the two regions (#1666).
+        let mut code = vec![0xB9, 10, 0, 0, 0];
+        let head = ENTRY + code.len() as u64;
+        code.extend_from_slice(&[0x51, 0x5B, 0x48, 0x01, 0xD8, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, head));
+        code.push(0xE9);
+        let next = ENTRY + code.len() as u64 + 4;
+        code.extend_from_slice(&rel32(next, UPPER_CODE));
+
+        let (expected, cold, warm) = cold_and_warm(&code, &[0xF4], MemoryPermissions::READ_EXECUTE);
+        assert_eq!(expected.final_state.get(Register::Rax), 55);
+        assert_eq!(expected.exit_reason, ExitReason::Halt);
+        assert!(cold.links_followed >= 7, "cold {cold:?}");
+        // Stack stores do not touch a translated page, so the warm run
+        // follows at least the links the cold run followed.
+        assert!(
+            warm.links_followed >= cold.links_followed,
+            "cold {cold:?}, warm {warm:?}"
+        );
+        assert!(warm.epochs <= cold.epochs, "cold {cold:?}, warm {warm:?}");
+    }
+
+    #[test]
+    fn a_warm_engine_retranslates_code_stored_on_a_page_above_the_stack() {
+        // mov ecx, 4; mov edi, UPPER + 3; xor eax, eax
+        // L: call UPPER; mov [rdi], cl; sub rcx, 1; jnz L; hlt
+        // UPPER: add rax, imm8; ret
+        // Each pass rewrites the immediate the next call adds.
+        let mut code = vec![0xB9, 4, 0, 0, 0, 0xBF];
+        code.extend_from_slice(&((UPPER_CODE + 3) as u32).to_le_bytes());
+        code.extend_from_slice(&[0x31, 0xC0]);
+        let head = ENTRY + code.len() as u64;
+        code.push(0xE8);
+        let next = ENTRY + code.len() as u64 + 4;
+        code.extend_from_slice(&rel32(next, UPPER_CODE));
+        code.extend_from_slice(&[0x88, 0x0F, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, head));
+        code.push(0xF4);
+        let upper = [0x48, 0x83, 0xC0, 0x01, 0xC3];
+
+        let (expected, cold, warm) =
+            cold_and_warm(&code, &upper, MemoryPermissions::READ_WRITE_EXECUTE);
+        // 1 + 4 + 3 + 2: every call used the immediate the previous pass wrote.
+        assert_eq!(expected.final_state.get(Register::Rax), 10);
+        assert!(cold.targets_retired >= 2, "cold {cold:?}");
+        assert!(warm.targets_retired >= 2, "warm {warm:?}");
+    }
+
+    #[test]
+    fn code_pages_merge_and_answer_page_granular_stores() {
+        let mut pages = CodePages::default();
+        pages.insert(0x1ffe, 4); // pages 1 and 2
+        pages.insert(0x5000, 1); // page 5
+        assert_eq!(pages.runs, [(1, 3), (5, 6)]);
+        pages.insert(0x3000, 0); // empty: nothing recorded
+        assert_eq!(pages.runs, [(1, 3), (5, 6)]);
+        pages.insert(0x3fff, 1); // page 3 touches the first run
+        assert_eq!(pages.runs, [(1, 4), (5, 6)]);
+        pages.insert(0x4000, 0x1000); // page 4 joins both runs
+        assert_eq!(pages.runs, [(1, 6)]);
+        pages.insert(0x9000, 0x10);
+        pages.insert(0x7000, 0x10);
+        assert_eq!(pages.runs, [(1, 6), (7, 8), (9, 10)]);
+
+        let runs = &pages.runs;
+        assert!(!CodePages::touches(runs, 0x0fff, 1));
+        // A store that straddles into a code page touches it.
+        assert!(CodePages::touches(runs, 0x0fff, 2));
+        assert!(CodePages::touches(runs, 0x5fff, 1));
+        assert!(!CodePages::touches(runs, 0x6000, 8));
+        assert!(CodePages::touches(runs, 0x6ffc, 8));
+        assert!(!CodePages::touches(runs, 0x8000, 16));
+        assert!(CodePages::touches(runs, 0x9800, 1));
+        assert!(!CodePages::touches(runs, 0xa000, 1));
+        assert!(!CodePages::touches(runs, u64::MAX, 8));
+
+        // The last page of the address space is representable.
+        pages.insert(u64::MAX, 1);
+        pages.insert(u64::MAX - 1, 16);
+        assert_eq!(
+            pages.runs.last(),
+            Some(&(u64::MAX >> 12, (u64::MAX >> 12) + 1))
+        );
+        assert!(CodePages::touches(&pages.runs, u64::MAX, 8));
+        assert!(CodePages::touches(&pages.runs, u64::MAX - 0xfff, 1));
+    }
+
+    #[test]
+    fn shared_semantics_instruction_ends_every_chain() {
+        // mov ecx, 10; L: add al, 1; sub rcx, 1; jnz L; hlt. The 8-bit ADD
+        // runs through the shared semantics, which may store anywhere.
+        let mut code = vec![0xB9, 10, 0, 0, 0];
+        let head = ENTRY + code.len() as u64;
+        code.extend_from_slice(&[0x04, 0x01, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, head));
+        code.push(0xF4);
+        let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 1_000);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 10);
+        assert_eq!(engine.link_metrics.links_followed, 0);
+    }
+
+    #[test]
+    fn store_into_a_linked_block_is_translated_again() {
+        // mov ecx, 4; mov edi, IMM; xor eax, eax
+        // B: add rax, imm8 (at IMM); jmp C
+        // C: mov [rdi], cl; sub rcx, 1; jnz B; hlt
+        // Each pass rewrites B's immediate with the counter, then branches
+        // back to B, which the dispatcher verified in the current epoch.
+        for register_helper in [false, true] {
+            let b = ENTRY + 12;
+            let mut code = vec![0xB9, 4, 0, 0, 0, 0xBF];
+            code.extend_from_slice(&((b + 3) as u32).to_le_bytes());
+            code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC0, 0x01, 0xEB, 0x00]);
+            code.extend_from_slice(&[0x88, 0x0F]);
+            if register_helper {
+                // ADDPS XMM0,XMM0 follows the code-writing store in C.
+                code.extend_from_slice(&[0x0F, 0x58, 0xC0]);
+            }
+            code.extend_from_slice(&[0x48, 0x83, 0xE9, 0x01, 0x75]);
+            let next = ENTRY + code.len() as u64 + 1;
+            code.push(rel8(next, b));
+            code.push(0xF4);
+
+            let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
+            let engine = agree_three_ways(&code, rwx, 1_000);
+            let expected = interpreted(&code, rwx, 1_000);
+            // 1 + 4 + 3 + 2: every pass used the immediate the previous one wrote.
+            assert_eq!(expected.final_state.get(Register::Rax), 10);
+            assert_eq!(
+                engine.metrics.interpreter_fallbacks,
+                if register_helper { 4 } else { 0 }
+            );
+            assert!(
+                engine.link_metrics.targets_retired >= 2,
+                "{:?}",
+                engine.link_metrics
+            );
+        }
+    }
+
+    #[test]
+    fn link_into_another_address_space_is_not_followed() {
+        // mov ecx, 10; xor eax, eax; jmp L; L: add rax, K; sub rcx, 1; jnz L; hlt
+        let program = |k: u8| {
+            let mut code = vec![0xB9, 10, 0, 0, 0, 0x31, 0xC0, 0xEB, 0x00];
+            let head = ENTRY + code.len() as u64;
+            code.extend_from_slice(&[0x48, 0x83, 0xC0, k, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+            let next = ENTRY + code.len() as u64 + 1;
+            code.push(rel8(next, head));
+            code.push(0xF4);
+            code
+        };
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        for k in [1, 5, 1] {
+            let code = program(k);
+            let mut memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+            let followed = engine.link_metrics.links_followed;
+            let result = engine.run(&mut link_cpu(), &mut memory, 1_000);
+            assert_eq!(
+                outcome(result, &memory),
+                interpreted(&code, MemoryPermissions::READ_EXECUTE, 1_000)
+            );
+            assert_eq!(memory.read_u8(ENTRY + 12).unwrap(), k);
+            assert!(engine.link_metrics.links_followed > followed);
+        }
+        // The entry block is the same in both programs; its link to the loop
+        // block was refused, and the loop block was translated again, twice.
+        assert_eq!(engine.link_metrics.targets_retired, 2);
+    }
+
+    #[test]
+    fn host_write_between_runs_is_seen_through_a_link() {
+        // mov ecx, 50; A: add rax, 1; jmp B; B: add rbx, K; sub rcx, 1; jnz A; hlt
+        let code = [
+            0xB9, 50, 0, 0, 0, // mov ecx, 50
+            0x48, 0x83, 0xC0, 0x01, // A: add rax, 1
+            0xEB, 0x00, // jmp B
+            0x48, 0x83, 0xC3, 0x02, // B: add rbx, K
+            0x48, 0x83, 0xE9, 0x01, // sub rcx, 1
+            0x75, 0xF0, // jnz A
+            0xF4, // hlt
+        ];
+        let immediate = ENTRY + 14;
+        let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
+        // 3 entry instructions, then B and 10 passes of A and B: the run
+        // stops at A, whose full block links to B.
+        let cut = 3 + 3 + 10 * 5;
+
+        let mut memory = link_memory(&code, rwx);
+        let first = crate::cpu::Interpreter::new(link_cpu(), &mut memory, cut).run();
+        memory.write_bytes(immediate, &[7]).unwrap();
+        let second = crate::cpu::Interpreter::new(first.final_state, &mut memory, 1_000).run();
+        let expected = outcome(second, &memory);
+
+        let mut memory = link_memory(&code, rwx);
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        let mut cpu = link_cpu();
+        let first = engine.run(&mut cpu, &mut memory, cut);
+        assert_eq!(first.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(cpu.rip, ENTRY + 5);
+        assert!(engine.link_metrics.links_followed > 0);
+        // The host rewrites B while the engine is between runs.
+        memory.write_bytes(immediate, &[7]).unwrap();
+        let second = engine.run(&mut cpu, &mut memory, 1_000);
+        assert_eq!(outcome(second, &memory), expected);
+        assert_eq!(engine.link_metrics.targets_retired, 1);
+    }
+
+    #[test]
+    fn service_registered_at_a_linked_target_runs() {
+        // mov ecx, 3; L: add rax, 1; jmp S; S: sub rcx, 1; jnz L; hlt
+        let code = [
+            0xB9, 3, 0, 0, 0, // mov ecx, 3
+            0x48, 0x83, 0xC0, 0x01, // L: add rax, 1
+            0xEB, 0x00, // jmp S
+            0x48, 0x83, 0xE9, 0x01, // S: sub rcx, 1
+            0x75, 0xF4, // jnz L
+            0xF4, // hlt
+        ];
+        let service = ENTRY + 11;
+        let hlt = ENTRY + 17;
+        let mut memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        let first = engine.run(&mut link_cpu(), &mut memory, 1_000);
+        assert_eq!(first.final_state.get(Register::Rax), 3);
+        assert!(engine.link_metrics.links_followed > 0);
+
+        engine.register_service(service, move |cpu, _| {
+            cpu.set(Register::Rbx, 0x5E);
+            cpu.rip = hlt;
+            Ok(())
+        });
+        let second = engine.run(&mut link_cpu(), &mut memory, 1_000);
+        assert_eq!(second.exit_reason, ExitReason::Halt);
+        assert_eq!(second.final_state.get(Register::Rax), 1);
+        assert_eq!(second.final_state.get(Register::Rbx), 0x5E);
+        assert_eq!(engine.metrics.service_calls, 1);
+    }
+
+    #[test]
+    fn service_that_rewrites_code_ends_the_epoch() {
+        // mov ecx, 5; B: add rbx, K; call SVC; R: sub rcx, 1; jnz B; hlt.
+        // The service returns to R and increments K, the immediate of B,
+        // which R's link enters next.
+        const SERVICE: u64 = 0x1100;
+        let mut code = vec![0xB9, 5, 0, 0, 0, 0x48, 0x83, 0xC3, 0x01, 0xE8];
+        let call_next = ENTRY + code.len() as u64 + 4;
+        code.extend_from_slice(&(SERVICE.wrapping_sub(call_next) as u32).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, ENTRY + 5));
+        code.push(0xF4);
+        let immediate = ENTRY + 8;
+
+        for linking in [true, false] {
+            let mut memory = link_memory(&code, MemoryPermissions::READ_WRITE_EXECUTE);
+            let mut engine = DbtEngine::new(256 * 1024).unwrap();
+            engine.set_block_linking(linking);
+            engine.register_service(SERVICE, move |cpu, memory| {
+                let rsp = cpu.get(Register::Rsp);
+                cpu.rip = memory.read_u64(rsp).map_err(ExitReason::MemoryFault)?;
+                cpu.set(Register::Rsp, rsp + 8);
+                let k = memory.read_u8(immediate).map_err(ExitReason::MemoryFault)?;
+                memory
+                    .write_bytes(immediate, &[k + 1])
+                    .map_err(ExitReason::MemoryFault)?;
+                Ok(())
+            });
+            let result = engine.run(&mut link_cpu(), &mut memory, 1_000);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            // 1 + 2 + 3 + 4 + 5: every pass saw the immediate the service wrote.
+            assert_eq!(
+                result.final_state.get(Register::Rbx),
+                15,
+                "linking {linking}"
+            );
+            assert_eq!(engine.metrics.service_calls, 5);
+        }
+    }
+
+    #[test]
+    fn fault_inside_a_chain_reports_the_completed_instructions() {
+        // mov esi, LINK_DATA; L: mov rax, [rsi]; add rsi, 8; jmp L. The ninth
+        // load leaves the data region.
+        let code = [
+            0xBE, 0x00, 0x80, 0x00, 0x00, // mov esi, 0x8000
+            0x48, 0x8B, 0x06, // L: mov rax, [rsi]
+            0x48, 0x83, 0xC6, 0x08, // add rsi, 8
+            0xEB, 0xF7, // jmp L
+        ];
+        let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 1_000);
+        let expected = interpreted(&code, MemoryPermissions::READ_EXECUTE, 1_000);
+        assert!(matches!(expected.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(expected.instructions_executed, 1 + 8 * 3);
+        assert_eq!(expected.final_state.rip, ENTRY + 5);
+        assert!(
+            engine.link_metrics.links_followed >= 6,
+            "{:?}",
+            engine.link_metrics
+        );
+    }
+
+    #[test]
+    fn retranslation_does_not_rewrite_emitted_code() {
+        // Linking only writes host data: a warm run emits nothing and keeps
+        // the code cache's committed size.
+        let code = counted_loop(50);
+        let mut memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        engine.run(&mut link_cpu(), &mut memory, 1_000);
+        let (used, emitted) = (engine.jit.used(), engine.metrics.native_bytes_emitted);
+        let followed = engine.link_metrics.links_followed;
+        engine.run(&mut link_cpu(), &mut memory, 1_000);
+        assert_eq!(engine.jit.used(), used);
+        assert_eq!(engine.metrics.native_bytes_emitted, emitted);
+        assert!(engine.link_metrics.links_followed > followed);
+    }
+
+    /// Legacy and VEX RIP-relative operands must both use the end of their own
+    /// instruction. The four displacements below are derived from each
+    /// instruction's byte length, not copied from the emitter:
+    ///
+    /// - `mov rax, [rip-0x807]` at 0x1000 ends at 0x1007 and loads 0x0800.
+    /// - `mov [rip+0xffa], rbx` at 0x1007 ends at 0x100e and stores 0x2008.
+    /// - `vmovaps ymm1, [rip-0x816]` at 0x100e ends at 0x1016 and loads 0x0800.
+    /// - `vmovaps [rip+0x7e2], ymm0` at 0x1016 ends at 0x101e and stores 0x1800.
+    ///
+    /// The load region is 32-byte aligned and the legacy store region is
+    /// 8-byte aligned, so a miscomputed end RIP would fault or read the wrong
+    /// bytes instead of silently passing.
+    #[test]
+    fn rip_relative_legacy_and_vex_operands_use_instruction_end() {
+        const CODE: [u8; 31] = [
+            0x48, 0x8B, 0x05, 0xF9, 0xF7, 0xFF, 0xFF, // mov rax, [rip-0x807]
+            0x48, 0x89, 0x1D, 0xFA, 0x0F, 0x00, 0x00, // mov [rip+0xffa], rbx
+            0xC5, 0xFC, 0x28, 0x0D, 0xEA, 0xF7, 0xFF, 0xFF, // vmovaps ymm1, [rip-0x816]
+            0xC5, 0xFC, 0x29, 0x05, 0xE2, 0x07, 0x00, 0x00, // vmovaps [rip+0x7e2], ymm0
+            0xF4, // hlt
+        ];
+        const LOAD: u64 = 0x0800;
+        const LEGACY_STORE: u64 = 0x2008;
+        const VEX_STORE: u64 = 0x1800;
+        const STORED: u64 = 0xAABB_CCDD_EEFF_0011;
+        const SEED: [u64; 4] = [
+            0x0807_0605_0403_0201,
+            0x100F_0E0D_0C0B_0A09,
+            0x1817_1615_1413_1211,
+            0x201F_1E1D_1C1B_1A19,
+        ];
+        const STORE_WORDS: [u64; 4] = [
+            0xA0A1_A2A3_A4A5_A6A7,
+            0xB0B1_B2B3_B4B5_B6B7,
+            0xC0C1_C2C3_C4C5_C6C7,
+            0xD0D1_D2D3_D4D5_D6D7,
+        ];
+        let seed_vector = [
+            u128::from(SEED[0]) | u128::from(SEED[1]) << 64,
+            u128::from(SEED[2]) | u128::from(SEED[3]) << 64,
+        ];
+        let store_vector = [
+            u128::from(STORE_WORDS[0]) | u128::from(STORE_WORDS[1]) << 64,
+            u128::from(STORE_WORDS[2]) | u128::from(STORE_WORDS[3]) << 64,
+        ];
+        let store_bytes: Vec<u8> = STORE_WORDS.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        let setup = |cpu: &mut CpuState, memory: &mut GuestMemory| {
+            cpu.set(Register::Rbx, STORED);
+            cpu.xmm[0] = store_vector[0];
+            cpu.ymm_high[0] = store_vector[1];
+            cpu.xmm[1] = u128::MAX;
+            cpu.ymm_high[1] = u128::MAX;
+            for base in [LOAD, VEX_STORE, LEGACY_STORE & !7] {
+                memory
+                    .map_region(base, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+            }
+            for (index, word) in SEED.iter().enumerate() {
+                memory.write_u64(LOAD + index as u64 * 8, *word).unwrap();
+            }
+        };
+        let check = |state: &CpuState, memory: &GuestMemory, path: &str| {
+            assert_eq!(state.get(Register::Rax), SEED[0], "{path}: legacy load");
+            assert_eq!(state.get(Register::Rbx), STORED, "{path}: store source");
+            assert_eq!(state.xmm[0], store_vector[0], "{path}: YMM0 low");
+            assert_eq!(state.ymm_high[0], store_vector[1], "{path}: YMM0 high");
+            assert_eq!(state.xmm[1], seed_vector[0], "{path}: VEX load low");
+            assert_eq!(state.ymm_high[1], seed_vector[1], "{path}: VEX load high");
+            assert_eq!(
+                memory.read_u64(LEGACY_STORE).unwrap(),
+                STORED,
+                "{path}: legacy store"
+            );
+            assert_eq!(
+                region_bytes(memory, VEX_STORE, 32),
+                store_bytes,
+                "{path}: VEX store"
+            );
+        };
+
+        let (mut engine, mut native_cpu, mut native_memory) = fixture(&CODE);
+        setup(&mut native_cpu, &mut native_memory);
+        let native = engine.run(&mut native_cpu, &mut native_memory, 16);
+        assert_eq!(native.exit_reason, ExitReason::Halt);
+        check(&native.final_state, &native_memory, "native DBT");
+
+        let (_, mut interpreted_cpu, mut interpreted_memory) = fixture(&CODE);
+        setup(&mut interpreted_cpu, &mut interpreted_memory);
+        let interpreted =
+            crate::cpu::Interpreter::new(interpreted_cpu, &mut interpreted_memory, 16).run();
+        assert_eq!(interpreted.exit_reason, ExitReason::Halt);
+        assert_eq!(interpreted.final_state, native.final_state);
+        check(&interpreted.final_state, &interpreted_memory, "interpreter");
+
+        for base in [LOAD, VEX_STORE, LEGACY_STORE & !7] {
+            assert_eq!(
+                region_bytes(&native_memory, base, 0x100),
+                region_bytes(&interpreted_memory, base, 0x100),
+                "RIP-relative data region at {base:#x}"
+            );
+        }
+    }

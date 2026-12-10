@@ -1,0 +1,2156 @@
+/// Monotonic nanosecond clock anchored at first graphics activity in this process.
+pub fn monotonic_nanos() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+/// Generation-checked opaque guest graphics handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GraphicsHandle {
+    pub id: u32,
+    pub generation: u32,
+}
+
+impl GraphicsHandle {
+    pub const NULL: Self = Self {
+        id: 0,
+        generation: 0,
+    };
+
+    pub fn to_u64(self) -> u64 {
+        ((self.generation as u64) << 32) | (self.id as u64)
+    }
+
+    pub fn from_u64(val: u64) -> Self {
+        Self {
+            id: val as u32,
+            generation: (val >> 32) as u32,
+        }
+    }
+}
+
+/// D3D12 Command List Type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandListType {
+    Direct = 0,
+    Bundle = 1,
+    Compute = 2,
+    Copy = 3,
+}
+
+/// D3D12 Resource Dimension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceDimension {
+    Unknown = 0,
+    Buffer = 1,
+    Texture1D = 2,
+    Texture2D = 3,
+    Texture3D = 4,
+}
+
+/// D3D12 Resource State flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceStates(pub u32);
+
+impl ResourceStates {
+    pub const COMMON: Self = Self(0);
+    pub const VERTEX_AND_CONSTANT_BUFFER: Self = Self(0x1);
+    pub const INDEX_BUFFER: Self = Self(0x2);
+    pub const RENDER_TARGET: Self = Self(0x4);
+    pub const UNORDERED_ACCESS: Self = Self(0x8);
+    pub const DEPTH_WRITE: Self = Self(0x10);
+    pub const DEPTH_READ: Self = Self(0x20);
+    pub const NON_PIXEL_SHADER_RESOURCE: Self = Self(0x40);
+    pub const PIXEL_SHADER_RESOURCE: Self = Self(0x80);
+    pub const INDIRECT_ARGUMENT: Self = Self(0x200);
+    pub const COPY_DEST: Self = Self(0x400);
+    pub const COPY_SOURCE: Self = Self(0x800);
+    pub const PRESENT: Self = Self(0);
+}
+
+/// Identity of the graphics execution backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsBackendId {
+    /// Deterministic software reference rasterizer (strictly for tests/CI without Metal).
+    SoftwareReference,
+    /// Native Apple Silicon Metal GPU rendering pipeline.
+    MetalNative,
+}
+
+/// Explicit result of graphics command execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionOutcome {
+    pub backend: GraphicsBackendId,
+    pub pixels: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub draw_count: usize,
+}
+
+/// Typed error for graphics operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphicsError {
+    InvalidDeviceHandle,
+    InvalidQueueHandle,
+    InvalidFenceHandle,
+    FenceLimitExceeded,
+    FenceTimeout {
+        requested: u64,
+        completed: u64,
+    },
+    InvalidAllocatorHandle,
+    InvalidCommandListHandle,
+    InvalidResourceHandle,
+    ResourceLifetimeViolation,
+    CommandListNotRecording,
+    CommandListAlreadyClosed,
+    EmptyCommandList,
+    InvalidDescriptor,
+    InvalidViewport,
+    /// A scissor rectangle with `right < left` or `bottom < top`.
+    InvalidScissorRect,
+    Memory(MemoryError),
+    DeviceCreationFailure(String),
+    BackendError(String),
+    NativeMetalRequired,
+    /// An index buffer format other than DXGI `R16_UINT` (57) or `R32_UINT` (42).
+    InvalidIndexFormat(u32),
+    /// An indexed draw reads past its index buffer or fetches a vertex,
+    /// after applying the base vertex, outside its vertex buffer, or a flat
+    /// draw reads its vertices outside the vertex buffer.
+    IndexOutOfRange,
+    /// A buffer copy range outside the source or destination buffer, or one
+    /// whose end overflows.
+    CopyOutOfRange,
+    /// CopyResource between resources that differ in type, size or format.
+    CopyResourceMismatch,
+    /// A guest GPU virtual address is zero, unaligned, empty or wraps.
+    InvalidGpuAddress,
+    /// A guest GPU virtual address range overlaps a live reservation.
+    GpuAddressConflict,
+    /// No reservation covers the translated address, or it is not mapped.
+    GpuAddressNotMapped,
+    /// A previous execution failed and the list has not been reset. The
+    /// partially applied work cannot be retried safely.
+    SubmissionFailed,
+    /// A descriptor heap, view, sampler, root signature, binding or draw
+    /// outside the supported subset. Nothing is drawn.
+    Unsupported(&'static str),
+}
+
+impl std::fmt::Display for GraphicsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDeviceHandle => write!(f, "invalid or stale graphics device handle"),
+            Self::InvalidQueueHandle => write!(f, "invalid or stale command queue handle"),
+            Self::InvalidFenceHandle => write!(f, "invalid or stale graphics fence handle"),
+            Self::FenceLimitExceeded => write!(f, "graphics fence or queue wait limit exceeded"),
+            Self::FenceTimeout {
+                requested,
+                completed,
+            } => {
+                write!(
+                    f,
+                    "graphics fence timed out waiting for {requested}; completed {completed}"
+                )
+            }
+            Self::InvalidAllocatorHandle => write!(f, "invalid or stale command allocator handle"),
+            Self::InvalidCommandListHandle => write!(f, "invalid or stale command list handle"),
+            Self::InvalidResourceHandle => write!(f, "invalid or stale graphics resource handle"),
+            Self::ResourceLifetimeViolation => write!(f, "graphics resource lifetime violation"),
+            Self::CommandListNotRecording => write!(f, "command list is not in recording state"),
+            Self::CommandListAlreadyClosed => write!(f, "command list has already been closed"),
+            Self::EmptyCommandList => write!(f, "attempted to submit an empty command list"),
+            Self::InvalidDescriptor => write!(f, "invalid descriptor or descriptor range"),
+            Self::InvalidViewport => write!(f, "invalid viewport extent or bounds"),
+            Self::InvalidScissorRect => write!(f, "invalid scissor rectangle bounds"),
+            Self::Memory(e) => write!(f, "guest memory error: {e}"),
+            Self::DeviceCreationFailure(msg) => write!(f, "device creation failure: {msg}"),
+            Self::BackendError(msg) => write!(f, "metal backend error: {msg}"),
+            Self::NativeMetalRequired => write!(
+                f,
+                "native Metal backend required but not provided or failed"
+            ),
+            Self::InvalidIndexFormat(format) => {
+                write!(f, "unsupported index buffer format {format}")
+            }
+            Self::IndexOutOfRange => write!(f, "draw outside its index or vertex buffer"),
+            Self::CopyOutOfRange => write!(
+                f,
+                "buffer copy range outside the source or destination buffer"
+            ),
+            Self::CopyResourceMismatch => write!(
+                f,
+                "copy between resources that differ in type, size or format"
+            ),
+            Self::InvalidGpuAddress => write!(f, "invalid guest GPU virtual address range"),
+            Self::GpuAddressConflict => write!(f, "guest GPU virtual address range overlaps"),
+            Self::GpuAddressNotMapped => write!(f, "guest GPU virtual address is not mapped"),
+            Self::SubmissionFailed => write!(
+                f,
+                "a previous submission failed; reset the command list before submitting it again"
+            ),
+            Self::Unsupported(what) => write!(f, "unsupported graphics operation: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for GraphicsError {}
+
+impl From<MemoryError> for GraphicsError {
+    fn from(e: MemoryError) -> Self {
+        Self::Memory(e)
+    }
+}
+
+/// Resource description for buffer/texture creation.
+#[derive(Clone, Debug)]
+pub struct ResourceDesc {
+    pub dimension: ResourceDimension,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format_rgba8: bool,
+}
+
+/// Guest Graphics Resource.
+#[derive(Clone, Debug)]
+pub struct GraphicsResource {
+    pub handle: GraphicsHandle,
+    /// The device that created this resource.
+    pub device: GraphicsHandle,
+    pub desc: ResourceDesc,
+    pub state: ResourceStates,
+    pub guest_backing_addr: Option<u64>,
+    pub data: Vec<u8>,
+    /// The texel format of a `Texture2D` that a shader resource view may
+    /// read; `None` for buffers and textures without a supported format.
+    pub texture_format: Option<TextureFormat>,
+    /// Monotonic render generation incremented on genuine draw completion.
+    pub rendered_epoch: u64,
+    pub phoenix_v36_4_clear_epoch: u64,
+    /// Last render generation presented explicitly via a swapchain.
+    pub presented_epoch: u64,
+    /// Number of genuine draws targeting this resource since its last present.
+    pub draw_count_since_present: usize,
+    /// Monotonic nanosecond timestamp when the latest drawing submission began.
+    pub last_submitted_ns: u64,
+    /// Monotonic nanosecond timestamp when that drawing submission completed.
+    pub last_gpu_completed_ns: u64,
+    /// DXGI format code for swapchain back-buffers or resources (`28` = RGBA8).
+    pub dxgi_format: u32,
+}
+
+/// Index size of an index buffer view, as `D3D12_INDEX_BUFFER_VIEW::Format`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexFormat {
+    R16Uint,
+    R32Uint,
+}
+
+impl IndexFormat {
+    /// The format for a DXGI format code: `R16_UINT` (57) or `R32_UINT` (42).
+    pub const fn from_dxgi(format: u32) -> Option<Self> {
+        match format {
+            57 => Some(Self::R16Uint),
+            42 => Some(Self::R32Uint),
+            _ => None,
+        }
+    }
+
+    /// Bytes per index.
+    pub const fn size(self) -> usize {
+        match self {
+            Self::R16Uint => 2,
+            Self::R32Uint => 4,
+        }
+    }
+}
+
+/// Descriptors the public graphics API or root-table parser admits.
+pub const MAX_DESCRIPTORS_PER_HEAP: u32 = 64;
+/// Bound COM heap storage independently of the smaller root-table parser limit.
+pub(crate) const MAX_COM_DESCRIPTORS_PER_HEAP: u32 = 2_097_152;
+/// Largest width and height of a texture that a shader resource view reads.
+pub const MAX_TEXTURE_DIMENSION: u32 = 64;
+pub const MAX_STANDARD_TILED_DIMENSION: u32 = 256;
+/// Most mip levels a committed 2D texture may have.
+pub const MAX_TEXTURE_MIP_LEVELS: u32 = 8;
+/// `GetDescriptorHandleIncrementSize` for both supported heap types. Guests
+/// must query it rather than assume a value, as on D3D12.
+pub const DESCRIPTOR_HANDLE_INCREMENT: u32 = 32;
+/// `D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND`.
+pub const DESCRIPTOR_RANGE_OFFSET_APPEND: u32 = 0xffff_ffff;
+/// DXGI format code of `R8G8B8A8_UNORM`.
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+/// DXGI format code of `R32_UINT`.
+pub const DXGI_FORMAT_R32_UINT: u32 = 42;
+/// DXGI format code of `BC1_UNORM`.
+pub const DXGI_FORMAT_BC1_UNORM: u32 = 71;
+/// `D3D12_FILTER_MIN_MAG_MIP_POINT`.
+pub const D3D12_FILTER_MIN_MAG_MIP_POINT: u32 = 0;
+/// `D3D12_TEXTURE_ADDRESS_MODE_WRAP`: coordinates repeat with the period of
+/// the texture, so a texel index outside the texture wraps around to the
+/// opposite edge.
+pub const D3D12_TEXTURE_ADDRESS_MODE_WRAP: u32 = 1;
+/// `D3D12_TEXTURE_ADDRESS_MODE_MIRROR`: coordinates mirror around the texture
+/// edges, with the period of twice the texture size.
+pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR: u32 = 2;
+/// `D3D12_TEXTURE_ADDRESS_MODE_CLAMP`.
+pub const D3D12_TEXTURE_ADDRESS_MODE_CLAMP: u32 = 3;
+/// `D3D12_TEXTURE_ADDRESS_MODE_BORDER`: a texel index outside the texture
+/// reads the sampler's border colour instead of a texel. The colour matters
+/// only when an axis uses this mode.
+pub const D3D12_TEXTURE_ADDRESS_MODE_BORDER: u32 = 4;
+/// `D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE`: coordinates are mirrored once
+/// about zero and then clamped, so a coordinate below zero reads the texel
+/// its absolute value selects and coordinates past the far edge clamp to the
+/// last texel.
+pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: u32 = 5;
+
+/// The public `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`:
+/// shaders in a pipeline created with this signature may index the
+/// `CBV_SRV_UAV` descriptor heap directly.
+pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
+/// The public `D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`.
+/// PHOENIX_GRAPHICS_BATCH_V4: observed in IA-only and IA+sampler signatures.
+/// Admission preserves the flag; it does not implement direct heap indexing.
+pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT: u32 = 0x1;
+/// The public `D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED`:
+/// shaders in a pipeline created with this signature may index the sampler
+/// descriptor heap directly.
+pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 0x800;
+
+/// The root signature flag bits COM creation admits.
+///
+/// Both are the documented desktop SM 6.6 direct heap-indexing flags from
+/// the Windows SDK `d3d12.h`; the locally observed signature carries
+/// `0xc00`, which enables both. Admitting the flags only covers root
+/// signature object creation: executable direct heap indexing from translated
+/// shaders is a separate, currently unsupported, execution capability and
+/// must never be reported as working because these flags validate. The
+/// remaining public flag bits are admitted only after a runtime observation
+/// or documented need appears, so an unobserved signature is never silently
+/// accepted.
+pub(crate) const ADMITTED_ROOT_SIGNATURE_FLAGS: u32 = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+    | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+/// Largest image the software reference draws for a textured draw.
+pub const MAX_SOFTWARE_TEXTURED_PIXELS: usize = 4096;
+
+/// Largest magnitude a scaled texture coordinate may reach before the
+/// software reference converts it to an integer texel index. It is the
+/// largest `f64` below `i64::MAX`, so the conversion stays inside `i64`
+/// instead of saturating or overflowing.
+const MAX_SAFE_TEXTURE_COORD: f64 = 9_223_372_036_854_775_000.0;
+/// The read-only `D3D12_RESOURCE_STATES`: vertex and constant buffer, index
+/// buffer, depth read, both shader resources, indirect argument and copy source.
+const READ_STATES: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800;
+
+/// Bit that separates GPU descriptor handles from CPU ones.
+const GPU_DESCRIPTOR_SPACE: u64 = 1 << 63;
+
+/// `D3D12_DESCRIPTOR_HEAP_TYPE`; only the two shader-visible types exist here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptorHeapType {
+    CbvSrvUav,
+    Sampler,
+}
+
+impl DescriptorHeapType {
+    /// The heap type for a `D3D12_DESCRIPTOR_HEAP_TYPE` value: `CBV_SRV_UAV`
+    /// (0) or `SAMPLER` (1). `RTV` (2) and `DSV` (3) are not supported.
+    pub const fn from_d3d12(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::CbvSrvUav),
+            1 => Some(Self::Sampler),
+            _ => None,
+        }
+    }
+}
+
+/// `D3D12_CPU_DESCRIPTOR_HANDLE`: the destination of descriptor creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuDescriptorHandle(pub u64);
+
+/// `D3D12_GPU_DESCRIPTOR_HANDLE`: the base of a bound descriptor table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuDescriptorHandle(pub u64);
+
+/// `handle + index × increment`, or `None` when the sum leaves the heap's
+/// 32-bit offset field and would carry into its heap ID.
+const fn offset_handle(handle: u64, index: u32) -> Option<u64> {
+    let offset = (handle as u32 as u64) + index as u64 * DESCRIPTOR_HANDLE_INCREMENT as u64;
+    if offset > u32::MAX as u64 {
+        None
+    } else {
+        Some(handle & !(u32::MAX as u64) | offset)
+    }
+}
+
+impl CpuDescriptorHandle {
+    /// The handle `index` increments past this one, if it stays in its heap's range.
+    pub const fn offset(self, index: u32) -> Option<Self> {
+        match offset_handle(self.0, index) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+}
+
+impl GpuDescriptorHandle {
+    /// The handle `index` increments past this one, if it stays in its heap's range.
+    pub const fn offset(self, index: u32) -> Option<Self> {
+        match offset_handle(self.0, index) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+}
+
+/// Texel format of a texture a shader resource view reads. Rows are linear
+/// and tightly packed: four bytes per texel, or eight bytes per 4×4 block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureFormat {
+    Rgba8Unorm,
+    R8Unorm,
+    /// DXGI R8_UINT (62), 1 byte per texel (integer, not normalized).
+    R8Uint,
+    R32Uint,
+    Bc1Unorm,
+    /// DXGI R16G16B16A16_FLOAT (10), 8 bytes per texel (four half floats).
+    Rgba16Float,
+    /// DXGI R16G16_FLOAT (34), 4 bytes per texel (two half floats).
+    Rg16Float,
+    /// DXGI R16G16_UNORM (35), 4 bytes per texel (two unorm16).
+    Rg16Unorm,
+    /// DXGI R32G32_FLOAT (16), 8 bytes per texel (two float32).
+    Rg32Float,
+    /// DXGI R32_FLOAT (41), 4 bytes per texel (one float32).
+    R32Float,
+    /// DXGI R32G32B32A32_FLOAT (2), 16 bytes per texel.
+    Rgba32Float,
+    /// DXGI R32G32B32A32_UINT (3), 16 bytes per texel.
+    Rgba32Uint,
+    /// DXGI R32G32B32A32_SINT (4), 16 bytes per texel.
+    Rgba32Sint,
+    /// DXGI R16G16B16A16_UNORM (11), 8 bytes per texel.
+    Rgba16Unorm,
+    /// DXGI R16G16B16A16_UINT (12), 8 bytes per texel.
+    Rgba16Uint,
+    /// DXGI R16G16B16A16_SNORM (13), 8 bytes per texel.
+    Rgba16Snorm,
+    /// DXGI R16G16B16A16_SINT (14), 8 bytes per texel.
+    Rgba16Sint,
+    /// DXGI R32G32_UINT (17), 8 bytes per texel.
+    Rg32Uint,
+    /// DXGI R32G32_SINT (18), 8 bytes per texel.
+    Rg32Sint,
+    /// DXGI R10G10B10A2_UNORM (24), 4 bytes per texel.
+    Rgb10A2Unorm,
+    /// DXGI R10G10B10A2_UINT (25), 4 bytes per texel.
+    Rgb10A2Uint,
+    /// DXGI R8G8B8A8_UNORM_SRGB (29), 4 bytes per texel.
+    Rgba8UnormSrgb,
+    /// DXGI R8G8B8A8_UINT (30), 4 bytes per texel.
+    Rgba8Uint,
+    /// DXGI R8G8B8A8_SNORM (31), 4 bytes per texel.
+    Rgba8Snorm,
+    /// DXGI R8G8B8A8_SINT (32), 4 bytes per texel.
+    Rgba8Sint,
+    /// DXGI R16G16_UINT (36), 4 bytes per texel.
+    Rg16Uint,
+    /// DXGI R16G16_SNORM (37), 4 bytes per texel.
+    Rg16Snorm,
+    /// DXGI R16G16_SINT (38), 4 bytes per texel.
+    Rg16Sint,
+    /// DXGI R32_SINT (43), 4 bytes per texel.
+    R32Sint,
+    /// DXGI R8G8_UNORM (49), 2 bytes per texel.
+    Rg8Unorm,
+    /// DXGI R8G8_UINT (50), 2 bytes per texel.
+    Rg8Uint,
+    /// DXGI R8G8_SNORM (51), 2 bytes per texel.
+    Rg8Snorm,
+    /// DXGI R8G8_SINT (52), 2 bytes per texel.
+    Rg8Sint,
+    /// DXGI R16_FLOAT (54), 2 bytes per texel.
+    R16Float,
+    /// DXGI R16_UNORM (56), 2 bytes per texel.
+    R16Unorm,
+    /// DXGI R16_UINT (57), 2 bytes per texel.
+    R16Uint,
+    /// DXGI R16_SNORM (58), 2 bytes per texel.
+    R16Snorm,
+    /// DXGI R16_SINT (59), 2 bytes per texel.
+    R16Sint,
+    /// DXGI R8_SNORM (63), 1 bytes per texel.
+    R8Snorm,
+    /// DXGI R8_SINT (64), 1 bytes per texel.
+    R8Sint,
+    /// DXGI R11G11B10_FLOAT (26), 4 bytes per texel (packed 11/11/10
+    /// floats). Distinct from R9G9B9E5_SHAREDEXP (67), which has no
+    /// TextureFormat variant: it is only admitted as a null descriptor.
+    R11G11B10Float,
+    /// DXGI R32_FLOAT_X8X24_TYPELESS (21), 8 bytes per texel: the typeless
+    /// SRV companion of D32_FLOAT_S8X24_UINT (19) depth resources.
+    R32FloatX8X24Typeless,
+    /// DXGI X32_TYPELESS_G8X24_UINT (22), the integer stencil plane of an
+    /// R32G8X24_TYPELESS resource. Shader loads remain unsupported.
+    X32TypelessG8X24Uint,
+}
+
+impl TextureFormat {
+    /// The format for a DXGI format code, `R8G8B8A8_UNORM` (28),
+    /// `R32_UINT` (42) or `BC1_UNORM` (71).
+    pub const fn from_dxgi(format: u32) -> Option<Self> {
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM => Some(Self::Rgba8Unorm),
+            61 => Some(Self::R8Unorm),
+            62 => Some(Self::R8Uint),
+            DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
+            DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
+            10 => Some(Self::Rgba16Float),
+            34 => Some(Self::Rg16Float),
+            35 => Some(Self::Rg16Unorm),
+            16 => Some(Self::Rg32Float),
+            41 => Some(Self::R32Float),
+            2 => Some(Self::Rgba32Float),
+            3 => Some(Self::Rgba32Uint),
+            4 => Some(Self::Rgba32Sint),
+            11 => Some(Self::Rgba16Unorm),
+            12 => Some(Self::Rgba16Uint),
+            13 => Some(Self::Rgba16Snorm),
+            14 => Some(Self::Rgba16Sint),
+            17 => Some(Self::Rg32Uint),
+            18 => Some(Self::Rg32Sint),
+            24 => Some(Self::Rgb10A2Unorm),
+            25 => Some(Self::Rgb10A2Uint),
+            29 => Some(Self::Rgba8UnormSrgb),
+            30 => Some(Self::Rgba8Uint),
+            31 => Some(Self::Rgba8Snorm),
+            32 => Some(Self::Rgba8Sint),
+            36 => Some(Self::Rg16Uint),
+            37 => Some(Self::Rg16Snorm),
+            38 => Some(Self::Rg16Sint),
+            43 => Some(Self::R32Sint),
+            49 => Some(Self::Rg8Unorm),
+            50 => Some(Self::Rg8Uint),
+            51 => Some(Self::Rg8Snorm),
+            52 => Some(Self::Rg8Sint),
+            54 => Some(Self::R16Float),
+            56 => Some(Self::R16Unorm),
+            57 => Some(Self::R16Uint),
+            58 => Some(Self::R16Snorm),
+            59 => Some(Self::R16Sint),
+            63 => Some(Self::R8Snorm),
+            64 => Some(Self::R8Sint),
+            26 => Some(Self::R11G11B10Float),
+            21 => Some(Self::R32FloatX8X24Typeless),
+            22 => Some(Self::X32TypelessG8X24Uint),
+            _ => None,
+        }
+    }
+
+    /// Bytes of one level of `width` × `height` texels.
+    pub const fn level_size(self, width: u32, height: u32) -> usize {
+        match self {
+            Self::Rgba8Unorm | Self::R32Uint | Self::R11G11B10Float | Self::Rg16Float | Self::Rg16Unorm | Self::R32Float | Self::Rgb10A2Unorm | Self::Rgb10A2Uint | Self::Rgba8UnormSrgb | Self::Rgba8Uint | Self::Rgba8Snorm | Self::Rgba8Sint | Self::Rg16Uint | Self::Rg16Snorm | Self::Rg16Sint | Self::R32Sint => width as usize * height as usize * 4,
+            Self::Rgba16Float | Self::Rg32Float | Self::Rgba16Unorm | Self::Rgba16Uint | Self::Rgba16Snorm | Self::Rgba16Sint | Self::Rg32Uint | Self::Rg32Sint | Self::R32FloatX8X24Typeless | Self::X32TypelessG8X24Uint => width as usize * height as usize * 8,
+            Self::Rgba32Float | Self::Rgba32Uint | Self::Rgba32Sint => width as usize * height as usize * 16,
+            Self::Rg8Unorm | Self::Rg8Uint | Self::Rg8Snorm | Self::Rg8Sint | Self::R16Float | Self::R16Unorm | Self::R16Uint | Self::R16Snorm | Self::R16Sint => width as usize * height as usize * 2,
+            Self::R8Unorm | Self::R8Uint | Self::R8Snorm | Self::R8Sint => width as usize * height as usize,
+            Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
+        }
+    }
+
+    /// Width and height of mip `level` of a `width` × `height` texture.
+    pub const fn level_extent(width: u32, height: u32, level: u32) -> (u32, u32) {
+        let width = width >> level;
+        let height = height >> level;
+        (
+            if width == 0 { 1 } else { width },
+            if height == 0 { 1 } else { height },
+        )
+    }
+
+    /// Offset of mip `level` in a tightly packed chain of a `width` ×
+    /// `height` texture, which is also the size of the levels before it.
+    pub fn level_offset(self, width: u32, height: u32, level: u32) -> usize {
+        (0..level)
+            .map(|before| {
+                let (width, height) = Self::level_extent(width, height, before);
+                self.level_size(width, height)
+            })
+            .sum()
+    }
+}
+
+/// `D3D12_SRV_DIMENSION`.
+///
+/// Value 11 is `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`; it is
+/// not a buffer variant. Xenora recognises it so a raytracing descriptor fails
+/// with an explicit unsupported error instead of being reinterpreted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SrvDimension {
+    Buffer,
+    Texture1D,
+    Texture1DArray,
+    Texture2D,
+    Texture2DArray,
+    Texture2DMs,
+    Texture2DMsArray,
+    Texture3D,
+    TextureCube,
+    TextureCubeArray,
+    RaytracingAccelerationStructure,
+}
+
+impl SrvDimension {
+    /// Whether the executing 2D float texture pipeline can bind a view of this
+    /// dimension. The current shader ABI performs a `Texture2D.Sample`, so only
+    /// `TEXTURE2D` is compatible. Descriptor creation accepts the other
+    /// documented dimensions; that is a separate capability from shader
+    /// execution.
+    #[must_use]
+    pub const fn supports_texture2d_sample(self) -> bool {
+        matches!(self, Self::Texture2D)
+    }
+}
+
+/// Whether an SRV format can feed the executing float `Texture2D.Sample`
+/// contract. `R32_UINT` and other integer formats are sampled as integers and
+/// are not interchangeable with a float sample, even for a null view.
+#[must_use]
+pub const fn float_sample_compatible_format(format: u32) -> bool {
+    matches!(format, 28 | 29 | 40 | 45 | 61 | 71 | 87 | 91)
+}
+
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` for a single-level 2D texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderResourceViewDesc {
+    /// DXGI format code; it must equal the resource's format.
+    pub format: u32,
+    pub view_dimension: SrvDimension,
+    pub most_detailed_mip: u32,
+    pub mip_levels: u32,
+}
+
+/// Bounded constant buffer view description (`D3D12_CONSTANT_BUFFER_VIEW_DESC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConstantBufferViewDesc {
+    pub offset_bytes: u64,
+    pub size_bytes: u32,
+}
+
+/// Bounded unordered access view description (`D3D12_UNORDERED_ACCESS_VIEW_DESC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnorderedAccessViewDesc {
+    pub element_count: u32,
+    pub stride_bytes: u32,
+}
+
+/// `D3D12_SAMPLER_DESC` without the fields that point sampling ignores.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplerDesc {
+    pub filter: u32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub mip_lod_bias: f32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    /// The border colour an axis with border addressing reads outside the
+    /// texture. Only three colours are supported: transparent black, opaque
+    /// black and opaque white. D3D12 ignores the colour when no axis uses
+    /// border addressing.
+    pub border_color: [f32; 4],
+}
+
+impl SamplerDesc {
+    /// Point filtering with clamp addressing. Wrap, mirror, border and
+    /// mirror-once addressing are supported as well; see
+    /// [`SamplerDesc::validate`].
+    pub const fn point_clamp() -> Self {
+        Self {
+            filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            address_u: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            address_v: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            address_w: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            mip_lod_bias: 0.0,
+            min_lod: 0.0,
+            max_lod: f32::MAX,
+            border_color: [0.0; 4],
+        }
+    }
+
+    fn validate(&self) -> Result<(), GraphicsError> {
+        if self.filter != D3D12_FILTER_MIN_MAG_MIP_POINT {
+            return Err(GraphicsError::Unsupported(
+                "sampler filter other than point",
+            ));
+        }
+        let axes = [self.address_u, self.address_v, self.address_w];
+        if axes.iter().any(|&mode| {
+            !matches!(
+                mode,
+                D3D12_TEXTURE_ADDRESS_MODE_WRAP
+                    | D3D12_TEXTURE_ADDRESS_MODE_MIRROR
+                    | D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+                    | D3D12_TEXTURE_ADDRESS_MODE_BORDER
+                    | D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE
+            )
+        }) {
+            return Err(GraphicsError::Unsupported(
+                "sampler address mode other than wrap, mirror, clamp, border or mirror-once",
+            ));
+        }
+        // The border colour is read only by an axis with border addressing,
+        // and Metal can represent only three of them.
+        if axes.contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER)
+            && !self.border_color_is_representable()
+        {
+            return Err(GraphicsError::Unsupported(
+                "sampler border colour other than transparent black, opaque black or opaque white",
+            ));
+        }
+        if self.mip_lod_bias != 0.0
+            || self.min_lod != 0.0
+            || self.max_lod.is_nan()
+            || self.max_lod < 0.0
+        {
+            return Err(GraphicsError::Unsupported("sampler LOD bias or range"));
+        }
+        Ok(())
+    }
+
+    /// Whether the border colour is one of the three colours a native Metal
+    /// sampler can hold. A colour with a NaN component is not one of them.
+    fn border_color_is_representable(&self) -> bool {
+        let colour = self.border_color;
+        colour == [0.0, 0.0, 0.0, 0.0]
+            || colour == [0.0, 0.0, 0.0, 1.0]
+            || colour == [1.0, 1.0, 1.0, 1.0]
+    }
+}
+
+/// `D3D12_DESCRIPTOR_RANGE_TYPE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptorRangeType {
+    Srv,
+    Uav,
+    Cbv,
+    Sampler,
+}
+
+/// `D3D12_DESCRIPTOR_RANGE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorRange {
+    pub range_type: DescriptorRangeType,
+    pub num_descriptors: u32,
+    pub base_shader_register: u32,
+    pub register_space: u32,
+    pub offset_in_descriptors_from_table_start: u32,
+}
+
+/// `D3D12_SHADER_VISIBILITY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderVisibility {
+    All,
+    Vertex,
+    Hull,
+    Domain,
+    Geometry,
+    Pixel,
+}
+
+/// `D3D12_ROOT_PARAMETER`, by parameter type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootParameter {
+    DescriptorTable {
+        ranges: Vec<DescriptorRange>,
+        visibility: ShaderVisibility,
+    },
+    Constants32Bit {
+        visibility: ShaderVisibility,
+    },
+    Cbv {
+        visibility: ShaderVisibility,
+    },
+    Srv {
+        visibility: ShaderVisibility,
+    },
+    Uav {
+        visibility: ShaderVisibility,
+    },
+}
+
+/// `D3D12_ROOT_SIGNATURE_DESC`, unserialized. Static samplers are counted only:
+/// any is unsupported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootSignatureDesc {
+    pub parameters: Vec<RootParameter>,
+    pub static_sampler_count: u32,
+}
+
+/// One table/register binding the current translated graphics ABI requires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequiredTableBinding {
+    parameter: usize,
+    /// Descriptor offset from the table base that names register zero.
+    descriptor_offset: u32,
+}
+
+/// The runtime root signature. The validated RTS0 model is the authoritative
+/// layout; pixel-stage `t0` and `s0` are present for textured pipelines, while
+/// COM root signatures may be empty or contain root constants / CBV / UAV tables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootSignature {
+    /// The device that created this root signature.
+    device: GraphicsHandle,
+    model: Rts0RootSignature,
+    srv: Option<RequiredTableBinding>,
+    sampler: Option<RequiredTableBinding>,
+}
+
+impl RootSignature {
+    fn visibility_code(visibility: ShaderVisibility) -> u32 {
+        match visibility {
+            ShaderVisibility::All => 0,
+            ShaderVisibility::Vertex => 1,
+            ShaderVisibility::Hull => 2,
+            ShaderVisibility::Domain => 3,
+            ShaderVisibility::Geometry => 4,
+            ShaderVisibility::Pixel => 5,
+        }
+    }
+
+    fn range_kind(kind: u32, allow_cbv_uav: bool) -> Result<DescriptorRangeType, GraphicsError> {
+        match kind {
+            0 => Ok(DescriptorRangeType::Srv),
+            1 if allow_cbv_uav => Ok(DescriptorRangeType::Uav),
+            2 if allow_cbv_uav => Ok(DescriptorRangeType::Cbv),
+            1 => Err(GraphicsError::Unsupported("UAV descriptor range")),
+            2 => Err(GraphicsError::Unsupported("CBV descriptor range")),
+            3 => Ok(DescriptorRangeType::Sampler),
+            _ => Err(GraphicsError::Unsupported("descriptor range type")),
+        }
+    }
+
+    /// Resolve APPEND offsets and enforce the bounded table capacity shared
+    /// by every shader-visible heap in this runtime.
+    fn table_offsets(ranges: &[Rts0Range]) -> Result<Vec<u32>, GraphicsError> {
+        let mut cursor = 0u32;
+        let mut offsets = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if range.count == 0 || range.count > MAX_DESCRIPTORS_PER_HEAP {
+                return Err(GraphicsError::Unsupported(
+                    "descriptor range outside heap capacity",
+                ));
+            }
+            let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                cursor
+            } else {
+                range.offset
+            };
+            let end = start
+                .checked_add(range.count)
+                .ok_or(GraphicsError::Unsupported(
+                    "descriptor range outside heap capacity",
+                ))?;
+            if end > MAX_DESCRIPTORS_PER_HEAP {
+                return Err(GraphicsError::Unsupported(
+                    "descriptor range outside heap capacity",
+                ));
+            }
+            offsets.push(start);
+            cursor = end;
+        }
+        Ok(offsets)
+    }
+
+    fn from_model(device: GraphicsHandle, model: Rts0RootSignature) -> Result<Self, GraphicsError> {
+        Self::from_model_policy(device, model, true)
+    }
+
+    fn from_com_model(
+        device: GraphicsHandle,
+        model: Rts0RootSignature,
+    ) -> Result<Self, GraphicsError> {
+        Self::from_model_policy(device, model, false)
+    }
+
+    fn from_model_policy(
+        device: GraphicsHandle,
+        model: Rts0RootSignature,
+        require_textured_pair: bool,
+    ) -> Result<Self, GraphicsError> {
+        model
+            .validate()
+            .map_err(|_| GraphicsError::Unsupported("invalid root signature layout"))?;
+        if model.flags & !ADMITTED_ROOT_SIGNATURE_FLAGS != 0 {
+            return Err(GraphicsError::Unsupported("root signature flags"));
+        }
+        if !model.static_samplers.is_empty() {
+            if require_textured_pair {
+                return Err(GraphicsError::Unsupported("static sampler execution"));
+            }
+            // Codec validates structure; do not infer an executable binding
+            // from the legacy t0/s0 authored path for static-sampler signatures.
+            return Ok(Self { device, model, srv: None, sampler: None });
+        }
+        let mut srv = None;
+        let mut sampler = None;
+        for (parameter, parameter_desc) in model.parameters.iter().enumerate() {
+            match &parameter_desc.binding {
+                Binding::Table(ranges) => {
+                    let offsets = Self::table_offsets(ranges)?;
+                    let pixel_visible = matches!(parameter_desc.visibility, 0 | 5);
+                    for (range, start) in ranges.iter().zip(offsets) {
+                        let kind = Self::range_kind(range.kind, !require_textured_pair)?;
+                        // PHOENIX_GRAPHICS_BATCH_V5: DESCRIPTORS_VOLATILE is
+                        // admitted as COM metadata for nonzero register spaces.
+                        // Never derive the executable t0/s0 pair from a flagged
+                        // range; its binding lifetime has not been implemented.
+                        if range.flags != 0 {
+                            if !require_textured_pair && model.version == 2
+                                && range.flags == 1 && range.space != 0 {
+                                continue;
+                            }
+                            return Err(GraphicsError::Unsupported(
+                                "descriptor range flags in the bounded runtime",
+                            ));
+                        }
+                        if !pixel_visible || range.register != 0 || range.space != 0 {
+                            continue;
+                        }
+                        let required = RequiredTableBinding {
+                            parameter,
+                            descriptor_offset: start,
+                        };
+                        match kind {
+                            DescriptorRangeType::Srv => {
+                                if srv.replace(required).is_some() {
+                                    return Err(GraphicsError::Unsupported(
+                                        "ambiguous pixel register-zero descriptor binding",
+                                    ));
+                                }
+                            }
+                            DescriptorRangeType::Sampler => {
+                                if sampler.replace(required).is_some() {
+                                    return Err(GraphicsError::Unsupported(
+                                        "ambiguous pixel register-zero descriptor binding",
+                                    ));
+                                }
+                            }
+                            DescriptorRangeType::Cbv | DescriptorRangeType::Uav => {}
+                        }
+                    }
+                }
+                Binding::Constants { count, .. } => {
+                    if require_textured_pair {
+                        return Err(GraphicsError::Unsupported(
+                            "root constants or root descriptors",
+                        ));
+                    }
+                    if *count == 0 || *count > 64 {
+                        return Err(GraphicsError::Unsupported("invalid root constant count"));
+                    }
+                }
+                Binding::Descriptor {
+                    kind,
+                    register,
+                    space,
+                    flags,
+                } => {
+                    // CXCV/CXCVII: root CBV, SRV and UAV descriptors are
+                    // admitted as bounded metadata. `RootSignature::validate`
+                    // already bounds the kind (CBV 2, SRV 3, UAV 4), the
+                    // version-2-only descriptor flags with at most one set
+                    // bit, the visibility and the 64-dword root cost, so no
+                    // dense host storage is derived from a register number.
+                    // Creation stays separate from pipeline execution:
+                    // consuming a root descriptor during a draw remains
+                    // unsupported until the draw path resolves it.
+                    if require_textured_pair {
+                        return Err(GraphicsError::Unsupported(
+                            "root constants or root descriptors",
+                        ));
+                    }
+                    let _ = (kind, register, space, flags);
+                }
+            }
+        }
+        if require_textured_pair && (srv.is_none() || sampler.is_none()) {
+            return Err(GraphicsError::Unsupported(
+                "root signature without both an SRV and a sampler table",
+            ));
+        }
+        if srv.is_some() != sampler.is_some() {
+            if require_textured_pair {return Err(GraphicsError::Unsupported("root signature without both an SRV and a sampler table"));}
+            // No incomplete legacy pair is exposed. Typed V46 resolves each
+            // register and range against the actual COM signature instead.
+            srv=None;sampler=None;
+        }
+        Ok(Self {
+            device,
+            model,
+            srv,
+            sampler,
+        })
+    }
+
+    fn from_desc(device: GraphicsHandle, desc: &RootSignatureDesc) -> Result<Self, GraphicsError> {
+        if desc.static_sampler_count != 0 {
+            return Err(GraphicsError::Unsupported("static samplers"));
+        }
+        let mut parameters = Vec::with_capacity(desc.parameters.len());
+        for parameter in &desc.parameters {
+            let RootParameter::DescriptorTable { ranges, visibility } = parameter else {
+                return Err(GraphicsError::Unsupported(
+                    "root constants or root descriptors",
+                ));
+            };
+            let ranges = ranges
+                .iter()
+                .map(|range| {
+                    let kind = match range.range_type {
+                        DescriptorRangeType::Srv => 0,
+                        DescriptorRangeType::Sampler => 3,
+                        DescriptorRangeType::Uav | DescriptorRangeType::Cbv => {
+                            return Err(GraphicsError::Unsupported("CBV or UAV descriptor range"));
+                        }
+                    };
+                    Ok(Rts0Range {
+                        kind,
+                        count: range.num_descriptors,
+                        register: range.base_shader_register,
+                        space: range.register_space,
+                        flags: 0,
+                        offset: range.offset_in_descriptors_from_table_start,
+                    })
+                })
+                .collect::<Result<Vec<_>, GraphicsError>>()?;
+            parameters.push(Rts0Parameter {
+                visibility: Self::visibility_code(*visibility),
+                binding: Binding::Table(ranges),
+            });
+        }
+        Self::from_model(
+            device,
+            Rts0RootSignature {
+                static_samplers: vec![], version: 1,
+                flags: 0,
+                parameters,
+            },
+        )
+    }
+}
+
+/// One filled descriptor.
+#[derive(Clone, Copy, Debug)]
+enum Descriptor {
+    // V23 non-owning structured buffer view, distinct from raw/typed SRVs.
+    PhoenixV23Structured {base:u64,width:u64,first:u64,count:u32,stride:u32,extension:u32},
+    // A non-owning linear sRGB 1D view, never a normalized RGBA8 2D alias.
+    PhoenixV22Srgb1d { address:u64, width:u32, bytes:u64 },
+    #[allow(dead_code)]
+    PhoenixV19CubeSrv { address:u64, bytes:u64, dimension:u32, faces:u32, format:u32 },
+    /// A view of an actual native MSAA allocation, not a single-sample alias.
+    PhoenixV17MsaaSrv { resource:GraphicsHandle, format:u32 },
+    /// Experimental console sampler metadata.
+    /// Native S# encoding and shader execution are unsupported.
+    ConsoleSampler {
+        _words: [u32; 21],
+        _arg4: u64,
+        _arg5: u64,
+    },
+    /// Large texture descriptor; native sampling remains unsupported.
+    LargeTextureSrv {
+        resource: GraphicsHandle,
+        _format: TextureFormat,
+        _first_mip: u32,
+        _mip_count: u32,
+    },
+    /// Resource-backed raw unordered access view.
+    RawBufferUav {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
+    /// Resource-backed raw buffer view.
+    /// Shader execution requires a compatible buffer binding.
+    /// PHOENIX_V71_STRUCTURED_SRV: resource-backed structured buffer view
+    /// (UNKNOWN format, nonzero stride) created by CreateSrv over a placed
+    /// buffer. Range-validated at creation; draw-time execution remains
+    /// unsupported (same status as RawBufferSrv today).
+    StructuredBufferSrv { resource: GraphicsHandle, first: u64, count: u32, stride: u32 },
+    RawBufferSrv {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
+    /// Typed unsigned 16-bit buffer view.
+    /// Creation does not imply shader execution support.
+
+    /// Non-owning sparse guest-memory descriptor.
+    /// Admission only: shader execution is unsupported.
+    // PHOENIX_GRAPHICS_BATCH_V3: raw non-owning view of live sparse backing.
+    // This descriptor is admission-only until shader binding revalidates it.
+    #[allow(dead_code)]
+    SparseRawSrv {
+        _allocation_base: u64,
+        _allocation_size: u64,
+        _address: u64,
+        _element_count: u32,
+    },
+    // PHOENIX_GRAPHICS_BATCH_V7: preserve UINT texture identity without
+    // falsely treating integer channels as normalized floating-point samples.
+    #[allow(dead_code)]
+    // PHOENIX_NATIVE_BATCH_V9: preserve exact DXGI identity for typed
+    // non-owning views; do not interpret integer/float bits as RGBA8.
+    // PHOENIX_NATIVE_BATCH_V10: preserve volume identity in metadata.
+    SparseTypedTextureSrv { _format:u32, _dimension:u32, _address:u64, _bytes:u64, _width:u32, _height:u32 },
+    SparseR16UintSrv {
+        _allocation_base: u64,
+        _allocation_size: u64,
+        _address: u64,
+        _element_count: u32,
+    },
+    R16UintBufferSrv {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
+    /// PHOENIX_V77_R32UINT_BUFFER_SRV: typed R32_UINT buffer view.
+    /// Creation does not imply shader execution support.
+    R32UintBufferSrv {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
+    Cbv {
+        resource: GraphicsHandle,
+        offset: u64,
+        size: u32,
+    },
+    /// An unbound constant-buffer view has no resource lifetime dependency.
+    NullCbv,
+    Srv {
+        resource: GraphicsHandle,
+        format: TextureFormat,
+        /// The view's most detailed mip, which a level-zero sample reads.
+        level: u32,
+    },
+    /// A typed null view. It owns no resource. The dimension and DXGI format
+    /// are retained so shader binding can reject a null view whose access
+    /// contract differs from the executing pipeline.
+    NullSrv {
+        dimension: SrvDimension,
+        format: u32,
+    },
+    Uav {
+        resource: GraphicsHandle,
+        _element_count: u32,
+        _stride_bytes: u32,
+    },
+    /// A null UAV owns no resource; unsupported UAV execution remains rejected.
+    /// The raw `D3D12_UAV_DIMENSION` and DXGI format are retained so descriptor
+    /// identity survives copies and diagnostics.
+    #[allow(dead_code)] // read once a UAV execution path exists
+    NullUav {
+        dimension: u32,
+        format: u32,
+    },
+    Sampler(SamplerDesc),
+}
+
+/// Large COM heaps reserve logical indices without materializing empty slots.
+enum DescriptorSlots {
+    Dense(Vec<Option<Descriptor>>),
+    Sparse {
+        len: usize,
+        filled: HashMap<usize, Descriptor>,
+    },
+}
+
+impl DescriptorSlots {
+    fn new(count: u32) -> Result<Self, GraphicsError> {
+        let len = count as usize;
+        if count > 4096 {
+            return Ok(Self::Sparse {
+                len,
+                filled: HashMap::new(),
+            });
+        }
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(len)
+            .map_err(|_| GraphicsError::Unsupported("descriptor heap allocation failed"))?;
+        slots.resize(len, None);
+        Ok(Self::Dense(slots))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense(slots) => slots.len(),
+            Self::Sparse { len, .. } => *len,
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<Descriptor> {
+        if index >= self.len() {
+            return None;
+        }
+        match self {
+            Self::Dense(slots) => slots[index],
+            Self::Sparse { filled, .. } => filled.get(&index).copied(),
+        }
+    }
+
+    fn set(&mut self, index: usize, value: Option<Descriptor>) -> Result<(), GraphicsError> {
+        if index >= self.len() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        match self {
+            Self::Dense(slots) => slots[index] = value,
+            Self::Sparse { filled, .. } => {
+                if let Some(value) = value {
+                    if !filled.contains_key(&index) {
+                        filled.try_reserve(1).map_err(|_| {
+                            GraphicsError::Unsupported("descriptor heap allocation failed")
+                        })?;
+                    }
+                    filled.insert(index, value);
+                } else {
+                    filled.remove(&index);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn any(&self, predicate: impl Fn(Descriptor) -> bool) -> bool {
+        match self {
+            Self::Dense(slots) => slots.iter().flatten().copied().any(predicate),
+            Self::Sparse { filled, .. } => filled.values().copied().any(predicate),
+        }
+    }
+}
+
+/// Per-execution root signature, heap and table bindings.
+#[derive(Clone, Debug)]
+struct TableBindings {
+    root_signature: Option<(GraphicsHandle, RootSignature)>,
+    srv_heap: Option<u32>,
+    sampler_heap: Option<u32>,
+    tables: [Option<GpuDescriptorHandle>; 64],
+    /// Heap revision observed when each table was bound. A draw compares it
+    /// with the live heap so a rewritten or copied descriptor is never
+    /// mistaken for the contents the table was recorded against.
+    table_revisions: [Option<u64>; 64],
+    phoenix_v44_written:BTreeMap<usize,std::collections::BTreeSet<u32>>,
+    root_constants: BTreeMap<usize, Vec<u32>>,
+    root_cbvs: BTreeMap<usize, u64>,
+    root_srvs: BTreeMap<usize, u64>,
+}
+
+impl Default for TableBindings {
+    fn default() -> Self {
+        Self {
+            root_signature: None,
+            srv_heap: None,
+            sampler_heap: None,
+            tables: [None; 64],
+            table_revisions: [None; 64],
+            phoenix_v44_written:BTreeMap::new(),
+            root_constants: BTreeMap::new(),
+            root_cbvs: BTreeMap::new(),
+            root_srvs: BTreeMap::new(),
+        }
+    }
+}
+
+impl TableBindings {
+    fn clear_tables(&mut self) {
+        self.tables = [None; 64];
+        self.table_revisions = [None; 64];
+    }
+
+    fn clear_root_bindings(&mut self) {
+        self.clear_tables();
+        self.phoenix_v44_written.clear();
+        self.root_constants.clear();
+        self.root_cbvs.clear();
+        self.root_srvs.clear();
+    }
+
+    fn root_constant_tint(&self) -> Option<[u8; 4]> {
+        for vals in self.root_constants.values() {
+            if vals.len() >= 4 {
+                let f = [
+                    f32::from_bits(vals[0]),
+                    f32::from_bits(vals[1]),
+                    f32::from_bits(vals[2]),
+                    f32::from_bits(vals[3]),
+                ];
+                if f.iter().all(|x| x.is_finite()) {
+                    return Some([
+                        (f[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (f[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (f[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (f[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ]);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A descriptor heap (`CBV_SRV_UAV` or `SAMPLER`, shader-visible or staging).
+struct DescriptorHeap {
+    handle: GraphicsHandle,
+    /// The device that created this heap.
+    device: GraphicsHandle,
+    heap_type: DescriptorHeapType,
+    shader_visible: bool,
+    /// A validated guest range used as CPU descriptor handles, when requested.
+    cpu_base: Option<u64>,
+    slots: DescriptorSlots,
+    /// Monotonic count of descriptor writes and copies. A binding cache can
+    /// compare this value with the revision it observed to detect a rewritten
+    /// descriptor instead of reusing a stale host resource.
+    revision: u64,
+}
+
+/// The texture a textured draw samples, as bound through its SRV table.
+#[derive(Clone, Copy, Debug)]
+pub struct TextureView<'a> {
+    pub format: TextureFormat,
+    pub width: u32,
+    pub height: u32,
+    /// The single level: tightly packed rows of texels or BC1 blocks.
+    pub bytes: &'a [u8],
+}
+
+// Positions and texture coordinates returned together for one triangle.
+type TexturedTriangleVertices = ([[f32; 4]; 3], [[f32; 4]; 3]);
+
+/// One triangle that samples a bound texture in the pixel stage.
+///
+/// Each vertex supplies a float4 position and a float4 texture coordinate,
+/// whose `xy` are the normalized `uv` the pixel stage samples at.
+#[derive(Clone, Copy, Debug)]
+pub struct TexturedDraw<'a> {
+    pub positions: [[f32; 4]; 3],
+    pub texcoords: [[f32; 4]; 3],
+    pub viewport: (usize, usize),
+    pub clear_color: [u8; 4],
+    pub texture: TextureView<'a>,
+    pub sampler: SamplerDesc,
+}
+
+/// Backend renderer for textured draws.
+pub type TexturedBackendRenderer<'a> =
+    dyn Fn(&TexturedDraw<'_>) -> Result<Vec<u8>, GraphicsError> + 'a;
+
+/// Shared thread-safe textured backend renderer instance.
+pub type SharedTexturedBackendRenderer =
+    Arc<dyn Fn(&TexturedDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+
+/// Draw parameters passed to a guest-compiled RDNA2->MSL pipeline renderer.
+pub struct Rdna2Draw<'a> {
+    pub msl: &'a str,
+    pub positions: [[f32; 4]; 3],
+    pub texcoords: Option<[[f32; 4]; 3]>,
+    pub viewport: (usize, usize),
+    pub clear_color: [u8; 4],
+    pub texture: Option<TextureView<'a>>,
+    pub sampler: Option<SamplerDesc>,
+}
+
+/// Translated RDNA2 graphics pipeline metadata produced by `xenora-shader`.
+#[derive(Clone, Debug)]
+pub struct CompiledRdna2Pipeline {
+    pub msl: String,
+    pub uses_textures: bool,
+    pub prepared: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+pub type Rdna2PipelineCompiler =
+    Arc<dyn Fn(&[u8], &[u8]) -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync>;
+pub type Rdna2PipelineRenderer =
+    Arc<dyn Fn(&Rdna2Draw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+
+/// A vertex or constant buffer stream for an explicit-ABI draw.
+///
+/// `slot` is the Metal buffer index the shader's ABI declares. The bytes are
+/// supplied by the caller; the runtime does not invent a console register
+/// assignment for them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbiBufferStream {
+    pub slot: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// One explicit-ABI triangle-list draw.
+pub struct AbiGeometryDraw<'a> {
+    pub msl: &'a str,
+    pub abi: &'a GraphicsAbi,
+    pub prepared: Option<&'a Arc<dyn std::any::Any + Send + Sync>>,
+    pub vertex_buffers: &'a [AbiBufferStream],
+    pub constant_buffers: &'a [AbiBufferStream],
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub viewport: (usize, usize),
+    pub clear_color: [u8; 4],
+    pub initial_pixels: Option<&'a [u8]>,
+    pub texture: Option<TextureView<'a>>,
+    pub sampler: Option<SamplerDesc>,
+}
+
+/// Compiler for guest native code with explicit ABI metadata.
+// PHOENIX_V43_STAGE_ABI
+pub type PhoenixV43StageCompiler = Arc<dyn Fn(&[u8], &[u8], &GraphicsAbi, &GraphicsAbi)
+    -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync>;
+
+pub type Rdna2AbiPipelineCompiler = Arc<
+    dyn Fn(&[u8], &[u8], &GraphicsAbi) -> Result<CompiledRdna2Pipeline, GraphicsError>
+        + Send
+        + Sync,
+>;
+/// Renderer for an explicit-ABI triangle-list draw.
+pub type Rdna2GeometryRenderer =
+    Arc<dyn Fn(&AbiGeometryDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+
+
+
+// Native root records identify root slot and register, not register space.
+// Resolve space from the actual signature and preserve it at draw time.
+fn phoenix_v36_2_root_space(binding:&Binding,expected:u32)->Option<u32>{
+    match binding {
+        Binding::Descriptor{kind:3,register,space,..} if *register==expected && matches!(*space,0|3)=>Some(*space),
+        _=>None,
+    }
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v36_2_root_identity(){
+    let mk=|kind,register,space|Binding::Descriptor{kind,register,space,flags:0};
+    assert_eq!(phoenix_v36_2_root_space(&mk(3,0,0),0),Some(0));
+    assert_eq!(phoenix_v36_2_root_space(&mk(3,0,3),0),Some(3));
+    assert_eq!(phoenix_v36_2_root_space(&mk(3,1,3),0),None);
+    assert_eq!(phoenix_v36_2_root_space(&mk(2,0,3),0),None);
+    assert_eq!(phoenix_v36_2_root_space(&mk(3,0,7),0),None);
+}
+
+#[derive(Clone, Debug)]
+struct PhoenixV36GraphicsPlan {
+    code: Vec<u8>, stage: xenora_shader::phoenix_v36_graphics::Stage,
+    root_signature: GraphicsHandle, root_slot: u8, register: u32, register_space: u32,
+    color_format:u32,
+    depth_format:u32, depth_state:[u32;2],
+    stencil_state:[u32;7],
+}
+
+/// Draw contract for the opt-in V36 vertex-pulling renderer.
+pub struct PhoenixV36GraphicsDraw<'a> {
+    pub prepared: &'a Arc<dyn std::any::Any + Send + Sync>,
+    pub root_packet: &'a [u8], pub indices: Option<&'a [u32]>,
+    pub vertex_count: u32, pub viewport: (usize,usize),
+    pub color_format:u32,
+    pub depth:Option<&'a PhoenixV16MsaaToken>, pub depth_state:[u32;2],
+    pub stencil_state:[u32;7], pub stencil_reference:u32,
+    pub clear_color: [u8;4], pub initial_pixels: Option<&'a [u8]>,
+}
+type PhoenixV366Compiler=Arc<dyn Fn(&[u8],&[u8],u32,u32,[u8;8])->Result<CompiledRdna2Pipeline,GraphicsError>+Send+Sync>;
+type PhoenixV366ColorClear=Arc<dyn Fn(u32,[usize;2],[f32;4])->Result<Vec<u8>,GraphicsError>+Send+Sync>;
+type PhoenixV36GraphicsRenderer=Arc<dyn Fn(&PhoenixV36GraphicsDraw<'_>)->Result<Vec<u8>,GraphicsError>+Send+Sync>;
+
+#[derive(Clone, Debug)]
+struct Rdna2PipelineEntry {
+    phoenix_v44:Option<PhoenixV44Plan>,
+    phoenix_v36_graphics:Option<PhoenixV36GraphicsPlan>,
+    phoenix_v27_roots:Option<Vec<PhoenixV27StageRoots>>,
+    device: GraphicsHandle,
+    compiled: Option<CompiledRdna2Pipeline>,
+    /// Present only for a pipeline created with explicit ABI metadata.
+    abi: Option<GraphicsAbi>,
+}
+
+/// Primitive Draw Command recorded in a Command List.
+#[derive(Clone, Debug)]
+pub enum GraphicsCommand {
+    // V30: console memory synchronization in the ordered guest executor.
+    PhoenixV30WaitValue { address: u64, width: u8, comparison: u32, value: u64, mask: u64 },
+    PhoenixV30WriteValue { address: u64, width: u8, value: u64 },
+    PhoenixV33bTimestamp {address:u64},
+    PhoenixV18AttachmentClear {target:GraphicsHandle,clear:PhoenixV18Clear},
+    PhoenixV368DepthTarget {depth:Option<GraphicsHandle>},
+    PhoenixV371StencilRef {reference:u32},
+    PhoenixV368Resolve {dst:GraphicsHandle,src:GraphicsHandle},
+    PhoenixV366ColorClear {target:GraphicsHandle,color:[f32;4]},
+    SetProvisionedDxilPipeline {
+        id: u32,
+    },
+    SetRdna2Pipeline {
+        pipeline: GraphicsHandle,
+    },
+    SetProvisionedDxilRoot,
+    SetProvisionedDxilTarget {
+        target: GraphicsHandle,
+    },
+    SetProvisionedDxilTopology,
+    DrawProvisionedDxilTriangle,
+    ResourceBarrier {
+        resource: GraphicsHandle,
+        before: ResourceStates,
+        after: ResourceStates,
+    },
+    UavBarrier {
+        resource: Option<GraphicsHandle>,
+    },
+    SetRenderTargets {
+        color_target: Option<GraphicsHandle>,
+        clear_color: [u8; 4],
+    },
+    /// `ClearRenderTargetView` with no rectangles: fill the whole target
+    /// with one colour when the command is reached.
+    ClearRenderTarget {
+        target: GraphicsHandle,
+        color: [u8; 4],
+    },
+    SetViewport {
+        width: usize,
+        height: usize,
+    },
+    /// `RSSetScissorRects` with one rectangle; a later one replaces it.
+    SetScissorRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    },
+    SetVertexBuffer {
+        resource: GraphicsHandle,
+        offset: usize,
+        stride: usize,
+    },
+    /// `CopyBufferRegion`: copy bytes from one buffer into another.
+    CopyBufferRegion {
+        dst: GraphicsHandle,
+        dst_offset: u64,
+        src: GraphicsHandle,
+        src_offset: u64,
+        num_bytes: u64,
+    },
+    /// `CopyResource`: copy a whole resource into another one.
+    CopyResource {
+        dst: GraphicsHandle,
+        src: GraphicsHandle,
+    },
+    DrawInstanced {
+        vertex_count_per_instance: u32,
+        instance_count: u32,
+        start_vertex_location: u32,
+        start_instance_location: u32,
+    },
+    SetIndexBuffer {
+        resource: GraphicsHandle,
+        offset: usize,
+        format: IndexFormat,
+    },
+    DrawIndexedInstanced {
+        index_count_per_instance: u32,
+        instance_count: u32,
+        start_index_location: u32,
+        base_vertex_location: i32,
+        start_instance_location: u32,
+    },
+    /// Draw a triangle list through a pipeline created with explicit ABI
+    /// metadata. The caller supplies the exact buffer streams the ABI names.
+    DrawAbiGeometry {
+        pipeline: GraphicsHandle,
+        vertex_buffers: Vec<AbiBufferStream>,
+        constant_buffers: Vec<AbiBufferStream>,
+        vertex_count: u32,
+    },
+    /// `SetDescriptorHeaps`: at most one heap of each type.
+    SetDescriptorHeaps {
+        heaps: Vec<GraphicsHandle>,
+    },
+    /// `SetGraphicsRootSignature`; it clears every bound table.
+    SetGraphicsRootSignature {
+        root_signature: GraphicsHandle,
+    },
+    /// `SetGraphicsRootDescriptorTable`.
+    SetGraphicsRootDescriptorTable {
+        root_parameter_index: u32,
+        base: GpuDescriptorHandle,
+    },
+    /// `SetGraphicsRoot32BitConstant` / `SetGraphicsRoot32BitConstants`.
+    SetGraphicsRoot32BitConstants {
+        root_parameter_index: u32,
+        dest_offset: u32,
+        values: Vec<u32>,
+    },
+    /// `SetGraphicsRootConstantBufferView`.
+    SetGraphicsRootConstantBufferView {
+        root_parameter_index: u32,
+        buffer_location: u64,
+    },
+    /// `SetGraphicsRootShaderResourceView`.
+    SetGraphicsRootShaderResourceView {
+        root_parameter_index: u32,
+        buffer_location: u64,
+    },
+    /// Upload one mip level from a staging upload buffer into a Texture2D.
+    CopyBufferToTextureMip {
+        dst: GraphicsHandle,
+        dst_mip: u32,
+        src: GraphicsHandle,
+        src_offset: u64,
+        row_pitch: u32,
+    },
+}
+
+/// Command List in recording or closed state.
+pub struct GraphicsCommandList {
+    pub handle: GraphicsHandle,
+    /// The device that created this command list.
+    pub device: GraphicsHandle,
+    /// The command allocator this list was created from.
+    pub allocator: GraphicsHandle,
+    pub list_type: CommandListType,
+    pub is_recording: bool,
+    pub commands: Vec<GraphicsCommand>,
+}
+
+/// Command Allocator tracking command recording buffers.
+pub struct GraphicsCommandAllocator {
+    pub handle: GraphicsHandle,
+    /// The device that created this allocator.
+    pub device: GraphicsHandle,
+    pub list_type: CommandListType,
+    pub is_reset: bool,
+}
+
+// PHOENIX_FIRST_LIGHT_V33: only memory operations can be resumed without
+// reconstructing the renderer's local pipeline state. Keep the list alive.
+#[derive(Clone, Copy, Debug)]
+enum PhoenixV33Job {
+    List { list: GraphicsHandle, next: usize },
+    Wait { fence: GraphicsHandle, value: u64 },
+    Signal { fence: GraphicsHandle, value: u64 },
+}
+
+/// PHOENIX_V36_MIXED_QUEUE: cooperative job for a queue that can suspend on
+/// an unmet memory wait and resume full graphics lists. A list job carries a
+/// persistent execution cursor plus the renderer-local bound state, so a
+/// resumed list continues exactly where it blocked and never replays a
+/// completed command.
+#[derive(Clone, Debug)]
+enum PhoenixV36Job {
+    List { list: GraphicsHandle, next: usize, state: Option<PhoenixV36ExecState> },
+    Wait { fence: GraphicsHandle, value: u64 },
+    Signal { fence: GraphicsHandle, value: u64 },
+}
+
+/// Renderer-local bound state for one executing command list. V36 suspends
+/// between commands and must preserve every binding across suspension.
+#[derive(Clone, Debug)]
+struct PhoenixV36ExecState {
+    viewport: (usize, usize),
+    scissor: Option<(i32, i32, i32, i32)>,
+    clear_color: [u8; 4],
+    target_handle: Option<GraphicsHandle>,
+    depth_target: Option<GraphicsHandle>,
+    stencil_reference:u32,
+    vertex_resource: Option<GraphicsHandle>,
+    vertex_offset: usize,
+    vertex_stride: usize,
+    index_buffer: Option<(GraphicsHandle, usize, IndexFormat)>,
+    rendered_output: Option<((usize, usize), Vec<u8>)>,
+    pending_clear: bool,
+    draw_count: usize,
+    phoenix_v18_attachment_work: bool,
+    bindings: TableBindings,
+    dxil_id: Option<u32>,
+    dxil_root: bool,
+    dxil_target: Option<GraphicsHandle>,
+    dxil_triangle: bool,
+    active_rdna2_pipeline: Option<GraphicsHandle>,
+}
+
+impl PhoenixV36ExecState {
+    fn new() -> Self {
+        Self {
+            viewport: (4, 3),
+            scissor: None,
+            clear_color: [0, 0, 0, 255],
+            target_handle: None,
+            depth_target: None,
+            stencil_reference:0,
+            vertex_resource: None,
+            vertex_offset: 0,
+            vertex_stride: 0,
+            index_buffer: None,
+            rendered_output: None,
+            pending_clear: false,
+            draw_count: 0,
+            phoenix_v18_attachment_work: false,
+            bindings: TableBindings::default(),
+            dxil_id: None,
+            dxil_root: false,
+            dxil_target: None,
+            dxil_triangle: false,
+            active_rdna2_pipeline: None,
+        }
+    }
+}
+
+/// Everything one command application needs besides the executor itself and
+/// the per-list state. Rebuilt per step so the cooperative scheduler never
+/// holds a borrow of the context across suspension.
+struct PhoenixV36ExecCtx<'a> {
+    queue: GraphicsHandle,
+    list: GraphicsHandle,
+    device: GraphicsHandle,
+    list_type: CommandListType,
+    memory_access: PhoenixV27Memory<'a>,
+    backend_renderer: Option<&'a BackendRenderer<'a>>,
+    textured_renderer: Option<&'a TexturedBackendRenderer<'a>>,
+    backend_id: GraphicsBackendId,
+    rdna2_backend: Option<Rdna2PipelineRenderer>,
+    rdna2_geometry_backend: Option<Rdna2GeometryRenderer>,
+    rdna2_pipelines_snapshot: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
+}
+
+/// Command Queue for command list submission and execution.
+pub struct GraphicsCommandQueue {
+    pub handle: GraphicsHandle,
+    /// The device that created this queue.
+    pub device: GraphicsHandle,
+    pub list_type: CommandListType,
+    pub submitted_lists: Vec<GraphicsHandle>,
+    fence_waits: Vec<(GraphicsHandle, u64)>,
+    phoenix_v33_jobs: std::collections::VecDeque<PhoenixV33Job>,
+    phoenix_v33_failed: bool,
+    /// V36 mixed-command cooperative jobs. Enabled with
+    /// `XENORA_PHOENIX_V36_MIXED_QUEUE=1`; a list job suspends on an unmet
+    /// memory wait and resumes from its persistent cursor with its bound
+    /// state intact.
+    phoenix_v36_jobs: std::collections::VecDeque<PhoenixV36Job>,
+    phoenix_v36_failed: bool,
+    /// Submissions that were started but not retired. The synchronous executor
+    /// retires one when `execute_command_list` returns successfully; a failed
+    /// submission stays here until its list is reset, because the executor
+    /// cannot prove that no partial work is outstanding.
+    in_flight: Vec<InFlightSubmission>,
+    /// Successful submissions retired by the synchronous executor. This is
+    /// not GPU-fence retirement and never advances asynchronously.
+    retired_submissions: u64,
+    /// Total command-list submissions accepted onto this queue.
+    submitted_submissions: u64,
+    /// Submissions whose GPU work is known to have completed.
+    gpu_completed_submissions: u64,
+    /// Monotonic timestamp (ns) when the latest GPU completion was observed.
+    last_completed_ns: u64,
+}
+
+/// Queue submission vs GPU completion progress counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueCompletionStats {
+    pub submitted: u64,
+    pub retired: u64,
+    pub gpu_completed: u64,
+    pub last_completed_ns: u64,
+}
+
+/// One submission whose GPU ownership is still attributed to the queue.
+struct InFlightSubmission {
+    list: GraphicsHandle,
+    /// Resources recorded by the list at submission time.
+    resources: Vec<GraphicsHandle>,
+}
+
+/// How a live resource is referenced, split by the kind of reference rather
+/// than collapsed into one count.
+///
+/// A recorded reference is a command in a recording or closed command list.
+/// A descriptor reference is a shader resource view in a descriptor heap.
+/// A mapping reference is a guest GPU virtual address range. `in_flight` is a
+/// submission that has started but not retired; in the synchronous executor
+/// it is nonzero only after a failed submission, until that list is reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceReferences {
+    pub recorded: usize,
+    pub descriptors: usize,
+    pub mappings: usize,
+    pub in_flight: usize,
+}
+
+impl ResourceReferences {
+    pub fn total(&self) -> usize {
+        self.recorded + self.descriptors + self.mappings + self.in_flight
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
+/// A native fence operation. The adapter returns the completed value it
+/// observed. Queue signals and waits are encoded on the GPU. A host wait
+/// that reaches its deadline returns the last observed value.
+#[derive(Clone, Copy, Debug)]
+pub enum FenceOperation {
+    CompletedValue,
+    Signal(u64),
+    QueueWait { value: u64, timeout: Duration },
+    HostWait { value: u64, timeout: Duration },
+}
+
+pub type NativeFence = Box<dyn Fn(FenceOperation) -> Result<u64, GraphicsError> + Send + Sync>;
+type NativeFenceFactory = Box<dyn Fn(u64) -> Result<NativeFence, GraphicsError> + Send + Sync>;
+
+struct GraphicsFence {
+    device: GraphicsHandle,
+    // The software model executes serially, so a submitted signal has already
+    // completed. The native adapter reads its own shared event.
+    last_signal: u64,
+    native: Option<NativeFence>,
+    completed_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingFenceEvent {
+    fence: GraphicsHandle,
+    value: u64,
+    event: u64,
+}
+
+impl GraphicsFence {
+    fn completed_value(&self) -> Result<u64, GraphicsError> {
+        match &self.native {
+            Some(native) => native(FenceOperation::CompletedValue),
+            None => Ok(self.last_signal),
+        }
+    }
+}
+
+/// Custom backend renderer signature for testing or Metal dispatch.
+pub type BackendRenderer<'a> =
+    dyn Fn(&[[f32; 4]; 3], (usize, usize), [u8; 4]) -> Result<Vec<u8>, GraphicsError> + 'a;
+
+/// Shared thread-safe backend renderer instance.
+pub type SharedBackendRenderer = Arc<
+    dyn Fn(&[[f32; 4]; 3], (usize, usize), [u8; 4]) -> Result<Vec<u8>, GraphicsError> + Send + Sync,
+>;
+
+/// Frame presentation capture holding the last presented frame.
+#[derive(Clone, Debug, Default)]
+pub struct FramePresentation {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+    pub frame_index: u64,
+    /// The number of draws the last executed command list performed.
+    pub draw_count: usize,
+    pub backend: Option<GraphicsBackendId>,
+}
+
+/// Optional native presentation callback invoked on explicit swapchain Present.
+pub type NativePresenter =
+    Box<dyn Fn(&[u8], usize, usize, u64) -> Result<(), GraphicsError> + Send + Sync>;
+
+/// Parameters of a DXGI swapchain managed by [`GraphicsContext`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapChainDesc {
+    pub queue: GraphicsHandle,
+    pub device: GraphicsHandle,
+    pub hwnd: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub buffer_count: u32,
+    pub swap_effect: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug)]
+struct SwapChainInstance {
+    desc: SwapChainDesc,
+    buffers: Vec<GraphicsHandle>,
+    current_index: usize,
+    present_count: u32,
+}
+
+/// Record of an explicitly presented, GPU-completed, genuinely drawn frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapChainPresentedFrame {
+    pub swapchain_id: u32,
+    pub buffer_index: u32,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+    pub pixel_sha256: [u8; 32],
+    pub present_sequence: u64,
+    pub draw_count: usize,
+    pub submitted_ns: u64,
+    pub gpu_completed_ns: u64,
+    pub presented_ns: u64,
+    pub backend: GraphicsBackendId,
+}
+
+/// One explicit guest GPU virtual address reservation. The address is an
+/// opaque guest identifier: it is never dereferenced or converted to a host
+/// pointer. The layout is chosen by the caller, not inferred from an Xbox
+/// address map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GpuAddressRange {
+    device: GraphicsHandle,
+    base: u64,
+    size: u64,
+    /// The resource and its byte offset that occupy this reservation.
+    mapped: Option<(GraphicsHandle, u64)>,
+}
+
+/// Bounded guest GPU virtual address reservations and resource mappings.
+///
+/// This is a neutral address-space model with no claim about the Xbox GPU
+/// page-table layout. A caller reserves a nonzero, 4-byte-aligned range, maps
+/// a committed resource into it, and translates a guest address back to that
+/// resource plus an offset. Overlaps, unmapped translations, resource
+/// destruction while mapped and device destruction with live ranges are
+/// explicit errors.
+#[derive(Default)]
+struct GpuAddressSpace {
+    ranges: BTreeMap<u64, GpuAddressRange>,
+}
+
+impl GpuAddressSpace {
+    fn checked_range(base: u64, size: u64) -> Result<(u64, u64), GraphicsError> {
+        if base == 0 || !base.is_multiple_of(GPU_ADDRESS_ALIGNMENT) || size == 0 {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let end = base
+            .checked_add(size)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        Ok((base, end))
+    }
+
+    fn overlaps(&self, base: u64, end: u64) -> bool {
+        self.ranges
+            .values()
+            .any(|range| base < range.base + range.size && range.base < end)
+    }
+
+    fn reserve(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+    ) -> Result<(), GraphicsError> {
+        let (base, end) = Self::checked_range(base, size)?;
+        if self.overlaps(base, end) {
+            return Err(GraphicsError::GpuAddressConflict);
+        }
+        self.ranges.insert(
+            base,
+            GpuAddressRange {
+                device,
+                base,
+                size,
+                mapped: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn map(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+        resource: GraphicsHandle,
+        offset: u64,
+        resource_len: u64,
+    ) -> Result<(), GraphicsError> {
+        let (_base, _end) = Self::checked_range(base, size)?;
+        if !offset.is_multiple_of(GPU_ADDRESS_ALIGNMENT)
+            || offset
+                .checked_add(size)
+                .is_none_or(|mapped_end| mapped_end > resource_len)
+        {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let range = self
+            .ranges
+            .get_mut(&base)
+            .filter(|range| range.device == device && range.size == size)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.is_some() {
+            return Err(GraphicsError::GpuAddressConflict);
+        }
+        range.mapped = Some((resource, offset));
+        Ok(())
+    }
+
+    fn unmap(&mut self, device: GraphicsHandle, base: u64) -> Result<(), GraphicsError> {
+        let range = self
+            .ranges
+            .get_mut(&base)
+            .filter(|range| range.device == device)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.take().is_none() {
+            return Err(GraphicsError::GpuAddressNotMapped);
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, device: GraphicsHandle, base: u64) -> Result<(), GraphicsError> {
+        let range = self
+            .ranges
+            .get(&base)
+            .filter(|range| range.device == device)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.is_some() {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.ranges.remove(&base);
+        Ok(())
+    }
+
+    fn translate(
+        &self,
+        device: GraphicsHandle,
+        address: u64,
+        len: u64,
+    ) -> Result<(GraphicsHandle, usize), GraphicsError> {
+        if len == 0 {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let end = address
+            .checked_add(len)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        let range = self
+            .ranges
+            .values()
+            .find(|range| {
+                range.device == device && range.base <= address && end <= range.base + range.size
+            })
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        let (resource, offset) = range.mapped.ok_or(GraphicsError::GpuAddressNotMapped)?;
+        let relative =
+            usize::try_from(address - range.base).map_err(|_| GraphicsError::InvalidGpuAddress)?;
+        let offset = usize::try_from(offset).map_err(|_| GraphicsError::InvalidGpuAddress)?;
+        let offset = offset
+            .checked_add(relative)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        Ok((resource, offset))
+    }
+
+    fn contains_resource(&self, resource: GraphicsHandle) -> bool {
+        self.ranges
+            .values()
+            .any(|range| range.mapped.is_some_and(|(mapped, _)| mapped == resource))
+    }
+
+    fn has_device(&self, device: GraphicsHandle) -> bool {
+        self.ranges.values().any(|range| range.device == device)
+    }
+}
+
+const GPU_ADDRESS_ALIGNMENT: u64 = 4;
+
+/// Central Graphics Context maintaining guest-visible objects and mapping them to Metal.
+type ProvisionedDxilRender =
+    Arc<dyn Fn(u32, (usize, usize), &[u8]) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+struct ProvisionedDxil {
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    render: ProvisionedDxilRender,
+}
+
+pub type PhoenixV16MsaaToken=Arc<dyn std::any::Any+Send+Sync>;
+#[derive(Clone,Copy,Debug)]
+pub struct PhoenixV16MsaaDesc {pub base:u64,pub bytes:u64,pub width:usize,pub height:usize,pub samples:usize,pub mip_levels:u32,pub depth:bool,pub clear:[u8;20]}
+type PhoenixV16MsaaFactory=Arc<dyn Fn(PhoenixV16MsaaDesc,Option<&PhoenixV16MsaaToken>)->Result<PhoenixV16MsaaToken,GraphicsError>+Send+Sync>;
+struct PhoenixV16MsaaEntry {device:GraphicsHandle,desc:PhoenixV16MsaaDesc,token:PhoenixV16MsaaToken,state:ResourceStates,phoenix_v368_clear_mask:u32}
+#[derive(Clone,Copy,Debug)]
+pub enum PhoenixV18Clear {Color([u8;4]),Depth{flags:u32,depth:f32,stencil:u8}}
+type PhoenixV18ClearBackend=Arc<dyn Fn(&PhoenixV16MsaaToken,PhoenixV18Clear)->Result<(),GraphicsError>+Send+Sync>;
+
+// PHOENIX_V40_WAVE_RUNNER
+/// Explicit, complete fragment waves with caller-established lane order and
+/// interpolation. Not a draw command, rasterizer, or presentation result.
+pub type PhoenixV40FragmentBackend = Arc<dyn Fn(
+    &[u8], &crate::cci::V38FragmentSnapshot, &[u32], &[f32],
+) -> Result<Vec<[f32; 4]>, GraphicsError> + Send + Sync>;
+
+pub struct GraphicsContext {
+    phoenix_v16_msaa:HashMap<GraphicsHandle,PhoenixV16MsaaEntry>,
+    phoenix_v16_msaa_factory:Option<PhoenixV16MsaaFactory>,
+    phoenix_v18_clear:Option<PhoenixV18ClearBackend>,
+    phoenix_v369_alpha_read:Option<Arc<dyn Fn(&PhoenixV16MsaaToken)->Result<Vec<u8>,GraphicsError>+Send+Sync>>,
+    phoenix_v370_bgra_write:Option<Arc<dyn Fn(&PhoenixV16MsaaToken,&[u8])->Result<(),GraphicsError>+Send+Sync>>,
+    phoenix_v368_resolve:Option<Arc<dyn Fn(&PhoenixV16MsaaToken)->Result<Vec<u8>,GraphicsError>+Send+Sync>>,
+    provisioned_dxil: Option<ProvisionedDxil>,
+    rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
+    swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
+    address_r8_resources: Vec<GraphicsHandle>,
+    rdna2_compiler: Option<Rdna2PipelineCompiler>,
+    rdna2_renderer: Option<Rdna2PipelineRenderer>,
+    phoenix_v36_graphics_compiler: Option<PhoenixV366Compiler>,
+    phoenix_v36_6_color_clear:Option<PhoenixV366ColorClear>,
+    phoenix_v36_graphics_renderer: Option<PhoenixV36GraphicsRenderer>,
+    phoenix_v40_fragment_backend: Option<PhoenixV40FragmentBackend>,
+    phoenix_v43_stage_compiler: Option<PhoenixV43StageCompiler>,
+    phoenix_v44_compiler:Option<PhoenixV44Compiler>,
+    phoenix_v44_renderer:Option<PhoenixV44Renderer>,
+    rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
+    rdna2_geometry_renderer: Option<Rdna2GeometryRenderer>,
+    next_id: u32,
+    devices: HashMap<GraphicsHandle, bool>,
+    queues: HashMap<GraphicsHandle, GraphicsCommandQueue>,
+    fences: HashMap<GraphicsHandle, GraphicsFence>,
+    fence_events: Vec<PendingFenceEvent>,
+    native_fences: Option<NativeFenceFactory>,
+    allocators: HashMap<GraphicsHandle, GraphicsCommandAllocator>,
+    command_lists: HashMap<GraphicsHandle, GraphicsCommandList>,
+    resources: HashMap<GraphicsHandle, GraphicsResource>,
+    /// Descriptor heaps by handle ID, which descriptor handles encode.
+    descriptor_heaps: HashMap<u32, DescriptorHeap>,
+    root_signatures: HashMap<GraphicsHandle, RootSignature>,
+    pub last_presentation: Arc<Mutex<FramePresentation>>,
+    pub presented_frames: Arc<Mutex<Vec<SwapChainPresentedFrame>>>,
+    pub last_swapchain_presentation: Arc<Mutex<Option<SwapChainPresentedFrame>>>,
+    swapchains: HashMap<u32, SwapChainInstance>,
+    next_swapchain_id: u32,
+    present_sequence: u64,
+    phoenix_v36_5_presented_draw: bool,
+    native_presenter: Option<NativePresenter>,
+    /// Optional active backend renderer (e.g. Native Metal).
+    backend: Option<SharedBackendRenderer>,
+    /// Optional backend renderer for textured draws.
+    textured_backend: Option<SharedTexturedBackendRenderer>,
+    backend_id: GraphicsBackendId,
+    /// The objects of the frame pipeline, which share devices and queues.
+    frame: frame::FrameState,
+    /// Explicit guest GPU virtual address reservations and mappings.
+    gpu_addresses: GpuAddressSpace,
+}
+
+impl Default for GraphicsContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+

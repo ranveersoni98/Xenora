@@ -1,0 +1,653 @@
+/// Name a shader container by its public magic where one is known.
+
+// CXCVIII: bounded DirectX container directory parser.
+// Format reference: LLVM DirectX/DXContainer documentation.
+// Structural validation only; not cryptographic validation.
+
+fn cxcviii_dxcontainer_parts(bytes: &[u8]) -> Option<Vec<([u8; 4], usize, usize)>> {
+    fn word(bytes: &[u8], at: usize) -> Option<usize> {
+        let end = at.checked_add(4)?;
+        let raw: [u8; 4] = bytes.get(at..end)?.try_into().ok()?;
+        Some(u32::from_le_bytes(raw) as usize)
+    }
+
+    if bytes.len() < 32 || bytes.len() > 1024 * 1024 || !bytes.starts_with(b"DXBC") {
+        return None;
+    }
+
+    let total = word(bytes, 24)?;
+    let count = word(bytes, 28)?;
+
+    if total != bytes.len() || count == 0 || count > 128 {
+        return None;
+    }
+
+    let directory_end = 32usize.checked_add(count.checked_mul(4)?)?;
+
+    if directory_end > total {
+        return None;
+    }
+
+    let mut parts = Vec::with_capacity(count);
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(count);
+
+    for i in 0..count {
+        let offset = word(bytes, 32 + i * 4)?;
+
+        if offset < directory_end {
+            return None;
+        }
+
+        let payload = offset.checked_add(8)?;
+        let tag: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+
+        let size = word(bytes, offset + 4)?;
+        let end = payload.checked_add(size)?;
+
+        if end > total || spans.iter().any(|&(a, b)| offset < b && a < end) {
+            return None;
+        }
+
+        spans.push((offset, end));
+        parts.push((tag, payload, size));
+    }
+
+    Some(parts)
+}
+
+#[cfg(test)]
+mod phoenix_cxcviii_tests {
+    use super::*;
+
+    fn fixture() -> Vec<u8> {
+        let mut b = vec![0u8; 48];
+        b[..4].copy_from_slice(b"DXBC");
+        b[20..24].copy_from_slice(&1u32.to_le_bytes());
+        b[24..28].copy_from_slice(&48u32.to_le_bytes());
+        b[28..32].copy_from_slice(&1u32.to_le_bytes());
+        b[32..36].copy_from_slice(&36u32.to_le_bytes());
+        b[36..40].copy_from_slice(b"SHDR");
+        b[40..44].copy_from_slice(&4u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn phoenix_cxcviii_valid_directory() {
+        assert_eq!(
+            cxcviii_dxcontainer_parts(&fixture()),
+            Some(vec![(*b"SHDR", 44, 4)])
+        );
+    }
+
+    #[test]
+    fn phoenix_cxcviii_truncated_payload() {
+        let mut b = fixture();
+        b[40..44].copy_from_slice(&100u32.to_le_bytes());
+        assert!(cxcviii_dxcontainer_parts(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcviii_invalid_directory() {
+        let mut b = fixture();
+        b[32..36].copy_from_slice(&16u32.to_le_bytes());
+        assert!(cxcviii_dxcontainer_parts(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcviii_overlapping_parts() {
+        let mut b = fixture();
+        b.resize(64, 0);
+        b[24..28].copy_from_slice(&64u32.to_le_bytes());
+        b[28..32].copy_from_slice(&2u32.to_le_bytes());
+        b[32..36].copy_from_slice(&40u32.to_le_bytes());
+        b[36..40].copy_from_slice(&40u32.to_le_bytes());
+        b[40..44].copy_from_slice(b"SHDR");
+        b[44..48].copy_from_slice(&4u32.to_le_bytes());
+        assert!(cxcviii_dxcontainer_parts(&b).is_none());
+    }
+}
+
+// CXCIX: public DXIL program envelope.
+// Validates bounds and stage, not LLVM instruction semantics.
+
+#[derive(Debug, PartialEq, Eq)]
+struct CxcixDxilProgram {
+    shader_kind: u16,
+    shader_model: u8,
+    dxil_version: u32,
+    bitcode_offset: usize,
+    bitcode_size: usize,
+}
+
+fn cxcix_parse_dxil_program(bytes: &[u8]) -> Option<CxcixDxilProgram> {
+    fn word(b: &[u8], at: usize) -> Option<u32> {
+        let raw: [u8; 4] = b.get(at..at.checked_add(4)?)?.try_into().ok()?;
+
+        Some(u32::from_le_bytes(raw))
+    }
+
+    if bytes.len() < 24 || bytes.len() > 1048576 {
+        return None;
+    }
+
+    let version = word(bytes, 0)?;
+    let program_size = (word(bytes, 4)? as usize).checked_mul(4)?;
+
+    if program_size != bytes.len() || bytes.get(8..12)? != b"DXIL" {
+        return None;
+    }
+
+    let dxil_version = word(bytes, 12)?;
+
+    // Bitcode offset is relative to the BitcodeHeader at +8.
+    let relative_offset = word(bytes, 16)? as usize;
+    let bitcode_size = word(bytes, 20)? as usize;
+
+    if relative_offset < 16 || bitcode_size < 4 {
+        return None;
+    }
+
+    let start = 8usize.checked_add(relative_offset)?;
+    let end = start.checked_add(bitcode_size)?;
+
+    let bitcode = bytes.get(start..end)?;
+
+    if !bitcode.starts_with(b"BC\xc0\xde") {
+        return None;
+    }
+
+    Some(CxcixDxilProgram {
+        shader_kind: (version >> 16) as u16,
+        shader_model: (version & 0xff) as u8,
+        dxil_version,
+        bitcode_offset: start,
+        bitcode_size,
+    })
+}
+
+#[cfg(test)]
+mod phoenix_cxcix_tests {
+    use super::*;
+
+    // Authored program envelope, not an executable shader.
+    fn fixture() -> Vec<u8> {
+        let mut b = vec![0u8; 32];
+
+        for (at, value) in [(0, 0x00010060u32), (4, 8), (12, 0x100), (16, 16), (20, 8)] {
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        b[8..12].copy_from_slice(b"DXIL");
+        b[24..28].copy_from_slice(b"BC\xc0\xde");
+
+        b
+    }
+
+    #[test]
+    fn phoenix_cxcix_valid_envelope() {
+        let p = cxcix_parse_dxil_program(&fixture()).unwrap();
+
+        assert_eq!(p.shader_kind, 1);
+        assert_eq!(p.shader_model, 0x60);
+        assert_eq!(p.bitcode_offset, 24);
+        assert_eq!(p.bitcode_size, 8);
+    }
+
+    #[test]
+    fn phoenix_cxcix_invalid_offset() {
+        let mut b = fixture();
+        b[16..20].copy_from_slice(&0u32.to_le_bytes());
+
+        assert!(cxcix_parse_dxil_program(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcix_invalid_size() {
+        let mut b = fixture();
+        b[20..24].copy_from_slice(&100u32.to_le_bytes());
+
+        assert!(cxcix_parse_dxil_program(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcix_invalid_bitcode_magic() {
+        let mut b = fixture();
+        b[24] = 0;
+
+        assert!(cxcix_parse_dxil_program(&b).is_none());
+    }
+
+    #[test]
+    fn phoenix_cxcix_truncated_program() {
+        let mut b = fixture();
+        b.truncate(28);
+
+        assert!(cxcix_parse_dxil_program(&b).is_none());
+    }
+}
+
+fn shader_container_kind(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"XR2S") {
+        "XR2S"
+    } else if bytes.starts_with(b"DXBC") {
+        "DXBC"
+    } else if bytes.starts_with(b"DXIL") {
+        "DXIL"
+    } else {
+        "unknown"
+    }
+}
+
+/// FNV-1a fingerprint of a shader blob. It identifies a pipeline cache entry
+/// by content within diagnostics; it is not a signature or security boundary.
+fn shader_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn new_dxil_pipeline(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    vt: &[u64],
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if a.r9 != 0 {
+        m.check_write(a.r9, 8).map_err(ExitReason::MemoryFault)?;
+        m.write_u64(a.r9, 0).map_err(ExitReason::MemoryFault)?;
+    }
+    if read_iid(m, a.r8)? != Some(DXIL_PIPELINE) {
+        return Ok(NO_INTERFACE);
+    }
+    if a.rdx == 0 {
+        return Ok(INVALID);
+    }
+    // Public D3D12_GRAPHICS_PIPELINE_STATE_DESC, Win64 ABI (656 bytes).
+    let mut raw = [0u8; 656];
+    m.read_bytes(a.rdx, &mut raw)
+        .map_err(ExitReason::MemoryFault)?;
+    let mut shaders = Vec::new();
+    for offset in [8usize, 24] {
+        let ptr = read64(&raw, offset);
+        let n = read64(&raw, offset + 8);
+        if ptr == 0 || !(20..=1024 * 1024).contains(&n) {
+            return Ok(INVALID);
+        }
+        let mut bytes = vec![0u8; n as usize];
+        m.read_bytes(ptr, &mut bytes)
+            .map_err(ExitReason::MemoryFault)?;
+        shaders.push(bytes);
+    }
+    let shader_trace = std::env::var_os("XENORA_CXXXIX_SHADER_TRACE").is_some();
+    if shader_trace {
+        eprintln!(
+            "[CXXXIX] CreateGraphicsPipelineState vs={} ({} bytes, {:016x}) ps={} ({} bytes, {:016x}) identical={}",
+            shader_container_kind(&shaders[0]),
+            shaders[0].len(),
+            shader_fingerprint(&shaders[0]),
+            shader_container_kind(&shaders[1]),
+            shaders[1].len(),
+            shader_fingerprint(&shaders[1]),
+            shaders[0] == shaders[1]
+        );
+    }
+    let is_xr2s = shaders[0].starts_with(b"XR2S") && shaders[1].starts_with(b"XR2S");
+    if is_xr2s {
+        let input_ptr = read64(&raw, 552);
+        let input_count = read32(&raw, 560);
+        if input_count > 4 || (input_count > 0 && input_ptr == 0) {
+            if shader_trace {
+                eprintln!(
+                    "[CXXXIX] XR2S input layout rejected: count={input_count} ptr={input_ptr:#x}"
+                );
+            }
+            return Ok(UNSUPPORTED);
+        }
+        if input_count > 0 {
+            let mut elem = vec![0u8; input_count as usize * 32];
+            m.read_bytes(input_ptr, &mut elem)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        if read32(&raw, 572) != 3
+            || read32(&raw, 576) != 1
+            || !matches!(read32(&raw, 580), 28 | 87)
+            || read32(&raw, 616) != 1
+        {
+            if shader_trace {
+                eprintln!(
+                    "[CXXXIX] XR2S pipeline state rejected: prim={} rtv={} format={} samples={}",
+                    read32(&raw, 572),
+                    read32(&raw, 576),
+                    read32(&raw, 580),
+                    read32(&raw, 616)
+                );
+            }
+            return Ok(UNSUPPORTED);
+        }
+        let mut o = objects.lock().unwrap();
+        let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
+            return Ok(INVALID);
+        };
+        if d.references == u32::MAX {
+            return Ok(OUT_OF_MEMORY);
+        }
+        let dev_handle = d.handle;
+        if !o.0.get(&read64(&raw, 0)).is_some_and(|x| {
+            matches!(x.kind, Kind::EmptyRoot | Kind::RootSignature) && x.parent == Some(a.rcx)
+        }) {
+            return Ok(INVALID);
+        }
+        let pso_handle = {
+            let mut g = state.graphics.lock().unwrap();
+            match g.create_rdna2_pipeline(dev_handle, &shaders[0], &shaders[1]) {
+                Ok(h) => h,
+                Err(error) => {
+                    if shader_trace {
+                        eprintln!("[CXXXIX] XR2S pipeline translation rejected: {error:?}");
+                    }
+                    return Ok(UNSUPPORTED);
+                }
+            }
+        };
+        if a.r9 == 0 {
+            let _ = state
+                .graphics
+                .lock()
+                .unwrap()
+                .destroy_rdna2_pipeline(pso_handle);
+            return Ok(1);
+        }
+        match allocate(m, &mut o, Kind::Rdna2Pipeline, pso_handle, Some(a.rcx), vt) {
+            Ok(Some(ptr)) => {
+                m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
+                return Ok(0);
+            }
+            result => {
+                let _ = state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .destroy_rdna2_pipeline(pso_handle);
+                return match result {
+                    Err(e) => Err(e),
+                    _ => Ok(OUT_OF_MEMORY),
+                };
+            }
+        }
+    }
+    if shaders.iter().any(|s| s.len() < 32) {
+        if shader_trace {
+            eprintln!("[CXXXIX] shader container shorter than 32 bytes");
+        }
+        return Ok(INVALID);
+    }
+    // Resource-free VS/PS, no stream output, no vertex inputs, one RGBA8
+    // target, no blending/depth/stencil, solid no-cull, sample count one.
+    if [40, 48, 56, 64, 72, 80, 88, 104, 552, 632, 640]
+        .into_iter()
+        .any(|i| read64(&raw, i) != 0)
+        || [
+            96, 112, 116, 120, 124, 128, 132, 464, 468, 472, 480, 484, 488, 492, 496, 508, 560,
+            568, 612, 620, 648,
+        ]
+        .into_iter()
+        .any(|i| read32(&raw, i) != 0)
+        || read32(&raw, 448) != u32::MAX
+        || read32(&raw, 452) != 3
+        || read32(&raw, 456) != 1
+        || read32(&raw, 460) > 1
+        || read32(&raw, 476) != 1
+        || raw[164] != 15
+        || read32(&raw, 572) != 3
+        || read32(&raw, 576) != 1
+        || read32(&raw, 580) != 28
+        || read32(&raw, 616) != 1
+        || read32(&raw, 624) > 1
+        || (584..612).step_by(4).any(|i| read32(&raw, i) != 0)
+    {
+        if shader_trace {
+            eprintln!(
+                "[CXXXIX] DXIL pipeline rejected: root={:#x} node_mask={:#x} prim={} rtv={} format={} samples={} dsv={}",
+                read64(&raw, 0),
+                read64(&raw, 552),
+                read32(&raw, 572),
+                read32(&raw, 576),
+                read32(&raw, 580),
+                read32(&raw, 616),
+                read32(&raw, 624)
+            );
+        }
+        return Ok(UNSUPPORTED);
+    }
+    let mut o = objects.lock().unwrap();
+    let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
+        return Ok(INVALID);
+    };
+    if d.references == u32::MAX {
+        return Ok(OUT_OF_MEMORY);
+    }
+    if !o
+        .0
+        .get(&read64(&raw, 0))
+        .is_some_and(|x| x.kind == Kind::EmptyRoot && x.parent == Some(a.rcx))
+    {
+        return Ok(INVALID);
+    }
+    let Some(id) = state
+        .graphics
+        .lock()
+        .unwrap()
+        .provisioned_dxil_id(&shaders[0], &shaders[1])
+    else {
+        if shader_trace {
+            eprintln!(
+                "[CXXXIX] no provisioned DXIL renderer for vs={} ps={}",
+                shader_container_kind(&shaders[0]),
+                shader_container_kind(&shaders[1])
+            );
+        }
+        return Ok(UNSUPPORTED);
+    };
+    if a.r9 == 0 {
+        return Ok(1);
+    }
+    let Some(ptr) = allocate(
+        m,
+        &mut o,
+        Kind::DxilPipeline,
+        GraphicsHandle::NULL,
+        Some(a.rcx),
+        vt,
+    )?
+    else {
+        return Ok(OUT_OF_MEMORY);
+    };
+    o.0.get_mut(&ptr).unwrap().dxil_pipeline = Some(id);
+    m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
+fn dxil_method(
+    name: &str,
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &GuestMemory,
+) -> Result<u64, ExitReason> {
+    use crate::graphics::GraphicsCommand as C;
+    let mut o = objects.lock().unwrap();
+    let list_obj =
+        o.0.get(&a.rcx)
+            .filter(|x| x.kind == Kind::List)
+            .ok_or(FAULT)?;
+    let list_handle = list_obj.handle;
+    let dxil_mode = list_obj.dxil_mode;
+    let device = list_device(&o, a.rcx).ok_or(FAULT)?;
+    match name {
+        "ListDxilPipeline" => {
+            let p =
+                o.0.get(&a.rdx)
+                    .filter(|x| {
+                        matches!(x.kind, Kind::DxilPipeline | Kind::Rdna2Pipeline)
+                            && x.parent == Some(device)
+                    })
+                    .ok_or(FAULT)?;
+            if p.kind == Kind::Rdna2Pipeline {
+                let handle = p.handle;
+                o.0.get_mut(&a.rcx).unwrap().dxil_mode = false;
+                state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .cmd_set_pipeline_state(list_handle, handle)
+                    .map_err(|_| FAULT)?;
+                return Ok(0);
+            }
+            let id = p.dxil_pipeline.ok_or(FAULT)?;
+            o.0.get_mut(&a.rcx).unwrap().dxil_mode = true;
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .record_provisioned_dxil(list_handle, C::SetProvisionedDxilPipeline { id })
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "ListDxilRoot" => {
+            let rs = o.0.get(&a.rdx).ok_or(FAULT)?;
+            if rs.parent != Some(device) {
+                return Err(FAULT);
+            }
+            let mut g = state.graphics.lock().unwrap();
+            match rs.kind {
+                Kind::EmptyRoot => g
+                    .record_provisioned_dxil(list_handle, C::SetProvisionedDxilRoot)
+                    .map_err(|_| FAULT)?,
+                Kind::RootSignature => g
+                    .cmd_set_graphics_root_signature(list_handle, rs.handle)
+                    .map_err(|_| FAULT)?,
+                _ => return Err(FAULT),
+            }
+            Ok(0)
+        }
+        "ListDxilTopology" => {
+            if a.rdx != 4 {
+                return Err(FAULT);
+            }
+            let mut g = state.graphics.lock().unwrap();
+            if dxil_mode {
+                g.record_provisioned_dxil(list_handle, C::SetProvisionedDxilTopology)
+                    .map_err(|_| FAULT)?;
+            } else {
+                g.cmd_set_primitive_topology(list_handle, a.rdx as u32)
+                    .map_err(|_| FAULT)?;
+            }
+            Ok(0)
+        }
+        "ListDxilTarget" => {
+            let num_rtv = a.rdx as u32;
+            let single_handle = a.r9 as u32;
+            let dsv_ptr = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            if dxil_mode {
+                if num_rtv != 1 || a.r8 == 0 || single_handle > 1 || dsv_ptr != 0 {
+                    return Err(FAULT);
+                }
+            } else if num_rtv > 1 || single_handle > 1 {
+                return Err(FAULT);
+            }
+            let mut target_handle = None;
+            let mut depth_handle = None;
+            if num_rtv == 1 {
+                if a.r8 == 0 {
+                    return Err(FAULT);
+                }
+                let token = m.read_u64(a.r8).map_err(ExitReason::MemoryFault)?;
+                let (hp, i) = rtv_slot(&o, token).ok_or(FAULT)?;
+                let heap = o
+                    .0
+                    .get(&hp)
+                    .filter(|x| {
+                        x.parent == Some(device) && x.rtv.as_ref().is_some_and(|r| r.heap_type == 2)
+                    })
+                    .ok_or(FAULT)?;
+                let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
+                if ptr != 0 {
+                    let res = o.0.get(&ptr).ok_or(FAULT)?;
+                    let info = res.resource.as_ref().ok_or(FAULT)?;
+                    if res.handle != handle || info.device_ptr != device {
+                        return Err(FAULT);
+                    }
+                    target_handle = Some(handle);
+                }
+            }
+            if dsv_ptr != 0 {
+                let dsv_token = m.read_u64(dsv_ptr).map_err(ExitReason::MemoryFault)?;
+                let (hp, i) = rtv_slot(&o, dsv_token).ok_or(FAULT)?;
+                let heap = o
+                    .0
+                    .get(&hp)
+                    .filter(|x| {
+                        x.parent == Some(device) && x.rtv.as_ref().is_some_and(|r| r.heap_type == 3)
+                    })
+                    .ok_or(FAULT)?;
+                let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
+                if ptr != 0 {
+                    let res = o.0.get(&ptr).ok_or(FAULT)?;
+                    let info = res.resource.as_ref().ok_or(FAULT)?;
+                    if res.handle != handle || info.device_ptr != device {
+                        return Err(FAULT);
+                    }
+                    depth_handle = Some(handle);
+                }
+            }
+            let mut g = state.graphics.lock().unwrap();
+            if dxil_mode {
+                g.record_provisioned_dxil(
+                    list_handle,
+                    C::SetProvisionedDxilTarget {
+                        target: target_handle.ok_or(FAULT)?,
+                    },
+                )
+                .map_err(|_| FAULT)?;
+            } else {
+                if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v| v == "1") {
+                    g.phoenix_v368_set_targets(list_handle, target_handle, depth_handle)
+                        .map_err(|e| {
+                            eprintln!("[PHOENIX-V36.8-OM-REJECT] {e:?}");
+                            FAULT
+                        })?;
+                } else {
+                    g.cmd_set_render_targets(list_handle, target_handle, [0, 0, 0, 255])
+                        .map_err(|_| FAULT)?;
+                }
+            }
+            Ok(0)
+        }
+        "ListDxilDraw" => {
+            let start_instance = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            let mut g = state.graphics.lock().unwrap();
+            if dxil_mode {
+                if a.rdx != 3 || a.r8 != 1 || a.r9 != 0 || start_instance != 0 {
+                    return Err(FAULT);
+                }
+                g.record_provisioned_dxil(list_handle, C::DrawProvisionedDxilTriangle)
+                    .map_err(|_| FAULT)?;
+            } else {
+                g.cmd_draw_instanced(
+                    list_handle,
+                    a.rdx as u32,
+                    a.r8 as u32,
+                    a.r9 as u32,
+                    start_instance as u32,
+                )
+                .map_err(|_| FAULT)?;
+            }
+            Ok(0)
+        }
+        _ => Err(FAULT),
+    }
+}
+

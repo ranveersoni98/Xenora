@@ -263,7 +263,7 @@ pub(super) fn allocate(
             PHOENIX_CXXIII_MAX_COM_OBJECTS
         );
     }
-    let Ok(at) = memory.map_heap_allocation(PROCESS_HEAP, 8 + vtable.len() * 8) else {
+    let Ok(at) = memory.map_com_object_allocation(8 + vtable.len() * 8) else {
         return Ok(None);
     };
     let write = (|| {

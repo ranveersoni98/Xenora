@@ -268,7 +268,17 @@ const MAX_DYNAMIC_BYTES: usize = 64 * 1024 * 1024;
 fn clxviii_dynamic_budget(
     allocation: AllocationKind,
 ) -> usize {
-    if matches!(
+    if matches!(allocation, AllocationKind::HostCom) {
+        // Host COM object vtables (one page-committed guest-heap region
+        // per object) grow with live guest-held pipelines: a maintainer
+        // shader warmup held ~15k live pipeline objects, crossing the
+        // shared 64 MiB Heap budget inside the guest's own heap_kind
+        // accounting and failing creation with E_OUTOFMEMORY. HostCom
+        // has its own hard byte bound, sized to the 262,144-region cap
+        // at one 4 KiB commit per object; guest HeapAlloc accounting
+        // and its 64 MiB per-kind budget are unchanged.
+        1024 * 1024 * 1024
+    } else if matches!(
         allocation,
         AllocationKind::Virtual | AllocationKind::Xmem
     ) && std::env::var_os("XENORA_CLXVIII_XMEM_BUDGET")
@@ -297,6 +307,10 @@ enum AllocationKind {
     Xmem,
     Wave49Committed,
     Heap(u64),
+    /// Host-created COM object vtable allocation (one per live COM
+    /// object). Released through the heap release path by host destroy
+    /// code; budgeted separately from guest Heap allocations.
+    HostCom,
     /// Stack, guard or TEB of a guest thread; only the scheduler frees it.
     Thread,
     /// Immutable non-executable LoadLibraryEx view.
@@ -2112,6 +2126,26 @@ impl GuestMemory {
         Ok(base)
     }
 
+    /// Host COM object vtable allocation: page-committed like a heap
+    /// block and recorded in the exact-size table under PROCESS_HEAP
+    /// (so heap size queries and the shared release path keep working),
+    /// but accounted under AllocationKind::HostCom with its own budget.
+    pub(crate) fn map_com_object_allocation(
+        &mut self,
+        size: usize,
+    ) -> Result<u64, MemoryError> {
+        let commit = heap_commit(size);
+        let base = self.map_dynamic_allocation_aligned(
+            0,
+            commit,
+            MemoryPermissions::READ_WRITE,
+            AllocationKind::HostCom,
+            ALLOCATION_GRANULARITY,
+        )?;
+        self.heap_exact_bytes.insert((PROCESS_HEAP, base), size);
+        Ok(base)
+    }
+
     fn map_dynamic_allocation(
         &mut self,
         requested_base: u64,
@@ -2150,7 +2184,9 @@ impl GuestMemory {
                 && self
                     .regions
                     .iter()
-                    .filter(|r| matches!(r.allocation, AllocationKind::Heap(_)))
+                    .filter(|r| {
+                        matches!(r.allocation, AllocationKind::Heap(_) | AllocationKind::HostCom)
+                    })
                     .count()
                     >= 262144)
         {
@@ -2591,13 +2627,24 @@ impl GuestMemory {
         let end = self.regions.partition_point(|region| region.base <= base);
         let Some(index) = self.regions[first..end]
             .iter()
-            .position(|region| region.allocation == allocation)
+            .position(|region| {
+                region.allocation == allocation
+                    // Host COM vtables are released through the heap
+                    // release path by existing destroy code.
+                    || (matches!(allocation, AllocationKind::Heap(_))
+                        && region.allocation == AllocationKind::HostCom)
+            })
             .map(|index| first + index)
         else {
             return false;
         };
         let removed = self.regions.remove(index).allocation;
-        if let AllocationKind::Heap(heap) = removed
+        let heap_key = match removed {
+            AllocationKind::Heap(heap) => Some(heap),
+            AllocationKind::HostCom => Some(PROCESS_HEAP),
+            _ => None,
+        };
+        if let Some(heap) = heap_key
             // Empty markers may share a base with another live allocation.
             // Keeping a stale zero is harmless, whereas erasing the record
             // could hide that other allocation's exact size.

@@ -854,7 +854,10 @@ pub(super) fn register_objects(
             // 131/132 are NOT shadowed here: they already carry the
             // flush-cache-range handlers above, which record into the
             // list; a no-op shadow once left submitted lists empty.
-            for (slot, name, tag) in [(142usize, "ListSlot142State", "SLOT142")] {
+            for (slot, name, tag) in [
+                (75usize, "ListSlot75State", "SLOT75"),
+                (142usize, "ListSlot142State", "SLOT142"),
+            ] {
                 let obs_s = Arc::clone(&objects);
                 let tag_s = tag.to_string();
                 registry.register_with_status(

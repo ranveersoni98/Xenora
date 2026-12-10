@@ -19,9 +19,12 @@ where
 {
     use std::sync::mpsc::{self, TryRecvError};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use objc2::MainThreadMarker;
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventMask, NSEventType,
         NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
@@ -238,6 +241,65 @@ where
             )));
         };
 
+        // Logging-only thermal/power timeline: these values never feed
+        // pacing or quality decisions. objc2-foundation 0.3.2 exposes
+        // typed `thermalState`/`isLowPowerModeEnabled` getters behind its
+        // `NSProcessInfo` feature (not enabled by this crate) and the
+        // change-notification statics additionally behind `NSNotification`
+        // (enabled by no dependency here), so sample via
+        // respondsToSelector-guarded `msg_send` (doctor_devices idiom) and
+        // poll on the loop cadence below instead of observing.
+        // NSProcessInfoThermalState raw values per the SDK NS_ENUM order:
+        // Nominal=0, Fair=1, Serious=2, Critical=3.
+        fn thermal_state_name(state: isize) -> &'static str {
+            match state {
+                0 => "nominal",
+                1 => "fair",
+                2 => "serious",
+                3 => "critical",
+                _ => "unknown",
+            }
+        }
+
+        let sample_thermal_power = || -> Option<(isize, bool)> {
+            let class = AnyClass::get(c"NSProcessInfo")?;
+            // SAFETY: +[NSProcessInfo processInfo] is the Foundation
+            // singleton getter; msg_send retains the autoreleased result.
+            let info: Option<Retained<AnyObject>> = unsafe { msg_send![class, processInfo] };
+            let info = info?;
+            // SAFETY: each getter is sent only after respondsToSelector:
+            // confirms it (thermalState since macOS 10.10.3,
+            // isLowPowerModeEnabled since macOS 12.0), so an older OS
+            // reports None instead of raising an unrecognized selector.
+            let thermal_state: isize =
+                if unsafe { msg_send![&*info, respondsToSelector: objc2::sel!(thermalState)] } {
+                    unsafe { msg_send![&*info, thermalState] }
+                } else {
+                    return None;
+                };
+            let low_power: bool = if unsafe {
+                msg_send![&*info, respondsToSelector: objc2::sel!(isLowPowerModeEnabled)]
+            } {
+                unsafe { msg_send![&*info, isLowPowerModeEnabled] }
+            } else {
+                return None;
+            };
+            Some((thermal_state, low_power))
+        };
+
+        let window_started = Instant::now();
+        let mut last_thermal_power = sample_thermal_power();
+        match last_thermal_power {
+            Some((state, low_power)) => eprintln!(
+                "[thermal] start thermal_state={}({}) low_power={}",
+                thermal_state_name(state),
+                state,
+                low_power
+            ),
+            None => eprintln!("[thermal] start thermal_state=unavailable low_power=unavailable"),
+        }
+        let mut last_thermal_check = window_started;
+
         loop {
             while let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
                 NSEventMask::Any,
@@ -256,6 +318,31 @@ where
                     }
                 }
                 app.sendEvent(&event);
+            }
+
+            // At most once per second of loop time, and logged only on
+            // change; the sample is logging-only and alters no behavior.
+            if last_thermal_check.elapsed() >= Duration::from_secs(1) {
+                last_thermal_check = Instant::now();
+                if let Some(current) = sample_thermal_power() {
+                    if let Some(previous) = last_thermal_power
+                        && previous != current
+                    {
+                        let (prev_state, prev_low_power) = previous;
+                        let (state, low_power) = current;
+                        eprintln!(
+                            "[thermal] thermal_state {}->{} ({}->{}) low_power {}->{} elapsed={}s",
+                            thermal_state_name(prev_state),
+                            thermal_state_name(state),
+                            prev_state,
+                            state,
+                            prev_low_power,
+                            low_power,
+                            window_started.elapsed().as_secs()
+                        );
+                    }
+                    last_thermal_power = Some(current);
+                }
             }
 
             let minimized = window.isMiniaturized();
@@ -355,7 +442,7 @@ where
         }
 
         presenter.flush().map_err(|e| e.to_string())?;
-        let stats = presenter.stats().clone();
+        let stats = presenter.stats();
         let output_extent = presenter.extent();
         window.close();
         let join_result = worker.join();
@@ -372,6 +459,24 @@ where
             stats.average_encode_ns() as f64 / 1000.0,
             stats.source_texture_allocations,
             stats.source_texture_reuses
+        );
+        // On-glass cadence: snapshot_into maps the internal no-delta state
+        // (min sentinel u64::MAX, max/last 0) to min/max/last all 0, and a
+        // recorded delta is always > 0, so max == 0 means no delta yet.
+        let delta_text = |value: u64| {
+            if stats.max_present_delta_ns == 0 {
+                "n/a".to_string()
+            } else {
+                value.to_string()
+            }
+        };
+        eprintln!(
+            "window presentation on-glass: frames_presented_on_glass={} frames_never_presented={} last_present_delta_ns={} min_present_delta_ns={} max_present_delta_ns={}",
+            stats.frames_presented_on_glass,
+            stats.frames_never_presented,
+            delta_text(stats.last_present_delta_ns),
+            delta_text(stats.min_present_delta_ns),
+            delta_text(stats.max_present_delta_ns)
         );
 
         match join_result {

@@ -58,7 +58,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--metalfx <off|temporal|interpolation>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--metalfx [spatial|temporal|interpolation|off]] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
        --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
        --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
@@ -71,7 +71,7 @@ const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--micro
        --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
-       --metalfx selects MetalFX present-window scaling (off|temporal|interpolation; interpolation is parsed but refused in this slice); --metalfx-temporal is shorthand for temporal; default is off or $XENORA_METALFX
+       --metalfx selects MetalFX present-window scaling ([spatial|temporal|interpolation|off]; a bare --metalfx means spatial, temporal and interpolation are parsed but refused in this slice); --metalfx-temporal is shorthand for temporal; default is off or $XENORA_METALFX
        a hosted export copies up to 16 MiB from the synthetic C: drive to a new UTF-8 filename in an existing directory
        an embedded fixture takes --metal-hud instead of --wall-seconds, and its --max-steps is in 1..=10000";
 
@@ -417,7 +417,7 @@ fn parse_sha256(text: &str) -> Option<[u8; 32]> {
 
 impl Options {
     fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         let mut path = None;
         let mut package = Vec::new();
         let mut modules = Vec::new();
@@ -570,11 +570,19 @@ impl Options {
                     height = Some(parsed);
                 }
                 Some("--metalfx") if metalfx_value.is_none() && !metalfx_temporal_flag => {
-                    let raw = args
-                        .next()
-                        .and_then(|arg| arg.to_str().map(str::to_owned))
-                        .ok_or("--metalfx needs off, temporal or interpolation")?;
-                    metalfx_value = Some(MetalFxMode::parse(&raw)?);
+                    // Optional value: a bare --metalfx (next token absent
+                    // or another flag) means spatial.
+                    let value = match args.peek() {
+                        Some(next) if next.to_str().is_some_and(|text| !text.starts_with('-')) => {
+                            let raw = args
+                                .next()
+                                .and_then(|arg| arg.to_str().map(str::to_owned))
+                                .ok_or("--metalfx needs spatial, temporal, interpolation or off")?;
+                            MetalFxMode::parse(&raw)?
+                        }
+                        _ => MetalFxMode::Spatial,
+                    };
+                    metalfx_value = Some(value);
                 }
                 Some("--metalfx-temporal") if !metalfx_temporal_flag && metalfx_value.is_none() => {
                     metalfx_temporal_flag = true;
@@ -2164,7 +2172,7 @@ fn draw() -> Result<Frame, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestExport, Options, hex, host_exit_code, parse_sha256, read_program,
+        GuestExport, MetalFxMode, Options, hex, host_exit_code, parse_sha256, read_program,
         read_program_snapshot,
     };
     use std::ffi::OsString;
@@ -2287,6 +2295,55 @@ mod tests {
             .unwrap()
             .refuse_private_runtime_exports
         );
+    }
+
+    #[test]
+    fn metalfx_bare_flag_means_spatial_and_explicit_values_parse() {
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "fixture.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        // No flag at all: off (unless the environment supplied a mode).
+        if std::env::var_os("XENORA_METALFX").is_none() {
+            let opts = parse(&[]).unwrap();
+            assert_eq!(opts.metalfx, MetalFxMode::Off);
+            assert!(!opts.metalfx_from_cli);
+        }
+        // Bare --metalfx at end of args means spatial.
+        let opts = parse(&["--metalfx"]).unwrap();
+        assert_eq!(opts.metalfx, MetalFxMode::Spatial);
+        assert!(opts.metalfx_from_cli);
+        // Bare --metalfx before another flag does not consume the flag.
+        let opts = parse(&["--metalfx", "--trace"]).unwrap();
+        assert_eq!(opts.metalfx, MetalFxMode::Spatial);
+        assert!(opts.trace);
+        // Bare --metalfx before the program-argument separator.
+        let opts = parse(&["--metalfx", "--", "program-arg"]).unwrap();
+        assert_eq!(opts.metalfx, MetalFxMode::Spatial);
+        assert_eq!(opts.arguments, ["program-arg"]);
+        // Explicit values keep working, including off after a bare env mode.
+        for (value, expected) in [
+            ("spatial", MetalFxMode::Spatial),
+            ("temporal", MetalFxMode::Temporal),
+            ("interpolation", MetalFxMode::Interpolation),
+            ("off", MetalFxMode::Off),
+        ] {
+            let opts = parse(&["--metalfx", value]).unwrap();
+            assert_eq!(opts.metalfx, expected);
+            assert!(opts.metalfx_from_cli);
+        }
+        // Legacy shorthand still means temporal.
+        assert_eq!(
+            parse(&["--metalfx-temporal"]).unwrap().metalfx,
+            MetalFxMode::Temporal
+        );
+        assert!(parse(&["--metalfx", "banana"]).is_err());
+        assert!(parse(&["--metalfx", "--metalfx-temporal"]).is_err());
+        assert!(parse(&["--metalfx", "spatial", "--metalfx", "off"]).is_err());
     }
 
     #[test]

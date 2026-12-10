@@ -28,6 +28,7 @@ use xenora_texture::{FilterMode, SamplerDesc};
 use crate::compute::{
     MetalError, NativeCompute, check_command_status, compile_options, find_function,
 };
+use crate::metalfx::{MetalFxMode, MetalFxSpatialConfig, MetalFxSpatialStage};
 use crate::sampler::MetalSampler;
 
 /// Maximum width or height accepted by the bounded presentation contract.
@@ -252,6 +253,12 @@ pub struct PresentationStageDesc {
 pub trait PresentationPostProcessor: Send + Sync {
     fn name(&self) -> &'static str;
     fn prepare(&mut self, stage: &PresentationStageDesc) -> Result<(), MetalError>;
+    /// MetalFX mode this processor represents. The hook itself cannot
+    /// encode, so presenters read the mode back here and drive the real
+    /// spatial encode stage themselves. Default `Off`.
+    fn metalfx_mode(&self) -> MetalFxMode {
+        MetalFxMode::Off
+    }
 }
 
 /// Bounded resource-reuse and frame-timing metrics collected by [`MetalPresenter`].
@@ -415,11 +422,20 @@ pub struct MetalPresenter {
     /// Read once at construction from `XENORA_PRESENT_30HZ_PACING`
     /// (`"1"` enables timed presentation); never re-read per frame.
     present_30hz_pacing: bool,
+    /// MetalFX mode for this presenter, read once at construction from
+    /// `XENORA_METALFX` (like `present_30hz_pacing`) and then replaced by
+    /// [`Self::set_post_processor`] / [`Self::set_metalfx_mode`] when the
+    /// caller passes an explicit CLI mode. `Off` (the default) leaves the
+    /// present path byte-identical; `Spatial` enables the encode stage;
+    /// `Temporal`/`Interpolation` stay refused-logged in `metalfx.rs`.
+    metalfx_mode: MetalFxMode,
+    spatial_stage: MetalFxSpatialStage,
 }
 
 struct CachedSourceTexture {
     width: usize,
     height: usize,
+    usage: MTLTextureUsage,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
@@ -562,6 +578,8 @@ impl NativeCompute {
             presented_timing: Arc::new(PresentedTiming::new()),
             present_30hz_pacing: std::env::var_os("XENORA_PRESENT_30HZ_PACING")
                 .is_some_and(|value| value == "1"),
+            metalfx_mode: metalfx_mode_from_env(),
+            spatial_stage: MetalFxSpatialStage::new(),
         })
     }
 }
@@ -592,17 +610,45 @@ impl MetalPresenter {
 
     /// Attach an optional future spatial/temporal post-processor (such as a
     /// MetalFX scaler or frame-interpolation controller).
+    ///
+    /// The processor's [`PresentationPostProcessor::metalfx_mode`] also
+    /// sets this presenter's MetalFX mode (`None` resets it to `Off`), so
+    /// the existing `post_processor_for_mode(mode)` call site drives the
+    /// spatial encode stage without a new wiring path: explicit CLI modes
+    /// win over the construction-time environment value.
     pub fn set_post_processor(&mut self, processor: Option<Box<dyn PresentationPostProcessor>>) {
+        self.metalfx_mode = processor
+            .as_ref()
+            .map_or(MetalFxMode::Off, |processor| processor.metalfx_mode());
         self.post_processor = processor;
     }
 
+    /// Set the MetalFX mode directly (the encode-capable counterpart of
+    /// [`Self::set_post_processor`]). `Spatial` enables the spatial stage;
+    /// `Temporal`/`Interpolation` are refused-logged by `metalfx.rs` when
+    /// a post-processor is attached and otherwise behave as `Off` here.
+    pub fn set_metalfx_mode(&mut self, mode: MetalFxMode) {
+        self.metalfx_mode = mode;
+    }
+
+    /// The MetalFX mode currently driving this presenter.
+    #[must_use]
+    pub const fn metalfx_mode(&self) -> MetalFxMode {
+        self.metalfx_mode
+    }
+
     /// Ensure the reusable cached source texture in slot `(sequence - 1) % 3`
-    /// matches `width x height` RGBA8Unorm in Apple unified shared memory.
+    /// matches `width x height` RGBA8Unorm in Apple unified shared memory
+    /// with at least `required_usage` usage bits. The conventional path
+    /// requires only `ShaderRead`; the spatial stage passes its scaler's
+    /// `colorTextureUsage` on top, which widens the allocation (a cache
+    /// entry allocated before spatial was enabled misses and reallocates).
     fn acquire_reusable_source_texture(
         &mut self,
         sequence: u64,
         width: usize,
         height: usize,
+        required_usage: MTLTextureUsage,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
         validate_present_extent(width, height)?;
         let slot = usize::try_from(sequence.saturating_sub(1))
@@ -611,6 +657,7 @@ impl MetalPresenter {
         if let Some(cached) = &self.source_ring[slot]
             && cached.width == width
             && cached.height == height
+            && cached.usage.contains(required_usage)
         {
             self.stats.source_texture_reuses += 1;
             return Ok(cached.texture.clone());
@@ -625,7 +672,7 @@ impl MetalPresenter {
             )
         };
         descriptor.setStorageMode(MTLStorageMode::Shared);
-        descriptor.setUsage(MTLTextureUsage::ShaderRead);
+        descriptor.setUsage(required_usage);
         let texture = self
             .device
             .newTextureWithDescriptor(&descriptor)
@@ -639,6 +686,7 @@ impl MetalPresenter {
         self.source_ring[slot] = Some(CachedSourceTexture {
             width,
             height,
+            usage: required_usage,
             texture: texture.clone(),
         });
         Ok(texture)
@@ -1133,9 +1181,36 @@ impl PresentFrame<'_> {
             processor.prepare(&stage)?;
         }
 
-        let src_texture = self
-            .presenter
-            .acquire_reusable_source_texture(sequence, src_width, src_height)?;
+        // Spatial stage (default OFF): ensure the scaler for this
+        // (source, destination-rectangle) configuration before acquiring
+        // the source texture, solely so its required colour usage can
+        // widen the source allocation. The scaler itself encodes after
+        // the upload below. The destination extent is the viewport
+        // rectangle the quad draws into (the full target for the 16:9
+        // presets), matching the Swift stage's aspect-fitted output.
+        let spatial_prepared = if self.presenter.metalfx_mode == MetalFxMode::Spatial {
+            let config = MetalFxSpatialConfig::new(
+                (src_width, src_height),
+                (viewport_rect.2, viewport_rect.3),
+            );
+            self.presenter
+                .spatial_stage
+                .ensure(&self.presenter.device, config)
+        } else {
+            None
+        };
+        let required_usage = spatial_prepared
+            .as_ref()
+            .map_or(MTLTextureUsage::ShaderRead, |prepared| {
+                MTLTextureUsage::ShaderRead | prepared.required_color_usage
+            });
+
+        let src_texture = self.presenter.acquire_reusable_source_texture(
+            sequence,
+            src_width,
+            src_height,
+            required_usage,
+        )?;
 
         let row_bytes = src_width * 4;
         let region = MTLRegion {
@@ -1152,6 +1227,24 @@ impl PresentFrame<'_> {
         // so this ring slot texture is idle on the GPU, and `rgba8` is `row_bytes * src_height`.
         unsafe {
             src_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, row_bytes);
+        }
+
+        // Encode the spatial upscale into this frame's command buffer
+        // (no encoder is open yet), then let the quad pass below sample
+        // the scaler's private RGBA8 intermediate instead of the source —
+        // the layer drawable is BGRA8Unorm, so the scaler cannot write it
+        // directly. Any stage failure keeps `sampled_texture` as the
+        // source, leaving the conventional path byte-identical. This also
+        // covers the headless ring: the quad still writes the ring
+        // texture, it just samples the intermediate first.
+        let mut sampled_texture = src_texture.clone();
+        if let Some(prepared) = &spatial_prepared
+            && self
+                .presenter
+                .spatial_stage
+                .encode(&self.command, &src_texture)
+        {
+            sampled_texture = prepared.output_texture.clone();
         }
 
         let target_format = self.texture.pixelFormat();
@@ -1206,7 +1299,7 @@ impl PresentFrame<'_> {
             });
             // SAFETY: fragment texture 0 and sampler 0 match `xenora_present_fragment`.
             unsafe {
-                encoder.setFragmentTexture_atIndex(Some(&src_texture), 0);
+                encoder.setFragmentTexture_atIndex(Some(&sampled_texture), 0);
                 encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
             }
@@ -1284,6 +1377,20 @@ impl PresentFrame<'_> {
                 texture: self.texture.clone(),
             })
         })
+    }
+}
+
+/// Presenter MetalFX mode from `XENORA_METALFX`, read once at construction
+/// (mirroring `XENORA_PRESENT_30HZ_PACING`). Unset/empty means `Off`; an
+/// invalid value logs once here and means `Off` (the CLI rejects it at
+/// argument parsing before a presenter exists).
+fn metalfx_mode_from_env() -> MetalFxMode {
+    match MetalFxMode::from_env() {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("[metalfx] ignoring invalid $XENORA_METALFX value: {error}");
+            MetalFxMode::Off
+        }
     }
 }
 
@@ -1442,5 +1549,47 @@ mod tests {
         assert_eq!(p2.sequence, 2);
         let read2 = unsafe { MetalPresenter::read_texture_rgba8(&p2.texture, 4, 1) }.unwrap();
         assert_eq!(read2, frame2_pixels);
+    }
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn headless_presenter_spatial_upscale_writes_ring_texture() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(8, 4).unwrap();
+        presenter.set_metalfx_mode(MetalFxMode::Spatial);
+        assert_eq!(presenter.metalfx_mode(), MetalFxMode::Spatial);
+        // 4x2 source, opaque gradient; the 2x spatial upscale (or the
+        // logged bilinear fallback on unsupported hardware) must still
+        // land in the headless ring via the quad pass.
+        let mut pixels = vec![0u8; 4 * 2 * 4];
+        for (index, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[(index * 32) as u8, 128, 255 - (index * 16) as u8, 255]);
+        }
+        let mut frame = presenter.acquire_frame().unwrap();
+        frame
+            .encode_present_rgba8_scaled(&pixels, 4, 2, UpscaleFilter::Bilinear, None)
+            .unwrap();
+        let presented = frame.finish_and_wait().unwrap();
+        let read = unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, 8, 4) }.unwrap();
+        assert_eq!(read.len(), 8 * 4 * 4);
+        assert!(read.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert!(read.iter().any(|&byte| byte != 0));
+    }
+
+    #[test]
+    fn presenter_metalfx_mode_defaults_follow_post_processor() {
+        // Construction reads $XENORA_METALFX once; attaching no processor
+        // resets to Off, mirroring post_processor_for_mode(Off) == None.
+        let gpu = NativeCompute::new();
+        let Ok(gpu) = gpu else {
+            return;
+        };
+        let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
+        presenter.set_post_processor(None);
+        assert_eq!(presenter.metalfx_mode(), MetalFxMode::Off);
+        presenter.set_metalfx_mode(MetalFxMode::Spatial);
+        assert_eq!(presenter.metalfx_mode(), MetalFxMode::Spatial);
+        presenter.set_post_processor(None);
+        assert_eq!(presenter.metalfx_mode(), MetalFxMode::Off);
     }
 }

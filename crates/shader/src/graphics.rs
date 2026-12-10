@@ -1403,6 +1403,10 @@ fn lift(
     // every VGPR write at loop top; arms that produce a uniform result
     // from uniform inputs set it again. All other definitions stay false.
     let mut uniform_vgpr = [false; 256];
+    // V77-D diagnostic: byte offset of the most recent prior write to each
+    // VGPR (0 = never written), reported by XENORA_DIAG_UNINITIALIZED_VGPR
+    // so a rejected read names the instruction expected to define it.
+    let mut vgpr_last_write = [0usize; 256];
     // PHOENIX_V70_EXEC_REGION state (see ExecFrame).
     let mut exec_predicate: Option<Value> = None;
     // PHOENIX_V70_CMP_MIXED: SGPR pair of the most recent mixed VOP3 compare.
@@ -1412,12 +1416,36 @@ fn lift(
     let mut exporting = false;
     let mut phoenix_v63_m0=false;
     let mut lane_vcc:Option<Value>=None;
+    // V77-D diagnostic ring: the last 16 decoded instructions, dumped when
+    // XENORA_DIAG_UNINITIALIZED_VGPR is set and a read hits a register with
+    // no recorded value. Shows whether a defining instruction (for example
+    // an interpolation phase) reached the lifter at all.
+    let diag_vgpr = std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some();
+    let mut recent_instructions: Vec<String> = Vec::new();
     while let Some(&DecodedInstruction {
         instruction,
         offset,
         ..
     }) = instructions.next()
     {
+        if diag_vgpr {
+            let (reads, _) = phoenix_v70_vgpr_reads(instruction);
+            for r in reads {
+                if registers[usize::from(r)].is_none()
+                    && pending_interp[usize::from(r)].get().is_none()
+                {
+                    eprintln!(
+                        "[shader-vgpr-context] stage={} offset={offset:#x} register=v{r} last_write={:#x}",
+                        stage.name(),
+                        vgpr_last_write[usize::from(r)]
+                    );
+                    for line in &recent_instructions {
+                        eprintln!("[shader-vgpr-context]   {line}");
+                    }
+                    eprintln!("[shader-vgpr-context]   {offset:#x}: {instruction}");
+                }
+            }
+        }
         // PHOENIX_V70_EXEC_REGION: merge a completed divergent block at its
         // branch target, and require the EXEC compare to branch immediately.
         if exec_frames.last().is_some_and(|f| f.target == offset) {
@@ -1456,7 +1484,7 @@ fn lift(
             }
             registers[usize::from(register)].ok_or_else(|| {
                 if std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some() {
-                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{register}", stage.name());
+                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{register} last_write={:#x}", stage.name(), vgpr_last_write[usize::from(register)]);
                 }
                 error("source VGPR is uninitialized or reserved")
             })
@@ -1563,7 +1591,7 @@ fn lift(
                         VectorSource::Register(r) => registers[usize::from(r)]
                             .ok_or_else(|| {
                                 if std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some() {
-                                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{r}", stage.name());
+                                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{r} last_write={:#x}", stage.name(), vgpr_last_write[usize::from(r)]);
                                 }
                                 error("source VGPR is uninitialized or reserved")
                             })?,
@@ -2941,6 +2969,18 @@ fn lift(
                 return Err(error(
                     "instruction is unsupported at this point in the graphics stage",
                 ));
+            }
+        }
+        if let Some((wdst, wspan)) = write_span {
+            let end = u16::from(wdst).saturating_add(wspan).min(256);
+            for r in u16::from(wdst)..end {
+                vgpr_last_write[usize::from(r)] = offset;
+            }
+        }
+        if diag_vgpr {
+            recent_instructions.push(format!("{offset:#x}: {instruction}"));
+            if recent_instructions.len() > 16 {
+                recent_instructions.remove(0);
             }
         }
     }

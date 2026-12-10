@@ -211,9 +211,20 @@ pub fn phoenix_v66_dynamic_table_loads(
             });
             if let (Some(root), true) = (root, pair_ok) {
                 if dwords != 4 || dst % 4 != 0 || u16::from(dst) + 4 > 106 || offset % 4 != 0 || item.byte_len != 8 || soffset > 105 {
+                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                        eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} offset={offset} byte_len={} soffset=s{soffset} root=s{root}", item.offset, item.byte_len);
+                    }
                     return Err("V66 dynamic descriptor load must be one aligned buffer descriptor");
                 }
-                let index = value[usize::from(soffset)].ok_or("V66 descriptor index is not a function of user data")?;
+                let index = match value[usize::from(soffset)] {
+                    Some(index) => index,
+                    None => {
+                        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                            eprintln!("[v66-trace] offset={:#x} dst=s{dst} dwords={dwords} soffset=s{soffset} root=s{root} index_unbound", item.offset);
+                        }
+                        return Err("V66 descriptor index is not a function of user data");
+                    }
+                };
                 // Inside a divergent region, record only when base and
                 // index definitions predate the region (not written inside
                 // it): skipped-path values must not be assumed.

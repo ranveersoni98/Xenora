@@ -206,6 +206,11 @@ cargo test --locked -p xenora --test pe_session --no-run
 timeout 60s cargo test --locked -p xenora --test pe_session -- \
     --ignored --nocapture --test-threads=1
 
+# Authored 120-frame guest through the production CLI on native Metal.
+cargo test --locked -p xenora --test phoenix_first_light_cli --no-run
+timeout 60s cargo test --locked -p xenora --test phoenix_first_light_cli -- \
+    --ignored --nocapture --test-threads=1
+
 # XTRE headless graphics startup on the existing native Metal adapter.
 cargo test --locked -p xenora-xtre --test graphics_startup --no-run
 timeout 30s cargo test --locked -p xenora-xtre --test graphics_startup -- \

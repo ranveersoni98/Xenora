@@ -154,6 +154,48 @@ fn phoenix_v77d_int3_witness(cpu: &CpuState, memory: &GuestMemory) {
                 );
             }
         }
+        0x15193e248 => {
+            // Just after the 152474690 lookup inside gate B returned.
+            if cpu.get(Register::Rax) == 0 {
+                let obj = cpu.get(Register::Rsi);
+                let rsp = cpu.get(Register::Rsp);
+                let bag = memory.read_u64(rsp + 0x70).unwrap_or(0);
+                let bag2 = memory.read_u64(rsp + 0x78).unwrap_or(0);
+                eprintln!(
+                    "[v77d-int3] gateB lookup690 null obj={obj:#x} bag={bag:#x} bag2={bag2:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e2e4 => {
+            // Just after gate B's vtable+0x428 call returned.
+            let hr = cpu.get(Register::Rdi) as u32 as i32;
+            if hr < 0 {
+                let obj = cpu.get(Register::Rsi);
+                eprintln!(
+                    "[v77d-int3] gateB vtable428 hr={hr:#x} obj={obj:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e1c5 => {
+            // Gate B byte+0x44&8 path: esi holds the vtable+0x3f8 result.
+            let hr = cpu.get(Register::Rsi) as u32 as i32;
+            if hr < 0 {
+                let obj = cpu.get(Register::Rbx).wrapping_sub(0x38);
+                eprintln!(
+                    "[v77d-int3] gateB vtable3f8 hr={hr:#x} obj={obj:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e310 => {
+            let obj = cpu.get(Register::Rsi);
+            eprintln!(
+                "[v77d-int3] gateB returning false obj={obj:#x} bytes={:02x?}",
+                bytes(obj, 96)
+            );
+        }
         _ => {}
     }
 }

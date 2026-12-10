@@ -575,6 +575,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-compress"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-decoder"
 version = "0.1.0"
 dependencies = [

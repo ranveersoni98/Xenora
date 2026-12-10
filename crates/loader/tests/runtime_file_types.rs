@@ -33,6 +33,9 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetDiskFreeSpaceExW"),
     (KERNEL32, "SetHandleInformation"),
     (KERNEL32, "GetFileSize"),
+    (KERNEL32, "GetFileSizeEx"),
+    (KERNEL32, "SetFilePointerEx"),
+    (KERNEL32, "SetEndOfFile"),
     (KERNEL32, "GetFileInformationByHandle"),
     (KERNEL32, "WriteFile"),
     (KERNEL32, "MoveFileExA"),
@@ -586,6 +589,142 @@ fn move_file_ex_and_the_byte_range_locks() {
     let error = last_error(&mut guest);
     assert_eq!(error, 50, "ERROR_NOT_SUPPORTED, got {error}");
     assert_eq!(guest.call("MoveFileExA", &[NAME_B, NAME_A, 0]), 1);
+}
+
+/// A failed MoveFileEx must not modify the destination: with
+/// MOVEFILE_REPLACE_EXISTING the target is removed only after the source
+/// validates, so a missing source (or a same-path move) leaves the
+/// existing target's content exactly as it was.
+#[test]
+fn move_file_ex_replace_validates_before_removing_the_target() {
+    const NAME_A: u64 = SCRATCH;
+    const NAME_B: u64 = SCRATCH + 0x40;
+    const NAME_C: u64 = SCRATCH + 0x80;
+    const OUT: u64 = SCRATCH + 0x400;
+    const GOT: u64 = SCRATCH + 0x808;
+    const REPLACE_EXISTING: u64 = 1;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let handle = create_file(&mut guest, "survivor.bin", GENERIC_WRITE);
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+    guest.memory.write_bytes(OUT, b"keepme").unwrap();
+    assert_eq!(guest.call("WriteFile", &[handle, OUT, 6, GOT, 0]), 1);
+    assert_eq!(guest.call("CloseHandle", &[handle]), 1);
+
+    narrow_at(&mut guest, NAME_A, "missing.bin");
+    narrow_at(&mut guest, NAME_B, "survivor.bin");
+    assert_eq!(
+        guest.call("MoveFileExA", &[NAME_A, NAME_B, REPLACE_EXISTING]),
+        0
+    );
+    assert_eq!(last_error(&mut guest), 2, "ERROR_FILE_NOT_FOUND");
+    // Same-path replace is likewise refused without destroying the file.
+    assert_eq!(
+        guest.call("MoveFileExA", &[NAME_B, NAME_B, REPLACE_EXISTING]),
+        0
+    );
+    // The target survived both failures with its content intact.
+    let reader = create_file_disposition(&mut guest, "survivor.bin", GENERIC_READ, 3);
+    assert_ne!(reader, INVALID_HANDLE_VALUE);
+    assert_eq!(guest.call("ReadFile", &[reader, OUT, 16, GOT, 0]), 1);
+    assert_eq!(guest.u32_at(GOT), 6);
+    let mut bytes = [0u8; 6];
+    guest.memory.read_bytes(OUT, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"keepme");
+    assert_eq!(guest.call("CloseHandle", &[reader]), 1);
+
+    // And a valid replace still replaces.
+    let donor = create_file(&mut guest, "donor.bin", GENERIC_WRITE);
+    assert_ne!(donor, INVALID_HANDLE_VALUE);
+    assert_eq!(guest.call("CloseHandle", &[donor]), 1);
+    narrow_at(&mut guest, NAME_C, "donor.bin");
+    assert_eq!(
+        guest.call("MoveFileExA", &[NAME_C, NAME_B, REPLACE_EXISTING]),
+        1
+    );
+}
+
+/// LockFileEx with length zero locks from the offset to the end of the
+/// file: a second handle's lock anywhere past that offset conflicts, and
+/// unlocking with length zero releases the whole span.
+#[test]
+fn lock_file_ex_zero_length_locks_to_end_of_file() {
+    const NAME: u64 = SCRATCH;
+    const OVERLAPPED: u64 = SCRATCH + 0x840;
+    const EXCLUSIVE: u64 = 2; // LOCKFILE_EXCLUSIVE_LOCK
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let first = create_file(&mut guest, "lockzero.bin", GENERIC_READ | GENERIC_WRITE);
+    assert_ne!(first, INVALID_HANDLE_VALUE);
+    let second =
+        create_file_disposition(&mut guest, "lockzero.bin", GENERIC_READ | GENERIC_WRITE, 3);
+    assert_ne!(second, INVALID_HANDLE_VALUE);
+    guest.memory.write_bytes(OVERLAPPED, &[0; 32]).unwrap();
+    // Lock [0, EOF) on the first handle.
+    assert_eq!(
+        guest.call("LockFileEx", &[first, EXCLUSIVE, 0, 0, 0, OVERLAPPED]),
+        1
+    );
+    // One byte at offset 100 on the second handle now conflicts.
+    guest.memory.write_u64(OVERLAPPED + 16, 100).unwrap();
+    assert_eq!(
+        guest.call("LockFileEx", &[second, EXCLUSIVE, 0, 1, 0, OVERLAPPED]),
+        0
+    );
+    assert_eq!(last_error(&mut guest), 33, "ERROR_LOCK_VIOLATION");
+    // Unlocking the zero-length span releases it; the byte lock then fits.
+    guest.memory.write_u64(OVERLAPPED + 16, 0).unwrap();
+    assert_eq!(guest.call("UnlockFileEx", &[first, 0, 0, 0, OVERLAPPED]), 1);
+    guest.memory.write_u64(OVERLAPPED + 16, 100).unwrap();
+    assert_eq!(
+        guest.call("LockFileEx", &[second, EXCLUSIVE, 0, 1, 0, OVERLAPPED]),
+        1
+    );
+    assert_eq!(guest.call("CloseHandle", &[first]), 1);
+    assert_eq!(guest.call("CloseHandle", &[second]), 1);
+}
+
+/// Content-free handles (NUL device, directory) have no drive entry:
+/// size/seek/EOF calls on them answer Win32 errors or zero lengths —
+/// they must never fault the host process.
+#[test]
+fn content_free_handles_answer_errors_instead_of_faulting() {
+    const NAME: u64 = SCRATCH;
+    const OUT: u64 = SCRATCH + 0x400;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    // The NUL device.
+    narrow_at(&mut guest, NAME, "NUL");
+    let nul = guest.call(
+        "CreateFileA",
+        &[NAME, GENERIC_READ | GENERIC_WRITE, 3, 0, 3, 0, 0],
+    );
+    assert_ne!(nul, INVALID_HANDLE_VALUE);
+    guest.memory.write_u64(OUT, u64::MAX).unwrap();
+    assert_eq!(guest.call("GetFileSizeEx", &[nul, OUT]), 1);
+    assert_eq!(guest.memory.read_u64(OUT).unwrap(), 0);
+    assert_eq!(
+        guest.call("SetFilePointerEx", &[nul, 0, OUT, 2]),
+        1,
+        "FILE_END on the NUL device seeks from its zero length"
+    );
+    assert_eq!(guest.memory.read_u64(OUT).unwrap(), 0);
+    assert_eq!(guest.call("SetEndOfFile", &[nul]), 0);
+    assert_eq!(last_error(&mut guest), 87, "ERROR_INVALID_PARAMETER");
+    assert_eq!(guest.call("CloseHandle", &[nul]), 1);
+
+    // A directory opened with FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000).
+    narrow_at(&mut guest, NAME, "some-dir");
+    assert_eq!(guest.call("CreateDirectoryA", &[NAME, 0]), 1);
+    let dir = guest.call(
+        "CreateFileA",
+        &[NAME, GENERIC_READ, 3, 0, 3, 0x0200_0000, 0],
+    );
+    assert_ne!(dir, INVALID_HANDLE_VALUE);
+    assert_eq!(guest.call("GetFileSizeEx", &[dir, OUT]), 1);
+    assert_eq!(guest.memory.read_u64(OUT).unwrap(), 0);
+    // Seeking before the directory's zero length is ERROR_NEGATIVE_SEEK.
+    assert_eq!(guest.call("SetFilePointerEx", &[dir, u64::MAX, OUT, 2]), 0);
+    assert_eq!(last_error(&mut guest), 131, "ERROR_NEGATIVE_SEEK");
+    assert_eq!(guest.call("SetEndOfFile", &[dir]), 0);
+    assert_eq!(guest.call("CloseHandle", &[dir]), 1);
 }
 
 /// CreateFileA is the narrow form of the same open: the sharing rules, the

@@ -25,6 +25,36 @@ impl Tokens208{
     pub(super) fn close(&mut self,h:u64)->bool{self.handles.remove(&h).is_some()}
     pub(super) fn retire(&mut self,teb:u64){self.threads.remove(&teb);}
 }
+/// Mint a fresh, independently closable primary token for
+/// `OpenProcessToken` on the current process. The requested access must
+/// be a subset of the modelled rights (or 0 / TOKEN_QUERY, meaning the
+/// full modelled set); anything else is ERROR_ACCESS_DENIED (5) and a
+/// full table is ERROR_NOT_ENOUGH_MEMORY (8).
+pub(super) fn open_machine_token(s:&ServicesState,access:u32)->Result<u64,u32>{
+    let mut t=s.tokens208.lock().expect("guest tokens");
+    let Some(rights)=requested(RIGHTS,access)else{return Err(5)};
+    t.insert(Token{access:rights,kind:1,level:2}).ok_or(8)
+}
+/// Mint a fresh impersonation token for `DuplicateToken`: a distinct,
+/// closable handle every time (never the source handle again), with the
+/// impersonation level validated (0..=3, and not above a source
+/// impersonation token's level).
+pub(super) fn duplicate_token_handle(s:&ServicesState,token:u64,level:u32)->Result<u64,u32>{
+    if level>3{return Err(87)}
+    let mut t=s.tokens208.lock().expect("guest tokens");
+    let Some(src)=t.get(token)else{return Err(6)};
+    if src.access&DUPLICATE==0{return Err(5)}
+    if src.kind==2&&level>src.level{return Err(1346)}
+    t.insert(Token{access:src.access,kind:2,level}).ok_or(8)
+}
+/// Whether a handle names a token this registry knows: the synthetic
+/// machine token or a live minted handle.
+pub(super) fn known_token(s:&ServicesState,h:u64)->bool{
+    s.tokens208.lock().expect("guest tokens").get(h).is_some()
+}
+pub(super) fn close_token_handle(s:&ServicesState,h:u64)->bool{
+    s.tokens208.lock().expect("guest tokens").close(h)
+}
 fn requested(source:u32,want:u32)->Option<u32>{
     let rights=if want==0||want==0x02000000{source}else{want};
     (rights&!source==0).then_some(rights)

@@ -522,7 +522,7 @@ service ucrtbase.dll _open(name: ptr, flags: i32, mode: i32) -> i32
     status partial
     alias api-ms-win-crt-stdio-l1-1-0.dll
     alias msvcrt.dll
-    fails -1 with errno ENOENT missing, EACCES for a directory, EEXIST with _O_CREAT|_O_EXCL, EINVAL for a null or rejected name or bad access bits, EMFILE at 8192 descriptors, ENOSPC when the drive is full; stops the guest for the wide text modes
+    fails -1 with errno ENOENT missing, EACCES for a directory or for a writable open (including _O_TRUNC) of a read-only file, EEXIST with _O_CREAT|_O_EXCL, EINVAL for a null or rejected name or bad access bits, EMFILE at 8192 descriptors, ENOSPC when the drive is full; stops the guest for the wide text modes
     ref io.h _open
     test descriptors_share_files_with_streams
 
@@ -4489,14 +4489,14 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
 service advapi32.dll OpenProcessToken(process: ptr, access: u64, output: ptr) -> u64
     handler open_process_token
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for anything but the current-process pseudo-handle, because there is exactly one process
+    fails 0 with ERROR_INVALID_HANDLE for anything but the current-process pseudo-handle, because there is exactly one process; each open mints a distinct closable handle
     ref processthreadsapi.h OpenProcessToken
     test guest_token_user_layout::token_user_reports_a_complete_amd64_header_and_sid
 
-service advapi32.dll DuplicateToken(token: ptr, access: u64, output: ptr) -> u64
+service advapi32.dll DuplicateToken(token: ptr, level: u64, output: ptr) -> u64
     handler duplicate_token
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a token other than the machine's one exactly as documented
+    fails 0 with ERROR_INVALID_HANDLE for an unknown token, ERROR_ACCESS_DENIED without duplication rights, ERROR_INVALID_PARAMETER for an impersonation level above 3, ERROR_BAD_IMPERSONATION_LEVEL above an impersonation source's level, or ERROR_NOT_ENOUGH_MEMORY when the bounded token table is full; the duplicate is a distinct closable handle
     ref securitybaseapi.h DuplicateToken
     test advapi_token_family::duplicate_and_membership_answer_the_one_identity
 
@@ -4765,7 +4765,7 @@ service kernel32.dll SetEndOfFile(handle: ptr) -> u64
 service kernel32.dll PeekNamedPipe(handle: ptr, buffer: ptr, buffer_size: u64, copied_out: ptr, total_out: ptr, left_out: ptr) -> u64
     handler peek_named_pipe
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE only when the write end is closed (a live empty pipe peeks successfully with zero bytes available and zero bytes left), and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented
     ref namedpipeapi.h PeekNamedPipe
     alias api-ms-win-core-namedpipe-l1-1-0.dll
     test runtime_pipes::peek_reports_without_taking

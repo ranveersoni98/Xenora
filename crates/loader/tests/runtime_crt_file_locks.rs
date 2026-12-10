@@ -19,6 +19,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (UCRT, "_write"),
     (UCRT, "_read"),
     (UCRT, "_errno"),
+    (UCRT, "_chmod"),
 ];
 
 const FILE_NAME: u64 = SCRATCH;
@@ -33,6 +34,7 @@ const SEEK_CUR: u64 = 1;
 const LK_UNLCK: u64 = 0;
 const LK_LOCK: u64 = 1;
 const LK_NBLCK: u64 = 2;
+const EACCES: u32 = 13;
 const EBADF: u32 = 9;
 const EINVAL: u32 = 22;
 const EDEADLOCK: u32 = 36;
@@ -48,6 +50,47 @@ fn expect_errno(guest: &mut Guest, symbol: &str, args: &[u64], expected: u32) {
     guest.memory.write_u32(address, 0).unwrap();
     assert_eq!(guest.call(symbol, args) as i32, -1, "{symbol}");
     assert_eq!(guest.u32_at(address), expected, "{symbol} errno");
+}
+
+/// A writable `_open` of a read-only file fails with EACCES up front —
+/// including with _O_TRUNC, which must not silently leave the file
+/// untruncated behind a successful descriptor. Read-only opens of the
+/// same file still succeed and see the original bytes.
+#[test]
+fn open_for_writing_a_readonly_file_fails_eacces() {
+    const O_TRUNC: u64 = 0x200;
+    const S_IREAD: u64 = 0x100;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    guest
+        .memory
+        .write_bytes(FILE_NAME, b"readonly-open.bin\0")
+        .unwrap();
+    let fd = open(&mut guest, O_RDWR | O_CREAT);
+    guest.memory.write_bytes(BUFFER, b"data").unwrap();
+    assert_eq!(guest.call("_write", &[fd, BUFFER, 4]) as i32, 4);
+    assert_eq!(guest.call("_close", &[fd]), 0);
+    // Read-only bits only (no write bit): the file is read-only.
+    assert_eq!(guest.call("_chmod", &[FILE_NAME, S_IREAD]), 0);
+
+    expect_errno(
+        &mut guest,
+        "_open",
+        &[FILE_NAME, O_RDWR | O_BINARY, 0],
+        EACCES,
+    );
+    expect_errno(
+        &mut guest,
+        "_open",
+        &[FILE_NAME, O_RDWR | O_TRUNC | O_BINARY, 0],
+        EACCES,
+    );
+    // Reading still works, and the bytes survived the refused truncate.
+    let fd = open(&mut guest, O_RDONLY);
+    assert_eq!(guest.call("_read", &[fd, BUFFER, 4]) as i32, 4);
+    let mut bytes = [0u8; 4];
+    guest.memory.read_bytes(BUFFER, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"data");
+    assert_eq!(guest.call("_close", &[fd]), 0);
 }
 
 #[test]

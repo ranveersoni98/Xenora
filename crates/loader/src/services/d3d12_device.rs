@@ -1821,7 +1821,10 @@ fn cxxviii_create_placed_resource_x(
         Some("clear-value")
     } else if a.r9 as u32 != u32::MAX {
         Some("initial-layout")
-    } else if a.rdx % 65536 != 0 {
+    } else if a.rdx % 64 != 0 {
+        // PHOENIX_V77_PLACED_SUBALIGN: the guest sub-allocates a 16-byte UAV
+        // buffer at heap offset 0xc0 (run 58 witness, base 0x1c579c6fc0);
+        // texture branches above keep their own 64 KiB checks.
         Some("base-alignment")
     } else if read32(&raw, 0) != 1 {
         Some("dimension")

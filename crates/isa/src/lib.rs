@@ -279,6 +279,16 @@ impl fmt::Display for VectorSource {
     }
 }
 
+/// Condition operand of a VOP3 conditional select.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CndmaskCondition {
+    /// Per-lane `vcc_lo` mask (SRC2 encoding 0 or selector 106).
+    VccLo,
+    /// Even SGPR pair holding a uniform 64-bit condition mask
+    /// (nonzero selects src1 on every lane). EXEC (126) is the full mask.
+    ScalarPair(u8),
+}
+
 /// A scalar 32-bit source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScalarSource {
@@ -580,7 +590,13 @@ pub enum Instruction {
     NativeCmpxEqU32 { src: u8 },
     // PHOENIX_V55_OPERANDS: preserve the second operand, NSA coordinates and scalar offset.
     NativeCmpxEqU32Mixed { src0: VectorSource, src1: u8 },
+    // V77-D: VOP1 v_cmpx_*_f32 (opcodes 16-30 in bits 25-17): float
+    // compare writing EXEC, src1 a raw VGPR number.
+    NativeCmpxF32 { op: VectorCompareOp, src0: VectorSource, src1: u8 },
     NativeImageSample2d { dst: u8, coords: [u8;2], resource: u8, sampler: u8, dmask: u8 },
+    /// MIMG implicit-LOD sample, DIM_2D_ARRAY with NSA2 addressing:
+    /// three VGPR coordinates (u, v, array slice).
+    NativeImageSample2dArray { dst: u8, coords: [u8;3], resource: u8, sampler: u8, dmask: u8 },
     NativeScalarPointerLoadReg { dst: u8, base: u8, offset: u32, soffset: u8, dwords: u8 },
     NativeNullMove,
     NativeFmacF32 { dst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8, omod: u8, clamp: bool },
@@ -607,6 +623,10 @@ pub enum Instruction {
     // PHOENIX_V70_SQRT: GFX10 VOP1 opcode 51 (bits 9-16), v_sqrt_f32
     // (LLVM V_SQRT_F32 = 0x33). Mirrors the NativeRcpF32 contract.
     NativeSqrtF32 { dst: u8, src: VectorSource },
+    // V77-D: GFX10 VOP1 v_cos_f32 (opcode 54) / v_sin_f32 (opcode 53).
+    // Mirrors the NativeRcpF32 contract (argument in radians).
+    NativeCosF32 { dst: u8, src: VectorSource },
+    NativeSinF32 { dst: u8, src: VectorSource },
     // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2, v_readfirstlane_b32.
     // Destination VGPR receives the source value of lane 0 of the wave.
     NativeReadFirstLane { dst: u8, src: VectorSource },
@@ -621,13 +641,17 @@ pub enum Instruction {
         src0: u8,
         src1: u8,
     },
-    /// VOP3A conditional select with an explicit vcc_lo lane mask in SRC2.
-    /// Numeric sources are VGPRs and all modifiers are clear.
+    /// VOP3A conditional select with an explicit condition in SRC2:
+    /// either the vcc_lo lane mask or an even SGPR pair holding a
+    /// uniform 64-bit condition mask. Sources use the full VOP3
+    /// selector space (VGPR, normal SGPR, and float inline constants);
+    /// all modifiers are clear.
     VectorCndmaskVop3 {
         op: VectorCndmaskVop3Op,
         dst: u8,
-        src0: u8,
-        src1: u8,
+        src0: VectorSource,
+        src1: VectorSource,
+        cond: CndmaskCondition,
     },
     /// VOP3_SDST carry arithmetic with vcc_lo as both the explicit carry-out
     /// destination and the SRC2 carry-in mask. Numeric sources are VGPRs.
@@ -761,6 +785,15 @@ pub enum Instruction {
     /// most operations, SCC; `s_cselect_b32` also reads SCC.
     ScalarAlu {
         op: ScalarAluOp,
+        dst: u8,
+        src0: ScalarSource,
+        src1: ScalarSource,
+    },
+    /// SOP2 64-bit conditional select: even SGPR pair destination receives
+    /// src0 pair when SCC is set, else src1 pair. Sources are even SGPR
+    /// pairs (Register even, including EXEC 126) or one-dword immediates
+    /// (high half zero); literal 64-bit sources are not modeled.
+    ScalarCselectB64 {
         dst: u8,
         src0: ScalarSource,
         src1: ScalarSource,
@@ -1278,7 +1311,9 @@ impl Instruction {
             Self::NativeReadLane { .. } => "v_readlane_b32",
             Self::NativeCmpxEqU32 { .. } => "v_cmpx_eq_u32_e32",
             Self::NativeCmpxEqU32Mixed { .. } => "v_cmpx_eq_u32_e32",
+            Self::NativeCmpxF32 { .. } => "v_cmpx_f32_e32",
             Self::NativeImageSample2d { .. } => "image_sample",
+            Self::NativeImageSample2dArray { .. } => "image_sample_2darray",
             Self::NativeScalarPointerLoadReg { dwords: 1, .. } => "s_load_dword",
             Self::NativeScalarPointerLoadReg { dwords: 2, .. } => "s_load_dwordx2",
             Self::NativeScalarPointerLoadReg { dwords: 4, .. } => "s_load_dwordx4",
@@ -1312,6 +1347,8 @@ impl Instruction {
             Self::NativeLogF32 { .. } => "v_log_f32_e32",
             Self::NativeRcpF32 { .. } => "v_rcp_f32_e32",
             Self::NativeSqrtF32 { .. } => "v_sqrt_f32_e32",
+            Self::NativeCosF32 { .. } => "v_cos_f32_e32",
+            Self::NativeSinF32 { .. } => "v_sin_f32_e32",
             Self::NativeReadFirstLane { .. } => "v_readfirstlane_b32_e32",
             Self::NativeCmpVop3Mixed { op, .. } => op.assembly_name(),
             Self::ScalarPointerLoad { dwords: 1, .. } => "s_load_dword",
@@ -1335,6 +1372,7 @@ impl Instruction {
             | Self::VectorPackedFloatTernaryVop3 { op, .. } => op.assembly_name(),
             Self::ScalarUnary { op, .. } => op.mnemonic(),
             Self::ScalarAlu { op, .. } => op.mnemonic(),
+            Self::ScalarCselectB64 { .. } => "s_cselect_b64",
             Self::ScalarCompare { op, .. } => op.mnemonic(),
             Self::ScalarBitTest { op, .. } => op.mnemonic(),
             Self::ScalarImmediate { op, .. } => op.mnemonic(),
@@ -1988,7 +2026,9 @@ impl fmt::Display for Instruction {
             Self::NativeReadLane { dst,src,lane } => write!(formatter," s{dst}, v{src}, {lane}"),
             Self::NativeCmpxEqU32 { src } => write!(formatter," 0, v{src}"),
             Self::NativeCmpxEqU32Mixed { src0,src1 } => write!(formatter," {src0}, v{src1}"),
+            Self::NativeCmpxF32 { src0,src1,.. } => write!(formatter," {src0}, v{src1}"),
             Self::NativeImageSample2d { dst,coords,resource,sampler,dmask } => write!(formatter," v{dst}, {coords:?}, s{resource}, s{sampler} dmask:{dmask:#x}"),
+            Self::NativeImageSample2dArray { dst,coords,resource,sampler,dmask } => write!(formatter," v{dst}, {coords:?}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeScalarPointerLoadReg { dst,base,offset,soffset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], s{soffset} offset:{offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::NativeNullMove => write!(formatter," null, 0"),
             Self::NativeFmacF32 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),
@@ -2005,7 +2045,7 @@ impl fmt::Display for Instruction {
             Self::NativeSampleArrayL { dst,coord,resource,sampler,dmask } | Self::NativeGather4Lz { dst,coord,resource,sampler,dmask } => write!(formatter," v{dst}, v{coord}, s{resource}, s{sampler} dmask:{dmask:#x}"),
             Self::NativeBufferLoad3 { dst,address,resource } => write!(formatter," v{dst}, v{address}, s{resource} offen"),
             Self::NativeCompressedExport { target,sources,done,valid_mask } => write!(formatter," mrt{target}, v{}, v{} compr done:{done} vm:{valid_mask}",sources[0],sources[1]),
-            Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } | Self::NativeSqrtF32 { dst,src } | Self::NativeReadFirstLane { dst,src } => write!(formatter," v{dst}, {src}"),
+            Self::NativeLogF32 { dst,src } | Self::NativeRcpF32 { dst,src } | Self::NativeSqrtF32 { dst,src } | Self::NativeCosF32 { dst,src } | Self::NativeSinF32 { dst,src } | Self::NativeReadFirstLane { dst,src } => write!(formatter," v{dst}, {src}"),
             Self::NativeCmpVop3Mixed { sdst,src0,src1,.. } => write!(formatter," s{sdst}, {src0}, {src1}"),
             Self::ScalarPointerLoad { dst,base,offset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], {offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::VectorBinaryMixedVop3 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),
@@ -2062,9 +2102,12 @@ impl fmt::Display for Instruction {
                 write!(formatter, " v{dst}, v{src0}, v{src1}")
             }
             Self::VectorCndmaskVop3 {
-                dst, src0, src1, ..
+                dst, src0, src1, cond, ..
             } => {
-                write!(formatter, " v{dst}, v{src0}, v{src1}, vcc_lo")
+                match cond {
+                    CndmaskCondition::VccLo => write!(formatter, " v{dst}, {src0}, {src1}, vcc_lo"),
+                    CndmaskCondition::ScalarPair(base) => write!(formatter, " v{dst}, {src0}, {src1}, s[{base}:{}]", u16::from(base) + 1),
+                }
             }
             Self::VectorCarryVop3 {
                 dst,
@@ -2085,6 +2128,11 @@ impl fmt::Display for Instruction {
             Self::ScalarAlu {
                 dst, src0, src1, ..
             } => write!(formatter, " {}, {src0}, {src1}", ScalarDestination(dst)),
+            Self::ScalarCselectB64 { dst, src0, src1 } => write!(
+                formatter,
+                " s[{dst}:{}], {src0}, {src1}",
+                u16::from(dst) + 1
+            ),
             Self::ScalarCompare {
                 op,
                 src0: ScalarSource::Register(b0),

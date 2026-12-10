@@ -361,7 +361,8 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0x7e04_026b], "v_mov_b32_e32"), // VCC_HI is outside the source subset.
         (&[0x7d02_046b], "v_cmp_lt_i32_e32"), // VCC_HI source.
         (&[0x7d02_047e], "v_cmp_lt_i32_e32"), // EXEC_LO source.
-        (&[0x7d02_04f0], "v_cmp_lt_i32_e32"), // Inline 0.5 source.
+        // Inline 0.5 source (selector 240) now decodes via the float
+        // inline-constant selector mapping in vector_src0.
         (&[0x7d84_04f9, 0x0606_0601], "v_cmp_eq_u32_e32"), // SDWA.
         // The pinned gfx1030 XML lacks VOPC DPP and llvm-mc rejects this word.
         (&[0x7d84_04fa, 0], "v_cmp_eq_u32_e32"), // DPP16.
@@ -2103,12 +2104,31 @@ fn reference_op(instruction: Instruction) -> Op {
             dst,
             src0,
             src1,
-        } => Op::VectorInteger(
-            reference_vector_integer(op.base()),
-            dst,
-            CompareSource::Vector(src0),
-            src1,
-        ),
+            cond,
+        } => {
+            match cond {
+                xenora_isa::CndmaskCondition::VccLo => {}
+                xenora_isa::CndmaskCondition::ScalarPair(_) => {
+                    panic!("scalar-pair cndmask condition has no reference Op representation")
+                }
+            }
+            Op::VectorInteger(
+                reference_vector_integer(op.base()),
+                dst,
+                match src0 {
+                    VectorSource::Register(reg) => CompareSource::Vector(reg),
+                    VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                    VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                    VectorSource::Dpp(_) => {
+                        panic!("DPP source has no reference Op representation")
+                    }
+                },
+                match src1 {
+                    VectorSource::Register(reg) => reg,
+                    _ => panic!("non-VGPR cndmask src1 has no reference Op representation"),
+                },
+            )
+        }
         Instruction::VectorCarryVop3 {
             op,
             dst,

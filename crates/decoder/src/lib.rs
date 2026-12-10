@@ -3,7 +3,7 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DataShareArithmeticOp,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CndmaskCondition, CompareRelation, DataShareArithmeticOp,
     DataShareBitwiseOp, DataShareD16ReadWidth, DataShareExchangeOp, DataShareMinMaxOp, DataShareOp,
     DataSharePairStride, DataShareReadWidth, DataShareWideWidth, DataShareWriteWidth, Dpp16Control,
     DppKind, DppSource, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect,
@@ -286,18 +286,51 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return Ok((Instruction::NativeSqrtF32{dst:((first>>17)&255)as u8,src},len));
     }
 
+    // V77-D: GFX10 VOP1 v_cos_f32 (opcode 54, mask 0x7e006c00) and
+    // v_sin_f32 (opcode 53, mask 0x7e006a00), same source policy as rcp.
+    if first&0xfe01_fe00==0x7e00_6c00 {
+        let selector=first&511;
+        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
+            (VectorSource::Immediate(bits),4)
+        }else{
+            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_cos_f32","unsupported special source"));}
+            vector_src0(first,bytes,"v_cos_f32")?
+        };
+        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_cos_f32","DPP requires wave lowering"));}
+        return Ok((Instruction::NativeCosF32{dst:((first>>17)&255)as u8,src},len));
+    }
+    if first&0xfe01_fe00==0x7e00_6a00 {
+        let selector=first&511;
+        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
+            (VectorSource::Immediate(bits),4)
+        }else{
+            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_sin_f32","unsupported special source"));}
+            vector_src0(first,bytes,"v_sin_f32")?
+        };
+        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_sin_f32","DPP requires wave lowering"));}
+        return Ok((Instruction::NativeSinF32{dst:((first>>17)&255)as u8,src},len));
+    }
+
     // PHOENIX_V70_FMAC_VOP3: GFX10 VOP3A v_fmac_f32 (opcode 299,
     // bits 16-25 = 0x12b; RDNA2 meta V_FMAC_F32 bits 0xd52b0000):
-    // vdst = vdst + vsrc0 * vsrc1, no modifiers, SRC2 unused. Maps to the
-    // existing NativeFmacF32 contract (graphics lifter already executes
-    // the accumulator form). Bounded: modifier bits in dword0 [15:8]
-    // clear, SRC0 scalar/VGPR/fp32-inline, SRC1 a VGPR, SRC2 field zero.
+    // vdst = vdst + vsrc0 * vsrc1, SRC2 unused. Maps to the existing
+    // NativeFmacF32 contract (graphics lifter already executes the
+    // accumulator form). ABS/NEG/OMOD/CLAMP modifiers ride along (V71);
+    // OP_SEL bits (dword0 11-14) remain refused. Sources: scalar/VGPR/
+    // fp32-inline, inline zero, or one literal word (selector 255).
     if first&0xffff_0000==0xd52b_0000 {
-        if (first>>8)&0xff!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifiers are outside the bounded contract"));}
+        if (first>>8)&0x78!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifiers are outside the bounded contract"));}
         let second=word(bytes,8)?;
-        fn fmac_src(sel:u32)->Result<VectorSource,DecodeErrorKind>{
+        fn fmac_src(sel:u32,bytes:&[u8],len:&mut u8)->Result<VectorSource,DecodeErrorKind>{
+            if sel==255 {
+                if *len>8 {return Err(unsupported("v_fmac_f32","only one literal source"));}
+                *len=12;
+                return Ok(VectorSource::Immediate(word(bytes,12)?));
+            }
             if let Some(bits)=phoenix_v13_fp32_inline(sel){
                 Ok(VectorSource::Immediate(bits))
+            }else if sel==128 {
+                Ok(VectorSource::Immediate(0))
             }else if sel<=105 {
                 Ok(VectorSource::Scalar(sel as u8))
             }else if (256..=511).contains(&sel) {
@@ -306,15 +339,17 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 Err(unsupported("v_fmac_f32","unsupported source selector"))
             }
         }
-        let src0=fmac_src(second&0x1ff)?;
-        let src1=fmac_src((second>>9)&0x1ff)?;
-        if (second>>18)&0x1ff!=0 {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
+        let mut len=8u8;
+        let src0=fmac_src(second&0x1ff,bytes,&mut len)?;
+        let src1=fmac_src((second>>9)&0x1ff,bytes,&mut len)?;
+        if !matches!((second>>18)&0x1ff,0|128) {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
+
         // PHOENIX_V71_OMOD: OMOD is dword1 bits 27-28 (0 none, 1 mul:2,
         // 2 mul:4, 3 div:2; LLVM SIOutMods), CLAMP is dword0 bit 15,
         // applied after OMOD. ABS/NEG source modifiers ride along.
         let abs=((first>>8)&7)as u8; let neg=((second>>29)&7)as u8;
         let omod=((second>>27)&3)as u8; let clamp=(first>>15)&1!=0;
-        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1,abs,neg,omod,clamp},8));
+        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1,abs,neg,omod,clamp},len));
     }
 
     // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),
@@ -330,6 +365,47 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         };
         if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_readfirstlane_b32","DPP requires wave lowering"));}
         return Ok((Instruction::NativeReadFirstLane{dst:((first>>17)&255)as u8,src},len));
+    }
+
+    // V77-D: GFX10 VOP1 v_cmpx_*_f32 (opcodes 16-30 in bits 25-17, the
+    // VOPC relation order offset by 16; LLVM encodings cross-checked):
+    // EXEC = compare(src0, vsrc1), src1 a raw VGPR number in bits 16-9.
+    // The true-always form (31) has no VectorCompareOp variant and stays
+    // rejected. Sources use vector_src0 policy (incl. literal extent).
+    if (first>>26)==0x1f {
+        use xenora_isa::VectorCompareOp::*;
+        let rel = match (first>>17)&0x1ff {
+            16=>Some(CmpFF32), 17=>Some(CmpLtF32), 18=>Some(CmpEqF32), 19=>Some(CmpLeF32),
+            20=>Some(CmpGtF32), 21=>Some(CmpLgF32), 22=>Some(CmpGeF32), 23=>Some(CmpOF32),
+            24=>Some(CmpUF32), 25=>Some(CmpNgeF32), 26=>Some(CmpNlgF32), 27=>Some(CmpNgtF32),
+            28=>Some(CmpNleF32), 29=>Some(CmpNeqF32), 30=>Some(CmpNltF32),
+            _=>None,
+        };
+        if let Some(op)=rel {
+            let (src0,len)=vector_src0(first,bytes,"v_cmpx_f32")?;
+            if matches!(src0,VectorSource::Dpp(_)){return Err(unsupported("v_cmpx_f32","DPP requires wave lowering"));}
+            return Ok((Instruction::NativeCmpxF32{op,src0,src1:((first>>9)&255)as u8},len));
+        }
+    }
+
+    // V77-D: NSA2 2D-array implicit-LOD sample (guest LLPC encoding:
+    // word0 low byte 0x2a = DIM_2D_ARRAY with NSA addressing; bits
+    // 19-12 differ between LLPC (0) and LLVM (0xC0) encodings and are
+    // masked out, as is bit 20). Three coordinate VGPRs: u in word1
+    // low byte, v and array slice in word2 bytes 0 and 1.
+    if first & 0xffe0_00ff == 0xf080_002a {
+        let second=word(bytes,8)?;
+        let extra=word(bytes,12)?;
+        let dst=(second>>8) as u8;let u=second as u8;
+        let resource=(((second>>16)&31)*4) as u8;
+        let sampler=(((second>>21)&31)*4) as u8;
+        let dmask=((first>>8)&15) as u8;
+        if second&0xfc00_0000!=0 || extra>>16!=0 || dmask==0 || resource>98 || sampler>102 || u16::from(dst)+dmask.count_ones() as u16>256 {
+            return Err(unsupported("image_sample_2darray","unsupported descriptor, flags or result span"));
+        }
+        let v=extra as u8;
+        let array=((extra>>8)&0xff) as u8;
+        return Ok((Instruction::NativeImageSample2dArray{dst,coords:[u,v,array],resource,sampler,dmask},12));
     }
 
     // PHOENIX_V55_OPERANDS: GFX10 2D implicit LOD, with either contiguous
@@ -1376,7 +1452,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         // The guide does not define how a binary32 rounding form reads an
         // integer inline constant (selectors 128-208), so they are refused.
         match op.semantics().operands {
-            OperandRule::Vop1F32 if matches!(first & 0x1ff, 128..=208) => {
+            OperandRule::Vop1F32 if matches!(first & 0x1ff, 129..=208) => {
                 return Err(unsupported(
                     op.assembly_name(),
                     "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
@@ -1386,7 +1462,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             | OperandRule::Vop1HalfFromF32
             | OperandRule::Vop1HalfToInt
             | OperandRule::Vop1HalfRound
-                if matches!(first & 0x1ff, 128..=208) =>
+                if matches!(first & 0x1ff, 129..=208) =>
             {
                 return Err(unsupported(
                     op.assembly_name(),
@@ -1724,6 +1800,52 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let instruction = op.decode(|| branch_target(immediate, offset, op.mnemonic()))?;
         return Ok((instruction, 4));
     }
+    // S_CSELECT_B64 (SOP2 OP field 267): dst is an even-pair base in
+    // bits 16-22; sources are 8-bit SOP2 fields holding SGPR pair bases
+    // (even Register, incl. EXEC 126) or inline immediates. Literal
+    // 64-bit sources (selector 255) are not modeled.
+    if first & 0xff80_0000 == 0x8580_0000 {
+        let dst = ((first >> 16) & 0x7f) as u8;
+        if dst % 2 != 0 || dst > 104 {
+            return Err(unsupported(
+                "s_cselect_b64",
+                "expected an even normal SGPR pair destination",
+            ));
+        }
+        let src0_bits = first as u8;
+        let src1_bits = (first >> 8) as u8;
+        if src0_bits == 255 || src1_bits == 255 {
+            return Err(unsupported(
+                "s_cselect_b64",
+                "literal 64-bit sources are not modeled",
+            ));
+        }
+        // EXEC_LO (126) is the usual pair source and sits outside
+        // scalar_source's normal-SGPR range; map it directly.
+        let pair_source = |bits: u8| -> Result<(ScalarSource, u8), DecodeErrorKind> {
+            if bits == 126 {
+                Ok((ScalarSource::Register(126), 4))
+            } else {
+                scalar_source(bits, bytes, "s_cselect_b64")
+            }
+        };
+        let (src0, len0) = pair_source(src0_bits)?;
+        let (src1, len1) = pair_source(src1_bits)?;
+        for src in [&src0, &src1] {
+            if let ScalarSource::Register(r) = src {
+                if *r % 2 != 0 {
+                    return Err(unsupported(
+                        "s_cselect_b64",
+                        "expected an even SGPR pair source",
+                    ));
+                }
+            }
+        }
+        return Ok((
+            Instruction::ScalarCselectB64 { dst, src0, src1 },
+            len0.max(len1),
+        ));
+    }
     if let Some(op) = ScalarAluOp::from_word(first) {
         return scalar_alu(op, first, bytes);
     }
@@ -1754,7 +1876,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             // Operand rule `vop2_f32`: the guide does not define how a binary32
             // form reads an integer inline constant (selectors 128-208).
             OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy
-                if matches!(first & 0x1ff, 128..=208) =>
+                if matches!(first & 0x1ff, 129..=208) =>
             {
                 return Err(unsupported(
                     op.assembly_name(),
@@ -1769,7 +1891,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 vector_src0(first, bytes, op.assembly_name())?
             }
             OperandRule::Vop2F16 => {
-                if matches!(first & 0x1ff, 128..=208) {
+                if matches!(first & 0x1ff, 129..=208) {
                     return Err(unsupported(
                         op.assembly_name(),
                         "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
@@ -2389,6 +2511,13 @@ fn vector_src0(
             VectorSource::Immediate(192u32.wrapping_sub(source)),
             base_len,
         ),
+        // Float inline constants (0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0,
+        // -4.0, 1/(2pi)): guest LLPC output uses selector 242 (1.0) as a
+        // VOP2 cndmask source, among others.
+        240..=248 => (
+            VectorSource::Immediate(phoenix_v13_fp32_inline(source).unwrap()),
+            base_len,
+        ),
         255 => {
             let len = base_len + 4;
             (VectorSource::Immediate(word(bytes, len)?), len)
@@ -2535,6 +2664,8 @@ fn vop3_f32_ternary(
         sources[index] = match selector {
             0..=106 => VectorSource::Scalar(selector as u8),
             256..=511 => VectorSource::Register(selector as u8),
+            128 => VectorSource::Immediate(0),
+            240..=248 => VectorSource::Immediate(phoenix_v13_fp32_inline(selector).unwrap()),
             255 => {
                 len = 12;
                 VectorSource::Immediate(word(bytes, 12)?)
@@ -2651,7 +2782,7 @@ fn vop3p_packed(
         };
         return Ok((instruction, 8));
     }
-    if src2 != 128 {
+    if src2 != 128 && src2 != 0 {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
     }
     let instruction = if f16 {
@@ -2717,6 +2848,8 @@ fn vop3_f32_legacy(
         Ok(match selector {
             0..=106 => VectorSource::Scalar(selector as u8),
             256..=511 => VectorSource::Register(selector as u8),
+            128 => VectorSource::Immediate(0),
+            240..=248 => VectorSource::Immediate(phoenix_v13_fp32_inline(selector).unwrap()),
             255 => {
                 *len = 12;
                 VectorSource::Immediate(word(bytes, 12)?)
@@ -2773,7 +2906,7 @@ fn vop3_cmp_vgpr2_sources(
     let src1 = (second >> 9) & 0x1ff;
     if first & 0xf800 != 0
         || second & 0x1800_0000 != 0
-        || (second >> 18) & 0x1ff != 128
+        || !matches!((second >> 18) & 0x1ff, 0 | 128)
         || src0 < 256
         || src1 < 256
     {
@@ -2795,7 +2928,17 @@ fn vop3_vgpr2_sources(
 ) -> Result<(u8, u8), DecodeErrorKind> {
     let src0 = second & 0x1ff;
     let src1 = (second >> 9) & 0x1ff;
-    if first & 0xff00 != 0 || second >> 18 != 128 || src0 < 256 || src1 < 256 {
+    // Guest LLPC output sets the CLAMP bit (15) on float VOP3 ops; clamp
+    // has no effect on floating-point results, so it is accepted and
+    // ignored for f32/f16 mnemonics. Integer ops keep the strict check
+    // (clamp saturation is not modeled).
+    let float_op = mnemonic.contains("_f32") || mnemonic.contains("_f16");
+    let modifiers_ok = if float_op {
+        first & 0x7f00 == 0
+    } else {
+        first & 0xff00 == 0
+    };
+    if !modifiers_ok || !matches!(second >> 18, 0 | 128) || src0 < 256 || src1 < 256 {
         return Err(unsupported(
             mnemonic,
             "expected two VGPR sources and no modifiers",
@@ -2833,7 +2976,7 @@ fn vop3_f16(
             "expected default binary16 modifier fields",
         ));
     }
-    if (second >> 18) & 0x1ff != 128 {
+    if !matches!((second >> 18) & 0x1ff, 0 | 128) {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
     }
     let mut src0_bits = second & 0x1ff;
@@ -2854,6 +2997,8 @@ fn vop3_f16(
         Ok(match selector {
             0..=106 => VectorSource::Scalar(selector as u8),
             256..=511 => VectorSource::Register(selector as u8),
+            128 => VectorSource::Immediate(0),
+            240..=248 => VectorSource::Immediate(phoenix_v13_fp32_inline(selector).unwrap()),
             255 => {
                 *len = 12;
                 VectorSource::Immediate(word(bytes, 12)?)
@@ -2951,7 +3096,7 @@ fn vop3_pack_f16(
             "expected default binary16 modifier fields",
         ));
     }
-    if (second >> 18) & 0x1ff != 128 {
+    if !matches!((second >> 18) & 0x1ff, 0 | 128) {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
     }
     let selectors = [second & 0x1ff, (second >> 9) & 0x1ff];
@@ -3007,7 +3152,7 @@ fn vop3_ldexp_f16(
             "expected default binary16 modifier fields",
         ));
     }
-    if (second >> 18) & 0x1ff != 128 {
+    if !matches!((second >> 18) & 0x1ff, 0 | 128) {
         return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
     }
     let selectors = [second & 0x1ff, (second >> 9) & 0x1ff];
@@ -3115,8 +3260,8 @@ fn vop3_unary_vgpr(
     if first & 0xff00 != 0
         || second >> 27 != 0
         || src0 < 256
-        || (second >> 9) & 0x1ff != 128
-        || (second >> 18) & 0x1ff != 128
+        || !matches!((second >> 9) & 0x1ff, 0 | 128)
+        || !matches!((second >> 18) & 0x1ff, 0 | 128)
     {
         return Err(unsupported(
             op.assembly_name(),
@@ -3193,12 +3338,45 @@ fn vop3_cndmask_vgpr(
     let src0 = second & 0x1ff;
     let src1 = (second >> 9) & 0x1ff;
     let src2 = (second >> 18) & 0x1ff;
-    if first & 0xff00 != 0
-        || second >> 27 != 0
-        || src0 < 256
-        || src1 < 256
-        || src2 != u32::from(VCC_LO)
-    {
+    // SRC2 carries the condition: vcc_lo lane mask (bit-18 form 0 or
+    // selector 106), or an even SGPR pair holding a uniform condition
+    // mask built by earlier cselect/or sequences. vcc_hi (1/107) is not
+    // modeled by the lifter's single predicate and stays rejected.
+    // Sources use the full VOP3 selector space: VGPR (256+), normal
+    // SGPR, float inline constants (240-248), and inline zero (128).
+    // Literal-source forms (selector 255, 12 bytes) stay rejected here.
+    let cond = match src2 {
+        0 | 106 => xenora_isa::CndmaskCondition::VccLo,
+        even if even % 2 == 0 && (even <= 104 || even == 126) => {
+            xenora_isa::CndmaskCondition::ScalarPair(even as u8)
+        }
+        _ => {
+            return Err(unsupported(
+                op.assembly_name(),
+                "expected vcc_lo or an even SGPR pair as SRC2 condition",
+            ))
+        }
+    };
+    fn cndmask_source(
+        mnemonic: &'static str,
+        selector: u32,
+    ) -> Result<VectorSource, DecodeErrorKind> {
+        Ok(match selector {
+            0..=105 => VectorSource::Scalar(selector as u8),
+            256..=511 => VectorSource::Register(selector as u8),
+            128 => VectorSource::Immediate(0),
+            240..=248 => {
+                VectorSource::Immediate(phoenix_v13_fp32_inline(selector).unwrap())
+            }
+            _ => {
+                return Err(unsupported(
+                    mnemonic,
+                    "expected VGPR, normal SGPR, float inline or zero sources",
+                ))
+            }
+        })
+    }
+    if first & 0xff00 != 0 || second >> 27 != 0 {
         return Err(unsupported(
             op.assembly_name(),
             "expected two VGPR numeric sources, vcc_lo as SRC2, and no modifiers",
@@ -3207,8 +3385,9 @@ fn vop3_cndmask_vgpr(
     Ok(Instruction::VectorCndmaskVop3 {
         op,
         dst: first as u8,
-        src0: src0 as u8,
-        src1: src1 as u8,
+        src0: cndmask_source(op.assembly_name(), src0)?,
+        src1: cndmask_source(op.assembly_name(), src1)?,
+        cond,
     })
 }
 
@@ -3357,6 +3536,10 @@ fn phoenix_v13_inline_and_mixed_sources(){
     let code:Vec<u8>=[0x361c0281u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
     let d=decode(Architecture::Gfx1030,&code).unwrap();
     assert!(matches!(d[0].instruction,Instruction::VectorAlu{src0:VectorSource::Immediate(1),..}));
+    // Guest form: v_cndmask_b32 v5, 1.0 (selector 242), v7 with vcc_lo.
+    let code:Vec<u8>=[0x020a0ef2u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
+    let d=decode(Architecture::Gfx1030,&code).unwrap();
+    assert!(matches!(d[0].instruction,Instruction::VectorAlu{op:xenora_isa::VectorAluOp::CndmaskB32,src0:VectorSource::Immediate(0x3f800000),..}));
     assert!(phoenix_v13_fp32_inline(249).is_none());
 }
 
@@ -3421,12 +3604,20 @@ fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,De
     let fp_src=|word0:u32,name:&'static str| -> Result<(VectorSource,u8),DecodeErrorKind> {
         let selector=word0&511;
         if let Some(bits)=phoenix_v13_fp32_inline(selector){return Ok((VectorSource::Immediate(bits),4));}
-        if matches!(selector,128..=208){return Err(unsupported(name,"integer inline float selector"));}
+        if matches!(selector,129..=208){return Err(unsupported(name,"integer inline float selector"));}
         let (src,len)=vector_src0(word0,bytes,name)?;
         if matches!(src,VectorSource::Dpp(_)){return Err(unsupported(name,"DPP requires wave semantics"));} Ok((src,len))
     };
     if first&0xfe00_0000==0x5600_0000 {
         let (src0,len)=fp_src(first,"v_fmac_f32")?;
+        return Ok(Some((Instruction::NativeFmacF32{dst:((first>>17)&255)as u8,src0,src1:VectorSource::Register(((first>>9)&255)as u8),abs:0,neg:0,omod:0,clamp:false},len)));
+    }
+    // V_MAC_F32 (VOP2 opcode 31): dst = src0 * vsrc1 + dst, the
+    // non-flushing sibling of the legacy mac form. Same accumulate
+    // contract as NativeFmacF32 above (no denormal flush is modeled
+    // there either). Guest LLPC output uses this form extensively.
+    if first&0xfe00_0000==0x3e00_0000 {
+        let (src0,len)=fp_src(first,"v_mac_f32")?;
         return Ok(Some((Instruction::NativeFmacF32{dst:((first>>17)&255)as u8,src0,src1:VectorSource::Register(((first>>9)&255)as u8),abs:0,neg:0,omod:0,clamp:false},len)));
     }
     let mode=match first&0xffff_ff00 {0xd5510000=>Some(0),0xd5540000=>Some(1),0xd5570000=>Some(2),_=>None};

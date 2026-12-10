@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1156 |
+| Services with a declared ABI | 1177 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1141 |
-| Unique handler implementations | 1066 |
+| Generated adapters | 1162 |
+| Unique handler implementations | 1087 |
 | Implemented | 296 |
-| Partial | 855 |
+| Partial | 876 |
 | Stub | 5 |
-| Conformance-tested through guest dispatch | 1156 |
+| Conformance-tested through guest dispatch | 1177 |
 | API-set aliases (not services) | 975 |
 | Independently accepted | 0 |
 
@@ -1175,3 +1175,24 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `oleaut32.dll!VariantChangeTypeEx` | `(output: ptr, input: ptr, lcid: u32, flags: u32, target: u32) -> i32` | partial | DISP_E_TYPEMISMATCH for non-invariant LCIDs and the same unsupported coercions as VariantChangeType; Xenora does not fabricate user-locale databases |
 | `oleaut32.dll!VariantCopy` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms; scalar payloads are copied bitwise, BSTRs deeply, and Xenora interfaces by reference count |
 | `oleaut32.dll!SysReleaseString` | `(text: ptr) -> void` | implemented | never for null or owned strings; foreign non-null memory faults because ownership cannot be honored |
+| `cabinet.dll!CreateCompressor` | `(algorithm: u32, routines: ptr, output: ptr) -> bool32` | partial | false with ERROR_INVALID_PARAMETER for an unknown algorithm, non-null custom allocation routines or a null output pointer |
+| `cabinet.dll!SetCompressorInformation` | `(compressor: handle, class: u32, information: ptr, size: u64) -> bool32` | partial | false with ERROR_INVALID_HANDLE, ERROR_UNSUPPORTED_TYPE, ERROR_NOT_SUPPORTED or ERROR_INVALID_PARAMETER |
+| `cabinet.dll!QueryCompressorInformation` | `(compressor: handle, class: u32, information: ptr, size: u64) -> bool32` | partial | false with ERROR_INVALID_HANDLE, ERROR_UNSUPPORTED_TYPE, ERROR_NOT_SUPPORTED or ERROR_INSUFFICIENT_BUFFER |
+| `cabinet.dll!Compress` | `(compressor: handle, input: ptr, input_size: u64, output: ptr, output_size: u64, written: ptr) -> bool32` | partial | false with ERROR_INVALID_HANDLE, ERROR_INSUFFICIENT_BUFFER with the exact required size, or ERROR_BAD_COMPRESSION_BUFFER |
+| `cabinet.dll!ResetCompressor` | `(compressor: handle) -> bool32` | partial | false with ERROR_INVALID_HANDLE |
+| `cabinet.dll!CloseCompressor` | `(compressor: handle) -> bool32` | partial | false with ERROR_INVALID_HANDLE |
+| `cabinet.dll!CreateDecompressor` | `(algorithm: u32, routines: ptr, output: ptr) -> bool32` | partial | false with ERROR_INVALID_PARAMETER for an unknown algorithm, non-null custom allocation routines or a null output pointer |
+| `cabinet.dll!SetDecompressorInformation` | `(decompressor: handle, class: u32, information: ptr, size: u64) -> bool32` | partial | false with ERROR_INVALID_HANDLE, ERROR_UNSUPPORTED_TYPE, ERROR_NOT_SUPPORTED or ERROR_INVALID_PARAMETER |
+| `cabinet.dll!QueryDecompressorInformation` | `(decompressor: handle, class: u32, information: ptr, size: u64) -> bool32` | partial | false with ERROR_INVALID_HANDLE, ERROR_UNSUPPORTED_TYPE, ERROR_NOT_SUPPORTED or ERROR_INSUFFICIENT_BUFFER |
+| `cabinet.dll!Decompress` | `(decompressor: handle, input: ptr, input_size: u64, output: ptr, output_size: u64, written: ptr) -> bool32` | partial | false with ERROR_INVALID_HANDLE, ERROR_INSUFFICIENT_BUFFER with the advertised uncompressed size, or ERROR_BAD_COMPRESSION_BUFFER on malformed input |
+| `cabinet.dll!ResetDecompressor` | `(decompressor: handle) -> bool32` | partial | false with ERROR_INVALID_HANDLE |
+| `cabinet.dll!CloseDecompressor` | `(decompressor: handle) -> bool32` | partial | false with ERROR_INVALID_HANDLE |
+| `cabinet.dll!FDICreate` | `(alloc: ptr, free: ptr, open: ptr, read: ptr, write: ptr, close: ptr, seek: ptr, cpu_type: i32, erf: ptr) -> handle` | partial | null with ERROR_INVALID_PARAMETER when only some of the seven routines are given or the CPU selector is unsupported, and with ERROR_NOT_ENOUGH_MEMORY (ERF FDIERROR_ALLOC_FAIL) when the guest allocator returns null; the handle is the block the guest allocator returned; all seven routines null selects the older bounded reader of the synthetic drive, which calls no guest routine |
+| `cabinet.dll!FDIIsCabinet` | `(fdi: handle, file: handle, output: ptr) -> bool32` | partial | false with ERROR_FILE_CORRUPT (ERF FDIERROR_NOT_A_CABINET) when the file read through the guest routines does not start with a version 1 cabinet header, and with ERROR_INVALID_PARAMETER for a null output; a context created without guest routines accepts only synthetic kernel file handles |
+| `cabinet.dll!FDIDestroy` | `(fdi: handle) -> bool32` | partial | false for an unknown or duplicate FDI handle; a context made with guest routines gives its block back through the guest free routine |
+| `cabinet.dll!FDICopy` | `(fdi: handle, cabinet_name: ptr, cabinet_path: ptr, flags: i32, notify: ptr, decrypt: ptr, user: ptr) -> bool32` | partial | false with ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_FILE_NOT_FOUND, ERROR_FILE_CORRUPT, ERROR_WRITE_FAULT or ERROR_OPERATION_ABORTED, filling the ERF given to FDICreate; folders other than uncompressed, MSZIP and LZX and cabinets that name a previous or next cabinet are refused with ERROR_NOT_SUPPORTED, and the decrypt routine is accepted and never called; a context created without guest routines extracts into the synthetic drive and never calls notify |
+| `cabinet.dll!FCICreate` | `(erf: ptr, file_placed: ptr, alloc: ptr, free: ptr, open: ptr, read: ptr, write: ptr, close: ptr, seek: ptr, delete: ptr, temp_file: ptr, ccab: ptr, context: ptr) -> handle` | partial | null with ERROR_INVALID_PARAMETER for a null routine or CCAB, ERROR_NOT_SUPPORTED (ERF FCIERR_CAB_FORMAT_LIMIT) for reserved header, folder or data bytes or for a CCAB cabinet number above 1 (a later member of a set is never written), and ERROR_NOT_ENOUGH_MEMORY (ERF FCIERR_ALLOC_FAIL) when the guest allocator returns null; the handle is the block the guest allocator returned |
+| `cabinet.dll!FCIAddFile` | `(context_handle: handle, source: ptr, name: ptr, execute: i32, next_cabinet: ptr, status: ptr, get_open_info: ptr, type_compress: u32) -> bool32` | partial | false with ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER for a bad name, ERROR_NOT_SUPPORTED (ERF FCIERR_BAD_COMPR_TYPE) for any compression other than none and MSZIP, ERROR_FILE_NOT_FOUND (ERF FCIERR_OPEN_SRC) or ERROR_READ_FAULT (ERF FCIERR_READ_SRC); a null get_open_info reads the source from the synthetic drive; the next_cabinet routine is accepted and never called because cabinets are not split |
+| `cabinet.dll!FCIFlushFolder` | `(context_handle: handle, next_cabinet: ptr, status: ptr) -> bool32` | partial | false with ERROR_INVALID_HANDLE, or with an ERF FCIERR_TEMP_FILE, FCIERR_MCI_FAIL or FCIERR_USER_ABORT when a guest routine fails; a folder with no files is a successful no-op |
+| `cabinet.dll!FCIFlushCabinet` | `(context_handle: handle, get_next_cabinet: i32, next_cabinet: ptr, status: ptr) -> bool32` | partial | false with ERROR_INVALID_HANDLE or an ERF FCIERR_TEMP_FILE, FCIERR_CAB_FILE, FCIERR_CAB_FORMAT_LIMIT or FCIERR_USER_ABORT; a cabinet larger than the CCAB size limit, or one with more than 64 folders or 1024 files, is refused instead of split |
+| `cabinet.dll!FCIDestroy` | `(context_handle: handle) -> bool32` | partial | false with ERROR_INVALID_HANDLE for an unknown or duplicate handle; temporary files of folders never put in a cabinet are deleted through the guest delete routine |

@@ -442,12 +442,22 @@ enum Op {
     F16Fma(Value, Value, Value),
     F32Reciprocal(Value), // PHOENIX_V59_RCP
     F32Sqrt(Value), // PHOENIX_V70_SQRT
+    F32Cos(Value), // V77-D: v_cos_f32 (radians)
+    F32Sin(Value), // V77-D: v_sin_f32 (radians)
     /// PHOENIX_V71_OMOD: VOP3 CLAMP output modifier (applied after OMOD):
     /// clamp to [0,1] with NaN -> 0, matching AMD float clamp semantics.
     F32ClampUnit(Value),
     // PHOENIX_V59_LANE_MASK: full EXEC, lane-local predicate only.
     F32Predicate(xenora_decoder::VectorCompareOp,Value,Value),
     LaneSelect(Value,Value,Value),
+    // V77-D loop support: a backward conditional branch lowers to a
+    // structured MSL do-while. LoopPhi declares a mutable variable before
+    // the loop (init value), LoopBegin opens the block, LoopUpdate assigns
+    // carried values at the backedge, LoopBackedge breaks or repeats.
+    LoopPhi { init: Value },
+    LoopBegin,
+    LoopUpdate { target: Value, source: Value },
+    LoopBackedge { predicate: Value, continue_when_nonzero: bool },
     F32SourceModifier(Value,bool,bool), // PHOENIX_V62_MIXED_F32
     F32Fma(Value, Value, Value,u8,u8),
     F32Triple(Value, Value, Value,u8,u8,u8), // PHOENIX_V51_MASK_RESOURCE
@@ -489,6 +499,8 @@ enum Op {
     },
     // PHOENIX_V55_OPERANDS: implicit derivatives are evaluated by the fragment pipeline.
     Sample2dImplicit { u: Value, v: Value, texture_index: u8, sampler_index: u8 },
+    // V77-D: NSA2 implicit-LOD sample of a 2D-array texture.
+    Sample2dArray { u: Value, v: Value, array: Value, texture_index: u8, sampler_index: u8 },
     // PHOENIX_V70_IMAGE_LOAD: integer texel read (MIMG image_load), no
     // sampler or filtering; coordinates are raw texel indices.
     TexelLoad { u: Value, v: Value, slice: Option<Value>, texture_index: u8 },
@@ -662,7 +674,7 @@ pub fn compile_graphics_with_stage_abi(
     let has_sampling = pixel
         .values
         .iter()
-        .any(|(_, op)| matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::TexelLoad { .. }));
+        .any(|(_, op)| matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::Sample2dArray { .. } | Op::TexelLoad { .. }));
 
     let mut disassembly = String::new();
     for (name, instructions) in [("vertex", vertex_decoded), ("pixel", pixel_decoded)] {
@@ -805,7 +817,29 @@ pub fn compile_graphics_with_stage_abi(
         }
     } else {
         if has_sampling {
-            params.extend(phoenix_v374_sample_parameters(&pixel_abi.texture_bindings));
+            let mut array_textures: std::collections::BTreeSet<u8> = pixel
+                .values
+                .iter()
+                .filter_map(|(_, op)| match op {
+                    Op::TexelLoad { slice: Some(_), texture_index, .. } => Some(*texture_index),
+                    Op::TexelLoadFail { texture_index, .. } => Some(*texture_index),
+                    Op::Sample2dArray { texture_index, .. } => Some(*texture_index),
+                    _ => None,
+                })
+                .collect();
+            for (_, op) in &pixel.values {
+                match op {
+                    Op::Sample2d { texture_index, .. }
+                    | Op::Sample2dImplicit { texture_index, .. } => {
+                        array_textures.remove(texture_index);
+                    }
+                    _ => {}
+                }
+            }
+            params.extend(phoenix_v374_sample_parameters_with_array(
+                &pixel_abi.texture_bindings,
+                &array_textures,
+            ));
         }
         for buffer in &pixel_abi.constant_buffers {
             params.push(format!(
@@ -842,11 +876,24 @@ pub fn compile_graphics_with_stage_abi(
         let _ = writeln!(msl, "    output.depth = {depth_value};");
     }
     msl.push_str("    return output;\n}\n");
+    let mut used_sampler_slots: Vec<u8> = pixel
+        .values
+        .iter()
+        .filter_map(|(_, op)| match op {
+            Op::Sample2d { sampler_index, .. }
+            | Op::Sample2dImplicit { sampler_index, .. }
+            | Op::Sample2dArray { sampler_index, .. } => Some(*sampler_index),
+            _ => None,
+        })
+        .collect();
+    used_sampler_slots.sort_unstable();
+    used_sampler_slots.dedup();
     Ok(CompiledShader {
         disassembly,
         ir,
         msl,
         compute_output: None,
+        used_sampler_slots,
     })
 }
 
@@ -1078,6 +1125,7 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
             for source in sources { phoenix_v70_source_reads(source, &mut out); }
         }
         Instruction::NativeRcpF32 { src, .. } | Instruction::NativeSqrtF32 { src, .. }
+        | Instruction::NativeCosF32 { src, .. } | Instruction::NativeSinF32 { src, .. }
         | Instruction::NativeReadFirstLane { src, .. } => phoenix_v70_source_reads(src, &mut out),
         Instruction::NativeCmpVop3Mixed { src0, src1, .. } => {
             phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out);
@@ -1093,6 +1141,7 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         }
         Instruction::ImageSampleL { coord, .. } => out.extend([coord, coord.wrapping_add(1), coord.wrapping_add(2)]),
         Instruction::NativeImageSample2d { coords, .. } => out.extend(coords),
+        Instruction::NativeImageSample2dArray { coords, .. } => out.extend(coords),
         Instruction::Export { sources, .. } => out.extend(sources),
         Instruction::NativeCompressedExport { sources, .. } => out.extend(sources),
         Instruction::Interpolate { coordinate, .. } => out.push(coordinate),
@@ -1110,7 +1159,7 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         // must never fire for decoded programs, or v0/v1 writes after
         // their last real read are refused wholesale.
         Instruction::NativeScalarAddF32 { .. } | Instruction::NativeCndmaskImmediate { .. }
-        | Instruction::NativeNullMove | Instruction::ScalarCompare { .. }
+        | Instruction::NativeNullMove | Instruction::ScalarCompare { .. } | Instruction::ScalarCselectB64 { .. }
         | Instruction::ScalarBitTest { .. } | Instruction::ScalarImmediate { .. }
         | Instruction::ScalarImmediateCompare { .. } | Instruction::Barrier
         | Instruction::Branch { .. } | Instruction::BranchSccZero { .. }
@@ -1124,9 +1173,15 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         Instruction::NativeCmpxEqU32Mixed { src0, src1, .. } => {
             phoenix_v70_source_reads(src0, &mut out); out.push(src1);
         }
+        Instruction::NativeCmpxF32 { src0, src1, .. } => {
+            phoenix_v70_source_reads(src0, &mut out); out.push(src1);
+        }
         Instruction::NativeExpF32 { src, .. } | Instruction::NativeLogF32 { src, .. } => phoenix_v70_source_reads(src, &mut out),
-        Instruction::VectorBinaryVop3 { src0, src1, .. } | Instruction::VectorCndmaskVop3 { src0, src1, .. }
+        Instruction::VectorBinaryVop3 { src0, src1, .. }
         | Instruction::VectorCarryVop3 { src0, src1, .. } => out.extend([src0, src1]),
+        Instruction::VectorCndmaskVop3 { src0, src1, .. } => {
+            phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out);
+        }
         Instruction::VectorTernaryVop3 { src0, src1, src2, .. } => {
             phoenix_v70_source_reads(src0, &mut out); phoenix_v70_source_reads(src1, &mut out); phoenix_v70_source_reads(src2, &mut out);
         }
@@ -1225,20 +1280,22 @@ fn phoenix_v70_vgpr_write_span(instruction: Instruction) -> Option<(u8, u16)> {
         | VectorFloatAluVop3 { dst, .. } | NativeBinaryF32Vop3 { dst, .. }
         | NativeFmaF32 { dst, .. } | NativeFmacF32 { dst, .. }
         | NativeFloatTriple { dst, .. } | NativeFloatTripleMixed { dst, .. }
-        | NativeRcpF32 { dst, .. } | NativeSqrtF32 { dst, .. } | NativeReadFirstLane { dst, .. } | NativeCndmaskImmediate { dst, .. }
+        | NativeRcpF32 { dst, .. } | NativeSqrtF32 { dst, .. } | NativeCosF32 { dst, .. } | NativeSinF32 { dst, .. } | NativeReadFirstLane { dst, .. } | NativeCndmaskImmediate { dst, .. }
         | Interpolate { dst, .. } | InterpolateMove { dst, .. } => (dst, 1),
         BufferLoad { data, .. } => (data, 4),
         ImageSampleLz { dst, dmask, .. } | ImageSampleL { dst, dmask, .. }
-        | NativeImageSample2d { dst, dmask, .. } => (dst, dmask.count_ones() as u16),
+        | NativeImageSample2d { dst, dmask, .. } | NativeImageSample2dArray { dst, dmask, .. } => (dst, dmask.count_ones() as u16),
         ImageLoad { dst, dmask, tfe, .. } => (dst, dmask.count_ones() as u16 + u16::from(tfe)),
         Export { .. } | NativeCompressedExport { .. } | VectorCompare { .. } | NativeCmpVop3Mixed { .. }
-        | ScalarUnary { .. } | ScalarAlu { .. }
+        | NativeNullMove | ScalarUnary { .. } | ScalarAlu { .. }
         | ScalarPointerLoad { .. } | ScalarBufferLoad { .. }
         | NativeScalarPointerLoadReg { .. }
         | NativeMaskLogic { .. } | NativeMaskPair { .. }
         | ScalarNop { .. } | VectorNop | InstructionPrefetch { .. }
         | WaitLoad | WaitStore | WaitScalarLoad | NativeWaitCounts { .. }
         | BranchVccZero { .. } | BranchVccNonzero { .. } | BranchExecZero { .. }
+        | BranchExecNonzero { .. } | BranchSccZero { .. } | BranchSccNonzero { .. }
+        | Branch { .. }
         | EndProgram => return None,
         _ => (0, 256),
     })
@@ -1255,6 +1312,16 @@ struct ExecFrame {
     target: usize,
     saved: [Option<Value>; 256],
     written: [bool; 256],
+}
+
+/// V77-D loop support: state for one backward conditional branch lowered
+/// to a structured do-while. Carried registers become mutable phi
+/// variables declared before the loop; the body is lifted once.
+struct LoopState {
+    header: usize,
+    vgpr_phis: Vec<(u8, Value)>,
+    scalar_phis: Vec<(u8, Value)>,
+    frame_depth: usize,
 }
 
 fn lift(
@@ -1346,6 +1413,10 @@ fn lift(
     // at each resource SGPR (8-word tags), for sequential SRV reuse.
     let mut live_texture: [Option<u8>; 256] = [None; 256];
     let mut saved_exec=[false;53];
+    // V77-D: per-lane predicate value carried by a saved mask pair
+    // (exec copy = 1.0; andn2 exec,~cmp save = 1-cmp), consumed when
+    // the pair is moved into VCC for a branch.
+    let mut mask_pair_predicate: [Option<Value>; 53] = [None; 53];
     let mut exec_expanded=false;
 
     // PHOENIX_V70_INTERPOLATION: first-phase results are in flight.
@@ -1354,34 +1425,39 @@ fn lift(
     let pending_interp: [std::cell::Cell<Option<(u8, u8)>>; 256] =
         std::array::from_fn(|_| std::cell::Cell::new(None));
     // PHOENIX_V70_PIXEL_VGPR_LIVENESS: byte offset of the last read of each
-    // reserved pixel input VGPR (0 = I, 1 = J); usize::MAX when a read shape
-    // is unrecognized, so the input stays live for the whole program.
-    let mut pixel_last_read = [0usize; 2];
-    // PHOENIX_V70_BARYCENTRIC: VGPR0/1 read before any write (the hardware
+    // reserved pixel input VGPR. Per AMD's public RDNA ISA
+    // (SPI_PS_INPUT_ENA/ADDR): VGPR0/1 = PERSP_SAMPLE I/J, VGPR2/3 =
+    // PERSP_CENTER I/J. usize::MAX when a read shape is unrecognized, so
+    // the input stays live for the whole program.
+    let mut pixel_last_read = [0usize; 4];
+    // PHOENIX_V70_BARYCENTRIC: VGPR0-3 read before any write (the hardware
     // barycentric inputs). Seeded below only when actually read.
-    let mut bary_read = [false; 2];
+    let mut bary_read = [false; 4];
     if stage == Stage::Pixel {
         // Flow-sensitive: only reads before the first write consume the
         // original barycentric input; later reads see the new definition.
-        let mut written = [false; 2];
+        let mut written = [false; 4];
         for node in decoded {
             let (reads, complete) = phoenix_v70_vgpr_reads(node.instruction);
-            if !complete { pixel_last_read = [usize::MAX; 2]; bary_read = [true; 2]; break; }
+            if !complete { pixel_last_read = [usize::MAX; 4]; bary_read = [true; 4]; break; }
             // Interpolation coordinates always consume the hardware
             // barycentric input: the lifter maps the pair to rasterizer
             // interpolation and ignores the source register, so a prior
             // write must not make such a read invisible here.
             let hardware_read = matches!(node.instruction, Instruction::Interpolate { .. });
+            // V77-D: interpolation coordinate sources do not consume the
+            // VGPR value (the rasterizer supplies I/J directly), so they
+            // neither seed nor reserve the register. Only genuine data
+            // reads before the first write count. This admits guest code
+            // that writes v0/v1 between interpolation phases.
             for &r in &reads {
-                if r < 2 && (hardware_read || !written[usize::from(r)]) {
+                if r < 4 && !hardware_read && !written[usize::from(r)] {
                     pixel_last_read[usize::from(r)] = pixel_last_read[usize::from(r)].max(node.offset);
-                    if !hardware_read {
-                        bary_read[usize::from(r)] = true;
-                    }
+                    bary_read[usize::from(r)] = true;
                 }
             }
             if let Some((dst, span)) = phoenix_v70_vgpr_write_span(node.instruction) {
-                for r in u16::from(dst)..u16::from(dst).saturating_add(span).min(2) {
+                for r in u16::from(dst)..u16::from(dst).saturating_add(span).min(4) {
                     written[usize::from(r)] = true;
                 }
             }
@@ -1397,27 +1473,118 @@ fn lift(
         if bary_read[1] {
             registers[1] = Some(ir.push(None, Op::Barycentric(1)));
         }
+        // V77-D: VGPR2/3 are PERSP_CENTER I/J (AMD RDNA ISA,
+        // SPI_PS_INPUT_ADDR with PERSP_CENTER at VGPR2/3). Guest pixel
+        // shaders read them directly without any defining instruction
+        // (maintainer PE log: v_cvt/v_mul on v2/v3 with last_write=0).
+        // Seeded with the same barycentric op: at one sample per pixel
+        // center and sample positions coincide; at multiple samples the
+        // Metal barycentric_coord remains the sample position, so center
+        // reads are approximated by sample values there (previously such
+        // shaders were rejected outright).
+        if bary_read[2] {
+            registers[2] = Some(ir.push(None, Op::Barycentric(0)));
+        }
+        if bary_read[3] {
+            registers[3] = Some(ir.push(None, Op::Barycentric(1)));
+        }
     }
     // PHOENIX_V70_READFIRSTLANE: VGPRs proven lane-uniform (defined from
     // scalar/immediate sources, or copied from a uniform VGPR). Cleared at
     // every VGPR write at loop top; arms that produce a uniform result
     // from uniform inputs set it again. All other definitions stay false.
     let mut uniform_vgpr = [false; 256];
+    // V77-D diagnostic: byte offset of the most recent prior write to each
+    // VGPR (0 = never written), reported by XENORA_DIAG_UNINITIALIZED_VGPR
+    // so a rejected read names the instruction expected to define it.
+    let mut vgpr_last_write = [0usize; 256];
     // PHOENIX_V70_EXEC_REGION state (see ExecFrame).
     let mut exec_predicate: Option<Value> = None;
     // PHOENIX_V70_CMP_MIXED: SGPR pair of the most recent mixed VOP3 compare.
     let mut last_cmp_sdst: Option<u8> = None;
     let mut exec_frames: Vec<ExecFrame> = Vec::new();
-    let mut instructions = decoded.iter();
+    // V77-D loop support: index backward conditional branches by header
+    // offset. Nested loops, exports, interpolation, and descriptor
+    // transfers inside a body are honest rejections (one symbolic pass
+    // cannot model them).
+    let mut loop_backedge: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (idx, item) in decoded.iter().enumerate() {
+        let target = match item.instruction {
+            Instruction::BranchVccZero { target }
+            | Instruction::BranchVccNonzero { target }
+            | Instruction::BranchSccZero { target }
+            | Instruction::BranchSccNonzero { target }
+                if target < item.offset =>
+            {
+                target
+            }
+            _ => continue,
+        };
+        let Some(header_idx) = decoded.iter().position(|n| n.offset == target) else {
+            return Err(CompileError::Verify { offset: item.offset, reason: "loop header is not an instruction boundary" });
+        };
+        for n in &decoded[header_idx..idx] {
+            match n.instruction {
+                Instruction::Export { .. } | Instruction::NativeCompressedExport { .. } => {
+                    return Err(CompileError::Verify { offset: n.offset, reason: "export inside a loop body is unsupported" });
+                }
+                Instruction::Interpolate { .. } | Instruction::InterpolateMove { .. } => {
+                    return Err(CompileError::Verify { offset: n.offset, reason: "interpolation inside a loop body is unsupported" });
+                }
+                _ => {}
+            }
+        }
+        if loop_backedge.insert(target, idx).is_some() {
+            return Err(CompileError::Verify { offset: item.offset, reason: "multiple loop backedges for one header" });
+        }
+    }
+    let mut loop_stack: Vec<LoopState> = Vec::new();
+    let mut pc = 0usize;
     let mut exporting = false;
-    let mut phoenix_v63_m0=false;
     let mut lane_vcc:Option<Value>=None;
-    while let Some(&DecodedInstruction {
-        instruction,
-        offset,
-        ..
-    }) = instructions.next()
-    {
+    // V77-D SCC SSA: scalar condition code as a 0.0/1.0 float Value,
+    // written by modeled compares and nonzero-SCC scalar ALU ops,
+    // consumed by s_cselect and s_cbranch_scc. None = unknown/invalidated.
+    let mut scc_value:Option<Value>=None;
+    // V77-D diagnostic ring: the last 16 decoded instructions, dumped when
+    // XENORA_DIAG_UNINITIALIZED_VGPR is set and a read hits a register with
+    // no recorded value. Shows whether a defining instruction (for example
+    // an interpolation phase) reached the lifter at all.
+    let diag_vgpr = std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some();
+    let mut recent_instructions: Vec<String> = Vec::new();
+    while pc < decoded.len() {
+        let DecodedInstruction {
+            instruction,
+            offset,
+            ..
+        } = decoded[pc];
+        pc += 1;
+        if diag_vgpr {
+            let (reads, _) = phoenix_v70_vgpr_reads(instruction);
+            // Interpolation coordinate sources (v0/v1) are consumed
+            // implicitly by the interpolation arms, never via read(), so
+            // they are not uninitialized reads.
+            let is_interp = matches!(instruction, Instruction::Interpolate { .. });
+            for r in reads {
+                if !is_interp
+                    && registers[usize::from(r)].is_none()
+                    && pending_interp[usize::from(r)].get().is_none()
+                {
+                    eprintln!(
+                        "[shader-vgpr-context] stage={} offset={offset:#x} register=v{r} last_write={:#x}",
+                        stage.name(),
+                        vgpr_last_write[usize::from(r)]
+                    );
+                    for node in decoded {
+                        let marker = if node.offset == offset { ">>" } else { "  " };
+                        eprintln!(
+                            "[shader-vgpr-context] {marker} {:#x}: {}",
+                            node.offset, node.instruction
+                        );
+                    }
+                }
+            }
+        }
         // PHOENIX_V70_EXEC_REGION: merge a completed divergent block at its
         // branch target, and require the EXEC compare to branch immediately.
         if exec_frames.last().is_some_and(|f| f.target == offset) {
@@ -1439,13 +1606,160 @@ fn lift(
             }
         }
         let error = |reason| CompileError::Verify { offset, reason };
-        // PHOENIX_V70_PIXEL_VGPR_LIVENESS: VGPR0/1 are the barycentric
-        // inputs. A write is legal once no later instruction reads the
-        // original value (an accumulator read in the writing instruction
-        // itself happens first). Span starts below 2 check their first
-        // reserved register; callers with wider spans use the span form.
+        // V77-D loop support: at a loop header, every VGPR written in the
+        // body and every scalar ALU-written SGPR becomes a mutable phi
+        // variable initialized from its pre-loop value. The body is then
+        // lifted once; reads before writes inside the body observe the phi.
+        if !loop_stack.iter().any(|st| st.header == offset) {
+            if let Some(&backedge_idx) = loop_backedge.get(&offset) {
+                let header_idx = pc - 1;
+                let mut written_vgpr = [false; 256];
+                let mut written_scalar = [false; 106];
+                for n in &decoded[header_idx..backedge_idx] {
+                    if let Some((dst, span)) = phoenix_v70_vgpr_write_span(n.instruction) {
+                        if span >= 256 {
+                            return Err(error("unrecognized VGPR write in loop body"));
+                        }
+                        for r in usize::from(dst)..(usize::from(dst) + usize::from(span)).min(256) {
+                            written_vgpr[r] = true;
+                        }
+                    }
+                    match n.instruction {
+                        Instruction::ScalarUnary { dst, .. }
+                        | Instruction::ScalarAlu { dst, .. }
+                        | Instruction::ScalarImmediate { dst, .. } => {
+                            if usize::from(dst) < 106 { written_scalar[usize::from(dst)] = true; }
+                        }
+                        Instruction::ScalarCselectB64 { dst, .. } => {
+                            if usize::from(dst) + 1 < 106 {
+                                written_scalar[usize::from(dst)] = true;
+                                written_scalar[usize::from(dst) + 1] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // V77-D: a phi is required only for upward-exposed uses
+                // (read in the body before any write there) and live-outs
+                // (read after the backedge before a later write). Pure
+                // body-local temps (written before read, dead at exit)
+                // need none; when a live-out has no pre-loop value the
+                // do-while shape still executes the body once, so the
+                // phi init is never observed and a dummy zero is sound.
+                let mut upward = [false; 256];
+                {
+                    let mut seen_write = [false; 256];
+                    for n in &decoded[header_idx..backedge_idx] {
+                        let (reads, complete) = phoenix_v70_vgpr_reads(n.instruction);
+                        if !complete {
+                            upward = written_vgpr;
+                            break;
+                        }
+                        for &r in &reads {
+                            if written_vgpr[usize::from(r)] && !seen_write[usize::from(r)] {
+                                upward[usize::from(r)] = true;
+                            }
+                        }
+                        if let Some((dst, span)) = phoenix_v70_vgpr_write_span(n.instruction) {
+                            if span < 256 {
+                                for r in usize::from(dst)..(usize::from(dst) + usize::from(span)).min(256) {
+                                    seen_write[r] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut live_out = [false; 256];
+                {
+                    let mut seen_write = [false; 256];
+                    for n in &decoded[backedge_idx + 1..] {
+                        let (reads, complete) = phoenix_v70_vgpr_reads(n.instruction);
+                        if !complete {
+                            for r in 0..256 {
+                                if written_vgpr[r] && !seen_write[r] { live_out[r] = true; }
+                            }
+                            break;
+                        }
+                        for &r in &reads {
+                            if written_vgpr[usize::from(r)] && !seen_write[usize::from(r)] {
+                                live_out[usize::from(r)] = true;
+                            }
+                        }
+                        if let Some((dst, span)) = phoenix_v70_vgpr_write_span(n.instruction) {
+                            if span < 256 {
+                                for r in usize::from(dst)..(usize::from(dst) + usize::from(span)).min(256) {
+                                    seen_write[r] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let in_frame = !exec_frames.is_empty();
+                let mut vgpr_phis = Vec::new();
+                for r in 0..256 {
+                    if !written_vgpr[r] { continue; }
+                    // Inside a divergent frame the merge select may
+                    // reference the register after the loop even when no
+                    // instruction reads it; phi any initialized register.
+                    let need_phi = upward[r] || live_out[r] || (in_frame && registers[r].is_some());
+                    if !need_phi { continue; }
+                    let init = match registers[r] {
+                        Some(v) => v,
+                        None if upward[r] => {
+                            return Err(error("loop-carried VGPR has no initial value"));
+                        }
+                        None => ir.push(Some(offset), Op::Constant(0)),
+                    };
+                    let phi = ir.push(Some(offset), Op::LoopPhi { init });
+                    registers[r] = Some(phi);
+                    uniform_vgpr[r] = false;
+                    vgpr_phis.push((r as u8, phi));
+                }
+                let mut scalar_phis = Vec::new();
+                for r in 0..106 {
+                    if written_scalar[r] {
+                        if scalar_pending[r] {
+                            return Err(error("loop-carried scalar is pending at loop header"));
+                        }
+                        let init = if let Some(v) = scalar_computed[r] {
+                            v
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        } else {
+                            return Err(error("loop-carried scalar has no initial value"));
+                        };
+                        let phi = ir.push(Some(offset), Op::LoopPhi { init });
+                        scalar_computed[r] = Some(phi);
+                        scalar_immediate[r] = None;
+                        scalar_values[r] = None;
+                        scalar_from_buffer[r] = false;
+                        scalar_unknown[r] = false;
+                        scalar_phis.push((r as u8, phi));
+                    }
+                }
+                ir.push(Some(offset), Op::LoopBegin);
+                loop_stack.push(LoopState {
+                    header: offset,
+                    vgpr_phis,
+                    scalar_phis,
+                    frame_depth: exec_frames.len(),
+                });
+            }
+        }
+        // PHOENIX_V70_PIXEL_VGPR_LIVENESS: VGPR0-3 are the barycentric
+        // inputs (sample I/J, center I/J). A write is legal once no later
+        // instruction reads the original value (an accumulator read in the
+        // writing instruction itself happens first). Span starts below 4
+        // check their first reserved register; callers with wider spans
+        // use the span form.
         let pixel_reserved = |dst: u8| {
-            stage == Stage::Pixel && dst < 2 && offset < pixel_last_read[usize::from(dst)]
+            stage == Stage::Pixel && dst < 4 && offset < pixel_last_read[usize::from(dst)]
         };
         let pixel_span_reserved = |dst: u8, span: u16| {
             (0..span).any(|i| pixel_reserved(dst.wrapping_add(i as u8)))
@@ -1456,7 +1770,7 @@ fn lift(
             }
             registers[usize::from(register)].ok_or_else(|| {
                 if std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some() {
-                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{register}", stage.name());
+                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{register} last_write={:#x}", stage.name(), vgpr_last_write[usize::from(register)]);
                 }
                 error("source VGPR is uninitialized or reserved")
             })
@@ -1487,7 +1801,9 @@ fn lift(
             }
         }
         // PHOENIX_V70_EXEC_REGION: require the EXEC compare to branch immediately (merge runs above, before the read closure borrows registers).
-        if exec_predicate.is_some() && !matches!(instruction, Instruction::BranchExecZero { .. }) {
+        // V77-D: waits/nops between the EXEC compare and its branch do
+        // not disturb EXEC; only a real instruction breaks immediacy.
+        if exec_predicate.is_some() && !matches!(instruction, Instruction::BranchExecZero { .. } | Instruction::WaitLoad | Instruction::WaitStore | Instruction::WaitScalarLoad | Instruction::NativeWaitCounts { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. }) && !matches!(instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000) {
             return Err(error("V70 EXEC-setting compare must be consumed by an immediate BranchExecZero"));
         }
         if let Some((wdst, wspan)) = write_span {
@@ -1503,7 +1819,7 @@ fn lift(
             Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..}|Instruction::NativeScalarPointerLoadReg{dst,dwords,..}=>Some((dst,dwords)),
             _=>None,
         };
-        if let Some((dst,n))=write{for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(106){saved_exec[r/2]=false;}}
+        if let Some((dst,n))=write{for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(106){saved_exec[r/2]=false;mask_pair_predicate[r/2]=None;}}
         if exec_expanded && matches!(instruction,Instruction::Export{..}|Instruction::NativeCompressedExport{..}|Instruction::EndProgram){return Err(error("V51 WQM not restored before export or termination"));}
         match instruction {
             // PHOENIX_V70_EXEC_REGION: EXEC-setting compares. The mixed
@@ -1535,6 +1851,30 @@ fn lift(
                 let zero = ir.push(Some(offset), Op::Constant(0));
                 exec_predicate = Some(ir.push(Some(offset), Op::IntEquality(a, zero)));
             }
+            Instruction::NativeCmpxF32 { op, src0, src1 } => {
+                let a = match src0 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] { return Err(error("V70 EXEC compare reads pending scalar")); }
+                        if let Some(value) = scalar_computed[r] { value }
+                        else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
+                        else {
+                            let Some((slot, word)) = scalar_values[r] else { return Err(error("V70 EXEC compare reads unbound scalar")); };
+                            if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
+                            else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                        }
+                    }
+                    _ => return Err(error("V70 EXEC compare unsupported source")),
+                };
+                let b = read(src1)?;
+                exec_predicate = Some(if op == xenora_decoder::VectorCompareOp::CmpFF32 {
+                    ir.push(Some(offset), Op::Constant(0))
+                } else {
+                    ir.push(Some(offset), Op::F32Predicate(op, a, b))
+                });
+            }
             Instruction::BranchExecZero { target } => {
                 let predicate = exec_predicate.take()
                     .ok_or_else(|| error("V70 BranchExecZero without a preceding EXEC compare"))?;
@@ -1554,8 +1894,20 @@ fn lift(
                 use xenora_decoder::VectorCompareVop3Op;
                 let base_op = match op {
                     VectorCompareVop3Op::CmpLtF32 => xenora_decoder::VectorCompareOp::CmpLtF32,
+                    VectorCompareVop3Op::CmpEqF32 => xenora_decoder::VectorCompareOp::CmpEqF32,
+                    VectorCompareVop3Op::CmpLeF32 => xenora_decoder::VectorCompareOp::CmpLeF32,
                     VectorCompareVop3Op::CmpGtF32 => xenora_decoder::VectorCompareOp::CmpGtF32,
                     VectorCompareVop3Op::CmpLgF32 => xenora_decoder::VectorCompareOp::CmpLgF32,
+                    VectorCompareVop3Op::CmpGeF32 => xenora_decoder::VectorCompareOp::CmpGeF32,
+                    VectorCompareVop3Op::CmpOF32 => xenora_decoder::VectorCompareOp::CmpOF32,
+                    VectorCompareVop3Op::CmpUF32 => xenora_decoder::VectorCompareOp::CmpUF32,
+                    VectorCompareVop3Op::CmpNgeF32 => xenora_decoder::VectorCompareOp::CmpNgeF32,
+                    VectorCompareVop3Op::CmpNlgF32 => xenora_decoder::VectorCompareOp::CmpNlgF32,
+                    VectorCompareVop3Op::CmpNgtF32 => xenora_decoder::VectorCompareOp::CmpNgtF32,
+                    VectorCompareVop3Op::CmpNleF32 => xenora_decoder::VectorCompareOp::CmpNleF32,
+                    VectorCompareVop3Op::CmpNeqF32 => xenora_decoder::VectorCompareOp::CmpNeqF32,
+                    VectorCompareVop3Op::CmpNltF32 => xenora_decoder::VectorCompareOp::CmpNltF32,
+                    VectorCompareVop3Op::CmpFF32 => xenora_decoder::VectorCompareOp::CmpFF32,
                     _ => return Err(error("V70 mixed VOP3 compare op is outside the f32 predicate subset")),
                 };
                 let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {
@@ -1563,7 +1915,7 @@ fn lift(
                         VectorSource::Register(r) => registers[usize::from(r)]
                             .ok_or_else(|| {
                                 if std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some() {
-                                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{r}", stage.name());
+                                    eprintln!("[shader-vgpr] stage={} offset={offset:#x} register=v{r} last_write={:#x}", stage.name(), vgpr_last_write[usize::from(r)]);
                                 }
                                 error("source VGPR is uninitialized or reserved")
                             })?,
@@ -1591,11 +1943,15 @@ fn lift(
             // PHOENIX_V70_CMP_MIXED: vcc = exec & cmp_mask at full EXEC is
             // the compare predicate itself (the guest's masklogic into VCC).
             Instruction::NativeMaskLogic{dst:106,src0,src1,op:0} if !exporting=>{
-                if synthetic||stage!=Stage::Pixel||!exec_frames.is_empty()||exec_expanded||exec_predicate.is_some() {
+                // V77-D: guest loops re-derive VCC inside divergent
+                // regions (s_and_b64 vcc, exec, vcc after an e32 compare
+                // at the backedge). The predicate is lane-local SSA state
+                // either way; region merges already model EXEC masking.
+                if synthetic||stage!=Stage::Pixel||exec_predicate.is_some() {
                     return Err(error("V70 masklogic-to-VCC outside full-EXEC pixel context"));
                 }
                 let other = if src0==126 {src1} else if src1==126 {src0} else { return Err(error("V70 masklogic-to-VCC lacks EXEC operand")); };
-                if Some(other) != last_cmp_sdst {
+                if other != 106 && Some(other) != last_cmp_sdst {
                     return Err(error("V70 masklogic-to-VCC source is not the mixed compare destination"));
                 }
                 if lane_vcc.is_none() {
@@ -1605,10 +1961,128 @@ fn lift(
             Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } => {
                 let invert = matches!(instruction, Instruction::BranchVccNonzero { .. });
                 let predicate = lane_vcc.ok_or_else(|| error("V70 branch-on-VCC without a preceding compare"))?;
-                if target <= offset {
-                    return Err(error(if invert { "V70 BranchVccNonzero target must be forward" } else { "V70 BranchVccZero target must be forward" }));
+                if target < offset {
+                    // V77-D loop support: backward conditional branch closes
+                    // the do-while. Carried registers update their phis
+                    // first; after the loop they read the phi variables,
+                    // which hold the final iteration's end-of-body values.
+                    // continue_when_nonzero == invert: the Nonzero form is
+                    // taken (loop repeats) exactly when the predicate is
+                    // nonzero.
+                    let state = match loop_stack.pop() {
+                        Some(st) if st.header == target => st,
+                        _ => return Err(error("loop backedge without an active loop")),
+                    };
+                    if state.frame_depth != exec_frames.len() {
+                        return Err(error("loop body leaves a divergent region open at the backedge"));
+                    }
+                    if pending_interp.iter().any(|pending| pending.get().is_some()) {
+                        return Err(error("loop backedge with incomplete interpolation"));
+                    }
+                    if scalar_pending.iter().any(|pending| *pending) {
+                        return Err(error("loop backedge with pending scalar load"));
+                    }
+                    for (reg, phi) in &state.vgpr_phis {
+                        let next = registers[usize::from(*reg)]
+                            .ok_or_else(|| error("loop-carried VGPR undefined at backedge"))?;
+                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                    }
+                    for (reg, phi) in &state.scalar_phis {
+                        let r = usize::from(*reg);
+                        let next = if let Some(v) = scalar_computed[r] {
+                            v
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        } else {
+                            return Err(error("loop-carried scalar undefined at backedge"));
+                        };
+                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                    }
+                    ir.push(Some(offset), Op::LoopBackedge { predicate, continue_when_nonzero: invert });
+                    for (reg, phi) in &state.vgpr_phis {
+                        registers[usize::from(*reg)] = Some(*phi);
+                        uniform_vgpr[usize::from(*reg)] = false;
+                    }
+                    for (reg, phi) in &state.scalar_phis {
+                        let r = usize::from(*reg);
+                        scalar_computed[r] = Some(*phi);
+                        scalar_immediate[r] = None;
+                        scalar_values[r] = None;
+                        scalar_from_buffer[r] = false;
+                        scalar_unknown[r] = false;
+                    }
+                } else {
+                    exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
                 }
-                exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
+            }
+            Instruction::BranchSccZero { target } | Instruction::BranchSccNonzero { target } => {
+                let invert = matches!(instruction, Instruction::BranchSccNonzero { .. });
+                let predicate = scc_value.ok_or_else(|| error("branch-on-SCC without a preceding scalar compare"))?;
+                if target < offset {
+                    // V77-D loop support: backward conditional branch closes
+                    // the do-while. Carried registers update their phis
+                    // first; after the loop they read the phi variables,
+                    // which hold the final iteration's end-of-body values.
+                    // continue_when_nonzero == invert: the Nonzero form is
+                    // taken (loop repeats) exactly when the predicate is
+                    // nonzero.
+                    let state = match loop_stack.pop() {
+                        Some(st) if st.header == target => st,
+                        _ => return Err(error("loop backedge without an active loop")),
+                    };
+                    if state.frame_depth != exec_frames.len() {
+                        return Err(error("loop body leaves a divergent region open at the backedge"));
+                    }
+                    if pending_interp.iter().any(|pending| pending.get().is_some()) {
+                        return Err(error("loop backedge with incomplete interpolation"));
+                    }
+                    if scalar_pending.iter().any(|pending| *pending) {
+                        return Err(error("loop backedge with pending scalar load"));
+                    }
+                    for (reg, phi) in &state.vgpr_phis {
+                        let next = registers[usize::from(*reg)]
+                            .ok_or_else(|| error("loop-carried VGPR undefined at backedge"))?;
+                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                    }
+                    for (reg, phi) in &state.scalar_phis {
+                        let r = usize::from(*reg);
+                        let next = if let Some(v) = scalar_computed[r] {
+                            v
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        } else {
+                            return Err(error("loop-carried scalar undefined at backedge"));
+                        };
+                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                    }
+                    ir.push(Some(offset), Op::LoopBackedge { predicate, continue_when_nonzero: invert });
+                    for (reg, phi) in &state.vgpr_phis {
+                        registers[usize::from(*reg)] = Some(*phi);
+                        uniform_vgpr[usize::from(*reg)] = false;
+                    }
+                    for (reg, phi) in &state.scalar_phis {
+                        let r = usize::from(*reg);
+                        scalar_computed[r] = Some(*phi);
+                        scalar_immediate[r] = None;
+                        scalar_values[r] = None;
+                        scalar_from_buffer[r] = false;
+                        scalar_unknown[r] = false;
+                    }
+                } else {
+                    exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
+                }
             }
             Instruction::NativeMaskLogic{dst:126,src0,src1,op:0} if !exporting=>{
                 if synthetic||stage!=Stage::Pixel{return Err(error("V53 mask restoration requires pixel ABI"));}
@@ -1616,11 +2090,33 @@ fn lift(
                 if saved>104||saved%2!=0||!saved_exec[usize::from(saved)/2]{return Err(error("V53 EXEC AND lacks original mask provenance"));}
                 exec_expanded=false;
             }
+            // V77-D: exec-derived mask save (observed s_andn2_b64
+            // saved, exec, cmp_pair): the destination pair keeps no
+            // scalar value (poisoned as data; consumed only by the
+            // dst126 restore AND, which checks saved_exec provenance).
+            Instruction::NativeMaskLogic{dst,src0,src1,op:3} if !exporting => {
+                if synthetic||stage!=Stage::Pixel{return Err(error("V53 mask save requires pixel ABI"));}
+                if dst>104||dst%2!=0||(src0!=126&&src1!=126){return Err(error("V53 unsupported masklogic save shape"));}
+                let d=usize::from(dst);
+                if scalar_pending[d]||scalar_pending[d+1]{return Err(error("V53 masklogic save writes pending scalar"));}
+                for r in d..d+2 {
+                    scalar_values[r]=None;scalar_immediate[r]=None;scalar_computed[r]=None;scalar_unknown[r]=true;
+                    live_slot[r]=None;desc_consumed[r]=true;
+                }
+                live_texture[d]=None;
+                saved_exec[d/2]=true;
+                if let Some(pred) = lane_vcc {
+                    let one = ir.push(None, Op::Constant(0x3f800000));
+                    mask_pair_predicate[d/2] = Some(ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, pred)));
+                }
+            }
             Instruction::NativeMaskPair{dst,src,wqm} if !exporting => {
                 if synthetic||stage!=Stage::Pixel{return Err(error("V51 mask proof requires explicit pixel ABI"));}
                 if wqm {
                     if dst!=126||src!=126||exec_expanded{return Err(error("V51 unsupported WQM mask source"));}
                     exec_expanded=true;
+                } else if dst==126 && src==126 {
+                    // s_mov_b64 exec, exec: no-op.
                 } else if dst==126 {
                     if src>104||src%2!=0||!saved_exec[usize::from(src)/2]{return Err(error("V51 EXEC restore without original-mask proof"));}
                     exec_expanded=false;
@@ -1638,7 +2134,7 @@ fn lift(
                        abi.texture_bindings.iter().any(|b|overlaps_live(usize::from(b.resource),8)||overlaps_live(usize::from(b.sampler),4));
                     let materializes_before_restore = {
                         let mut found = false;
-                        for n in instructions.clone() {
+                        for n in &decoded[pc..] {
                             match n.instruction {
                                 Instruction::NativeMaskPair { dst: 126, src: r, wqm: false } if r == dst => break,
                                 // EXEC restore via AND with the saved pair.
@@ -1661,14 +2157,30 @@ fn lift(
                         return Err(error("V51 saved EXEC overlaps pending or typed resource"));
                     }
                     saved_exec[d/2]=true;
+                    mask_pair_predicate[d/2]=Some(ir.push(Some(offset),Op::Constant(0x3f800000)));
                     for r in d..d+2{scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;scalar_computed[r]=None;desc_consumed[r]=true;}
+                } else if dst==106 && !wqm {
+                    // s_mov_b64 vcc, saved_pair: branch predicate becomes
+                    // the predicate the saved pair carries.
+                    if src==126 {
+                        lane_vcc=Some(ir.push(Some(offset),Op::Constant(0x3f800000)));
+                    } else if src<=104 && src%2==0 {
+                        lane_vcc=Some(mask_pair_predicate[usize::from(src)/2].ok_or_else(||error("V51 mask pair to VCC without predicate provenance"))?);
+                    } else { return Err(error("V51 unsupported mask pair to VCC")); }
+                } else if src==106 && !exec_expanded && dst<=104 && dst%2==0 {
+                    // s_mov_b64 saved, vcc: pair now carries lane_vcc.
+                    let d=usize::from(dst);
+                    let pred=lane_vcc.ok_or_else(||error("V51 mask pair save of unbound VCC"))?;
+                    if scalar_pending[d..d+2].iter().any(|p|*p){return Err(error("V51 saved VCC overlaps pending scalar"));}
+                    for r in d..d+2{scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;scalar_computed[r]=None;desc_consumed[r]=true;}
+                    mask_pair_predicate[d/2]=Some(pred);
                 } else {return Err(error("V51 unsupported mask pair in raster lowering"));}
             }
             Instruction::VectorUnaryVop3 { op, dst, src }
                 if graphics_unary(op.base()) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 registers[usize::from(dst)] =
                     Some(ir.push(Some(offset), Op::Unary(op.base().lowering(), read(src)?)));
@@ -1681,7 +2193,7 @@ fn lift(
             } if graphics_unary(op) => {
                 // PHOENIX_FIRST_LIGHT_V32: existing unary helpers also accept explicit scalar operands.
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let source=match src {
                     VectorSource::Register(r)=>read(r)?,
@@ -1711,7 +2223,7 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1730,7 +2242,7 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1758,7 +2270,7 @@ fn lift(
                 ) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let node = match op {
                     VectorF16TernaryVop3Op::Min3F16 => Op::F16Min3,
@@ -1776,7 +2288,7 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let first = read(src0)?;
                 let second = read(src1)?;
@@ -1810,7 +2322,7 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1837,7 +2349,7 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1861,7 +2373,7 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1884,7 +2396,7 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1906,7 +2418,7 @@ fn lift(
                 src2,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1918,7 +2430,14 @@ fn lift(
             // storage. This opt-in maps only the observed implicit system SGPR
             // setup to the existing paired-varying path, not arbitrary M0 uses.
             Instruction::ScalarUnary{op:xenora_decoder::ScalarUnaryOp::MovB32,dst:124,src:xenora_decoder::ScalarSource::Register(12)} =>{
-                if synthetic||stage!=Stage::Pixel||phoenix_v63_m0||!std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v|v=="1"){
+                // V77-D: guest programs re-issue this M0 setup after EXEC
+                // regions for later interpolation batches (maintainer PE
+                // log: second move at 0xd4 after the merge at 0xd0). The
+                // move itself produces no IR (Metal owns rasterizer
+                // parameter storage), so repeats under the same source and
+                // consumer checks are accepted; the once-only guard was
+                // removed.
+                if synthetic||stage!=Stage::Pixel||!std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v|v=="1"){
                     return Err(error("V63 M0 requires explicit pixel interpolation ABI"));
                 }
                 // Temporal overlap only: descriptor quads that merely share
@@ -1928,10 +2447,9 @@ fn lift(
                 if scalar_values[12].is_some()||scalar_immediate[12].is_some()||scalar_computed[12].is_some()||scalar_pending[12]{
                     return Err(error("V63 M0 source overlaps explicit user data"));
                 }
-                if !instructions.clone().any(|n|matches!(n.instruction,Instruction::Interpolate{phase:InterpolationPhase::First,coordinate:0,..})){
+                if !decoded[pc..].iter().any(|n|matches!(n.instruction,Instruction::Interpolate{phase:InterpolationPhase::First,coordinate:0,..})){
                     return Err(error("V63 M0 has no supported interpolation consumer"));
                 }
-                phoenix_v63_m0=true;
             }
             Instruction::ScalarUnary {op:xenora_decoder::ScalarUnaryOp::MovB32,dst,src} => {
                 let d=usize::from(dst);
@@ -1952,6 +2470,131 @@ fn lift(
                     _=>return Err(error("V47 scalar MOV special register is unsupported")),
                 };
                 scalar_values[d]=value;scalar_immediate[d]=immediate;scalar_from_buffer[d]=from_buffer;scalar_computed[d]=computed;scalar_unknown[d]=unknown;
+            }
+            Instruction::ScalarCompare{op,src0,src1}=>{
+                // V77-D SCC: 32-bit equality compares produce the SCC SSA
+                // value consumed by s_cselect/s_cbranch_scc. Other compare
+                // kinds invalidate SCC (their result is dead unless a later
+                // SCC consumer rejects it as unbound, which is honest).
+                if op.width()!=32 { scc_value=None; }
+                else {
+                    let mut poisoned=false;
+                    let mut operand=|src:xenora_decoder::ScalarSource|->Result<Value,CompileError>{
+                        Ok(match src{
+                            xenora_decoder::ScalarSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                            xenora_decoder::ScalarSource::Register(r) if r<=105=>{
+                                let r=usize::from(r);
+                                if scalar_pending[r]{return Err(error("scalar compare reads pending SGPR"));}
+                                if let Some(v)=scalar_computed[r]{v}
+                                else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
+                                else if let Some((slot,word))=scalar_values[r]{
+                                    if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
+                                    else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                                }else{poisoned=true;ir.push(Some(offset),Op::Constant(0))}
+                            }
+                            _=>return Err(error("scalar compare unsupported source")),
+                        })
+                    };
+                    let a=operand(src0)?;let b=operand(src1)?;
+                    if poisoned { scc_value=None; }
+                    else {
+                        use xenora_decoder::ScalarCompareOp::*;
+                        scc_value=match op{
+                            CmpEqI32|CmpEqU32=>Some(ir.push(Some(offset),Op::IntEquality(a,b))),
+                            CmpLgI32|CmpLgU32=>{
+                                let eq=ir.push(Some(offset),Op::IntEquality(a,b));
+                                let one=ir.push(None,Op::Constant(0x3f800000));
+                                Some(ir.push(Some(offset),Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32),one,eq)))
+                            }
+                            _=>None,
+                        };
+                    }
+                }
+            }
+            Instruction::ScalarAlu{op:xenora_decoder::ScalarAluOp::CselectB32,dst,src0,src1}=>{
+                let d=usize::from(dst);
+                if d>105||scalar_pending[d]{return Err(error("s_cselect_b32 invalid or pending destination"));}
+                let predicate=scc_value.ok_or_else(||error("s_cselect_b32 reads unbound SCC"))?;
+                let mut poisoned=false;
+                let mut operand=|src:xenora_decoder::ScalarSource|->Result<Value,CompileError>{
+                    Ok(match src{
+                        xenora_decoder::ScalarSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                        xenora_decoder::ScalarSource::Register(r) if r<=105=>{
+                            let r=usize::from(r);
+                            if scalar_pending[r]{return Err(error("s_cselect_b32 reads pending SGPR"));}
+                            if let Some(v)=scalar_computed[r]{v}
+                            else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
+                            else if let Some((slot,word))=scalar_values[r]{
+                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
+                                else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                            }else{poisoned=true;ir.push(Some(offset),Op::Constant(0))}
+                        }
+                        _=>return Err(error("s_cselect_b32 unsupported source")),
+                    })
+                };
+                let a=operand(src0)?;let b=operand(src1)?;
+                let value=ir.push(Some(offset),Op::LaneSelect(predicate,a,b));
+                scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;scalar_pending[d]=false;
+                if poisoned{scalar_computed[d]=None;scalar_unknown[d]=true;}else{scalar_computed[d]=Some(value);scalar_unknown[d]=false;}
+            }
+            Instruction::ScalarCselectB64{dst,src0,src1}=>{
+                let d=usize::from(dst);
+                if d>104||d%2!=0||scalar_pending[d]||scalar_pending[d+1]{return Err(error("s_cselect_b64 invalid or pending destination pair"));}
+                let predicate=scc_value.ok_or_else(||error("s_cselect_b64 reads unbound SCC"))?;
+                let mut poisoned=false;
+                let mut exec_derived=false;
+                // Resolve one SGPR half through the same bound-state rules
+                // as the V65 scalar operand resolution.
+                macro_rules! resolve_half {
+                    ($r:expr) => {{
+                        let r = usize::from($r);
+                        if scalar_pending[r] {
+                            return Err(error("s_cselect_b64 reads pending SGPR"));
+                        }
+                        if let Some(v) = scalar_computed[r] { v }
+                        else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
+                        else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
+                            else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                        } else { poisoned = true; ir.push(Some(offset), Op::Constant(0)) }
+                    }};
+                }
+                macro_rules! resolve_pair {
+                    ($src:expr) => {{
+                        match $src {
+                            xenora_decoder::ScalarSource::Register(126) => {
+                                exec_derived = true;
+                                // Full EXEC pair outside divergent regions.
+                                // The high half assumes wave64 (all-ones);
+                                // wave32 programs consuming the high half
+                                // through this select would observe ones
+                                // instead of zero.
+                                (
+                                    ir.push(Some(offset), Op::Constant(0xffff_ffff)),
+                                    ir.push(Some(offset), Op::Constant(0xffff_ffff)),
+                                )
+                            }
+                            xenora_decoder::ScalarSource::Register(r) if r <= 104 && r % 2 == 0 => {
+                                (resolve_half!(r), resolve_half!(r + 1))
+                            }
+                            xenora_decoder::ScalarSource::Immediate(bits) => (
+                                ir.push(Some(offset), Op::Constant(bits)),
+                                ir.push(Some(offset), Op::Constant(0)),
+                            ),
+                            _ => return Err(error("s_cselect_b64 unsupported pair source")),
+                        }
+                    }};
+                }
+                let (a_lo, a_hi) = resolve_pair!(src0);
+                let (b_lo, b_hi) = resolve_pair!(src1);
+                let lo = ir.push(Some(offset), Op::LaneSelect(predicate, a_lo, b_lo));
+                let hi = ir.push(Some(offset), Op::LaneSelect(predicate, a_hi, b_hi));
+                for (reg, value) in [(d, lo), (d + 1, hi)] {
+                    scalar_values[reg] = None; scalar_immediate[reg] = None; scalar_from_buffer[reg] = false; scalar_pending[reg] = false;
+                    if poisoned { scalar_computed[reg] = None; scalar_unknown[reg] = true; }
+                    else { scalar_computed[reg] = Some(value); scalar_unknown[reg] = false; }
+                }
+                if exec_derived { saved_exec[d / 2] = true; }
             }
             Instruction::ScalarAlu{op,dst,src0,src1} if super::phoenix_v65_scalar_op(op)=>{
                 let d=usize::from(dst);
@@ -1980,7 +2623,21 @@ fn lift(
                 let value=ir.push(Some(offset),Op::ScalarAlu(op,a,b));
                 scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;
                 if poisoned{scalar_computed[d]=None;scalar_unknown[d]=true;}else{scalar_computed[d]=Some(value);scalar_unknown[d]=false;}
-                // SCC consumers remain outside this straight-line raster subset.
+                // SCC model (V77-D): ops whose SCC is the nonzero test of
+                // the result produce a fresh SCC value; carry/overflow/
+                // selected-source SCC definitions are not modeled and
+                // invalidate SCC rather than leaving a stale value live.
+                if op.writes_scc() {
+                    use xenora_decoder::ScalarAluOp::*;
+                    if poisoned || matches!(op, AddU32|SubU32|AddcU32|SubbU32|AddI32|SubI32|MinI32|MinU32|MaxI32|MaxU32|Lshl1AddU32|Lshl2AddU32|Lshl3AddU32|Lshl4AddU32) {
+                        scc_value=None;
+                    } else {
+                        let zero=ir.push(None,Op::Constant(0));
+                        let eq=ir.push(Some(offset),Op::IntEquality(value,zero));
+                        let one=ir.push(None,Op::Constant(0x3f800000));
+                        scc_value=Some(ir.push(Some(offset),Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32),one,eq)));
+                    }
+                }
             }
             Instruction::BufferLoad{data,index,resource,width:xenora_decoder::BufferLoadWidth::Dwordx4} =>{
                 if synthetic||!abi.indexed_cbvs.contains(&resource){return Err(error("V60 indexed load requires typed CBV contract"));}
@@ -2077,7 +2734,7 @@ fn lift(
             }
             Instruction::MoveB32 { dst, src } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let value = match src {
                     VectorSource::Register(register) => read(register)?,
@@ -2155,6 +2812,73 @@ fn lift(
                 registers[usize::from(dst)] =
                     Some(ir.push(Some(offset), Op::LaneSelect(predicate, a, b)));
             }
+            // V77-D: VOP3 (E64) form of the same select, with VGPR numeric
+            // sources and the vcc_lo lane mask in SRC2 (decoder-enforced).
+            // Operand order matches the proven E32 form above.
+            Instruction::VectorCndmaskVop3 { dst, src0, src1, cond, .. } => {
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
+                }
+                let predicate = match cond {
+                    xenora_decoder::CndmaskCondition::VccLo => {
+                        lane_vcc.ok_or_else(|| error("V70 cndmask reads unbound VCC"))?
+                    }
+                    xenora_decoder::CndmaskCondition::ScalarPair(126) => {
+                        // Full EXEC pair outside divergent regions (wave64
+                        // halves; see the cselect arm for the caveat).
+                        ir.push(Some(offset), Op::Constant(0x3f800000))
+                    }
+                    xenora_decoder::CndmaskCondition::ScalarPair(base) => {
+                        // Uniform condition mask in an SGPR pair: predicate
+                        // is (lo != 0) + (hi != 0) as a float sum.
+                        let mut pair_poisoned = false;
+                        let mut half = |r: u8, ir: &mut StageIr| -> Result<Value, CompileError> {
+                            let r = usize::from(r);
+                            if scalar_pending[r] { return Err(error("V70 cndmask reads pending scalar")); }
+                            if let Some(v) = scalar_computed[r] { Ok(v) }
+                            else if let Some(bits) = scalar_immediate[r] { Ok(ir.push(Some(offset), Op::Constant(bits))) }
+                            else if let Some((slot, word)) = scalar_values[r] {
+                                if scalar_from_buffer[r] { Ok(ir.push(Some(offset), Op::BufferLoad { slot, word })) }
+                                else { Ok(ir.push(Some(offset), Op::UniformConstant { slot, word })) }
+                            } else { pair_poisoned = true; Ok(ir.push(Some(offset), Op::Constant(0))) }
+                        };
+                        let lo = half(base, &mut ir)?;
+                        let hi = half(base + 1, &mut ir)?;
+                        if pair_poisoned {
+                            return Err(error("V70 cndmask reads unbound scalar condition pair"));
+                        }
+                        let zero = ir.push(None, Op::Constant(0));
+                        let one = ir.push(None, Op::Constant(0x3f800000));
+                        let eq_lo = ir.push(Some(offset), Op::IntEquality(lo, zero));
+                        let nz_lo = ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, eq_lo));
+                        let eq_hi = ir.push(Some(offset), Op::IntEquality(hi, zero));
+                        let nz_hi = ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, eq_hi));
+                        ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::AddF32), nz_lo, nz_hi))
+                    }
+                };
+                let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {
+                    Ok(match src {
+                        VectorSource::Register(r) => read(r)?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r <= 105 => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] { return Err(error("V70 cndmask reads pending scalar")); }
+                            if let Some(value) = scalar_computed[r] { value }
+                            else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
+                            else {
+                                let Some((slot, word)) = scalar_values[r] else { return Err(error("V70 cndmask reads unbound scalar")); };
+                                if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
+                                else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                            }
+                        }
+                        _ => return Err(error("V70 cndmask unsupported source")),
+                    })
+                };
+                let a = resolve(src0, &mut ir)?;
+                let b = resolve(src1, &mut ir)?;
+                registers[usize::from(dst)] =
+                    Some(ir.push(Some(offset), Op::LaneSelect(predicate, a, b)));
+            }
             Instruction::VectorAlu {
                 op,
                 dst,
@@ -2205,7 +2929,7 @@ fn lift(
                 && matches!(op.lowering(), VectorLowering::Binary(operation) if operation.is_f16()) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
@@ -2258,7 +2982,7 @@ fn lift(
                     && !operation.is_pack_f16()) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
                 }
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
@@ -2387,6 +3111,23 @@ fn lift(
                 };
                 registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Reciprocal(a)));
             }
+            Instruction::NativeCosF32{dst,src} | Instruction::NativeSinF32{dst,src} =>{
+                if synthetic || pixel_reserved(dst){return Err(error("trig requires explicit ABI and nonreserved destination"));}
+                let a=match src{
+                    VectorSource::Register(r)=>read(r)?,
+                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r<=105=>{
+                        let r=usize::from(r);if scalar_pending[r]{return Err(error("trig reads pending scalar"));}
+                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
+                            let Some((slot,word))=scalar_values[r] else{return Err(error("trig reads unbound scalar"));};
+                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                        }
+                    }
+                    _=>return Err(error("trig unsupported source")),
+                };
+                let value=if matches!(instruction,Instruction::NativeCosF32{..}){ir.push(Some(offset),Op::F32Cos(a))}else{ir.push(Some(offset),Op::F32Sin(a))};
+                registers[usize::from(dst)]=Some(value);
+            }
             // PHOENIX_V70_READFIRSTLANE: v_readfirstlane_b32 dst, src takes
             // lane 0's source value in every lane. In this per-lane lifter
             // that is exactly the identity copy when the source is proven
@@ -2394,7 +3135,7 @@ fn lift(
             // a varying VGPR source is rejected rather than approximated --
             // the wave compilers execute the true cross-lane exchange.
             Instruction::NativeReadFirstLane{dst,src}=>{
-                if pixel_reserved(dst){return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));}
+                if pixel_reserved(dst){return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));}
                 let value=match src{
                     VectorSource::Register(r)=>{
                         if !uniform_vgpr[usize::from(r)]{return Err(error("V70 readfirstlane source VGPR is not lane-uniform"));}
@@ -2414,7 +3155,7 @@ fn lift(
                 registers[usize::from(dst)]=Some(value);
                 uniform_vgpr[usize::from(dst)]=true;
             }
-            Instruction::VectorCompare{op,src0,src1} if matches!(op,xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLgF32)=>{
+            Instruction::VectorCompare{op,src0,src1} if matches!(op,xenora_decoder::VectorCompareOp::CmpFF32|xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpEqF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLeF32|xenora_decoder::VectorCompareOp::CmpGeF32|xenora_decoder::VectorCompareOp::CmpLgF32|xenora_decoder::VectorCompareOp::CmpNeqF32|xenora_decoder::VectorCompareOp::CmpNgeF32|xenora_decoder::VectorCompareOp::CmpNleF32|xenora_decoder::VectorCompareOp::CmpNltF32|xenora_decoder::VectorCompareOp::CmpNgtF32|xenora_decoder::VectorCompareOp::CmpNlgF32|xenora_decoder::VectorCompareOp::CmpOF32|xenora_decoder::VectorCompareOp::CmpUF32)=>{
                 let a=match src0{
                     VectorSource::Register(r)=>read(r)?,
                     VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
@@ -2804,6 +3545,40 @@ fn lift(
                         Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
                 }
             }
+            Instruction::NativeImageSample2dArray {dst,coords,resource,sampler,dmask}
+                if stage==Stage::Pixel && (dst>=2 || !pixel_span_reserved(dst, dmask.count_ones() as u16)) && !exporting => {
+                let binding = abi
+                    .texture_bindings
+                    .iter()
+                    .find(|binding| binding.resource == resource && binding.sampler == sampler)
+                    .ok_or_else(|| error("array sampling register pair is not mapped by the graphics ABI"))?;
+                for (base,count) in [(usize::from(resource),8usize),(usize::from(sampler),4usize)]{
+                    if base+count>scalar_values.len() || scalar_values[base..base+count].iter().any(Option::is_some)||scalar_immediate[base..base+count].iter().any(Option::is_some)||scalar_computed[base..base+count].iter().any(Option::is_some) || scalar_pending[base..base+count].iter().any(|v|*v){
+                        return Err(error("V46 sampled descriptor overwritten or pending"));
+                    }
+                    for r in base..base+count { desc_consumed[r] = true; }
+                }
+                let texture_index = live_texture[usize::from(resource)].unwrap_or(binding.texture);
+                let sampler_index = binding.sampler_index;
+                if !(1..=15).contains(&dmask) {
+                    return Err(error("image sample requires a nonempty RGBA mask"));
+                }
+                let dst_end = dst
+                    .checked_add(dmask.count_ones() as u8 - 1)
+                    .ok_or_else(|| error("image sample result span exceeds v255"))?;
+                let u=read(coords[0])?;
+                let v=read(coords[1])?;
+                let array=read(coords[2])?;
+                let sample=ir.push(Some(offset),Op::Sample2dArray{u,v,array,texture_index,sampler_index});
+                let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
+                for (register, component) in registers[usize::from(dst)..=usize::from(dst_end)]
+                    .iter_mut()
+                    .zip(channels)
+                {
+                    *register =
+                        Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
+                }
+            }
             // PHOENIX_V41_PACKED_EXPORT: lower the documented full RGBA
             // packed binary16 color export in the ordinary graphics compiler.
             Instruction::NativeCompressedExport { target, sources, done, valid_mask } => {
@@ -2869,7 +3644,7 @@ fn lift(
                 // PHOENIX_V70_DESC_LIFETIME: resolve the origin code first;
                 // a CBV slot match disambiguates spans shared with a texture
                 // binding at the same SGPR (sequential rematerialization).
-                let tag_code = instructions.clone().next().and_then(|n| match n.instruction {
+                let tag_code = decoded.get(pc).and_then(|n| match n.instruction {
                     Instruction::ScalarNop { cycles } if cycles & 0xf000 != 0x8000 => Some(cycles as u8),
                     _ => None,
                 });
@@ -2893,7 +3668,22 @@ fn lift(
                     let cb=abi.scalar_buffers.iter().any(|b|usize::from(b.sgpr)==cursor);
                     let tex=abi.texture_bindings.iter().any(|b|usize::from(b.resource)==cursor);
                     let samp=abi.texture_bindings.iter().any(|b|usize::from(b.sampler)==cursor);
-                    let span=match (cb,tex,samp){(true,false,false)|(false,false,true)=>4,(false,true,false)=>8,(true,true,false) if words==8=>8,_=>return Err(error("V58 transfer lacks unique typed descriptor binding"))};
+                    // V77-D: a dynamic (tag code >= 8) 4-word transfer whose
+                    // quad is classified ambiguously (shared texture/
+                    // sampler bases, or CBV/sampler sharing one quad) is
+                    // accepted at span 4: dynamic transfers are proven by
+                    // relocation and are 4-word CBV/sampler shaped, texture
+                    // transfers are 8 words, and the consumer resolves its
+                    // binding statically by (resource, sampler) pair or
+                    // scalar-buffer slot. Static transfers keep the strict
+                    // unique-binding rule below.
+                    let dynamic4 = words==4 && tag_code.is_some_and(|c|c>=8);
+                    let span=match (cb,tex,samp){(true,false,false)|(false,false,true)=>4,(false,true,false)=>8,(true,true,false) if words==8=>8,_ if dynamic4 && (cb||tex||samp)=>4,_=>{
+                        if std::env::var_os("XENORA_V58_TRACE").is_some() {
+                            eprintln!("[v58-trace] offset={offset:#x} dst=s{dst} words={words} cursor=s{cursor} cb={cb} tex={tex} samp={samp} code_slot={code_slot:?} tag_code={tag_code:?} origin_slots={:?} tex_bindings={:?} scalar_buffers={:?}", abi.descriptor_origin_slots, abi.texture_bindings.iter().map(|b|(b.resource,b.sampler,b.texture,b.sampler_index)).collect::<Vec<_>>(), abi.scalar_buffers.iter().map(|b|(b.sgpr,b.slot)).collect::<Vec<_>>());
+                        }
+                        return Err(error("V58 transfer lacks unique typed descriptor binding"));
+                    }};
                     if cursor+span>dst+words{return Err(error("V58 incomplete descriptor transfer"));}
                     cursor+=span;
                 }
@@ -2918,8 +3708,13 @@ fn lift(
             // release pending scalar loads. Only the existing LGKM=0 path does.
             Instruction::WaitLoad | Instruction::WaitStore => {},
             Instruction::NativeWaitCounts { lgkm, .. } if lgkm != 0 => {},
+            // V77-D: s_mov_b32 null, 0 writes a discarded destination.
+            Instruction::NativeNullMove => {},
             Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => {},
             Instruction::EndProgram => {
+                if !loop_stack.is_empty() {
+                    return Err(error("loop is not closed by a backward branch"));
+                }
                 if !exec_frames.is_empty() {
                     return Err(error("V70 divergent EXEC region is not closed by its branch target"));
                 }
@@ -2929,7 +3724,7 @@ fn lift(
                 if scalar_pending.iter().any(|pending| *pending) {
                     return Err(error("program terminates with an outstanding scalar load"));
                 }
-                if let Some(next) = instructions.next() {
+                if let Some(next) = decoded.get(pc) {
                     return Err(CompileError::Verify {
                         offset: next.offset,
                         reason: "instruction follows program termination",
@@ -2937,10 +3732,40 @@ fn lift(
                 }
                 return Ok(ir);
             }
+            // V77-D: unconditional forward branch. Outside a divergent
+            // region it opens a constant-false frame, so block writes merge
+            // back to the pre-branch values at the target. Inside a frame
+            // whose target it jumps to, fallthrough already models it.
+            Instruction::Branch { target } => {
+                if target <= offset {
+                    return Err(error("V70 backward unconditional branch is unsupported"));
+                }
+                if exec_frames.last().is_some_and(|f| f.target == target) {
+                    // Fallthrough into the join: the enclosing frame merge
+                    // at the target decides the values.
+                } else if exec_frames.is_empty() {
+                    let zero = ir.push(Some(offset), Op::Constant(0));
+                    exec_frames.push(ExecFrame { predicate: zero, target, saved: registers, written: [false; 256], invert: false });
+                } else {
+                    return Err(error("V70 unconditional branch crosses a divergent region"));
+                }
+            }
             _ => {
                 return Err(error(
                     "instruction is unsupported at this point in the graphics stage",
                 ));
+            }
+        }
+        if let Some((wdst, wspan)) = write_span {
+            let end = u16::from(wdst).saturating_add(wspan).min(256);
+            for r in u16::from(wdst)..end {
+                vgpr_last_write[usize::from(r)] = offset;
+            }
+        }
+        if diag_vgpr {
+            recent_instructions.push(format!("{offset:#x}: {instruction}"));
+            if recent_instructions.len() > 512 {
+                recent_instructions.remove(0);
             }
         }
     }
@@ -2961,6 +3786,47 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
 
     for (index, &(offset, op)) in stage.values.iter().enumerate() {
         let value = Value(index);
+        // V77-D loop control ops emit statements, not value definitions.
+        match op {
+            Op::LoopPhi { init } => {
+                if let Some(offset) = offset {
+                    let _ = write!(ir, "{offset:04x}: ");
+                }
+                let _ = writeln!(ir, "{value} = loop.phi init {init}");
+                let _ = writeln!(msl, "    float {value} = {init};");
+                continue;
+            }
+            Op::LoopBegin => {
+                if let Some(offset) = offset {
+                    let _ = write!(ir, "{offset:04x}: ");
+                }
+                let _ = writeln!(ir, "{value} = loop.begin");
+                let _ = writeln!(msl, "    do {{");
+                continue;
+            }
+            Op::LoopUpdate { target, source } => {
+                if let Some(offset) = offset {
+                    let _ = write!(ir, "{offset:04x}: ");
+                }
+                let _ = writeln!(ir, "{value} = loop.update {target} <- {source}");
+                let _ = writeln!(msl, "    {target} = {source};");
+                continue;
+            }
+            Op::LoopBackedge { predicate, continue_when_nonzero } => {
+                if let Some(offset) = offset {
+                    let _ = write!(ir, "{offset:04x}: ");
+                }
+                let _ = writeln!(ir, "{value} = loop.backedge pred {predicate} continue_when_nonzero={continue_when_nonzero}");
+                if continue_when_nonzero {
+                    let _ = writeln!(msl, "    if (!({predicate} != 0.0f)) break;");
+                } else {
+                    let _ = writeln!(msl, "    if ({predicate} != 0.0f) break;");
+                }
+                let _ = writeln!(msl, "    }} while (false);");
+                continue;
+            }
+            _ => {}
+        }
         let (operation, expression) = match op {
             Op::VertexInput(input, component) => {
                 let buffer = match input {
@@ -3085,17 +3951,32 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             }
             Op::F32Reciprocal(a)=>(format!("rcp.f32 {a}"),format!("(1.0f / {a})")),
             Op::F32Sqrt(a)=>(format!("sqrt.f32 {a}"),format!("sqrt({a})")),
+            Op::F32Cos(a)=>(format!("cos.f32 {a}"),format!("cos({a})")),
+            Op::F32Sin(a)=>(format!("sin.f32 {a}"),format!("sin({a})")),
             Op::F32ClampUnit(a)=>(format!("clamp.unit.f32 {a}"),format!("(isnan({a}) ? 0.0f : clamp({a}, 0.0f, 1.0f))")),
             Op::F32Predicate(op,a,b)=>{
+                use xenora_decoder::VectorCompareOp::*;
                 let test=match op{
-                    xenora_decoder::VectorCompareOp::CmpLtF32=>format!("({a} < {b})"),
-                    xenora_decoder::VectorCompareOp::CmpGtF32=>format!("({a} > {b})"),
-                    xenora_decoder::VectorCompareOp::CmpLgF32=>format!("(({a} < {b}) || ({a} > {b}))"),
+                    CmpLtF32=>format!("({a} < {b})"),
+                    CmpGtF32=>format!("({a} > {b})"),
+                    CmpLgF32|CmpNeqF32=>format!("(({a} < {b}) || ({a} > {b}))"),
+                    CmpEqF32=>format!("({a} == {b})"),
+                    CmpLeF32=>format!("({a} <= {b})"),
+                    CmpGeF32=>format!("({a} >= {b})"),
+                    CmpNgeF32=>format!("!({a} >= {b})"),
+                    CmpNleF32=>format!("!({a} <= {b})"),
+                    CmpNltF32=>format!("!({a} < {b})"),
+                    CmpNgtF32=>format!("!({a} > {b})"),
+                    CmpNlgF32=>format!("!(({a} < {b}) || ({a} > {b}))"),
+                    CmpOF32=>format!("({a} == {a} && {b} == {b})"),
+                    CmpUF32=>format!("!({a} == {a} && {b} == {b})"),
+                    CmpFF32=>format!("false"),
                     _=>unreachable!("unsupported lane predicate"),
                 };
                 (format!("compare.{op:?} {a}, {b}"),format!("({test} ? 1.0f : 0.0f)"))
             }
             Op::LaneSelect(p,a,b)=>(format!("select {p}, {a}, {b}"),format!("(({p} != 0.0f) ? {b} : {a})")),
+            Op::LoopPhi { .. } | Op::LoopBegin | Op::LoopUpdate { .. } | Op::LoopBackedge { .. } => unreachable!("loop control ops emitted above"),
             Op::IntEquality(a,b)=>(
                 format!("cmpx.eq.u32 {a}, {b}"),
                 format!("((as_type<uint>({a}) == as_type<uint>({b})) ? 1.0f : 0.0f)"),
@@ -3270,16 +4151,23 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!("sample.2d.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v})"),
                 format!("tex{texture_index}.sample(samp{sampler_index}, float2({u}, {v}))"),
             ),
+            Op::Sample2dArray{u,v,array,texture_index,sampler_index} => (
+                format!("sample.2darray.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v}, {array})"),
+                format!("tex{texture_index}.sample(samp{sampler_index}, float3({u}, {v}, float({array})))"),
+            ),
             Op::TexelLoad{u,v,slice,texture_index} => (
                 format!("image_load.2d tex{texture_index}, ({u}, {v})"),
                 match slice {
                     None => format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v}))) : float4(0.0f))"),
-                    Some(z) => format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height() && as_type<uint>({z}) < tex{texture_index}.get_depth()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v})), as_type<uint>({z})) : float4(0.0f))"),
+                    // DIM5 array load: the texture is declared
+                    // texture2d_array (see phoenix_v374_sample_parameters),
+                    // whose slice bound is get_array_size(), not get_depth().
+                    Some(z) => format!("((as_type<uint>({u}) < tex{texture_index}.get_width() && as_type<uint>({v}) < tex{texture_index}.get_height() && as_type<uint>({z}) < tex{texture_index}.get_array_size()) ? tex{texture_index}.read(uint2(as_type<uint>({u}), as_type<uint>({v})), as_type<uint>({z})) : float4(0.0f))"),
                 },
             ),
             Op::TexelLoadFail{u,v,slice,texture_index} => (
                 format!("image_load.tfe tex{texture_index}, ({u}, {v}, {slice})"),
-                format!("((as_type<uint>({u}) >= tex{texture_index}.get_width() || as_type<uint>({v}) >= tex{texture_index}.get_height() || as_type<uint>({slice}) >= tex{texture_index}.get_depth()) ? 1.0f : 0.0f)"),
+                format!("((as_type<uint>({u}) >= tex{texture_index}.get_width() || as_type<uint>({v}) >= tex{texture_index}.get_height() || as_type<uint>({slice}) >= tex{texture_index}.get_array_size()) ? 1.0f : 0.0f)"),
             ),
             Op::SampleChannel { sample, component } => (
                 format!("extract.f32 {sample}[{component}]"),
@@ -3290,7 +4178,7 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             let _ = write!(ir, "{offset:04x}: ");
         }
         let _ = writeln!(ir, "{value} = {operation}");
-        let ty = if matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::TexelLoad { .. }) {
+        let ty = if matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::Sample2dArray { .. } | Op::TexelLoad { .. }) {
             "float4"
         } else {
             "float"
@@ -3515,6 +4403,73 @@ mod tests {
     fn phoenix_v32_graphics_unary_immediate(){
         let instructions=vec![instruction(0,Instruction::VectorUnary{op:VectorUnaryOp::NotB32,dst:8,src:VectorSource::Immediate(0x12345678)}),instruction(4,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},sources:[8,8,8,8]}),instruction(8,Instruction::EndProgram)];
         let ir=lift(Stage::Pixel,&instructions,12).unwrap();assert!(matches!(ir.values[0].1,Op::Constant(0x12345678)));assert!(matches!(ir.values[1].1,Op::Unary(VectorUnary::Not,Value(0))));
+    }
+
+    #[test]
+    fn phoenix_v77_loop_lowers_to_do_while() {
+        use xenora_decoder::VectorAluOp;
+        // v8 += v10; v9 += 1.0; while (v9 < v10) repeat. (Vertex stage:
+        // binary32 VectorAlu arithmetic is vertex-only in this lifter.)
+        let instructions = vec![
+            instruction(0, Instruction::MoveB32 { dst: 8, src: VectorSource::Immediate(0) }),
+            instruction(4, Instruction::MoveB32 { dst: 9, src: VectorSource::Immediate(0) }),
+            instruction(8, Instruction::MoveB32 { dst: 10, src: VectorSource::Immediate(0x4040_0000) }),
+            instruction(12, Instruction::MoveB32 { dst: 11, src: VectorSource::Immediate(0x3f80_0000) }),
+            instruction(16, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 8, src0: VectorSource::Register(8), src1: 10 }),
+            instruction(20, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 9, src0: VectorSource::Register(9), src1: 11 }),
+            instruction(24, Instruction::VectorCompare { op: xenora_decoder::VectorCompareOp::CmpLtF32, src0: VectorSource::Register(9), src1: 10 }),
+            instruction(28, Instruction::BranchVccNonzero { target: 16 }),
+            instruction(32, Instruction::EndProgram),
+        ];
+        let ir = lift(Stage::Vertex, &instructions, 36).expect("accumulator loop lifts");
+        assert!(ir.values.iter().any(|(_, v)| matches!(v, Op::LoopBegin)));
+        assert!(ir.values.iter().any(|(_, v)| matches!(v, Op::LoopBackedge { continue_when_nonzero: true, .. })));
+        let mut text = String::new();
+        let mut msl = String::new();
+        emit_values(&ir, &mut text, &mut msl);
+        assert!(msl.contains("do {"), "{msl}");
+        assert!(msl.contains("while (false)"), "{msl}");
+        assert!(msl.contains("break;"), "{msl}");
+        assert!(text.contains("loop.phi"), "{text}");
+
+        // A backward branch whose body writes a register with no initial
+        // value is an honest refusal, not a silent zero.
+        let uninit = vec![
+            instruction(0, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 8, src0: VectorSource::Register(8), src1: 8 }),
+            instruction(4, Instruction::VectorCompare { op: xenora_decoder::VectorCompareOp::CmpLtF32, src0: VectorSource::Register(8), src1: 8 }),
+            instruction(8, Instruction::BranchVccNonzero { target: 0 }),
+            instruction(12, Instruction::EndProgram),
+        ];
+        assert!(lift(Stage::Vertex, &uninit, 16).is_err());
+
+        // Nested loops: inner counter resets each outer iteration; both
+        // backedges close their own do-while.
+        let nested = vec![
+            instruction(0, Instruction::MoveB32 { dst: 8, src: VectorSource::Immediate(0) }),
+            instruction(4, Instruction::MoveB32 { dst: 9, src: VectorSource::Immediate(0) }),
+            instruction(8, Instruction::MoveB32 { dst: 10, src: VectorSource::Immediate(0x4000_0000) }),
+            instruction(12, Instruction::MoveB32 { dst: 11, src: VectorSource::Immediate(0x3f80_0000) }),
+            instruction(16, Instruction::MoveB32 { dst: 12, src: VectorSource::Immediate(0) }),
+            instruction(20, Instruction::MoveB32 { dst: 13, src: VectorSource::Immediate(0x4000_0000) }),
+            // outer header 24: v9 += 1.0; v12 = 0
+            instruction(24, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 9, src0: VectorSource::Register(9), src1: 11 }),
+            instruction(28, Instruction::MoveB32 { dst: 12, src: VectorSource::Immediate(0) }),
+            // inner header 32: v8 += v10; v12 += 1.0; while v12 < v10
+            instruction(32, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 8, src0: VectorSource::Register(8), src1: 10 }),
+            instruction(36, Instruction::VectorAlu { op: VectorAluOp::AddF32, dst: 12, src0: VectorSource::Register(12), src1: 11 }),
+            instruction(40, Instruction::VectorCompare { op: xenora_decoder::VectorCompareOp::CmpLtF32, src0: VectorSource::Register(12), src1: 10 }),
+            instruction(44, Instruction::BranchVccNonzero { target: 32 }),
+            // while v9 < v13 repeat outer
+            instruction(48, Instruction::VectorCompare { op: xenora_decoder::VectorCompareOp::CmpLtF32, src0: VectorSource::Register(9), src1: 13 }),
+            instruction(52, Instruction::BranchVccNonzero { target: 24 }),
+            instruction(56, Instruction::EndProgram),
+        ];
+        let ir = lift(Stage::Vertex, &nested, 60).expect("nested loops lift");
+        let mut text = String::new();
+        let mut msl = String::new();
+        emit_values(&ir, &mut text, &mut msl);
+        assert_eq!(msl.matches("do {").count(), 2, "{msl}");
+        assert_eq!(msl.matches("while (false)").count(), 2, "{msl}");
     }
 
     #[test]
@@ -4061,7 +5016,9 @@ mod tests {
             (252, 255, 0, "image sample coordinate pair exceeds v255"),
             (253, 254, 0, "image sample result span exceeds v255"),
             (255, 2, 0, "image sample result span exceeds v255"),
-            (252, 2, 0, "source VGPR is uninitialized or reserved"),
+            // v200 is neither written nor a seeded pixel input (VGPR0-3
+            // are sample/center barycentrics), so the read still rejects.
+            (252, 200, 0, "source VGPR is uninitialized or reserved"),
             (
                 253,
                 255,
@@ -4096,17 +5053,30 @@ fn phoenix_v28_scalar_descriptor_overlap(){
 // PHOENIX_V37_4_NATIVE_BINDINGS
 // Textures and samplers occupy independent binding namespaces. A shader
 // may sample two textures with one sampler, or one texture with two samplers.
-fn phoenix_v374_sample_parameters(bindings:&[TextureBinding])->Vec<String>{
+// Textures loaded through the DIM5 array form (TexelLoad with a slice, or
+// its TFE fail-flag companion) are declared texture2d_array so the
+// emitted read(coord, slice) and get_array_size() bounds check are valid
+// Metal. A texture also sampled through Sample2d/Sample2dImplicit keeps
+// the plain texture2d declaration (mixed use stays unsupported, as
+// before) because sampled array reads would need a slice argument the
+// sampled ops do not carry.
+fn phoenix_v374_sample_parameters_with_array(bindings:&[TextureBinding], array_textures:&std::collections::BTreeSet<u8>)->Vec<String>{
     let textures:std::collections::BTreeSet<_>=bindings.iter().map(|b|b.texture).collect();
     let samplers:std::collections::BTreeSet<_>=bindings.iter().map(|b|b.sampler_index).collect();
-    textures.into_iter().map(|texture|format!("texture2d<float, access::sample> tex{texture} [[texture({texture})]]"))
+    textures.into_iter().map(|texture|{
+        if array_textures.contains(&texture) {
+            format!("texture2d_array<float, access::sample> tex{texture} [[texture({texture})]]")
+        } else {
+            format!("texture2d<float, access::sample> tex{texture} [[texture({texture})]]")
+        }
+    })
         .chain(samplers.into_iter().map(|sampler|format!("sampler samp{sampler} [[sampler({sampler})]]"))).collect()
 }
 #[cfg(test)]
 #[test]
 fn phoenix_v37_4_shared_sampler_and_texture_declarations(){
     let bindings=[TextureBinding{resource:0,sampler:16,texture:1,sampler_index:2},TextureBinding{resource:8,sampler:16,texture:6,sampler_index:2},TextureBinding{resource:0,sampler:20,texture:1,sampler_index:3}];
-    let p=phoenix_v374_sample_parameters(&bindings);
+    let p=phoenix_v374_sample_parameters_with_array(&bindings,&std::collections::BTreeSet::new());
     assert_eq!(p.len(),4);
     for tag in ["[[texture(1)]]","[[texture(6)]]","[[sampler(2)]]","[[sampler(3)]]"] {assert_eq!(p.iter().filter(|s|s.contains(tag)).count(),1);}
 }

@@ -119,8 +119,90 @@ fn phoenix_cv_lookup(cpu: &CpuState, memory: &GuestMemory) {
     });
 }
 
+fn phoenix_v77d_int3_witness(cpu: &CpuState, memory: &GuestMemory) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("XENORA_V77D_INT3_TRACE").is_some()) {
+        return;
+    }
+    let bytes = |ptr: u64, len: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        if ptr == 0 || memory.read_bytes(ptr, &mut buf).is_err() {
+            return Vec::new();
+        }
+        buf
+    };
+    match cpu.rip {
+        0x15034bed4 => {
+            // Just after the descriptor-gate call in 0x15034beb0; rdi holds
+            // the descriptor pointer it tested.
+            if cpu.get(Register::Rax) as u8 == 0 {
+                let desc = cpu.get(Register::Rdi);
+                eprintln!(
+                    "[v77d-int3] gateA failed desc={desc:#x} bytes={:02x?}",
+                    bytes(desc, 16)
+                );
+            }
+        }
+        0x15034c001 => {
+            // Just after the second callee in 0x15034beb0 returned.
+            if cpu.get(Register::Rax) as u8 == 0 {
+                let obj = cpu.get(Register::Rsi);
+                eprintln!(
+                    "[v77d-int3] gateB failed obj={obj:#x} arg={:#x} bytes={:02x?}",
+                    cpu.get(Register::R13),
+                    bytes(obj, 32)
+                );
+            }
+        }
+        0x15193e248 => {
+            // Just after the 152474690 lookup inside gate B returned.
+            if cpu.get(Register::Rax) == 0 {
+                let obj = cpu.get(Register::Rsi);
+                let rsp = cpu.get(Register::Rsp);
+                let bag = memory.read_u64(rsp + 0x70).unwrap_or(0);
+                let bag2 = memory.read_u64(rsp + 0x78).unwrap_or(0);
+                eprintln!(
+                    "[v77d-int3] gateB lookup690 null obj={obj:#x} bag={bag:#x} bag2={bag2:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e2e4 => {
+            // Just after gate B's vtable+0x428 call returned.
+            let hr = cpu.get(Register::Rdi) as u32 as i32;
+            if hr < 0 {
+                let obj = cpu.get(Register::Rsi);
+                eprintln!(
+                    "[v77d-int3] gateB vtable428 hr={hr:#x} obj={obj:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e1c5 => {
+            // Gate B byte+0x44&8 path: esi holds the vtable+0x3f8 result.
+            let hr = cpu.get(Register::Rsi) as u32 as i32;
+            if hr < 0 {
+                let obj = cpu.get(Register::Rbx).wrapping_sub(0x38);
+                eprintln!(
+                    "[v77d-int3] gateB vtable3f8 hr={hr:#x} obj={obj:#x} bytes={:02x?}",
+                    bytes(obj, 96)
+                );
+            }
+        }
+        0x15193e310 => {
+            let obj = cpu.get(Register::Rsi);
+            eprintln!(
+                "[v77d-int3] gateB returning false obj={obj:#x} bytes={:02x?}",
+                bytes(obj, 96)
+            );
+        }
+        _ => {}
+    }
+}
+
 fn phoenix_xciii_record(cpu: &CpuState, memory: &GuestMemory) {
     phoenix_cv_lookup(cpu, memory);
+    phoenix_v77d_int3_witness(cpu, memory);
     let rip = cpu.rip;
     let insn = decode(rip, |address| memory.fetch_instruction_byte(address));
     let registers = guest_fault_context(cpu, memory);

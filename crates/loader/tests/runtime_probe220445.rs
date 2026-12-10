@@ -176,9 +176,19 @@ fn xmem_default_allocation_round_trips_and_frees_once() {
 }
 
 #[test]
-fn unhandled_exception_filter_continues_the_search() {
+fn unhandled_exception_filter_selects_execute_handler_and_faults_on_null() {
     let mut guest = Guest::new(IMPORTS, &[]);
-    // EXCEPTION_CONTINUE_SEARCH (0) is the fail-safe answer: Xenora has no
-    // host debugger or WER integration to terminate through.
-    assert_eq!(guest.call("UnhandledExceptionFilter", &[0]), 0);
+    // The documented Xenora contract (services.txt, errhandlingapi.h
+    // UnhandledExceptionFilter): valid EXCEPTION_POINTERS with no guest
+    // debugger attached selects EXCEPTION_EXECUTE_HANDLER (1) for the
+    // enclosing handler; invalid exception storage faults. The catalog's
+    // designated test is runtime_errors::
+    // the_error_reporting_tail_answers_its_constant_zero.
+    guest.memory.write_u64(SCRATCH, SCRATCH + 0x100).unwrap();
+    guest.memory.write_u64(SCRATCH + 8, SCRATCH + 0x400).unwrap();
+    assert_eq!(guest.call("UnhandledExceptionFilter", &[SCRATCH]), 1);
+    assert!(matches!(
+        guest.fails("UnhandledExceptionFilter", &[0]),
+        xenora_loader::cpu::ExitReason::MemoryFault(_)
+    ));
 }

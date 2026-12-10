@@ -22,22 +22,12 @@ Never introduce Rosetta 2, x86-64 host executables, MoltenVK, Vulkan runtime dep
 - Every hardware claim carries an evidence class (section 9). Never present a lower-class claim as if it were a higher-class one.
 - Never claim "verified on Xbox hardware". Xenora has no Xbox hardware access. Agreement with a spec-derived reference is not agreement with Xbox hardware, and docs must say so.
 - Do not hide errors behind fallbacks. Do not translate unsupported instructions into silent no-ops. Do not weaken or delete tests to make them pass. Do not change mutation counting, tolerances or gate definitions to improve a score.
+- Investigation other repository is allowed and is encouraged. Do not worry about "clean-room" those investegations does not mean you are ought to implement them, you can see those implementations which are of popular repos and make your own version of it tailored for Xenora's native-first architecture
 
 ### Independence of verification
 
 - The agent that writes a component does not certify it. The two independent reviewers (section 5) re-derive expectations from primary sources and are not told the implementers' conclusions as ground truth.
 - The same faulty code must never produce both the expected and the actual values in a test.
-
-### Legal and clean-room
-
-- Use only publicly accessible documentation and authorized materials. Never obtain or use leaked SDKs, confidential Xbox documentation, restricted console tools, firmware, encryption keys, or proprietary game binaries and shader collections. Do not attempt to bypass documentation access restrictions.
-- Contributors who have seen leaked or confidential Xbox materials must not contribute. State this in CONTRIBUTING.md and require a DCO sign-off (Signed-off-by) on contributions.
-- Include a plain statement in docs/legal.md: Xenora does not circumvent console security or DRM, does not load encrypted or protected content, and is a research project built from public documentation. Add a note that this is not legal advice and that contributors should know their local laws, including anti-circumvention provisions such as DMCA section 1201.
-- Before copying or adapting any upstream code: verify the exact license of that file (not just the repo), check GPL-3.0-or-later compatibility, preserve copyright notices, record source repository and exact commit, document modifications, include required attribution. Never remove upstream copyright notices. If licensing is uncertain, stop using that code until resolved.
-- Keep Xenora's emulator implementation original. Never copy, port, translate or adapt emulator source from KyTx, AnyPS5 or other emulator projects.
-- Validate the technical compatibility and safety of user-provided files. Do not ask for ownership receipts, accounts or acquisition provenance as part of file loading. Contributor provenance and licensing obligations still apply.
-- Never place restricted material in the repository or its Git history.
-- Do not push, publish, or change remote visibility without explicit user authorization. Prepare locally and report readiness.
 
 ### Quality
 

@@ -192,10 +192,32 @@ def compare_summaries(baseline, current):
             introduced[name] = {"baseline": old, "current": new}
         elif old > new:
             resolved[name] = {"baseline": old, "current": new}
+    # Signature-level diff over the retained top repeated failures: a
+    # category count can stay flat while one signature replaces another.
+    def signatures(summary):
+        result = {}
+        for entry in summary.get("top_repeated_failures", []):
+            result[(entry["category"], entry["example"])] = entry["count"]
+        return result
+
+    base_sigs = signatures(baseline)
+    current_sigs = signatures(current)
+    introduced_sigs = {
+        f"{category}: {example}": {"baseline": base_sigs.get((category, example), 0), "current": count}
+        for (category, example), count in sorted(current_sigs.items())
+        if count > base_sigs.get((category, example), 0)
+    }
+    resolved_sigs = {
+        f"{category}: {example}": {"baseline": count, "current": current_sigs.get((category, example), 0)}
+        for (category, example), count in sorted(base_sigs.items())
+        if count > current_sigs.get((category, example), 0)
+    }
     return {
         "schema_version": SCHEMA_VERSION,
         "introduced_or_increased": introduced,
         "resolved_or_decreased": resolved,
+        "introduced_signatures": introduced_sigs,
+        "resolved_signatures": resolved_sigs,
         "baseline_final_stage": baseline.get("final_stage"),
         "current_final_stage": current.get("final_stage"),
     }

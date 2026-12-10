@@ -456,6 +456,13 @@ pub(crate) enum CallbackStep {
 
 /// A service that calls guest code one or more times before it returns.
 pub(crate) trait CallbackTask: Send {
+    /// Additional Win64 integer argument slots for the next guest call.
+    /// Existing tasks use only the four register arguments; the fixed task
+    /// frame reserves five stack-argument slots (bytes 40..80).
+    fn stack_arguments(&self) -> &[u64] {
+        &[]
+    }
+
     /// Continue after the previous guest callback returned `result` in RAX.
     fn resume(
         &mut self,
@@ -1334,6 +1341,22 @@ impl ImportRegistry {
         memory
             .write_u64(slot, CALLBACK_RETURN)
             .map_err(ExitReason::MemoryFault)?;
+        // Write any Win64 stack arguments the task queued for this call.
+        // The fixed task frame reserves five stack-argument slots at
+        // slot+40..slot+80; more is an ABI violation rather than a
+        // silently spilled argument.
+        if let Some(task) = &frame.task {
+            let task = task.lock().expect("guest callback task");
+            let stack_arguments = task.stack_arguments();
+            if stack_arguments.len() > 5 {
+                return Err(ExitReason::ServiceAbiViolation);
+            }
+            for (index, argument) in stack_arguments.iter().enumerate() {
+                memory
+                    .write_u64(slot + 40 + index as u64 * 8, *argument)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+        }
         memory.callback_frames.insert(key, frame);
         for (register, value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
             .into_iter()

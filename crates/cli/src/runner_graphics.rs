@@ -428,9 +428,13 @@ fn install_metal_backend(
         desc.attachments[0]=phoenix_v371_native_blend(blend)?;
         let prepared=v44_compile_gpu.prepare_render_pipeline(&desc).map_err(backend_error)?;
         let mut expected_t:Vec<_>=pa.texture_bindings.iter().map(|b|b.texture).collect();expected_t.sort_unstable();expected_t.dedup();
-        let mut expected_s:Vec<_>=pa.texture_bindings.iter().map(|b|b.sampler_index).collect();expected_s.sort_unstable();expected_s.dedup();
+        // Metal reflection only retains sampler arguments the compiled
+        // fragment actually samples with; bindings consumed only by
+        // texel loads (image_load) declare samplers the reflection drops.
+        // Compare against the used set the compiler recorded.
+        let expected_s:Vec<_>=compiled.used_sampler_slots.clone();
         if prepared.fragment_texture_slots!=expected_t||prepared.fragment_sampler_slots!=expected_s||!prepared.vertex_texture_slots.is_empty()||!prepared.vertex_sampler_slots.is_empty(){
-            return Err(GraphicsError::BackendError("V46 texture/sampler Metal reflection mismatch".into()));
+            return Err(GraphicsError::BackendError(format!("V46 texture/sampler Metal reflection mismatch: fragment textures reflected={:?} expected={expected_t:?}; fragment samplers reflected={:?} expected={expected_s:?}; vertex textures={:?} vertex samplers={:?}",prepared.fragment_texture_slots,prepared.fragment_sampler_slots,prepared.vertex_texture_slots,prepared.vertex_sampler_slots)));
         }
         Ok(CompiledRdna2Pipeline{uses_textures:!expected_t.is_empty(),msl:compiled.msl,prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>)})
     },move |draw| {
@@ -699,6 +703,108 @@ fn render_sampled(
         }
         TextureFormat::R32Uint => Err(GraphicsError::Unsupported(
             "integer (R32_UINT) texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg16Float => Err(GraphicsError::Unsupported(
+            "two-component float (R16G16_FLOAT) texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg16Unorm => Err(GraphicsError::Unsupported(
+            "two-component unorm (R16G16_UNORM) texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg32Float => Err(GraphicsError::Unsupported(
+            "two-component float (R32G32_FLOAT) texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R32Float => Err(GraphicsError::Unsupported(
+            "single-component float (R32_FLOAT) texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba32Float => Err(GraphicsError::Unsupported(
+            "r32g32b32a32_float texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba32Uint => Err(GraphicsError::Unsupported(
+            "r32g32b32a32_uint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba32Sint => Err(GraphicsError::Unsupported(
+            "r32g32b32a32_sint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba16Unorm => Err(GraphicsError::Unsupported(
+            "r16g16b16a16_unorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba16Uint => Err(GraphicsError::Unsupported(
+            "r16g16b16a16_uint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba16Snorm => Err(GraphicsError::Unsupported(
+            "r16g16b16a16_snorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba16Sint => Err(GraphicsError::Unsupported(
+            "r16g16b16a16_sint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg32Uint => Err(GraphicsError::Unsupported(
+            "r32g32_uint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg32Sint => Err(GraphicsError::Unsupported(
+            "r32g32_sint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgb10A2Unorm => Err(GraphicsError::Unsupported(
+            "r10g10b10a2_unorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgb10A2Uint => Err(GraphicsError::Unsupported(
+            "r10g10b10a2_uint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba8UnormSrgb => Err(GraphicsError::Unsupported(
+            "r8g8b8a8_unorm_srgb texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba8Uint => Err(GraphicsError::Unsupported(
+            "r8g8b8a8_uint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba8Snorm => Err(GraphicsError::Unsupported(
+            "r8g8b8a8_snorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rgba8Sint => Err(GraphicsError::Unsupported(
+            "r8g8b8a8_sint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg16Uint => Err(GraphicsError::Unsupported(
+            "r16g16_uint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg16Snorm => Err(GraphicsError::Unsupported(
+            "r16g16_snorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg16Sint => Err(GraphicsError::Unsupported(
+            "r16g16_sint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R32Sint => Err(GraphicsError::Unsupported(
+            "r32_sint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg8Unorm => Err(GraphicsError::Unsupported(
+            "r8g8_unorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg8Uint => Err(GraphicsError::Unsupported(
+            "r8g8_uint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg8Snorm => Err(GraphicsError::Unsupported(
+            "r8g8_snorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::Rg8Sint => Err(GraphicsError::Unsupported(
+            "r8g8_sint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R16Float => Err(GraphicsError::Unsupported(
+            "r16_float texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R16Unorm => Err(GraphicsError::Unsupported(
+            "r16_unorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R16Uint => Err(GraphicsError::Unsupported(
+            "r16_uint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R16Snorm => Err(GraphicsError::Unsupported(
+            "r16_snorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R16Sint => Err(GraphicsError::Unsupported(
+            "r16_sint texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R8Snorm => Err(GraphicsError::Unsupported(
+            "r8_snorm texture sampling in the native RGBA8 renderer",
+        )),
+        TextureFormat::R8Sint => Err(GraphicsError::Unsupported(
+            "r8_sint texture sampling in the native RGBA8 renderer",
         )),
         TextureFormat::R11G11B10Float => Err(GraphicsError::Unsupported(
             "packed-float (R11G11B10_FLOAT) texture sampling in the native RGBA8 renderer",

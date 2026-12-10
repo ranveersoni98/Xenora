@@ -187,12 +187,16 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     let error = compile_graphics(Gfx1030, VARYING_VS, &reserved_dst).unwrap_err();
     assert_stage_error(&error, "pixel", 32, "source VGPR is uninitialized or reserved");
 
-    // The same write scheduled before the interpolation reads is refused.
+    // The same write scheduled before the interpolation reads: the
+    // interpolation coordinate sources do not consume VGPR0's value
+    // (the rasterizer supplies I/J), so the write itself is legal; the
+    // program still fails at offset 0 because the moved instruction's
+    // own source (the interpolation result in v8) is not yet defined.
     let mut early = reserved_dst[16..24].to_vec();
     early.extend_from_slice(&fixture[..16]);
     early.extend_from_slice(&fixture[24..]);
     let error = compile_graphics(Gfx1030, VARYING_VS, &early).unwrap_err();
-    assert_stage_error(&error, "pixel", 0, "pixel VGPRs 0 and 1 are reserved");
+    assert_stage_error(&error, "pixel", 0, "source VGPR is uninitialized or reserved");
 
     // PHOENIX_V70_BARYCENTRIC: reading v0 as a source is now legal: the
     // lifter seeds VGPR0 with the hardware barycentric I input.
@@ -201,6 +205,18 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     let barycentric_src = compile_graphics(Gfx1030, VARYING_VS, &reserved_src).unwrap();
     assert!(barycentric_src.ir.contains("barycentric.f32 0"));
     assert!(barycentric_src.msl.contains("[[barycentric_coord]]"));
+
+    // V77-D: VGPR2/3 are the PERSP_CENTER I/J inputs (AMD RDNA ISA,
+    // SPI_PS_INPUT_ADDR). Reading them before any write seeds center
+    // barycentrics instead of failing as uninitialized.
+    for register in [2u8, 3] {
+        let mut center_src = fixture.to_vec();
+        center_src[20] = register;
+        assert!(
+            compile_graphics(Gfx1030, VARYING_VS, &center_src).is_ok(),
+            "center input v{register} must be seeded"
+        );
+    }
 }
 
 #[test]
@@ -440,6 +456,78 @@ fn compiles_cndmask_select_on_vector_compare() {
     let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
         .expect("compare + cndmask select compiles");
     assert!(compiled.ir.contains("select"), "{}", compiled.ir);
+
+    // V77-D: the E64 (VOP3) form with the guest SRC2 encoding (bit 18 =
+    // vcc_lo) selects identically: v_cndmask_b32_e64 v4, v2, v6, vcc_lo.
+    let words_e64: [u32; 12] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xc8100200, // v_interp_p1 v4, v0, attr0.z
+        0xc8110201, // v_interp_p2 v4, v1, attr0.z
+        0xc8180300, // v_interp_p1 v6, v0, attr0.w
+        0xc8190301, // v_interp_p2 v6, v1, attr0.w
+        0x7c0a0880, // v_cmp_lg_f32 vcc, 0, v4
+        0xd5010004, // v_cndmask_b32_e64 word 0: dst v4, opcode 257
+        0x00020d02, // word 1: src0 sel 258 (v2), src1 sel 262 (v6), SRC2 vcc_lo (bit18 = 0)
+        0xf800180f, // exp mrt0, v4, v4, v4, v4 done vm (word 0)
+        0x04040404, // exp sources
+        0xbf810000,
+    ];
+    let ps_e64: Vec<u8> = words_e64.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled_e64 = compile_graphics(Gfx1030, VARYING_VS, &ps_e64)
+        .expect("compare + E64 cndmask select compiles");
+    assert!(compiled_e64.ir.contains("select"), "{}", compiled_e64.ir);
+}
+
+#[test]
+fn compiles_scc_cselect_b64_exec_mask() {
+    // V77-D: guest uniform-branch pattern s_cmp_eq_u32 -> s_cselect_b64
+    // s[0:1], exec, 0 -> s_cbranch_scc1 in captured pixel shaders.
+    // Encodings verified against LLVM assembler output for gfx1030.
+    let words: [u32; 8] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xbe800380, // s_mov_b32 s0, 0
+        0xbf068000, // s_cmp_eq_u32 s0, 0 (SCC = true)
+        0x8580807e, // s_cselect_b64 s[0:1], exec, 0
+        0xf800180f, // exp mrt0, v2, v2, v2, v2 done vm (word 0)
+        0x02020202, // exp sources
+        0xbf810000,
+    ];
+    let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
+        .expect("scc + cselect_b64 mask compiles");
+    assert!(compiled.ir.contains("select"), "{}", compiled.ir);
+
+    // V77-D: NSA2 2D-array implicit sample (guest words verified against
+    // LLVM disassembly): v5 = sample([v2, v3, v4], s[0:7], s[24:27]).
+    use xenora_shader::{GraphicsAbi, TextureBinding};
+    let mut abi = GraphicsAbi::synthetic();
+    abi.texture_bindings = vec![TextureBinding {
+        resource: 0,
+        sampler: 24,
+        texture: 0,
+        sampler_index: 0,
+    }];
+    let words: [u32; 11] = [
+        0xc8080000, // v_interp_p1 v2, v0, attr0.x
+        0xc8090001, // v_interp_p2 v2, v1, attr0.x
+        0xc80c0100, // v_interp_p1 v3, v0, attr0.y
+        0xc80d0101, // v_interp_p2 v3, v1, attr0.y
+        0xc8100200, // v_interp_p1 v4, v0, attr0.z
+        0xc8110201, // v_interp_p2 v4, v1, attr0.z
+        0xf080012a, // image_sample_2darray word 0: dmask 0x1, dim array
+        0x00c00502, // word 1: u v2, dst v5, resource s0, sampler s24
+        0x00000403, // word 2: v v3, array v4
+        0xf800180f, // exp mrt0, v5, v5, v5, v5 done vm (word 0)
+        0x05050505,
+    ];
+    let mut ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ps.extend_from_slice(&0xbf810000u32.to_le_bytes());
+    let compiled = xenora_shader::compile_graphics_with_abi(Gfx1030, VARYING_VS, &ps, &abi)
+        .expect("NSA2 2D-array sample compiles");
+    assert!(compiled.msl.contains("texture2d_array"), "{}", compiled.msl);
+    assert!(compiled.ir.contains("sample.2darray.f32"), "{}", compiled.ir);
 }
 
 #[test]

@@ -4006,6 +4006,17 @@ fn srv_union_offset(packed_experimental: bool) -> u64 {
     if packed_experimental { 12 } else { 16 }
 }
 
+// D3D12 permits the X32_TYPELESS_G8X24_UINT stencil SRV on the second
+// plane of an R32G8X24_TYPELESS Texture2D. A typed depth/stencil resource,
+// buffer or multisample texture is not this bounded descriptor case.
+fn stencil_srv_resource_compatible(
+    resource_format: u32,
+    dimension: ResourceDimension,
+    samples: Option<u32>,
+) -> bool {
+    resource_format == 19 && dimension == ResourceDimension::Texture2D && samples == Some(1)
+}
+
 fn read_srv_fields(
     memory: &GuestMemory,
     address: u64,
@@ -4474,15 +4485,29 @@ fn rtv_method(
                         if fields[1] == 0 {
                             return Err("zero SRV mip count");
                         }
-                        if fields[2] != 0 {
+                        let stencil_plane = format == 22 && fields[2] == 1;
+                        if fields[2] != 0 && !stencil_plane {
                             return Err("unsupported SRV plane slice");
+                        }
+                        if stencil_plane {
+                            let res = o.0.get(&a.rdx).ok_or("unknown stencil SRV resource")?;
+                            let info = res.resource.as_ref().ok_or("stencil SRV object is not a resource")?;
+                            if info.device_ptr != a.rcx
+                                || !stencil_srv_resource_compatible(
+                                    info.format,
+                                    info.dimension,
+                                    res.cxxviii_placed_desc.as_ref().map(|raw| read32(raw, 36)),
+                                )
+                            {
+                                return Err("stencil SRV requires a single-sample typeless depth/stencil resource");
+                            }
                         }
                         if !f32::from_bits(fields[3]).is_finite() || f32::from_bits(fields[3]) < 0.0
                         {
                             return Err("invalid SRV minimum LOD clamp");
                         }
                         // PHOENIX_V70_SRV_FMT42/26: see null-SRV whitelist above.
-                        if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 {
+                        if format != 28 && format != 71 && format != 10 && format != 42 && format != 26 && format != 62 && format != 21 && !stencil_plane {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }
@@ -10549,6 +10574,15 @@ mod phoenix_iv_tests {
                 "destination {dest:#x}"
             );
         }
+    }
+
+    #[test]
+    fn stencil_srv_accepts_only_single_sample_typeless_2d_resource() {
+        assert!(stencil_srv_resource_compatible(19, ResourceDimension::Texture2D, Some(1)));
+        assert!(!stencil_srv_resource_compatible(20, ResourceDimension::Texture2D, Some(1)));
+        assert!(!stencil_srv_resource_compatible(19, ResourceDimension::Buffer, Some(1)));
+        assert!(!stencil_srv_resource_compatible(19, ResourceDimension::Texture2D, Some(4)));
+        assert!(!stencil_srv_resource_compatible(19, ResourceDimension::Texture2D, None));
     }
 
     #[test]

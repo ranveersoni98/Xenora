@@ -3,20 +3,38 @@
 //! User-facing MetalFX scaling mode for the presentation path.
 //!
 //! The Swift app and this CLI expose the same option values (`off`,
-//! `temporal`, `interpolation`). `off` is the default and leaves the
-//! present path byte-identical to conventional bilinear scaling.
-//! `interpolation` is parsed but refused in this slice: generated frames
-//! would change what HUD frame counters mean, so it needs its own design
-//! decision before it can ever be enabled silently.
+//! `spatial`, `temporal`, `interpolation`). `off` is the default and leaves
+//! the present path byte-identical to conventional bilinear scaling.
+//! `spatial` is the only scaler wired for encoding here: the present stream
+//! carries colour only, which is all the spatial scaler needs.
+//! `temporal` and `interpolation` are parsed but refused: temporal scaling
+//! needs depth, motion vectors and jitter the stream does not carry, and
+//! generated interpolation frames would change what HUD frame counters
+//! mean. Both log a one-time refusal and fall back; neither is ever
+//! silently on.
 //!
-//! ## Binding status (blocker for actual encoding)
+//! ## Bindings
 //!
-//! `objc2-metal` 0.3.2, the crate this package depends on, contains no
-//! MetalFX types at all: its generated module list and feature table have
-//! no `MTLFX*` entries (verified in the vendored registry source). The
-//! temporal scaler bindings exist in the sibling crate `objc2-metal-fx`
-//! 0.3.2 (not currently vendored or in `Cargo.lock`), feature
-//! `MTLFXTemporalScaler`, with these signatures:
+//! `objc2-metal` 0.3.2 contains no MetalFX types; they live in the sibling
+//! crate `objc2-metal-fx` 0.3.2, depended on here with only the
+//! `MTLFXSpatialScaler` feature enabled. Verified signatures in that
+//! crate's generated `MTLFXSpatialScaler` module:
+//!
+//! - `MTLFXSpatialScalerDescriptor::new()`, setters `setInputWidth:`,
+//!   `setInputHeight:`, `setOutputWidth:`, `setOutputHeight:`,
+//!   `setColorTextureFormat:`, `setOutputTextureFormat:`,
+//!   `setColorProcessingMode:`; factory `newSpatialScalerWithDevice:`
+//!   returning `Option<Retained<ProtocolObject<dyn MTLFXSpatialScaler>>>`;
+//!   class query `supportsDevice:` (macOS 13+).
+//! - `MTLFXSpatialScaler` (protocol, extends `MTLFXSpatialScalerBase`):
+//!   usage getters `colorTextureUsage` / `outputTextureUsage`,
+//!   `setColorTexture:`, `setOutputTexture:`,
+//!   `setInputContentWidth/Height:`, and `encodeToCommandBuffer:`.
+//!   All generated methods are `unsafe` in the binding, so call sites wrap
+//!   them in `unsafe` blocks with the texture/format invariants stated.
+//!
+//! The old temporal-only bindings note is kept for reference; the temporal
+//! scaler feature is deliberately not enabled:
 //!
 //! - `MTLFXTemporalScalerDescriptor::new()`, setters `setInputWidth:`,
 //!   `setInputHeight:`, `setOutputWidth:`, `setOutputHeight:`,
@@ -43,29 +61,52 @@
 //! descriptor has no `colorSpace` property (that belongs to the spatial
 //! scaler's color processing mode); colour is described by pixel formats.
 //!
-//! Until that dependency is approved and added, requesting `temporal`
-//! logs a one-time refusal and falls back to conventional scaling. The
-//! remaining encode integration belongs in `presentation.rs` (owned
-//! elsewhere): after the source texture upload in the scaled present
-//! path, encode the scaler into the frame's command buffer with the
-//! source texture as colour and the target texture as output, skipping
-//! the quad render pass for that frame. The present stream currently
-//! carries colour only (no depth, motion vectors or jitter), which the
-//! Swift guest window also treats as insufficient for temporal scaling
-//! (see `docs/app/metalfx-presentation.md`).
+//! Requesting `temporal` therefore still logs a one-time refusal and falls
+//! back to conventional scaling: the present stream carries colour only
+//! (no depth, motion vectors or jitter), which the Swift guest window also
+//! treats as insufficient for temporal scaling (see
+//! `docs/app/metalfx-presentation.md`).
+//!
+//! ## Spatial encode integration
+//!
+//! `presentation.rs` owns the encode: after the source texture upload in
+//! the scaled present path and before the quad render pass, with no
+//! encoder open, [`MetalFxSpatialStage::encode`] encodes the scaler into
+//! the frame's command buffer. The descriptor's output format is
+//! `RGBA8Unorm` — the layer drawable is `BGRA8Unorm`, so the scaler writes
+//! a private `RGBA8Unorm` intermediate and the existing quad pass samples
+//! that intermediate into the drawable (or the headless ring texture).
+//! Any failure logs once per reason and falls back to sampling the source
+//! texture directly, leaving the conventional path byte-identical.
 
+use std::collections::HashSet;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+use objc2_metal::{
+    MTLCommandBuffer, MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLTextureUsage,
+};
+use objc2_metal_fx::{
+    MTLFXSpatialScaler, MTLFXSpatialScalerBase, MTLFXSpatialScalerColorProcessingMode,
+    MTLFXSpatialScalerDescriptor,
+};
 
 use crate::compute::MetalError;
 use crate::presentation::{
     MAX_PRESENT_DIMENSION, PresentationPostProcessor, PresentationStageDesc,
 };
 
-/// Environment variable selecting the MetalFX mode (`off|temporal|interpolation`).
+/// Environment variable selecting the MetalFX mode
+/// (`off|spatial|temporal|interpolation`); unset or empty means `off`.
 pub const METALFX_ENV_VAR: &str = "XENORA_METALFX";
 
 /// Oldest macOS major version carrying `MTLFXTemporalScalerDescriptor` (macOS 13).
 pub const METALFX_TEMPORAL_MIN_MACOS_MAJOR: isize = 13;
+
+/// Oldest macOS major version carrying `MTLFXSpatialScalerDescriptor` (macOS 13).
+pub const METALFX_SPATIAL_MIN_MACOS_MAJOR: isize = 13;
 
 /// MetalFX present-path scaling mode. Default is [`MetalFxMode::Off`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,7 +114,12 @@ pub enum MetalFxMode {
     /// Conventional scaling; byte-identical to the pre-MetalFX present path.
     #[default]
     Off,
+    /// Apple's spatial scaler (`MTLFXSpatialScaler`): colour-only upscaling
+    /// of each presented frame into a private intermediate the quad pass
+    /// then samples. Default OFF unless requested.
+    Spatial,
     /// Apple's temporal upscaler (`MTLFXTemporalScaler`), when available.
+    /// Parsed but refused on the colour-only present stream (see module docs).
     Temporal,
     /// Frame interpolation. Parsed so the option keeps parity with the app,
     /// but refused with a logged reason in this slice; never silently on.
@@ -86,6 +132,7 @@ impl MetalFxMode {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Spatial => "spatial",
             Self::Temporal => "temporal",
             Self::Interpolation => "interpolation",
         }
@@ -95,10 +142,11 @@ impl MetalFxMode {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim() {
             "" | "off" => Ok(Self::Off),
+            "spatial" => Ok(Self::Spatial),
             "temporal" => Ok(Self::Temporal),
             "interpolation" => Ok(Self::Interpolation),
             other => Err(format!(
-                "invalid metalfx mode {other:?}; expected off, temporal or interpolation"
+                "invalid metalfx mode {other:?}; expected off, spatial, temporal or interpolation"
             )),
         }
     }
@@ -118,6 +166,12 @@ impl MetalFxMode {
     #[must_use]
     pub const fn is_temporal(self) -> bool {
         matches!(self, Self::Temporal)
+    }
+
+    /// Whether this mode requests spatial upscaling specifically.
+    #[must_use]
+    pub const fn is_spatial(self) -> bool {
+        matches!(self, Self::Spatial)
     }
 }
 
@@ -140,14 +194,30 @@ pub const fn os_supports_metalfx_temporal(major_version: isize) -> bool {
     major_version >= METALFX_TEMPORAL_MIN_MACOS_MAJOR
 }
 
-/// Whether this process runs on a macOS version with the temporal scaler API.
-#[must_use]
-pub fn temporal_scaler_os_supported() -> bool {
+fn operating_system_at_least(major_version: isize) -> bool {
     NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
-        majorVersion: METALFX_TEMPORAL_MIN_MACOS_MAJOR,
+        majorVersion: major_version,
         minorVersion: 0,
         patchVersion: 0,
     })
+}
+
+/// Whether this process runs on a macOS version with the temporal scaler API.
+#[must_use]
+pub fn temporal_scaler_os_supported() -> bool {
+    operating_system_at_least(METALFX_TEMPORAL_MIN_MACOS_MAJOR)
+}
+
+/// Whether a macOS major version carries the spatial scaler API.
+#[must_use]
+pub const fn os_supports_metalfx_spatial(major_version: isize) -> bool {
+    major_version >= METALFX_SPATIAL_MIN_MACOS_MAJOR
+}
+
+/// Whether this process runs on a macOS version with the spatial scaler API.
+#[must_use]
+pub fn spatial_scaler_os_supported() -> bool {
+    operating_system_at_least(METALFX_SPATIAL_MIN_MACOS_MAJOR)
 }
 
 fn validate_stage_extents(stage: &PresentationStageDesc) -> Result<(), MetalError> {
@@ -171,10 +241,315 @@ fn validate_stage_extents(stage: &PresentationStageDesc) -> Result<(), MetalErro
     Ok(())
 }
 
-/// Refusal-and-validation post-processor attached when temporal scaling is
-/// requested on a supported OS. It validates stage extents and logs the
-/// bindings blocker once, then leaves the conventional scaling path
-/// untouched. It does not encode any MetalFX work.
+/// Configuration key for one spatial scaler instance: input and output
+/// extents plus the (fixed, for this present path) RGBA8 formats. The
+/// output extent is the destination rectangle the quad pass draws into —
+/// the full target texture, or the letterboxed viewport when aspect-fit
+/// is active — exactly as the Swift guest surface configures its stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalFxSpatialConfig {
+    pub input_width: usize,
+    pub input_height: usize,
+    pub output_width: usize,
+    pub output_height: usize,
+    pub input_format: MTLPixelFormat,
+    pub output_format: MTLPixelFormat,
+}
+
+impl MetalFxSpatialConfig {
+    /// RGBA8-in/RGBA8-out configuration for one present (source, destination).
+    #[must_use]
+    pub const fn new(input: (usize, usize), output: (usize, usize)) -> Self {
+        Self {
+            input_width: input.0,
+            input_height: input.1,
+            output_width: output.0,
+            output_height: output.1,
+            input_format: MTLPixelFormat::RGBA8Unorm,
+            output_format: MTLPixelFormat::RGBA8Unorm,
+        }
+    }
+}
+
+/// Why a spatial configuration cannot be used, as a stable short reason
+/// string for one-time fallback logging. `None` means usable.
+#[must_use]
+pub fn metalfx_spatial_config_rejection(config: &MetalFxSpatialConfig) -> Option<&'static str> {
+    for (width, height) in [
+        (config.input_width, config.input_height),
+        (config.output_width, config.output_height),
+    ] {
+        if width == 0
+            || height == 0
+            || width > MAX_PRESENT_DIMENSION
+            || height > MAX_PRESENT_DIMENSION
+        {
+            return Some("invalid-extent");
+        }
+    }
+    // Mirrors the Swift stage's upscale-only validation.
+    if config.output_width < config.input_width
+        || config.output_height < config.input_height
+        || (config.output_width == config.input_width
+            && config.output_height == config.input_height)
+    {
+        return Some("not-an-upscale");
+    }
+    None
+}
+
+/// A prepared spatial scaler ready to encode: the private RGBA8 output
+/// texture the quad pass should sample, and the minimum usage the source
+/// texture must carry for this scaler.
+#[derive(Clone)]
+pub struct MetalFxSpatialPrepared {
+    pub required_color_usage: MTLTextureUsage,
+    pub output_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+/// Reusable spatial-scaling stage: one `MTLFXSpatialScaler` plus its
+/// private output texture, recreated only when the configuration changes.
+///
+/// Not thread-safe; the presenter uses it from its single encode thread.
+/// Every failure is remembered for its configuration and logged once per
+/// reason, after which the caller falls back to conventional scaling.
+pub struct MetalFxSpatialStage {
+    config: Option<MetalFxSpatialConfig>,
+    scaler: Option<Retained<ProtocolObject<dyn MTLFXSpatialScaler>>>,
+    output_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    failed_config: Option<MetalFxSpatialConfig>,
+    logged_reasons: HashSet<&'static str>,
+}
+
+impl Default for MetalFxSpatialStage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetalFxSpatialStage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            config: None,
+            scaler: None,
+            output_texture: None,
+            failed_config: None,
+            logged_reasons: HashSet::new(),
+        }
+    }
+
+    /// The configuration of the live scaler, if one is active.
+    #[must_use]
+    pub const fn config(&self) -> Option<MetalFxSpatialConfig> {
+        self.config
+    }
+
+    fn log_fallback_once(&mut self, reason: &'static str, detail: String) {
+        if self.logged_reasons.insert(reason) {
+            eprintln!(
+                "[metalfx] spatial scaling falling back to conventional scaling ({reason}): {detail}"
+            );
+        }
+    }
+
+    fn fail(&mut self, config: MetalFxSpatialConfig, reason: &'static str, detail: String) {
+        self.config = None;
+        self.scaler = None;
+        self.output_texture = None;
+        self.failed_config = Some(config);
+        self.log_fallback_once(reason, detail);
+    }
+
+    /// Create or reuse the scaler and private output texture for `config`.
+    ///
+    /// Returns `None` (with a one-time log) when the OS or device lacks
+    /// spatial scaling, the configuration is not an upscale, or creation
+    /// fails; the caller then uses the conventional path for this frame.
+    pub fn ensure(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        config: MetalFxSpatialConfig,
+    ) -> Option<MetalFxSpatialPrepared> {
+        if let Some(rejection) = metalfx_spatial_config_rejection(&config) {
+            let detail = format!(
+                "spatial scaling needs an enlarged destination, got {}x{} -> {}x{}",
+                config.input_width, config.input_height, config.output_width, config.output_height,
+            );
+            self.fail(config, rejection, detail);
+            return None;
+        }
+        if self.config == Some(config)
+            && let (Some(scaler), Some(output_texture)) = (&self.scaler, &self.output_texture)
+        {
+            // SAFETY: `scaler` was created by this stage for this device.
+            let required_color_usage = unsafe { scaler.colorTextureUsage() };
+            return Some(MetalFxSpatialPrepared {
+                required_color_usage,
+                output_texture: output_texture.clone(),
+            });
+        }
+        if self.failed_config == Some(config) {
+            return None;
+        }
+        // Configuration changed (or first use): drop the previous scaler
+        // before attempting creation so a failure cannot encode stale work.
+        self.config = None;
+        self.scaler = None;
+        self.output_texture = None;
+
+        if !spatial_scaler_os_supported() {
+            let detail = format!(
+                "spatial scaling requires macOS {METALFX_SPATIAL_MIN_MACOS_MAJOR} or later \
+                 (this Mac runs macOS {})",
+                macos_major_version()
+            );
+            self.fail(config, "unsupported-os", detail);
+            return None;
+        }
+        // SAFETY: `device` is the presenter's live Metal device.
+        if !unsafe { MTLFXSpatialScalerDescriptor::supportsDevice(device) } {
+            self.fail(
+                config,
+                "unsupported-device",
+                "MTLFXSpatialScalerDescriptor.supportsDevice returned false for this GPU".into(),
+            );
+            return None;
+        }
+
+        // SAFETY: the descriptor is fully configured below before use; the
+        // pixel formats are the RGBA8Unorm formats the present path uses.
+        let descriptor = unsafe { MTLFXSpatialScalerDescriptor::new() };
+        unsafe {
+            descriptor.setInputWidth(config.input_width);
+            descriptor.setInputHeight(config.input_height);
+            descriptor.setOutputWidth(config.output_width);
+            descriptor.setOutputHeight(config.output_height);
+            descriptor.setColorTextureFormat(config.input_format);
+            descriptor.setOutputTextureFormat(config.output_format);
+            descriptor.setColorProcessingMode(MTLFXSpatialScalerColorProcessingMode::Perceptual);
+        }
+        // SAFETY: `device` is the presenter's live Metal device.
+        let Some(scaler) = (unsafe { descriptor.newSpatialScalerWithDevice(device) }) else {
+            self.fail(
+                config,
+                "scaler-creation-failed",
+                format!(
+                    "newSpatialScalerWithDevice returned nil for {}x{} -> {}x{}",
+                    config.input_width,
+                    config.input_height,
+                    config.output_width,
+                    config.output_height
+                ),
+            );
+            return None;
+        };
+        // SAFETY: `scaler` was just created above for this configuration.
+        let output_usage = unsafe { scaler.outputTextureUsage() } | MTLTextureUsage::ShaderRead;
+        // SAFETY: extents were validated above and RGBA8Unorm is valid on all
+        // Apple GPUs; the descriptor is fully initialized before allocation.
+        let texture_descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                config.output_format,
+                config.output_width,
+                config.output_height,
+                false,
+            )
+        };
+        texture_descriptor.setStorageMode(MTLStorageMode::Private);
+        texture_descriptor.setUsage(output_usage);
+        let Some(output_texture) = device.newTextureWithDescriptor(&texture_descriptor) else {
+            self.fail(
+                config,
+                "output-allocation-failed",
+                format!(
+                    "private RGBA8 output texture allocation failed for {}x{}",
+                    config.output_width, config.output_height
+                ),
+            );
+            return None;
+        };
+        // SAFETY: `scaler` was just created above for this configuration.
+        let required_color_usage = unsafe { scaler.colorTextureUsage() };
+        eprintln!(
+            "[metalfx] spatial scaling active ({}x{} -> {}x{}, private RGBA8 intermediate)",
+            config.input_width, config.input_height, config.output_width, config.output_height,
+        );
+        self.config = Some(config);
+        self.scaler = Some(scaler);
+        self.output_texture = Some(output_texture.clone());
+        self.failed_config = None;
+        Some(MetalFxSpatialPrepared {
+            required_color_usage,
+            output_texture,
+        })
+    }
+
+    /// Encode one upscale of `color_texture` into `command_buffer`.
+    ///
+    /// The caller must invoke this after the source upload and with no
+    /// encoder open on the buffer. Returns `false` (logging once per
+    /// reason) when the stage is inactive or the source texture does not
+    /// match the configuration, so the caller samples the source directly.
+    pub fn encode(
+        &mut self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        color_texture: &ProtocolObject<dyn MTLTexture>,
+    ) -> bool {
+        let (Some(scaler), Some(output_texture), Some(config)) =
+            (&self.scaler, &self.output_texture, &self.config)
+        else {
+            return false;
+        };
+        if color_texture.pixelFormat() != config.input_format
+            || color_texture.width() != config.input_width
+            || color_texture.height() != config.input_height
+        {
+            let detail = format!(
+                "source texture is {}x{} format {:?}, expected {}x{} RGBA8Unorm",
+                color_texture.width(),
+                color_texture.height(),
+                color_texture.pixelFormat(),
+                config.input_width,
+                config.input_height
+            );
+            self.log_fallback_once("input-mismatch", detail);
+            return false;
+        }
+        // SAFETY: `scaler` is this stage's live scaler.
+        let required = unsafe { scaler.colorTextureUsage() };
+        if !color_texture.usage().contains(required) {
+            let detail = format!(
+                "source texture usage {:?} lacks required {:?}",
+                color_texture.usage(),
+                required
+            );
+            self.log_fallback_once("input-usage", detail);
+            return false;
+        }
+        // SAFETY: the caller uploaded `color_texture` into this command
+        // buffer's timeline and no encoder is open; both textures outlive
+        // the encode (the presenter retains them). `output_texture` is the
+        // stage's private RGBA8 texture with the scaler's required usage.
+        unsafe {
+            scaler.setColorTexture(Some(color_texture));
+            scaler.setInputContentWidth(config.input_width);
+            scaler.setInputContentHeight(config.input_height);
+            scaler.setOutputTexture(Some(output_texture));
+            scaler.encodeToCommandBuffer(command_buffer);
+        }
+        true
+    }
+}
+
+/// Validation post-processor attached when spatial or temporal scaling is
+/// requested on a supported OS. It validates stage extents and counts
+/// frames. For `Temporal` it also logs the refusal once (the colour-only
+/// stream has no depth/motion/jitter) and leaves the conventional path
+/// untouched. For `Spatial` it encodes nothing itself — the presenter
+/// reads [`MetalFxMode`] back through the trait and drives
+/// [`MetalFxSpatialStage`] in its encode path, which the
+/// `PresentationPostProcessor` hook cannot do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetalFxPostProcessor {
     mode: MetalFxMode,
@@ -206,10 +581,15 @@ impl MetalFxPostProcessor {
 impl PresentationPostProcessor for MetalFxPostProcessor {
     fn name(&self) -> &'static str {
         match self.mode {
+            MetalFxMode::Spatial => "metalfx-spatial",
             MetalFxMode::Temporal => "metalfx-temporal",
             MetalFxMode::Interpolation => "metalfx-interpolation-refused",
             MetalFxMode::Off => "metalfx-off",
         }
+    }
+
+    fn metalfx_mode(&self) -> MetalFxMode {
+        self.mode
     }
 
     fn prepare(&mut self, stage: &PresentationStageDesc) -> Result<(), MetalError> {
@@ -217,12 +597,12 @@ impl PresentationPostProcessor for MetalFxPostProcessor {
         self.frames_seen += 1;
         self.last_source_extent = stage.source_extent;
         self.last_target_extent = stage.target_extent;
-        if !self.refusal_logged {
+        if self.mode == MetalFxMode::Temporal && !self.refusal_logged {
             self.refusal_logged = true;
             eprintln!(
                 "[metalfx] temporal upscaling requested ({}x{} -> {}x{}) but the \
-                 objc2-metal-fx bindings are not part of this build; falling back \
-                 to conventional scaling",
+                 present stream carries colour only (no depth, motion vectors \
+                 or jitter); falling back to conventional scaling",
                 self.last_source_extent.0,
                 self.last_source_extent.1,
                 self.last_target_extent.0,
@@ -241,7 +621,10 @@ impl PresentationPostProcessor for MetalFxPostProcessor {
 ///   (conventional scaling; never silently on).
 /// - `Temporal` on macOS < 13 → logs the version refusal, returns `None`.
 /// - `Temporal` on macOS 13+ → a validating post-processor that logs the
-///   bindings blocker once (see module docs) and falls back.
+///   colour-only refusal once (see module docs) and falls back.
+/// - `Spatial` on macOS < 13 → logs the version refusal, returns `None`.
+/// - `Spatial` on macOS 13+ → a validating post-processor whose mode the
+///   presenter reads back to enable its spatial encode stage.
 pub fn post_processor_for_mode(mode: MetalFxMode) -> Option<Box<dyn PresentationPostProcessor>> {
     match mode {
         MetalFxMode::Off => None,
@@ -252,6 +635,18 @@ pub fn post_processor_for_mode(mode: MetalFxMode) -> Option<Box<dyn Presentation
                  back to conventional scaling"
             );
             None
+        }
+        MetalFxMode::Spatial => {
+            if !spatial_scaler_os_supported() {
+                eprintln!(
+                    "[metalfx] spatial scaling requires macOS {METALFX_SPATIAL_MIN_MACOS_MAJOR} \
+                     or later (this Mac runs macOS {}); falling back to conventional scaling",
+                    macos_major_version()
+                );
+                None
+            } else {
+                Some(Box::new(MetalFxPostProcessor::new(mode)))
+            }
         }
         MetalFxMode::Temporal => {
             if !temporal_scaler_os_supported() {
@@ -297,8 +692,11 @@ mod tests {
             MetalFxMode::parse("interpolation").unwrap(),
             MetalFxMode::Interpolation
         );
-        assert!(MetalFxMode::parse("spatial").is_err());
+        assert_eq!(MetalFxMode::parse("spatial").unwrap(), MetalFxMode::Spatial);
         assert!(MetalFxMode::parse("on").is_err());
+        assert_eq!(MetalFxMode::Spatial.name(), "spatial");
+        assert!(MetalFxMode::Spatial.is_spatial());
+        assert!(!MetalFxMode::Spatial.is_temporal());
         assert_eq!(MetalFxMode::Temporal.name(), "temporal");
         assert_eq!(MetalFxMode::Interpolation.name(), "interpolation");
         assert_eq!(MetalFxMode::default(), MetalFxMode::Off);
@@ -307,11 +705,56 @@ mod tests {
     #[test]
     fn metalfx_mode_from_env_value() {
         assert_eq!(mode_from_env_value(None).unwrap(), MetalFxMode::Off);
+        assert_eq!(mode_from_env_value(Some("")).unwrap(), MetalFxMode::Off);
+        assert_eq!(
+            mode_from_env_value(Some("spatial")).unwrap(),
+            MetalFxMode::Spatial
+        );
         assert_eq!(
             mode_from_env_value(Some("temporal")).unwrap(),
             MetalFxMode::Temporal
         );
         assert!(mode_from_env_value(Some("banana")).is_err());
+    }
+
+    #[test]
+    fn metalfx_spatial_config_rejects_non_upscales_and_bad_extents() {
+        let upscale = MetalFxSpatialConfig::new((1280, 720), (1920, 1080));
+        assert_eq!(metalfx_spatial_config_rejection(&upscale), None);
+        let same = MetalFxSpatialConfig::new((1280, 720), (1280, 720));
+        assert_eq!(
+            metalfx_spatial_config_rejection(&same),
+            Some("not-an-upscale")
+        );
+        let downscale = MetalFxSpatialConfig::new((1920, 1080), (1280, 720));
+        assert_eq!(
+            metalfx_spatial_config_rejection(&downscale),
+            Some("not-an-upscale")
+        );
+        let zero = MetalFxSpatialConfig::new((0, 720), (1920, 1080));
+        assert_eq!(
+            metalfx_spatial_config_rejection(&zero),
+            Some("invalid-extent")
+        );
+        let huge = MetalFxSpatialConfig::new((1280, 720), (MAX_PRESENT_DIMENSION + 1, 1080));
+        assert_eq!(
+            metalfx_spatial_config_rejection(&huge),
+            Some("invalid-extent")
+        );
+        assert_eq!(upscale.input_format, MTLPixelFormat::RGBA8Unorm);
+        assert_eq!(upscale.output_format, MTLPixelFormat::RGBA8Unorm);
+    }
+
+    #[test]
+    fn metalfx_spatial_post_processor_reports_mode_and_name() {
+        let processor = MetalFxPostProcessor::new(MetalFxMode::Spatial);
+        assert_eq!(processor.name(), "metalfx-spatial");
+        assert_eq!(processor.metalfx_mode(), MetalFxMode::Spatial);
+        // The presenter-facing factory mirrors the OS gate.
+        assert_eq!(
+            post_processor_for_mode(MetalFxMode::Spatial).is_some(),
+            spatial_scaler_os_supported()
+        );
     }
 
     #[test]

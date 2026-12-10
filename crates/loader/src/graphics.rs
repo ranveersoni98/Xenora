@@ -11288,6 +11288,8 @@ fn clxxxiii_sampler_word_admitted(index: usize, word: u32) -> bool {
         // Words observed as one.
         6..=8 | 13 | 16 => word == 1,
         10 => word == 0x4140_0000,
+        // Word 20 is an LOD float observed as 0.0 and 1.0 (run 56 witness).
+        20 => word == 0 || word == 0x3f80_0000,
         // Every other observed word is zero.
         _ => word == 0,
     }

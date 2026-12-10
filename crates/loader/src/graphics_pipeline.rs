@@ -152,13 +152,15 @@ pub struct PipelineSpec {
 /// Exact packed texel widths supported by the opt-in V36.6 color path.
 /// No typeless, integer, compressed, depth or planar format is admitted.
 pub(crate) fn phoenix_v36_6_color_bpp(format:u32)->Option<usize>{
-    match format {10=>Some(8),24|26|28|29|87|91=>Some(4),61=>Some(1),_=>None}
+    // 61 = DXGI_FORMAT_R8_UNORM, 65 = DXGI_FORMAT_A8_UNORM (1 byte/texel,
+    // public dxgiformat.h); both map to the single-channel R8 path.
+    match format {10=>Some(8),24|26|28|29|87|91=>Some(4),61|65=>Some(1),_=>None}
 }
 
 #[cfg(test)]
 #[test]
 fn phoenix_v36_6_color_format_widths(){
-    for (fmt,bpp) in [(10,8),(24,4),(26,4),(28,4),(29,4),(61,1),(87,4),(91,4)] {
+    for (fmt,bpp) in [(10,8),(24,4),(26,4),(28,4),(29,4),(61,1),(65,1),(87,4),(91,4)] {
         assert_eq!(phoenix_v36_6_color_bpp(fmt),Some(bpp));
     }
     for fmt in [0,19,20,39,40,42,45,71,99] {assert_eq!(phoenix_v36_6_color_bpp(fmt),None);}

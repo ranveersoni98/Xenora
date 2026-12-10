@@ -515,15 +515,22 @@ impl GraphicsContext {
     #[allow(clippy::too_many_arguments)]
     fn phoenix_v46_create_explicit(&mut self,device:GraphicsHandle,vertex:&[u8],pixel:&[u8],root:GraphicsHandle,spec:&crate::graphics_pipeline::PipelineSpec,v:&GraphicsAbi,p:&GraphicsAbi,bindings:Vec<PhoenixV44Binding>,textures:Vec<PhoenixV44Texture>,depth_state:[u32;2],stencil:[u32;7])->Result<GraphicsHandle,GraphicsError>{
         let layout=self.root_signatures.get(&root).ok_or_else(||phoenix_v61_invalid())?;
-        if layout.device!=device||!self.devices.contains_key(&device)||
-            spec.render_targets.count!=1||!matches!(spec.render_targets.active()[0],28|87)||!matches!(spec.depth_format,0|20)||
-            spec.sample.count!=1||spec.sample_mask!=u32::MAX||spec.topology!=crate::pipeline_stream::PrimitiveTopology::Triangle||
-            spec.rasterizer.fill_mode!=3||spec.rasterizer.cull_mode!=1||spec.rasterizer.depth_bias!=0||spec.rasterizer.depth_bias_clamp!=0.0||spec.rasterizer.slope_scaled_depth_bias!=0.0||
-            spec.rasterizer.forced_sample_count!=0||spec.rasterizer.conservative_raster!=0||!spec.rasterizer.depth_clip_enable||spec.rasterizer.multisample_enable||spec.rasterizer.antialiased_line_enable||
-            !matches!(depth_state[0],1..=8)||depth_state[1]>1||stencil[0]>1||(spec.depth_format==0&&(depth_state!=[8,0]||stencil[0]!=0))||
-            v.vertex_buffers.len()!=1||v.vertex_buffers[0].slot!=0||v.vertex_buffers[0].step_rate!=xenora_shader::InputRate::PerVertex||v.vertex_attributes.is_empty()||
-            v.vertex_buffers!=spec.abi.vertex_buffers||v.vertex_attributes!=spec.abi.vertex_attributes||!p.vertex_buffers.is_empty()||!p.vertex_attributes.is_empty()||
-            !v.texture_bindings.is_empty()||p.texture_bindings.len()!=textures.len(){return Err(GraphicsError::Unsupported("V44 explicit fixed-function/IA/resource subset"));}
+        // Per-conjunct diagnostics for the explicit subset gate below:
+        // same acceptance semantics and evaluation order as the former
+        // single opaque rejection, with the failing conjunct named.
+        if layout.device!=device||!self.devices.contains_key(&device){return Err(GraphicsError::Unsupported("V44 explicit device mismatch"));}
+        if spec.render_targets.count!=1{return Err(GraphicsError::Unsupported("V44 explicit render target count"));}
+        if !matches!(spec.render_targets.active()[0],28|87){return Err(GraphicsError::Unsupported("V44 explicit render target format"));}
+        if !matches!(spec.depth_format,0|20){return Err(GraphicsError::Unsupported("V44 explicit depth format"));}
+        if spec.sample.count!=1||spec.sample_mask!=u32::MAX{return Err(GraphicsError::Unsupported("V44 explicit sample state"));}
+        if spec.topology!=crate::pipeline_stream::PrimitiveTopology::Triangle{return Err(GraphicsError::Unsupported("V44 explicit topology"));}
+        if spec.rasterizer.fill_mode!=3||spec.rasterizer.cull_mode!=1||spec.rasterizer.depth_bias!=0||spec.rasterizer.depth_bias_clamp!=0.0||spec.rasterizer.slope_scaled_depth_bias!=0.0||
+            spec.rasterizer.forced_sample_count!=0||spec.rasterizer.conservative_raster!=0||!spec.rasterizer.depth_clip_enable||spec.rasterizer.multisample_enable||spec.rasterizer.antialiased_line_enable{return Err(GraphicsError::Unsupported("V44 explicit rasterizer state"));}
+        if !matches!(depth_state[0],1..=8)||depth_state[1]>1||stencil[0]>1||(spec.depth_format==0&&(depth_state!=[8,0]||stencil[0]!=0)){return Err(GraphicsError::Unsupported("V44 explicit depth/stencil state"));}
+        if v.vertex_buffers.len()!=1||v.vertex_buffers[0].slot!=0||v.vertex_buffers[0].step_rate!=xenora_shader::InputRate::PerVertex{return Err(GraphicsError::Unsupported("V44 explicit vertex buffer layout"));}
+        if v.vertex_attributes.is_empty(){return Err(GraphicsError::Unsupported("V44 explicit vertex attributes"));}
+        if v.vertex_buffers!=spec.abi.vertex_buffers||v.vertex_attributes!=spec.abi.vertex_attributes||!p.vertex_buffers.is_empty()||!p.vertex_attributes.is_empty(){return Err(GraphicsError::Unsupported("V44 explicit stage ABI mismatch"));}
+        if !v.texture_bindings.is_empty()||p.texture_bindings.len()!=textures.len(){return Err(GraphicsError::Unsupported("V44 explicit texture bindings"));}
         for abi in [v,p]{xenora_shader::validate_graphics_abi(abi).map_err(|e|GraphicsError::BackendError(format!("V44 graphics ABI: {e}")))?;}
         let mut draw=GraphicsAbi{indexed_cbvs: Vec::new(), vertex_buffers:v.vertex_buffers.clone(),vertex_attributes:v.vertex_attributes.clone(),..GraphicsAbi::default()};
         for (abi,vis) in [(v,1u32),(p,5u32)]{

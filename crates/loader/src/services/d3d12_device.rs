@@ -4523,6 +4523,26 @@ fn rtv_method(
                         // buffer resource; range validated in graphics.
                         // fields[] follows the Xbox SRV layout (first u64,
                         // count, stride) as in the RawSrvX trace.
+                        // PHOENIX_V77_TYPED_BUFFER_SRV: R32_UINT typed view
+                        // (stride zero, element count nonzero) over a placed
+                        // buffer; run 59 witness over the 16-byte UAV buffer.
+                        if format == 42 && fields[3] == 0 && fields[2] != 0 {
+                            let first_elem = u64::from(fields[0]) | (u64::from(fields[1]) << 32);
+                            let offset = first_elem.checked_mul(4).ok_or("typed buffer SRV offset overflow")?;
+                            let res = o.0.get(&a.rdx).ok_or("unknown SRV resource")?;
+                            let info = res.resource.as_ref().ok_or("SRV object is not a resource")?;
+                            if info.device_ptr != a.rcx {
+                                return Err("resource belongs to another device");
+                            }
+                            if info.dimension != ResourceDimension::Buffer {
+                                return Err("typed buffer SRV resource is not a buffer");
+                            }
+                            state.graphics.lock().unwrap()
+                                .create_r32_uint_buffer_shader_resource_view(
+                                    res.handle, offset, fields[2], CpuDescriptorHandle(a.r9))
+                                .map_err(|_| "typed buffer SRV range or destination rejected")?;
+                            return Ok(());
+                        }
                         if format != 0 || fields[3] == 0 || fields[2] == 0 {
                             return Err("unsupported resource-backed buffer SRV form");
                         }

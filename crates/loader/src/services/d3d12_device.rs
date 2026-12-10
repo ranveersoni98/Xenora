@@ -4495,7 +4495,7 @@ fn rtv_method(
                             // PHOENIX_V77_SRV_FMT34: R16G16_FLOAT (34) for the
                             // guest's placed 256x256 texture (run 50); the
                             // resource-backed whitelist below mirrors this.
-                            if format != 28 && format != 71 && format != 16 && format != 41 && format != 10 && format != 34 && format != 35 && format != 42 && format != 26 && format != 62 && format != 21 {
+                            if !matches!(format, 2|3|4|10|11|12|13|14|16|17|18|21|24|25|26|28|29|30|31|32|34|35|36|37|38|41|42|43|49|50|51|52|54|56|57|58|59|61|62|63|64|65|71|87|91) {
                                 return Err("unsupported Texture2D SRV format");
                             }
                         } else if buffer {
@@ -4572,7 +4572,7 @@ fn rtv_method(
                         }
                         // PHOENIX_V70_SRV_FMT42/26: see null-SRV whitelist above.
                         // PHOENIX_V77_SRV_FMT34: R16G16_FLOAT likewise.
-                        if format != 28 && format != 71 && format != 16 && format != 41 && format != 10 && format != 34 && format != 35 && format != 42 && format != 26 && format != 62 && format != 21 && !stencil_plane {
+                        if !matches!(format, 2|3|4|10|11|12|13|14|16|17|18|21|24|25|26|28|29|30|31|32|34|35|36|37|38|41|42|43|49|50|51|52|54|56|57|58|59|61|62|63|64|65|71|87|91) && !stencil_plane {
                             return Err("unsupported Texture2D SRV format");
                         }
                     }

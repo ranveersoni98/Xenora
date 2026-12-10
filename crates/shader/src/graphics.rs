@@ -1735,7 +1735,9 @@ fn lift(
             }
         }
         // PHOENIX_V70_EXEC_REGION: require the EXEC compare to branch immediately (merge runs above, before the read closure borrows registers).
-        if exec_predicate.is_some() && !matches!(instruction, Instruction::BranchExecZero { .. }) {
+        // V77-D: waits/nops between the EXEC compare and its branch do
+        // not disturb EXEC; only a real instruction breaks immediacy.
+        if exec_predicate.is_some() && !matches!(instruction, Instruction::BranchExecZero { .. } | Instruction::WaitLoad | Instruction::WaitStore | Instruction::WaitScalarLoad | Instruction::NativeWaitCounts { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. }) && !matches!(instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000) {
             return Err(error("V70 EXEC-setting compare must be consumed by an immediate BranchExecZero"));
         }
         if let Some((wdst, wspan)) = write_span {

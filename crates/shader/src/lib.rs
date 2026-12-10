@@ -9430,6 +9430,11 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             // lane-local at full EXEC; the lifter enforces that the other
             // operand is the most recent mixed compare destination.
             Instruction::NativeMaskLogic{dst:106,op:0,..}=>true,
+            // V77-D: exec-save s_andn2_b64 saved, exec, cmp_pair: the
+            // lifter records exec-derived mask provenance for the restore
+            // AND and poisons the pair as data.
+            Instruction::NativeMaskLogic{dst,src0,src1,op:3} if dst<=104&&dst%2==0&&(src0==126||src1==126)=>true,
+            Instruction::VectorCndmaskVop3{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
             // V77-D: exact-word s_mov_b32 null, 0 form; destination is
             // discarded, so it is a no-op in the per-lane SSA lifter.
             Instruction::NativeNullMove=>true,
@@ -9438,7 +9443,7 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             // PHOENIX_V60_INDEXED_CBV: actual binding and bounds checked by lift.
             Instruction::BufferLoad{width:xenora_decoder::BufferLoadWidth::Dwordx4,..}=>true,
             // PHOENIX_V59_LANE_MASK
-            Instruction::VectorCompare{op,src0,..} if matches!(op,xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLgF32)=>source_ok(src0),
+            Instruction::VectorCompare{op,src0,..} if matches!(op,xenora_decoder::VectorCompareOp::CmpFF32|xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpEqF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLeF32|xenora_decoder::VectorCompareOp::CmpGeF32|xenora_decoder::VectorCompareOp::CmpLgF32|xenora_decoder::VectorCompareOp::CmpNeqF32|xenora_decoder::VectorCompareOp::CmpNgeF32|xenora_decoder::VectorCompareOp::CmpNleF32|xenora_decoder::VectorCompareOp::CmpNltF32|xenora_decoder::VectorCompareOp::CmpNgtF32|xenora_decoder::VectorCompareOp::CmpNlgF32|xenora_decoder::VectorCompareOp::CmpOF32|xenora_decoder::VectorCompareOp::CmpUF32)=>source_ok(src0),
             Instruction::NativeCndmaskImmediate{..}=>true,
             // PHOENIX_V59_RCP
             Instruction::NativeRcpF32{src,..}=>source_ok(src),
@@ -9453,6 +9458,15 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             // structured BranchExecZero are admitted; the lifter merges
             // the region with per-lane selects (no independent waves).
             Instruction::NativeCmpxEqU32Mixed{src0,..}=>source_ok(src0),
+            // V77-D: float EXEC compare, scalar SSA compare/select, and
+            // SCC branches are wave-width independent in the lifter
+            // (predicate provenance is enforced there).
+            Instruction::NativeCmpxF32{src0,..}=>source_ok(src0),
+            Instruction::ScalarCompare{..}=>true,
+            Instruction::ScalarCselectB64{..}=>true,
+            Instruction::BranchSccZero{..}|Instruction::BranchSccNonzero{..}=>true,
+            Instruction::Branch{target} if target>d.offset=>true,
+            Instruction::NativeReadLane{..}=>true,
             Instruction::NativeCmpVop3Mixed{src0,src1,..}=>source_ok(src0)&&source_ok(src1),
             Instruction::NativeCmpxEqU32{..}=>true,
             Instruction::BranchExecZero{..}=>true,
@@ -9491,7 +9505,7 @@ pub fn phoenix_v33b_graphics_code(code:&[u8],wave32:bool)->Result<&[u8], &'stati
             // Provenance of the base and the offset is verified by later stages.
             Instruction::NativeScalarPointerLoadReg{base,dst,dwords,soffset,..}=>base<104&&base%2==0&&soffset<=105&&u16::from(dst)+u16::from(dwords)<=106,
             Instruction::ScalarBufferLoad{..}|Instruction::WaitScalarLoad=>true,
-            Instruction::Interpolate{..}|Instruction::ImageSampleLz{..}|Instruction::ImageSampleL{..}|Instruction::NativeImageSample2d{..}|Instruction::ImageLoad{..}|Instruction::Export{..}=>true,
+            Instruction::Interpolate{..}|Instruction::ImageSampleLz{..}|Instruction::ImageSampleL{..}|Instruction::NativeImageSample2d{..}|Instruction::NativeImageSample2dArray{..}|Instruction::ImageLoad{..}|Instruction::Export{..}=>true,
             // PHOENIX_V43_STAGE_ABI: V41 lowering, unchanged full EXEC.
             Instruction::NativeCompressedExport{target,valid_mask:true,..} if target<4=>true,
             // Unknown instructions, control flow, lane reads, LDS, masks,

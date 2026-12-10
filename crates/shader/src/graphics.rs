@@ -2008,6 +2008,22 @@ fn lift(
                 if saved>104||saved%2!=0||!saved_exec[usize::from(saved)/2]{return Err(error("V53 EXEC AND lacks original mask provenance"));}
                 exec_expanded=false;
             }
+            // V77-D: exec-derived mask save (observed s_andn2_b64
+            // saved, exec, cmp_pair): the destination pair keeps no
+            // scalar value (poisoned as data; consumed only by the
+            // dst126 restore AND, which checks saved_exec provenance).
+            Instruction::NativeMaskLogic{dst,src0,src1,op:3} if !exporting => {
+                if synthetic||stage!=Stage::Pixel{return Err(error("V53 mask save requires pixel ABI"));}
+                if dst>104||dst%2!=0||(src0!=126&&src1!=126){return Err(error("V53 unsupported masklogic save shape"));}
+                let d=usize::from(dst);
+                if scalar_pending[d]||scalar_pending[d+1]{return Err(error("V53 masklogic save writes pending scalar"));}
+                for r in d..d+2 {
+                    scalar_values[r]=None;scalar_immediate[r]=None;scalar_computed[r]=None;scalar_unknown[r]=true;
+                    live_slot[r]=None;desc_consumed[r]=true;
+                }
+                live_texture[d]=None;
+                saved_exec[d/2]=true;
+            }
             Instruction::NativeMaskPair{dst,src,wqm} if !exporting => {
                 if synthetic||stage!=Stage::Pixel{return Err(error("V51 mask proof requires explicit pixel ABI"));}
                 if wqm {
@@ -3035,7 +3051,7 @@ fn lift(
                 registers[usize::from(dst)]=Some(value);
                 uniform_vgpr[usize::from(dst)]=true;
             }
-            Instruction::VectorCompare{op,src0,src1} if matches!(op,xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLgF32)=>{
+            Instruction::VectorCompare{op,src0,src1} if matches!(op,xenora_decoder::VectorCompareOp::CmpFF32|xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpEqF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLeF32|xenora_decoder::VectorCompareOp::CmpGeF32|xenora_decoder::VectorCompareOp::CmpLgF32|xenora_decoder::VectorCompareOp::CmpNeqF32|xenora_decoder::VectorCompareOp::CmpNgeF32|xenora_decoder::VectorCompareOp::CmpNleF32|xenora_decoder::VectorCompareOp::CmpNltF32|xenora_decoder::VectorCompareOp::CmpNgtF32|xenora_decoder::VectorCompareOp::CmpNlgF32|xenora_decoder::VectorCompareOp::CmpOF32|xenora_decoder::VectorCompareOp::CmpUF32)=>{
                 let a=match src0{
                     VectorSource::Register(r)=>read(r)?,
                     VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),

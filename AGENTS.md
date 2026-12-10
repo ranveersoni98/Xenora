@@ -22,6 +22,7 @@ Never introduce Rosetta 2, x86-64 host executables, MoltenVK, Vulkan runtime dep
 - Every hardware claim carries an evidence class (section 9). Never present a lower-class claim as if it were a higher-class one.
 - Never claim "verified on Xbox hardware". Xenora has no Xbox hardware access. Agreement with a spec-derived reference is not agreement with Xbox hardware, and docs must say so.
 - Do not hide errors behind fallbacks. Do not translate unsupported instructions into silent no-ops. Do not weaken or delete tests to make them pass. Do not change mutation counting, tolerances or gate definitions to improve a score.
+- Investigation other repository is allowed and is encouraged. Do not worry about "clean-room" those investegations does not mean you are ought to implement them, you can see those implementations which are of popular repos and make your own version of it tailored for Xenora's native-first architecture
 
 ### Independence of verification
 

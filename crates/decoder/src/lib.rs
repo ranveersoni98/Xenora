@@ -623,7 +623,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 "buffer_load_dwordx4"
             };
             let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
-            if (store && !data.is_multiple_of(dwords)) || data.checked_add(dwords - 1).is_none() {
+            if !data.is_multiple_of(dwords) || data.checked_add(dwords - 1).is_none() {
                 return Err(unsupported(
                     mnemonic,
                     "expected an aligned consecutive VGPR range",
@@ -2442,8 +2442,9 @@ fn scratch_operands(
 }
 
 /// VOPC: SRC0 in bits 0-8, VSRC1 in bits 9-16 (RDNA 2 ISA section 12.9). The
-/// destination is implicitly `vcc_lo`. SRC0 excludes inline float constants,
-/// `vcc_hi`, EXEC, M0, TTMPs and the condition selectors (SDWA 249, DPP 250/233).
+/// destination is implicitly `vcc_lo`. Integer compares exclude inline float
+/// constants; all compares exclude `vcc_hi`, EXEC, M0, TTMPs and the condition
+/// selectors (SDWA 249, DPP 250/233).
 fn vector_compare(
     op: VectorCompareOp,
     first: u32,
@@ -2464,6 +2465,11 @@ fn vector_compare(
     }
     if op.semantics().width == 16 && first & 0x1ff == 255 {
         return Err(unsupported(mnemonic, "literal in 16-bit compare"));
+    }
+    if op.semantics().operands != OperandRule::VopcVccF32
+        && matches!(first & 0x1ff, 240..=248)
+    {
+        return Err(unsupported(mnemonic, "floating inline constant in integer compare"));
     }
     // VOPC binary32 compares (#786): the guide does not define how a float
     // operation reads an integer inline constant (selectors 128-208).

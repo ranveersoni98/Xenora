@@ -7055,7 +7055,10 @@ fn phoenix_v11_shape(raw: &[u8;56]) -> Option<(u64,u64)> {
     if samples==1 && matches!(layout,0x101|0x105|0x109) {
         return super::xg_linear_computer::compute_surface_allocation(raw);
     }
-    if !matches!(layout,0|1) {return None;}
+    // Console layout word 0x100 = mode 0 (linear): same standard
+    // conservative sizing as layout 0/1 below (modes 1/5/9 and the
+    // 0x102 SW_256B_D tile shape are dispatched above).
+    if !matches!(layout,0|1|0x100) {return None;}
     // Format classes are explicit; never guess an unknown format's byte size.
     let (bw,bh,bpb):(u64,u64,u64)=match fmt {
         1..=4=>(1,1,16),5..=8=>(1,1,12),9..=22=>(1,1,8),
@@ -7155,7 +7158,7 @@ fn phoenix_v70_dxgi_format_mapping_distinct() {
     assert_eq!(TextureFormat::R32FloatX8X24Typeless.level_size(2560, 1440), 2560 * 1440 * 8);
     assert_eq!(TextureFormat::R8Uint.level_size(640, 360), 640 * 360);
     assert!(matches!(TextureFormat::from_dxgi(71), Some(TextureFormat::Bc1Unorm)));
-    assert!(TextureFormat::from_dxgi(24).is_none(), "R10G10B10A2_UNORM must not alias R16G16B16A16_FLOAT");
+    assert!(matches!(TextureFormat::from_dxgi(24), Some(TextureFormat::Rgb10A2Unorm)), "R10G10B10A2_UNORM must map to its own variant, not alias R16G16B16A16_FLOAT");
     assert!(TextureFormat::from_dxgi(67).is_none(), "R9G9B9E5_SHAREDEXP must not alias R11G11B10_FLOAT");
     assert_eq!(TextureFormat::R11G11B10Float.level_size(1280, 720), 1280 * 720 * 4);
     assert_eq!(TextureFormat::Rgba16Float.level_size(1280, 720), 1280 * 720 * 8);
@@ -7241,6 +7244,20 @@ fn phoenix_v36_7_observed_a8_allocation() {
     d[16..20].copy_from_slice(&256u32.to_le_bytes());
     d[24..28].copy_from_slice(&128u32.to_le_bytes());
     assert_eq!(phoenix_v367_a8_allocation(&d,true),Some((65536,65536)));
+}
+
+#[test]
+fn phoenix_v11_layout_0x100_linear_a8_shape(){
+    // Observed sustained-run reject: fmt65 2048x2048, layout word 0x100,
+    // flags word 0x300000. Mode 0 (linear) sizes like the standard model:
+    // 2048*2048*1bpp padded to the 64 KiB allocation alignment.
+    let mut d=[0u8;56];
+    for (o,v) in [(0,3u32),(16,2048),(24,2048),(32,65),(36,1),(44,0x100),(48,0x300000)] {
+        d[o..o+4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[28..30].copy_from_slice(&1u16.to_le_bytes());
+    d[30..32].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(phoenix_v11_shape(&d),Some((4194304,65536)));
 }
 
 fn phoenix_v11_allocation_info2(objects:&Mutex<Objects>, a:&Win64Args, m:&mut GuestMemory)->Result<u64,ExitReason>{

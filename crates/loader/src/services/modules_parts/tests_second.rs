@@ -1,0 +1,831 @@
+    #[test]
+    fn dynamic_registration_rejects_collisions_and_out_of_image_exports() {
+        const BASE: u64 = 0x1_8004_0000;
+        const IMAGE_SIZE: u32 = 0x6000;
+        let slots = [slot(Target::Export, &["Value"])];
+        let spec = ExportSpec {
+            module_name: "provider.dll",
+            slots: &slots,
+        };
+        let image = build_exports_image(&spec);
+        let exports = parsed_exports("provider.dll", &image);
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let registration = |name: &str, base, exports| DynamicModuleRegistration {
+            name: name.to_owned(),
+            base,
+            size: IMAGE_SIZE,
+            exports,
+
+            detach: None,
+
+            batch_members: Vec::new(),
+        };
+        register_dynamic_module(
+            &registry,
+            registration("provider.dll", BASE, Some(exports.clone())),
+        )
+        .unwrap();
+        assert!(matches!(
+            register_dynamic_module(
+                &registry,
+                registration("PROVIDER.dll", BASE + 0x10000, Some(exports.clone())),
+            ),
+            Err(DynamicModuleRegistrationError::NameCollision { .. })
+        ));
+        assert!(matches!(
+            register_dynamic_module(
+                &registry,
+                registration("overlap.dll", BASE + 0x1000, Some(exports.clone())),
+            ),
+            Err(DynamicModuleRegistrationError::BaseCollision { .. })
+        ));
+        assert!(matches!(
+            register_dynamic_module(
+                &registry,
+                registration("bad\\path.dll", BASE + 0x20000, Some(exports.clone())),
+            ),
+            Err(DynamicModuleRegistrationError::InvalidName { .. })
+        ));
+
+        let mut outside = exports;
+        outside.entries[0].target = ExportTarget::ExportRva(IMAGE_SIZE);
+        assert!(matches!(
+            register_dynamic_module(
+                &registry,
+                registration("outside.dll", BASE + 0x20000, Some(outside)),
+            ),
+            Err(DynamicModuleRegistrationError::ExportOutsideImage { .. })
+        ));
+    }
+
+    #[test]
+    fn dynamic_forwarders_stop_at_the_eight_hop_bound() {
+        const PROVIDER_BASE: u64 = 0x1_8002_0000;
+        const CHAIN_BASE: u64 = 0x1_8003_0000;
+        const IMAGE_SIZE: u32 = 0x6000;
+
+        let provider_slots = [slot(Target::Export, &["Value"])];
+        let provider_spec = ExportSpec {
+            module_name: "provider.dll",
+            slots: &provider_slots,
+        };
+        let provider_image = build_exports_image(&provider_spec);
+        let provider_exports = parsed_exports("provider.dll", &provider_image);
+
+        let chain_slots = [
+            slot(Target::Forward("provider.Value"), &["Hop0"]),
+            slot(Target::Forward("chain.Hop0"), &["Hop1"]),
+            slot(Target::Forward("chain.Hop1"), &["Hop2"]),
+            slot(Target::Forward("chain.Hop2"), &["Hop3"]),
+            slot(Target::Forward("chain.Hop3"), &["Hop4"]),
+            slot(Target::Forward("chain.Hop4"), &["Hop5"]),
+            slot(Target::Forward("chain.Hop5"), &["Hop6"]),
+            slot(Target::Forward("chain.Hop6"), &["Hop7"]),
+            slot(Target::Forward("chain.Hop7"), &["Hop8"]),
+        ];
+        let chain_spec = ExportSpec {
+            module_name: "chain.dll",
+            slots: &chain_slots,
+        };
+        let chain_image = build_exports_image(&chain_spec);
+        let chain_exports = parsed_exports("chain.dll", &chain_image);
+
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        for (name, base, exports) in [
+            ("provider.dll", PROVIDER_BASE, provider_exports),
+            ("chain.dll", CHAIN_BASE, chain_exports),
+        ] {
+            register_dynamic_module(
+                &registry,
+                DynamicModuleRegistration {
+                    name: name.to_owned(),
+                    base,
+                    size: IMAGE_SIZE,
+                    exports: Some(exports),
+
+                    detach: None,
+
+                    batch_members: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x30000, b"Hop7\0").unwrap();
+        memory.write_bytes(0x30020, b"Hop8\0").unwrap();
+        let within_bound = call_service(
+            &registry,
+            &mut memory,
+            "GetProcAddress",
+            CHAIN_BASE,
+            0x30000,
+            0,
+        );
+        assert_eq!(within_bound, PROVIDER_BASE + u64::from(CODE_RVA));
+        let beyond_bound = call_service(
+            &registry,
+            &mut memory,
+            "GetProcAddress",
+            CHAIN_BASE,
+            0x30020,
+            0,
+        );
+        assert_eq!(beyond_bound, 0);
+    }
+
+    #[test]
+    fn process_shutdown_reclaims_independent_module_data_views() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().unwrap();
+        let mut memory = GuestMemory::new();
+        let file = memory.map_module_data(b"original file view").unwrap();
+        let image = memory.map_module_data(b"original image view").unwrap();
+        let unrelated = memory
+            .map_virtual_allocation(0, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        modules
+            .data
+            .lock()
+            .unwrap()
+            .mappings
+            .extend([(DATA_HANDLE_BASE | 1, file), (DATA_HANDLE_BASE + 6, image)]);
+        crate::module_runtime::release_process_modules(&catalog, &state, &mut memory);
+        assert!(modules.data.lock().unwrap().mappings.is_empty());
+        assert!(memory.read_u8(file).is_err());
+        assert!(memory.read_u8(image).is_err());
+        assert_eq!(memory.read_u8(unrelated), Ok(0));
+    }
+
+    #[test]
+    fn load_library_ex_uses_independent_readonly_data_and_image_mappings() {
+        // Microsoft LoadLibraryEx: resource/data views are separate mappings,
+        // invisible to executable lookup and individually released by FreeLibrary.
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "payload.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        // Fill bytes at file offsets different from their virtual addresses.
+        bytes[0x200] = 0xc3;
+        bytes[DATA_RAW + 0x1200] = 0x5a;
+        store.insert("payload.dll", bytes, &registry).unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x10000, b"PAYLOAD\0").unwrap();
+        memory.write_bytes(0x10100, b"Example\0").unwrap();
+        for (index, unit) in "payload.dll".encode_utf16().chain([0]).enumerate() {
+            memory
+                .write_u16(0x10200 + (index as u64) * 2, unit)
+                .unwrap();
+        }
+
+        let load = |memory: &mut GuestMemory, symbol: &str, name, file, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, name);
+            cpu.set(Register::Rdx, file);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(symbol.to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("data mapping must not run an initializer"),
+            }
+        };
+        let modules = registry.module_catalog.get().unwrap();
+        let handle = load(&mut memory, "LoadLibraryExA", 0x10000, 0, 0x2);
+        let exclusive = load(&mut memory, "LoadLibraryExW", 0x10200, 0, 0x40);
+        let image = load(&mut memory, "LoadLibraryExW", 0x10200, 0, 0x20 | 0x40);
+        assert_ne!(handle, exclusive);
+        assert_eq!(handle & 3, 1);
+        assert_eq!(exclusive & 3, 1);
+        assert_eq!(image & 3, 2);
+        let raw_base = modules.data.lock().unwrap().mappings[&handle];
+        let exclusive_base = modules.data.lock().unwrap().mappings[&exclusive];
+        let image_base = modules.data.lock().unwrap().mappings[&image];
+        assert_ne!(raw_base, exclusive_base);
+        assert_ne!(raw_base, image_base);
+        assert_eq!(memory.read_u8(raw_base + 0x200), Ok(0xc3));
+        assert_eq!(memory.read_u8(image_base + 0x1000), Ok(0xc3));
+        assert_eq!(
+            memory.read_u8(raw_base + DATA_RAW as u64 + 0x1200),
+            Ok(0x5a)
+        );
+        assert_eq!(
+            memory.read_u8(image_base + u64::from(DATA_RVA) + 0x1200),
+            Ok(0x5a)
+        );
+        assert!(memory.write_u8(raw_base, 0).is_err());
+        assert!(memory.fetch_instruction_byte(image_base + 0x1000).is_err());
+        assert!(
+            memory
+                .protect_committed_range(
+                    image_base,
+                    image_base + 0x1000,
+                    MemoryPermissions::READ_WRITE_EXECUTE
+                )
+                .is_err()
+        );
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetProcAddress", image, 0x10100, 0),
+            0
+        );
+        assert_eq!(
+            call_service(
+                &registry,
+                &mut memory,
+                "GetModuleHandleExA",
+                4,
+                image_base,
+                0x10300
+            ),
+            0
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+        assert!(memory.read_u8(raw_base).is_err());
+        assert_eq!(memory.read_u8(exclusive_base), Ok(b'M'));
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 0);
+        assert_eq!(free_library_service(&registry, &mut memory, image), 1);
+        assert!(memory.read_u8(image_base).is_err());
+        assert_eq!(free_library_service(&registry, &mut memory, exclusive), 1);
+        assert!(modules.data.lock().unwrap().mappings.is_empty());
+        let later = load(&mut memory, "LoadLibraryExA", 0x10000, 0, 0x2);
+        assert_ne!(handle, later);
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 0);
+        assert_eq!(free_library_service(&registry, &mut memory, later), 1);
+        for (file, flags, error) in [
+            (1, 0, 87),
+            (0, 0x42, 87),
+            (0, 0x1, 50),
+            (0, 0x10, 50),
+            (0, 0x80, 50),
+            (0, 0x8000_0000, 50),
+        ] {
+            assert_eq!(load(&mut memory, "LoadLibraryExA", 0x10000, file, flags), 0);
+            assert_eq!(state.last_error(0), error);
+        }
+    }
+
+    #[test]
+    fn load_library_ex_cannot_create_data_mapping_during_detach() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "transition.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        put32(&mut bytes, OPTIONAL + 16, CODE_RVA);
+        store.insert("transition.dll", bytes, &registry).unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        memory.write_bytes(0x10000, b"transition.dll\0").unwrap();
+        let start = |memory: &mut GuestMemory, symbol: &str, first, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, first);
+            cpu.set(Register::R8, flags);
+            registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(symbol.to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+        };
+        let modules = registry.module_catalog.get().unwrap();
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start(&mut memory, "LoadLibraryExA", 0x10000, 0)
+        else {
+            panic!("fixture has an attach callback");
+        };
+        assert_eq!(entry, preferred_base + u64::from(CODE_RVA));
+        // Simulate the callback dispatcher's reentrant service call before
+        // delivering the guest's TRUE attach result.
+        assert!(matches!(
+            start(&mut memory, "LoadLibraryExA", 0x10000, 0x2),
+            CallbackStart::Return(0)
+        ));
+        assert_eq!(state.last_error(0), ERROR_NOT_SUPPORTED);
+        assert!(matches!(task.resume(1, 0, &mut memory).unwrap(),
+            crate::imports::CallbackStep::Return(handle) if handle == preferred_base));
+
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start(&mut memory, "FreeLibrary", preferred_base, 0)
+        else {
+            panic!("fixture has a detach callback");
+        };
+        assert_eq!(entry, preferred_base + u64::from(CODE_RVA));
+        assert!(
+            !modules
+                .references
+                .lock()
+                .unwrap()
+                .is_loaded(&memory, preferred_base)
+        );
+        for flags in [0, 0x2, 0x20, 0x40] {
+            assert!(matches!(
+                start(&mut memory, "LoadLibraryExA", 0x10000, flags),
+                CallbackStart::Return(0)
+            ));
+            assert_eq!(state.last_error(0), ERROR_NOT_SUPPORTED);
+        }
+        assert!(modules.data.lock().unwrap().mappings.is_empty());
+        assert!(matches!(
+            task.resume(1, 0, &mut memory).unwrap(),
+            crate::imports::CallbackStep::Return(1)
+        ));
+        assert!(modules.handle_for_normalized("transition.dll").is_none());
+
+        // The same authorized snapshot is available once detach completes.
+        let CallbackStart::Return(handle) = start(&mut memory, "LoadLibraryExA", 0x10000, 0x2)
+        else {
+            panic!("data view must not start an initializer");
+        };
+        assert_eq!(handle & 3, 1);
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+    }
+
+    #[test]
+    fn load_library_ex_searches_only_selected_provisioned_locations() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "scope.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        store
+            .insert_at(
+                crate::module_store::ProvisionedModuleLocation::System,
+                "scope.dll",
+                bytes,
+                &registry,
+            )
+            .unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        memory.write_bytes(0x10000, b"scope.dll\0").unwrap();
+        let load = |memory: &mut GuestMemory, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, 0x10000);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name("LoadLibraryExA".to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("fixture has no entry point"),
+            }
+        };
+        assert_eq!(load(&mut memory, 0x200), 0);
+        assert_eq!(state.last_error(0), 126);
+        assert_eq!(load(&mut memory, 0x200 | 0x2), 0);
+        assert_eq!(state.last_error(0), 126);
+        let data = load(&mut memory, 0x800 | 0x2);
+        assert_ne!(data, 0);
+        let executable = load(&mut memory, 0);
+        assert_eq!(executable, preferred_base);
+        // A system snapshot has a synthetic System32 path in both ABI forms.
+        let path = "c:\\windows\\system32\\scope.dll";
+        let narrow = call_service(&registry, &mut memory, "GetModuleFileNameA", executable, 0x10100, 64);
+        assert_eq!(narrow, path.len() as u64);
+        let mut actual = vec![0u8; path.len() + 1];
+        memory.read_bytes(0x10100, &mut actual).unwrap();
+        assert_eq!(&actual[..path.len()], path.as_bytes());
+        assert_eq!(actual[path.len()], 0);
+        let wide = call_service(&registry, &mut memory, "GetModuleFileNameW", executable, 0x10200, 64);
+        assert_eq!(wide, path.len() as u64);
+        for (i, ch) in path.encode_utf16().chain(std::iter::once(0)).enumerate() {
+            assert_eq!(memory.read_u16(0x10200 + (i as u64)*2).unwrap(), ch);
+        }
+
+        // Existing executable reference takes precedence over search filters
+        // and data mappings, even if the requested search location differs.
+        assert_eq!(load(&mut memory, 0x200 | 0x40), executable);
+        assert_eq!(free_library_service(&registry, &mut memory, data), 1);
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            executable
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(load(&mut memory, 0x1000), preferred_base);
+        assert_eq!(
+            free_library_service(&registry, &mut memory, preferred_base),
+            1
+        );
+    }
+
+    #[test]
+    fn wave108_runtime_image_identity_and_wide_scope() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "scope.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        // Identity mismatch must not admit a snapshot or mark it as runtime.
+        assert!(store.insert_runtime_image("wrong.dll".to_owned(), bytes.clone(), &registry).is_err());
+        assert!(store.get("wrong.dll").is_none());
+        assert!(!store.is_runtime_image("wrong.dll"));
+        store.insert_runtime_image("scope.dll".to_owned(), bytes, &registry).unwrap();
+        assert!(store.is_runtime_image("SCOPE.DLL"));
+        assert!(!store.is_system_fixture("scope.dll"));
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        let wide: Vec<u8> = "scope.dll\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        memory.write_bytes(0x10000, &wide).unwrap();
+        let load = |memory: &mut GuestMemory, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, 0x10000);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name("LoadLibraryExW".to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("fixture has no entry point"),
+            }
+        };
+        assert_eq!(load(&mut memory, 0x200), 0);
+        assert_eq!(state.last_error(0), 126);
+        assert_eq!(load(&mut memory, 0x200 | 0x2), 0);
+        assert_eq!(state.last_error(0), 126);
+        let data = load(&mut memory, 0x800 | 0x2);
+        assert_ne!(data, 0);
+        let executable = load(&mut memory, 0);
+        assert_eq!(executable, preferred_base);
+        // Existing executable reference takes precedence over search filters
+        // and data mappings, even if the requested search location differs.
+        assert_eq!(load(&mut memory, 0x200 | 0x40), executable);
+        assert_eq!(free_library_service(&registry, &mut memory, data), 1);
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleW", 0x10000, 0, 0),
+            executable
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleW", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(load(&mut memory, 0x1000), preferred_base);
+        assert_eq!(
+            free_library_service(&registry, &mut memory, preferred_base),
+            1
+        );
+    }
+
+    #[test]
+    fn guest_module_references_control_dynamic_export_lifetime() {
+        let mut registry = ImportRegistry::new();
+        registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
+        registry
+            .try_ordinal_alias(UCRT, "SyntheticOrdinalExport", 42)
+            .unwrap();
+        registry.register(UCRT, "OtherSyntheticExport", |_, _, _| Ok(43));
+        assert!(
+            registry
+                .try_ordinal_alias(UCRT, "OtherSyntheticExport", 42)
+                .is_err()
+        );
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x10000, b"UCRTBASE\0").unwrap();
+        memory.write_bytes(0x10100, b"sqrt\0").unwrap();
+        memory.write_bytes(0x10200, b"/unknown.dll\0").unwrap();
+        memory.write_bytes(0x10300, b"Ordinal#42\0").unwrap();
+        let call = |memory: &mut GuestMemory, symbol: &str, first, second| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, first);
+            cpu.set(Register::Rdx, second);
+            let service = registry
+                .resolve(LOADER_API, &ImportName::Name(symbol.to_owned()))
+                .unwrap();
+            (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+        };
+        // `LoadLibrary` is a callback task now: its start closure answers the
+        // already-loaded and unknown-name cases immediately, so the test can
+        // assert the returned value without guest-code execution.
+        let load_library = |memory: &mut GuestMemory, first| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, first);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name("LoadLibraryA".to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10F00,
+                )
+                .unwrap()
+            {
+                crate::imports::CallbackStart::Return(value) => value,
+                crate::imports::CallbackStart::Call { .. } => {
+                    panic!("built-in module loads never start guest initializers")
+                }
+            }
+        };
+        assert_eq!(load_library(&mut memory, 0x10200), 0);
+        let handle = call(&mut memory, "GetModuleHandleA", 0x10000, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(load_library(&mut memory, 0x10000), handle);
+        let export = call(&mut memory, "GetProcAddress", handle, 0x10100);
+        let ordinal = call(&mut memory, "GetProcAddress", handle, 42);
+        assert!(registry.is_service_trampoline(ordinal));
+        assert_ne!(ordinal, export);
+        assert_eq!(call(&mut memory, "GetProcAddress", handle, 43), 0);
+        assert_eq!(call(&mut memory, "GetProcAddress", handle, 0x10300), 0);
+        assert!(registry.is_service_trampoline(export));
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+        assert!(registry.is_service_trampoline(export));
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+        assert!(!registry.is_service_trampoline(export));
+        assert!(!registry.is_service_trampoline(ordinal));
+        assert_eq!(call(&mut memory, "GetModuleHandleA", 0x10000, 0), 0);
+        assert_eq!(call(&mut memory, "GetProcAddress", handle, 0x10100), 0);
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 0);
+        assert_eq!(load_library(&mut memory, 0x10000), handle);
+        assert_ne!(call(&mut memory, "GetProcAddress", handle, 0x10100), 0);
+        let ordinal = call(&mut memory, "GetProcAddress", handle, 42);
+        let mut cpu = CpuState::new(ordinal, 0x10400);
+        memory.write_u64(0x10400, 0x1234).unwrap();
+        registry.dispatch(ordinal, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.get(Register::Rax), 42);
+        assert_eq!(cpu.rip, 0x1234);
+    }
+
+    #[test]
+    fn unwound_dynamic_module_leaves_no_catalog_or_memory_state() {
+        let mut registry = ImportRegistry::new();
+        registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let modules = registry.module_catalog.clone();
+        let base = 0x180_0000_0000;
+        modules
+            .get()
+            .expect("built-in module catalog")
+            .register_dynamic(crate::services::modules::DynamicModuleRegistration {
+                name: "synthetic_failed.dll".to_owned(),
+                base,
+                size: 0x1000,
+                exports: None,
+
+                detach: None,
+
+                batch_members: Vec::new(),
+            })
+            .expect("fresh registration");
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(base, base + 0x1000)
+            .unwrap();
+        {
+            let catalog = modules.get().expect("built-in module catalog");
+            let references = catalog.references.lock().expect("module references");
+            assert!(references.is_loaded(&memory, base));
+        }
+        // The failed-attach unwind path: catalog removal, then memory release.
+        let catalog = modules.get().expect("built-in module catalog");
+        assert_eq!(
+            catalog.remove_dynamic(base).as_deref(),
+            Some("synthetic_failed.dll")
+        );
+        assert!(memory.release_module_image(base));
+        // The name no longer resolves anywhere, and the memory is gone.
+        assert!(
+            catalog
+                .handle_for_normalized("synthetic_failed.dll")
+                .is_none()
+        );
+        assert!(memory.read_u64(base).is_err());
+        // The name can register again: the batch is fully unwound.
+        assert!(
+            catalog
+                .register_dynamic(crate::services::modules::DynamicModuleRegistration {
+                    name: "synthetic_failed.dll".to_owned(),
+                    base,
+                    size: 0x1000,
+                    exports: None,
+                    detach: None,
+                    batch_members: Vec::new(),
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn clean_references_drops_count_and_pin() {
+        let mut registry = ImportRegistry::new();
+        registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let modules = registry.module_catalog.clone();
+        let base = 0x180_0000_0000u64;
+        modules
+            .register_dynamic_module(crate::services::modules::DynamicModuleRegistration {
+                name: "synthetic_clean.dll".to_owned(),
+                base,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            })
+            .expect("fresh registration");
+        let catalog = modules.get().expect("built-in module catalog");
+        {
+            let references = catalog.references.lock().expect("module references");
+            assert!(references.counts.contains_key(&base));
+        }
+        catalog.clean_references(base);
+        let references = catalog.references.lock().expect("module references");
+        assert!(!references.counts.contains_key(&base));
+        assert!(!references.pinned.contains(&base));
+    }
+
+    #[test]
+    fn the_module_file_name_answers_the_program_path_with_truncation() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state
+            .set_program_arguments(&["c:\\games\\probe.exe"])
+            .unwrap();
+        register_standard_services(&mut registry, state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x20000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.main_image = Some(MainImage {
+            base: 0x150000000,
+            size: 0x1000,
+            entry_point: 0x150001000,
+        });
+        let narrow_length;
+        let wide_length;
+        let truncated_length;
+        let foreign;
+        {
+            let memory = &mut memory;
+            let mut call = |symbol: &str, module, buffer, capacity| {
+                let mut cpu = CpuState::default();
+                cpu.set(Register::Rcx, module);
+                cpu.set(Register::Rdx, buffer);
+                cpu.set(Register::R8, capacity);
+                let service = registry
+                    .resolve(LOADER_API, &ImportName::Name(symbol.to_owned()))
+                    .unwrap();
+                (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+            };
+            narrow_length = call("GetModuleFileNameA", 0, 0x20000, 64);
+            wide_length = call("GetModuleFileNameW", 0x150000000, 0x20100, 64);
+            truncated_length = call("GetModuleFileNameA", 0, 0x20200, 8);
+            foreign = call("GetModuleFileNameA", 0xdead0000, 0x20000, 64);
+        }
+        // The narrow form copies the whole path and answers its length.
+        let length = narrow_length;
+        assert_eq!(length, 18);
+        let mut bytes = [0u8; 20];
+        memory.read_bytes(0x20000, &mut bytes).unwrap();
+        assert_eq!(&bytes[..18], b"c:\\games\\probe.exe");
+        assert_eq!(bytes[18], 0);
+        // The wide form counts wide units; the main-image handle is the
+        // module itself.
+        assert_eq!(wide_length, 18);
+        assert_eq!(memory.read_u16(0x20100).unwrap(), u16::from(b'c'));
+        // A small buffer truncates, terminates and answers the capacity
+        // with ERROR_INSUFFICIENT_BUFFER - the documented truncation form.
+        assert_eq!(truncated_length, 8);
+        let mut small = [0u8; 8];
+        memory.read_bytes(0x20200, &mut small).unwrap();
+        assert_eq!(&small[..7], b"c:\\game");
+        assert_eq!(small[7], 0);
+        // A foreign module does not exist here.
+        assert_eq!(foreign, 0);
+    }
+    #[test]
+    fn disable_thread_notifications_preserves_process_detach_and_rejects_tls() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+        let modules = registry.module_catalog.get().unwrap();
+        let base = 0x180000000;
+        modules.register_dynamic(DynamicModuleRegistration {
+            name: "notifications.dll".into(), base, size: 0x1000, exports: None,
+            detach: Some(DetachInit { tls_callbacks: Vec::new(), dll_main: base + 0x100 }),
+            batch_members: Vec::new(),
+        }).unwrap();
+        let mut memory = GuestMemory::new();
+        assert_eq!(modules.begin_thread_notification(Some(u64::MAX)).unwrap().len(), 1);
+        modules.end_thread_notification();
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", base, 0, 0), 1);
+        assert!(modules.begin_thread_notification(Some(u64::MAX)).unwrap().is_empty());
+        assert!(modules.begin_thread_notification(None).unwrap().is_empty());
+        assert_eq!(modules.detach_init(base).unwrap().dll_main, base + 0x100);
+        memory.record_runtime_tls_slot(base, 0x30000, 0, None);
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", base, 0, 0), 0);
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", 0, 0, 0), 0);
+    }
+

@@ -1,0 +1,548 @@
+#[cfg(test)]
+mod phoenix_queue_completion_tests {
+    use super::*;
+
+    #[test]
+    fn pending_worker_completion_results_survive_until_drain() {
+        let mut queues = QueueHandles::default();
+        queues.completed_run_results.push((0x1000, 0));
+        queues.completed_run_results.push((0x2000, 0x8000_4004));
+        let results = std::mem::take(&mut queues.completed_run_results);
+        assert_eq!(results, vec![(0x1000, 0), (0x2000, 0x8000_4004)]);
+        assert!(queues.completed_run_results.is_empty());
+    }
+
+    use crate::cpu::CpuState;
+    use crate::import_table::ImportName;
+    use crate::memory::MemoryPermissions;
+    use crate::services::{MockClock, register_standard_services};
+
+    #[test]
+    fn composite_queue_preserves_source_port_modes() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x1800);
+        let create = registry
+            .binding(MODULE, "XTaskQueueCreate")
+            .unwrap()
+            .handler
+            .clone();
+        let get_port = registry
+            .binding(MODULE, "XTaskQueueGetPort")
+            .unwrap()
+            .handler
+            .clone();
+        let composite = registry
+            .binding(MODULE, "XTaskQueueCreateComposite")
+            .unwrap()
+            .handler
+            .clone();
+        let close = registry
+            .binding(MODULE, "XTaskQueueCloseHandle")
+            .unwrap()
+            .handler
+            .clone();
+
+        // Queue 1: (IMMEDIATE, MANUAL), Queue 2: (MANUAL, IMMEDIATE)
+        assert_eq!(
+            create(
+                &Win64Args {
+                    rcx: u64::from(IMMEDIATE),
+                    rdx: u64::from(MANUAL),
+                    r8: 0x1000,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let q1 = memory.read_u64(0x1000).unwrap();
+        assert_eq!(
+            create(
+                &Win64Args {
+                    rcx: u64::from(MANUAL),
+                    rdx: u64::from(IMMEDIATE),
+                    r8: 0x1008,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let q2 = memory.read_u64(0x1008).unwrap();
+
+        assert_eq!(
+            get_port(
+                &Win64Args {
+                    rcx: q1,
+                    rdx: 0,
+                    r8: 0x1010,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let p_imm = memory.read_u64(0x1010).unwrap();
+        assert_eq!(
+            get_port(
+                &Win64Args {
+                    rcx: q2,
+                    rdx: 0,
+                    r8: 0x1018,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let p_man = memory.read_u64(0x1018).unwrap();
+
+        assert_eq!(
+            composite(
+                &Win64Args {
+                    rcx: p_imm,
+                    rdx: p_man,
+                    r8: 0x1020,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let comp = memory.read_u64(0x1020).unwrap();
+        assert_eq!(
+            state.gdk_queues.lock().unwrap().queues[&comp].modes,
+            [IMMEDIATE, MANUAL]
+        );
+        let _ = close(
+            &Win64Args {
+                rcx: q1,
+                rdx: 0,
+                r8: 0,
+                r9: 0,
+                rsp: 0x1800,
+            },
+            &mut cpu,
+            &mut memory,
+        );
+        let _ = close(
+            &Win64Args {
+                rcx: q2,
+                rdx: 0,
+                r8: 0,
+                r9: 0,
+                rsp: 0x1800,
+            },
+            &mut cpu,
+            &mut memory,
+        );
+        assert!(state.gdk_queues.lock().unwrap().contains(comp));
+    }
+
+    #[test]
+    fn immediate_mode_and_monitors_and_waiters_and_time_sensitivity() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x3000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x1800);
+
+        // Thread time sensitivity
+        let set_ts = registry
+            .binding(MODULE, "XThreadSetTimeSensitive")
+            .unwrap()
+            .handler
+            .clone();
+        let is_ts = registry
+            .binding(MODULE, "XThreadIsTimeSensitive")
+            .unwrap()
+            .handler
+            .clone();
+        let assert_not_ts = registry
+            .binding(MODULE, "XThreadAssertNotTimeSensitive")
+            .unwrap()
+            .handler
+            .clone();
+        let base_args = Win64Args {
+            rcx: 0,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0x1800,
+        };
+        assert_eq!(is_ts(&base_args, &mut cpu, &mut memory).unwrap(), 0);
+        assert_eq!(
+            set_ts(
+                &Win64Args {
+                    rcx: 1,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(is_ts(&base_args, &mut cpu, &mut memory).unwrap(), 1);
+        assert_eq!(
+            set_ts(
+                &Win64Args {
+                    rcx: 0,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(is_ts(&base_args, &mut cpu, &mut memory).unwrap(), 0);
+        assert_eq!(assert_not_ts(&base_args, &mut cpu, &mut memory).unwrap(), 0);
+
+        // Immediate mode + monitor registration
+        let create = registry
+            .binding(MODULE, "XTaskQueueCreate")
+            .unwrap()
+            .handler
+            .clone();
+        assert_eq!(
+            create(
+                &Win64Args {
+                    rcx: u64::from(IMMEDIATE),
+                    rdx: u64::from(MANUAL),
+                    r8: 0x1000,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let q = memory.read_u64(0x1000).unwrap();
+
+        let reg_mon = registry
+            .binding(MODULE, "XTaskQueueRegisterMonitor")
+            .unwrap()
+            .handler
+            .clone();
+        let unreg_mon = registry
+            .binding(MODULE, "XTaskQueueUnregisterMonitor")
+            .unwrap()
+            .handler
+            .clone();
+        assert_eq!(
+            reg_mon(
+                &Win64Args {
+                    rcx: q,
+                    rdx: 0x55,
+                    r8: 0x3000,
+                    r9: 0x1008,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let mon_token = memory.read_u64(0x1008).unwrap();
+        assert_ne!(mon_token, 0);
+
+        // Submit to IMMEDIATE port 0: monitor fires first, then immediate callback
+        let start = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueSubmitCallback".into()),
+                &Win64Args {
+                    rcx: q,
+                    rdx: 0,
+                    r8: 0x77,
+                    r9: 0x3000,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap();
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = start
+        else {
+            panic!("expected monitor + immediate call chain");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args, [0x55, q, 0, 0]);
+        let CallbackStep::Call { entry, args } = task.resume(0, 0, &mut memory).unwrap() else {
+            panic!("expected immediate callback after monitor");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args, [0x77, 0, 0, 0]);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+
+        // Unregister monitor and verify only immediate callback runs
+        assert_eq!(
+            unreg_mon(
+                &Win64Args {
+                    rcx: q,
+                    rdx: mon_token,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let start = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueSubmitCallback".into()),
+                &Win64Args {
+                    rcx: q,
+                    rdx: 0,
+                    r8: 0x88,
+                    r9: 0x3000,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap();
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = start
+        else {
+            panic!("expected immediate callback");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args, [0x88, 0, 0, 0]);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+
+        // Waiter registration on MANUAL port 1 with auto-reset event
+        let create_event = registry
+            .binding("kernel32.dll", "CreateEventW")
+            .unwrap()
+            .handler
+            .clone();
+        let set_event = registry
+            .binding("kernel32.dll", "SetEvent")
+            .unwrap()
+            .handler
+            .clone();
+        let ev = create_event(
+            &Win64Args {
+                rcx: 0,
+                rdx: 0,
+                r8: 0,
+                r9: 0,
+                rsp: 0x1800,
+            },
+            &mut cpu,
+            &mut memory,
+        )
+        .unwrap();
+        assert_ne!(ev, 0);
+
+        let reg_waiter = registry
+            .binding(MODULE, "XTaskQueueRegisterWaiter")
+            .unwrap()
+            .handler
+            .clone();
+        let unreg_waiter = registry
+            .binding(MODULE, "XTaskQueueUnregisterWaiter")
+            .unwrap()
+            .handler
+            .clone();
+        memory.write_u64(0x1828, 0x3000).unwrap();
+        memory.write_u64(0x1830, 0x1028).unwrap();
+        assert_eq!(
+            reg_waiter(
+                &Win64Args {
+                    rcx: q,
+                    rdx: 1,
+                    r8: ev,
+                    r9: 0x99,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let waiter_token = memory.read_u64(0x1028).unwrap();
+        assert_ne!(waiter_token, 0);
+
+        // Unsignaled event -> dispatch returns 0
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: q,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+
+        // Signal event -> dispatch fires waiter once
+        assert_eq!(
+            set_event(
+                &Win64Args {
+                    rcx: ev,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            1
+        );
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueDispatch".into()),
+                &Win64Args {
+                    rcx: q,
+                    rdx: 1,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("expected waiter callback on dispatch");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args, [0x99, 0, 0, 0]);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(1)
+        ));
+
+        // Auto-reset consumed signal -> second dispatch returns 0
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: q,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+
+        // Unregister waiter, signal again -> dispatch returns 0
+        assert_eq!(
+            unreg_waiter(
+                &Win64Args {
+                    rcx: q,
+                    rdx: waiter_token,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            set_event(
+                &Win64Args {
+                    rcx: ev,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: q,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+    }
+}

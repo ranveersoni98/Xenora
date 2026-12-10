@@ -430,7 +430,7 @@ fn install_metal_backend(
         let mut expected_t:Vec<_>=pa.texture_bindings.iter().map(|b|b.texture).collect();expected_t.sort_unstable();expected_t.dedup();
         let mut expected_s:Vec<_>=pa.texture_bindings.iter().map(|b|b.sampler_index).collect();expected_s.sort_unstable();expected_s.dedup();
         if prepared.fragment_texture_slots!=expected_t||prepared.fragment_sampler_slots!=expected_s||!prepared.vertex_texture_slots.is_empty()||!prepared.vertex_sampler_slots.is_empty(){
-            return Err(GraphicsError::BackendError("V46 texture/sampler Metal reflection mismatch".into()));
+            return Err(GraphicsError::BackendError(format!("V46 texture/sampler Metal reflection mismatch: fragment textures reflected={:?} expected={expected_t:?}; fragment samplers reflected={:?} expected={expected_s:?}; vertex textures={:?} vertex samplers={:?}",prepared.fragment_texture_slots,prepared.fragment_sampler_slots,prepared.vertex_texture_slots,prepared.vertex_sampler_slots)));
         }
         Ok(CompiledRdna2Pipeline{uses_textures:!expected_t.is_empty(),msl:compiled.msl,prepared:Some(prepared as Arc<dyn std::any::Any+Send+Sync>)})
     },move |draw| {

@@ -1413,6 +1413,10 @@ fn lift(
     // at each resource SGPR (8-word tags), for sequential SRV reuse.
     let mut live_texture: [Option<u8>; 256] = [None; 256];
     let mut saved_exec=[false;53];
+    // V77-D: per-lane predicate value carried by a saved mask pair
+    // (exec copy = 1.0; andn2 exec,~cmp save = 1-cmp), consumed when
+    // the pair is moved into VCC for a branch.
+    let mut mask_pair_predicate: [Option<Value>; 53] = [None; 53];
     let mut exec_expanded=false;
 
     // PHOENIX_V70_INTERPOLATION: first-phase results are in flight.
@@ -1815,7 +1819,7 @@ fn lift(
             Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..}|Instruction::NativeScalarPointerLoadReg{dst,dwords,..}=>Some((dst,dwords)),
             _=>None,
         };
-        if let Some((dst,n))=write{for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(106){saved_exec[r/2]=false;}}
+        if let Some((dst,n))=write{for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(106){saved_exec[r/2]=false;mask_pair_predicate[r/2]=None;}}
         if exec_expanded && matches!(instruction,Instruction::Export{..}|Instruction::NativeCompressedExport{..}|Instruction::EndProgram){return Err(error("V51 WQM not restored before export or termination"));}
         match instruction {
             // PHOENIX_V70_EXEC_REGION: EXEC-setting compares. The mixed
@@ -2101,12 +2105,18 @@ fn lift(
                 }
                 live_texture[d]=None;
                 saved_exec[d/2]=true;
+                if let Some(pred) = lane_vcc {
+                    let one = ir.push(None, Op::Constant(0x3f800000));
+                    mask_pair_predicate[d/2] = Some(ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, pred)));
+                }
             }
             Instruction::NativeMaskPair{dst,src,wqm} if !exporting => {
                 if synthetic||stage!=Stage::Pixel{return Err(error("V51 mask proof requires explicit pixel ABI"));}
                 if wqm {
                     if dst!=126||src!=126||exec_expanded{return Err(error("V51 unsupported WQM mask source"));}
                     exec_expanded=true;
+                } else if dst==126 && src==126 {
+                    // s_mov_b64 exec, exec: no-op.
                 } else if dst==126 {
                     if src>104||src%2!=0||!saved_exec[usize::from(src)/2]{return Err(error("V51 EXEC restore without original-mask proof"));}
                     exec_expanded=false;
@@ -2147,7 +2157,23 @@ fn lift(
                         return Err(error("V51 saved EXEC overlaps pending or typed resource"));
                     }
                     saved_exec[d/2]=true;
+                    mask_pair_predicate[d/2]=Some(ir.push(Some(offset),Op::Constant(0x3f800000)));
                     for r in d..d+2{scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;scalar_computed[r]=None;desc_consumed[r]=true;}
+                } else if dst==106 && !wqm {
+                    // s_mov_b64 vcc, saved_pair: branch predicate becomes
+                    // the predicate the saved pair carries.
+                    if src==126 {
+                        lane_vcc=Some(ir.push(Some(offset),Op::Constant(0x3f800000)));
+                    } else if src<=104 && src%2==0 {
+                        lane_vcc=Some(mask_pair_predicate[usize::from(src)/2].ok_or_else(||error("V51 mask pair to VCC without predicate provenance"))?);
+                    } else { return Err(error("V51 unsupported mask pair to VCC")); }
+                } else if src==106 && !exec_expanded && dst<=104 && dst%2==0 {
+                    // s_mov_b64 saved, vcc: pair now carries lane_vcc.
+                    let d=usize::from(dst);
+                    let pred=lane_vcc.ok_or_else(||error("V51 mask pair save of unbound VCC"))?;
+                    if scalar_pending[d..d+2].iter().any(|p|*p){return Err(error("V51 saved VCC overlaps pending scalar"));}
+                    for r in d..d+2{scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;scalar_computed[r]=None;desc_consumed[r]=true;}
+                    mask_pair_predicate[d/2]=Some(pred);
                 } else {return Err(error("V51 unsupported mask pair in raster lowering"));}
             }
             Instruction::VectorUnaryVop3 { op, dst, src }

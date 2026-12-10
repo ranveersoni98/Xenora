@@ -3207,11 +3207,31 @@ fn vop3_cndmask_vgpr(
     // single bit 18 (0 = vcc_lo, 1 = vcc_hi in the 9-bit field); the
     // selector form (106 = vcc_lo) is also accepted as the same mask.
     // vcc_hi (1/107) is not modeled by the lifter's single predicate and
-    // stays rejected.
+    // stays rejected. Sources use the full VOP3 selector space: VGPR
+    // (256+), normal SGPR, float inline constants (240-248), and inline
+    // zero (128). Literal-source forms (selector 255, 12 bytes) stay
+    // rejected here.
+    fn cndmask_source(
+        mnemonic: &'static str,
+        selector: u32,
+    ) -> Result<VectorSource, DecodeErrorKind> {
+        Ok(match selector {
+            0..=105 => VectorSource::Scalar(selector as u8),
+            256..=511 => VectorSource::Register(selector as u8),
+            128 => VectorSource::Immediate(0),
+            240..=248 => {
+                VectorSource::Immediate(phoenix_v13_fp32_inline(selector).unwrap())
+            }
+            _ => {
+                return Err(unsupported(
+                    mnemonic,
+                    "expected VGPR, normal SGPR, float inline or zero sources",
+                ))
+            }
+        })
+    }
     if first & 0xff00 != 0
         || second >> 27 != 0
-        || src0 < 256
-        || src1 < 256
         || !(src2 == 0 || src2 == u32::from(VCC_LO))
     {
         return Err(unsupported(
@@ -3222,8 +3242,8 @@ fn vop3_cndmask_vgpr(
     Ok(Instruction::VectorCndmaskVop3 {
         op,
         dst: first as u8,
-        src0: src0 as u8,
-        src1: src1 as u8,
+        src0: cndmask_source(op.assembly_name(), src0)?,
+        src1: cndmask_source(op.assembly_name(), src1)?,
     })
 }
 

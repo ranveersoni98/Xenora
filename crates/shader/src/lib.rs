@@ -6684,7 +6684,16 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         dst,
                         src0,
                         src1,
-                    } => (op.base(), dst, src0, src1),
+                    } => {
+                        // Wave path: only VGPR cndmask sources are modeled
+                        // here; scalar/immediate sources are refused rather
+                        // than miscompiled (the graphics lifter handles them).
+                        let reg = |s: VectorSource| match s {
+                            VectorSource::Register(r) => Ok(r),
+                            _ => Err(error("wave cndmask requires VGPR sources")),
+                        };
+                        (op.base(), dst, reg(src0)?, reg(src1)?)
+                    }
                     Instruction::VectorCarryVop3 {
                         op,
                         dst,

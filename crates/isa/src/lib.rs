@@ -622,12 +622,13 @@ pub enum Instruction {
         src1: u8,
     },
     /// VOP3A conditional select with an explicit vcc_lo lane mask in SRC2.
-    /// Numeric sources are VGPRs and all modifiers are clear.
+    /// Sources use the full VOP3 selector space (VGPR, normal SGPR, and
+    /// float inline constants); all modifiers are clear.
     VectorCndmaskVop3 {
         op: VectorCndmaskVop3Op,
         dst: u8,
-        src0: u8,
-        src1: u8,
+        src0: VectorSource,
+        src1: VectorSource,
     },
     /// VOP3_SDST carry arithmetic with vcc_lo as both the explicit carry-out
     /// destination and the SRC2 carry-in mask. Numeric sources are VGPRs.
@@ -2064,7 +2065,7 @@ impl fmt::Display for Instruction {
             Self::VectorCndmaskVop3 {
                 dst, src0, src1, ..
             } => {
-                write!(formatter, " v{dst}, v{src0}, v{src1}, vcc_lo")
+                write!(formatter, " v{dst}, {src0}, {src1}, vcc_lo")
             }
             Self::VectorCarryVop3 {
                 dst,

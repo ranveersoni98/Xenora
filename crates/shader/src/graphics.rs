@@ -2989,7 +2989,20 @@ fn lift(
                     let cb=abi.scalar_buffers.iter().any(|b|usize::from(b.sgpr)==cursor);
                     let tex=abi.texture_bindings.iter().any(|b|usize::from(b.resource)==cursor);
                     let samp=abi.texture_bindings.iter().any(|b|usize::from(b.sampler)==cursor);
-                    let span=match (cb,tex,samp){(true,false,false)|(false,false,true)=>4,(false,true,false)=>8,(true,true,false) if words==8=>8,_=>return Err(error("V58 transfer lacks unique typed descriptor binding"))};
+                    // V77-D: a dynamic (tag code >= 8) 4-word transfer into
+                    // a quad that is both an 8-word texture resource base
+                    // and exactly one binding's sampler quad is a sampler
+                    // transfer: texture transfers are 8 words, and the
+                    // consumer resolves the sampler statically by its
+                    // (resource, sampler) pair. Static transfers keep the
+                    // strict unique-binding rule below.
+                    let dynamic_sampler_span = words==4 && tag_code.is_some_and(|c|c>=8) && abi.texture_bindings.iter().filter(|b|usize::from(b.sampler)==cursor).count()==1;
+                    let span=match (cb,tex,samp){(true,false,false)|(false,false,true)=>4,(false,true,false)=>8,(true,true,false) if words==8=>8,(false,true,true) if dynamic_sampler_span=>4,_=>{
+                        if std::env::var_os("XENORA_V58_TRACE").is_some() {
+                            eprintln!("[v58-trace] offset={offset:#x} dst=s{dst} words={words} cursor=s{cursor} cb={cb} tex={tex} samp={samp} code_slot={code_slot:?} tag_code={tag_code:?} origin_slots={:?} tex_bindings={:?} scalar_buffers={:?}", abi.descriptor_origin_slots, abi.texture_bindings.iter().map(|b|(b.resource,b.sampler,b.texture,b.sampler_index)).collect::<Vec<_>>(), abi.scalar_buffers.iter().map(|b|(b.sgpr,b.slot)).collect::<Vec<_>>());
+                        }
+                        return Err(error("V58 transfer lacks unique typed descriptor binding"));
+                    }};
                     if cursor+span>dst+words{return Err(error("V58 incomplete descriptor transfer"));}
                     cursor+=span;
                 }

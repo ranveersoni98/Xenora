@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Native LZMS range/Huffman encoding with greedy LZ and delta matches.
 //! Format algorithms translated from wimlib 1.14.5, Eric Biggers, 2013-2016.
+//! See UPSTREAM.md for exact revision, per-file licenses and modifications.
 use super::*;
 use crate::memory::ensure_capacity;
 /// Failure to allocate encoder storage or an oversized block.

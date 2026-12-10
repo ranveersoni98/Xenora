@@ -2,6 +2,8 @@
 // Copyright (C) 2013-2016 Eric Biggers
 // Rust translation of wimlib src/lzms_decompress.c, src/lzms_common.c,
 // src/compress_common.c and include/wimlib/lzms_constants.h (wimlib 1.14.5).
+// Copyright (C) 2013-2016 Eric Biggers; see UPSTREAM.md for exact revision,
+// per-file licenses, retained notices and Xenora modifications.
 //! Safe raw-block LZMS decoding with adaptive Huffman and binary range coding.
 
 use crate::memory::resize_within_capacity;

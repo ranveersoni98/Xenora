@@ -78,9 +78,7 @@ struct InteractiveToolProcessTests {
         let started = expectationSignal()
         let error = process.start(binary: URL(fileURLWithPath: "/bin/cat"), arguments: [],
                                   environment: ProcessInfo.processInfo.environment) { _, data in
-            box.lock.lock()
-            box.text += String(decoding: data, as: UTF8.self)
-            box.lock.unlock()
+            box.lock.withLock { box.text += String(decoding: data, as: UTF8.self) }
             started.signal()
         }
         #expect(error == nil)
@@ -88,11 +86,11 @@ struct InteractiveToolProcessTests {
         process.writeLine("right")
         // Wait briefly for echoed lines (cat echoes stdin to stdout).
         for _ in 0..<50 {
-            box.lock.lock(); let snapshot = box.text; box.lock.unlock()
+            let snapshot = box.lock.withLock { box.text }
             if snapshot.contains("left") && snapshot.contains("right") { break }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        box.lock.lock(); let finalText = box.text; box.lock.unlock()
+        let finalText = box.lock.withLock { box.text }
         #expect(finalText.contains("left"))
         #expect(finalText.contains("right"))
         process.stop()

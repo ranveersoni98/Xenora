@@ -332,6 +332,26 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return Ok((Instruction::NativeReadFirstLane{dst:((first>>17)&255)as u8,src},len));
     }
 
+    // V77-D: NSA2 2D-array implicit-LOD sample (guest LLPC encoding:
+    // word0 low byte 0x2a = DIM_2D_ARRAY with NSA addressing; bits
+    // 19-12 differ between LLPC (0) and LLVM (0xC0) encodings and are
+    // masked out, as is bit 20). Three coordinate VGPRs: u in word1
+    // low byte, v and array slice in word2 bytes 0 and 1.
+    if first & 0xffe0_00ff == 0xf080_002a {
+        let second=word(bytes,8)?;
+        let extra=word(bytes,12)?;
+        let dst=(second>>8) as u8;let u=second as u8;
+        let resource=(((second>>16)&31)*4) as u8;
+        let sampler=(((second>>21)&31)*4) as u8;
+        let dmask=((first>>8)&15) as u8;
+        if second&0xfc00_0000!=0 || extra>>16!=0 || dmask==0 || resource>98 || sampler>102 || u16::from(dst)+dmask.count_ones() as u16>256 {
+            return Err(unsupported("image_sample_2darray","unsupported descriptor, flags or result span"));
+        }
+        let v=extra as u8;
+        let array=((extra>>8)&0xff) as u8;
+        return Ok((Instruction::NativeImageSample2dArray{dst,coords:[u,v,array],resource,sampler,dmask},12));
+    }
+
     // PHOENIX_V55_OPERANDS: GFX10 2D implicit LOD, with either contiguous
     // VADDR or exactly one NSA extension word. Not an LZ sample.
     if matches!(first & !0xf00, 0xf0800008 | 0xf080000a) {

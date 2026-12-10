@@ -489,6 +489,8 @@ enum Op {
     },
     // PHOENIX_V55_OPERANDS: implicit derivatives are evaluated by the fragment pipeline.
     Sample2dImplicit { u: Value, v: Value, texture_index: u8, sampler_index: u8 },
+    // V77-D: NSA2 implicit-LOD sample of a 2D-array texture.
+    Sample2dArray { u: Value, v: Value, array: Value, texture_index: u8, sampler_index: u8 },
     // PHOENIX_V70_IMAGE_LOAD: integer texel read (MIMG image_load), no
     // sampler or filtering; coordinates are raw texel indices.
     TexelLoad { u: Value, v: Value, slice: Option<Value>, texture_index: u8 },
@@ -662,7 +664,7 @@ pub fn compile_graphics_with_stage_abi(
     let has_sampling = pixel
         .values
         .iter()
-        .any(|(_, op)| matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::TexelLoad { .. }));
+        .any(|(_, op)| matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::Sample2dArray { .. } | Op::TexelLoad { .. }));
 
     let mut disassembly = String::new();
     for (name, instructions) in [("vertex", vertex_decoded), ("pixel", pixel_decoded)] {
@@ -811,6 +813,7 @@ pub fn compile_graphics_with_stage_abi(
                 .filter_map(|(_, op)| match op {
                     Op::TexelLoad { slice: Some(_), texture_index, .. } => Some(*texture_index),
                     Op::TexelLoadFail { texture_index, .. } => Some(*texture_index),
+                    Op::Sample2dArray { texture_index, .. } => Some(*texture_index),
                     _ => None,
                 })
                 .collect();
@@ -867,9 +870,9 @@ pub fn compile_graphics_with_stage_abi(
         .values
         .iter()
         .filter_map(|(_, op)| match op {
-            Op::Sample2d { sampler_index, .. } | Op::Sample2dImplicit { sampler_index, .. } => {
-                Some(*sampler_index)
-            }
+            Op::Sample2d { sampler_index, .. }
+            | Op::Sample2dImplicit { sampler_index, .. }
+            | Op::Sample2dArray { sampler_index, .. } => Some(*sampler_index),
             _ => None,
         })
         .collect();
@@ -1127,6 +1130,7 @@ fn phoenix_v70_vgpr_reads(instruction: Instruction) -> (Vec<u8>, bool) {
         }
         Instruction::ImageSampleL { coord, .. } => out.extend([coord, coord.wrapping_add(1), coord.wrapping_add(2)]),
         Instruction::NativeImageSample2d { coords, .. } => out.extend(coords),
+        Instruction::NativeImageSample2dArray { coords, .. } => out.extend(coords),
         Instruction::Export { sources, .. } => out.extend(sources),
         Instruction::NativeCompressedExport { sources, .. } => out.extend(sources),
         Instruction::Interpolate { coordinate, .. } => out.push(coordinate),
@@ -1266,7 +1270,7 @@ fn phoenix_v70_vgpr_write_span(instruction: Instruction) -> Option<(u8, u16)> {
         | Interpolate { dst, .. } | InterpolateMove { dst, .. } => (dst, 1),
         BufferLoad { data, .. } => (data, 4),
         ImageSampleLz { dst, dmask, .. } | ImageSampleL { dst, dmask, .. }
-        | NativeImageSample2d { dst, dmask, .. } => (dst, dmask.count_ones() as u16),
+        | NativeImageSample2d { dst, dmask, .. } | NativeImageSample2dArray { dst, dmask, .. } => (dst, dmask.count_ones() as u16),
         ImageLoad { dst, dmask, tfe, .. } => (dst, dmask.count_ones() as u16 + u16::from(tfe)),
         Export { .. } | NativeCompressedExport { .. } | VectorCompare { .. } | NativeCmpVop3Mixed { .. }
         | ScalarUnary { .. } | ScalarAlu { .. }
@@ -3085,6 +3089,40 @@ fn lift(
                         Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
                 }
             }
+            Instruction::NativeImageSample2dArray {dst,coords,resource,sampler,dmask}
+                if stage==Stage::Pixel && (dst>=2 || !pixel_span_reserved(dst, dmask.count_ones() as u16)) && !exporting => {
+                let binding = abi
+                    .texture_bindings
+                    .iter()
+                    .find(|binding| binding.resource == resource && binding.sampler == sampler)
+                    .ok_or_else(|| error("array sampling register pair is not mapped by the graphics ABI"))?;
+                for (base,count) in [(usize::from(resource),8usize),(usize::from(sampler),4usize)]{
+                    if base+count>scalar_values.len() || scalar_values[base..base+count].iter().any(Option::is_some)||scalar_immediate[base..base+count].iter().any(Option::is_some)||scalar_computed[base..base+count].iter().any(Option::is_some) || scalar_pending[base..base+count].iter().any(|v|*v){
+                        return Err(error("V46 sampled descriptor overwritten or pending"));
+                    }
+                    for r in base..base+count { desc_consumed[r] = true; }
+                }
+                let texture_index = live_texture[usize::from(resource)].unwrap_or(binding.texture);
+                let sampler_index = binding.sampler_index;
+                if !(1..=15).contains(&dmask) {
+                    return Err(error("image sample requires a nonempty RGBA mask"));
+                }
+                let dst_end = dst
+                    .checked_add(dmask.count_ones() as u8 - 1)
+                    .ok_or_else(|| error("image sample result span exceeds v255"))?;
+                let u=read(coords[0])?;
+                let v=read(coords[1])?;
+                let array=read(coords[2])?;
+                let sample=ir.push(Some(offset),Op::Sample2dArray{u,v,array,texture_index,sampler_index});
+                let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
+                for (register, component) in registers[usize::from(dst)..=usize::from(dst_end)]
+                    .iter_mut()
+                    .zip(channels)
+                {
+                    *register =
+                        Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
+                }
+            }
             // PHOENIX_V41_PACKED_EXPORT: lower the documented full RGBA
             // packed binary16 color export in the ordinary graphics compiler.
             Instruction::NativeCompressedExport { target, sources, done, valid_mask } => {
@@ -3576,6 +3614,10 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!("sample.2d.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v})"),
                 format!("tex{texture_index}.sample(samp{sampler_index}, float2({u}, {v}))"),
             ),
+            Op::Sample2dArray{u,v,array,texture_index,sampler_index} => (
+                format!("sample.2darray.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v}, {array})"),
+                format!("tex{texture_index}.sample(samp{sampler_index}, float3({u}, {v}, float({array})))"),
+            ),
             Op::TexelLoad{u,v,slice,texture_index} => (
                 format!("image_load.2d tex{texture_index}, ({u}, {v})"),
                 match slice {
@@ -3599,7 +3641,7 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             let _ = write!(ir, "{offset:04x}: ");
         }
         let _ = writeln!(ir, "{value} = {operation}");
-        let ty = if matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::TexelLoad { .. }) {
+        let ty = if matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::Sample2dArray { .. } | Op::TexelLoad { .. }) {
             "float4"
         } else {
             "float"

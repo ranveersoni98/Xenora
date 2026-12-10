@@ -27,6 +27,33 @@ fn service_provenance_enabled() -> bool {
     })
 }
 
+/// Opt-in trace flags are enabled by any present value except exactly "0";
+/// unset or "0" means off. Parsed once and cached so the per-service-call
+/// dispatch path pays one atomic load instead of an environment lookup.
+fn trace_flag_enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| value.as_os_str() != "0")
+}
+
+fn service_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| trace_flag_enabled("XENORA_SERVICE_TRACE"))
+}
+
+fn cxciii_graphics_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| trace_flag_enabled("XENORA_CXCIII_GRAPHICS_TRACE"))
+}
+
+fn config_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| trace_flag_enabled("XENORA_CONFIG_TRACE"))
+}
+
+fn fault_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| trace_flag_enabled("XENORA_FAULT_TRACE"))
+}
+
 std::thread_local! {
     static SERVICE_PROVENANCE_RING: std::cell::RefCell<std::collections::VecDeque<String>> =
         std::cell::RefCell::new(std::collections::VecDeque::new());
@@ -1481,9 +1508,7 @@ impl ImportRegistry {
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
         let descriptor = &self.handlers[service_idx];
 
-        let cxciii_trace =
-            std::env::var_os("XENORA_CXCIII_GRAPHICS_TRACE")
-                .is_some()
+        let cxciii_trace = cxciii_graphics_trace_enabled()
             && (
                 descriptor.module.contains("d3d12")
                 || descriptor.module.contains("dxgi")
@@ -1492,9 +1517,7 @@ impl ImportRegistry {
                 || descriptor.module.contains("xmem")
             );
 
-        if std::env::var_os("XENORA_SERVICE_TRACE").is_some()
-            || cxciii_trace
-        {
+        if service_trace_enabled() || cxciii_trace {
             if cxciii_trace {
                 eprintln!(
                     "[CXCIII] module={} symbol={:?} caller={:x?} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} context={:x?}",
@@ -1512,7 +1535,7 @@ impl ImportRegistry {
                 "[service-enter] module={} symbol={:?} status={:?}",
                 descriptor.module, descriptor.symbol, descriptor.status,
             );
-            let phoenix_lv_trace = std::env::var_os("XENORA_CONFIG_TRACE").is_some();
+            let phoenix_lv_trace = config_trace_enabled();
             let phoenix_lv_rsp = cpu.get(Register::Rsp);
             let phoenix_lv_caller = if phoenix_lv_trace {
                 memory.read_u64(phoenix_lv_rsp).ok()
@@ -1555,7 +1578,7 @@ impl ImportRegistry {
         }
         let result = self.dispatch_service(service_idx, cpu, memory);
         if let Err(reason) = &result {
-            if std::env::var_os("XENORA_FAULT_TRACE").is_some()
+            if fault_trace_enabled()
                 && !matches!(reason, ExitReason::GuestYield | ExitReason::GuestBlocked | ExitReason::ProcessExit(_)) {
                 let descriptor = &self.handlers[service_idx];
                 let rsp = cpu.get(Register::Rsp);

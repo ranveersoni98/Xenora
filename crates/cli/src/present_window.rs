@@ -7,7 +7,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use xenora::hosted_graphics::{PresentationConfig, WindowFrameObserver};
+use xenora::hosted_graphics::{
+    PresentationConfig, WindowFrameObserver, WindowTextureFrameObserver,
+};
+
+use crate::runner::controller_input::{KeyEdge, SharedState};
 
 /// Apple `QOS_CLASS_USER_INITIATED` raw value (`<sys/qos.h>` in the macOS
 /// SDK: `USER_INTERACTIVE=0x21`, `USER_INITIATED=0x19`, `DEFAULT=0x15`,
@@ -48,13 +52,53 @@ fn apply_guest_worker_qos() {
     let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) };
 }
 
+/// Run the window loop with the original pixel-only worker contract.
+///
+/// The worker receives only the RGBA8 pixel observer, exactly as
+/// before this texture path existed; texture frames are not supplied
+/// on this entry point. Prefer
+/// [`run_with_window_config_and_texture_observer`] in new callers that
+/// can pass a GPU texture observer through to the frame producer.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub fn run_with_window_config<F>(
     config: PresentationConfig,
+    controller: Option<Arc<SharedState>>,
     worker_fn: F,
 ) -> Result<ExitCode, Box<dyn Error>>
 where
     F: FnOnce(WindowFrameObserver, Arc<AtomicBool>) -> Result<ExitCode, String> + Send + 'static,
+{
+    run_with_window_config_and_texture_observer(
+        config,
+        controller,
+        move |pixels, _texture, stop| worker_fn(pixels, stop),
+    )
+}
+
+/// Run the window loop handing the worker both observers: the pixel
+/// observer (`&[u8]`, unchanged) and a texture observer carrying the
+/// producer's retained `MTLTexture`. Both feed the same latest-wins
+/// mailbox, so presented + dropped still accounts for every frame
+/// sent; texture packets prefer the zero-copy GPU path
+/// (`encode_present_texture`: blit when formats/extents match a
+/// blit-able target, sampling quad otherwise) and fall back to
+/// counted drops only when the texture itself is refused. No pixel
+/// bytes are carried for texture packets, so a refused texture frame
+/// is dropped, never silently re-encoded from bytes that do not exist.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub fn run_with_window_config_and_texture_observer<F>(
+    config: PresentationConfig,
+    controller: Option<Arc<SharedState>>,
+    worker_fn: F,
+) -> Result<ExitCode, Box<dyn Error>>
+where
+    F: FnOnce(
+            WindowFrameObserver,
+            WindowTextureFrameObserver,
+            Arc<AtomicBool>,
+        ) -> Result<ExitCode, String>
+        + Send
+        + 'static,
 {
     use std::sync::mpsc::{self, TryRecvError};
     use std::sync::{Condvar, Mutex};
@@ -73,11 +117,43 @@ where
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSString};
     use xenora_metal::{NativeCompute, PresentationPreset, UpscaleFilter, retina_drawable_extent};
 
-    struct FramePacket {
-        pixels: Vec<u8>,
-        width: usize,
-        height: usize,
-        sequence: u64,
+    // One queued guest frame: either the legacy CPU byte packet (one
+    // `pixels.to_vec()` copy in the observer, then a `replaceRegion`
+    // upload in the presenter) or a GPU texture packet (the producer's
+    // retained texture, zero CPU copies; the presenter samples/blits
+    // it in place). Both variants share the single latest-wins slot
+    // below, so the superseded-accounting is identical either way.
+    enum FramePacket {
+        Pixels {
+            pixels: Vec<u8>,
+            width: usize,
+            height: usize,
+            sequence: u64,
+        },
+        Texture {
+            texture: xenora_metal::presentation::TextureFrameSource,
+            width: usize,
+            height: usize,
+            sequence: u64,
+        },
+    }
+
+    impl FramePacket {
+        fn width(&self) -> usize {
+            match self {
+                Self::Pixels { width, .. } | Self::Texture { width, .. } => *width,
+            }
+        }
+        fn height(&self) -> usize {
+            match self {
+                Self::Pixels { height, .. } | Self::Texture { height, .. } => *height,
+            }
+        }
+        fn sequence(&self) -> u64 {
+            match self {
+                Self::Pixels { sequence, .. } | Self::Texture { sequence, .. } => *sequence,
+            }
+        }
     }
 
     // Latest-wins mailbox state: at most one queued packet. A guest-side
@@ -269,7 +345,7 @@ where
                     .0
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let replaced = state.packet.replace(FramePacket {
+                let replaced = state.packet.replace(FramePacket::Pixels {
                     pixels: pixels.to_vec(),
                     width,
                     height,
@@ -282,17 +358,51 @@ where
             guest_mailbox.1.notify_all();
         });
 
+        // Texture twin of the pixel observer above: same closed check,
+        // same latest-wins slot, same supersession accounting, and the
+        // same notify. The only difference is the payload -- a retained
+        // texture clone (a refcount bump, no texel copy) instead of a
+        // full-frame `to_vec`. Dropping this observer (the legacy
+        // `run_with_window_config` wrapper does) simply means no
+        // texture packets are ever queued.
+        let texture_observer: WindowTextureFrameObserver = {
+            let guest_mailbox = Arc::clone(&mailbox);
+            let worker_closed = Arc::clone(&window_closed);
+            Arc::new(move |texture, width, height, sequence| {
+                if worker_closed.load(Ordering::Acquire) {
+                    return;
+                }
+                {
+                    let mut state = guest_mailbox
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let replaced = state.packet.replace(FramePacket::Texture {
+                        texture: texture.clone(),
+                        width,
+                        height,
+                        sequence,
+                    });
+                    if replaced.is_some() {
+                        state.superseded += 1;
+                    }
+                }
+                guest_mailbox.1.notify_all();
+            })
+        };
+
         let worker_stop = Arc::clone(&window_closed);
         let worker = thread::Builder::new()
             .name("xenora-guest-window-worker".into())
             .spawn(move || {
                 apply_guest_worker_qos();
-                let outcome = worker_fn(observer, worker_stop);
+                let outcome = worker_fn(observer, texture_observer, worker_stop);
                 let _ = done_tx.send(());
                 outcome
             })?;
 
         let mut presented_count = 0u64;
+        let mut texture_presented_count = 0u64;
         let mut dropped_count = 0u64;
         let mut occluded_dropped_count = 0u64;
         let mut first_seq: Option<u64> = None;
@@ -343,6 +453,60 @@ where
                 3 => "critical",
                 _ => "unknown",
             }
+        }
+
+        // Posts one synthetic keyboard-mode controller transition as an
+        // NSEvent to this application, so it arrives through the same
+        // KeyDown handling as a physical key. Construction is
+        // respondsToSelector-guarded msg_send (the doctor_devices idiom);
+        // the typed postEvent_atStart then delivers it. Any failure is
+        // logged once and drops the edge: posting must never stall the
+        // frame loop. NSEventType raw values per the SDK NS_ENUM order:
+        // KeyDown=10, KeyUp=11.
+        fn post_synthetic_key(app: &NSApplication, edge: &KeyEdge) {
+            static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+            let fail = |why: &str| {
+                if !UNAVAILABLE.swap(true, Ordering::AcqRel) {
+                    eprintln!("[controller] keyboard mode unavailable: {why}");
+                }
+            };
+            let Some(class) = AnyClass::get(c"NSEvent") else {
+                fail("no NSEvent class");
+                return;
+            };
+            if !unsafe {
+                msg_send![class, respondsToSelector: objc2::sel!(keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:)]
+            } {
+                fail("keyEventWithType:... selector missing");
+                return;
+            }
+            let empty = NSString::from_str("");
+            let event_type: isize = if edge.down { 10 } else { 11 };
+            // SAFETY: the selector was confirmed above and every argument
+            // matches the SDK declaration (NSPoint zero, no modifiers,
+            // nil context, empty character strings, Carbon key code).
+            let built: Option<Retained<AnyObject>> = unsafe {
+                msg_send![class,
+                    keyEventWithType: event_type,
+                    location: CGPoint::ZERO,
+                    modifierFlags: 0u64,
+                    timestamp: 0.0f64,
+                    windowNumber: 0isize,
+                    context: std::ptr::null_mut::<AnyObject>(),
+                    characters: &*empty,
+                    charactersIgnoringModifiers: &*empty,
+                    isARepeat: false,
+                    keyCode: edge.keycode]
+            };
+            let Some(built) = built else {
+                fail("key event construction returned nil");
+                return;
+            };
+            // SAFETY: `built` was just created by the NSEvent class method
+            // above, so it is an NSEvent.
+            let event: Retained<objc2_app_kit::NSEvent> =
+                unsafe { Retained::cast_unchecked::<objc2_app_kit::NSEvent>(built) };
+            app.postEvent_atStart(&event, true);
         }
 
         let sample_thermal_power = || -> Option<(isize, bool)> {
@@ -474,6 +638,16 @@ where
                 app.sendEvent(&event);
             }
 
+            // Keyboard-mode controller edges queued by the poll thread:
+            // post each as a synthetic key event to this application.
+            // This is the loop's only controller input region; `auto`
+            // mode never reaches here because its edges stay empty.
+            if let Some(shared) = &controller {
+                for edge in shared.take_key_edges() {
+                    post_synthetic_key(&app, &edge);
+                }
+            }
+
             // At most once per second of loop time, and logged only on
             // change; the sample is logging-only and alters no behavior.
             if last_thermal_check.elapsed() >= Duration::from_secs(1) {
@@ -555,30 +729,67 @@ where
                 } else {
                     match presenter.acquire_frame() {
                         Ok(mut frame) => {
-                            frame
-                                .encode_present_rgba8_scaled(
-                                    &packet.pixels,
-                                    packet.width,
-                                    packet.height,
-                                    UpscaleFilter::Bilinear,
-                                    aspect_fit,
-                                )
-                                .map_err(|e| e.to_string())?;
-                            frame.finish().map_err(|e| e.to_string())?;
-                            presented_count += 1;
-                            last_source_extent = (packet.width, packet.height);
-                            if first_seq.is_none() {
-                                first_seq = Some(packet.sequence);
-                                let out = presenter.extent();
-                                eprintln!(
-                                    "[first-light] first guest frame presented on native CAMetalLayer: sequence={} source={}x{} output={}x{} scale={}x",
-                                    packet.sequence,
-                                    packet.width,
-                                    packet.height,
-                                    out.0,
-                                    out.1,
-                                    scale
-                                );
+                            // Texture packets take the zero-copy GPU
+                            // path: the presenter's quad (or blit, when
+                            // the target allows it) samples the
+                            // producer's texture in place. A refused
+                            // texture (wrong device, framebuffer-only,
+                            // no ShaderRead, ...) drops this frame and
+                            // is counted/logged -- there are no pixel
+                            // bytes to fall back to. Pixel packets keep
+                            // the original encode-and-fail behaviour.
+                            let encoded = match &packet {
+                                FramePacket::Pixels {
+                                    pixels,
+                                    width,
+                                    height,
+                                    ..
+                                } => frame
+                                    .encode_present_rgba8_scaled(
+                                        pixels,
+                                        *width,
+                                        *height,
+                                        UpscaleFilter::Bilinear,
+                                        aspect_fit,
+                                    )
+                                    .map_err(|e| e.to_string()),
+                                FramePacket::Texture { texture, .. } => frame
+                                    .encode_present_texture(
+                                        &texture.0,
+                                        UpscaleFilter::Bilinear,
+                                        aspect_fit,
+                                    )
+                                    .map_err(|e| e.to_string()),
+                            };
+                            match encoded {
+                                Ok(_) => {
+                                    frame.finish().map_err(|e| e.to_string())?;
+                                    presented_count += 1;
+                                    if matches!(packet, FramePacket::Texture { .. }) {
+                                        texture_presented_count += 1;
+                                    }
+                                    last_source_extent = (packet.width(), packet.height());
+                                    if first_seq.is_none() {
+                                        first_seq = Some(packet.sequence());
+                                        let out = presenter.extent();
+                                        eprintln!(
+                                            "[first-light] first guest frame presented on native CAMetalLayer: sequence={} source={}x{} output={}x{} scale={}x",
+                                            packet.sequence(),
+                                            packet.width(),
+                                            packet.height(),
+                                            out.0,
+                                            out.1,
+                                            scale
+                                        );
+                                    }
+                                }
+                                Err(error) if matches!(packet, FramePacket::Texture { .. }) => {
+                                    dropped_count += 1;
+                                    eprintln!(
+                                        "[texture-present] texture encode refused, frame dropped: {error}"
+                                    );
+                                }
+                                Err(error) => return Err(error.into()),
                             }
                         }
                         Err(error) => {
@@ -626,7 +837,7 @@ where
         }
 
         eprintln!(
-            "window presentation: presented {} guest frames on native CAMetalLayer (dropped {} stale frames, first_seq={:?}, source={}x{}, output={}x{}, avg_encode_us={:.1}, tex_allocs={}, tex_reuses={}, occluded_dropped={})",
+            "window presentation: presented {} guest frames on native CAMetalLayer (dropped {} stale frames, first_seq={:?}, source={}x{}, output={}x{}, avg_encode_us={:.1}, tex_allocs={}, tex_reuses={}, occluded_dropped={}, texture_presented={})",
             presented_count,
             dropped_count,
             first_seq,
@@ -637,7 +848,8 @@ where
             stats.average_encode_ns() as f64 / 1000.0,
             stats.source_texture_allocations,
             stats.source_texture_reuses,
-            occluded_dropped_count
+            occluded_dropped_count,
+            texture_presented_count
         );
         // On-glass cadence: snapshot_into maps the internal no-delta state
         // (min sentinel u64::MAX, max/last 0) to min/max/last all 0, and a
@@ -669,10 +881,29 @@ where
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 pub fn run_with_window_config<F>(
     _config: PresentationConfig,
+    _controller: Option<Arc<SharedState>>,
     _worker_fn: F,
 ) -> Result<ExitCode, Box<dyn Error>>
 where
     F: FnOnce(WindowFrameObserver, Arc<AtomicBool>) -> Result<ExitCode, String> + Send + 'static,
+{
+    Err("--present-window requires native ARM64 macOS".into())
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+pub fn run_with_window_config_and_texture_observer<F>(
+    _config: PresentationConfig,
+    _controller: Option<Arc<SharedState>>,
+    _worker_fn: F,
+) -> Result<ExitCode, Box<dyn Error>>
+where
+    F: FnOnce(
+            WindowFrameObserver,
+            WindowTextureFrameObserver,
+            Arc<AtomicBool>,
+        ) -> Result<ExitCode, String>
+        + Send
+        + 'static,
 {
     Err("--present-window requires native ARM64 macOS".into())
 }

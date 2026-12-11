@@ -380,6 +380,16 @@ pub struct NativeCompute {
     // MSL under different pipeline-state permutations is compiled once per
     // device. Bounded by MAX_CACHED_LIBRARIES; insertion stops there.
     libraries: Mutex<HashMap<LibraryCacheKey, CachedLibrary>>,
+    // Singleflight registries (see `singleflight` in `core_dispatch`): one
+    // in-flight compile per key per device context. Entries exist only while
+    // a leader compiles; the caches above are the persistent stores. The
+    // registry locks are held only to register/join and to remove the entry,
+    // never across compilation or while waiting.
+    library_in_flight: Mutex<HashMap<LibraryCacheKey, Arc<SingleflightSlot<CachedLibrary>>>>,
+    compute_pipeline_in_flight:
+        Mutex<HashMap<ComputePipelineKey, Arc<SingleflightSlot<(ComputePipeline, f64, f64)>>>>,
+    render_pipeline_in_flight:
+        Mutex<HashMap<render::PreparedPipelineKey, Arc<SingleflightSlot<Arc<PreparedRenderPipeline>>>>>,
     // Optional persistent MTLBinaryArchive caches (shards) synchronized after
     // compute_pipelines. Pipeline builds search every attached archive and
     // harvest into one FNV-selected shard; see `archive` module.
@@ -699,6 +709,9 @@ impl NativeCompute {
                 compute_pipelines: Mutex::default(),
                 render_pipelines: Mutex::default(),
                 libraries: Mutex::default(),
+                library_in_flight: Mutex::default(),
+                compute_pipeline_in_flight: Mutex::default(),
+                render_pipeline_in_flight: Mutex::default(),
                 binary_archives: Mutex::default(),
                 binary_archive_save_paths: Mutex::default(),
                 binary_archive_saved_counts: Mutex::default(),

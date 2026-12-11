@@ -970,6 +970,8 @@ struct XenoraSettingsView: View {
                     Text("Spatial").tag(UpscalingMode.metalFXSpatial)
                     Text("Temporal").tag(UpscalingMode.metalFXTemporal)
                 }
+                Toggle("MetalFX Temporal Upscaling", isOn: Bindable(app.graphics).settings.metalfxTemporal)
+                    .help("Same choice as the CLI's --metalfx temporal (off by default). Temporal scaling needs depth, motion vectors and jitter from the renderer; the guest presentation stream supplies color only, so the guest window falls back to spatial scaling and says why.")
                 if let message = app.graphics.loadResult.message {
                     Text(message).font(.caption).foregroundStyle(.secondary)
                 }

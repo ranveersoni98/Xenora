@@ -164,7 +164,7 @@ struct LiveGuestDisplayView: View {
             Color.black
             MetalGuestSurface(
                 frame: model.frame,
-                scaling: graphics.settings.presentationUpscaling,
+                scaling: graphics.settings.effectiveUpscalingMode,
                 aspectMode: aspectMode,
                 sessionGeneration: model.sessionGeneration,
                 onButton: { bit, pressed in model.setButton(bit, pressed: pressed) },

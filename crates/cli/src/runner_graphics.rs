@@ -193,6 +193,32 @@ fn phoenix_v44_compile_cache_key(
 
 pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Sync>;
 
+/// Observer for GPU-resident frames: invoked with the producer's own
+/// `MTLTexture` instead of RGBA8 bytes, so the window presenter can
+/// sample/blit it directly with zero CPU frame copies (no readback,
+/// no mailbox byte clone, no `replaceRegion` upload).
+///
+/// The texture is the producer's retained render target: the observer
+/// (mailbox) retains it until the present command buffer completes,
+/// and the producer must not rewrite it before then. See
+/// `PresentFrame::encode_present_texture` in xenora-metal for the full
+/// validation/ordering contract.
+///
+/// Seam status: the loader's native-presenter callback
+/// (`set_native_presenter` in `crates/loader/src/graphics/presentation.rs`)
+/// and every Metal backend closure installed below still exchange
+/// `Vec<u8>` readbacks with this file, so no texture source exists on
+/// that seam yet and installed texture observers are not invoked.
+/// `install_metal_backend` treats their presence like a pixel
+/// observer's (window presentation requested, headless verification
+/// skipped) and falls back to the pixel observer for the frame bytes.
+/// Supplying textures requires the loader/metal changes listed in
+/// `crates/metal/src/presentation.rs`'s texture-present docs; this
+/// type and the install variant below are the receiving end of that
+/// seam, ready for it.
+pub type WindowTextureFrameObserver =
+    Arc<dyn Fn(&xenora_metal::presentation::TextureFrameSource, usize, usize, u64) + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentationConfig {
     pub resolution: PresentationResolution,
@@ -438,13 +464,39 @@ pub fn install_metal_with_archive_session(
     stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
 ) -> Result<Option<BinaryArchiveSession>, Box<dyn Error>> {
     config.resolution.validate()?;
-    install_metal_backend(state, profile, frame_observer, config, stats_out)
+    install_metal_backend(state, profile, frame_observer, None, config, stats_out)
+}
+
+/// Like [`install_metal_with_archive_session`], plus an optional
+/// GPU-texture frame observer. Today's loader/backend seam supplies
+/// only pixel bytes (see [`WindowTextureFrameObserver`]), so the
+/// texture observer is registered but not invoked; the pixel observer
+/// remains the working path and the texture observer is its
+/// zero-copy successor once a producer supplies textures.
+pub fn install_metal_with_archive_session_and_texture_observer(
+    state: &ServicesState,
+    profile: Option<Arc<MetalRenderProfile>>,
+    frame_observer: Option<WindowFrameObserver>,
+    frame_texture_observer: Option<WindowTextureFrameObserver>,
+    config: PresentationConfig,
+    stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
+) -> Result<Option<BinaryArchiveSession>, Box<dyn Error>> {
+    config.resolution.validate()?;
+    install_metal_backend(
+        state,
+        profile,
+        frame_observer,
+        frame_texture_observer,
+        config,
+        stats_out,
+    )
 }
 
 fn install_metal_backend(
     state: &ServicesState,
     profile: Option<Arc<MetalRenderProfile>>,
     frame_observer: Option<WindowFrameObserver>,
+    frame_texture_observer: Option<WindowTextureFrameObserver>,
     config: PresentationConfig,
     stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
 ) -> Result<Option<BinaryArchiveSession>, Box<dyn Error>> {
@@ -1026,7 +1078,23 @@ fn install_metal_backend(
         // redundant headless upload + finish_and_wait + full-frame
         // readback below is kept only for the headless/no-observer path
         // (gate: observer present), where it is the sole verification.
-        if frame_observer.is_some() {
+        //
+        // Texture preference: when the loader seam supplies a GPU
+        // texture for a frame, `frame_texture_observer` is invoked
+        // with it here and no pixel copy is made. Until that seam
+        // exists (the loader callback and every backend closure below
+        // still traffic in `Vec<u8>` readbacks), a texture observer
+        // alone counts as "window presentation requested" exactly like
+        // a pixel observer -- headless verification is skipped -- and
+        // the pixel observer, when installed, remains the fallback
+        // that receives the frame bytes. The texture observer is
+        // deliberately NOT fed a texture fabricated from `pixels`:
+        // uploading CPU bytes into a fresh texture merely to hand the
+        // texture over moves the `replaceRegion` copy from the window
+        // thread to this one and adds a per-frame allocation, which
+        // is not the zero-copy GPU-resident path this observer exists
+        // for.
+        if frame_observer.is_some() || frame_texture_observer.is_some() {
             if let Some(observer) = &frame_observer {
                 observer(pixels, width, height, sequence);
             }

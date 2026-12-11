@@ -34,6 +34,9 @@ use xenora_shader::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT};
 mod diagnostics;
 use diagnostics::{Collector, FailurePhase, Reporter, Stage, Termination};
 
+#[path = "controller_input.rs"]
+pub(crate) mod controller_input;
+
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/pe/trusted-runner.exe");
 const SERVICES_FIXTURE: &[u8] = include_bytes!("../../../fixtures/pe/runtime-services.exe");
 const WALL_LIMIT: Duration = Duration::from_secs(15);
@@ -58,7 +61,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--metalfx [spatial|temporal|interpolation|off]] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--controller [auto|off|gamepad|keyboard]] [--metalfx [spatial|temporal|interpolation|off]] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
        --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
        --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
@@ -72,6 +75,7 @@ const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--micro
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
        --metalfx selects MetalFX present-window scaling ([spatial|temporal|interpolation|off]; a bare --metalfx means spatial, temporal and interpolation are parsed but refused in this slice); --metalfx-temporal is shorthand for temporal; default is off or $XENORA_METALFX
+       --controller maps a physical Mac game controller to the guest ([auto|off|gamepad|keyboard]; a bare --controller means auto, and gamepad is an alias of auto); auto feeds guest XInput/GameInput slots 0-3 from connected GameController pads, keyboard instead posts synthetic Mac key events to this window (no guest keyboard service exists, so XInput/GameInput games will not see them); default is off or $XENORA_CONTROLLER; requires --present-window
        a hosted export copies up to 16 MiB from the synthetic C: drive to a new UTF-8 filename in an existing directory
        an embedded fixture takes --metal-hud instead of --wall-seconds, and its --max-steps is in 1..=10000";
 
@@ -384,6 +388,8 @@ struct Options {
     width: Option<usize>,
     height: Option<usize>,
     fullscreen: bool,
+    controller: controller_input::ControllerMode,
+    controller_from_cli: bool,
     metalfx: MetalFxMode,
     metalfx_from_cli: bool,
     gdk_runtime: xenora_loader::services::gaming_runtime::RuntimeBackend,
@@ -441,6 +447,8 @@ impl Options {
         let mut height = None;
         let mut fullscreen = false;
         let env_metalfx = MetalFxMode::from_env()?;
+        let env_controller = controller_input::ControllerMode::from_env()?;
+        let mut controller_value: Option<controller_input::ControllerMode> = None;
         let mut metalfx_value: Option<MetalFxMode> = None;
         let mut metalfx_temporal_flag = false;
         let mut gdk_runtime = None;
@@ -568,6 +576,22 @@ impl Options {
                         .filter(|&h| (1..=xenora_metal::MAX_PRESENT_DIMENSION).contains(&h))
                         .ok_or("--height needs an integer in 1..=4096")?;
                     height = Some(parsed);
+                }
+                Some("--controller") if controller_value.is_none() => {
+                    // Optional value, mirroring --metalfx: a bare
+                    // --controller (next token absent or another flag)
+                    // means auto.
+                    let value = match args.peek() {
+                        Some(next) if next.to_str().is_some_and(|text| !text.starts_with('-')) => {
+                            let raw = args
+                                .next()
+                                .and_then(|arg| arg.to_str().map(str::to_owned))
+                                .ok_or("--controller needs auto, off, gamepad or keyboard")?;
+                            controller_input::ControllerMode::parse(&raw)?
+                        }
+                        _ => controller_input::ControllerMode::Auto,
+                    };
+                    controller_value = Some(value);
                 }
                 Some("--metalfx") if metalfx_value.is_none() && !metalfx_temporal_flag => {
                     // Optional value: a bare --metalfx (next token absent
@@ -739,6 +763,10 @@ impl Options {
         if width.is_some() != height.is_some() {
             return Err("--width and --height must be specified together".into());
         }
+        let (controller, controller_from_cli) = match controller_value {
+            Some(value) => (value, true),
+            None => (env_controller, false),
+        };
         let (metalfx, metalfx_from_cli) = if metalfx_temporal_flag {
             (MetalFxMode::Temporal, true)
         } else if let Some(value) = metalfx_value {
@@ -772,6 +800,8 @@ impl Options {
             width,
             height,
             fullscreen,
+            controller,
+            controller_from_cli,
             metalfx,
             metalfx_from_cli,
             gdk_runtime: gdk_runtime.unwrap_or_default(),
@@ -814,6 +844,9 @@ impl Options {
             if self.present_window {
                 return Err("--present-window applies to a hosted program".into());
             }
+            if self.controller.requested() {
+                return Err("--controller applies to a hosted program with --present-window".into());
+            }
             if self.metalfx.requested() {
                 return Err("--metalfx applies to a hosted program with --present-window".into());
             }
@@ -839,6 +872,9 @@ impl Options {
         }
         if self.metalfx.requested() && self.pixels {
             return Err("--metalfx cannot be combined with --pixels".into());
+        }
+        if self.controller.requested() && !self.present_window {
+            return Err("--controller requires --present-window".into());
         }
         if self.metalfx.requested() && !self.present_window {
             return Err("--metalfx requires --present-window".into());
@@ -1001,6 +1037,9 @@ fn launch_worker(
         }
         if options.fullscreen {
             command.arg("--fullscreen");
+        }
+        if options.controller_from_cli {
+            command.arg("--controller").arg(options.controller.name());
         }
         if options.metalfx_from_cli {
             command.arg("--metalfx").arg(options.metalfx.name());
@@ -1394,10 +1433,30 @@ fn run_program(
     if options.present_window {
         let reporter = reporter.clone();
         let config = options.presentation_config();
-        return crate::present_window::run_with_window_config(config, move |observer, _stop| {
-            run_program_inner(&options, steps, wall, &reporter, Some(observer))
+        // Created here, before the window loop exists, because the window
+        // loop (main thread) and the guest worker both need it: the poll
+        // thread fills it inside run_program_inner, and in keyboard mode
+        // the window loop drains its synthetic key edges.
+        let controller_shared = options
+            .controller
+            .requested()
+            .then(|| Arc::new(controller_input::SharedState::new()));
+        let controller_inner = controller_shared.clone();
+        return crate::present_window::run_with_window_config(
+            config,
+            controller_shared,
+            move |observer, _stop| {
+                run_program_inner(
+                    &options,
+                    steps,
+                    wall,
+                    &reporter,
+                    Some(observer),
+                    controller_inner,
+                )
                 .map_err(|error| error.to_string())
-        });
+            },
+        );
     }
     if options.pixels {
         // Mirror the xenora-pe-session line protocol
@@ -1419,9 +1478,9 @@ fn run_program(
                 let _ = writeln!(stdout);
                 let _ = stdout.flush();
             });
-        return run_program_inner(&options, steps, wall, reporter, Some(observer));
+        return run_program_inner(&options, steps, wall, reporter, Some(observer), None);
     }
-    run_program_inner(&options, steps, wall, reporter, None)
+    run_program_inner(&options, steps, wall, reporter, None, None)
 }
 
 impl Options {
@@ -1448,6 +1507,7 @@ fn run_program_inner(
     wall: Duration,
     reporter: &Reporter,
     window_observer: Option<graphics::WindowFrameObserver>,
+    controller_shared: Option<Arc<controller_input::SharedState>>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     check_module_counts(options)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
@@ -1464,6 +1524,18 @@ fn run_program_inner(
         None
     };
     let state = Arc::new(ServicesState::new(Arc::new(SystemClock)));
+    // Physical-controller polling on its own thread; the RAII handle joins
+    // it on every exit path of this function. Absent unless --controller
+    // requested it (limits() already requires --present-window then, so a
+    // shared state exists on exactly those runs).
+    let _controller_poll = match &controller_shared {
+        Some(shared) if options.controller.requested() => Some(controller_input::start(
+            Arc::downgrade(&state),
+            Arc::clone(shared),
+            options.controller,
+        )),
+        _ => None,
+    };
     let finishing = Arc::new(Mutex::new(()));
     start_deadline(
         wall,
@@ -2259,6 +2331,60 @@ mod tests {
             .flat_map(|s| ["--fixture-data", s.as_str()])
             .collect();
         assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn controller_flag_parses_values_bare_alias_and_refusals() {
+        use super::controller_input::ControllerMode;
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "authored.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        for (extra, expected) in [
+            (vec!["--controller", "auto"], ControllerMode::Auto),
+            (vec!["--controller", "gamepad"], ControllerMode::Auto),
+            (vec!["--controller", "keyboard"], ControllerMode::Keyboard),
+            (vec!["--controller", "off"], ControllerMode::Off),
+            (vec!["--controller"], ControllerMode::Auto),
+            (
+                vec!["--controller", "--present-window"],
+                ControllerMode::Auto,
+            ),
+        ] {
+            let opts = parse(&extra).unwrap();
+            assert_eq!(opts.controller, expected, "{extra:?}");
+            assert!(opts.controller_from_cli, "{extra:?}");
+        }
+        assert_eq!(
+            parse(&["--controller", "gamepad"]).unwrap().controller.name(),
+            "auto"
+        );
+        assert!(parse(&["--controller", "bogus"]).is_err());
+        assert!(parse(&["--controller", "auto", "--controller", "off"]).is_err());
+        // A controller only makes sense for a hosted program in a window.
+        assert!(parse(&["--controller", "auto"]).unwrap().limits(false).is_err());
+        assert!(
+            parse(&["--graphics-backend", "metal", "--controller", "auto"])
+                .unwrap()
+                .limits(true)
+                .is_err()
+        );
+        assert!(
+            parse(&[
+                "--graphics-backend",
+                "metal",
+                "--present-window",
+                "--controller",
+                "auto",
+            ])
+            .unwrap()
+            .limits(true)
+            .is_ok()
+        );
     }
 
     #[test]

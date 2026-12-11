@@ -11,11 +11,17 @@
 // Optional MetalFX spatial upscaling enlarges that texture to the on-screen
 // size before the final draw. It is presentation-only: the guest still renders
 // at the resolution it chose. See `PresentationScalingPlan`.
+//
+// MetalFX temporal upscaling runs here only when the renderer supplies depth,
+// motion vectors and jitter with the frame (`GuestTemporalFrameInputs`); the
+// live guest stream carries color only, so temporal mode falls back to spatial
+// scaling with a visible note and a logged reason, never a guessed input.
 
 import AppKit
 import Metal
 import MetalKit
 import SwiftUI
+import os.log
 
 private let guestSurfaceShader = """
 #include <metal_stdlib>
@@ -77,6 +83,28 @@ struct GuestPresentationReport: Equatable, Sendable {
     var transport = GuestFrameTransportStatistics()
 }
 
+/// Depth, motion-vector and jitter inputs for MetalFX temporal upscaling of
+/// one guest frame, supplied by a renderer that produces them (temporal
+/// contract version 1 in `TemporalFrameInputs.swift`). The live guest
+/// presentation stream carries color only, so the guest surface leaves this
+/// `nil` and temporal mode falls back to spatial scaling with a visible note;
+/// Xenora's authored temporal fixture supplies real inputs of its own.
+/// Xenora never derives depth or motion vectors from color.
+struct GuestTemporalFrameInputs {
+    var depth: MTLTexture
+    var motion: MTLTexture
+    /// Where the renderer sampled color, in render pixels. MetalFX takes the
+    /// opposite offset and `MetalFXTemporalStage` converts. Zero is the
+    /// unjittered sample position.
+    var jitter: SIMD2<Float> = .zero
+    /// Multiplies stored motion values to give render pixels.
+    var motionVectorScale: SIMD2<Float> = SIMD2(1, 1)
+    var depthReversed = false
+    var cameraCut = false
+    var sessionID: UInt64 = 0
+    var renderTargetGeneration: UInt64 = 0
+}
+
 @MainActor
 final class GuestSurfaceRenderer {
     private let device: MTLDevice
@@ -97,6 +125,13 @@ final class GuestSurfaceRenderer {
     /// The last configuration MetalFX refused and why, so a refusal is not
     /// retried on every draw. Cleared when the sizes change.
     private var refusedSpatial: (configuration: MetalFXSpatialConfiguration, reason: String)?
+    private var temporalStage: MetalFXTemporalStage?
+    /// The last temporal render/output sizes MetalFX refused and why, mirroring
+    /// `refusedSpatial`, so a refusal is not retried on every draw.
+    private var refusedTemporal: (render: PixelSize, output: PixelSize, reason: String)?
+    /// The last temporal fallback reason sent to the log, so a continuing
+    /// fallback is logged once rather than on every draw.
+    private var lastLoggedTemporalFallback: String?
     private var latestReport: GuestPresentationReport?
     private var lastDelivered: GuestPresentationReport?
     private var lastDeliveryTime = ContinuousClock.now
@@ -105,9 +140,13 @@ final class GuestSurfaceRenderer {
     /// Display-latency samples kept for the summary.
     static let latencySamples = 120
     static let reportInterval = Duration.milliseconds(250)
+    private static let metalFXLog = OSLog(subsystem: "org.xenora.app", category: "MetalFX")
 
     /// The user's upscaling choice for subsequent draws.
     var scaling = UpscalingMode.off
+    /// Depth, motion-vector and jitter inputs for temporal scaling, when the
+    /// renderer supplies them; `nil` for the color-only guest stream.
+    var temporalInputs: GuestTemporalFrameInputs?
     /// How the guest frame is fitted to the drawable.
     var aspectMode = GuestAspectMode.preserve
     /// Receives presentation reports on the main actor: at once when the plan
@@ -274,9 +313,64 @@ final class GuestSurfaceRenderer {
                 input: input,
                 output: fit.size,
                 capabilities: capabilities,
+                temporalInputs: temporalInputs != nil,
                 liveResize: liveResize
             )
             let spatialConfiguration = MetalFXSpatialConfiguration(input: input, output: fit.size)
+            if resolved.path == .metalFXTemporal, let refused = refusedTemporal,
+               refused.render == input, refused.output == fit.size {
+                resolved = resolved.fallingBackToSpatial(because: refused.reason)
+            } else if resolved.path == .metalFXTemporal, let inputs = temporalInputs {
+                do throws(MetalFXTemporalError) {
+                    let stage: MetalFXTemporalStage
+                    if let existing = temporalStage {
+                        stage = existing
+                    } else {
+                        stage = try MetalFXTemporalStage(device: device)
+                        temporalStage = stage
+                    }
+                    let metalFXSignpost = PerformanceSignposts.identifier()
+                    PerformanceSignposts.begin("MetalFX execution", id: metalFXSignpost)
+                    defer { PerformanceSignposts.end("MetalFX execution", id: metalFXSignpost) }
+                    // Input is the guest frame size and output is the
+                    // aspect-fitted drawable rectangle, exactly as for spatial
+                    // scaling; there is no fixed scale factor. The stage
+                    // checks the resulting ratio against the range MetalFX
+                    // reports for this device before encoding.
+                    let metadata = TemporalFrameMetadata(
+                        renderSize: input,
+                        outputSize: fit.size,
+                        jitter: inputs.jitter,
+                        motionVectorScale: inputs.motionVectorScale,
+                        depthReversed: inputs.depthReversed,
+                        cameraCut: inputs.cameraCut,
+                        sessionID: inputs.sessionID,
+                        renderTargetGeneration: inputs.renderTargetGeneration
+                    )
+                    let result = try stage.encode(
+                        color: texture,
+                        depth: inputs.depth,
+                        motion: inputs.motion,
+                        metadata: metadata,
+                        commandBuffer: commandBuffer
+                    )
+                    refusedTemporal = nil
+                    source = result.output
+                    // The output matches the viewport pixel for pixel.
+                    viewport = MTLViewport(
+                        originX: Double(fit.x), originY: Double(fit.y),
+                        width: Double(fit.size.width), height: Double(fit.size.height),
+                        znear: 0, zfar: 1
+                    )
+                } catch {
+                    let reason = error.errorDescription ?? "MetalFX temporal scaling failed."
+                    refusedTemporal = (input, fit.size, reason)
+                    // Degrade to spatial for this frame; the spatial block
+                    // below runs now and itself falls back to conventional
+                    // if it also fails.
+                    resolved = resolved.fallingBackToSpatial(because: reason)
+                }
+            }
             if resolved.path == .metalFXSpatial, let refused = refusedSpatial,
                refused.configuration == spatialConfiguration {
                 resolved = resolved.fallingBack(because: refused.reason)
@@ -310,10 +404,20 @@ final class GuestSurfaceRenderer {
                     resolved = resolved.fallingBack(because: reason)
                 }
             }
+            // MetalFX stages are retained across frames and mode switches:
+            // scaler creation is expensive, so stages are released only
+            // when this renderer (and its device) goes away, never per frame.
+            if scaling == .metalFXTemporal, resolved.path != .metalFXTemporal,
+               let reason = resolved.note, reason != lastLoggedTemporalFallback {
+                // The window shows this reason too; log it once per distinct
+                // reason instead of on every draw.
+                lastLoggedTemporalFallback = reason
+                os_log("MetalFX temporal upscaling fell back: %{public}@",
+                       log: Self.metalFXLog, type: .error, reason)
+            } else if scaling == .metalFXTemporal {
+                lastLoggedTemporalFallback = nil
+            }
             if resolved.path == .conventional {
-                // Hold MetalFX memory only while MetalFX is in use. Committed
-                // command buffers keep their own references.
-                spatialStage?.releaseResources()
                 source = texture
                 viewport = Self.aspectFit(content: (input.width, input.height), into: (target.width, target.height))
             }
@@ -334,9 +438,13 @@ final class GuestSurfaceRenderer {
     }
 
     /// Bytes currently allocated for MetalFX output; zero when unused.
-    var metalFXOutputBytes: Int { spatialStage?.outputTextureBytes ?? 0 }
+    var metalFXOutputBytes: Int {
+        (spatialStage?.outputTextureBytes ?? 0) + (temporalStage?.outputTextureBytes ?? 0)
+    }
     /// MetalFX scalers created by this renderer so far.
-    var metalFXScalerCreations: Int { spatialStage?.scalerCreations ?? 0 }
+    var metalFXScalerCreations: Int {
+        (spatialStage?.scalerCreations ?? 0) + (temporalStage?.scalerCreations ?? 0)
+    }
 
     private func report(_ plan: PresentationScalingPlan, when command: MTLCommandBuffer) {
         let bytes = metalFXOutputBytes
@@ -565,6 +673,9 @@ struct MetalGuestSurface: NSViewRepresentable {
     let frame: LiveGuestFrame?
     var scaling = UpscalingMode.off
     var aspectMode = GuestAspectMode.preserve
+    /// Temporal inputs for the next draw, when the renderer supplies them;
+    /// `nil` for the color-only guest stream.
+    var temporalInputs: GuestTemporalFrameInputs?
     /// Changes when a new session starts, which clears frame statistics.
     var sessionGeneration = 0
     let onButton: (UInt32, Bool) -> Void
@@ -589,6 +700,7 @@ struct MetalGuestSurface: NSViewRepresentable {
         context.coordinator.attach(view)
         context.coordinator.renderer?.scaling = scaling
         context.coordinator.renderer?.aspectMode = aspectMode
+        context.coordinator.renderer?.temporalInputs = temporalInputs
         context.coordinator.renderer?.onReport = onReport
         context.coordinator.renderer?.onNeedsDisplay = { [weak view] in
             guard let view else { return }
@@ -604,6 +716,7 @@ struct MetalGuestSurface: NSViewRepresentable {
         view.onRendererError = onRendererError
         if let renderer = context.coordinator.renderer {
             renderer.onReport = onReport
+            renderer.temporalInputs = temporalInputs
             if renderer.scaling != scaling {
                 renderer.scaling = scaling
                 view.setNeedsDisplay(view.bounds)

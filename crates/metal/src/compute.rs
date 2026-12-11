@@ -1084,6 +1084,15 @@ impl NativeCompute {
         archives: &mut [crate::archive::PipelineBinaryArchive],
         shard: usize,
     ) {
+        // Kill switch: autosave serialization runs inside Metal's archiver;
+        // XENORA_BINARY_ARCHIVE_AUTOSAVE=0 disables it (finish-time saves
+        // via save_binary_archives are unaffected).
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DISABLED.get_or_init(|| {
+            std::env::var("XENORA_BINARY_ARCHIVE_AUTOSAVE").as_deref() == Ok("0")
+        }) {
+            return;
+        }
         let path = {
             let paths = self
                 .binary_archive_save_paths

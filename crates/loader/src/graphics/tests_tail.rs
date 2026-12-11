@@ -2051,13 +2051,18 @@ struct PhoenixV27StageRoots {
 // contract. The live COM submission path additionally writes linear buffer
 // copies into the actual guest allocation before proceeding to the next command.
 
-// Treat only a clear bracketed by two explicitly resource-associated
-// console ordering records as a temporary attachment use. This does NOT
-// establish the full Barrier146 ABI and does not globally promote UAVs.
+// Treat only a clear bracketed by console ordering records as a temporary
+// attachment use. The measured guest brackets the clear with a scoped
+// barrier before it and a global barrier later in the same list, with
+// ordinary state commands in between, so adjacency is not required: a
+// scoped-or-global UAV barrier somewhere before AND somewhere after the
+// clear carries the same ordering proof (a global barrier orders at least
+// as much as a scoped one). This does NOT establish the full Barrier146
+// ABI and does not globally promote UAVs.
 fn phoenix_v36_4_clear_scope(commands:&[GraphicsCommand],index:usize,target:GraphicsHandle)->bool {
-    let is_barrier=|c:Option<&GraphicsCommand>|matches!(c,Some(GraphicsCommand::UavBarrier{resource:Some(h)}) if *h==target);
-    index.checked_sub(1).is_some_and(|i|is_barrier(commands.get(i)))
-        && index.checked_add(1).is_some_and(|i|is_barrier(commands.get(i)))
+    let is_barrier=|c:&GraphicsCommand|matches!(c,GraphicsCommand::UavBarrier{resource} if resource.is_none()||*resource==Some(target));
+    commands[..index.min(commands.len())].iter().any(is_barrier)
+        && commands.get(index+1..).is_some_and(|rest|rest.iter().any(is_barrier))
 }
 fn phoenix_v36_4_clear_pixels(resource:&mut GraphicsResource,color:[u8;4],scope:bool,
     memory:&mut PhoenixV27Memory<'_>)->Result<(),GraphicsError>{

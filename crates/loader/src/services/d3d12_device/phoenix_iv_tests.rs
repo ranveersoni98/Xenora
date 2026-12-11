@@ -3049,6 +3049,152 @@ mod phoenix_iv_tests {
         assert!(objects.lock().unwrap().0.is_empty());
     }
 
+    /// larp F16/#4810: binding an RTV whose source resource COM object has
+    /// been destroyed faults at `OMSetRenderTargets` instead of recording
+    /// the stale target; the same bind succeeds while the resource lives.
+    #[test]
+    fn descriptor_lifetime_stale_rtv_rejected_at_om() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut r = ImportRegistry::new();
+        let objects = register_objects(&mut r, &state);
+        let mut m = GuestMemory::new();
+        for at in [0x8000, 0x10000] {
+            m.map_region(at, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        for (at, iid) in [
+            (0x10000, DEVICE),
+            (0x10020, QUEUE),
+            (0x10040, ALLOCATOR),
+            (0x100a0, LIST),
+            (0x100e0, RESOURCE),
+            (0x100f0, RTV_HEAP),
+        ] {
+            m.write_bytes(at, &iid).unwrap();
+        }
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x10200, &[0; 16]).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandQueue",
+                &mut m,
+                [d, 0x10200, 0x10020, 0x10108]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandAllocator",
+                &mut m,
+                [d, 0, 0x10040, 0x10110]
+            ),
+            0
+        );
+        let alloc = m.read_u64(0x10110).unwrap();
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0x100a0).unwrap();
+        m.write_u64(0x8038, 0x10118).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let list = m.read_u64(0x10118).unwrap();
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&3u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&4u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&3u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[32..36].copy_from_slice(&28u32.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[48..52].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 1).unwrap();
+        m.write_u32(0x1040c, 1).unwrap();
+        m.write_u32(0x10410, 1).unwrap();
+        m.write_u64(0x8028, 4).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        m.write_u64(0x8038, 0x100e0).unwrap();
+        m.write_u64(0x8040, 0x10120).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [d, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let target = m.read_u64(0x10120).unwrap();
+        m.write_bytes(0x10500, &[0; 16]).unwrap();
+        m.write_u32(0x10500, 2).unwrap();
+        m.write_u32(0x10504, 2).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateRtvHeap",
+                &mut m,
+                [d, 0x10500, 0x100f0, 0x10128]
+            ),
+            0
+        );
+        let heap = m.read_u64(0x10128).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "RtvCpuStart", &mut m, [heap, 0x10130, 0, 0]),
+            0x10130
+        );
+        let base = m.read_u64(0x10130).unwrap();
+        let inc = call(&r, PRIVATE, "RtvIncrement", &mut m, [d, 2, 0, 0]);
+        assert_eq!(inc, 32);
+        assert_eq!(
+            call(&r, PRIVATE, "CreateRtv", &mut m, [d, target, 0, base + inc]),
+            0
+        );
+        // Positive control: the bind succeeds while the resource lives.
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x10600, base + inc).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListDxilTarget", &mut m, [list, 1, 0x10600, 0]),
+            0
+        );
+        // Destroy the source resource object; the RTV slot is now stale.
+        // `call` unwraps, so the faulting bind is invoked directly.
+        assert!(objects.lock().unwrap().0.remove(&target).is_some());
+        let binding = r.binding(PRIVATE, "ListDxilTarget").unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        let result = (binding.handler)(
+            &Win64Args {
+                rcx: list,
+                rdx: 1,
+                r8: 0x10600,
+                r9: 0,
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            &mut m,
+        );
+        assert_eq!(result, Err(FAULT));
+    }
+
     // The provider invokes real native Metal work, and no earlier probe image
     // is used as the render output. The probe images are comparison data only.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

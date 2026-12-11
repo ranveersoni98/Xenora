@@ -117,6 +117,8 @@ fn two_draws(ctx: &mut GraphicsContext, cross_queue: bool, backend: GraphicsBack
         assert_eq!(
             ctx.execute_command_list(consumer, draws.lists[1], &draws.memory),
             Err(GraphicsError::FenceTimeout {
+                fence,
+                queue: consumer,
                 requested: 7,
                 completed: 3
             })
@@ -164,6 +166,8 @@ fn unreached_host_wait(ctx: &mut GraphicsContext) {
     assert_eq!(
         ctx.wait_for_fence(fence, 10, deadline),
         Err(GraphicsError::FenceTimeout {
+            fence,
+            queue: GraphicsHandle::NULL,
             requested: 10,
             completed: 9
         })
@@ -172,6 +176,8 @@ fn unreached_host_wait(ctx: &mut GraphicsContext) {
     assert_eq!(
         ctx.wait_for_fence(fence, 10, ZERO),
         Err(GraphicsError::FenceTimeout {
+            fence,
+            queue: GraphicsHandle::NULL,
             requested: 10,
             completed: 9
         })
@@ -239,6 +245,8 @@ fn fence_values_handles_lifetimes_and_capacity_are_checked() {
     assert_eq!(
         ctx.queue_signal(queue, fence, 8),
         Err(GraphicsError::FenceTimeout {
+            fence,
+            queue,
             requested: 8,
             completed: 5
         })

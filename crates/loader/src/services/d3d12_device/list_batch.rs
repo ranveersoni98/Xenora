@@ -13,7 +13,15 @@ fn list_batch3_method(
             .handle;
     let device = list_device(&o, a.rcx).ok_or(FAULT)?;
     match name {
-        "ListCopyTextureRegion" => {
+        "ListCopyTextureRegion" | "ListCopyTextureRegionX" => {
+            // Console X variant (slots 85 newer / 83 older): desktop
+            // arguments plus trailing copy-flags word(s) on the stack.
+            // This handler reads only the base arguments (stack args
+            // 4..=6); trailing X words are ignored, so a guest X call
+            // whose base shape differs still fails closed below.
+            if name == "ListCopyTextureRegionX" {
+                eprintln!("[copyx] slot=85/86 delegated to base copy name={name}");
+            }
             let dst_x = a.r8 as u32;
             let dst_y = a.r9 as u32;
             let dst_z = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
@@ -71,7 +79,13 @@ fn list_batch3_method(
                 .map_err(|_| FAULT)?;
             Ok(0)
         }
-        "ListCopyResource" => {
+        "ListCopyResource" | "ListCopyResourceX" => {
+            // Console X variant (slots 86 newer / 84 older): desktop
+            // arguments plus a trailing copy-flags word on the stack,
+            // ignored here (only rcx/rdx/r8 are read).
+            if name == "ListCopyResourceX" {
+                eprintln!("[copyx] slot=85/86 delegated to base copy name={name}");
+            }
             let dst_res =
                 o.0.get(&a.rdx)
                     .filter(|x| x.kind == Kind::Resource)

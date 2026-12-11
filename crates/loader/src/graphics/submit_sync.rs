@@ -1,4 +1,76 @@
 impl GraphicsContext {
+    /// Source resource a filled descriptor views, if any. Null, sampler and
+    /// address-backed descriptors own no resource handle.
+    fn descriptor_view_resource(descriptor: Descriptor) -> Option<GraphicsHandle> {
+        match descriptor {
+            Descriptor::Srv { resource, .. }
+            | Descriptor::Cbv { resource, .. }
+            | Descriptor::Uav { resource, .. }
+            | Descriptor::RawBufferSrv { resource, .. }
+            | Descriptor::RawBufferUav { resource, .. }
+            | Descriptor::R16UintBufferSrv { resource, .. }
+            | Descriptor::R32UintBufferSrv { resource, .. }
+            | Descriptor::StructuredBufferSrv { resource, .. }
+            | Descriptor::LargeTextureSrv { resource, .. }
+            | Descriptor::PhoenixV17MsaaSrv { resource, .. } => Some(resource),
+            _ => None,
+        }
+    }
+
+    fn descriptor_resource_live(&self, resource: GraphicsHandle) -> bool {
+        // Handles carry a monotonic id at a fixed generation (creation.rs),
+        // so map membership is the generation check: a destroyed resource's
+        // id is never recycled for a new resource in this context.
+        self.resources.contains_key(&resource) || self.phoenix_v16_msaa.contains_key(&resource)
+    }
+
+    /// Fail closed when any filled descriptor named by a root table views a
+    /// resource that no longer exists (larp F16/#4810: staged views outliving
+    /// their textures). Empty and null slots pass; their contents are still
+    /// read at the draw. APPEND offsets resolve in declaration order,
+    /// matching `validate_table_capacity`.
+    fn check_table_descriptors_live(
+        &self,
+        heap: &DescriptorHeap,
+        ranges: &[Rts0Range],
+        base_index: usize,
+    ) -> Result<(), GraphicsError> {
+        let mut cursor = 0u32;
+        for range in ranges {
+            let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                cursor
+            } else {
+                range.offset
+            };
+            let end = start
+                .checked_add(range.count)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            cursor = end;
+            let first = base_index
+                .checked_add(start as usize)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            let last = first
+                .checked_add(range.count as usize)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            for slot in first..last {
+                let Some(descriptor) = heap.slots.get(slot) else {
+                    continue;
+                };
+                let Some(resource) = Self::descriptor_view_resource(descriptor) else {
+                    continue;
+                };
+                if !self.descriptor_resource_live(resource) {
+                    eprintln!(
+                        "[descriptor-lifetime] stale view heap={} slot={slot} resource={resource:?}",
+                        heap.handle.id
+                    );
+                    return Err(GraphicsError::ResourceLifetimeViolation);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a recorded command names a resource.
     fn command_references_resource(command: &GraphicsCommand, resource: GraphicsHandle) -> bool {
         match command {
@@ -1027,6 +1099,9 @@ impl GraphicsContext {
                     ));
                 }
                 Self::validate_table_capacity(ranges, index, heap.slots.len())?;
+                // Filled descriptors must still view a live resource at bind
+                // time; a stale slot faults here instead of at the GPU.
+                self.check_table_descriptors_live(heap, ranges, index)?;
                 let parameter = *root_parameter_index as usize;
                 st.bindings.tables[parameter] = Some(*base);
                 st.bindings.table_revisions[parameter] = Some(heap.revision);

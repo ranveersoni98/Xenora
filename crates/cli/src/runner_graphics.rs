@@ -3,7 +3,9 @@
 //! Shared graphics adapters for hosted PE workers.
 
 use std::error::Error;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::frame_profile::MetalRenderProfile;
@@ -23,6 +25,7 @@ use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8Text
 use xenora_metal::{
     MetalBufferStream, MetalFxMode, MetalPresenter, NativeCompute, PreparedPipelineDesc,
     PreparedRenderPipeline, PresentationResolution, PresentationStats, UpscaleFilter,
+    binary_archive_identity_dir, shard_file_names,
 };
 use xenora_shader::{
     Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics,
@@ -198,6 +201,185 @@ pub struct PresentationConfig {
     pub metalfx: MetalFxMode,
 }
 
+/// Number of binary-archive shards attached for a hosted guest session.
+const BINARY_ARCHIVE_SHARDS: usize = 16;
+
+/// Host session owning the sharded Metal binary archives attached to one
+/// `NativeCompute` device.
+///
+/// Opening is fail-open: every error path logs `[binary-archive] disabled: …`
+/// and returns `None`, leaving guest execution on the ordinary compile-from-
+/// source path completely unaffected. `XENORA_BINARY_ARCHIVE=0` disables
+/// silently (explicit opt-out).
+///
+/// `finish` is idempotent: the first call saves-if-dirty and prints the one
+/// stats line; later calls still save-if-dirty (in case more functions were
+/// recorded after the first finish) but do not re-print stats. `Drop` saves
+/// only, never prints stats, and never panics by construction: every lock is
+/// poison-recovered with `into_inner` (matching the Metal backend), and the
+/// Metal calls used return `Result`/`()` instead of panicking.
+pub struct BinaryArchiveSession {
+    gpu: Arc<NativeCompute>,
+    shard_paths: Vec<PathBuf>,
+    last_saved_recorded: Mutex<u64>,
+    finished: AtomicBool,
+}
+
+impl BinaryArchiveSession {
+    /// Open and attach `BINARY_ARCHIVE_SHARDS` shards on `gpu`, or return
+    /// `None` (fail-open) when disabled or any step fails.
+    pub fn open(gpu: &Arc<NativeCompute>) -> Option<Self> {
+        if std::env::var_os("XENORA_BINARY_ARCHIVE").is_some_and(|value| value == "0") {
+            return None;
+        }
+        let dir = match std::env::var_os("XENORA_BINARY_ARCHIVE_DIR") {
+            Some(raw) => {
+                let dir = PathBuf::from(raw);
+                if !dir.is_absolute() {
+                    eprintln!(
+                        "[binary-archive] disabled: XENORA_BINARY_ARCHIVE_DIR must be absolute (got {})",
+                        dir.display()
+                    );
+                    return None;
+                }
+                dir
+            }
+            None => {
+                let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+                    eprintln!("[binary-archive] disabled: HOME is not set");
+                    return None;
+                };
+                if !home.is_absolute() {
+                    eprintln!("[binary-archive] disabled: HOME must be absolute");
+                    return None;
+                }
+                let cache = match xenora_loader::output_path::macos_cache_directory(&home) {
+                    Ok(cache) => cache,
+                    Err(error) => {
+                        eprintln!("[binary-archive] disabled: {error}");
+                        return None;
+                    }
+                };
+                // `current_shader_validation` is `pub(crate)` in xenora-metal, so
+                // obtain the latched mode through its public probe instead of
+                // duplicating the MTL_SHADER_VALIDATION parse: an empty in-memory
+                // archive carries the latched mode in `shader_validation()`.
+                let shader_validation = match gpu.create_binary_archive(None) {
+                    Ok(archive) => archive.shader_validation(),
+                    Err(error) => {
+                        eprintln!("[binary-archive] disabled: {error}");
+                        return None;
+                    }
+                };
+                cache.join("metal-binary-archives").join(binary_archive_identity_dir(
+                    &gpu.device_name(),
+                    xenora_metal::macos_version(),
+                    gpu.device_memory_snapshot().highest_known_apple_family,
+                    shader_validation,
+                ))
+            }
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            eprintln!("[binary-archive] disabled: cannot create {}: {error}", dir.display());
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Best-effort: the cache namespace is private to this user.
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let shard_paths: Vec<PathBuf> = shard_file_names(BINARY_ARCHIVE_SHARDS)
+            .iter()
+            .map(|name| dir.join(name))
+            .collect();
+        if let Err(error) = gpu.attach_binary_archives_from_paths(&shard_paths) {
+            eprintln!("[binary-archive] disabled: {error}");
+            return None;
+        }
+        gpu.enable_drawn_pipeline_manifest(dir.join("drawn-pipelines.txt"));
+        if std::env::var_os("XENORA_BINARY_ARCHIVE_STRICT").is_some_and(|value| value == "1") {
+            gpu.set_fail_on_binary_archive_miss(true);
+            eprintln!("[binary-archive] strict: fail-on-binary-archive-miss enabled");
+        }
+        Some(Self {
+            gpu: Arc::clone(gpu),
+            shard_paths,
+            last_saved_recorded: Mutex::new(0),
+            finished: AtomicBool::new(false),
+        })
+    }
+
+    /// Save every shard when functions were recorded since the last save.
+    /// Logs the outcome; never propagates an error to the guest.
+    fn save_if_dirty(&self) {
+        let recorded = self
+            .gpu
+            .binary_archive_stats()
+            .map(|stats| stats.recorded_functions)
+            .unwrap_or(0);
+        let last_saved = *self
+            .last_saved_recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if recorded <= last_saved {
+            return;
+        }
+        match self.gpu.save_binary_archives(&self.shard_paths) {
+            Ok(saved) => {
+                let bytes = saved
+                    .iter()
+                    .fold(0u64, |total, count| total.saturating_add(*count));
+                eprintln!(
+                    "[binary-archive] saved {} shards ({} bytes) recorded_functions={recorded}",
+                    saved.len(),
+                    bytes
+                );
+                *self
+                    .last_saved_recorded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = recorded;
+            }
+            Err(error) => eprintln!("[binary-archive] save failed: {error}"),
+        }
+    }
+
+    /// End the session: save-if-dirty, and print the one stats line on the
+    /// first call only (see the type-level idempotence note).
+    pub fn finish(&self) {
+        let already_finished = self.finished.swap(true, Ordering::SeqCst);
+        self.save_if_dirty();
+        if already_finished {
+            return;
+        }
+        let aggregate = self.gpu.binary_archive_stats();
+        let opened_existing = self
+            .gpu
+            .binary_archives_stats()
+            .iter()
+            .any(|stats| stats.opened_existing);
+        let drawn = self.gpu.drawn_pipeline_key_hashes().len();
+        let prepared = self.gpu.prepared_pipeline_cache_len();
+        eprintln!(
+            "[binary-archive] shards={} opened_existing={opened_existing} compute_lookups={} render_lookups={} recorded_functions={} drawn_pipelines={drawn} prepared_pipelines={prepared} undrawn={}",
+            self.shard_paths.len(),
+            aggregate.map(|stats| stats.archive_lookups).unwrap_or(0),
+            aggregate.map(|stats| stats.render_lookups).unwrap_or(0),
+            aggregate.map(|stats| stats.recorded_functions).unwrap_or(0),
+            prepared.saturating_sub(drawn),
+        );
+    }
+}
+
+impl Drop for BinaryArchiveSession {
+    fn drop(&mut self) {
+        // Save-if-dirty only: no stats line, and no panic path (poison-
+        // recovered locks; Metal save/stats calls return instead of
+        // panicking).
+        self.save_if_dirty();
+    }
+}
+
 pub fn install_metal(state: &ServicesState) -> Result<(), Box<dyn Error>> {
     install_metal_with_config(state, None, None, PresentationConfig::default(), None)
 }
@@ -235,6 +417,26 @@ pub fn install_metal_with_config(
     config: PresentationConfig,
     stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
 ) -> Result<(), Box<dyn Error>> {
+    // The session is dropped here: the archives stay attached to the device
+    // (and keep autosaving inside xenora-metal), but no finish stats are
+    // printed and Drop finds nothing recorded yet to save.
+    let _archive_session = install_metal_with_archive_session(
+        state,
+        profile,
+        frame_observer,
+        config,
+        stats_out,
+    )?;
+    Ok(())
+}
+
+pub fn install_metal_with_archive_session(
+    state: &ServicesState,
+    profile: Option<Arc<MetalRenderProfile>>,
+    frame_observer: Option<WindowFrameObserver>,
+    config: PresentationConfig,
+    stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
+) -> Result<Option<BinaryArchiveSession>, Box<dyn Error>> {
     config.resolution.validate()?;
     install_metal_backend(state, profile, frame_observer, config, stats_out)
 }
@@ -245,10 +447,11 @@ fn install_metal_backend(
     frame_observer: Option<WindowFrameObserver>,
     config: PresentationConfig,
     stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Option<BinaryArchiveSession>, Box<dyn Error>> {
     let flat_msl = compile_rgba_shader()?;
     let sampled_msl = compile_sampled_shader()?;
     let gpu = Arc::new(NativeCompute::new()?);
+    let archive_session = BinaryArchiveSession::open(&gpu);
     if memory_ledger::is_active() {
         let device_owner = Arc::downgrade(&gpu);
         memory_ledger::register_metal_device(move || {
@@ -909,7 +1112,7 @@ fn install_metal_backend(
         }
         Ok(())
     });
-    Ok(())
+    Ok(archive_session)
 }
 
 fn profile_draw(

@@ -137,13 +137,21 @@ impl GraphicsContext {
         value: u64,
         timeout: Duration,
     ) -> Result<(), GraphicsError> {
+        // A host wait names no queue; the handle is kept before `fence` is
+        // shadowed by the timeline so the timeout can carry its identity.
+        let fence_handle = fence;
         let fence = self.fence(fence)?;
         if timeout > MAX_FENCE_WAIT || value == u64::MAX {
             return Err(GraphicsError::Unsupported("fence wait value or timeout"));
         }
         let completed = fence.completed_value()?;
         if completed >= value || timeout.is_zero() {
-            return Self::check_fence_value(value, completed);
+            return Self::check_fence_value(
+                fence_handle,
+                GraphicsHandle::NULL,
+                value,
+                completed,
+            );
         }
         let reached = match &fence.native {
             Some(native) => native(FenceOperation::HostWait { value, timeout })?,
@@ -154,7 +162,7 @@ impl GraphicsContext {
                 completed
             }
         };
-        Self::check_fence_value(value, reached)
+        Self::check_fence_value(fence_handle, GraphicsHandle::NULL, value, reached)
     }
 
     /// Record an ordered dependency and return without waiting on the host.
@@ -273,9 +281,16 @@ impl GraphicsContext {
         Ok(())
     }
 
-    fn check_fence_value(value: u64, completed: u64) -> Result<(), GraphicsError> {
+    fn check_fence_value(
+        fence: GraphicsHandle,
+        queue: GraphicsHandle,
+        value: u64,
+        completed: u64,
+    ) -> Result<(), GraphicsError> {
         if completed < value {
             return Err(GraphicsError::FenceTimeout {
+                fence,
+                queue,
                 requested: value,
                 completed,
             });
@@ -304,6 +319,8 @@ impl GraphicsContext {
             }
             if fence.last_signal < value {
                 return Err(GraphicsError::FenceTimeout {
+                    fence: handle,
+                    queue,
                     requested: value,
                     completed: fence.completed_value()?,
                 });
@@ -315,7 +332,7 @@ impl GraphicsContext {
             if let Some(native) = &fence.native {
                 let timeout = MAX_FENCE_WAIT.saturating_sub(started.elapsed());
                 let completed = native(FenceOperation::QueueWait { value, timeout })?;
-                Self::check_fence_value(value, completed)?;
+                Self::check_fence_value(handle, queue, value, completed)?;
             }
         }
         self.queues.get_mut(&queue).unwrap().fence_waits.clear();

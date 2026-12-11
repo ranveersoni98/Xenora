@@ -167,6 +167,8 @@ fn a_fence_timeout_before_submission_is_retryable() {
     assert_eq!(
         ctx.execute_command_list(rig.queue, rig.list, &rig.memory),
         Err(GraphicsError::FenceTimeout {
+            fence,
+            queue: rig.queue,
             requested: 3,
             completed: 0
         })

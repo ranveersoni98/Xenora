@@ -271,6 +271,14 @@ pub trait PresentationPostProcessor: Send + Sync {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PresentationStats {
     pub frames_submitted: u64,
+    /// Frames encoded from a caller-supplied GPU texture via
+    /// `PresentFrame::encode_present_texture` (zero CPU frame copies:
+    /// no readback, no mailbox clone, no `replaceRegion` upload).
+    pub texture_frames_presented: u64,
+    /// Subset of `texture_frames_presented` encoded as a GPU blit
+    /// (`copyFromTexture`) instead of the sampling quad. Only possible
+    /// headless, where the target is not framebuffer-only.
+    pub texture_blit_frames_presented: u64,
     pub resizes: u64,
     pub source_texture_allocations: u64,
     pub source_texture_reuses: u64,
@@ -1388,6 +1396,33 @@ impl PresentFrame<'_> {
             sampled_texture = prepared.output_texture.clone();
         }
 
+        self.encode_present_quad(
+            &sampled_texture,
+            viewport_rect,
+            filter,
+            stage,
+            started,
+            (src_width, src_height),
+            (dst_width, dst_height),
+        )
+    }
+
+    /// Encode the full-screen sampling quad shared by the bytes path
+    /// ([`Self::encode_present_rgba8_scaled`]) and the texture path
+    /// ([`Self::encode_present_texture`]). The fragment stage samples
+    /// `sampled_texture` and writes the target format, so channel-order
+    /// conversion (RGBA8 source to BGRA8 drawable) happens on the GPU
+    /// with no CPU swizzle. Updates encode timing/extent stats.
+    fn encode_present_quad(
+        &mut self,
+        sampled_texture: &Retained<ProtocolObject<dyn MTLTexture>>,
+        viewport_rect: (usize, usize, usize, usize),
+        filter: UpscaleFilter,
+        stage: PresentationStageDesc,
+        started: Instant,
+        source_extent: (usize, usize),
+        target_extent: (usize, usize),
+    ) -> Result<PresentationStageDesc, MetalError> {
         let target_format = self.texture.pixelFormat();
         self.presenter.ensure_pipelines()?;
         let pipelines = self.presenter.pipelines.as_ref().expect("ensured above");
@@ -1440,7 +1475,7 @@ impl PresentFrame<'_> {
             });
             // SAFETY: fragment texture 0 and sampler 0 match `xenora_present_fragment`.
             unsafe {
-                encoder.setFragmentTexture_atIndex(Some(&sampled_texture), 0);
+                encoder.setFragmentTexture_atIndex(Some(sampled_texture), 0);
                 encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
             }
@@ -1455,9 +1490,204 @@ impl PresentFrame<'_> {
             .total_encode_ns
             .saturating_add(elapsed_ns);
         self.presenter.stats.max_encode_ns = self.presenter.stats.max_encode_ns.max(elapsed_ns);
-        self.presenter.stats.last_source_extent = (src_width, src_height);
-        self.presenter.stats.last_target_extent = (dst_width, dst_height);
+        self.presenter.stats.last_source_extent = source_extent;
+        self.presenter.stats.last_target_extent = target_extent;
         Ok(stage)
+    }
+
+    /// Encode a present directly from a caller-supplied GPU texture,
+    /// with no CPU frame copy at any point: no `getBytes` readback, no
+    /// byte-queue/mailbox clone, and no `replaceRegion` upload into a
+    /// reusable source texture (the three full-frame CPU copies the
+    /// bytes path pays in `encode_present_rgba8_scaled`). The source is
+    /// sampled by the same quad the bytes path uses, so format
+    /// conversion (e.g. RGBA8 source into the BGRA8 layer drawable),
+    /// scaling and letterboxing behave identically; when source and
+    /// target formats/extents already match, the viewport is the full
+    /// target, and the target is not framebuffer-only (headless ring
+    /// only — layer drawables are framebuffer-only and cannot be blit
+    /// destinations), a `MTLBlitCommandEncoder::copyFromTexture` blit
+    /// replaces the quad.
+    ///
+    /// The caller retains `source` and must not rewrite it until this
+    /// frame's command buffer has completed (the presenter's bounded
+    /// frames-in-flight retirement, `flush`, or `finish_and_wait` on
+    /// the returned [`PresentedFrame`] establishes that), and must
+    /// have ensured the GPU work producing `source` is ordered before
+    /// this command buffer — same command queue, or an event/fence
+    /// the caller waits on. This method cannot wait on a producer it
+    /// does not own.
+    pub fn encode_present_texture(
+        &mut self,
+        source: &ProtocolObject<dyn MTLTexture>,
+        filter: UpscaleFilter,
+        aspect_fit: Option<(usize, usize)>,
+    ) -> Result<PresentationStageDesc, MetalError> {
+        let started = Instant::now();
+        let facts = TextureSourceFacts {
+            same_device: std::ptr::eq(Retained::as_ptr(&source.device()), &*self.presenter.device),
+            is_target_itself: std::ptr::eq(source, &*self.texture),
+            is_framebuffer_only: source.isFramebufferOnly(),
+            is_memoryless: source.storageMode() == MTLStorageMode::Memoryless,
+            has_shader_read: source.usage().contains(MTLTextureUsage::ShaderRead),
+            is_2d: source.textureType() == MTLTextureType::Type2D,
+            sample_count: source.sampleCount(),
+            array_length: source.arrayLength(),
+            depth: source.depth(),
+            mip_levels: source.mipmapLevelCount(),
+            width: source.width(),
+            height: source.height(),
+            format: source.pixelFormat(),
+        };
+        validate_texture_source(&facts)?;
+        let (src_width, src_height) = (facts.width, facts.height);
+        let dst_width = self.texture.width();
+        let dst_height = self.texture.height();
+        let viewport_rect = match aspect_fit {
+            Some((num, den)) => fit_aspect_rect(dst_width, dst_height, num, den),
+            None => (0, 0, dst_width, dst_height),
+        };
+        let sequence = self.sequence;
+        let now = Instant::now();
+        let delta_time_ns = self
+            .presenter
+            .last_frame_instant
+            .and_then(|prev| now.checked_duration_since(prev))
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        self.presenter.last_frame_instant = Some(now);
+        let stage = PresentationStageDesc {
+            source_extent: (src_width, src_height),
+            target_extent: (dst_width, dst_height),
+            viewport: viewport_rect,
+            filter,
+            sequence,
+            temporal_jitter: [0.0, 0.0],
+            delta_time_ns,
+        };
+        if let Some(processor) = self.presenter.post_processor.as_mut() {
+            processor.prepare(&stage)?;
+        }
+
+        // Optional MetalFX spatial stage, mirroring the bytes path: the
+        // scaler samples the caller's texture directly (no upload into
+        // a reusable source first). Its `colorTextureUsage` must already
+        // be in the source usage; otherwise the conventional quad
+        // samples the source, exactly like a spatial encode failure in
+        // the bytes path.
+        let mut sampled_texture: Retained<ProtocolObject<dyn MTLTexture>> =
+            Message::retain(source);
+        if self.presenter.metalfx_mode == MetalFxMode::Spatial {
+            let config = MetalFxSpatialConfig::new(
+                (src_width, src_height),
+                (viewport_rect.2, viewport_rect.3),
+            );
+            if let Some(prepared) = self
+                .presenter
+                .spatial_stage
+                .ensure(&self.presenter.device, config)
+                && source
+                    .usage()
+                    .contains(prepared.required_color_usage)
+                && self
+                    .presenter
+                    .spatial_stage
+                    .encode(&self.command, source)
+            {
+                sampled_texture = prepared.output_texture.clone();
+            }
+        }
+
+        let route = present_texture_route(
+            facts.format,
+            self.texture.pixelFormat(),
+            (src_width, src_height),
+            (dst_width, dst_height),
+            viewport_rect == (0, 0, dst_width, dst_height),
+            self.texture.isFramebufferOnly(),
+            std::ptr::eq(&*sampled_texture, source),
+        );
+        if route == PresentTextureRoute::Blit {
+            self.encode_present_blit(source)?;
+            self.presenter.stats.texture_frames_presented =
+                self.presenter.stats.texture_frames_presented.saturating_add(1);
+            self.presenter.stats.texture_blit_frames_presented = self
+                .presenter
+                .stats
+                .texture_blit_frames_presented
+                .saturating_add(1);
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.presenter.stats.total_encode_ns = self
+                .presenter
+                .stats
+                .total_encode_ns
+                .saturating_add(elapsed_ns);
+            self.presenter.stats.max_encode_ns =
+                self.presenter.stats.max_encode_ns.max(elapsed_ns);
+            self.presenter.stats.last_source_extent = (src_width, src_height);
+            self.presenter.stats.last_target_extent = (dst_width, dst_height);
+            return Ok(stage);
+        }
+
+        let stage = self.encode_present_quad(
+            &sampled_texture,
+            viewport_rect,
+            filter,
+            stage,
+            started,
+            (src_width, src_height),
+            (dst_width, dst_height),
+        )?;
+        self.presenter.stats.texture_frames_presented =
+            self.presenter.stats.texture_frames_presented.saturating_add(1);
+        Ok(stage)
+    }
+
+    /// Encode a whole-surface GPU blit from `source` into this frame's
+    /// target. Only called when [`present_texture_route`] proved the
+    /// formats and extents identical and the target is not
+    /// framebuffer-only, which are exactly the documented
+    /// prerequisites for `copyFromTexture` (identical pixel format and
+    /// sample count; a framebuffer-only destination may only be a
+    /// render attachment, never a blit destination).
+    fn encode_present_blit(
+        &self,
+        source: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<(), MetalError> {
+        autoreleasepool(|_| {
+            let blit = self.command.blitCommandEncoder().ok_or_else(|| {
+                MetalError::new(
+                    "blitCommandEncoder",
+                    "presentation texture blit encoder creation failed",
+                )
+            })?;
+            let size = MTLSize {
+                width: source.width(),
+                height: source.height(),
+                depth: 1,
+            };
+            // SAFETY: `encode_present_texture` validated same device,
+            // 2D/single-sample/single-slice level 0, identical format
+            // and extent, non-framebuffer-only source and target, and
+            // the caller retains `source` until completion. The command
+            // buffer additionally retains both textures until it
+            // finishes executing the blit.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    source,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    size,
+                    &self.texture,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+            blit.endEncoding();
+            Ok(())
+        })
     }
 
     /// Finish the frame, present it when layer-backed, signal the frame

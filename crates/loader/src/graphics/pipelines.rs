@@ -669,25 +669,39 @@ impl GraphicsContext {
                 return Err(GraphicsError::InvalidDescriptor);
             }
         }
-        // The V370 BGRA write path only admits format-87 color entries;
-        // other MSAA-registered formats (e.g. RGBA8) use the generic
-        // render-target recording path below instead of being rejected.
-        let bgra_color = color.filter(|h| {
-            self.phoenix_v16_msaa.get(h).is_some_and(|r| {
-                !r.desc.depth
-                    && r.desc.samples == 1
-                    && u32::from_le_bytes(r.desc.clear[..4].try_into().unwrap()) == 87
-            })
-        });
-        if let Some(h) = bgra_color {
-            let r = self.phoenix_v370_color_entry(h, 87)?;
-            if r.device != cl.device || self.phoenix_v370_bgra_write.is_none() {
-                eprintln!(
-                    "[PHOENIX-V36.8-OM-REJECT] bgra target={h:?} device_match={} bgra_write={}",
+        // MSAA-registered color targets (placed-linear resources live in
+        // this registry, not in `resources`) record directly; execution
+        // decides format support fail-closed. The V370 BGRA write path
+        // additionally requires a format-87 entry and the write callback.
+        let msaa_color = color.filter(|h| self.phoenix_v16_msaa.contains_key(h));
+        if let Some(h) = msaa_color {
+            let (device_ok, is_depth, fmt) = {
+                let r = self.phoenix_v16_msaa.get(&h).unwrap();
+                (
                     r.device == cl.device,
-                    self.phoenix_v370_bgra_write.is_some()
+                    r.desc.depth,
+                    u32::from_le_bytes(r.desc.clear[..4].try_into().unwrap()),
+                )
+            };
+            if !device_ok || is_depth {
+                eprintln!(
+                    "[PHOENIX-V36.8-OM-REJECT] msaa target={h:?} device_match={device_ok} depth={is_depth}"
                 );
                 return Err(GraphicsError::InvalidDescriptor);
+            }
+            if fmt == 87 {
+                let r = self.phoenix_v370_color_entry(h, 87)?;
+                if self.phoenix_v370_bgra_write.is_none() {
+                    eprintln!(
+                        "[PHOENIX-V36.8-OM-REJECT] bgra target={h:?} bgra_write=false"
+                    );
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                let _ = r;
+            } else {
+                eprintln!(
+                    "[PHOENIX-V36.8-OM-MSAATARGET] target={h:?} fmt={fmt} recorded; execution admission decides support"
+                );
             }
             self.command_lists.get_mut(&list).unwrap().commands.push(
                 GraphicsCommand::SetRenderTargets {

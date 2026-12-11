@@ -1721,8 +1721,9 @@ fn run_program_inner(
 
     let presentation_config = options.presentation_config();
     let presentation_stats = Arc::new(Mutex::new(None));
+    let mut binary_archive_session = None;
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
-        graphics::install_metal_with_config(
+        binary_archive_session = graphics::install_metal_with_archive_session(
             &state,
             None,
             window_observer,
@@ -1842,6 +1843,9 @@ fn run_program_inner(
         })
     };
     drop(phoenix_window_capture);
+    if let Some(binary_archive_session) = &binary_archive_session {
+        binary_archive_session.finish();
+    }
     // Whatever the program wrote is shown, however the run ended. From here
     // the deadline no longer writes it.
     let _turn = finishing.lock();

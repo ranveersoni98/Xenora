@@ -1,5 +1,27 @@
+/// Bound-check a descriptor window `[offset, offset + need)` against a heap
+/// span of `capacity` bytes. On overread (including address wraparound) log
+/// the requested and remaining bytes and return `true`; callers map that to
+/// their existing error contract (`None`). In-bounds windows return `false`
+/// and log nothing, so the successful path is unchanged.
+fn descriptor_window_overread(
+    heap: u64,
+    slot: u64,
+    offset: u64,
+    need: u64,
+    capacity: u64,
+) -> bool {
+    let available = capacity.saturating_sub(offset);
+    let overread = offset.checked_add(need).is_none_or(|end| end > capacity);
+    if overread {
+        eprintln!(
+            "[descriptor-window] heap={heap} slot={slot} requested={need}B available={available}B"
+        );
+    }
+    overread
+}
+
 fn rtv_slot(o: &Objects, token: u64) -> Option<(u64, usize)> {
-    o.0.iter().find_map(|(&ptr, obj)| {
+    let found = o.0.iter().find_map(|(&ptr, obj)| {
         let heap = obj.rtv.as_ref()?;
         let delta = token.checked_sub(heap.base)?;
         if delta % RTV_INCREMENT != 0 {
@@ -7,7 +29,41 @@ fn rtv_slot(o: &Objects, token: u64) -> Option<(u64, usize)> {
         }
         let i = usize::try_from(delta / RTV_INCREMENT).ok()?;
         (i < heap.slots.len()).then_some((ptr, i))
-    })
+    });
+    if found.is_some() {
+        return found;
+    }
+    // No heap matched. If the token is increment-aligned past the end of the
+    // nearest preceding heap, name that heap in a descriptor-window
+    // diagnostic instead of failing silently. The `None` contract is
+    // preserved; only the closest preceding heap is reported so a token
+    // handled by a later heap never blames an earlier one.
+    let mut nearest: Option<(u64, u64, u64, usize)> = None;
+    for (&ptr, obj) in &o.0 {
+        let Some(heap) = obj.rtv.as_ref() else {
+            continue;
+        };
+        let Some(delta) = token.checked_sub(heap.base) else {
+            continue;
+        };
+        if delta % RTV_INCREMENT != 0 {
+            continue;
+        }
+        if delta / RTV_INCREMENT < heap.slots.len() as u64 {
+            continue;
+        }
+        if nearest.is_none_or(|(base, _, _, _)| heap.base > base) {
+            nearest = Some((heap.base, ptr, delta, heap.slots.len()));
+        }
+    }
+    if let Some((_, ptr, delta, len)) = nearest {
+        let slot = delta / RTV_INCREMENT;
+        // `slots.len()` is allocation-bounded; fall back to unbounded on the
+        // (unreachable) overflow rather than wrapping the span end.
+        let capacity = (len as u64).checked_mul(RTV_INCREMENT).unwrap_or(u64::MAX);
+        let _ = descriptor_window_overread(ptr, slot, delta, RTV_INCREMENT, capacity);
+    }
+    None
 }
 /// Formats this compatibility layer can name in a render-target or depth
 /// view description. The list mirrors the resource formats `new_resource`
@@ -216,7 +272,9 @@ fn cxliii_create_raw_srv_x(
                 _ => return Err("V21 unsupported array view union"),
             }
             let base = read64(&view_desc, 40);
-            let bytes = u64::from(layers) * 4096;
+            let bytes = u64::from(layers)
+                .checked_mul(4096)
+                .ok_or("V21 array size overflow")?;
             if super::xg_linear_computer::phoenix_v4_surface_allocation(&array_raw)
                 != Some((bytes, 4096))
             {
@@ -881,17 +939,133 @@ fn resolve_upload_buffer(
         .then_some((res.handle, off))
     })
 }
+
+/// Why resolving a vertex-buffer view range to a live resource failed. The
+/// caller logs the variant with the view fields so a reject names whether
+/// the range had no loader-side backing, fell outside the containing
+/// buffer, or landed on a same-device resource that is not a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VertexBufferResolveError {
+    /// No same-device resource backing span contains any part of the range.
+    NoBackingContainsRange,
+    /// A same-device buffer backing contains the start address, but
+    /// `[addr, addr + size)` runs past its end.
+    RangeOutsideBuffer,
+    /// A same-device non-buffer resource backing contains the whole range;
+    /// a vertex-buffer view must name a buffer.
+    WrongDimension(ResourceDimension),
+}
+
+/// Resolve one `D3D12_VERTEX_BUFFER_VIEW` range `[addr, addr + size)` to a
+/// live same-device buffer resource and its byte offset, returning the
+/// backing kind that matched (`"upload"`, `"placed"` or `"guest_backing"`).
+///
+/// Backing spans are the loader-side guest addresses recorded on the
+/// resource object: the `upload` base (upload-heap buffers and placed
+/// linear buffers, whose creation path stores the placement base there)
+/// and the CLXVI guest backing bound after committed-resource creation.
+/// A view is admitted only when the whole range lies inside one span,
+/// mirroring `resolve_upload_buffer`; the first containing buffer in
+/// object order wins. Placed texture resources record no loader-side base
+/// in `ResourceInfo`, so they can never match here and are not guessed at.
+fn resolve_vertex_buffer_view(
+    o: &Objects,
+    device: u64,
+    addr: u64,
+    size: usize,
+) -> Result<(GraphicsHandle, usize, &'static str), VertexBufferResolveError> {
+    let mut wrong_dimension: Option<ResourceDimension> = None;
+    let mut range_outside_buffer = false;
+    for obj in o.0.values() {
+        let Some(info) = obj.resource.as_ref() else {
+            continue;
+        };
+        if info.device_ptr != device {
+            continue;
+        }
+        let mut backings: [(Option<u64>, usize, &'static str); 2] = [
+            (
+                info.upload,
+                info.bytes,
+                if obj.cxxviii_placed_desc.is_some() {
+                    "placed"
+                } else {
+                    "upload"
+                },
+            ),
+            (None, 0, "guest_backing"),
+        ];
+        if let Some((base, bytes)) = obj.clxvi_backing {
+            // The CLXVI span is the aligned allocation size; intersect it
+            // with the resource length so a view cannot run past the
+            // resource into allocation padding.
+            let span = usize::try_from(bytes.min(info.bytes as u64)).unwrap_or(usize::MAX);
+            backings[1] = (Some(base), span, "guest_backing");
+        }
+        for (base, span, kind) in backings {
+            let Some(base) = base else {
+                continue;
+            };
+            let Some(offset64) = addr.checked_sub(base) else {
+                continue;
+            };
+            let Ok(offset) = usize::try_from(offset64) else {
+                continue;
+            };
+            let Some(end) = offset.checked_add(size) else {
+                continue;
+            };
+            if info.dimension != ResourceDimension::Buffer {
+                if end <= span && wrong_dimension.is_none() {
+                    wrong_dimension = Some(info.dimension);
+                }
+                continue;
+            }
+            if end <= span {
+                return Ok((obj.handle, offset, kind));
+            }
+            if offset < span {
+                range_outside_buffer = true;
+            }
+        }
+    }
+    if let Some(dimension) = wrong_dimension {
+        return Err(VertexBufferResolveError::WrongDimension(dimension));
+    }
+    if range_outside_buffer {
+        return Err(VertexBufferResolveError::RangeOutsideBuffer);
+    }
+    Err(VertexBufferResolveError::NoBackingContainsRange)
+}
 fn decode_view_heap_slot(
     o: &Objects,
     state: &ServicesState,
     device: u64,
     cpu_addr: u64,
 ) -> Option<(GraphicsHandle, u32)> {
-    let (handle, index) = state
-        .graphics
-        .lock()
-        .ok()?
-        .decode_cpu_descriptor_handle(cpu_addr)?;
+    let (handle, index, capacity_slots) = {
+        let graphics = state.graphics.lock().ok()?;
+        let (handle, index) = graphics.decode_cpu_descriptor_handle(cpu_addr)?;
+        let capacity_slots = graphics.descriptor_heap_info(handle).ok()?.1;
+        (handle, index, capacity_slots)
+    };
+    // `decode_cpu_descriptor_handle` already bounds `index` to the heap, but
+    // re-validate the byte window explicitly before callers use the slot: a
+    // slot whose `[index * increment, +increment)` window exceeds the heap
+    // span is rejected with a descriptor-window diagnostic instead of being
+    // trusted.
+    let increment = u64::from(crate::graphics::DESCRIPTOR_HANDLE_INCREMENT);
+    let offset = u64::from(index).checked_mul(increment)?;
+    let capacity = u64::from(capacity_slots).checked_mul(increment)?;
+    if descriptor_window_overread(
+        u64::from(handle.id),
+        u64::from(index),
+        offset,
+        increment,
+        capacity,
+    ) {
+        return None;
+    }
     o.0.values()
         .any(|obj| obj.kind == Kind::ViewHeap && obj.parent == Some(device) && obj.handle == handle)
         .then_some((handle, index))
@@ -920,9 +1094,18 @@ fn uav_union_words(dimension: u32) -> Option<usize> {
 /// guest memory.
 fn read_uav_fields(m: &GuestMemory, addr: u64, dimension: u32) -> Result<[u32; 9], ExitReason> {
     let mut fields = [0u32; 9];
-    let count = 2 + uav_union_words(dimension).unwrap_or(0);
+    // An undocumented dimension defines no union window: reading only the
+    // header and zero-filling the rest would silently invent a zero union.
+    let words = uav_union_words(dimension)
+        .ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+    let count = 2usize
+        .checked_add(words)
+        .ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+    let need = count
+        .checked_mul(4)
+        .ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
     let mut raw = [0u8; 8 + 7 * 4];
-    m.read_bytes(addr, &mut raw[..count * 4])
+    m.read_bytes(addr, &mut raw[..need])
         .map_err(ExitReason::MemoryFault)?;
     for (index, field) in fields.iter_mut().enumerate().take(count) {
         *field = read32(&raw, index * 4);
@@ -1118,4 +1301,42 @@ fn list_device(o: &Objects, ptr: u64) -> Option<u64> {
     o.0.get(&list.parent?)
         .filter(|x| x.kind == Kind::Allocator)?
         .parent
+}
+
+#[cfg(test)]
+mod descriptor_window_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn descriptor_window_overread_rejects_past_span_end() {
+        // In-bounds windows, including one ending exactly at the span end.
+        assert!(!descriptor_window_overread(7, 0, 0, 32, 64));
+        assert!(!descriptor_window_overread(7, 1, 32, 32, 64));
+        assert!(!descriptor_window_overread(7, 2, 64, 0, 64));
+        // Windows starting at or past the end, or straddling it.
+        assert!(descriptor_window_overread(7, 2, 64, 32, 64));
+        assert!(descriptor_window_overread(7, 1, 48, 32, 64));
+        assert!(descriptor_window_overread(7, 9, 288, 32, 64));
+        // Offset + need wraparound is an overread, never a small in-bounds end.
+        assert!(descriptor_window_overread(7, 0, u64::MAX, 32, u64::MAX));
+        assert!(descriptor_window_overread(7, 0, u64::MAX - 16, 32, u64::MAX));
+    }
+
+    #[test]
+    fn descriptor_window_read_uav_fields_rejects_unknown_dimension() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x21000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut desc = [0u8; 16];
+        desc[0..4].copy_from_slice(&42u32.to_le_bytes());
+        desc[4..8].copy_from_slice(&4u32.to_le_bytes());
+        memory.write_bytes(0x21000, &desc).unwrap();
+        assert!(read_uav_fields(&memory, 0x21000, 4).is_ok());
+        // Undocumented dimensions define no union window; the reader must
+        // reject instead of zero-filling fields it never read.
+        assert!(read_uav_fields(&memory, 0x21000, 0).is_err());
+        assert!(read_uav_fields(&memory, 0x21000, 9).is_err());
+    }
 }

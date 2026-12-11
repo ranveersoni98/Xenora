@@ -565,6 +565,28 @@ impl Op {
             | Self::ImageStoreBarrier => unreachable!("not a per-thread expression"),
         }
     }
+
+    /// Like [`Self::expression`], but a legacy multiply whose operands the
+    /// caller proves finite (the compute compiler's `finite_f32_values`)
+    /// drops the corresponding zero test(s) exactly as a finite literal
+    /// operand does. Every other operation delegates unchanged, so callers
+    /// without SSA-level facts keep the previous text byte for byte.
+    fn expression_with_finite_facts(
+        self,
+        name: &dyn Fn(Value) -> String,
+        index: &str,
+        lane: &str,
+        finite: &dyn Fn(Value) -> bool,
+    ) -> String {
+        match self {
+            Self::Binary(Binary::Vector(VectorBinary::MulLegacyF32), left, right) => {
+                let (left_finite, right_finite) = (finite(left), finite(right));
+                let (left, right) = (name(left), name(right));
+                legacy_multiply_expression_with_facts(&left, &right, left_finite, right_finite)
+            }
+            _ => self.expression(name, index, lane),
+        }
+    }
 }
 
 /// The MSL operator of a relation; `None` for F and T, which read no operand.
@@ -1113,20 +1135,38 @@ fn float_arithmetic(left: &str, symbol: &str, right: &str) -> String {
 /// Operands reach this layer as MSL expression strings, so the only sound
 /// finiteness proof available here is a literal with a non-all-ones
 /// exponent (`finite_f32_literal_bits`); SSA names carry no definition here.
+/// The compute compiler supplies SSA-level proofs through
+/// [`legacy_multiply_expression_with_facts`] instead of literal text; both
+/// entries share the one implementation below.
 fn legacy_multiply_expression(left: &str, right: &str) -> String {
+    legacy_multiply_expression_with_facts(
+        left,
+        right,
+        finite_f32_literal_bits(left).is_some(),
+        finite_f32_literal_bits(right).is_some(),
+    )
+}
+
+/// [`legacy_multiply_expression`] with caller-proven operand finiteness: a
+/// proven-finite operand selects the same arm as a finite literal, and an
+/// unproven operand keeps its test. When neither operand is proven the
+/// result is the dual-test form, byte for byte.
+fn legacy_multiply_expression_with_facts(
+    left: &str,
+    right: &str,
+    left_finite: bool,
+    right_finite: bool,
+) -> String {
     let product = float_arithmetic(left, "*", right);
-    match (
-        finite_f32_literal_bits(left),
-        finite_f32_literal_bits(right),
-    ) {
-        (Some(_), Some(_)) => product,
-        (Some(_), None) => format!(
+    match (left_finite, right_finite) {
+        (true, true) => product,
+        (true, false) => format!(
             "(({left} & 0x7fffffffu) == 0u) ? (({left} ^ {right}) & 0x80000000u) : {product}"
         ),
-        (None, Some(_)) => format!(
+        (false, true) => format!(
             "(({right} & 0x7fffffffu) == 0u) ? (({left} ^ {right}) & 0x80000000u) : {product}"
         ),
-        (None, None) => format!(
+        (false, false) => format!(
             "(({left} & 0x7fffffffu) == 0u || ({right} & 0x7fffffffu) == 0u) ? (({left} ^ {right}) & 0x80000000u) : {product}"
         ),
     }
@@ -1156,7 +1196,12 @@ fn finite_f32_literal_bits(value: &str) -> Option<u32> {
         return None;
     }
     let bits = u32::from_str_radix(hex, 16).ok()?;
-    (bits & 0x7f80_0000 != 0x7f80_0000).then_some(bits)
+    finite_f32_bits(bits).then_some(bits)
+}
+
+/// Whether a dword's bits name a finite binary32 (exponent not all ones).
+fn finite_f32_bits(bits: u32) -> bool {
+    bits & 0x7f80_0000 != 0x7f80_0000
 }
 
 /// Guide 12.7 V_MIN_F32 (page 132) and V_MAX_F32 (page 133) on the register

@@ -98,7 +98,16 @@ fn lift(
     // PHOENIX_V70_INTERPOLATION: first-phase results are in flight.
     // Cell storage lets the per-iteration read closure observe them without
     // borrow conflicts with the phase arms that update them.
-    let pending_interp: [std::cell::Cell<Option<(u8, u8)>>; 256] =
+    // V77D_DEAD_INTERP_SCRATCH: the third field marks a first phase proven
+    // dead at its definition (see the First arm): its destination is
+    // overwritten unconditionally, in straight-line full-EXEC code with
+    // no intervening branch or loop header, before any read of it and
+    // before any second phase. Such a scratch result is dropped at the
+    // overwrite instead of refusing the program, and it never reaches a
+    // second phase, so it emits no interpolation. Every pending phase
+    // not so proven keeps the historical refusals (overwrite, read,
+    // unpaired second phase, end of program).
+    let pending_interp: [std::cell::Cell<Option<(u8, u8, bool)>>; 256] =
         std::array::from_fn(|_| std::cell::Cell::new(None));
     // PHOENIX_V70_PIXEL_VGPR_LIVENESS: byte offset of the last read of each
     // reserved pixel input VGPR. Per AMD's public RDNA ISA
@@ -497,7 +506,25 @@ fn lift(
                 if let Some((dst, span)) = write_span {
                     let end = u16::from(dst).saturating_add(span).min(256);
                     for r in u16::from(dst)..end {
-                        if pending_interp[usize::from(r)].get().is_some() {
+                        if let Some((_, _, dead_scratch)) =
+                            pending_interp[usize::from(r)].get()
+                        {
+                            // Dead-scratch drop (proven at the first
+                            // phase): straight-line full-EXEC code only,
+                            // and this overwriting instruction must not
+                            // itself read the pending register (an
+                            // accumulator operand consumes the partial).
+                            let (reads, complete) = phoenix_v70_vgpr_reads(instruction);
+                            if dead_scratch
+                                && span < 256
+                                && exec_frames.is_empty()
+                                && loop_stack.is_empty()
+                                && complete
+                                && !reads.contains(&(r as u8))
+                            {
+                                pending_interp[usize::from(r)].set(None);
+                                continue;
+                            }
                             return Err(error(
                                 "interpolation destination overwritten before second phase",
                             ));
@@ -3252,7 +3279,9 @@ fn lift(
             // and schedule second phases afterwards. Loop-top guards reject
             // intervening writes to a pending destination and the read
             // closure rejects reads of a pending register. The intermediate
-            // value is never observable independently.
+            // value is never observable independently. Exception
+            // (V77D_DEAD_INTERP_SCRATCH): a first phase proven dead at its
+            // definition is dropped at its overwriting instruction.
             Instruction::Interpolate {
                 phase: InterpolationPhase::First,
                 dst,
@@ -3265,7 +3294,69 @@ fn lift(
                         "interpolation first phase repeated before second phase",
                     ));
                 }
-                pending_interp[usize::from(dst)].set(Some((attribute, component)));
+                // V77D_DEAD_INTERP_SCRATCH: prove the partial result dead
+                // before recording it. Scan forward in the decoded
+                // stream: the destination must be overwritten before
+                // any read of it, any interpolation phase naming it,
+                // any branch, any loop header, and program end, with
+                // every intervening instruction's read set modeled by
+                // phoenix_v70_vgpr_reads. Full EXEC at the phase and no
+                // loop at the phase: inside a divergent frame the merge
+                // would blend the overwrite with the pre-phase SSA
+                // value, not with the hardware partial, and a loop
+                // header would make the overwrite conditional on entry
+                // phis. When proven, the loop-top guard drops the
+                // pending entry at that overwrite; the partial was
+                // never read (the read closure refuses pending reads),
+                // so dropping it is unobservable. When not proven, the
+                // entry stays strictly pending as before.
+                let dead_scratch = exec_frames.is_empty()
+                    && loop_stack.is_empty()
+                    && {
+                        let mut dead = false;
+                        for node in &decoded[pc..] {
+                            match node.instruction {
+                                Instruction::Interpolate { dst: d, .. } if d == dst => break,
+                                Instruction::Branch { .. }
+                                | Instruction::BranchVccZero { .. }
+                                | Instruction::BranchVccNonzero { .. }
+                                | Instruction::BranchExecZero { .. }
+                                | Instruction::BranchExecNonzero { .. }
+                                | Instruction::BranchSccZero { .. }
+                                | Instruction::BranchSccNonzero { .. }
+                                | Instruction::EndProgram => break,
+                                _ => {}
+                            }
+                            if loop_backedge.contains_key(&node.offset) {
+                                break;
+                            }
+                            let (reads, complete) =
+                                phoenix_v70_vgpr_reads(node.instruction);
+                            if !complete || reads.contains(&dst) {
+                                break;
+                            }
+                            if let Some((wdst, span)) =
+                                phoenix_v70_vgpr_write_span(node.instruction)
+                            {
+                                // Only a modeled write span proves a full
+                                // overwrite; the catch-all span is not
+                                // evidence about this destination.
+                                if span >= 256 {
+                                    break;
+                                }
+                                let end = u16::from(wdst).saturating_add(span).min(256);
+                                if u16::from(dst) >= u16::from(wdst)
+                                    && u16::from(dst) < end
+                                {
+                                    dead = true;
+                                    break;
+                                }
+                            }
+                        }
+                        dead
+                    };
+                pending_interp[usize::from(dst)]
+                    .set(Some((attribute, component, dead_scratch)));
             }
             Instruction::Interpolate {
                 phase: InterpolationPhase::Second,
@@ -3275,7 +3366,7 @@ fn lift(
                 component,
             } if stage == Stage::Pixel && (dst >= 2 || !pixel_reserved(dst)) && !exporting => {
                 match pending_interp[usize::from(dst)].get() {
-                    Some((pending_attribute, pending_component))
+                    Some((pending_attribute, pending_component, _))
                         if pending_attribute == attribute && pending_component == component =>
                     {
                         pending_interp[usize::from(dst)].set(None);

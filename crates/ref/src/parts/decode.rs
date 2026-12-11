@@ -572,6 +572,72 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 let src1 = (second >> 1) | ((third & 1) << 7);
                 (Op::Vector(kind, dst, *first, src1), 4)
             }
+            // VOP3 masked bit count (opcodes 869/870; op bytes 0x65/0x66,
+            // tag 0xd7): guide 12.12, printed page 184. The count reads
+            // ThreadPosition, never an implicit EXEC operand; SRC0/SRC1
+            // take the integer domain (VGPR, normal SGPR, vcc_lo, the EXEC
+            // halves, inline integers -16..64 or one literal), unused
+            // SRC2 is zero or inline zero, and every modifier is refused.
+            [
+                dst,
+                modifier_byte,
+                op_low @ (0x65 | 0x66),
+                0xd7,
+                lo,
+                middle,
+                hi,
+                flags,
+                tail @ ..,
+            ] => {
+                if *modifier_byte != 0 || flags >> 3 != 0 {
+                    return Err(error(offset, "unsupported VOP3 mbcnt modifiers"));
+                }
+                if !matches!(
+                    u16::from(hi >> 2) | (u16::from(flags & 7) << 6),
+                    0 | 128
+                ) {
+                    return Err(error(offset, "unsupported VOP3 mbcnt SRC2 source"));
+                }
+                let selectors = [
+                    u16::from(*lo) | (u16::from(middle & 1) << 8),
+                    u16::from(middle >> 1) | (u16::from(hi & 3) << 7),
+                ];
+                let mut sources = [None, None];
+                let mut literals = 0;
+                for (index, selector) in selectors.into_iter().enumerate() {
+                    sources[index] = match selector {
+                        0..=106 | 126 | 127 => Some(CompareSource::Scalar(selector as u8)),
+                        128..=192 => Some(CompareSource::Immediate(u32::from(selector - 128))),
+                        193..=208 => Some(CompareSource::Immediate(
+                            0u32.wrapping_sub(u32::from(selector - 192)),
+                        )),
+                        256..=511 => Some(CompareSource::Vector(selector as u8)),
+                        255 => {
+                            literals += 1;
+                            let Some(bits) = tail
+                                .get(..4)
+                                .and_then(|word| <[u8; 4]>::try_from(word).ok())
+                            else {
+                                return Err(error(offset, "truncated VOP3 literal"));
+                            };
+                            Some(CompareSource::Immediate(u32::from_le_bytes(bits)))
+                        }
+                        _ => None,
+                    };
+                }
+                if literals > 1 || sources.iter().any(Option::is_none) {
+                    return Err(error(offset, "unsupported VOP3 mbcnt source"));
+                }
+                (
+                    Op::VectorMbcnt {
+                        dst: *dst,
+                        hi: *op_low == 0x66,
+                        src0: sources[0].unwrap(),
+                        src1: sources[1].unwrap(),
+                    },
+                    if literals == 0 { 8 } else { 12 },
+                )
+            }
             // VOP3 V_MED3_F32 (opcode 343): three narrowed float sources with
             // per-source ABS/NEG; OP_SEL, CLAMP and OMOD are refused.
             [

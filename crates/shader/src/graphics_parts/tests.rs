@@ -1157,3 +1157,66 @@ fn phoenix_v66_dynamic_root_pointer_lift(){
     // An unbound base pair is never treated as a root.
     let mut unbound=abi;unbound.scalar_buffers[0].sgpr=20;assert!(lift(Stage::Pixel,&nodes,32,&unbound,false).is_err());
 }
+
+#[cfg(test)]
+#[test]
+fn phoenix_v77d_dead_interp_first_phase_scratch() {
+    // V77D_DEAD_INTERP_SCRATCH: a first phase whose destination is
+    // overwritten unread, unconditionally and in straight-line code,
+    // before any second phase is dead scratch: it must lift without
+    // emitting interpolation and without requiring pairing. (Xenora's
+    // decoder has no f16 interpolation forms, only the f32 p1/p2 pair,
+    // so the f32 pending scratch is the slice exercised here.)
+    let n = |offset, instruction| DecodedInstruction { offset, byte_len: 4, instruction };
+    let p1 = Instruction::Interpolate { phase: InterpolationPhase::First, dst: 8, coordinate: 0, attribute: 0, component: 0 };
+    let p2 = Instruction::Interpolate { phase: InterpolationPhase::Second, dst: 8, coordinate: 1, attribute: 0, component: 0 };
+    let mov8 = Instruction::MoveB32 { dst: 8, src: VectorSource::Immediate(0x3f80_0000) };
+    let exp8 = Instruction::Export { target: ExportTarget::RenderTarget { index: 0, done: true }, sources: [8, 8, 8, 8] };
+    let end = Instruction::EndProgram;
+    let interp_count = |ir: &StageIr| ir.values.iter().filter(|(_, op)| matches!(op, Op::Interpolate(0, 0))).count();
+
+    // Dead first phase: overwritten before any read or second phase.
+    let dead = [n(0, p1), n(4, mov8), n(8, exp8), n(12, end)];
+    let ir = lift(Stage::Pixel, &dead, 16, &GraphicsAbi::default(), false)
+        .expect("dead p1 scratch overwrite lifts");
+    assert_eq!(interp_count(&ir), 0, "dead p1 emits no interpolation");
+
+    // Dead first phase, then a fresh pair on the same destination.
+    let redefined = [n(0, p1), n(4, mov8), n(8, p1), n(12, p2), n(16, exp8), n(20, end)];
+    let ir = lift(Stage::Pixel, &redefined, 24, &GraphicsAbi::default(), false)
+        .expect("dead p1 followed by a fresh pair lifts");
+    assert_eq!(interp_count(&ir), 1, "only the fresh pair interpolates");
+
+    // Ordinary pair is unchanged: exactly one interpolation.
+    let pair = [n(0, p1), n(4, p2), n(8, exp8), n(12, end)];
+    let ir = lift(Stage::Pixel, &pair, 16, &GraphicsAbi::default(), false).expect("ordinary pair lifts");
+    assert_eq!(interp_count(&ir), 1);
+
+    // Refusals preserved: a read of the partial before the overwrite.
+    let read_first = [
+        n(0, p1),
+        n(4, Instruction::MoveB32 { dst: 9, src: VectorSource::Register(8) }),
+        n(8, mov8),
+        n(12, exp8),
+        n(16, end),
+    ];
+    assert!(lift(Stage::Pixel, &read_first, 20, &GraphicsAbi::default(), false).is_err());
+
+    // Refusals preserved: overwrite then the second phase. The second
+    // phase would add its J term to the overwriting value, which
+    // Metal's fully interpolated parameter cannot express.
+    let live_accumulator = [n(0, p1), n(4, mov8), n(8, p2), n(12, exp8), n(16, end)];
+    assert!(lift(Stage::Pixel, &live_accumulator, 20, &GraphicsAbi::default(), false).is_err());
+
+    // Refusals preserved: unpaired first phase at program end, and a
+    // second phase with no first phase.
+    let unpaired = [n(0, p1), n(4, exp8), n(8, end)];
+    assert!(lift(Stage::Pixel, &unpaired, 12, &GraphicsAbi::default(), false).is_err());
+    let lone_p2 = [n(0, p2), n(4, exp8), n(8, end)];
+    assert!(lift(Stage::Pixel, &lone_p2, 12, &GraphicsAbi::default(), false).is_err());
+
+    // Refusals preserved: a branch between the phase and the overwrite
+    // makes the overwrite conditional, so deadness is not provable.
+    let branched = [n(0, p1), n(4, Instruction::Branch { target: 8 }), n(8, mov8), n(12, exp8), n(16, end)];
+    assert!(lift(Stage::Pixel, &branched, 20, &GraphicsAbi::default(), false).is_err());
+}

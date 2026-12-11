@@ -37,8 +37,9 @@ pub use semantics_gen::{
     ScalarImmediateCompareOp, ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp,
     VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
     VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
-    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op,
-    VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
+    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorMbcntOp,
+    VectorPackF16Vop3Op, VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp,
+    VectorUnaryVop3Op,
 };
 
 impl VectorAluOp {
@@ -282,6 +283,17 @@ pub enum Instruction {
         dst: u8,
         src0: u8,
         src1: u8,
+    },
+    /// VOP3 masked bit count (`V_MBCNT_LO/HI_U32_B32`, opcodes 869/870):
+    /// `dst = src1 + popcount(src0 & ThreadMask-half)` for this lane
+    /// (guide 12.12, printed page 184). Sources use the integer domain
+    /// plus the EXEC halves; unused SRC2 and all modifiers are refused
+    /// by the decoder. Shader lowering does not model this form yet.
+    VectorMbcntVop3 {
+        op: VectorMbcntOp,
+        dst: u8,
+        src0: VectorSource,
+        src1: VectorSource,
     },
     /// VOP3A conditional select with an explicit condition in SRC2:
     /// either the vcc_lo lane mask or an even SGPR pair holding a

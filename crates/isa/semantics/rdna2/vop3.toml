@@ -2144,3 +2144,65 @@ wave = "any"
 operands = "vop3_int2_vgpr"
 spec = [{ document = "guide", section = "12.12", page = 174 }]
 verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# Masked bit count below the lane (guide 12.12, printed page 184). The count
+# reads ThreadPosition (0..63, so 0..31 in Wave32) and the mask in SRC0;
+# S1 is the accumulator. EXEC gates the destination write (guide 6.2.2,
+# printed page 43) but is not an implicit operand of the count: guest code
+# supplies a ballot mask, `exec_lo`/`exec_hi`, or -1 for the lane number.
+# Sources take the integer domain plus the EXEC halves; unused SRC2 is
+# zero or inline zero and every modifier field is clear.
+[operand_rules.vop3_mbcnt]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vector_source_or_exec" },
+  { field = "SRC1", class = "vector_source_or_exec" },
+]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_m0", "src_ttmp", "src_null", "src_float_inline",
+  "src_special", "modifiers", "output_modifiers", "op_sel", "src2",
+]
+
+[[form]]
+name = "V_MBCNT_LO_U32_B32"
+family = "VOP3"
+opcode = 869
+variant = "MbcntLoU32B32"
+operation = "mbcnt_lo"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_mbcnt"
+spec = [
+  { document = "guide", section = "12.12", page = 184 },
+  { document = "guide", section = "6.2.2", page = 43 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "llvm_encoding"]
+
+[[form]]
+name = "V_MBCNT_HI_U32_B32"
+family = "VOP3"
+opcode = 870
+variant = "MbcntHiU32B32"
+operation = "mbcnt_hi"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_mbcnt"
+spec = [
+  { document = "guide", section = "12.12", page = 184 },
+  { document = "guide", section = "6.2.2", page = 43 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "llvm_encoding"]

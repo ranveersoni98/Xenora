@@ -11,9 +11,9 @@ pub use xenora_isa::{
     ScalarSource, ScalarUnaryOp, SoppControlOp, TypedBufferFormat, TypedBufferWidth, VectorAluOp,
     VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
     VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
-    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op,
-    VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp,
-    VectorUnaryVop3Op,
+    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorMbcntOp,
+    VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
+    VectorUnaryOp, VectorUnaryVop3Op,
 };
 use xenora_isa::{
     BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORDX2, BUFFER_LOAD_DWORDX4,
@@ -29,7 +29,8 @@ use xenora_isa::{
 use xenora_isa::meta::{EncodingFamily, SRC_DPP8, SRC_DPP8_FI, SRC_DPP16};
 use xenora_isa::semantics::{FORM_IDS, OperandRule};
 pub use xenora_isa::semantics::{
-    Signedness, VectorBinary, VectorLowering, VectorPacked, VectorTernary, VectorUnary, VectorVcc,
+    Signedness, VectorBinary, VectorLowering, VectorMbcnt, VectorPacked, VectorTernary,
+    VectorUnary, VectorVcc,
 };
 
 /// Metadata forms that [`decode`] turns into an [`Instruction`] for at least one
@@ -1471,6 +1472,64 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some(op) = VectorAluVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
         return Ok((vop3_vgpr2(op, first, second)?, 8));
+    }
+    if let Some(op) = VectorMbcntOp::from_word(first) {
+        // V_MBCNT_LO/HI_U32_B32 (guide 12.12, printed page 184): the count
+        // reads ThreadPosition, never an implicit EXEC operand; a program
+        // supplies the mask as SRC0 (ballot SGPR, `exec_lo`/`exec_hi`, or
+        // `-1` for the lane number). The destination write is EXEC-gated
+        // like every VALU result (guide 6.2.2). Modifiers are refused
+        // rather than dropped, unused SRC2 must be zero or inline zero,
+        // and at most one source may select the literal word.
+        let second = word(bytes, 8)?;
+        if first & 0xff00 != 0 || second >> 27 != 0 {
+            return Err(unsupported(
+                op.assembly_name(),
+                "expected no VOP3 modifiers on mbcnt",
+            ));
+        }
+        let x = second & 511;
+        let y = (second >> 9) & 511;
+        let z = (second >> 18) & 511;
+        if !matches!(z, 0 | 128) {
+            return Err(unsupported(
+                op.assembly_name(),
+                "expected unused SRC2 zero or inline zero on mbcnt",
+            ));
+        }
+        if x == 255 && y == 255 {
+            return Err(unsupported(op.assembly_name(), "only one source may select a literal"));
+        }
+        let mut len = 8u8;
+        let mut source = |bits: u32| -> Result<VectorSource, DecodeErrorKind> {
+            Ok(match bits {
+                0..=106 | 126 | 127 => VectorSource::Scalar(bits as u8),
+                128..=192 => VectorSource::Immediate(bits - 128),
+                193..=208 => VectorSource::Immediate(u32::from(192u16).wrapping_sub(bits)),
+                255 => {
+                    len = 12;
+                    VectorSource::Immediate(word(bytes, 12)?)
+                }
+                256..=511 => VectorSource::Register(bits as u8),
+                _ => {
+                    return Err(unsupported(
+                        op.assembly_name(),
+                        "expected a VGPR, SGPR, vcc_lo, EXEC half, inline integer or literal mbcnt source",
+                    ))
+                }
+            })
+        };
+        let src0 = source(x)?;
+        let src1 = source(y)?;
+        return Ok((
+            Instruction::VectorMbcntVop3 {
+                op,
+                dst: first as u8,
+                src0,
+                src1,
+            },
+            len,
+        ));
     }
     if let Some(op) = VectorBinaryVop3Op::from_word(first) {
         let second = word(bytes, 8)?;

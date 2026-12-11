@@ -82,6 +82,8 @@ OPERATIONS = {
     "ff0": "FindFirstZero", "ff1": "FindFirstOne", "flbit": "FindLastBit",
     "sext": "SignExtend", "abs": "Absolute",
     "min": "Minimum", "max": "Maximum", "cselect": "Select", "bfm": "BitfieldMask",
+    # Masked bit count below the lane (guide 12.12, printed page 184).
+    "mbcnt_lo": "MaskedBitCountLo", "mbcnt_hi": "MaskedBitCountHi",
     "mul": "Multiply", "mul_legacy": "MultiplyLegacy", "mul_hi": "MultiplyHigh", "mad": "MultiplyAdd",
     "dot2": "Dot2", "dot4": "Dot4", "dot8": "Dot8",
     "med3": "Median", "bfe": "BitfieldExtract",
@@ -546,6 +548,13 @@ VECTOR_PRIMITIVES = {
     ("min", "float"): "MinF32",
     ("max", "float"): "MaxF32",
     # ---- end VOP2 binary32 arithmetic (#784) ----
+}
+
+# Masked bit count below the lane: (operation, signedness) -> VectorMbcnt.
+# The result reads ThreadPosition, so it is not a per-lane ternary form.
+VECTOR_MBCNT_PRIMITIVES = {
+    ("mbcnt_lo", "unsigned"): "MbcntLo",
+    ("mbcnt_hi", "unsigned"): "MbcntHi",
 }
 
 # VOP3 three-input float forms: (operation, signedness) -> VectorTernary.
@@ -1149,6 +1158,30 @@ OPERAND_RULES = {
         },
         "unsupported": VOP3_VGPR2_UNSUPPORTED - {"src2"},
         "kind": "vector_ternary",
+    },
+    # Masked bit count (guide 12.12, printed page 184): the guide example
+    # counts with SRC0 = -1 and SRC1 = 0, and guest code supplies ballot
+    # masks in SGPRs or `exec_lo`/`exec_hi` directly, so both sources take
+    # the integer domain VGPR / SGPR / vcc_lo / exec halves / inline
+    # integer / one literal. Unused SRC2 is zero or inline zero and every
+    # modifier field is clear, as for the other two-source VOP3 forms.
+    "vop3_mbcnt": {
+        "rust": "Vop3Mbcnt",
+        "enum": "VectorMbcntOp",
+        "shape": {
+            "family": "VOP3",
+            "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255},
+            "src": [
+                {"field": "SRC0", "class": "vector_source_or_exec"},
+                {"field": "SRC1", "class": "vector_source_or_exec"},
+            ],
+            "max_literals": 1,
+        },
+        "unsupported": {
+            "src_vcc_hi", "src_m0", "src_ttmp", "src_null", "src_float_inline",
+            "src_special", "modifiers", "output_modifiers", "op_sel", "src2",
+        },
+        "kind": "vector_mbcnt",
     },
     "vop3_cmp_vgpr2": {
         "rust": "Vop3CmpVgpr2",
@@ -2405,7 +2438,8 @@ def validate(registry, snapshot):
                 errors.append(f"{label}: control operation requires width 32 and no relation")
             primitive = ("unchanged", None, form["operation"] == "branch_scc_zero")
         elif _rule_kind(form) in (
-            "vector", "vector_unary", "vector_swap", "vector_ternary", "vector_packed"
+            "vector", "vector_unary", "vector_swap", "vector_ternary", "vector_packed",
+            "vector_mbcnt",
         ):
             if RELATION_KEY in form:
                 errors.append(f"{label}: {RELATION_KEY} on a non-compare operation")
@@ -2416,6 +2450,7 @@ def validate(registry, snapshot):
                 "vector_swap": {("swap", "bitwise"): "Swap"},
                 "vector_ternary": VECTOR_TERNARY_PRIMITIVES,
                 "vector_packed": VECTOR_PACKED_PRIMITIVES,
+                "vector_mbcnt": VECTOR_MBCNT_PRIMITIVES,
             }[_rule_kind(form)]
             lowering = table.get(key)
             primitive = None if lowering is None else ("unchanged", lowering, False)
@@ -2491,6 +2526,7 @@ def validate(registry, snapshot):
                 form["operation"] == "mov" and form["family"] == "SOP1"
             ) or form["exec"] != "unchanged"
             else "vector_ternary" if _rule_kind(form) == "vector_ternary"
+            else "vector_mbcnt" if _rule_kind(form) == "vector_mbcnt"
             else "vector_packed" if _rule_kind(form) == "vector_packed"
             else "vector" if _rule_kind(form) == "vector" and form["operation"] not in UNARY
             else "scalar_bit_test" if _rule_kind(form) == "scalar_bit_test"
@@ -2695,8 +2731,8 @@ def render(registry, snapshot):
         "use crate::primitive;",
         "use crate::semantics::{",
         "    CarryIn, Document, Evidence, FormSemantics, MaskEffect, Operation, OperandRule, SccEffect,",
-        "    Signedness, SpecRef, VectorBinary, VectorLowering, VectorPacked, VectorTernary, VectorUnary,",
-        "    VectorVcc, Wave,"
+        "    Signedness, SpecRef, VectorBinary, VectorLowering, VectorMbcnt, VectorPacked, VectorTernary,",
+        "    VectorUnary, VectorVcc, Wave,"
         "};",
         "use crate::CompareRelation;",
         "",
@@ -3295,6 +3331,41 @@ def _render_enum(rule_name, forms, snapshot, positions):
             out.append(f"            Self::{form['variant']} => {count},")
         out += ["        }", "    }"]
         return out + ["}"]
+    if kind == "vector_mbcnt":
+        out += [
+            "",
+            "    /// Assembler name of the VOP3 encoding, as LLVM prints it.",
+            "    pub const fn assembly_name(self) -> &'static str {",
+            "        match self {",
+        ]
+        out += [f"            Self::{form['variant']} => \"{form['name'].lower()}\"," for form in forms]
+        out += [
+            "        }",
+            "    }",
+            "",
+            "    /// The cross-lane masked bit count the form performs (guide 12.12);",
+            "    /// it reads ThreadPosition in addition to its two sources.",
+            "    pub const fn lowering(self) -> VectorMbcnt {",
+            "        match self {",
+        ]
+        out += [
+            f"            Self::{form['variant']} => VectorMbcnt::{VECTOR_MBCNT_PRIMITIVES[(form['operation'], form['signedness'])]},"
+            for form in forms
+        ]
+        out += [
+            "        }",
+            "    }",
+            "",
+            "    /// The operand rule the decoder applies.",
+            "    pub const fn operand_rule(self) -> OperandRule {",
+            "        match self {",
+        ]
+        out += [
+            f"            Self::{form['variant']} => OperandRule::{OPERAND_RULES[form['operands']]['rust']},"
+            for form in forms
+        ]
+        out += ["        }", "    }", "}"]
+        return out
     if kind == "vector_ternary":
         out += [
             "",

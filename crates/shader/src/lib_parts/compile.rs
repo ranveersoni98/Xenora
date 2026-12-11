@@ -79,6 +79,121 @@ fn wave_uniform_values(operations: &[(usize, Op)]) -> Vec<bool> {
     uniform
 }
 
+/// Per-value proof that a dword's bits are always a finite binary32: the
+/// exponent field is never all ones, whatever the inputs. Single forward
+/// pass (operands precede their uses in the lifted stream); an operand
+/// outside the proven prefix counts as unproven.
+///
+/// Sound productions and preservations only; every rule is a statement
+/// about the exponent field of the result bits:
+/// - a finite constant, and integer-to-binary32 conversions (the result
+///   exponent is built from the magnitude's bit length and stays far
+///   below all ones);
+/// - a reuse of a finite value, and the binary32 rounding forms, which
+///   pass a magnitude of at least 2^23 through unchanged and otherwise
+///   round inside the same or the next binade, far below 0xff;
+/// - `and` with a finite operand on either side: the result exponent can
+///   be all ones only if both operand exponents are, so one finite side
+///   suffices (this is the ABS input modifier the lifter emits as
+///   `and x, 0x7fffffff`, whose mask alone is not finite);
+/// - `or`/`xor` with a constant whose exponent bits are zero (the NEG
+///   input modifier `xor x, 0x80000000`) of a finite value: the exponent
+///   passes through unchanged;
+/// - minimum/maximum/median and per-lane selects, whose result is always
+///   one of their operands (the zero-pair cases of the float forms yield
+///   a signed zero, also finite): finite when every operand is;
+/// - scalar tests, whose result is the literal 0 or 1.
+///
+/// Arithmetic that can overflow a finite operand (`add.f32`, `mul.f32`,
+/// the legacy product itself) and every load, mask, pack and bit-twiddling
+/// integer operation is unproven: its bits can name an infinity or NaN.
+fn finite_f32_values(operations: &[(usize, Op)]) -> Vec<bool> {
+    fn finite(facts: &[bool], value: Value) -> bool {
+        facts.get(value.0).copied().unwrap_or(false)
+    }
+
+    fn zero_exponent_constant(operations: &[(usize, Op)], value: Value) -> bool {
+        matches!(
+            operations.get(value.0).map(|(_, operation)| *operation),
+            Some(Op::Constant(bits)) if bits & 0x7f80_0000 == 0
+        )
+    }
+
+    let mut facts = Vec::with_capacity(operations.len());
+    for operation in operations.iter().map(|(_, operation)| *operation) {
+        facts.push(match operation {
+            Op::Constant(bits) => finite_f32_bits(bits),
+            Op::Reuse(source) => finite(&facts, source),
+            Op::Unary(
+                VectorUnary::ConvertI32ToF32
+                | VectorUnary::ConvertU32ToF32
+                | VectorUnary::ConvertUbyte0ToF32
+                | VectorUnary::ConvertUbyte1ToF32
+                | VectorUnary::ConvertUbyte2ToF32
+                | VectorUnary::ConvertUbyte3ToF32
+                | VectorUnary::ConvertI4ToF32,
+                _,
+            ) => true,
+            Op::Unary(
+                VectorUnary::TruncateF32
+                | VectorUnary::CeilingF32
+                | VectorUnary::FloorF32
+                | VectorUnary::RoundNearestEvenF32,
+                source,
+            ) => finite(&facts, source),
+            Op::Binary(Binary::Vector(VectorBinary::And), left, right) => {
+                finite(&facts, left) || finite(&facts, right)
+            }
+            Op::Binary(Binary::Vector(VectorBinary::Or | VectorBinary::Xor), left, right) => {
+                (finite(&facts, left) && zero_exponent_constant(operations, right))
+                    || (finite(&facts, right) && zero_exponent_constant(operations, left))
+            }
+            Op::Binary(
+                Binary::Vector(
+                    VectorBinary::MinF32
+                    | VectorBinary::MaxF32
+                    | VectorBinary::MinSigned
+                    | VectorBinary::MinUnsigned
+                    | VectorBinary::MaxSigned
+                    | VectorBinary::MaxUnsigned,
+                ),
+                left,
+                right,
+            ) => finite(&facts, left) && finite(&facts, right),
+            Op::Ternary(
+                VectorTernary::Med3F32
+                | VectorTernary::Min3I32
+                | VectorTernary::Min3U32
+                | VectorTernary::Max3I32
+                | VectorTernary::Max3U32
+                | VectorTernary::Med3I32
+                | VectorTernary::Med3U32,
+                first,
+                second,
+                third,
+            ) => finite(&facts, first) && finite(&facts, second) && finite(&facts, third),
+            Op::MergeLanes {
+                active, inactive, ..
+            }
+            | Op::MergeRuntime {
+                active, inactive, ..
+            } => finite(&facts, active) && finite(&facts, inactive),
+            Op::JoinRuntime {
+                fallthrough, taken, ..
+            } => finite(&facts, fallthrough) && finite(&facts, taken),
+            Op::VccArithmetic {
+                primitive: VectorVcc::Select,
+                left,
+                right,
+                ..
+            } => finite(&facts, left) && finite(&facts, right),
+            Op::ScalarTest { .. } | Op::ScalarTest64Eq { .. } | Op::ScalarBitTest { .. } => true,
+            _ => false,
+        });
+    }
+    facts
+}
+
 /// Reject biased samples unless their coordinates are provably wave-uniform.
 /// That is the bounded domain in which the derivative-computed LOD is zero, so
 /// the leading instruction bias can be lowered as the explicit Metal level.
@@ -465,6 +580,10 @@ pub fn compile_with(
     let ds_load = |dest: String, index: String| {
         format!("uint {dest} = atomic_load_explicit(&xenora_lds[{index}], memory_order_relaxed);")
     };
+    // Proven-finite binary32 operands let a legacy multiply drop its zero
+    // test(s); see `finite_f32_values`. Unproven operands keep the dual
+    // test byte for byte.
+    let finite_facts = finite_f32_values(&operations);
     // Wave-uniform values: identical in every lane of an RDNA wave.
     let mut uniform = Vec::with_capacity(operations.len());
     for (index, &(offset, operation)) in operations.iter().enumerate() {
@@ -595,7 +714,13 @@ pub fn compile_with(
             }
             Op::Binary(operator, left, right) => (
                 format!("{dest} = {} {left}, {right}", operator.operator().0),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                format!(
+                    "uint {dest} = {};",
+                    operation.expression_with_finite_facts(&thread, "", "", &|value| finite_facts
+                        .get(value.0)
+                        .copied()
+                        .unwrap_or(false),)
+                ),
             ),
             Op::Ternary(kind, first, second, third) => (
                 format!(
@@ -789,6 +914,7 @@ pub fn compile_with(
                     &mut msl,
                     &operations,
                     &uniform,
+                    &finite_facts,
                     index,
                     exec,
                     exec_runtime,
@@ -835,6 +961,7 @@ pub fn compile_with(
                     &mut msl,
                     &operations,
                     &uniform,
+                    &finite_facts,
                     index,
                     exec,
                     exec_runtime,
@@ -1517,6 +1644,7 @@ fn emit_lane_mask(
     msl: &mut String,
     operations: &[(usize, Op)],
     uniform: &[bool],
+    finite_facts: &[bool],
     index: usize,
     exec: u32,
     exec_runtime: Option<Value>,
@@ -1568,7 +1696,9 @@ fn emit_lane_mask(
             let _ = writeln!(
                 msl,
                 "        uint l{position} = {};",
-                operation.expression(&name, "lane_index", "lane")
+                operation.expression_with_finite_facts(&name, "lane_index", "lane", &|value| {
+                    finite_facts.get(value.0).copied().unwrap_or(false)
+                },)
             );
         }
     }
@@ -1652,4 +1782,257 @@ fn scalar_load_pending(scalars: &[ScalarValue]) -> bool {
     scalars
         .iter()
         .any(|value| matches!(value, ScalarValue::Pending(_)))
+}
+
+#[cfg(test)]
+mod finite_legacy_tests {
+    use super::{
+        Binary, BufferLoadWidth, CompareRelation, Op, Value, VectorBinary, VectorTernary,
+        VectorUnary, finite_f32_values,
+    };
+
+    fn stream(operations: &[Op]) -> Vec<(usize, Op)> {
+        operations
+            .iter()
+            .enumerate()
+            .map(|(index, operation)| (index * 4, *operation))
+            .collect()
+    }
+
+    /// Facts-aware text of `operations[index]` (a legacy multiply here).
+    fn legacy_text(operations: &[(usize, Op)], index: usize) -> String {
+        let facts = finite_f32_values(operations);
+        let name = |value: Value| value.to_string();
+        operations[index]
+            .1
+            .expression_with_finite_facts(&name, "", "", &|value| {
+                facts.get(value.0).copied().unwrap_or(false)
+            })
+    }
+
+    /// The no-facts text the pre-existing `expression` entry produces.
+    fn plain_text(operations: &[(usize, Op)], index: usize) -> String {
+        let name = |value: Value| value.to_string();
+        operations[index].1.expression(&name, "", "")
+    }
+
+    #[test]
+    fn finite_constant_operand_elides_to_single_test() {
+        let operations = stream(&[
+            Op::Constant(0x3f80_0000),
+            Op::Load(BufferLoadWidth::Dword),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(0),
+                Value(1),
+            ),
+        ]);
+        assert_eq!(
+            legacy_text(&operations, 2),
+            "((t0 & 0x7fffffffu) == 0u) ? ((t0 ^ t1) & 0x80000000u) : \
+             as_type<uint>(as_type<float>(t0) * as_type<float>(t1))"
+        );
+        // Mirror image: the finite operand is on the right.
+        let operations = stream(&[
+            Op::Load(BufferLoadWidth::Dword),
+            Op::Constant(0x4000_0000),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(0),
+                Value(1),
+            ),
+        ]);
+        assert_eq!(
+            legacy_text(&operations, 2),
+            "((t1 & 0x7fffffffu) == 0u) ? ((t0 ^ t1) & 0x80000000u) : \
+             as_type<uint>(as_type<float>(t0) * as_type<float>(t1))"
+        );
+    }
+
+    #[test]
+    fn both_finite_operands_elide_to_plain_product() {
+        let operations = stream(&[
+            Op::Constant(0x3f80_0000),
+            Op::Constant(0x4000_0000),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(0),
+                Value(1),
+            ),
+        ]);
+        assert_eq!(
+            legacy_text(&operations, 2),
+            "as_type<uint>(as_type<float>(t0) * as_type<float>(t1))"
+        );
+    }
+
+    #[test]
+    fn derived_abs_neg_operands_elide() {
+        // The lifter's ABS/NEG input modifiers are `and x, 0x7fffffff` and
+        // `xor x, 0x80000000`; applied to a finite constant both stay finite.
+        let operations = stream(&[
+            Op::Constant(0xbf80_0000),
+            Op::Constant(0x7fff_ffff),
+            Op::Binary(Binary::Vector(VectorBinary::And), Value(0), Value(1)),
+            Op::Constant(0x8000_0000),
+            Op::Binary(Binary::Vector(VectorBinary::Xor), Value(2), Value(3)),
+            Op::Load(BufferLoadWidth::Dword),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(4),
+                Value(5),
+            ),
+        ]);
+        assert_eq!(
+            finite_f32_values(&operations),
+            [true, false, true, true, true, false, false]
+        );
+        assert_eq!(
+            legacy_text(&operations, 6),
+            "((t4 & 0x7fffffffu) == 0u) ? ((t4 ^ t5) & 0x80000000u) : \
+             as_type<uint>(as_type<float>(t4) * as_type<float>(t5))"
+        );
+        // ABS of an unproven source stays unproven: the mask alone is NaN
+        // bits, so the `and` rule needs the source side.
+        let operations = stream(&[
+            Op::Load(BufferLoadWidth::Dword),
+            Op::Constant(0x7fff_ffff),
+            Op::Binary(Binary::Vector(VectorBinary::And), Value(0), Value(1)),
+        ]);
+        assert_eq!(finite_f32_values(&operations), [false, false, false]);
+    }
+
+    #[test]
+    fn unproven_operands_keep_dual_test_byte_for_byte() {
+        let operations = stream(&[
+            Op::Load(BufferLoadWidth::Dword),
+            Op::Load(BufferLoadWidth::Dword),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(0),
+                Value(1),
+            ),
+        ]);
+        assert_eq!(
+            legacy_text(&operations, 2),
+            "((t0 & 0x7fffffffu) == 0u || (t1 & 0x7fffffffu) == 0u) ? \
+             ((t0 ^ t1) & 0x80000000u) : \
+             as_type<uint>(as_type<float>(t0) * as_type<float>(t1))"
+        );
+        assert_eq!(legacy_text(&operations, 2), plain_text(&operations, 2));
+        // Infinity and NaN constants are not finite either.
+        for bits in [0x7f80_0000, 0x7fc0_0000] {
+            let operations = stream(&[
+                Op::Constant(bits),
+                Op::Load(BufferLoadWidth::Dword),
+                Op::Binary(
+                    Binary::Vector(VectorBinary::MulLegacyF32),
+                    Value(0),
+                    Value(1),
+                ),
+            ]);
+            assert_eq!(legacy_text(&operations, 2), plain_text(&operations, 2));
+        }
+    }
+
+    #[test]
+    fn min_median_and_conversion_derivations_elide() {
+        let operations = stream(&[
+            Op::Constant(0x3f80_0000),
+            Op::Constant(0x4000_0000),
+            Op::Binary(Binary::Vector(VectorBinary::MinF32), Value(0), Value(1)),
+            Op::Ternary(VectorTernary::Med3F32, Value(0), Value(1), Value(2)),
+            Op::Load(BufferLoadWidth::Dword),
+            Op::Unary(VectorUnary::ConvertU32ToF32, Value(4)),
+            Op::Unary(VectorUnary::TruncateF32, Value(0)),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(3),
+                Value(5),
+            ),
+        ]);
+        assert_eq!(
+            finite_f32_values(&operations),
+            [true, true, true, true, false, true, true, false]
+        );
+        assert_eq!(
+            legacy_text(&operations, 7),
+            "as_type<uint>(as_type<float>(t3) * as_type<float>(t5))"
+        );
+        // A minimum against an unproven operand is unproven: the other
+        // operand can be -infinity and win the minimum.
+        let operations = stream(&[
+            Op::Constant(0x3f80_0000),
+            Op::Load(BufferLoadWidth::Dword),
+            Op::Binary(Binary::Vector(VectorBinary::MinF32), Value(0), Value(1)),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(2),
+                Value(1),
+            ),
+        ]);
+        assert_eq!(finite_f32_values(&operations), [true, false, false, false]);
+        assert_eq!(legacy_text(&operations, 3), plain_text(&operations, 3));
+    }
+
+    #[test]
+    fn overflow_results_are_unproven() {
+        // Finite operands can still overflow: neither the float add nor
+        // the legacy product itself is a finiteness proof.
+        let operations = stream(&[
+            Op::Constant(0x3f80_0000),
+            Op::Constant(0x4000_0000),
+            Op::Binary(Binary::Vector(VectorBinary::AddF32), Value(0), Value(1)),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(0),
+                Value(1),
+            ),
+            Op::Binary(
+                Binary::Vector(VectorBinary::MulLegacyF32),
+                Value(2),
+                Value(3),
+            ),
+        ]);
+        assert_eq!(
+            finite_f32_values(&operations),
+            [true, true, false, false, false]
+        );
+        assert_eq!(legacy_text(&operations, 4), plain_text(&operations, 4));
+    }
+
+    #[test]
+    fn selects_of_finites_are_finite() {
+        let operations = stream(&[
+            Op::Constant(0x3f80_0000),
+            Op::Constant(0x4000_0000),
+            Op::MergeLanes {
+                mask: 0,
+                active: Value(0),
+                inactive: Value(1),
+            },
+            Op::Load(BufferLoadWidth::Dword),
+            Op::MergeRuntime {
+                mask: Value(3),
+                active: Value(0),
+                inactive: Value(1),
+            },
+            Op::MergeLanes {
+                mask: 0,
+                active: Value(3),
+                inactive: Value(1),
+            },
+            Op::ScalarTest {
+                relation: CompareRelation::Less,
+                signed: false,
+                left: Value(0),
+                right: Value(1),
+            },
+            Op::Reuse(Value(0)),
+        ]);
+        assert_eq!(
+            finite_f32_values(&operations),
+            [true, true, true, false, true, false, true, true]
+        );
+    }
 }

@@ -7,8 +7,9 @@ use xenora_decoder::{
     DecodedInstruction, Dpp16Control, DppKind, DppSource, Instruction, PackedSelect, ScalarAluOp,
     ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op,
     VectorBinaryVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorF16TernaryVop3Op,
-    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorPackedOp,
-    VectorSource, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op, decode, decode_at,
+    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorMbcntOp,
+    VectorPackedOp, VectorSource, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op, decode,
+    decode_at,
 };
 use xenora_isa::semantics::Signedness;
 use xenora_ref::{
@@ -4374,6 +4375,94 @@ fn phoenix_v36_expanded_decoder_regression() {
                 },
             }],
             "instruction words: {words:x?}"
+        );
+    }
+}
+
+#[test]
+fn mbcnt_decodes_the_guide_lane_number_example_and_exec_sources() {
+    // AMD RDNA 2 ISA guide 12.12 (printed page 184): the example that puts
+    // ThreadPosition in a register is `v_mbcnt_lo_u32_b32 v0, -1, 0` then
+    // `v_mbcnt_hi_u32_b32 v0, -1, v0`. Selectors: -1 is 193, inline 0 is
+    // 128, v0 is 256, exec_lo is 126 and exec_hi is 127. VOP3A packs the
+    // opcode in bits 25:16 of the first word (encoding 110101 above them)
+    // and SRC0/SRC1/SRC2 in 9-bit fields of the second word.
+    let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes(&[0xd765_0000, 0x0201_00c1])).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::VectorMbcntVop3 {
+                op: VectorMbcntOp::MbcntLoU32B32,
+                dst: 0,
+                src0: VectorSource::Immediate(0xffff_ffff),
+                src1: VectorSource::Immediate(0),
+            },
+        }]
+    );
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes(&[0xd766_0000, 0x0202_00c1])).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::VectorMbcntVop3 {
+                op: VectorMbcntOp::MbcntHiU32B32,
+                dst: 0,
+                src0: VectorSource::Immediate(0xffff_ffff),
+                src1: VectorSource::Register(0),
+            },
+        }]
+    );
+    // The guest ballot idiom passes the EXEC halves explicitly as SRC0.
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes(&[0xd765_0002, 0x0202_067e])).unwrap()[0].instruction,
+        Instruction::VectorMbcntVop3 {
+            op: VectorMbcntOp::MbcntLoU32B32,
+            dst: 2,
+            src0: VectorSource::Scalar(126),
+            src1: VectorSource::Register(3),
+        }
+    );
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes(&[0xd766_0002, 0x0202_047f])).unwrap()[0].instruction,
+        Instruction::VectorMbcntVop3 {
+            op: VectorMbcntOp::MbcntHiU32B32,
+            dst: 2,
+            src0: VectorSource::Scalar(127),
+            src1: VectorSource::Register(2),
+        }
+    );
+    // Unused SRC2 may also be the zero selector, as for the other
+    // two-source VOP3 forms; a literal SRC0 extends the instruction.
+    let zero_src2 = decode(Architecture::Gfx1030, &bytes(&[0xd765_0000, 0x0001_00c1])).unwrap();
+    let inline_src2 = decode(Architecture::Gfx1030, &bytes(&[0xd765_0000, 0x0201_00c1])).unwrap();
+    assert_eq!(zero_src2, inline_src2);
+    let literal = decode(
+        Architecture::Gfx1030,
+        &bytes(&[0xd765_0000, 0x0001_00ff, 0x1234_5678]),
+    )
+    .unwrap();
+    assert_eq!(literal[0].byte_len, 12);
+    assert_eq!(
+        literal[0].instruction,
+        Instruction::VectorMbcntVop3 {
+            op: VectorMbcntOp::MbcntLoU32B32,
+            dst: 0,
+            src0: VectorSource::Immediate(0x1234_5678),
+            src1: VectorSource::Immediate(0),
+        }
+    );
+    // Modifiers, a used SRC2, two literals and float inline constants are
+    // refused rather than dropped.
+    for words in [
+        &[0xd765_8000, 0x0201_00c1][..],       // CLAMP set
+        &[0xd765_0000, 0x0205_00c1][..],       // SRC2 selector 129 (used)
+        &[0xd765_0000, 0x0001_feff, 0x1][..],  // two literal selectors (255, 255)
+    ] {
+        assert!(
+            decode(Architecture::Gfx1030, &bytes(words)).is_err(),
+            "{words:x?}"
         );
     }
 }

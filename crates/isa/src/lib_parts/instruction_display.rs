@@ -528,6 +528,7 @@ impl fmt::Display for Instruction {
             Self::NativeCmpVop3Mixed { sdst,src0,src1,.. } => write!(formatter," s{sdst}, {src0}, {src1}"),
             Self::ScalarPointerLoad { dst,base,offset,dwords } => write!(formatter," s[{dst}:{}], s[{base}:{}], {offset:#x}",u16::from(dst)+u16::from(dwords)-1,u16::from(base)+1),
             Self::VectorBinaryMixedVop3 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),
+            Self::VectorMbcntVop3 { dst,src0,src1,.. } => write!(formatter," v{dst}, {src0}, {src1}"),
             Self::InterpolateMove { dst,parameter,attribute,component } => {
                 let param=["p10","p20","p0"].get(usize::from(parameter)).ok_or(fmt::Error)?;
                 let channel=["x","y","z","w"].get(usize::from(component)).ok_or(fmt::Error)?;

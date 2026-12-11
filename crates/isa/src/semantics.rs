@@ -102,6 +102,15 @@ pub enum Operation {
     PackB32F16,
     /// Binary16 multiply by a power of two taken from a signed 16-bit exponent.
     LdexpF16,
+    /// Masked bit count of the low 32 lanes below this lane, plus S1
+    /// (guide 12.12, printed page 184): `S1 + popcount(S0 & ((1 <<
+    /// ThreadPosition) - 1)[31:0])`. EXEC is not an implicit operand; the
+    /// mask in S0 is whatever the program supplies (often `exec_lo`).
+    MaskedBitCountLo,
+    /// Masked bit count of lanes 32-63 below this lane, plus S1
+    /// (guide 12.12, printed page 184): in Wave32 the high half of the
+    /// thread mask is zero, so this is a move from S1.
+    MaskedBitCountHi,
     /// S0 when SCC is set, otherwise S1.
     Select,
     /// `((1 << S0[4:0]) - 1) << S1[4:0]`.
@@ -576,6 +585,23 @@ pub enum VectorTernary {
     Med3F16,
 }
 
+/// Cross-lane masked bit count selected by the VOP3 `V_MBCNT_*_U32_B32`
+/// registry forms (guide 12.12, printed page 184). The result is not a
+/// per-lane function of the two sources alone: it also reads the lane's
+/// `ThreadPosition`, so it has no `VectorTernary` lowering. The destination
+/// write is EXEC-gated like every VALU result (guide 6.2.2, printed
+/// page 43); EXEC itself is not read unless a program supplies it as
+/// SRC0 (for example SRC0 = `exec_lo`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorMbcnt {
+    /// Low half: `S1 + popcount(S0 & ThreadMask[31:0])` with
+    /// `ThreadMask = (1 << ThreadPosition) - 1`.
+    MbcntLo,
+    /// High half: `S1 + popcount(S0 & ThreadMask[63:32])`; a move from
+    /// S1 in Wave32, where lanes 32-63 do not exist.
+    MbcntHi,
+}
+
 /// Per-lane packed 16-bit operation selected by the VOP3P registry forms.
 ///
 /// Guide 12.10, printed pages 162-164: each variant operates on both 16-bit
@@ -853,6 +879,13 @@ pub enum OperandRule {
     /// VOP3 standalone integer binary: VGPR VDST, two VGPRs, unused SRC2
     /// inline zero, all modifiers clear.
     Vop3Int2Vgpr,
+    /// VOP3 masked bit count (`V_MBCNT_LO/HI_U32_B32`, opcodes 869/870):
+    /// VGPR VDST; SRC0 and SRC1 are VGPRs, normal SGPRs (s0-s105),
+    /// `vcc_lo`, `exec_lo`/`exec_hi`, inline integers -16..64 or one
+    /// literal word; unused SRC2 selects zero or inline zero and every
+    /// modifier field is clear. EXEC is an explicit source only when a
+    /// program selects it, never an implicit operand of the count.
+    Vop3Mbcnt,
     /// VOP3A compare: VDST encodes s0-s105 or `vcc_lo`; SRC0 and SRC1 are
     /// VGPRs, SRC2 is unused and all modifiers are clear.
     Vop3CmpVgpr2,

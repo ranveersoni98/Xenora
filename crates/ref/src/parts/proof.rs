@@ -309,6 +309,7 @@ impl OutputProof {
             | Op::VectorLdexpF16Vop3(dst, ..)
             | Op::VectorFloatVop3(_, dst, ..)
             | Op::VectorTernaryVop3(dst, ..)
+            | Op::VectorMbcnt { dst, .. }
             | Op::Packed(_, dst, ..)
             | Op::PackedMad(_, dst, ..)
             | Op::PackedDot(_, dst, ..)

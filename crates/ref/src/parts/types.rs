@@ -413,6 +413,18 @@ pub enum Op {
     VectorFloatVop3(VectorFloat, u8, CompareSource, CompareSource, u8, u8),
     /// VOP3 three-input binary32 form with per-source ABS/NEG modifiers.
     VectorTernaryVop3(u8, CompareSource, CompareSource, CompareSource, u8, u8),
+    /// VOP3 masked bit count (`V_MBCNT_LO_U32_B32` opcode 869, `hi` false;
+    /// `V_MBCNT_HI_U32_B32` opcode 870, `hi` true): destination, the mask
+    /// source SRC0 and the accumulator source SRC1 (guide 12.12, printed
+    /// page 184). The count reads ThreadPosition, so it is not a per-lane
+    /// function of the sources alone; `exec_lo`/`exec_hi` appear here only
+    /// when a program selects them as a source.
+    VectorMbcnt {
+        dst: u8,
+        hi: bool,
+        src0: CompareSource,
+        src1: CompareSource,
+    },
     /// VOP3P packed 16-bit form on two VGPR sources.
     Packed(PackedAlu, u8, u8, u8, PackedSelect),
     /// VOP3P packed 16-bit multiply-add on three VGPR sources. The signed and

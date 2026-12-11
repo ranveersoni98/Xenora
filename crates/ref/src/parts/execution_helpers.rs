@@ -1,3 +1,28 @@
+/// `V_MBCNT_LO/HI_U32_B32` for one lane (guide 12.12, printed page 184):
+/// `ThreadMask = (1 << ThreadPosition) - 1`, the low (high) 32 bits of
+/// that mask select which bits of `mask` (SRC0) are counted, and the
+/// count is added to `base` (SRC1). Lane indices here are the 0-based
+/// position inside the executed wave, so in this Wave32 interpreter the
+/// high half of every 64-bit thread mask is zero and the HI form is a
+/// move from SRC1, exactly as the guide notes. The formula is written
+/// for the full 0..63 ThreadPosition range the guide defines, so a
+/// future Wave64 lane numbering keeps the same per-lane rule.
+fn mbcnt_value(hi: bool, lane: usize, mask: u32, base: u32) -> u32 {
+    let thread_mask: u64 = if lane == 0 {
+        0
+    } else if lane >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << lane) - 1
+    };
+    let part = if hi {
+        (thread_mask >> 32) as u32
+    } else {
+        thread_mask as u32
+    };
+    base.wrapping_add((mask & part).count_ones())
+}
+
 fn vector_alu(op: VectorAlu, a: u32, b: u32) -> u32 {
     match op {
         VectorAlu::ShiftLeft => b << (a & 31),

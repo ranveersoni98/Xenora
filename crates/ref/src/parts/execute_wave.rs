@@ -1770,6 +1770,35 @@ fn execute_wave(
                     results[lane] = Some((dst, value));
                 }
             }
+            Op::VectorMbcnt { dst, hi, src0, src1 } => {
+                // Guide 12.12, printed page 184: the count for a lane is
+                // over SRC0 bits below that lane's ThreadPosition, plus
+                // SRC1; EXEC gates the destination write (guide 6.2.2)
+                // but is not read by the count itself. In this Wave32
+                // interpreter EXEC_HI (scalar 127) reads as zero; the HI
+                // form's thread-mask half is zero here either way.
+                let read_source = |source: CompareSource, lane: usize| -> Result<u32, ReferenceError> {
+                    match source {
+                        CompareSource::Vector(register) => read(lane, register),
+                        CompareSource::Scalar(127) => Ok(0),
+                        CompareSource::Scalar(register) => {
+                            read_scalar(Source::Register(register))
+                        }
+                        CompareSource::Immediate(bits) => Ok(bits),
+                    }
+                };
+                if exec != 0 {
+                    (0..lanes).try_for_each(|lane| {
+                        read_source(src0, lane)?;
+                        read_source(src1, lane)?;
+                        Ok::<(), ReferenceError>(())
+                    })?;
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let value = mbcnt_value(hi, lane, read_source(src0, lane)?, read_source(src1, lane)?);
+                    results[lane] = Some((dst, value));
+                }
+            }
             Op::Packed(kind, dst, src0, src1, select) => {
                 if exec != 0 {
                     (0..lanes).try_for_each(|lane| {

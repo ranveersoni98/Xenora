@@ -66,6 +66,7 @@ impl Instruction {
             Self::VectorIntegerTernaryVop3 { op, .. } | Self::VectorIntegerMixedVop3 { op, .. } => op.assembly_name(),
             Self::VectorAluVop3 { op, .. } => op.assembly_name(),
             Self::VectorBinaryVop3 { op, .. } | Self::VectorBinaryMixedVop3 { op, .. } => op.assembly_name(),
+            Self::VectorMbcntVop3 { op, .. } => op.assembly_name(),
             Self::NativeScalarAddF32 { .. } => "v_add_f32_e64",
             Self::NativeCndmaskImmediate { .. } => "v_cndmask_b32_e64",
             Self::NativeReadLane { .. } => "v_readlane_b32",

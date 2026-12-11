@@ -204,6 +204,115 @@ fn rejects_either_out_of_domain_operand_even_if_the_product_is_normal() {
 }
 
 #[test]
+fn mbcnt_decodes_and_the_guide_lane_chain_executes_in_wave32() {
+    // Guide 12.12 (printed page 184) example: lo then hi with SRC0 = -1
+    // puts ThreadPosition (0..31 in Wave32) in v2 on every lane. The
+    // fixture is add.bin's load/store frame with those two VOP3A words.
+    let code = include_bytes!("../../../fixtures/rdna2/mbcnt.bin");
+    let decoded = decode(code).unwrap();
+    assert!(decoded.iter().any(|insn| matches!(
+        insn.op,
+        Op::VectorMbcnt {
+            dst: 2,
+            hi: false,
+            src0: CompareSource::Immediate(0xffff_ffff),
+            src1: CompareSource::Immediate(0),
+        }
+    )));
+    assert!(decoded.iter().any(|insn| matches!(
+        insn.op,
+        Op::VectorMbcnt {
+            dst: 2,
+            hi: true,
+            src0: CompareSource::Immediate(0xffff_ffff),
+            src1: CompareSource::Vector(2),
+        }
+    )));
+    // 40 inputs run as two Wave32 waves: ThreadPosition resets per wave.
+    let expected: Vec<u32> = (0..40).map(|lane| (lane % 32) as u32).collect();
+    assert_eq!(execute(code, &vec![0_u32; 40]), Ok(expected));
+    // Modifiers are refused by the independent decoder too.
+    let mut clamp = code.to_vec();
+    clamp[13] |= 0x80; // CLAMP bit (15) of the mbcnt_lo first word at 12.
+    assert!(execute(&clamp, &[0]).is_err());
+}
+
+#[test]
+fn mbcnt_counts_src0_bits_below_the_lane_plus_src1() {
+    // buffer_load v1; wait; v_mov v3, 7; v_mbcnt_lo v2, v1, v3; store v2.
+    let code = bytes(&[
+        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e06_0287, 0xd765_0002, 0x0202_0701,
+        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+    ]);
+    let input: Vec<u32> = (0..32)
+        .map(|lane| 0x9e37_79b9u32 ^ (lane as u32).wrapping_mul(0x0101_0101))
+        .collect();
+    let expected: Vec<u32> = input
+        .iter()
+        .enumerate()
+        .map(|(lane, mask)| {
+            7 + (*mask & ((1u64 << lane) - 1) as u32).count_ones()
+        })
+        .collect();
+    assert_eq!(execute(&code, &input), Ok(expected));
+    // Hand-checked anchors: lane 0 counts nothing, lane 1 counts bit 0.
+    let out = execute(&code, &input).unwrap();
+    assert_eq!(out[0], 7);
+    assert_eq!(out[1], 7 + (input[1] & 1));
+}
+
+#[test]
+fn mbcnt_hi_is_the_src1_move_in_wave32_and_exec_is_only_a_source_when_selected() {
+    // hi with SRC0 = exec_hi: in Wave32 the high thread-mask half is
+    // zero (guide 12.12 note), so v2 keeps the SRC1 move value (16).
+    let hi_program = bytes(&[
+        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e04_0290, 0xd766_0002, 0x0202_047f,
+        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+    ]);
+    assert_eq!(execute(&hi_program, &[0, 0, 0]), Ok(vec![16, 16, 16]));
+
+    // Partial EXEC (lanes 0 and 2) with SRC0 = exec_lo explicitly: only
+    // lanes 0 and 2 write, counting the supplied mask 0b101 below them.
+    let exec_program = bytes(&[
+        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e04_0290, 0xbefe_0380 | 0b101,
+        0xd765_0002, 0x0202_047e, // v_mbcnt_lo v2, exec_lo, v2
+        0xbefe_03c1,             // s_mov exec_lo, -1
+        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+    ]);
+    assert_eq!(
+        execute(&exec_program, &[0, 0, 0, 0]),
+        Ok(vec![16, 16, 17, 16])
+    );
+
+    // Same partial EXEC but SRC0 = -1: the count is over -1's bits, not
+    // over EXEC. Lane 2 therefore counts 2, proving EXEC is not an
+    // implicit operand of mbcnt (guide 12.12 pseudocode).
+    let minus_one_program = bytes(&[
+        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e04_0290, 0xbefe_0380 | 0b101,
+        0xd765_0002, 0x0201_00c1, // v_mbcnt_lo v2, -1, 0
+        0xbefe_03c1,             // s_mov exec_lo, -1
+        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+    ]);
+    assert_eq!(
+        execute(&minus_one_program, &[0, 0, 0, 0]),
+        Ok(vec![0, 16, 2, 16])
+    );
+
+    // Empty EXEC suppresses the write entirely (guide 6.2.2): the
+    // sentinel in v2 survives on every lane.
+    let empty_program = bytes(&[
+        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e04_0290, 0xbefe_0380,
+        0xd765_0002, 0x0201_00c1, // v_mbcnt_lo v2, -1, 0 under empty EXEC
+        0xbefe_03c1,             // s_mov exec_lo, -1
+        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+    ]);
+    assert_eq!(
+        execute(&empty_program, &[0, 0, 0, 0]),
+        Ok(vec![16, 16, 16, 16])
+    );
+}
+
+#[test]
 fn mubuf_atomic_fixture_interleaves_output_memory() {
     let code = include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin");
     let input = vec![0_u32; 64];

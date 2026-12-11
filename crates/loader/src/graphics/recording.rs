@@ -1494,6 +1494,31 @@ impl GraphicsContext {
         })
     }
 
+    /// Unified backing lookup for console texture raw SRVs: MSAA registry
+    /// span, then generic resources by guest backing span.
+    pub(crate) fn phoenix_find_backing_texture(
+        &self,
+        device: GraphicsHandle,
+        base: u64,
+        bytes: u64,
+    ) -> Option<(GraphicsHandle, u64)> {
+        if let Some(found) = self.phoenix_v16_msaa_containing(device, base, bytes) {
+            return Some(found);
+        }
+        self.resources.values().find_map(|res| {
+            if res.device != device
+                || res.desc.dimension == ResourceDimension::Buffer
+            {
+                return None;
+            }
+            let lo = res.guest_backing_addr?;
+            let rel = base.checked_sub(lo)?;
+            let end = rel.checked_add(bytes)?;
+            let span = res.data.len() as u64;
+            (span > 0 && end <= span).then_some((res.handle, rel))
+        })
+    }
+
     /// Raw buffer view over a texture resource's backing (console
     /// CreateRawSrvX with a TEXTURE2D description): the resource may live
     /// in the MSAA registry instead of the generic resource store.

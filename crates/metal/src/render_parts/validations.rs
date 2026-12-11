@@ -154,7 +154,7 @@ fn validate_render_fragment_bindings(
 pub(crate) fn verify_render_validation(
     pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
 ) -> Result<(), MetalError> {
-    if std::env::var("MTL_SHADER_VALIDATION").as_deref() != Ok("1") {
+    if !crate::archive::current_shader_validation() {
         return Ok(());
     }
     if !pipeline.respondsToSelector(sel!(shaderValidation)) {

@@ -52,6 +52,10 @@ const MAX_IN_FLIGHT: usize = 16;
 /// Upper bound on dispatches packed into one command buffer.
 const MAX_BATCH_COMMANDS: usize = 8;
 const MAX_CACHED_PIPELINES: usize = 16;
+/// Upper bound on memoized compiled libraries. Insertion stops at this bound
+/// (no eviction): later distinct sources compile uncached instead of
+/// displacing entries already held for this device.
+const MAX_CACHED_LIBRARIES: usize = 256;
 const MAX_POOLED_BUFFERS: usize = MAX_IN_FLIGHT * 2;
 const MAX_POOLED_BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -63,6 +67,24 @@ struct CachedPipeline {
     entry: Box<str>,
     shader_validation: bool,
     pipeline: ComputePipeline,
+}
+
+type CachedLibrary = Retained<ProtocolObject<dyn MTLLibrary>>;
+
+/// Identity of a memoized compiled library: the full MSL source (never a
+/// hash alone) plus the compile-option state that `compile_options` sets.
+/// That factory is the sole source of `MTLCompileOptions` in this crate and
+/// sets only math mode (`Safe`) and math floating-point functions
+/// (`Precise`), leaving every other field at its `new()` default, so these
+/// two read-back values plus the source are the complete varying input.
+/// `MTL_SHADER_VALIDATION` is pipeline/archive state, not a library compile
+/// option, and is deliberately excluded: downstream pipeline creation and
+/// its own cache key already account for it.
+#[derive(PartialEq, Eq, Hash)]
+struct LibraryCacheKey {
+    source: Box<str>,
+    math_mode: MTLMathMode,
+    math_floating_point_functions: MTLMathFloatingPointFunctions,
 }
 
 struct IdleBuffer {
@@ -343,8 +365,18 @@ pub struct NativeCompute {
     compute_pipelines: Mutex<VecDeque<CachedPipeline>>,
     // Prepared native render pipelines keyed by shader + attachment + blend + sample state.
     render_pipelines: Mutex<HashMap<render::PreparedPipelineKey, Arc<PreparedRenderPipeline>>>,
-    // Optional persistent MTLBinaryArchive cache synchronized after compute_pipelines.
-    binary_archive: Mutex<Option<crate::archive::PipelineBinaryArchive>>,
+    // Compiled libraries keyed by full MSL + compile-option state, so identical
+    // MSL under different pipeline-state permutations is compiled once per
+    // device. Bounded by MAX_CACHED_LIBRARIES; insertion stops there.
+    libraries: Mutex<HashMap<LibraryCacheKey, CachedLibrary>>,
+    // Optional persistent MTLBinaryArchive caches (shards) synchronized after
+    // compute_pipelines. Pipeline builds search every attached archive and
+    // harvest into one FNV-selected shard; see `archive` module.
+    binary_archives: Mutex<Vec<crate::archive::PipelineBinaryArchive>>,
+    // When true, render pipeline builds with at least one archive attached use
+    // MTLPipelineOptionFailOnBinaryArchiveMiss. Defaults to false; set
+    // explicitly via `set_fail_on_binary_archive_miss` (no environment read).
+    fail_on_binary_archive_miss: std::sync::atomic::AtomicBool,
     // Number of buffer barriers encoded by the most recent successful batch.
     batch_barriers: AtomicUsize,
 }
@@ -640,7 +672,9 @@ impl NativeCompute {
                 buffer_pool: Mutex::default(),
                 compute_pipelines: Mutex::default(),
                 render_pipelines: Mutex::default(),
-                binary_archive: Mutex::default(),
+                libraries: Mutex::default(),
+                binary_archives: Mutex::default(),
+                fail_on_binary_archive_miss: std::sync::atomic::AtomicBool::new(false),
                 batch_barriers: AtomicUsize::new(0),
             })
         })
@@ -851,55 +885,169 @@ impl NativeCompute {
 
     /// Attaches a persistent binary archive whose validation mode matches the
     /// active `MTL_SHADER_VALIDATION` configuration.
+    ///
+    /// Compatibility wrapper: replaces any attached archives with this single
+    /// archive. Prefer [`Self::attach_binary_archives`] for sharded caches.
     pub fn attach_binary_archive(
         &self,
         archive: crate::archive::PipelineBinaryArchive,
     ) -> Result<(), MetalError> {
+        self.attach_binary_archives(vec![archive])
+    }
+
+    /// Replaces the attached binary archives with `archives` (shards, in
+    /// attach order). Every archive's validation mode must match the active
+    /// `MTL_SHADER_VALIDATION` configuration; on mismatch nothing is
+    /// attached. An empty vector detaches all archives.
+    pub fn attach_binary_archives(
+        &self,
+        archives: Vec<crate::archive::PipelineBinaryArchive>,
+    ) -> Result<(), MetalError> {
         let validation = crate::archive::current_shader_validation();
-        if archive.shader_validation() != validation {
+        if archives
+            .iter()
+            .any(|archive| archive.shader_validation() != validation)
+        {
             return Err(MetalError::new(
-                "attach_binary_archive",
+                "attach_binary_archives",
                 "binary archive shader validation mode does not match MTL_SHADER_VALIDATION",
             ));
         }
         let mut guard = self
-            .binary_archive
+            .binary_archives
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(archive);
+        *guard = archives;
         Ok(())
     }
 
-    /// Detaches and returns the attached binary archive, if any.
+    /// Detaches and returns the first attached binary archive, if any,
+    /// leaving any remaining attached archives in place. Compatibility
+    /// wrapper for the single-archive API; use
+    /// [`Self::detach_binary_archives`] to detach every shard.
     pub fn detach_binary_archive(&self) -> Option<crate::archive::PipelineBinaryArchive> {
-        self.binary_archive
+        let mut guard = self
+            .binary_archives
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() {
+            None
+        } else {
+            Some(guard.remove(0))
+        }
     }
 
-    /// Atomically saves the attached binary archive to `path`, returning `Ok(None)`
-    /// if no archive is attached.
+    /// Detaches and returns every attached binary archive, in attach order.
+    pub fn detach_binary_archives(&self) -> Vec<crate::archive::PipelineBinaryArchive> {
+        let mut guard = self
+            .binary_archives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    }
+
+    /// Atomically saves the first attached binary archive to `path`,
+    /// returning `Ok(None)` if no archive is attached. Compatibility wrapper;
+    /// prefer [`Self::save_binary_archives`] when multiple shards are attached.
     pub fn save_binary_archive(&self, path: &std::path::Path) -> Result<Option<u64>, MetalError> {
         let mut guard = self
-            .binary_archive
+            .binary_archives
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard
-            .as_mut()
+            .first_mut()
             .map(|archive| archive.save_to_path(path))
             .transpose()
     }
 
-    /// Returns telemetry for the currently attached binary archive, if any.
-    pub fn binary_archive_stats(&self) -> Option<crate::archive::BinaryArchiveStats> {
-        self.binary_archive
+    /// Atomically saves each attached archive to the corresponding entry in
+    /// `paths` (attach order), returning the serialized byte count per
+    /// archive. Fails before saving anything when the counts differ. Saves
+    /// are sequential and each is atomic; on error, archives saved earlier
+    /// in the sequence remain saved and the error is returned.
+    pub fn save_binary_archives(
+        &self,
+        paths: &[std::path::PathBuf],
+    ) -> Result<Vec<u64>, MetalError> {
+        let mut guard = self
+            .binary_archives
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(crate::archive::PipelineBinaryArchive::stats)
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() != paths.len() {
+            return Err(MetalError::new(
+                "save_binary_archives",
+                format!(
+                    "attached archive count ({}) does not match path count ({})",
+                    guard.len(),
+                    paths.len()
+                ),
+            ));
+        }
+        let mut saved = Vec::with_capacity(guard.len());
+        for (archive, path) in guard.iter_mut().zip(paths.iter()) {
+            saved.push(archive.save_to_path(path)?);
+        }
+        Ok(saved)
     }
 
+    /// Returns aggregated telemetry across all attached archives, or `None`
+    /// if none is attached. Counters are summed (saturating);
+    /// `opened_existing` is true when any attached archive was opened from
+    /// disk. With a single attached archive this is exactly that archive's
+    /// stats, preserving the previous single-archive behavior.
+    pub fn binary_archive_stats(&self) -> Option<crate::archive::BinaryArchiveStats> {
+        let guard = self
+            .binary_archives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let first = guard.first()?;
+        let mut aggregate = first.stats();
+        for archive in guard.iter().skip(1) {
+            let stats = archive.stats();
+            aggregate.opened_existing |= stats.opened_existing;
+            aggregate.archive_lookups = aggregate
+                .archive_lookups
+                .saturating_add(stats.archive_lookups);
+            aggregate.render_lookups = aggregate
+                .render_lookups
+                .saturating_add(stats.render_lookups);
+            aggregate.recorded_functions = aggregate
+                .recorded_functions
+                .saturating_add(stats.recorded_functions);
+            aggregate.save_count = aggregate.save_count.saturating_add(stats.save_count);
+        }
+        Some(aggregate)
+    }
+
+    /// Returns per-archive telemetry for every attached archive, in attach
+    /// order. Empty when no archive is attached.
+    pub fn binary_archives_stats(&self) -> Vec<crate::archive::BinaryArchiveStats> {
+        let guard = self
+            .binary_archives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .iter()
+            .map(crate::archive::PipelineBinaryArchive::stats)
+            .collect()
+    }
+
+    /// Sets whether render pipeline builds with at least one binary archive
+    /// attached must fail on an archive miss
+    /// (`MTLPipelineOptionFailOnBinaryArchiveMiss`) instead of compiling from
+    /// source. Defaults to false. This is an explicit setter only; no
+    /// environment variable is read.
+    pub fn set_fail_on_binary_archive_miss(&self, fail_on_miss: bool) {
+        self.fail_on_binary_archive_miss
+            .store(fail_on_miss, Ordering::Relaxed);
+    }
+
+    /// Returns whether strict binary-archive-miss behavior is enabled for
+    /// render pipeline builds. See [`Self::set_fail_on_binary_archive_miss`].
+    #[must_use]
+    pub fn fail_on_binary_archive_miss(&self) -> bool {
+        self.fail_on_binary_archive_miss.load(Ordering::Relaxed)
+    }
 }
 include!("compute_parts/texture_readback.rs");
 include!("compute_parts/run_words.rs");
@@ -1116,20 +1264,18 @@ impl NativeCompute {
             }
             let [width, height, depth] = groups;
             let [gw, gh, gd] = prepared.group;
-            unsafe {
-                enc.dispatchThreadgroups_threadsPerThreadgroup(
-                    MTLSize {
-                        width,
-                        height,
-                        depth,
-                    },
-                    MTLSize {
-                        width: gw,
-                        height: gh,
-                        depth: gd,
-                    },
-                );
-            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize {
+                    width,
+                    height,
+                    depth,
+                },
+                MTLSize {
+                    width: gw,
+                    height: gh,
+                    depth: gd,
+                },
+            );
             enc.endEncoding();
             complete_command(&cmd)?;
             let mut output = Vec::new();

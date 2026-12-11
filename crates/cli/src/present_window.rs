@@ -18,6 +18,7 @@ where
     F: FnOnce(WindowFrameObserver, Arc<AtomicBool>) -> Result<ExitCode, String> + Send + 'static,
 {
     use std::sync::mpsc::{self, TryRecvError};
+    use std::sync::{Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ where
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventMask, NSEventType,
-        NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowStyleMask,
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSString};
@@ -38,6 +39,15 @@ where
         width: usize,
         height: usize,
         sequence: u64,
+    }
+
+    // Latest-wins mailbox state: at most one queued packet. A guest-side
+    // replacement of a still-queued packet increments `superseded`; the
+    // window loop folds that count into its dropped total when it next
+    // takes the packet, so presented + dropped == frames sent.
+    struct MailboxState {
+        packet: Option<FramePacket>,
+        superseded: u64,
     }
 
     config.resolution.validate().map_err(|e| e.to_string())?;
@@ -193,21 +203,44 @@ where
             (target_w, target_h)
         };
 
-        let (frame_tx, frame_rx) = mpsc::sync_channel::<FramePacket>(4);
+        // Non-blocking guest -> window mailbox: the guest side replaces
+        // any queued packet under a briefly held lock and never waits for
+        // the window loop (the previous bounded sync_channel send could
+        // stall the guest when the window fell behind). The window side
+        // waits on the condvar with a timeout tied to the frame deadline
+        // (see the loop below).
+        let mailbox = Arc::new((
+            Mutex::new(MailboxState {
+                packet: None,
+                superseded: 0,
+            }),
+            Condvar::new(),
+        ));
         let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let window_closed = Arc::new(AtomicBool::new(false));
         let worker_closed = Arc::clone(&window_closed);
+        let guest_mailbox = Arc::clone(&mailbox);
 
         let observer: WindowFrameObserver = Arc::new(move |pixels, width, height, sequence| {
             if worker_closed.load(Ordering::Acquire) {
                 return;
             }
-            let _ = frame_tx.send(FramePacket {
-                pixels: pixels.to_vec(),
-                width,
-                height,
-                sequence,
-            });
+            {
+                let mut state = guest_mailbox
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let replaced = state.packet.replace(FramePacket {
+                    pixels: pixels.to_vec(),
+                    width,
+                    height,
+                    sequence,
+                });
+                if replaced.is_some() {
+                    state.superseded += 1;
+                }
+            }
+            guest_mailbox.1.notify_all();
         });
 
         let worker_stop = Arc::clone(&window_closed);
@@ -221,9 +254,20 @@ where
 
         let mut presented_count = 0u64;
         let mut dropped_count = 0u64;
+        let mut occluded_dropped_count = 0u64;
         let mut first_seq: Option<u64> = None;
         let mut last_source_extent = (0usize, 0usize);
         let mut worker_finished = false;
+        // Guest frame grid (~30 fps): the loop wait below expires on this
+        // period anchored at the last drained frame instead of polling.
+        const FRAME_PERIOD: Duration = Duration::from_micros(33_333);
+        let mut last_drained_at: Option<Instant> = None;
+        let lock_mailbox = || {
+            mailbox
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
 
         // SAFETY: `NSDefaultRunLoopMode` is Foundation's immutable run-loop mode constant.
         let default_mode = unsafe { NSDefaultRunLoopMode };
@@ -301,12 +345,82 @@ where
         let mut last_thermal_check = window_started;
 
         loop {
-            while let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                NSEventMask::Any,
-                Some(&NSDate::distantPast()),
-                default_mode,
-                true,
-            ) {
+            // Deadline-anchored wait (replaces the distantPast poll plus
+            // 4 ms sleep, ~250 wakeups/s even when idle): when no packet
+            // is queued, block in AppKit until the next event or the
+            // frame deadline on the FRAME_PERIOD grid from the last
+            // drained frame (now + one period when no frame has arrived
+            // yet or the grid point already passed under a slow guest).
+            // If that expires with no event, wait on the mailbox condvar
+            // for a guest packet for at most one more period past the
+            // AppKit deadline: a packet landing mid-wait wakes instantly,
+            // idle wakeups stay bounded, and queued AppKit events are
+            // delayed by at most that bounded period. A queued packet or
+            // a finished worker makes the AppKit call non-blocking.
+            let mailbox_pending = lock_mailbox().packet.is_some();
+            let mut first_event = None;
+            if mailbox_pending || worker_finished {
+                first_event = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&NSDate::distantPast()),
+                    default_mode,
+                    true,
+                );
+            } else {
+                let now = Instant::now();
+                let frame_deadline = match last_drained_at {
+                    Some(last) => match last.checked_add(FRAME_PERIOD) {
+                        Some(deadline) if deadline > now => deadline,
+                        _ => now.checked_add(FRAME_PERIOD).unwrap_or(now),
+                    },
+                    None => now.checked_add(FRAME_PERIOD).unwrap_or(now),
+                };
+                let remaining = frame_deadline
+                    .checked_duration_since(now)
+                    .unwrap_or(Duration::ZERO);
+                let expiration = if remaining.is_zero() {
+                    NSDate::distantPast()
+                } else {
+                    NSDate::dateWithTimeIntervalSinceNow(remaining.as_secs_f64())
+                };
+                first_event = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&expiration),
+                    default_mode,
+                    true,
+                );
+                if first_event.is_none() {
+                    let condvar_deadline = frame_deadline
+                        .checked_add(FRAME_PERIOD)
+                        .unwrap_or(frame_deadline);
+                    let mut state = lock_mailbox();
+                    while state.packet.is_none() {
+                        let wait_now = Instant::now();
+                        if wait_now >= condvar_deadline {
+                            break;
+                        }
+                        let wait = condvar_deadline
+                            .checked_duration_since(wait_now)
+                            .unwrap_or(Duration::ZERO);
+                        state = match mailbox.1.wait_timeout(state, wait) {
+                            Ok((guard, _)) => guard,
+                            Err(poisoned) => poisoned.into_inner().0,
+                        };
+                    }
+                }
+            }
+
+            // Handle the event the blocking wait returned (if any), then
+            // drain the rest non-blockingly as before.
+            let mut pending_event = first_event;
+            while let Some(event) = pending_event.take().or_else(|| {
+                app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&NSDate::distantPast()),
+                    default_mode,
+                    true,
+                )
+            }) {
                 if event.r#type() == NSEventType::KeyDown
                     && let Some(chars) = event.charactersIgnoringModifiers()
                 {
@@ -346,6 +460,12 @@ where
             }
 
             let minimized = window.isMiniaturized();
+            // NSWindowOcclusionStateVisible (1 << 1) is clear when the
+            // window is fully occluded; such frames skip encode below
+            // (events are still drained at the top of the loop).
+            let occluded = !window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
             if !minimized && !window.isVisible() {
                 window_closed.store(true, Ordering::Release);
                 break;
@@ -371,22 +491,27 @@ where
                 last_observed_backing = observed_backing;
             }
 
-            // Latest-wins: drain everything queued, encode only the
-            // newest packet. Stale packets are rendered obsolete by
-            // the one behind them; counting them keeps
-            // presented + dropped == frames sent by the guest.
+            // Latest-wins mailbox: take the sole queued packet (if any),
+            // folding guest-side supersessions into dropped. Counting
+            // them keeps presented + dropped == frames sent by the guest.
             let mut drained_any = false;
-            let mut latest: Option<FramePacket> = None;
-            while let Ok(packet) = frame_rx.try_recv() {
-                drained_any = true;
+            let latest = {
+                let mut state = lock_mailbox();
+                dropped_count += state.superseded;
+                state.superseded = 0;
+                let latest = state.packet.take();
                 if latest.is_some() {
-                    dropped_count += 1;
+                    drained_any = true;
+                    last_drained_at = Some(Instant::now());
                 }
-                latest = Some(packet);
-            }
+                latest
+            };
             if let Some(packet) = latest {
                 if minimized {
                     dropped_count += 1;
+                } else if occluded {
+                    dropped_count += 1;
+                    occluded_dropped_count += 1;
                 } else {
                     match presenter.acquire_frame() {
                         Ok(mut frame) => {
@@ -436,9 +561,9 @@ where
             if worker_finished && !drained_any {
                 break;
             }
-            if !drained_any {
-                thread::sleep(Duration::from_millis(4));
-            }
+            // No sleep here: the next iteration's deadline-anchored wait
+            // at the top of the loop blocks in AppKit / on the mailbox
+            // condvar until the next event, packet, or frame deadline.
         }
 
         presenter.flush().map_err(|e| e.to_string())?;
@@ -447,8 +572,21 @@ where
         window.close();
         let join_result = worker.join();
 
+        // Fold any packet/supersessions still queued at exit (the
+        // window-closed break above skips the in-loop take) so presented
+        // + dropped still accounts for every frame the guest sent. On
+        // the normal worker-finished path the mailbox is already empty
+        // here and this adds zero.
+        {
+            let mut state = lock_mailbox();
+            dropped_count += state.superseded;
+            if state.packet.take().is_some() {
+                dropped_count += 1;
+            }
+        }
+
         eprintln!(
-            "window presentation: presented {} guest frames on native CAMetalLayer (dropped {} stale frames, first_seq={:?}, source={}x{}, output={}x{}, avg_encode_us={:.1}, tex_allocs={}, tex_reuses={})",
+            "window presentation: presented {} guest frames on native CAMetalLayer (dropped {} stale frames, first_seq={:?}, source={}x{}, output={}x{}, avg_encode_us={:.1}, tex_allocs={}, tex_reuses={}, occluded_dropped={})",
             presented_count,
             dropped_count,
             first_seq,
@@ -458,7 +596,8 @@ where
             output_extent.1,
             stats.average_encode_ns() as f64 / 1000.0,
             stats.source_texture_allocations,
-            stats.source_texture_reuses
+            stats.source_texture_reuses,
+            occluded_dropped_count
         );
         // On-glass cadence: snapshot_into maps the internal no-delta state
         // (min sentinel u64::MAX, max/last 0) to min/max/last all 0, and a

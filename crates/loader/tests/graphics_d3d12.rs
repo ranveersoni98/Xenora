@@ -156,11 +156,13 @@ fn test_d3d12_error_cases() {
         Err(GraphicsError::CommandListNotRecording)
     );
 
-    // Empty list submission
+    // Empty list submission: a closed list with no recorded commands is a
+    // no-op success with zero draws, not an error.
     ctx.close_command_list(cmd_list).unwrap();
     assert_eq!(
-        ctx.execute_command_list(queue, cmd_list, &memory),
-        Err(GraphicsError::EmptyCommandList)
+        ctx.execute_command_list(queue, cmd_list, &memory)
+            .map(|outcome| outcome.draw_count),
+        Ok(0)
     );
 
     // Invalid viewport

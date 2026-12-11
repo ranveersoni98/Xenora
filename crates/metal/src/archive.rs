@@ -17,6 +17,7 @@ use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::{
     MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLDevice, MTLFunction, MTLPipelineOption,
+    MTLRenderPipelineDescriptor,
 };
 
 use crate::compute::MetalError;
@@ -33,7 +34,9 @@ pub struct BinaryArchiveStats {
     pub opened_existing: bool,
     /// Number of compute pipeline builds that searched this archive.
     pub archive_lookups: u64,
-    /// Number of compute functions explicitly added into this archive.
+    /// Number of render pipeline builds that searched this archive.
+    pub render_lookups: u64,
+    /// Number of functions explicitly added into this archive.
     pub recorded_functions: u64,
     /// Number of successful atomic saves performed via [`PipelineBinaryArchive::save_to_path`].
     pub save_count: u64,
@@ -116,6 +119,7 @@ impl PipelineBinaryArchive {
                 stats: BinaryArchiveStats {
                     opened_existing,
                     archive_lookups: 0,
+                    render_lookups: 0,
                     recorded_functions: 0,
                     save_count: 0,
                 },
@@ -151,6 +155,97 @@ impl PipelineBinaryArchive {
                 })?;
             self.stats.recorded_functions = self.stats.recorded_functions.saturating_add(1);
             Ok(())
+        })
+    }
+
+    /// Records the compiled machine code for the render pipeline described by
+    /// `descriptor` into this archive.
+    ///
+    /// Mirrors [`Self::add_compute_function`]: on success it increments
+    /// `recorded_functions`. Callers should add before creating the pipeline
+    /// state so the same descriptor object can then be searched against the
+    /// attached archives via `setBinaryArchives` (add-before-create
+    /// harvesting). Render lookups are counted separately by
+    /// [`Self::record_render_lookup`], not by this method.
+    pub fn add_render_pipeline_functions(
+        &mut self,
+        descriptor: &MTLRenderPipelineDescriptor,
+    ) -> Result<(), MetalError> {
+        autoreleasepool(|_| {
+            self.archive
+                .addRenderPipelineFunctionsWithDescriptor_error(descriptor)
+                .map_err(|error| {
+                    MetalError::new(
+                        "addRenderPipelineFunctionsWithDescriptor",
+                        error.localizedDescription().to_string(),
+                    )
+                })?;
+            self.stats.recorded_functions = self.stats.recorded_functions.saturating_add(1);
+            Ok(())
+        })
+    }
+
+    /// Records that a render pipeline build searched this archive.
+    pub(crate) fn record_render_lookup(&mut self) {
+        self.stats.render_lookups = self.stats.render_lookups.saturating_add(1);
+    }
+
+    /// Returns an `NSArray` containing only this archive, for use with
+    /// `MTLPipelineDescriptor::setBinaryArchives`.
+    pub fn as_archives_array(&self) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
+        let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &self.archive;
+        NSArray::from_slice(&[archive_ref])
+    }
+
+    /// Returns an `NSArray` containing every archive in `archives`, in order,
+    /// for use with `MTLPipelineDescriptor::setBinaryArchives`. An empty
+    /// slice produces an empty array; callers should only call
+    /// `setBinaryArchives` when at least one archive is attached.
+    pub fn archives_array(
+        archives: &[Self],
+    ) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
+        let archive_refs: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
+            archives.iter().map(|archive| &*archive.archive).collect();
+        NSArray::from_slice(&archive_refs)
+    }
+
+    /// Builds a compute pipeline state searching every archive in `archives`.
+    ///
+    /// Each archive in the slice records one archive lookup, matching the
+    /// single-archive [`Self::compile_compute_pipeline`] counter when the
+    /// slice has one element. Fails without creating a pipeline when the
+    /// slice is empty rather than silently compiling without any archive.
+    pub fn compile_compute_pipeline_with_archives(
+        device: &ProtocolObject<dyn MTLDevice>,
+        function: &ProtocolObject<dyn MTLFunction>,
+        archives: &mut [Self],
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, MetalError> {
+        if archives.is_empty() {
+            return Err(MetalError::new(
+                "compile_compute_pipeline_with_archives",
+                "no binary archives attached",
+            ));
+        }
+        autoreleasepool(|_| {
+            let descriptor = MTLComputePipelineDescriptor::new();
+            descriptor.setComputeFunction(Some(function));
+            let ns_archives = Self::archives_array(archives);
+            descriptor.setBinaryArchives(Some(&ns_archives));
+            for archive in archives.iter_mut() {
+                archive.stats.archive_lookups = archive.stats.archive_lookups.saturating_add(1);
+            }
+            device
+                .newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &descriptor,
+                    MTLPipelineOption::None,
+                    None,
+                )
+                .map_err(|error| {
+                    MetalError::new(
+                        "newComputePipelineStateWithDescriptor",
+                        error.localizedDescription().to_string(),
+                    )
+                })
         })
     }
 
@@ -276,8 +371,54 @@ impl PipelineBinaryArchive {
     }
 }
 
+/// 64-bit FNV-1a hash over the concatenation of `parts`, with a `0xff`
+/// separator byte fed between parts so different part boundaries (for
+/// example `["ab", "c"]` versus `["a", "bc"]`) hash differently. The empty
+/// part list hashes to the FNV offset basis. This is a pure, stable-across-
+/// runs shard selector; it is not a cryptographic hash.
+pub(crate) fn fnv1a_64(parts: &[&[u8]]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            hash ^= 0xff;
+            hash = hash.wrapping_mul(PRIME);
+        }
+        for byte in *part {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
+
+/// Maps `hash` to a shard index in `0..shard_count`. A count of zero (no
+/// archives attached) yields `0`; callers must not index an archive slice
+/// with the result unless they have checked it is non-empty.
+pub(crate) fn shard_index(hash: u64, shard_count: usize) -> usize {
+    if shard_count == 0 {
+        return 0;
+    }
+    usize::try_from(hash % (shard_count as u64)).unwrap_or(0)
+}
+
 pub(crate) fn current_shader_validation() -> bool {
-    std::env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1")
+    // Apple latches MTL_SHADER_VALIDATION when the first device is
+    // created and enables it for any non-zero value. Snapshot the first
+    // read so later environment mutation cannot desynchronize the
+    // recorded archive mode from Metal's latched state.
+    static LATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LATCHED.get_or_init(|| match std::env::var("MTL_SHADER_VALIDATION") {
+        Ok(value) => {
+            let value = value.trim();
+            value
+                .parse::<i64>()
+                .map(|n| n != 0)
+                .unwrap_or_else(|_| !value.is_empty() && value != "0")
+        }
+        Err(_) => false,
+    })
 }
 
 fn inspect_leaf_path(path: &Path, op: &'static str) -> Result<Option<fs::Metadata>, MetalError> {
@@ -314,4 +455,46 @@ fn path_to_file_url(path: &Path, op: &'static str) -> Result<Retained<NSURL>, Me
         .ok_or_else(|| MetalError::new(op, "archive path must be valid UTF-8"))?;
     let ns_path = NSString::from_str(text);
     Ok(NSURL::fileURLWithPath(&ns_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BinaryArchiveStats, fnv1a_64, shard_index};
+
+    #[test]
+    fn fnv1a_64_matches_published_vectors() {
+        // Empty input is the FNV offset basis; "a" is a published FNV-1a
+        // 64-bit test vector.
+        assert_eq!(fnv1a_64(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(&[b"a"]), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn fnv1a_64_separates_part_boundaries() {
+        assert_ne!(fnv1a_64(&[b"ab", b"c"]), fnv1a_64(&[b"a", b"bc"]));
+        assert_ne!(fnv1a_64(&[b"a"]), fnv1a_64(&[b"a", b""]));
+    }
+
+    #[test]
+    fn shard_index_is_deterministic_and_bounded() {
+        assert_eq!(shard_index(0, 0), 0);
+        assert_eq!(shard_index(u64::MAX, 0), 0);
+        assert_eq!(shard_index(10, 3), 1);
+        assert_eq!(shard_index(u64::MAX, 1), 0);
+        // (2^64 - 1) mod 7 == 1, since 2^64 mod 7 == 2.
+        assert_eq!(shard_index(u64::MAX, 7), 1);
+        for hash in [0_u64, 1, 42, u64::MAX] {
+            assert!(shard_index(hash, 5) < 5);
+        }
+    }
+
+    #[test]
+    fn stats_default_separates_render_lookups() {
+        let stats = BinaryArchiveStats::default();
+        assert_eq!(stats.archive_lookups, 0);
+        assert_eq!(stats.render_lookups, 0);
+        assert_eq!(stats.recorded_functions, 0);
+        assert_eq!(stats.save_count, 0);
+        assert!(!stats.opened_existing);
+    }
 }

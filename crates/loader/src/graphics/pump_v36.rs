@@ -54,6 +54,18 @@ impl GraphicsContext {
         match job {
             PhoenixV36Job::List{list,next,state} => {
                 let len=self.command_lists.get(&list).ok_or(GraphicsError::InvalidCommandListHandle)?.commands.len();
+                if next>=len && len==0 {
+                    // Closed empty list: retire immediately with no draws
+                    // instead of poisoning the queue (see preflight).
+                    let mut st=state.unwrap_or_else(PhoenixV36ExecState::new);
+                    let backend_id=self.backend_id;
+                    self.phoenix_v36_finish_list(queue,list,&mut st,backend_id,true,monotonic_nanos())?;
+                    let q=self.queues.get_mut(&queue).unwrap();
+                    q.phoenix_v36_jobs.pop_front();
+                    q.in_flight.retain(|s|s.list!=list);
+                    eprintln!("[PHOENIX-V36-RETIRE] queue={:#x} list={:#x} draws={} empty=true",queue.to_u64(),list.to_u64(),st.draw_count);
+                    return Ok(true);
+                }
                 if next>=len { self.queues.get_mut(&queue).unwrap().phoenix_v36_failed=true; return Err(GraphicsError::SubmissionFailed); }
                 let mut st=state.unwrap_or_else(PhoenixV36ExecState::new);
                 let cmd=self.command_lists.get(&list).unwrap().commands[next].clone();

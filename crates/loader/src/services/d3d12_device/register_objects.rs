@@ -8,6 +8,28 @@ pub(super) fn register_objects(
     state: &Arc<ServicesState>,
 ) -> Arc<Mutex<Objects>> {
     let objects = Arc::new(Mutex::new(Objects::default()));
+    // Frame-clock state shared by the four frame handlers registered
+    // below. Mirrors the tick arithmetic of larp's `frame.rs` clock
+    // (interval set by the title, ticks counted from the clock start,
+    // one consumed tick per event kind), adapted to Xenora's
+    // cooperative guest executor: waits evaluate the tick and return
+    // without parking the host thread (a host sleep here would stall
+    // every guest thread this executor multiplexes).
+    static FRAME_INTERVAL_NS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(16_667_000);
+    static FRAME_CLOCK_START_NS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static FRAME_CLOCK_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static FRAME_FIRST_TICK: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static FRAME_TOKENS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static FRAME_LAST_TICK: [std::sync::atomic::AtomicU64; 3] = [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ];
     for name in [
         "QueryInterface",
         "AddRef",
@@ -168,7 +190,44 @@ pub(super) fn register_objects(
                         .map_err(ExitReason::MemoryFault)?;
                     Ok(0)
                 }
-                "SetFrameIntervalX" | "ScheduleFrameEventX" => {
+                "SetFrameIntervalX" => {
+                    // Device slot 78: set_interval(this, output, length_us,
+                    // period, flags). A new interval restarts the clock
+                    // from now, after the last tick handed out, so ticks
+                    // stay absolute across interval changes.
+                    if !objects
+                        .lock()
+                        .unwrap()
+                        .0
+                        .get(&args.rcx)
+                        .is_some_and(|x| x.kind == Kind::Device)
+                    {
+                        return Err(FAULT);
+                    }
+                    let interval_ns = if args.r8 == 0 {
+                        16_667_000
+                    } else {
+                        (args.r8 as u32 as u64) * 1000
+                    };
+                    FRAME_INTERVAL_NS
+                        .store(interval_ns.max(1), std::sync::atomic::Ordering::Relaxed);
+                    FRAME_CLOCK_START_NS.store(
+                        crate::graphics::monotonic_nanos(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    let first = FRAME_LAST_TICK
+                        .iter()
+                        .map(|t| t.load(std::sync::atomic::Ordering::Relaxed))
+                        .max()
+                        .unwrap_or(0);
+                    FRAME_FIRST_TICK.store(first, std::sync::atomic::Ordering::Relaxed);
+                    FRAME_CLOCK_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok(0)
+                }
+                "ScheduleFrameEventX" => {
+                    // Device slot 79: schedule(this, kind, offset, list,
+                    // flags). Events fire at every tick; the offset is a
+                    // shortcut we ignore, as larp's clock does.
                     if !objects
                         .lock()
                         .unwrap()
@@ -181,6 +240,13 @@ pub(super) fn register_objects(
                     Ok(0)
                 }
                 "WaitFrameEventX" => {
+                    // Device slot 80: wait(this, kind, timeout_ms, list,
+                    // flags, token*). Tokens count frames begun, not
+                    // waits: only an origin wait (kind 0) hands out the
+                    // new frame's token; other events (vblank, flip)
+                    // keep the token the title passes. Previously every
+                    // wait minted a token, inflating the frame number
+                    // the title later presents to FrameStatisticsX.
                     if !objects
                         .lock()
                         .unwrap()
@@ -191,10 +257,34 @@ pub(super) fn register_objects(
                         return Err(FAULT);
                     }
                     let token_out = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-                    if token_out != 0 {
-                        static FRAME_TOKEN: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(1);
-                        let token = FRAME_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if !FRAME_CLOCK_STARTED.load(std::sync::atomic::Ordering::Relaxed) {
+                        FRAME_CLOCK_START_NS.store(
+                            crate::graphics::monotonic_nanos(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        FRAME_CLOCK_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // Consume this kind's next tick (an event happens
+                    // once per tick, so a wait never ends on a tick an
+                    // earlier wait for the kind already ended on). The
+                    // timeout is not slept out here: this executor parks
+                    // guest threads through its pending-wait machinery,
+                    // and a host sleep would stall all of them.
+                    let kind = args.rdx as u32;
+                    let interval_ns = FRAME_INTERVAL_NS
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .max(1);
+                    let elapsed = crate::graphics::monotonic_nanos().saturating_sub(
+                        FRAME_CLOCK_START_NS.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                    let first = FRAME_FIRST_TICK.load(std::sync::atomic::Ordering::Relaxed);
+                    let last = &FRAME_LAST_TICK[(kind as usize).min(2)];
+                    let tick = (first + elapsed / interval_ns + 1)
+                        .max(last.load(std::sync::atomic::Ordering::Relaxed) + 1);
+                    last.fetch_max(tick, std::sync::atomic::Ordering::Relaxed);
+                    if kind == 0 && token_out != 0 {
+                        let token =
+                            FRAME_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         memory
                             .write_u64(token_out, token)
                             .map_err(ExitReason::MemoryFault)?;
@@ -202,8 +292,16 @@ pub(super) fn register_objects(
                     Ok(0)
                 }
                 "FrameStatisticsX" => {
-                    // Device slot 81: statistics(this, token, kinds, count*, out*).
-                    // No frame-event kinds are published: count = 0, S_OK.
+                    // Device slot 81: statistics(this, token, kinds,
+                    // count*, out*). The guest asks for RENDER, PRESENT
+                    // and DISPLAY records (kinds 0x11100) on real frame
+                    // tokens. No statistics are kept here, and present
+                    // counters are not a substitute for GPU-completion
+                    // and display-flip timestamps, so no records are
+                    // fabricated: count = 0, `out` untouched, and the
+                    // GDK availability status for unavailable records,
+                    // S_FALSE (1), instead of S_OK with an empty list
+                    // (larp PR #747).
                     if !objects
                         .lock()
                         .unwrap()
@@ -218,7 +316,7 @@ pub(super) fn register_objects(
                             .write_u32(args.r9, 0)
                             .map_err(ExitReason::MemoryFault)?;
                     }
-                    Ok(0)
+                    Ok(1)
                 }
                 "Unsupported" => {
                     if std::env::var_os("XENORA_CLXXVIII_TRACE")

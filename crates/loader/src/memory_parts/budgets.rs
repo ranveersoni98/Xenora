@@ -282,6 +282,53 @@ impl GuestMemory {
         self.map_dynamic_allocation(requested_base, size, permissions, AllocationKind::Xmem)
     }
 
+    /// XMem allocation at a caller-requested alignment through the dynamic
+    /// arena search, which already honours alignments above the 64 KiB
+    /// allocation granularity.
+    pub(crate) fn map_xmem_allocation_aligned(
+        &mut self,
+        size: usize,
+        permissions: MemoryPermissions,
+        alignment: u64,
+    ) -> Result<u64, MemoryError> {
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(MemoryError::AllocationFailed);
+        }
+        self.map_dynamic_allocation_aligned(
+            0,
+            size,
+            permissions,
+            AllocationKind::Xmem,
+            alignment,
+        )
+    }
+
+    /// Committed private bytes outside XMem allocations, and bytes held by
+    /// XMem allocations, counted in one pass over the region table so no
+    /// region is counted twice. Heap, virtual, thread and sparse-committed
+    /// regions are private; image, host-COM, module-view, graphics-pipeline
+    /// and file-mapping regions are not title-private and are excluded.
+    /// Page-committed sizes are reported (heap slack included), matching
+    /// `usage`. Frees are reflected immediately because the regions leave
+    /// the table.
+    pub(crate) fn xmem_working_set_bytes(&self) -> (u64, u64) {
+        let (mut private, mut xmem) = (0u64, 0u64);
+        for region in &self.regions {
+            let len = region.data.len() as u64;
+            match region.allocation {
+                AllocationKind::Xmem => xmem = xmem.saturating_add(len),
+                AllocationKind::Heap(_)
+                | AllocationKind::Virtual
+                | AllocationKind::Thread
+                | AllocationKind::Wave49Committed => {
+                    private = private.saturating_add(len);
+                }
+                _ => {}
+            }
+        }
+        (private, xmem)
+    }
+
     /// Bytes mapped in total, held by virtual allocations, and held by heap
     /// blocks. Each of the last two kinds is bounded by [`DYNAMIC_BUDGET`].
     pub(crate) fn usage(&self) -> (u64, u64, u64) {
@@ -642,5 +689,41 @@ impl GuestMemory {
         self.heap_exact_bytes.remove(&(heap, base));
         self.heap_exact_bytes.insert((heap, destination), size);
         Ok(destination)
+    }
+}
+
+#[cfg(test)]
+mod xmem_budget_tests {
+    use super::*;
+
+    #[test]
+    fn xmem_working_set_bytes_partitions_without_double_counting() {
+        let mut memory = GuestMemory::new();
+        assert_eq!(memory.xmem_working_set_bytes(), (0, 0));
+        let heap = memory.map_heap_allocation(PROCESS_HEAP, 0x1000).unwrap();
+        let virtual_base = memory
+            .map_virtual_allocation(0, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let xmem_base = memory
+            .map_xmem_allocation(0, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(memory.xmem_working_set_bytes(), (0x3000, 0x3000));
+        assert!(memory.release_xmem_allocation(xmem_base));
+        assert_eq!(memory.xmem_working_set_bytes(), (0x3000, 0));
+        assert!(memory.release_heap_allocation(PROCESS_HEAP, heap));
+        assert!(memory.release_virtual_allocation(virtual_base));
+        assert_eq!(memory.xmem_working_set_bytes(), (0, 0));
+    }
+
+    #[test]
+    fn xmem_aligned_allocation_honours_requested_alignment() {
+        let mut memory = GuestMemory::new();
+        let base = memory
+            .map_xmem_allocation_aligned(0x1000, MemoryPermissions::READ_WRITE, 0x10_0000)
+            .unwrap();
+        assert_eq!(base % 0x10_0000, 0);
+        assert_eq!(memory.xmem_working_set_bytes(), (0, 0x1000));
+        assert!(memory.release_xmem_allocation(base));
+        assert_eq!(memory.xmem_working_set_bytes(), (0, 0));
     }
 }

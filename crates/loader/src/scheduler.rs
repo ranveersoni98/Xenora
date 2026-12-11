@@ -17,6 +17,7 @@ use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::ServicesState;
 use crate::services::threads::{RunState, THREAD_RETURN, ThreadNotification, prepare_worker_exit};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Default instructions a thread runs before the next one gets a turn.
@@ -68,6 +69,13 @@ pub struct Scheduler {
     cix_coalesce: bool,
     cix_steps: Mutex<std::collections::BTreeMap<u32, usize>>,
     interpreter_exit: Mutex<Option<u32>>,
+    // PHOENIX_WAKE_GATE: bumped whenever a slice or pump signals that an
+    // object blocked threads wait for changed (see `note_signal_if_requested`).
+    // A blocked thread is re-dispatched from `wake` only when the generation
+    // differs from the one at its last retry, a wait deadline is due, or no
+    // thread can run (forced pass before `idle`, preserving deadlock checks).
+    wake_generation: AtomicU64,
+    wake_last_tried: Mutex<std::collections::BTreeMap<u32, u64>>,
 }
 
 enum Turn {
@@ -186,6 +194,8 @@ impl Scheduler {
             cix_coalesce: std::env::var("XENORA_CIX_SLEEP_COALESCE").ok().as_deref() == Some("1"),
             cix_steps: Mutex::new(std::collections::BTreeMap::new()),
             interpreter_exit: Mutex::new(None),
+            wake_generation: AtomicU64::new(0),
+            wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -246,6 +256,10 @@ impl Scheduler {
         if self.cx_wait_trace {
             self.cx_wait_sites.lock().expect("CX sites").clear();
         }
+        // A continued run re-derives every wait from the thread table, so no
+        // retry credit survives the boundary.
+        self.wake_last_tried.lock().expect("wake generations").clear();
+        self.bump_wake_generation();
         let mut cix_last = std::time::Instant::now();
         let mut cix_sample = 0usize;
         if self.cix_trace {
@@ -335,7 +349,13 @@ impl Scheduler {
                 rip: report.main.rip,
             });
         }
-        if !notifying && let Some(outcome) = self.wake(engine, memory, main_id, budget, report) {
+        // With nothing ready, `wake` must probe every waiter now: it is the
+        // last chance before `idle` may sleep or declare deadlock. With a
+        // ready thread available, unchanged waiters keep their retry credit.
+        if !notifying
+            && let Some(outcome) =
+                self.wake(engine, memory, main_id, budget, report, !self.has_ready())
+        {
             return Turn::Stop(outcome);
         }
         let Some(id) = self.next_ready() else {
@@ -358,7 +378,11 @@ impl Scheduler {
         let stop = self.run_thread(engine, memory, id, main_id, limit, report);
         match stop {
             Stop::Outcome(outcome) => Turn::Stop(outcome),
-            Stop::Ended => Turn::Continue,
+            Stop::Ended => {
+                // Waiters on this thread's object can now complete.
+                self.bump_wake_generation();
+                Turn::Continue
+            }
             Stop::Notification => {
                 // Even when this quantum is exhausted the callback sequence
                 // retains the next turn. The total run budget still applies.
@@ -366,11 +390,16 @@ impl Scheduler {
                 Turn::Continue
             }
             Stop::Blocked => {
-                let mut table = self.state.threads.lock().expect("guest thread table");
-                let sequence = table.ticket();
-                if let Some(thread) = table.threads.get_mut(&id) {
-                    thread.run = RunState::Blocked(sequence);
+                {
+                    let mut table = self.state.threads.lock().expect("guest thread table");
+                    let sequence = table.ticket();
+                    if let Some(thread) = table.threads.get_mut(&id) {
+                        thread.run = RunState::Blocked(sequence);
+                    }
                 }
+                // The wait was just evaluated and refused, so it already
+                // reflects every signal up to the current generation.
+                self.note_wake_tried(id);
                 Turn::Continue
             }
             Stop::Preempted { front } => {
@@ -408,6 +437,7 @@ impl Scheduler {
     /// when `wake` re-dispatches that service.
     fn pump_graphics(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
         let mut graphics = self.state.graphics.lock().expect("guest graphics state");
+        let frame_pending = graphics.frame_pending_submissions();
         // Same sentinel and logging as the fence service boundaries. Their
         // `FAULT` constant is module-private to `d3d12_device`.
         graphics.phoenix_v33_pump(memory).map_err(|error| {
@@ -418,6 +448,14 @@ impl Scheduler {
             eprintln!("[PHOENIX-V36-PUMP] {error:?}");
             ExitReason::IllegalInstruction(0xfe)
         })?;
+        // Fence services do not signal the scheduler hooks, and the pumps
+        // return no progress flag; an observable frame-pending change is
+        // the cheap progress signal available here. V33/V36 job progress
+        // without it is still caught by the forced wake when no thread is
+        // ready, before `idle` can declare deadlock.
+        if graphics.frame_pending_submissions() != frame_pending {
+            self.bump_wake_generation();
+        }
         Ok(())
     }
 
@@ -446,6 +484,46 @@ impl Scheduler {
         table.threads.get_mut(&id)?.credit.take()
     }
 
+    /// Whether any queued thread can run, without removing it. Mirrors the
+    /// predicate in `next_ready`.
+    fn has_ready(&self) -> bool {
+        let table = self.state.threads.lock().expect("guest thread table");
+        table
+            .queue
+            .iter()
+            .any(|id| table.threads.get(id).is_some_and(|t| t.suspend == 0))
+    }
+
+    fn bump_wake_generation(&self) {
+        self.wake_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a service signal made since the last sample: object releases,
+    /// condition/address wakes, thread ends and pump completions all set
+    /// the hooks switch flag, which the GuestYield path may consume, so
+    /// callers sample it immediately after a slice or pump.
+    fn note_signal_if_requested(&self) {
+        if self.state.hooks.switch_requested() {
+            self.bump_wake_generation();
+        }
+    }
+
+    fn note_wake_tried(&self, id: u32) {
+        let generation = self.wake_generation.load(Ordering::Relaxed);
+        self.wake_last_tried
+            .lock()
+            .expect("wake generations")
+            .insert(id, generation);
+    }
+
+    fn wake_tried(&self, id: u32) -> Option<u64> {
+        self.wake_last_tried
+            .lock()
+            .expect("wake generations")
+            .get(&id)
+            .copied()
+    }
+
     /// Remove and return the first thread that can run.
     fn next_ready(&self) -> Option<u32> {
         let mut table = self.state.threads.lock().expect("guest thread table");
@@ -458,7 +536,12 @@ impl Scheduler {
 
     /// Run the pending call of every blocked thread, oldest first. A thread that
     /// ends with its call may be what an older one waits for, so that repeats
-    /// the pass.
+    /// the pass. Unless `forced` (no thread ready, so this pass precedes
+    /// `idle`) or a wait deadline is due, a thread whose wait was already
+    /// refused at the current wake generation is skipped: re-dispatching it
+    /// would only re-evaluate unchanged host state. Timeouts still fire the
+    /// turn their deadline passes, and signals bump the generation before
+    /// the next retry.
     fn wake(
         &self,
         engine: &mut SliceEngine<'_>,
@@ -466,18 +549,34 @@ impl Scheduler {
         main_id: u32,
         budget: usize,
         report: &mut ScheduleReport,
+        forced: bool,
     ) -> Option<Outcome> {
+        // Pumps ahead of this pass signal through the same hooks flag.
+        self.note_signal_if_requested();
         loop {
+            let (candidates, deadline_due) = self.blocked(report);
+            let forced_pass = forced || deadline_due;
+            {
+                let mut tried = self.wake_last_tried.lock().expect("wake generations");
+                tried.retain(|id, _| candidates.contains(id));
+            }
             let mut ended = false;
-            for id in self.blocked(report) {
+            for id in candidates {
                 if report.instructions >= budget {
                     return None;
+                }
+                let generation = self.wake_generation.load(Ordering::Relaxed);
+                if !wake_retry_due(self.wake_tried(id), generation, forced_pass) {
+                    continue;
                 }
                 let stop = self.run_thread(engine, memory, id, main_id, 1, report);
                 match stop {
                     Stop::Outcome(outcome) => return Some(outcome),
-                    Stop::Blocked => {}
-                    Stop::Ended => ended = true,
+                    Stop::Blocked => self.note_wake_tried(id),
+                    Stop::Ended => {
+                        ended = true;
+                        self.bump_wake_generation();
+                    }
                     Stop::Notification | Stop::Preempted { .. } => {
                         let mut table = self.state.threads.lock().expect("guest thread table");
                         if let Some(thread) = table.threads.get_mut(&id) {
@@ -497,11 +596,13 @@ impl Scheduler {
         }
     }
 
-    /// Blocked threads that are not suspended, oldest first.
-    fn blocked(&self, report: &mut ScheduleReport) -> Vec<u32> {
+    /// Blocked threads that are not suspended, oldest first, plus whether
+    /// any wait deadline has passed (a timed wait can complete on age alone).
+    fn blocked(&self, report: &mut ScheduleReport) -> (Vec<u32>, bool) {
         let table = self.state.threads.lock().expect("guest thread table");
         report.peak_threads = report.peak_threads.max(table.threads.len());
-        let now = if self.cix_coalesce { self.state.clock.performance_count() } else { 0 };
+        let now = self.state.clock.performance_count();
+        let deadline_due = table.next_deadline().is_some_and(|d| d <= now);
         let mut blocked: Vec<(u64, u32)> = table
             .threads
             .iter()
@@ -512,7 +613,7 @@ impl Scheduler {
             })
             .collect();
         blocked.sort_unstable();
-        blocked.into_iter().map(|(_, id)| id).collect()
+        (blocked.into_iter().map(|(_, id)| id).collect(), deadline_due)
     }
 
     /// Nothing can run: advance to the next deadline or stop.
@@ -534,6 +635,8 @@ impl Scheduler {
         {
             let now = self.state.clock.performance_count();
             self.state.clock.sleep(deadline.saturating_sub(now));
+            // Time passing alone can complete timed waits on the next pass.
+            self.bump_wake_generation();
             return Turn::Continue;
         }
         let table = self.state.threads.lock().expect("guest thread table");
@@ -596,6 +699,9 @@ impl Scheduler {
         }
         self.state.hooks.take_switch();
         let result = engine.run_slice(&mut cpu, memory, limit);
+        // Sample before the exit-reason match consumes the flag: any signal
+        // this slice made may complete another thread's wait next turn.
+        self.note_signal_if_requested();
         if self.cx_wait_trace && result.exit_reason == ExitReason::GuestBlocked {
             let rsp = cpu.get(Register::Rsp);
             let caller = memory.read_u64(rsp).ok();
@@ -792,4 +898,32 @@ enum Stop {
     Ended,
     Preempted { front: bool },
     Outcome(Outcome),
+}
+
+/// Whether a blocked thread's pending call is worth re-dispatching: always
+/// when forced, on its first retry, or when a signal bumped the generation
+/// since the retry that last refused it.
+fn wake_retry_due(last_tried: Option<u64>, generation: u64, forced: bool) -> bool {
+    forced || last_tried.is_none_or(|tried| tried != generation)
+}
+
+#[cfg(test)]
+mod wake_gate_tests {
+    use super::wake_retry_due;
+
+    #[test]
+    fn unchanged_generation_skips_retry() {
+        assert!(!wake_retry_due(Some(7), 7, false));
+    }
+
+    #[test]
+    fn signal_bump_makes_retry_due() {
+        assert!(wake_retry_due(Some(7), 8, false));
+    }
+
+    #[test]
+    fn first_retry_and_forced_pass_are_always_due() {
+        assert!(wake_retry_due(None, 0, false));
+        assert!(wake_retry_due(Some(7), 7, true));
+    }
 }

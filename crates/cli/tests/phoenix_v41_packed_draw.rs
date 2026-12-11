@@ -27,10 +27,10 @@ mod support;
 use std::sync::Arc;
 
 use support::{Guest, SCRATCH, STACK_TOP, routine};
+use xenora::hosted_graphics::{install_metal, native_draw_completed, native_frame_presented};
 use xenora_loader::cci::{self, ShaderStage};
 use xenora_loader::cpu::{ExitReason, Register};
 use xenora_loader::graphics::GraphicsBackendId;
-use xenora::hosted_graphics::{install_metal, native_draw_completed, native_frame_presented};
 use xenora_loader::pipeline_stream::{
     PipelineStreamBuilder, SubobjectKind, blend_disabled_payload, input_layout_payload,
     rasterizer_payload, render_target_formats_payload, root_signature_payload, sample_desc_payload,
@@ -129,16 +129,34 @@ fn install_production_backend(g: &mut Guest) {
 fn packed_pixel_code() -> Vec<u8> {
     // Original fixture: eight 4-byte interpolation instructions, then EXP
     // and ENDPGM. Check the suffix before adapting the fixture.
-    assert_eq!(PIXEL_CODE.len(),44);
-    assert_eq!(&PIXEL_CODE[32..], &[0x0f,0x18,0x00,0xf8,8,9,10,11,0,0,0x81,0xbf]);
-    let mut code=PIXEL_CODE[..32].to_vec();
+    assert_eq!(PIXEL_CODE.len(), 44);
+    assert_eq!(
+        &PIXEL_CODE[32..],
+        &[0x0f, 0x18, 0x00, 0xf8, 8, 9, 10, 11, 0, 0, 0x81, 0xbf]
+    );
+    let mut code = PIXEL_CODE[..32].to_vec();
     // v8 = packed (1,0), v9 = packed (0,1); exp MRT0 compr vm done.
-    for word in [0x7e1002ffu32,0x00003c00,0x7e1202ff,0x3c000000,0xf8001c0f,0x00000908,0xbf810000] {
+    for word in [
+        0x7e1002ffu32,
+        0x00003c00,
+        0x7e1202ff,
+        0x3c000000,
+        0xf8001c0f,
+        0x00000908,
+        0xbf810000,
+    ] {
         code.extend_from_slice(&word.to_le_bytes());
     }
-    let nodes=xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030,&code).unwrap();
-    assert!(matches!(nodes[nodes.len()-2].instruction,
-        xenora_decoder::Instruction::NativeCompressedExport {target:0,sources:[8,9],done:true,valid_mask:true}));
+    let nodes = xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030, &code).unwrap();
+    assert!(matches!(
+        nodes[nodes.len() - 2].instruction,
+        xenora_decoder::Instruction::NativeCompressedExport {
+            target: 0,
+            sources: [8, 9],
+            done: true,
+            valid_mask: true
+        }
+    ));
     code
 }
 
@@ -184,7 +202,10 @@ fn phoenix_v41_packed_export_guest_draw() {
     g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
 
     // 1. Create device, queue, allocator, command list, RTV heap, fence.
-    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]),
+        0
+    );
     let device = g.u64_at(out);
     assert_ne!(device, 0);
 
@@ -275,7 +296,11 @@ fn phoenix_v41_packed_export_guest_draw() {
     g.memory.write_u32(vb_desc + 36, 1).unwrap();
     g.memory.write_u32(vb_desc + 44, 1).unwrap();
     assert_eq!(
-        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        vcall(
+            &mut g,
+            27,
+            &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]
+        ),
         0
     );
     let vb = g.u64_at(out);
@@ -361,7 +386,9 @@ fn phoenix_v41_packed_export_guest_draw() {
         .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build();
     g.memory.write_bytes(stream_addr, &stream).unwrap();
-    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory
+        .write_u64(pso_desc_addr, stream.len() as u64)
+        .unwrap();
     g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
 
     assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
@@ -437,8 +464,14 @@ fn phoenix_v41_packed_export_guest_draw() {
 
     // 6. Present through IDXGISwapChain3::Present and verify literal pixel readback + MetalPresenter.
     assert_eq!(vcall(&mut g, 8, &[swapchain, 0, 0]), 0);
-        assert!(native_draw_completed(&g.state), "production runner must report completed draw");
-        assert!(native_frame_presented(&g.state), "production runner must report presented draw");
+    assert!(
+        native_draw_completed(&g.state),
+        "production runner must report completed draw"
+    );
+    assert!(
+        native_frame_presented(&g.state),
+        "production runner must report presented draw"
+    );
     let pixels = {
         let gfx = g.state.graphics.lock().unwrap();
         let frames = gfx.presented_frames_snapshot();
@@ -455,7 +488,11 @@ fn phoenix_v41_packed_export_guest_draw() {
     };
     // Both triangles export the same packed red; uncovered pixels must retain the clear color.
     assert_eq!(pixel(0, 3), [255, 0, 0, 255], "Draw #1 packed red triangle");
-    assert_eq!(pixel(3, 0), [255, 0, 0, 255], "Draw #2 packed red indexed triangle");
+    assert_eq!(
+        pixel(3, 0),
+        [255, 0, 0, 255],
+        "Draw #2 packed red indexed triangle"
+    );
     // Top-left pixel (0, 0) is uncovered and preserves the clear colour.
     assert_eq!(pixel(0, 0), CLEAR, "uncovered pixel keeps clear color");
 

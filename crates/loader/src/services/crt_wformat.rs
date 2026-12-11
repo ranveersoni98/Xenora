@@ -192,8 +192,12 @@ pub(super) fn wformat_with_legacy(
         let kind = parser.ascii().ok_or(FormatError::Invalid)?;
         parser.at += 1;
 
-        if legacy_msvcrt && !matches!(kind,
-            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'c' | b'C' | b's' | b'S') {
+        if legacy_msvcrt
+            && !matches!(
+                kind,
+                b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'c' | b'C' | b's' | b'S'
+            )
+        {
             return Err(FormatError::Unsupported);
         }
         match kind {

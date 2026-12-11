@@ -386,7 +386,9 @@ fn run_imports_generate_cli(args: &[String]) -> ExitCode {
         };
         return match xenora_import_gen::check(csv, &out_dir) {
             Ok(stale) if stale.is_empty() => {
-                println!("imports generate --check: generated outputs in '{out_dir}' are up to date");
+                println!(
+                    "imports generate --check: generated outputs in '{out_dir}' are up to date"
+                );
                 ExitCode::SUCCESS
             }
             Ok(stale) => {

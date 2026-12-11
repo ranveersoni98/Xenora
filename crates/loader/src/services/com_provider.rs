@@ -71,7 +71,10 @@ pub(super) fn retire_inactive(
     // Preserve the first-seen order and retain the Arc snapshot outside the lock.
     let mut unique: Vec<Arc<dyn ComProvider>> = Vec::with_capacity(providers.len());
     for provider in providers {
-        if !unique.iter().any(|previous| Arc::ptr_eq(previous, &provider)) {
+        if !unique
+            .iter()
+            .any(|previous| Arc::ptr_eq(previous, &provider))
+        {
             unique.push(provider);
         }
     }
@@ -300,8 +303,11 @@ pub(super) fn activate(
             let valid = validate_interface(context.memory, pointer, &request.iid);
             if !valid {
                 if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
-                    eprintln!("[com-provider] reason=invalid-interface iid-bytes={:02x?} required-slots={}",
-                        request.iid, required_interface_slots(&request.iid));
+                    eprintln!(
+                        "[com-provider] reason=invalid-interface iid-bytes={:02x?} required-slots={}",
+                        request.iid,
+                        required_interface_slots(&request.iid)
+                    );
                 }
                 context
                     .memory
@@ -819,8 +825,11 @@ mod phoenix_xix_validation_tests {
 
     struct AutomationTestProvider;
     impl ComProvider for AutomationTestProvider {
-        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory)
-            -> Result<ActivationResult, ExitReason> {
+        fn activate(
+            &self,
+            _: ActivationRequest,
+            _: &mut GuestMemory,
+        ) -> Result<ActivationResult, ExitReason> {
             Ok(ActivationResult::Interface(0x10100))
         }
     }
@@ -832,9 +841,19 @@ mod phoenix_xix_validation_tests {
         let mut m = memory();
         slots(&mut m, 6);
         m.write_u64(0x10300, 0xfeedface).unwrap();
-        let req = ActivationRequest { clsid: [0x76; 16], iid: IID_IDISPATCH,
-            class_context: 1, outer: 0, teb: 1, factory: false };
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut m };
+        let req = ActivationRequest {
+            clsid: [0x76; 16],
+            iid: IID_IDISPATCH,
+            class_context: 1,
+            outer: 0,
+            teb: 1,
+            factory: false,
+        };
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut m,
+        };
         assert_eq!(activate(&mut ctx, req, 0x10300), Ok(Some(E_UNEXPECTED)));
         assert_eq!(ctx.memory.read_u64(0x10300), Ok(0));
         // Structural test only: executable placeholders are not an actual COM implementation.
@@ -1435,7 +1454,6 @@ mod phoenix_xx_inproc_tests {
     }
 }
 
-
 #[cfg(test)]
 mod phoenix_lxii_provider_lifecycle_tests {
     use super::*;
@@ -1445,8 +1463,11 @@ mod phoenix_lxii_provider_lifecycle_tests {
     #[derive(Default)]
     struct RetirementProbe(AtomicUsize);
     impl ComProvider for RetirementProbe {
-        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory)
-            -> Result<ActivationResult, ExitReason> {
+        fn activate(
+            &self,
+            _: ActivationRequest,
+            _: &mut GuestMemory,
+        ) -> Result<ActivationResult, ExitReason> {
             Ok(ActivationResult::Failed(E_NOINTERFACE))
         }
         fn retire_inactive(&self, _: &mut GuestMemory) -> Result<(), ExitReason> {

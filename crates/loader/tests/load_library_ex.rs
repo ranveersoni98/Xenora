@@ -20,7 +20,10 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetModuleHandleA"),
     (KERNEL32, "GetLastError"),
     (KERNEL32, "GetProcAddress"),
-    ("api-ms-win-core-libraryloader-l1-2-0.dll", "DisableThreadLibraryCalls"),
+    (
+        "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "DisableThreadLibraryCalls",
+    ),
     ("xgameruntime.dll", "XAsyncGetStatus"),
 ];
 const NAME: u64 = SCRATCH;
@@ -430,15 +433,26 @@ fn scoped_search_applies_to_fresh_dependencies_but_reuses_resident_ones() {
 #[test]
 fn multiple_missing_imports_fail_without_publishing_the_consumer() {
     let state = ServicesState::new(Arc::new(MockClock::new(0)));
-    let (mut image, _) = build_image(&[("missing_one.dll", "First"), ("missing_two.dll", "Second")], &[]);
+    let (mut image, _) = build_image(
+        &[("missing_one.dll", "First"), ("missing_two.dll", "Second")],
+        &[],
+    );
     image[0x96..0x98].copy_from_slice(&0x2000u16.to_le_bytes());
     image[0xa8..0xac].copy_from_slice(&0u32.to_le_bytes());
     let mut store = ProvisionedModuleStore::new();
-    store.insert("consumer.dll", image, &ImportRegistry::new()).unwrap();
+    store
+        .insert("consumer.dll", image, &ImportRegistry::new())
+        .unwrap();
     state.set_provisioned_modules(store);
     let mut guest = Guest::with_state(IMPORTS, &[], state);
-    guest.memory.map_region(THREAD_A, 0x1000, MemoryPermissions::READ_WRITE).unwrap();
-    guest.memory.write_u64(THREAD_A + 0x58, THREAD_A + 0x800).unwrap();
+    guest
+        .memory
+        .map_region(THREAD_A, 0x1000, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    guest
+        .memory
+        .write_u64(THREAD_A + 0x58, THREAD_A + 0x800)
+        .unwrap();
     guest.memory.write_bytes(NAME, b"consumer.dll\0").unwrap();
     guest.memory.write_u64(SCRATCH + 0x300, 0xfeed1234).unwrap();
     assert_eq!(guest.call("LoadLibraryExA", &[NAME, 0, 0]), 0);

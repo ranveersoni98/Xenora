@@ -346,8 +346,14 @@ fn the_error_reporting_tail_answers_its_constant_zero() {
     // Original PE caller supplies EXCEPTION_POINTERS, EXCEPTION_RECORD and
     // AMD64 CONTEXT in checked guest storage. No debugger is attached.
     guest.memory.write_u64(SCRATCH, SCRATCH + 0x100).unwrap();
-    guest.memory.write_u64(SCRATCH + 8, SCRATCH + 0x400).unwrap();
+    guest
+        .memory
+        .write_u64(SCRATCH + 8, SCRATCH + 0x400)
+        .unwrap();
     assert_eq!(guest.call("UnhandledExceptionFilter", &[SCRATCH]), 1);
-    assert!(matches!(guest.fails("UnhandledExceptionFilter", &[0]), xenora_loader::cpu::ExitReason::MemoryFault(_)));
+    assert!(matches!(
+        guest.fails("UnhandledExceptionFilter", &[0]),
+        xenora_loader::cpu::ExitReason::MemoryFault(_)
+    ));
     assert_eq!(guest.call("WerRegisterFile", &[STRING, 0, 0]), 0);
 }

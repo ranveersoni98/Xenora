@@ -389,23 +389,17 @@ mod review {
     #[test]
     fn phoenix_v36_inline_bitwise_known_answers() {
         let mut or_code = *OR_FIXTURE;
-        or_code[20..24].copy_from_slice(
-            &0x3803_fe80u32.to_le_bytes()
-        );
+        or_code[20..24].copy_from_slice(&0x3803_fe80u32.to_le_bytes());
 
         let expected = vec![0x8055_00aa; OR_INPUT.len()];
         verify(&or_code, &OR_INPUT, Some(&expected));
 
         let mut shift_code = *SHIFT_FIXTURE;
-        shift_code[32..36].copy_from_slice(
-            &0x3402_0480u32.to_le_bytes()
-        );
+        shift_code[32..36].copy_from_slice(&0x3402_0480u32.to_le_bytes());
 
-        let expected: Vec<u32> = SHIFT_INPUT.iter()
-            .map(|&count| {
-                0x8000_0003u32 ^
-                    (0x8000_0001u32 >> (count % 32))
-            })
+        let expected: Vec<u32> = SHIFT_INPUT
+            .iter()
+            .map(|&count| 0x8000_0003u32 ^ (0x8000_0001u32 >> (count % 32)))
             .collect();
 
         verify(&shift_code, &SHIFT_INPUT, Some(&expected));

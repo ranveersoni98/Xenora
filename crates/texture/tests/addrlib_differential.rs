@@ -102,7 +102,11 @@ fn differential_gfx10_addrlib_surfaces_and_texel_offsets() {
             };
             let layout = TiledSurfaceLayout::new(desc).expect(label);
             let (ref_tw, ref_th, ref_tile_bytes) = gfx10_ref_tile_dims(mode, bpp);
-            assert_eq!(layout.tile_extent_elements(), (ref_tw, ref_th), "{label} {mode:?}");
+            assert_eq!(
+                layout.tile_extent_elements(),
+                (ref_tw, ref_th),
+                "{label} {mode:?}"
+            );
 
             let expected_bytes = if mode == SwizzleMode::Linear {
                 w * h * bpp
@@ -131,7 +135,9 @@ fn differential_gfx10_addrlib_surfaces_and_texel_offsets() {
             }
 
             // Full tile -> detile byte roundtrip.
-            let linear: Vec<u8> = (0..(w * h * bpp)).map(|i| ((i * 37) & 0xff) as u8).collect();
+            let linear: Vec<u8> = (0..(w * h * bpp))
+                .map(|i| ((i * 37) & 0xff) as u8)
+                .collect();
             let tiled = tile_from_linear(&linear, desc).unwrap();
             assert_eq!(tiled.len(), expected_bytes);
             let back = detile_to_linear(&tiled, desc).unwrap();

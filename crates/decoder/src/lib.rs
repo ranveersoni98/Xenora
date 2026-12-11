@@ -3,17 +3,18 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, BufferLoadWidth, BufferStoreWidth, CndmaskCondition, CompareRelation, DataShareArithmeticOp,
-    DataShareBitwiseOp, DataShareD16ReadWidth, DataShareExchangeOp, DataShareMinMaxOp, DataShareOp,
-    DataSharePairStride, DataShareReadWidth, DataShareWideWidth, DataShareWriteWidth, Dpp16Control,
-    DppKind, DppSource, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect,
-    ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarSource, ScalarUnaryOp, SoppControlOp, TypedBufferFormat, TypedBufferWidth, VectorAluOp,
-    VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
-    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorMbcntOp,
-    VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp, VectorUnaryVop3Op,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CndmaskCondition, CompareRelation,
+    DataShareArithmeticOp, DataShareBitwiseOp, DataShareD16ReadWidth, DataShareExchangeOp,
+    DataShareMinMaxOp, DataShareOp, DataSharePairStride, DataShareReadWidth, DataShareWideWidth,
+    DataShareWriteWidth, Dpp16Control, DppKind, DppSource, ExportTarget, ImageSampleOp,
+    Instruction, InterpolationPhase, PackedSelect, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp,
+    ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, SoppControlOp,
+    TypedBufferFormat, TypedBufferWidth, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
+    VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op,
+    VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
+    VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorMbcntOp, VectorPackF16Vop3Op,
+    VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp,
+    VectorUnaryVop3Op,
 };
 use xenora_isa::{
     BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORDX2, BUFFER_LOAD_DWORDX4,
@@ -60,82 +61,164 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     let first = word(bytes, 4)?;
     // PHOENIX_V62_MIXED_F32: preserve operand classes and source modifiers.
     // Existing canonical VGPR-only forms retain their registry representation.
-    if matches!(first&0xffff0000,0xd5040000|0xd5050000|0xd5080000|0xd50f0000|0xd5100000){
-        let second=word(bytes,8)?;
-        let x=second&511;let y=(second>>9)&511;
-        if !(first&0xff00==0&&second>>18==128&&x>=256&&y>=256){
-            let op=VectorAluVop3Op::from_word(first).ok_or_else(||unsupported("vop3_f32","opcode"))?;
-            let abs=((first>>8)&7)as u8;let neg=((second>>29)&7)as u8;
+    if matches!(
+        first & 0xffff0000,
+        0xd5040000 | 0xd5050000 | 0xd5080000 | 0xd50f0000 | 0xd5100000
+    ) {
+        let second = word(bytes, 8)?;
+        let x = second & 511;
+        let y = (second >> 9) & 511;
+        if !(first & 0xff00 == 0 && second >> 18 == 128 && x >= 256 && y >= 256) {
+            let op = VectorAluVop3Op::from_word(first)
+                .ok_or_else(|| unsupported("vop3_f32", "opcode"))?;
+            let abs = ((first >> 8) & 7) as u8;
+            let neg = ((second >> 29) & 7) as u8;
             // PHOENIX_V71_OMOD: OP_SEL (first bits 11-14) still refused;
             // CLAMP (bit 15) and OMOD (second bits 27-28) are transported.
-            if first&0x7800!=0||abs&4!=0||neg&4!=0||!matches!((second>>18)&511,0|128)||x==255&&y==255{
-                return Err(unsupported(op.assembly_name(),"unsupported V62 output or unused-source modifiers"));
+            if first & 0x7800 != 0
+                || abs & 4 != 0
+                || neg & 4 != 0
+                || !matches!((second >> 18) & 511, 0 | 128)
+                || x == 255 && y == 255
+            {
+                return Err(unsupported(
+                    op.assembly_name(),
+                    "unsupported V62 output or unused-source modifiers",
+                ));
             }
-            let omod=((second>>27)&3)as u8;let clamp=(first>>15)&1!=0;
-            let mut len=8;
-            let source=|r:u32,len:&mut u8|->Result<VectorSource,DecodeErrorKind>{Ok(match r{
-                0..=105=>VectorSource::Scalar(r as u8),
-                128=>VectorSource::Immediate(0),
-                240..=248=>VectorSource::Immediate(phoenix_v13_fp32_inline(r).ok_or_else(||unsupported(op.assembly_name(),"FP32 inline constant"))?),
-                255=>{*len=12;VectorSource::Immediate(word(bytes,12)?)},
-                256..=511=>VectorSource::Register(r as u8),
-                _=>return Err(unsupported(op.assembly_name(),"unsupported V62 source selector")),
-            })};
-            let src0=source(x,&mut len)?;let src1=source(y,&mut len)?;
-            return Ok((Instruction::NativeBinaryF32Vop3{op,dst:first as u8,src0,src1,abs,neg,omod,clamp},len));
+            let omod = ((second >> 27) & 3) as u8;
+            let clamp = (first >> 15) & 1 != 0;
+            let mut len = 8;
+            let source = |r: u32, len: &mut u8| -> Result<VectorSource, DecodeErrorKind> {
+                Ok(match r {
+                    0..=105 => VectorSource::Scalar(r as u8),
+                    128 => VectorSource::Immediate(0),
+                    240..=248 => {
+                        VectorSource::Immediate(phoenix_v13_fp32_inline(r).ok_or_else(|| {
+                            unsupported(op.assembly_name(), "FP32 inline constant")
+                        })?)
+                    }
+                    255 => {
+                        *len = 12;
+                        VectorSource::Immediate(word(bytes, 12)?)
+                    }
+                    256..=511 => VectorSource::Register(r as u8),
+                    _ => {
+                        return Err(unsupported(
+                            op.assembly_name(),
+                            "unsupported V62 source selector",
+                        ));
+                    }
+                })
+            };
+            let src0 = source(x, &mut len)?;
+            let src1 = source(y, &mut len)?;
+            return Ok((
+                Instruction::NativeBinaryF32Vop3 {
+                    op,
+                    dst: first as u8,
+                    src0,
+                    src1,
+                    abs,
+                    neg,
+                    omod,
+                    clamp,
+                },
+                len,
+            ));
         }
     }
 
     // PHOENIX_V59_RCP: keep scalar/VGPR selectors and literal extent.
-    if first&0xfe01_fe00==0x7e00_5400 {
-        let selector=first&511;
-        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
-            (VectorSource::Immediate(bits),4)
-        }else{
-            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_rcp_f32","unsupported special source"));}
-            vector_src0(first,bytes,"v_rcp_f32")?
+    if first & 0xfe01_fe00 == 0x7e00_5400 {
+        let selector = first & 511;
+        let (src, len) = if let Some(bits) = phoenix_v13_fp32_inline(selector) {
+            (VectorSource::Immediate(bits), 4)
+        } else {
+            if !matches!(selector,0..=105|255..=511) {
+                return Err(unsupported("v_rcp_f32", "unsupported special source"));
+            }
+            vector_src0(first, bytes, "v_rcp_f32")?
         };
-        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_rcp_f32","DPP requires wave lowering"));}
-        return Ok((Instruction::NativeRcpF32{dst:((first>>17)&255)as u8,src},len));
+        if matches!(src, VectorSource::Dpp(_)) {
+            return Err(unsupported("v_rcp_f32", "DPP requires wave lowering"));
+        }
+        return Ok((
+            Instruction::NativeRcpF32 {
+                dst: ((first >> 17) & 255) as u8,
+                src,
+            },
+            len,
+        ));
     }
 
     // PHOENIX_V70_SQRT: GFX10 VOP1 opcode 51 (0x33, bits 9-16),
-     // v_sqrt_f32 dst, src (LLVM V_SQRT_F32). Same source policy as rcp.
-    if first&0xfe01_fe00==0x7e00_6600 {
-        let selector=first&511;
-        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
-            (VectorSource::Immediate(bits),4)
-        }else{
-            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_sqrt_f32","unsupported special source"));}
-            vector_src0(first,bytes,"v_sqrt_f32")?
+    // v_sqrt_f32 dst, src (LLVM V_SQRT_F32). Same source policy as rcp.
+    if first & 0xfe01_fe00 == 0x7e00_6600 {
+        let selector = first & 511;
+        let (src, len) = if let Some(bits) = phoenix_v13_fp32_inline(selector) {
+            (VectorSource::Immediate(bits), 4)
+        } else {
+            if !matches!(selector,0..=105|255..=511) {
+                return Err(unsupported("v_sqrt_f32", "unsupported special source"));
+            }
+            vector_src0(first, bytes, "v_sqrt_f32")?
         };
-        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_sqrt_f32","DPP requires wave lowering"));}
-        return Ok((Instruction::NativeSqrtF32{dst:((first>>17)&255)as u8,src},len));
+        if matches!(src, VectorSource::Dpp(_)) {
+            return Err(unsupported("v_sqrt_f32", "DPP requires wave lowering"));
+        }
+        return Ok((
+            Instruction::NativeSqrtF32 {
+                dst: ((first >> 17) & 255) as u8,
+                src,
+            },
+            len,
+        ));
     }
 
     // V77-D: GFX10 VOP1 v_cos_f32 (opcode 54, mask 0x7e006c00) and
     // v_sin_f32 (opcode 53, mask 0x7e006a00), same source policy as rcp.
-    if first&0xfe01_fe00==0x7e00_6c00 {
-        let selector=first&511;
-        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
-            (VectorSource::Immediate(bits),4)
-        }else{
-            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_cos_f32","unsupported special source"));}
-            vector_src0(first,bytes,"v_cos_f32")?
+    if first & 0xfe01_fe00 == 0x7e00_6c00 {
+        let selector = first & 511;
+        let (src, len) = if let Some(bits) = phoenix_v13_fp32_inline(selector) {
+            (VectorSource::Immediate(bits), 4)
+        } else {
+            if !matches!(selector,0..=105|255..=511) {
+                return Err(unsupported("v_cos_f32", "unsupported special source"));
+            }
+            vector_src0(first, bytes, "v_cos_f32")?
         };
-        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_cos_f32","DPP requires wave lowering"));}
-        return Ok((Instruction::NativeCosF32{dst:((first>>17)&255)as u8,src},len));
+        if matches!(src, VectorSource::Dpp(_)) {
+            return Err(unsupported("v_cos_f32", "DPP requires wave lowering"));
+        }
+        return Ok((
+            Instruction::NativeCosF32 {
+                dst: ((first >> 17) & 255) as u8,
+                src,
+            },
+            len,
+        ));
     }
-    if first&0xfe01_fe00==0x7e00_6a00 {
-        let selector=first&511;
-        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
-            (VectorSource::Immediate(bits),4)
-        }else{
-            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_sin_f32","unsupported special source"));}
-            vector_src0(first,bytes,"v_sin_f32")?
+    if first & 0xfe01_fe00 == 0x7e00_6a00 {
+        let selector = first & 511;
+        let (src, len) = if let Some(bits) = phoenix_v13_fp32_inline(selector) {
+            (VectorSource::Immediate(bits), 4)
+        } else {
+            if !matches!(selector,0..=105|255..=511) {
+                return Err(unsupported("v_sin_f32", "unsupported special source"));
+            }
+            vector_src0(first, bytes, "v_sin_f32")?
         };
-        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_sin_f32","DPP requires wave lowering"));}
-        return Ok((Instruction::NativeSinF32{dst:((first>>17)&255)as u8,src},len));
+        if matches!(src, VectorSource::Dpp(_)) {
+            return Err(unsupported("v_sin_f32", "DPP requires wave lowering"));
+        }
+        return Ok((
+            Instruction::NativeSinF32 {
+                dst: ((first >> 17) & 255) as u8,
+                src,
+            },
+            len,
+        ));
     }
 
     // PHOENIX_V70_FMAC_VOP3: GFX10 VOP3A v_fmac_f32 (opcode 299,
@@ -145,53 +228,91 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     // accumulator form). ABS/NEG/OMOD/CLAMP modifiers ride along (V71);
     // OP_SEL bits (dword0 11-14) remain refused. Sources: scalar/VGPR/
     // fp32-inline, inline zero, or one literal word (selector 255).
-    if first&0xffff_0000==0xd52b_0000 {
-        if (first>>8)&0x78!=0 {return Err(unsupported("v_fmac_f32","VOP3 modifiers are outside the bounded contract"));}
-        let second=word(bytes,8)?;
-        fn fmac_src(sel:u32,bytes:&[u8],len:&mut u8)->Result<VectorSource,DecodeErrorKind>{
-            if sel==255 {
-                if *len>8 {return Err(unsupported("v_fmac_f32","only one literal source"));}
-                *len=12;
-                return Ok(VectorSource::Immediate(word(bytes,12)?));
+    if first & 0xffff_0000 == 0xd52b_0000 {
+        if (first >> 8) & 0x78 != 0 {
+            return Err(unsupported(
+                "v_fmac_f32",
+                "VOP3 modifiers are outside the bounded contract",
+            ));
+        }
+        let second = word(bytes, 8)?;
+        fn fmac_src(sel: u32, bytes: &[u8], len: &mut u8) -> Result<VectorSource, DecodeErrorKind> {
+            if sel == 255 {
+                if *len > 8 {
+                    return Err(unsupported("v_fmac_f32", "only one literal source"));
+                }
+                *len = 12;
+                return Ok(VectorSource::Immediate(word(bytes, 12)?));
             }
-            if let Some(bits)=phoenix_v13_fp32_inline(sel){
+            if let Some(bits) = phoenix_v13_fp32_inline(sel) {
                 Ok(VectorSource::Immediate(bits))
-            }else if sel==128 {
+            } else if sel == 128 {
                 Ok(VectorSource::Immediate(0))
-            }else if sel<=105 {
+            } else if sel <= 105 {
                 Ok(VectorSource::Scalar(sel as u8))
-            }else if (256..=511).contains(&sel) {
+            } else if (256..=511).contains(&sel) {
                 Ok(VectorSource::Register(sel as u8))
-            }else{
-                Err(unsupported("v_fmac_f32","unsupported source selector"))
+            } else {
+                Err(unsupported("v_fmac_f32", "unsupported source selector"))
             }
         }
-        let mut len=8u8;
-        let src0=fmac_src(second&0x1ff,bytes,&mut len)?;
-        let src1=fmac_src((second>>9)&0x1ff,bytes,&mut len)?;
-        if !matches!((second>>18)&0x1ff,0|128) {return Err(unsupported("v_fmac_f32","SRC2 field must be zero"));}
+        let mut len = 8u8;
+        let src0 = fmac_src(second & 0x1ff, bytes, &mut len)?;
+        let src1 = fmac_src((second >> 9) & 0x1ff, bytes, &mut len)?;
+        if !matches!((second >> 18) & 0x1ff, 0 | 128) {
+            return Err(unsupported("v_fmac_f32", "SRC2 field must be zero"));
+        }
 
         // PHOENIX_V71_OMOD: OMOD is dword1 bits 27-28 (0 none, 1 mul:2,
         // 2 mul:4, 3 div:2; LLVM SIOutMods), CLAMP is dword0 bit 15,
         // applied after OMOD. ABS/NEG source modifiers ride along.
-        let abs=((first>>8)&7)as u8; let neg=((second>>29)&7)as u8;
-        let omod=((second>>27)&3)as u8; let clamp=(first>>15)&1!=0;
-        return Ok((Instruction::NativeFmacF32{dst:(first&255)as u8,src0,src1,abs,neg,omod,clamp},len));
+        let abs = ((first >> 8) & 7) as u8;
+        let neg = ((second >> 29) & 7) as u8;
+        let omod = ((second >> 27) & 3) as u8;
+        let clamp = (first >> 15) & 1 != 0;
+        return Ok((
+            Instruction::NativeFmacF32 {
+                dst: (first & 255) as u8,
+                src0,
+                src1,
+                abs,
+                neg,
+                omod,
+                clamp,
+            },
+            len,
+        ));
     }
 
     // PHOENIX_V70_READFIRSTLANE: GFX10 VOP1 opcode 2 (bits 9-16),
     // v_readfirstlane_b32 sDst, src. Same source-selector policy as the
     // reciprocal form above; the destination field is an SGPR.
-    if first&0xfe01_fe00==0x7e00_0400 {
-        let selector=first&511;
-        let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(selector){
-            (VectorSource::Immediate(bits),4)
-        }else{
-            if !matches!(selector,0..=105|255..=511){return Err(unsupported("v_readfirstlane_b32","unsupported special source"));}
-            vector_src0(first,bytes,"v_readfirstlane_b32")?
+    if first & 0xfe01_fe00 == 0x7e00_0400 {
+        let selector = first & 511;
+        let (src, len) = if let Some(bits) = phoenix_v13_fp32_inline(selector) {
+            (VectorSource::Immediate(bits), 4)
+        } else {
+            if !matches!(selector,0..=105|255..=511) {
+                return Err(unsupported(
+                    "v_readfirstlane_b32",
+                    "unsupported special source",
+                ));
+            }
+            vector_src0(first, bytes, "v_readfirstlane_b32")?
         };
-        if matches!(src,VectorSource::Dpp(_)){return Err(unsupported("v_readfirstlane_b32","DPP requires wave lowering"));}
-        return Ok((Instruction::NativeReadFirstLane{dst:((first>>17)&255)as u8,src},len));
+        if matches!(src, VectorSource::Dpp(_)) {
+            return Err(unsupported(
+                "v_readfirstlane_b32",
+                "DPP requires wave lowering",
+            ));
+        }
+        return Ok((
+            Instruction::NativeReadFirstLane {
+                dst: ((first >> 17) & 255) as u8,
+                src,
+            },
+            len,
+        ));
     }
 
     // V77-D: GFX10 VOP1 v_cmpx_*_f32 (opcodes 16-30 in bits 25-17, the
@@ -199,19 +320,39 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     // EXEC = compare(src0, vsrc1), src1 a raw VGPR number in bits 16-9.
     // The true-always form (31) has no VectorCompareOp variant and stays
     // rejected. Sources use vector_src0 policy (incl. literal extent).
-    if (first>>26)==0x1f {
+    if (first >> 26) == 0x1f {
         use xenora_isa::VectorCompareOp::*;
-        let rel = match (first>>17)&0x1ff {
-            16=>Some(CmpFF32), 17=>Some(CmpLtF32), 18=>Some(CmpEqF32), 19=>Some(CmpLeF32),
-            20=>Some(CmpGtF32), 21=>Some(CmpLgF32), 22=>Some(CmpGeF32), 23=>Some(CmpOF32),
-            24=>Some(CmpUF32), 25=>Some(CmpNgeF32), 26=>Some(CmpNlgF32), 27=>Some(CmpNgtF32),
-            28=>Some(CmpNleF32), 29=>Some(CmpNeqF32), 30=>Some(CmpNltF32),
-            _=>None,
+        let rel = match (first >> 17) & 0x1ff {
+            16 => Some(CmpFF32),
+            17 => Some(CmpLtF32),
+            18 => Some(CmpEqF32),
+            19 => Some(CmpLeF32),
+            20 => Some(CmpGtF32),
+            21 => Some(CmpLgF32),
+            22 => Some(CmpGeF32),
+            23 => Some(CmpOF32),
+            24 => Some(CmpUF32),
+            25 => Some(CmpNgeF32),
+            26 => Some(CmpNlgF32),
+            27 => Some(CmpNgtF32),
+            28 => Some(CmpNleF32),
+            29 => Some(CmpNeqF32),
+            30 => Some(CmpNltF32),
+            _ => None,
         };
-        if let Some(op)=rel {
-            let (src0,len)=vector_src0(first,bytes,"v_cmpx_f32")?;
-            if matches!(src0,VectorSource::Dpp(_)){return Err(unsupported("v_cmpx_f32","DPP requires wave lowering"));}
-            return Ok((Instruction::NativeCmpxF32{op,src0,src1:((first>>9)&255)as u8},len));
+        if let Some(op) = rel {
+            let (src0, len) = vector_src0(first, bytes, "v_cmpx_f32")?;
+            if matches!(src0, VectorSource::Dpp(_)) {
+                return Err(unsupported("v_cmpx_f32", "DPP requires wave lowering"));
+            }
+            return Ok((
+                Instruction::NativeCmpxF32 {
+                    op,
+                    src0,
+                    src1: ((first >> 9) & 255) as u8,
+                },
+                len,
+            ));
         }
     }
 
@@ -221,138 +362,292 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     // masked out, as is bit 20). Three coordinate VGPRs: u in word1
     // low byte, v and array slice in word2 bytes 0 and 1.
     if first & 0xffe0_00ff == 0xf080_002a {
-        let second=word(bytes,8)?;
-        let extra=word(bytes,12)?;
-        let dst=(second>>8) as u8;let u=second as u8;
-        let resource=(((second>>16)&31)*4) as u8;
-        let sampler=(((second>>21)&31)*4) as u8;
-        let dmask=((first>>8)&15) as u8;
-        if second&0xfc00_0000!=0 || extra>>16!=0 || dmask==0 || resource>98 || sampler>102 || u16::from(dst)+dmask.count_ones() as u16>256 {
-            return Err(unsupported("image_sample_2darray","unsupported descriptor, flags or result span"));
+        let second = word(bytes, 8)?;
+        let extra = word(bytes, 12)?;
+        let dst = (second >> 8) as u8;
+        let u = second as u8;
+        let resource = (((second >> 16) & 31) * 4) as u8;
+        let sampler = (((second >> 21) & 31) * 4) as u8;
+        let dmask = ((first >> 8) & 15) as u8;
+        if second & 0xfc00_0000 != 0
+            || extra >> 16 != 0
+            || dmask == 0
+            || resource > 98
+            || sampler > 102
+            || u16::from(dst) + dmask.count_ones() as u16 > 256
+        {
+            return Err(unsupported(
+                "image_sample_2darray",
+                "unsupported descriptor, flags or result span",
+            ));
         }
-        let v=extra as u8;
-        let array=((extra>>8)&0xff) as u8;
-        return Ok((Instruction::NativeImageSample2dArray{dst,coords:[u,v,array],resource,sampler,dmask},12));
+        let v = extra as u8;
+        let array = ((extra >> 8) & 0xff) as u8;
+        return Ok((
+            Instruction::NativeImageSample2dArray {
+                dst,
+                coords: [u, v, array],
+                resource,
+                sampler,
+                dmask,
+            },
+            12,
+        ));
     }
 
     // PHOENIX_V55_OPERANDS: GFX10 2D implicit LOD, with either contiguous
     // VADDR or exactly one NSA extension word. Not an LZ sample.
     if matches!(first & !0xf00, 0xf0800008 | 0xf080000a) {
-        let second=word(bytes,8)?;
-        let dst=(second>>8) as u8;let u=second as u8;
-        let resource=(((second>>16)&31)*4) as u8;
-        let sampler=(((second>>21)&31)*4) as u8;
-        let dmask=((first>>8)&15) as u8;
-        if second&0xfc00_0000!=0 || dmask==0 || resource>98 || sampler>102 || u16::from(dst)+dmask.count_ones() as u16>256 {
-            return Err(unsupported("image_sample","unsupported descriptor, flags or result span"));
+        let second = word(bytes, 8)?;
+        let dst = (second >> 8) as u8;
+        let u = second as u8;
+        let resource = (((second >> 16) & 31) * 4) as u8;
+        let sampler = (((second >> 21) & 31) * 4) as u8;
+        let dmask = ((first >> 8) & 15) as u8;
+        if second & 0xfc00_0000 != 0
+            || dmask == 0
+            || resource > 98
+            || sampler > 102
+            || u16::from(dst) + dmask.count_ones() as u16 > 256
+        {
+            return Err(unsupported(
+                "image_sample",
+                "unsupported descriptor, flags or result span",
+            ));
         }
-        let (v,len)=if first&2!=0 {
-            let extra=word(bytes,12)?;
-            if extra>>8!=0{return Err(unsupported("image_sample","nonzero unused NSA address fields"));}
-            (extra as u8,12)
-        }else{(u.checked_add(1).ok_or_else(||unsupported("image_sample","coordinate span"))?,8)};
-        return Ok((Instruction::NativeImageSample2d{dst,coords:[u,v],resource,sampler,dmask},len));
+        let (v, len) = if first & 2 != 0 {
+            let extra = word(bytes, 12)?;
+            if extra >> 8 != 0 {
+                return Err(unsupported(
+                    "image_sample",
+                    "nonzero unused NSA address fields",
+                ));
+            }
+            (extra as u8, 12)
+        } else {
+            (
+                u.checked_add(1)
+                    .ok_or_else(|| unsupported("image_sample", "coordinate span"))?,
+                8,
+            )
+        };
+        return Ok((
+            Instruction::NativeImageSample2d {
+                dst,
+                coords: [u, v],
+                resource,
+                sampler,
+                dmask,
+            },
+            len,
+        ));
     }
     // CMPX writes EXEC, never VCC. Leave the existing inline-zero case intact.
-    if first&0xfffe_0000==0x7da4_0000 && first&511!=128 {
-        let selector=first&511;
-        if !matches!(selector,0..=105|128..=208|255..=511){return Err(unsupported("v_cmpx_eq_u32","unsupported source selector"));}
-        let (src0,len)=vector_src0(first,bytes,"v_cmpx_eq_u32")?;
-        if matches!(src0,VectorSource::Dpp(_)){return Err(unsupported("v_cmpx_eq_u32","DPP source"));}
-        return Ok((Instruction::NativeCmpxEqU32Mixed{src0,src1:((first>>9)&255)as u8},len));
+    if first & 0xfffe_0000 == 0x7da4_0000 && first & 511 != 128 {
+        let selector = first & 511;
+        if !matches!(selector,0..=105|128..=208|255..=511) {
+            return Err(unsupported("v_cmpx_eq_u32", "unsupported source selector"));
+        }
+        let (src0, len) = vector_src0(first, bytes, "v_cmpx_eq_u32")?;
+        if matches!(src0, VectorSource::Dpp(_)) {
+            return Err(unsupported("v_cmpx_eq_u32", "DPP source"));
+        }
+        return Ok((
+            Instruction::NativeCmpxEqU32Mixed {
+                src0,
+                src1: ((first >> 9) & 255) as u8,
+            },
+            len,
+        ));
     }
     // GFX10 S_LOAD: SOFFSET is a register selector in bits 57:63;
     // the observed variants use an unsigned register byte offset and a
     // nonnegative immediate. Preserve the register, do not use its number
     // as a byte offset. Negative immediates and cache flags remain rejected.
-    if matches!(first&0xfffc_0000,0xf400_0000|0xf404_0000|0xf408_0000|0xf40c_0000|0xf410_0000) {
-        let second=word(bytes,8)?;let soffset=(second>>25) as u8;
-        if soffset<=105 {
-            let dst=((first>>6)&127) as u8;let base=((first&63)*2) as u8;
-            let dwords=1u8<<((first>>18)&7);let offset=second&0x001f_ffff;
-            if first&0x0003_e000!=0 || second&0x01e0_0000!=0 || offset&0x0010_0000!=0 || offset%4!=0 || base>104 || u16::from(dst)+u16::from(dwords)>106 {
-                return Err(unsupported("s_load_dword","dynamic address flags or register span"));
+    if matches!(
+        first & 0xfffc_0000,
+        0xf400_0000 | 0xf404_0000 | 0xf408_0000 | 0xf40c_0000 | 0xf410_0000
+    ) {
+        let second = word(bytes, 8)?;
+        let soffset = (second >> 25) as u8;
+        if soffset <= 105 {
+            let dst = ((first >> 6) & 127) as u8;
+            let base = ((first & 63) * 2) as u8;
+            let dwords = 1u8 << ((first >> 18) & 7);
+            let offset = second & 0x001f_ffff;
+            if first & 0x0003_e000 != 0
+                || second & 0x01e0_0000 != 0
+                || offset & 0x0010_0000 != 0
+                || offset % 4 != 0
+                || base > 104
+                || u16::from(dst) + u16::from(dwords) > 106
+            {
+                return Err(unsupported(
+                    "s_load_dword",
+                    "dynamic address flags or register span",
+                ));
             }
-            return Ok((Instruction::NativeScalarPointerLoadReg{dst,base,offset,soffset,dwords},8));
+            return Ok((
+                Instruction::NativeScalarPointerLoadReg {
+                    dst,
+                    base,
+                    offset,
+                    soffset,
+                    dwords,
+                },
+                8,
+            ));
         }
     }
 
     // PHOENIX_V53_EXEC_RESTORE: GFX10 SOP2 register-pair bitwise forms.
-    if let Some(op)=match first & 0xff80_0000 {
-        0x8780_0000=>Some(0),0x8880_0000=>Some(1),
-        0x8980_0000=>Some(2),0x8a80_0000=>Some(3),_=>None,
+    if let Some(op) = match first & 0xff80_0000 {
+        0x8780_0000 => Some(0),
+        0x8880_0000 => Some(1),
+        0x8980_0000 => Some(2),
+        0x8a80_0000 => Some(3),
+        _ => None,
     } {
-        let dst=((first>>16)&127) as u8;
-        let src0=first as u8;let src1=(first>>8) as u8;
-        let pair=|r:u8|r%2==0&&matches!(r,0..=104|106|126);
-        if !pair(dst)||!pair(src0)||!pair(src1){
-            return Err(unsupported("s_logic_b64","aligned normal, EXEC or VCC register pairs required"));
+        let dst = ((first >> 16) & 127) as u8;
+        let src0 = first as u8;
+        let src1 = (first >> 8) as u8;
+        let pair = |r: u8| r % 2 == 0 && matches!(r, 0..=104 | 106 | 126);
+        if !pair(dst) || !pair(src0) || !pair(src1) {
+            return Err(unsupported(
+                "s_logic_b64",
+                "aligned normal, EXEC or VCC register pairs required",
+            ));
         }
-        return Ok((Instruction::NativeMaskLogic{dst,src0,src1,op},4));
+        return Ok((
+            Instruction::NativeMaskLogic {
+                dst,
+                src0,
+                src1,
+                op,
+            },
+            4,
+        ));
     }
     // PHOENIX_V51_MASK_RESOURCE: GFX10 SOP1 pair forms, register operands only.
-    if matches!(first&0xff80_ff00,0xbe80_0400|0xbe80_0a00) {
-        let dst=((first>>16)&127) as u8;
-        let src=first as u8;
-        let pair=|r:u8| r%2==0 && matches!(r,0..=104|106|126);
-        if !pair(dst)||!pair(src){return Err(unsupported("s_mov/wqm_b64","requires an aligned SGPR, VCC or EXEC pair"));}
-        return Ok((Instruction::NativeMaskPair{dst,src,wqm:first&0xff00==0x0a00},4));
+    if matches!(first & 0xff80_ff00, 0xbe80_0400 | 0xbe80_0a00) {
+        let dst = ((first >> 16) & 127) as u8;
+        let src = first as u8;
+        let pair = |r: u8| r % 2 == 0 && matches!(r, 0..=104 | 106 | 126);
+        if !pair(dst) || !pair(src) {
+            return Err(unsupported(
+                "s_mov/wqm_b64",
+                "requires an aligned SGPR, VCC or EXEC pair",
+            ));
+        }
+        return Ok((
+            Instruction::NativeMaskPair {
+                dst,
+                src,
+                wqm: first & 0xff00 == 0x0a00,
+            },
+            4,
+        ));
     }
     // Keep existing canonical VGPR-only triple representation unchanged.
     // Decode mixed sources and abs/neg with the same operand rules as FMA.
-    if matches!(first&0xffff_0000,0xd5510000|0xd5540000|0xd5570000) {
-        let second=word(bytes,8)?;
-        let sels=[second&511,(second>>9)&511,(second>>18)&511];
-        if first&0xff00!=0 || second>>27!=0 || sels.iter().any(|x|*x<256) {
-            if first&0xf800!=0||second&0x1800_0000!=0{return Err(unsupported("v_min/max/med3_f32","OP_SEL, CLAMP or OMOD not admitted"));}
-            let mut sources=[VectorSource::Immediate(0);3];let mut length=8;
-            for (i,selector) in sels.into_iter().enumerate(){
-                sources[i]=match selector {
-                    0..=105=>VectorSource::Scalar(selector as u8),
-                    256..=511=>VectorSource::Register(selector as u8),
-                    128..=192=>VectorSource::Immediate(selector-128),
-                    193..=208=>VectorSource::Immediate(192u32.wrapping_sub(selector)),
-                    255=>{length=12;VectorSource::Immediate(word(bytes,12)?)},
-                    _=>VectorSource::Immediate(phoenix_v13_fp32_inline(selector).ok_or_else(||unsupported("v_min/max/med3_f32","unsupported source"))?),
+    if matches!(first & 0xffff_0000, 0xd5510000 | 0xd5540000 | 0xd5570000) {
+        let second = word(bytes, 8)?;
+        let sels = [second & 511, (second >> 9) & 511, (second >> 18) & 511];
+        if first & 0xff00 != 0 || second >> 27 != 0 || sels.iter().any(|x| *x < 256) {
+            if first & 0xf800 != 0 || second & 0x1800_0000 != 0 {
+                return Err(unsupported(
+                    "v_min/max/med3_f32",
+                    "OP_SEL, CLAMP or OMOD not admitted",
+                ));
+            }
+            let mut sources = [VectorSource::Immediate(0); 3];
+            let mut length = 8;
+            for (i, selector) in sels.into_iter().enumerate() {
+                sources[i] = match selector {
+                    0..=105 => VectorSource::Scalar(selector as u8),
+                    256..=511 => VectorSource::Register(selector as u8),
+                    128..=192 => VectorSource::Immediate(selector - 128),
+                    193..=208 => VectorSource::Immediate(192u32.wrapping_sub(selector)),
+                    255 => {
+                        length = 12;
+                        VectorSource::Immediate(word(bytes, 12)?)
+                    }
+                    _ => {
+                        VectorSource::Immediate(phoenix_v13_fp32_inline(selector).ok_or_else(
+                            || unsupported("v_min/max/med3_f32", "unsupported source"),
+                        )?)
+                    }
                 };
             }
-            let mode=match first&0xffff0000{0xd5510000=>0,0xd5540000=>1,_=>2};
-            return Ok((Instruction::NativeFloatTripleMixed{dst:first as u8,sources,mode,abs:((first>>8)&7)as u8,neg:((second>>29)&7)as u8},length));
+            let mode = match first & 0xffff0000 {
+                0xd5510000 => 0,
+                0xd5540000 => 1,
+                _ => 2,
+            };
+            return Ok((
+                Instruction::NativeFloatTripleMixed {
+                    dst: first as u8,
+                    sources,
+                    mode,
+                    abs: ((first >> 8) & 7) as u8,
+                    neg: ((second >> 29) & 7) as u8,
+                },
+                length,
+            ));
         }
     }
     // PHOENIX_V50_SHADER_RESOURCE_RECOVERY: GFX10 V_FMA_F32 opcode 0x14b.
     if first & 0xffff_0000 == 0xd54b_0000 {
-        let second=word(bytes,8)?;
-        if first&0x7800!=0 {
-            return Err(unsupported("v_fma_f32","OP_SEL needs explicit lowering"));
+        let second = word(bytes, 8)?;
+        if first & 0x7800 != 0 {
+            return Err(unsupported("v_fma_f32", "OP_SEL needs explicit lowering"));
         }
         // PHOENIX_V71_OMOD: transported to the lifter (see FMAC note).
-        let omod=((second>>27)&3)as u8;
-        let clamp=(first>>15)&1!=0;
-        let selectors=[second&511,(second>>9)&511,(second>>18)&511];
-        let mut sources=[VectorSource::Immediate(0);3];
-        let mut length=8;
-        for (i,selector) in selectors.into_iter().enumerate(){
-            sources[i]=match selector {
-                0..=105=>VectorSource::Scalar(selector as u8),
-                256..=511=>VectorSource::Register(selector as u8),
-                128..=192=>VectorSource::Immediate(selector-128),
-                193..=208=>VectorSource::Immediate(192u32.wrapping_sub(selector)),
-                255=>{length=12;VectorSource::Immediate(word(bytes,12)?)},
-                _=>VectorSource::Immediate(phoenix_v13_fp32_inline(selector).ok_or_else(||unsupported("v_fma_f32","unsupported special source"))?),
+        let omod = ((second >> 27) & 3) as u8;
+        let clamp = (first >> 15) & 1 != 0;
+        let selectors = [second & 511, (second >> 9) & 511, (second >> 18) & 511];
+        let mut sources = [VectorSource::Immediate(0); 3];
+        let mut length = 8;
+        for (i, selector) in selectors.into_iter().enumerate() {
+            sources[i] = match selector {
+                0..=105 => VectorSource::Scalar(selector as u8),
+                256..=511 => VectorSource::Register(selector as u8),
+                128..=192 => VectorSource::Immediate(selector - 128),
+                193..=208 => VectorSource::Immediate(192u32.wrapping_sub(selector)),
+                255 => {
+                    length = 12;
+                    VectorSource::Immediate(word(bytes, 12)?)
+                }
+                _ => VectorSource::Immediate(
+                    phoenix_v13_fp32_inline(selector)
+                        .ok_or_else(|| unsupported("v_fma_f32", "unsupported special source"))?,
+                ),
             };
         }
-        return Ok((Instruction::NativeFmaF32{dst:first as u8,sources,abs:((first>>8)&7)as u8,neg:((second>>29)&7)as u8,omod,clamp},length));
+        return Ok((
+            Instruction::NativeFmaF32 {
+                dst: first as u8,
+                sources,
+                abs: ((first >> 8) & 7) as u8,
+                neg: ((second >> 29) & 7) as u8,
+                omod,
+                clamp,
+            },
+            length,
+        ));
     }
-
 
     // PHOENIX_NATIVE_BATCH_V9: VOP3 V_NOP (opcode 0x180). On GFX10,
     // any source field selecting the literal consumes an additional dword,
     // including fields unused by the opcode. Do not lose instruction offsets.
     if first & 0xffff_0000 == 0xd580_0000 {
         let second = word(bytes, 8)?;
-        let literal = [0, 9, 18].into_iter().any(|shift| ((second >> shift) & 0x1ff) == 255);
-        if literal { word(bytes, 12)?; }
+        let literal = [0, 9, 18]
+            .into_iter()
+            .any(|shift| ((second >> shift) & 0x1ff) == 255);
+        if literal {
+            word(bytes, 12)?;
+        }
         return Ok((Instruction::VectorNop, if literal { 12 } else { 8 }));
     }
     // PHOENIX_NATIVE_BATCH_V10: SOPP S_INST_PREFETCH is a cache hint.
@@ -366,9 +661,15 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let cycles = first as u16;
         // PHOENIX_V58_DESCRIPTOR_LIFETIME: reserved internal typed transfer transport.
         // Raw stage relocation rejects these tags before translating the input.
-        let transfer_words=(cycles>>7)&31;let transfer_dst=cycles&127;
-        let transport=cycles&0xf000==0x8000&&matches!(transfer_words,4|8|16)&&transfer_dst%4==0&&transfer_dst+transfer_words<=106;
-        if cycles > 15 && !transport { return Err(unsupported("s_nop", "reserved delay bits")); }
+        let transfer_words = (cycles >> 7) & 31;
+        let transfer_dst = cycles & 127;
+        let transport = cycles & 0xf000 == 0x8000
+            && matches!(transfer_words, 4 | 8 | 16)
+            && transfer_dst % 4 == 0
+            && transfer_dst + transfer_words <= 106;
+        if cycles > 15 && !transport {
+            return Err(unsupported("s_nop", "reserved delay bits"));
+        }
         return Ok((Instruction::ScalarNop { cycles }, 4));
     }
     // VOP1 V_NOP, canonical operand-free encoding only.
@@ -426,9 +727,15 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             len,
         ));
     }
-    if let Some(native)=phoenix_v17_decode(first,bytes)? {return Ok(native);}
-    if let Some(native)=phoenix_v16_decode(first,bytes)? {return Ok(native);}
-    if let Some(native)=phoenix_v15_decode(first,bytes)? {return Ok(native);}
+    if let Some(native) = phoenix_v17_decode(first, bytes)? {
+        return Ok(native);
+    }
+    if let Some(native) = phoenix_v16_decode(first, bytes)? {
+        return Ok(native);
+    }
+    if let Some(native) = phoenix_v15_decode(first, bytes)? {
+        return Ok(native);
+    }
     for (opcode, dwords, store) in [
         (BUFFER_LOAD_DWORDX2, 2_u8, false),
         (BUFFER_LOAD_DWORDX4, 4, false),
@@ -455,9 +762,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             // whole destination span (VDST..VDST+3 for DWORDX4) be in
             // range. Multiword loads therefore admit any data register
             // with an in-range span; stores remain aligned in this subset.
-            if (store && !data.is_multiple_of(dwords))
-                || data.checked_add(dwords - 1).is_none()
-            {
+            if (store && !data.is_multiple_of(dwords)) || data.checked_add(dwords - 1).is_none() {
                 return Err(unsupported(
                     mnemonic,
                     "expected an aligned consecutive VGPR range",
@@ -646,7 +951,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     }
     // PHOENIX_FIRST_LIGHT_V14: observed GFX1030 forms, independently checked
     // against LLVM 19. Unsupported modifier combinations stay rejected.
-    if let Some(native)=phoenix_v14_decode(first,bytes)? {return Ok(native);}
+    if let Some(native) = phoenix_v14_decode(first, bytes)? {
+        return Ok(native);
+    }
     if EXP.matches(first) {
         let len = EXP.byte_len();
         let sources = word(bytes, len)?.to_le_bytes();
@@ -1181,7 +1488,8 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         // Non-NSA MIMG is two dwords; the form never takes a literal.
         let len = 8;
         let second = word(bytes, len)?;
-        let (dst, coord, resource, sampler, dmask, array2d, tfe) = image_sample_operands(first, second, op)?;
+        let (dst, coord, resource, sampler, dmask, array2d, tfe) =
+            image_sample_operands(first, second, op)?;
         return Ok((
             match op {
                 ImageSampleOp::ImageSampleLz => Instruction::ImageSampleLz {
@@ -1255,10 +1563,23 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             len,
         ));
     }
-    if first&0xfc03_0000==0xc802_0000 {
-        let parameter=first as u8;
-        if parameter>2{return Err(unsupported("v_interp_mov_f32","invalid parameter selector"));}
-        return Ok((Instruction::InterpolateMove{dst:(first>>18) as u8,parameter,attribute:((first>>10)&63) as u8,component:((first>>8)&3) as u8},4));
+    if first & 0xfc03_0000 == 0xc802_0000 {
+        let parameter = first as u8;
+        if parameter > 2 {
+            return Err(unsupported(
+                "v_interp_mov_f32",
+                "invalid parameter selector",
+            ));
+        }
+        return Ok((
+            Instruction::InterpolateMove {
+                dst: (first >> 18) as u8,
+                parameter,
+                attribute: ((first >> 10) & 63) as u8,
+                component: ((first >> 8) & 3) as u8,
+            },
+            4,
+        ));
     }
     for (opcode, phase) in [
         (V_INTERP_P1_F32, InterpolationPhase::First),
@@ -1350,16 +1671,37 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             let abs_mixed = ((first >> 8) & 0x7) as u8;
             let neg_mixed = ((second >> 29) & 0x7) as u8;
             let both_vgpr = sel0 >= 256 && sel1 >= 256 && sel2 == 128;
-            if !both_vgpr && sel2 == 0 && second & 0x1800_0000 == 0 && neg_mixed & 0b100 == 0 && abs_mixed & 0b100 == 0 {
-                fn mixed_src(sel: u32, bytes: &[u8], len: &mut u8) -> Result<VectorSource, DecodeErrorKind> {
+            if !both_vgpr
+                && sel2 == 0
+                && second & 0x1800_0000 == 0
+                && neg_mixed & 0b100 == 0
+                && abs_mixed & 0b100 == 0
+            {
+                fn mixed_src(
+                    sel: u32,
+                    bytes: &[u8],
+                    len: &mut u8,
+                ) -> Result<VectorSource, DecodeErrorKind> {
                     Ok(match sel {
                         0..=106 => VectorSource::Scalar(sel as u8),
                         128..=192 => VectorSource::Immediate(sel - 128),
                         193..=208 => VectorSource::Immediate(192u32.wrapping_sub(sel)),
-                        240..=248 => VectorSource::Immediate(phoenix_v13_fp32_inline(sel).ok_or_else(|| unsupported("v_cmp_mixed", "fp32 inline constant"))?),
-                        255 => { *len = 12; VectorSource::Immediate(word(bytes, 12)?) }
+                        240..=248 => {
+                            VectorSource::Immediate(phoenix_v13_fp32_inline(sel).ok_or_else(
+                                || unsupported("v_cmp_mixed", "fp32 inline constant"),
+                            )?)
+                        }
+                        255 => {
+                            *len = 12;
+                            VectorSource::Immediate(word(bytes, 12)?)
+                        }
                         256..=511 => VectorSource::Register(sel as u8),
-                        _ => return Err(unsupported("v_cmp_mixed", "unsupported compare source selector")),
+                        _ => {
+                            return Err(unsupported(
+                                "v_cmp_mixed",
+                                "unsupported compare source selector",
+                            ));
+                        }
                     })
                 }
                 let mut len = 8u8;
@@ -1367,9 +1709,22 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 let src1 = mixed_src(sel1, bytes, &mut len)?;
                 if len == 12 && (sel0 == 255) == (sel1 == 255) && sel0 == 255 {
                     // Two literals cannot both fit the single extension word.
-                    return Err(unsupported(op.assembly_name(), "mixed compare literal form"));
+                    return Err(unsupported(
+                        op.assembly_name(),
+                        "mixed compare literal form",
+                    ));
                 }
-                return Ok((Instruction::NativeCmpVop3Mixed { op, sdst, src0, src1, abs: abs_mixed, neg: neg_mixed }, len));
+                return Ok((
+                    Instruction::NativeCmpVop3Mixed {
+                        op,
+                        sdst,
+                        src0,
+                        src1,
+                        abs: abs_mixed,
+                        neg: neg_mixed,
+                    },
+                    len,
+                ));
             }
         }
         let (src0, src1) = vop3_cmp_vgpr2_sources(op.assembly_name(), first, second)?;
@@ -1463,7 +1818,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     }
     if let Some(op) = VectorIntegerTernaryVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
-        return phoenix_v11_int3(op,first,second,bytes);
+        return phoenix_v11_int3(op, first, second, bytes);
     }
     if let Some(op) = VectorUnaryVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
@@ -1498,7 +1853,10 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             ));
         }
         if x == 255 && y == 255 {
-            return Err(unsupported(op.assembly_name(), "only one source may select a literal"));
+            return Err(unsupported(
+                op.assembly_name(),
+                "only one source may select a literal",
+            ));
         }
         let mut len = 8u8;
         let mut source = |bits: u32| -> Result<VectorSource, DecodeErrorKind> {
@@ -1515,7 +1873,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     return Err(unsupported(
                         op.assembly_name(),
                         "expected a VGPR, SGPR, vcc_lo, EXEC half, inline integer or literal mbcnt source",
-                    ))
+                    ));
                 }
             })
         };
@@ -1534,19 +1892,41 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some(op) = VectorBinaryVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
         // PHOENIX_FIRST_LIGHT_V12: preserve the register class of integer operands.
-        let x=second&511; let y=(second>>9)&511;
-        if x>=256 && y>=256 && second>>18==128 { return Ok((vop3_int2_vgpr(op,first,second)?,8)); }
-        if first&0xff00!=0 || second>>18!=0 || !matches!(op.lowering(),VectorLowering::Binary(b) if !b.is_float() && !b.is_f16()) {
+        let x = second & 511;
+        let y = (second >> 9) & 511;
+        if x >= 256 && y >= 256 && second >> 18 == 128 {
+            return Ok((vop3_int2_vgpr(op, first, second)?, 8));
+        }
+        if first & 0xff00 != 0
+            || second >> 18 != 0
+            || !matches!(op.lowering(),VectorLowering::Binary(b) if !b.is_float() && !b.is_f16())
+        {
             // VOP3 unused SRC2 is zero in the observed instruction. Also admit
             // the existing inline-zero convention below, never modifiers.
-            if first&0xff00!=0 || second>>18!=128 || !matches!(op.lowering(),VectorLowering::Binary(b) if !b.is_float() && !b.is_f16()) {
-                return Err(unsupported(op.assembly_name(),"mixed VOP3 binary modifiers or operation"));
+            if first & 0xff00 != 0
+                || second >> 18 != 128
+                || !matches!(op.lowering(),VectorLowering::Binary(b) if !b.is_float() && !b.is_f16())
+            {
+                return Err(unsupported(
+                    op.assembly_name(),
+                    "mixed VOP3 binary modifiers or operation",
+                ));
             }
         }
-        let (src0,a)=phoenix_v11_int_src(x,bytes,op.assembly_name())?;
-        let (src1,b)=phoenix_v11_int_src(y,bytes,op.assembly_name())?;
-        if matches!(src0,VectorSource::Scalar(106)) || matches!(src1,VectorSource::Scalar(106)){return Err(unsupported(op.assembly_name(),"special scalar source"));}
-        return Ok((Instruction::VectorBinaryMixedVop3{op,dst:first as u8,src0,src1},a.max(b)));
+        let (src0, a) = phoenix_v11_int_src(x, bytes, op.assembly_name())?;
+        let (src1, b) = phoenix_v11_int_src(y, bytes, op.assembly_name())?;
+        if matches!(src0, VectorSource::Scalar(106)) || matches!(src1, VectorSource::Scalar(106)) {
+            return Err(unsupported(op.assembly_name(), "special scalar source"));
+        }
+        return Ok((
+            Instruction::VectorBinaryMixedVop3 {
+                op,
+                dst: first as u8,
+                src0,
+                src1,
+            },
+            a.max(b),
+        ));
     }
     if let Some(op) = ScalarUnaryOp::from_word(first) {
         // SOP1: SSRC0 in bits 0-7, SDST in bits 16-22.
@@ -1661,28 +2041,57 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     }
     // SMEM S_LOAD_DWORD{,X2,X4,X8,X16}, immediate offset, null SOFFSET.
     // An SGPR pair is a raw address, never an S_BUFFER_LOAD descriptor quad.
-    if matches!(first&0xfffc_0000,0xf400_0000|0xf404_0000|0xf408_0000|0xf40c_0000|0xf410_0000) {
-        let second=word(bytes,8)?;
-        let dst=((first>>6)&127) as u8;
-        let base=((first&63)*2) as u8;
-        let dwords=1u8<<((first>>18)&7);
-        let offset=second&0x000f_ffff;
-        if first&0x0003_e000!=0 || second&0xfff0_0000!=0xfa00_0000 || offset%4!=0 || u16::from(dst)+u16::from(dwords)>106 || base>104 {
-            return Err(unsupported("s_load_dword","unsupported SMEM address, offset or modifiers"));
+    if matches!(
+        first & 0xfffc_0000,
+        0xf400_0000 | 0xf404_0000 | 0xf408_0000 | 0xf40c_0000 | 0xf410_0000
+    ) {
+        let second = word(bytes, 8)?;
+        let dst = ((first >> 6) & 127) as u8;
+        let base = ((first & 63) * 2) as u8;
+        let dwords = 1u8 << ((first >> 18) & 7);
+        let offset = second & 0x000f_ffff;
+        if first & 0x0003_e000 != 0
+            || second & 0xfff0_0000 != 0xfa00_0000
+            || offset % 4 != 0
+            || u16::from(dst) + u16::from(dwords) > 106
+            || base > 104
+        {
+            return Err(unsupported(
+                "s_load_dword",
+                "unsupported SMEM address, offset or modifiers",
+            ));
         }
-        return Ok((Instruction::ScalarPointerLoad{dst,base,offset,dwords},8));
+        return Ok((
+            Instruction::ScalarPointerLoad {
+                dst,
+                base,
+                offset,
+                dwords,
+            },
+            8,
+        ));
     }
     if let Some(dwords) = scalar_buffer_load_dwords(first) {
         let second = word(bytes, 8)?;
         return Ok((scalar_buffer_load(first, second, dwords)?, 8));
     }
-    if first&0xffff_0000==0xbf85_0000 {
-        return Ok((Instruction::BranchSccNonzero{target:branch_target(first as u16,offset,"s_cbranch_scc1")?},4));
+    if first & 0xffff_0000 == 0xbf85_0000 {
+        return Ok((
+            Instruction::BranchSccNonzero {
+                target: branch_target(first as u16, offset, "s_cbranch_scc1")?,
+            },
+            4,
+        ));
     }
     // PHOENIX_V70_CMP_MIXED: SOPP opcode 7 (s_cbranch_vccnz) is not in the
     // generated SoppControlOp table; decode it directly like scc1 above.
-    if first&0xffff_0000==0xbf87_0000 {
-        return Ok((Instruction::BranchVccNonzero{target:branch_target(first as u16,offset,"s_cbranch_vccnz")?},4));
+    if first & 0xffff_0000 == 0xbf87_0000 {
+        return Ok((
+            Instruction::BranchVccNonzero {
+                target: branch_target(first as u16, offset, "s_cbranch_vccnz")?,
+            },
+            4,
+        ));
     }
     if let Some(op) = SoppControlOp::from_word(first) {
         let immediate = first as u16;
@@ -1753,54 +2162,73 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         // VOP2: SRC0 in bits 0-8, VSRC1 in bits 9-16, VDST in bits 17-24.
         let dst = ((first >> 17) & 0xff) as u8;
         let src1 = ((first >> 9) & 0xff) as u8;
-        let (src0, len) = match op.operand_rule() {
-            // A DPP extension still names a VGPR in its control dword.
-            OperandRule::Vop2Vgpr2
-                if matches!(first & 0x1ff, SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16) =>
-            {
-                dpp_source(bytes, first & 0x1ff, op.assembly_name())?
-            }
-            // Without DPP, `vop2_vgpr2` admits only a direct VGPR (256-511).
-            // PHOENIX_FIRST_LIGHT_V13: mixed bitwise operands have integer semantics.
-            OperandRule::Vop2Vgpr2 if matches!(op,VectorAluOp::LshlrevB32|VectorAluOp::LshrrevB32|VectorAluOp::AshrrevI32)
-                || matches!(op.lowering(),VectorLowering::Binary(VectorBinary::And|VectorBinary::Or|VectorBinary::Xor|VectorBinary::Xnor)) => {
-                vector_src0(first,bytes,op.assembly_name())?
-            }
-            OperandRule::Vop2Vgpr2 => {
-                let (_, src0, _) = vop2_registers(first, op.assembly_name())?;
-                (VectorSource::Register(src0), 4)
-            }
-            OperandRule::Vop2Vgpr | OperandRule::Vop2Vcc => {
-                vector_src0(first, bytes, op.assembly_name())?
-            }
-            // Operand rule `vop2_f32`: the guide does not define how a binary32
-            // form reads an integer inline constant (selectors 128-208).
-            OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy
-                if matches!(first & 0x1ff, 129..=208) =>
-            {
-                return Err(unsupported(
-                    op.assembly_name(),
-                    "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
-                ));
-            }
-            OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy
-                if matches!(first & 0x1ff,240..=248) => {
-                (VectorSource::Immediate(phoenix_v13_fp32_inline(first&511).ok_or_else(||unsupported(op.assembly_name(),"inline FP32 selector"))?),4)
-            }
-            OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy => {
-                vector_src0(first, bytes, op.assembly_name())?
-            }
-            OperandRule::Vop2F16 => {
-                if matches!(first & 0x1ff, 129..=208) {
+        let (src0, len) =
+            match op.operand_rule() {
+                // A DPP extension still names a VGPR in its control dword.
+                OperandRule::Vop2Vgpr2
+                    if matches!(first & 0x1ff, SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16) =>
+                {
+                    dpp_source(bytes, first & 0x1ff, op.assembly_name())?
+                }
+                // Without DPP, `vop2_vgpr2` admits only a direct VGPR (256-511).
+                // PHOENIX_FIRST_LIGHT_V13: mixed bitwise operands have integer semantics.
+                OperandRule::Vop2Vgpr2
+                    if matches!(
+                        op,
+                        VectorAluOp::LshlrevB32 | VectorAluOp::LshrrevB32 | VectorAluOp::AshrrevI32
+                    ) || matches!(
+                        op.lowering(),
+                        VectorLowering::Binary(
+                            VectorBinary::And
+                                | VectorBinary::Or
+                                | VectorBinary::Xor
+                                | VectorBinary::Xnor
+                        )
+                    ) =>
+                {
+                    vector_src0(first, bytes, op.assembly_name())?
+                }
+                OperandRule::Vop2Vgpr2 => {
+                    let (_, src0, _) = vop2_registers(first, op.assembly_name())?;
+                    (VectorSource::Register(src0), 4)
+                }
+                OperandRule::Vop2Vgpr | OperandRule::Vop2Vcc => {
+                    vector_src0(first, bytes, op.assembly_name())?
+                }
+                // Operand rule `vop2_f32`: the guide does not define how a binary32
+                // form reads an integer inline constant (selectors 128-208).
+                OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy
+                    if matches!(first & 0x1ff, 129..=208) =>
+                {
                     return Err(unsupported(
                         op.assembly_name(),
-                        "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
+                        "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
                     ));
                 }
-                vector_src0(first, bytes, op.assembly_name())?
-            }
-            _ => unreachable!("non-VOP2 operand rule for VOP2 instruction"),
-        };
+                OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy
+                    if matches!(first & 0x1ff, 240..=248) =>
+                {
+                    (
+                        VectorSource::Immediate(phoenix_v13_fp32_inline(first & 511).ok_or_else(
+                            || unsupported(op.assembly_name(), "inline FP32 selector"),
+                        )?),
+                        4,
+                    )
+                }
+                OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy => {
+                    vector_src0(first, bytes, op.assembly_name())?
+                }
+                OperandRule::Vop2F16 => {
+                    if matches!(first & 0x1ff, 129..=208) {
+                        return Err(unsupported(
+                            op.assembly_name(),
+                            "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
+                        ));
+                    }
+                    vector_src0(first, bytes, op.assembly_name())?
+                }
+                _ => unreachable!("non-VOP2 operand rule for VOP2 instruction"),
+            };
         return Ok((
             Instruction::VectorAlu {
                 op,

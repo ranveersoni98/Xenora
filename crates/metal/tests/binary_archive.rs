@@ -122,7 +122,8 @@ fn repeated_saves_replace_attached_archive_and_stay_usable() {
     let archive = ctx
         .create_binary_archive(Some(&archive_path))
         .expect("create empty binary archive");
-    ctx.attach_binary_archive(archive).expect("attach empty archive");
+    ctx.attach_binary_archive(archive)
+        .expect("attach empty archive");
 
     assert_eq!(
         ctx.run_words(XOR_KERNEL, "xor_words", &inputs)
@@ -171,7 +172,9 @@ fn repeated_saves_replace_attached_archive_and_stay_usable() {
     let reopened = reader_ctx
         .open_binary_archive(&archive_path)
         .expect("reopen twice-saved archive");
-    reader_ctx.attach_binary_archive(reopened).expect("attach reopened");
+    reader_ctx
+        .attach_binary_archive(reopened)
+        .expect("attach reopened");
     assert_eq!(
         reader_ctx
             .run_words(XOR_KERNEL, "xor_words", &inputs)
@@ -191,7 +194,10 @@ fn repeated_saves_replace_attached_archive_and_stay_usable() {
 #[test]
 fn plural_shard_saves_replace_every_shard() {
     let dir = TempDir::new("xenora-bin-archive-plural");
-    let paths = [dir.path.join("shard-00.metallib"), dir.path.join("shard-01.metallib")];
+    let paths = [
+        dir.path.join("shard-00.metallib"),
+        dir.path.join("shard-01.metallib"),
+    ];
     let inputs = [7u32, 8, 9];
     let expected: Vec<u32> = inputs.iter().map(|v| v ^ 0xa5a5_5a5a).collect();
 

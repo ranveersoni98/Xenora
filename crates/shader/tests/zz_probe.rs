@@ -8,7 +8,9 @@ fn zz_probe_dump() {
         "../../artifacts/phoenix-shaders.GIwQub/phoenix-84552-001-pixel-XDAT.rdna",
     ] {
         let mut bytes = std::fs::read(name).unwrap();
-        while bytes.ends_with(&0xbf9f0000u32.to_le_bytes()) { bytes.truncate(bytes.len() - 4); }
+        while bytes.ends_with(&0xbf9f0000u32.to_le_bytes()) {
+            bytes.truncate(bytes.len() - 4);
+        }
         println!("trimmed {} bytes", bytes.len());
         println!("==== {name} {} bytes", bytes.len());
         println!(

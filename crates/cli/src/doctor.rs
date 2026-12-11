@@ -728,8 +728,16 @@ fn gather(inputs: &Inputs) -> Report {
     // username); roots are labelled by position only.
     for (index, root) in xenora_cache_roots().iter().enumerate() {
         let (label, exists_key, entries_key) = match index {
-            0 => ("Cache root 1", "cache_root_0_exists", "cache_root_0_entries"),
-            1 => ("Cache root 2", "cache_root_1_exists", "cache_root_1_entries"),
+            0 => (
+                "Cache root 1",
+                "cache_root_0_exists",
+                "cache_root_0_entries",
+            ),
+            1 => (
+                "Cache root 2",
+                "cache_root_1_exists",
+                "cache_root_1_entries",
+            ),
             _ => continue,
         };
         match cache_root_status(root) {
@@ -769,7 +777,10 @@ fn gather(inputs: &Inputs) -> Report {
 
     // Known limitations (Doctor 4.0): a stable factual pointer so a shared
     // report states the evidence scope without prose inference.
-    facts.push(("known_limitations", Fact::Text("see README Current limitations".to_owned())));
+    facts.push((
+        "known_limitations",
+        Fact::Text("see README Current limitations".to_owned()),
+    ));
     checks.push(Check::new(
         "runtime",
         "Known limitations",

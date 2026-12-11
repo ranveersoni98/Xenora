@@ -1054,15 +1054,22 @@ pub(super) fn get_stream_buffer_pointers_typed(
     // PHOENIX CI: validate live fields and every requested output before writes.
     let fields = state.crt_streams().standard_buffer_fields(file)?;
     for (address, size) in [(fields[0], 8), (fields[1], 8), (fields[2], 4)] {
-        memory.validate_access(address, size, "read").map_err(ExitReason::MemoryFault)?;
+        memory
+            .validate_access(address, size, "read")
+            .map_err(ExitReason::MemoryFault)?;
     }
     for out in [out_a, out_b, out_c] {
         if out != 0 {
-            memory.validate_access(out, 8, "write").map_err(ExitReason::MemoryFault)?;
+            memory
+                .validate_access(out, 8, "write")
+                .map_err(ExitReason::MemoryFault)?;
         }
     }
     if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
-        eprintln!("[phoenix-ci-stream] file={file:#x} base_field={:#x} ptr_field={:#x} count_field={:#x}", fields[0], fields[1], fields[2]);
+        eprintln!(
+            "[phoenix-ci-stream] file={file:#x} base_field={:#x} ptr_field={:#x} count_field={:#x}",
+            fields[0], fields[1], fields[2]
+        );
     }
     for (out, value) in [out_a, out_b, out_c].into_iter().zip(fields) {
         if out != 0 {

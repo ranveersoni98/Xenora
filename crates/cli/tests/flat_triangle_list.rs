@@ -186,9 +186,7 @@ fn run(state: &ServicesState, draw: &Draw) -> Result<Vec<(usize, usize)>, Graphi
     graphics
         .cmd_set_render_targets(list, Some(target), CLEAR)
         .unwrap();
-    graphics
-        .cmd_set_vertex_buffer(list, buffer, draw.offset, draw.stride)
-        ?;
+    graphics.cmd_set_vertex_buffer(list, buffer, draw.offset, draw.stride)?;
     graphics
         .cmd_draw_instanced(
             list,

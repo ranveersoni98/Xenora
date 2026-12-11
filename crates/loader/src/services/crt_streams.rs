@@ -294,15 +294,11 @@ impl StandardStreams {
 
 include!("crt_streams_parts/format.rs");
 
-impl StandardStreams {
-}
+impl StandardStreams {}
 include!("crt_streams_parts/streams_impl_first.rs");
-impl StandardStreams {
-
-}
+impl StandardStreams {}
 include!("crt_streams_parts/streams_impl_second.rs");
-impl StandardStreams {
-}
+impl StandardStreams {}
 
 include!("crt_streams_parts/registration.rs");
 
@@ -775,12 +771,14 @@ mod tests {
         );
     }
 
-
     #[test]
     fn phoenix_ci_buffer_fields_follow_live_stream_layout_and_lifetime() {
         let (mut streams, mut memory, mut drive) = fixture();
         // Opened streams work even before any standard UCRT stream exists.
-        let file = streams.opened.open(&mut memory, &mut drive, b"ci", b"w+", false).unwrap();
+        let file = streams
+            .opened
+            .open(&mut memory, &mut drive, b"ci", b"w+", false)
+            .unwrap();
         let fields = streams.standard_buffer_fields(file).unwrap();
         assert_eq!(fields, [file + 16, file, file + 8]);
         assert_eq!(memory.read_u64(fields[0]).unwrap(), 0);
@@ -792,23 +790,41 @@ mod tests {
         assert!(streams.standard_buffer_fields(file + 1).is_err());
         assert!(streams.opened.close(&mut memory, &mut drive, file));
         assert!(streams.standard_buffer_fields(file).is_err());
-        let temp = streams.opened.open_temporary(&mut memory, &mut drive).unwrap();
+        let temp = streams
+            .opened
+            .open_temporary(&mut memory, &mut drive)
+            .unwrap();
         let fields = streams.standard_buffer_fields(temp).unwrap();
         assert_eq!(fields, [temp + 16, temp, temp + 8]);
         assert_eq!(memory.read_u64(fields[0]).unwrap(), 0);
         assert_eq!(memory.read_u32(fields[2]).unwrap(), 0);
         assert!(streams.opened.close(&mut memory, &mut drive, temp));
-        let fd = streams.opened.open_descriptor(&mut drive, b"ci", 1, false).unwrap();
-        let fdfile = streams.opened.fdopen_stream(&mut memory, &drive, fd, false).unwrap();
-        assert_eq!(streams.standard_buffer_fields(fdfile).unwrap(), [fdfile+16,fdfile,fdfile+8]);
-        assert_eq!(memory.read_u64(fdfile+16).unwrap(), 0);
+        let fd = streams
+            .opened
+            .open_descriptor(&mut drive, b"ci", 1, false)
+            .unwrap();
+        let fdfile = streams
+            .opened
+            .fdopen_stream(&mut memory, &drive, fd, false)
+            .unwrap();
+        assert_eq!(
+            streams.standard_buffer_fields(fdfile).unwrap(),
+            [fdfile + 16, fdfile, fdfile + 8]
+        );
+        assert_eq!(memory.read_u64(fdfile + 16).unwrap(), 0);
         assert!(streams.opened.close(&mut memory, &mut drive, fdfile));
         let legacy = streams.materialize_legacy_files(&mut memory).unwrap();
         for n in 0..3 {
             let at = legacy + n * LEGACY_FILE_BYTES;
-            assert_eq!(streams.standard_buffer_fields(at).unwrap(), [at+16,at,at+8]);
+            assert_eq!(
+                streams.standard_buffer_fields(at).unwrap(),
+                [at + 16, at, at + 8]
+            );
             let std = streams.file(&mut memory, n as u32).unwrap();
-            assert_eq!(streams.standard_buffer_fields(std).unwrap(), [std+8,std,std+16]);
+            assert_eq!(
+                streams.standard_buffer_fields(std).unwrap(),
+                [std + 8, std, std + 16]
+            );
         }
         assert!(streams.standard_buffer_fields(0x1234).is_err());
     }

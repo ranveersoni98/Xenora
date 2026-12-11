@@ -263,9 +263,11 @@ impl<'a> DxbcContainer<'a> {
             return Err(CciError::BadDirectory("DXBC part"));
         }
         let directory_end = DXBC_HEADER_BYTES
-            .checked_add(count.checked_mul(4).ok_or(CciError::Overflow(
-                "DXBC directory",
-            ))?)
+            .checked_add(
+                count
+                    .checked_mul(4)
+                    .ok_or(CciError::Overflow("DXBC directory"))?,
+            )
             .ok_or(CciError::Overflow("DXBC directory"))?;
         if directory_end > total {
             return Err(CciError::Truncated("DXBC directory"));
@@ -294,7 +296,10 @@ impl<'a> DxbcContainer<'a> {
             if end > total {
                 return Err(CciError::Truncated("DXBC part payload"));
             }
-            if spans.iter().any(|&(start, stop)| offset < stop && start < end) {
+            if spans
+                .iter()
+                .any(|&(start, stop)| offset < stop && start < end)
+            {
                 return Err(CciError::Overlap("DXBC part"));
             }
             spans.push((offset, end));
@@ -378,7 +383,10 @@ impl<'a> XdatDirectory<'a> {
             if end > bytes.len() {
                 return Err(CciError::Truncated("XDAT entry payload"));
             }
-            if spans.iter().any(|&(start, stop)| offset < stop && start < end) {
+            if spans
+                .iter()
+                .any(|&(start, stop)| offset < stop && start < end)
+            {
                 return Err(CciError::Overlap("XDAT entry"));
             }
             spans.push((offset, end));
@@ -459,14 +467,17 @@ impl<'a> DxilEnvelope<'a> {
             .ok_or(CciError::Truncated("DXIL bitcode region"))?;
 
         let kind = (version >> 16) as u16;
-        let stage = ShaderStage::from_dxil_kind(kind)
-            .ok_or(CciError::Unsupported("DXIL shader kind"))?;
+        let stage =
+            ShaderStage::from_dxil_kind(kind).ok_or(CciError::Unsupported("DXIL shader kind"))?;
         let shader_model = (version & 0xff) as u8;
 
         let body = &bytes[DXIL_HEADER_BYTES..];
         // PHOENIX_STREAM_BATCH_V1: a valid public bitcode range wins over
         // an opaque prefix. Never reinterpret the prefix as native code.
-        let program = if start > DXIL_HEADER_BYTES && bitcode_size > 4 && bitcode.starts_with(b"BC\xc0\xde") {
+        let program = if start > DXIL_HEADER_BYTES
+            && bitcode_size > 4
+            && bitcode.starts_with(b"BC\xc0\xde")
+        {
             DxilProgram::Bitcode(bitcode)
         } else if body.len() >= 4 && body[..4] == XDAT_MAGIC {
             if bitcode_size != 4 || end != bytes.len() || start <= DXIL_HEADER_BYTES {
@@ -476,8 +487,10 @@ impl<'a> DxilEnvelope<'a> {
             }
             // Every fault from here on belongs to Xenora's authored layout,
             // which the public DXBC and DXIL headers above do not define.
-            DxilProgram::Xdat(XdatDirectory::parse(&bytes[DXIL_HEADER_BYTES..start])
-                .map_err(|error| CciError::AuthoredXdat(Box::new(error)))?)
+            DxilProgram::Xdat(
+                XdatDirectory::parse(&bytes[DXIL_HEADER_BYTES..start])
+                    .map_err(|error| CciError::AuthoredXdat(Box::new(error)))?,
+            )
         } else {
             if !bitcode.starts_with(b"BC\xc0\xde") {
                 return Err(CciError::BadMagic("LLVM bitcode"));
@@ -657,8 +670,7 @@ pub fn parse_xr2s(bytes: &[u8], expected: ShaderStage) -> Result<NativeProgram<'
         return Err(CciError::Unsupported("XR2S version"));
     }
     let stage_code = word(bytes, 8)?;
-    let stage = ShaderStage::from_code(stage_code)
-        .ok_or(CciError::Unsupported("XR2S stage"))?;
+    let stage = ShaderStage::from_code(stage_code).ok_or(CciError::Unsupported("XR2S stage"))?;
     if stage != expected {
         return Err(CciError::StageMismatch {
             expected,
@@ -666,10 +678,7 @@ pub fn parse_xr2s(bytes: &[u8], expected: ShaderStage) -> Result<NativeProgram<'
         });
     }
     let code_len = word(bytes, 12)? as usize;
-    if code_len == 0
-        || !code_len.is_multiple_of(4)
-        || code_len > MAX_NATIVE_CODE_BYTES
-    {
+    if code_len == 0 || !code_len.is_multiple_of(4) || code_len > MAX_NATIVE_CODE_BYTES {
         return Err(CciError::Misaligned("XR2S code length"));
     }
     if bytes.len() != XR2S_HEADER_BYTES + code_len {
@@ -698,10 +707,7 @@ impl<'a> ConsoleShader<'a> {
     ///
     /// A standard bitcode program is returned with an empty `native` list; the
     /// caller decides whether its own translation path can consume it.
-    pub fn parse(
-        bytes: &'a [u8],
-        expected: ShaderStage,
-    ) -> Result<Self, CciError> {
+    pub fn parse(bytes: &'a [u8], expected: ShaderStage) -> Result<Self, CciError> {
         let container = DxbcContainer::parse(bytes)?;
         let dxil = container
             .part(&DXIL_MAGIC)
@@ -814,14 +820,10 @@ impl ContainerBuilder {
         out[20..24].copy_from_slice(&1u32.to_le_bytes());
         out[24..28].copy_from_slice(&(cursor as u32).to_le_bytes());
         out[28..32].copy_from_slice(&(count as u32).to_le_bytes());
-        for (index, ((tag_bytes, payload), offset)) in
-            self.parts.iter().zip(offsets).enumerate()
-        {
-            out[32 + index * 4..36 + index * 4]
-                .copy_from_slice(&(offset as u32).to_le_bytes());
+        for (index, ((tag_bytes, payload), offset)) in self.parts.iter().zip(offsets).enumerate() {
+            out[32 + index * 4..36 + index * 4].copy_from_slice(&(offset as u32).to_le_bytes());
             out[offset..offset + 4].copy_from_slice(tag_bytes);
-            out[offset + 4..offset + 8]
-                .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            out[offset + 4..offset + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
             out[offset + 8..offset + 8 + payload.len()].copy_from_slice(payload);
         }
         out
@@ -866,9 +868,7 @@ pub fn build_xdat(entries: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut out = vec![0u8; cursor];
     out[..4].copy_from_slice(&XDAT_MAGIC);
     out[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (index, ((entry_tag, payload), offset)) in
-        entries.iter().zip(offsets).enumerate()
-    {
+    for (index, ((entry_tag, payload), offset)) in entries.iter().zip(offsets).enumerate() {
         let at = 8 + index * XDAT_ENTRY_BYTES;
         out[at..at + 4].copy_from_slice(entry_tag);
         out[at + 4..at + 8].copy_from_slice(&(offset as u32).to_le_bytes());
@@ -966,10 +966,7 @@ pub fn build_console_shader(
     ]);
     ContainerBuilder::new()
         .part(*b"SFI0", vec![0u8; 8])
-        .part(
-            *b"ISG1",
-            vec![0u8; 8],
-        )
+        .part(*b"ISG1", vec![0u8; 8])
         .part(*b"DXIL", build_dxil_part(stage, model, &xdat))
         .build()
 }
@@ -1019,10 +1016,7 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
         .map(|part| format!("{}({})", fourcc(&part.tag), part.payload.len()))
         .collect::<Vec<_>>()
         .join(" ");
-    lines.push(format!(
-        "dxbc parts={}: {parts}",
-        container.parts.len()
-    ));
+    lines.push(format!("dxbc parts={}: {parts}", container.parts.len()));
 
     let Some(dxil) = container.part(&DXIL_MAGIC) else {
         return lines;
@@ -1069,9 +1063,18 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
     // PHOENIX_STREAM_BATCH_V2: independently inspect the numeric layout.
     match numeric_xdat(dxil) {
         Ok(entries) => {
-            for e in &entries { lines.push(format!("numeric XDAT kind={:#x} offset={} bytes={}",e.kind,e.offset,e.size)); }
+            for e in &entries {
+                lines.push(format!(
+                    "numeric XDAT kind={:#x} offset={} bytes={}",
+                    e.kind, e.offset, e.size
+                ));
+            }
             match numeric_native_census(dxil) {
-                Ok(records) => for r in records { lines.push(format!("native census slot={} code_offset={} code_size={} wave32={} roots={} resources={}",r.slot,r.code_offset,r.code_size,r.wave32,r.root_count,r.resource_count)); },
+                Ok(records) => {
+                    for r in records {
+                        lines.push(format!("native census slot={} code_offset={} code_size={} wave32={} roots={} resources={}",r.slot,r.code_offset,r.code_size,r.wave32,r.root_count,r.resource_count));
+                    }
+                }
                 Err(error) => lines.push(format!("native census rejected: {error}")),
             }
             // PHOENIX_V42_SLOT86_RESOURCE: a validated numeric directory has a
@@ -1087,7 +1090,9 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
         decimal(count),
         count.map_or_else(
             || "none".to_string(),
-            |count| 8usize.saturating_add(count as usize * XDAT_ENTRY_BYTES).to_string()
+            |count| 8usize
+                .saturating_add(count as usize * XDAT_ENTRY_BYTES)
+                .to_string()
         ),
     ));
     for index in 0..count.map_or(0, |count| (count as usize).min(MAX_TRACED_XDAT_ENTRIES)) {
@@ -1106,7 +1111,6 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
 include!("cci_parts/tests.rs");
 
 include!("cci_parts/census.rs");
-
 
 include!("cci_parts/bindings.rs");
 

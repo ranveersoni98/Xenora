@@ -57,7 +57,11 @@ impl fmt::Display for AbiError {
                 write!(formatter, "pipeline format {format} is unsupported")
             }
             Self::StageMismatch(stage) => {
-                write!(formatter, "pipeline names an unexpected {} stage", stage.name())
+                write!(
+                    formatter,
+                    "pipeline names an unexpected {} stage",
+                    stage.name()
+                )
             }
         }
     }
@@ -148,89 +152,248 @@ pub struct PipelineSpec {
     pub depth_format: u32,
 }
 
-
 /// Exact packed texel widths supported by the opt-in V36.6 color path.
 /// No typeless, integer, compressed, depth or planar format is admitted.
-pub(crate) fn phoenix_v36_6_color_bpp(format:u32)->Option<usize>{
+pub(crate) fn phoenix_v36_6_color_bpp(format: u32) -> Option<usize> {
     // 61 = DXGI_FORMAT_R8_UNORM, 65 = DXGI_FORMAT_A8_UNORM (1 byte/texel,
     // public dxgiformat.h); both map to the single-channel R8 path.
-    match format {10=>Some(8),24|26|28|29|87|91=>Some(4),61|65=>Some(1),_=>None}
+    match format {
+        10 => Some(8),
+        24 | 26 | 28 | 29 | 87 | 91 => Some(4),
+        61 | 65 => Some(1),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn phoenix_v36_6_color_format_widths(){
-    for (fmt,bpp) in [(10,8),(24,4),(26,4),(28,4),(29,4),(61,1),(65,1),(87,4),(91,4)] {
-        assert_eq!(phoenix_v36_6_color_bpp(fmt),Some(bpp));
+fn phoenix_v36_6_color_format_widths() {
+    for (fmt, bpp) in [
+        (10, 8),
+        (24, 4),
+        (26, 4),
+        (28, 4),
+        (29, 4),
+        (61, 1),
+        (65, 1),
+        (87, 4),
+        (91, 4),
+    ] {
+        assert_eq!(phoenix_v36_6_color_bpp(fmt), Some(bpp));
     }
-    for fmt in [0,19,20,39,40,42,45,71,99] {assert_eq!(phoenix_v36_6_color_bpp(fmt),None);}
+    for fmt in [0, 19, 20, 39, 40, 42, 45, 71, 99] {
+        assert_eq!(phoenix_v36_6_color_bpp(fmt), None);
+    }
 }
-
 
 // D3D12_DEPTH_STENCIL_DESC / DESC1. Bounded depth-only subset: reject
 // stencil testing and depth bounds rather than silently disabling them.
-pub(crate) fn phoenix_v368_depth_state(stream:&PipelineStream<'_>)->Option<[u32;2]>{
+pub(crate) fn phoenix_v368_depth_state(stream: &PipelineStream<'_>) -> Option<[u32; 2]> {
     use crate::pipeline_stream::SubobjectKind as K;
-    let z=stream.depth_stencil_format().ok()?;
-    if z==0{return Some([8,0]);}if z!=20{return None;}
-    let a=stream.get(K::DepthStencil);let b=stream.get(K::DepthStencil1);
-    let raw=match(a,b){(Some(x),None)=>x,(None,Some(x))=>x,_=>return None};
-    if raw.len()!=52&&raw.len()!=56{return None;}
-    let w=|o:usize|u32::from_le_bytes(raw[o..o+4].try_into().unwrap());
-    if w(0)>1||w(4)>1||!(1..=8).contains(&w(8))||phoenix_v371_stencil_state(stream).is_none()||(raw.len()==56&&w(52)!=0){return None;}
-    Some(if w(0)==0{[8,0]}else{[w(8),w(4)]})
+    let z = stream.depth_stencil_format().ok()?;
+    if z == 0 {
+        return Some([8, 0]);
+    }
+    if z != 20 {
+        return None;
+    }
+    let a = stream.get(K::DepthStencil);
+    let b = stream.get(K::DepthStencil1);
+    let raw = match (a, b) {
+        (Some(x), None) => x,
+        (None, Some(x)) => x,
+        _ => return None,
+    };
+    if raw.len() != 52 && raw.len() != 56 {
+        return None;
+    }
+    let w = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    if w(0) > 1
+        || w(4) > 1
+        || !(1..=8).contains(&w(8))
+        || phoenix_v371_stencil_state(stream).is_none()
+        || (raw.len() == 56 && w(52) != 0)
+    {
+        return None;
+    }
+    Some(if w(0) == 0 { [8, 0] } else { [w(8), w(4)] })
 }
 #[cfg(test)]
 #[test]
-fn phoenix_v36_8_depth_state_translation(){
-    use crate::pipeline_stream::{PipelineStreamBuilder,SubobjectKind as K};
-    let mut raw=[0u8;56];for (at,n) in [(0,1u32),(4,1),(8,2)]{raw[at..at+4].copy_from_slice(&n.to_le_bytes());}
-    let make=|raw:&[u8;56]|PipelineStreamBuilder::new().subobject(K::DepthStencilFormat,&20u32.to_le_bytes()).subobject(K::DepthStencil1,raw).build();
-    let b=make(&raw);assert_eq!(phoenix_v368_depth_state(&PipelineStream::parse(&b).unwrap()),Some([2,1]));
-    raw[..4].fill(0);let b=make(&raw);assert_eq!(phoenix_v368_depth_state(&PipelineStream::parse(&b).unwrap()),Some([8,0]));
-    raw[12..16].copy_from_slice(&1u32.to_le_bytes());let b=make(&raw);assert_eq!(phoenix_v368_depth_state(&PipelineStream::parse(&b).unwrap()),None);
+fn phoenix_v36_8_depth_state_translation() {
+    use crate::pipeline_stream::{PipelineStreamBuilder, SubobjectKind as K};
+    let mut raw = [0u8; 56];
+    for (at, n) in [(0, 1u32), (4, 1), (8, 2)] {
+        raw[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    let make = |raw: &[u8; 56]| {
+        PipelineStreamBuilder::new()
+            .subobject(K::DepthStencilFormat, &20u32.to_le_bytes())
+            .subobject(K::DepthStencil1, raw)
+            .build()
+    };
+    let b = make(&raw);
+    assert_eq!(
+        phoenix_v368_depth_state(&PipelineStream::parse(&b).unwrap()),
+        Some([2, 1])
+    );
+    raw[..4].fill(0);
+    let b = make(&raw);
+    assert_eq!(
+        phoenix_v368_depth_state(&PipelineStream::parse(&b).unwrap()),
+        Some([8, 0])
+    );
+    raw[12..16].copy_from_slice(&1u32.to_le_bytes());
+    let b = make(&raw);
+    assert_eq!(
+        phoenix_v368_depth_state(&PipelineStream::parse(&b).unwrap()),
+        None
+    );
 }
 
-
 // Exact public D3D12 fixed-function state, not shader emulation.
-pub(crate) fn phoenix_v371_blend(b:&PublicBlend)->Option<[u8;8]>{
-    let t=&b.targets[0];
-    if b.alpha_to_coverage||t.logic_op_enable||t.write_mask&!15!=0{return None;}
-    if t.blend_enable && (![t.src_blend,t.dest_blend,t.src_blend_alpha,t.dest_blend_alpha].iter().all(|v|(1..=10).contains(v))||![t.blend_op,t.blend_op_alpha].iter().all(|v|(1..=5).contains(v))){return None;}
-    Some([u8::from(t.blend_enable),t.write_mask,t.src_blend,t.dest_blend,t.blend_op,t.src_blend_alpha,t.dest_blend_alpha,t.blend_op_alpha])
+pub(crate) fn phoenix_v371_blend(b: &PublicBlend) -> Option<[u8; 8]> {
+    let t = &b.targets[0];
+    if b.alpha_to_coverage || t.logic_op_enable || t.write_mask & !15 != 0 {
+        return None;
+    }
+    if t.blend_enable
+        && (![
+            t.src_blend,
+            t.dest_blend,
+            t.src_blend_alpha,
+            t.dest_blend_alpha,
+        ]
+        .iter()
+        .all(|v| (1..=10).contains(v))
+            || ![t.blend_op, t.blend_op_alpha]
+                .iter()
+                .all(|v| (1..=5).contains(v)))
+    {
+        return None;
+    }
+    Some([
+        u8::from(t.blend_enable),
+        t.write_mask,
+        t.src_blend,
+        t.dest_blend,
+        t.blend_op,
+        t.src_blend_alpha,
+        t.dest_blend_alpha,
+        t.blend_op_alpha,
+    ])
 }
 // [enabled, read mask, write mask, fail, depth fail, pass, compare].
 // The observed front/back faces are identical; distinct faces fail closed.
-pub(crate) fn phoenix_v371_stencil_state(stream:&PipelineStream<'_>)->Option<[u32;7]>{
+pub(crate) fn phoenix_v371_stencil_state(stream: &PipelineStream<'_>) -> Option<[u32; 7]> {
     use crate::pipeline_stream::SubobjectKind as K;
-    let raw=match(stream.get(K::DepthStencil),stream.get(K::DepthStencil1)){
-        (None,None)=>return Some([0;7]),(Some(x),None)|(None,Some(x))=>x,_=>return None};
-    if raw.len()!=52&&raw.len()!=56{return None;}
-    let w=|o:usize|u32::from_le_bytes(raw[o..o+4].try_into().unwrap());
-    if w(12)==0{return Some([0;7]);}
-    if w(12)!=1||stream.depth_stencil_format().ok()?!=20||raw[18..20]!=[0,0]||raw[20..36]!=raw[36..52]||(raw.len()==56&&w(52)!=0){return None;}
-    let face=[w(20),w(24),w(28),w(32)];if !face.iter().all(|n|(1..=8).contains(n)){return None;}
-    Some([1,u32::from(raw[16]),u32::from(raw[17]),face[0],face[1],face[2],face[3]])
-}
-#[cfg(test)]
-#[test]
-fn phoenix_v37_1_stencil_parser(){
-    use crate::pipeline_stream::{PipelineStreamBuilder,SubobjectKind as K};
-    let mut r=[0u8;56];for (o,n) in [(8,8u32),(12,1),(16,65535),(20,1),(24,1),(28,7),(32,3),(36,1),(40,1),(44,7),(48,3)]{r[o..o+4].copy_from_slice(&n.to_le_bytes());}
-    let build=|r:&[u8;56]|PipelineStreamBuilder::new().subobject(K::DepthStencilFormat,&20u32.to_le_bytes()).subobject(K::DepthStencil1,r).build();
-    let b=build(&r);let p=PipelineStream::parse(&b).unwrap();assert_eq!(phoenix_v371_stencil_state(&p),Some([1,255,255,1,1,7,3]));assert_eq!(phoenix_v368_depth_state(&p),Some([8,0]));
-    r[48]=4;let b=build(&r);assert!(phoenix_v371_stencil_state(&PipelineStream::parse(&b).unwrap()).is_none());
-}
-#[cfg(test)]
-#[test]
-fn phoenix_v37_1_observed_blend_shapes(){
-    use crate::pipeline_stream::RenderTargetBlend;
-    let mut b=PublicBlend{alpha_to_coverage:false,independent_blend:false,targets:[RenderTargetBlend::DISABLED;8]};
-    for (en,mask,s,d,sa,da) in [(true,15,5,6,2,6),(true,15,9,6,2,6),(true,15,5,2,1,2),(true,15,2,6,2,6),(true,15,2,1,2,1),(false,0,2,6,2,6)]{
-        b.targets[0]=RenderTargetBlend{blend_enable:en,logic_op_enable:false,src_blend:s,dest_blend:d,blend_op:1,src_blend_alpha:sa,dest_blend_alpha:da,blend_op_alpha:1,logic_op:4,write_mask:mask};
-        assert_eq!(phoenix_v371_blend(&b),Some([u8::from(en),mask,s,d,1,sa,da,1]));
+    let raw = match (stream.get(K::DepthStencil), stream.get(K::DepthStencil1)) {
+        (None, None) => return Some([0; 7]),
+        (Some(x), None) | (None, Some(x)) => x,
+        _ => return None,
+    };
+    if raw.len() != 52 && raw.len() != 56 {
+        return None;
     }
-    b.targets[0].logic_op_enable=true;assert!(phoenix_v371_blend(&b).is_none());
+    let w = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    if w(12) == 0 {
+        return Some([0; 7]);
+    }
+    if w(12) != 1
+        || stream.depth_stencil_format().ok()? != 20
+        || raw[18..20] != [0, 0]
+        || raw[20..36] != raw[36..52]
+        || (raw.len() == 56 && w(52) != 0)
+    {
+        return None;
+    }
+    let face = [w(20), w(24), w(28), w(32)];
+    if !face.iter().all(|n| (1..=8).contains(n)) {
+        return None;
+    }
+    Some([
+        1,
+        u32::from(raw[16]),
+        u32::from(raw[17]),
+        face[0],
+        face[1],
+        face[2],
+        face[3],
+    ])
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v37_1_stencil_parser() {
+    use crate::pipeline_stream::{PipelineStreamBuilder, SubobjectKind as K};
+    let mut r = [0u8; 56];
+    for (o, n) in [
+        (8, 8u32),
+        (12, 1),
+        (16, 65535),
+        (20, 1),
+        (24, 1),
+        (28, 7),
+        (32, 3),
+        (36, 1),
+        (40, 1),
+        (44, 7),
+        (48, 3),
+    ] {
+        r[o..o + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    let build = |r: &[u8; 56]| {
+        PipelineStreamBuilder::new()
+            .subobject(K::DepthStencilFormat, &20u32.to_le_bytes())
+            .subobject(K::DepthStencil1, r)
+            .build()
+    };
+    let b = build(&r);
+    let p = PipelineStream::parse(&b).unwrap();
+    assert_eq!(
+        phoenix_v371_stencil_state(&p),
+        Some([1, 255, 255, 1, 1, 7, 3])
+    );
+    assert_eq!(phoenix_v368_depth_state(&p), Some([8, 0]));
+    r[48] = 4;
+    let b = build(&r);
+    assert!(phoenix_v371_stencil_state(&PipelineStream::parse(&b).unwrap()).is_none());
+}
+#[cfg(test)]
+#[test]
+fn phoenix_v37_1_observed_blend_shapes() {
+    use crate::pipeline_stream::RenderTargetBlend;
+    let mut b = PublicBlend {
+        alpha_to_coverage: false,
+        independent_blend: false,
+        targets: [RenderTargetBlend::DISABLED; 8],
+    };
+    for (en, mask, s, d, sa, da) in [
+        (true, 15, 5, 6, 2, 6),
+        (true, 15, 9, 6, 2, 6),
+        (true, 15, 5, 2, 1, 2),
+        (true, 15, 2, 6, 2, 6),
+        (true, 15, 2, 1, 2, 1),
+        (false, 0, 2, 6, 2, 6),
+    ] {
+        b.targets[0] = RenderTargetBlend {
+            blend_enable: en,
+            logic_op_enable: false,
+            src_blend: s,
+            dest_blend: d,
+            blend_op: 1,
+            src_blend_alpha: sa,
+            dest_blend_alpha: da,
+            blend_op_alpha: 1,
+            logic_op: 4,
+            write_mask: mask,
+        };
+        assert_eq!(
+            phoenix_v371_blend(&b),
+            Some([u8::from(en), mask, s, d, 1, sa, da, 1])
+        );
+    }
+    b.targets[0].logic_op_enable = true;
+    assert!(phoenix_v371_blend(&b).is_none());
 }
 
 impl PipelineSpec {
@@ -256,14 +419,25 @@ impl PipelineSpec {
         elements: &[InputElement],
         texture_bindings: Vec<TextureBinding>,
     ) -> Result<Self, AbiError> {
-        Self::derive_with_textures_v366(stream,stage,user_sgprs,elements,texture_bindings,false)
+        Self::derive_with_textures_v366(
+            stream,
+            stage,
+            user_sgprs,
+            elements,
+            texture_bindings,
+            false,
+        )
     }
 
     /// Extended color formats only on the V36 translated single-target path.
     pub(crate) fn derive_with_textures_v366(
-        stream: &PipelineStream<'_>, stage: ShaderStage, user_sgprs:u32,
-        elements:&[InputElement], texture_bindings:Vec<TextureBinding>, extended:bool,
-    )->Result<Self,AbiError>{
+        stream: &PipelineStream<'_>,
+        stage: ShaderStage,
+        user_sgprs: u32,
+        elements: &[InputElement],
+        texture_bindings: Vec<TextureBinding>,
+        extended: bool,
+    ) -> Result<Self, AbiError> {
         let topology = stream
             .primitive_topology()
             .map_err(|_| AbiError::Unsupported("primitive topology"))?;
@@ -285,8 +459,14 @@ impl PipelineSpec {
         let depth_format = stream
             .depth_stencil_format()
             .map_err(|_| AbiError::Unsupported("depth stencil format"))?;
-        if extended && phoenix_v371_stencil_state(stream).is_none(){return Err(AbiError::Unsupported("V37.1 stencil state"));}
-        if depth_format != 0 && !(extended && std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v|v=="1")&&phoenix_v368_depth_state(stream).is_some()) {
+        if extended && phoenix_v371_stencil_state(stream).is_none() {
+            return Err(AbiError::Unsupported("V37.1 stencil state"));
+        }
+        if depth_format != 0
+            && !(extended
+                && std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v| v == "1")
+                && phoenix_v368_depth_state(stream).is_some())
+        {
             return Err(AbiError::Unsupported("depth attachment"));
         }
         let render_targets = stream
@@ -295,12 +475,12 @@ impl PipelineSpec {
         if !(1..=4).contains(&usize::from(render_targets.count)) {
             return Err(AbiError::OutOfRange("render target count"));
         }
-        if render_targets
-            .active()
-            .iter()
-            .any(|&format| format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-                !(extended && render_targets.count==1 && phoenix_v36_6_color_bpp(format).is_some()))
-        {
+        if render_targets.active().iter().any(|&format| {
+            format != DXGI_FORMAT_R8G8B8A8_UNORM
+                && !(extended
+                    && render_targets.count == 1
+                    && phoenix_v36_6_color_bpp(format).is_some())
+        }) {
             return Err(AbiError::Unsupported("render target format"));
         }
         let blend = stream
@@ -309,24 +489,23 @@ impl PipelineSpec {
         if blend.alpha_to_coverage {
             return Err(AbiError::Unsupported("alpha to coverage"));
         }
-        if extended && render_targets.count==1 {
-            if phoenix_v371_blend(&blend).is_none(){return Err(AbiError::Unsupported("V37.1 blend equation"));}
+        if extended && render_targets.count == 1 {
+            if phoenix_v371_blend(&blend).is_none() {
+                return Err(AbiError::Unsupported("V37.1 blend equation"));
+            }
             // Inactive attachments have no effect on a single-target PSO.
         } else {
-        if blend.targets[0].write_mask != 0xf
-            || blend.targets[0].blend_enable
-            || blend.targets[0].logic_op_enable
-        {
-            return Err(AbiError::Unsupported("render target zero blend state"));
-        }
-        for target in &blend.targets[1..] {
-            if target.write_mask != 0
-                || target.blend_enable
-                || target.logic_op_enable
+            if blend.targets[0].write_mask != 0xf
+                || blend.targets[0].blend_enable
+                || blend.targets[0].logic_op_enable
             {
-                return Err(AbiError::Unsupported("render target blend state"));
+                return Err(AbiError::Unsupported("render target zero blend state"));
             }
-        }
+            for target in &blend.targets[1..] {
+                if target.write_mask != 0 || target.blend_enable || target.logic_op_enable {
+                    return Err(AbiError::Unsupported("render target blend state"));
+                }
+            }
         }
         let rasterizer = stream
             .rasterizer()
@@ -401,7 +580,8 @@ impl PipelineSpec {
         }
 
         let abi = GraphicsAbi {
-            indexed_cbvs: Vec::new(), vertex_buffers,
+            indexed_cbvs: Vec::new(),
+            vertex_buffers,
             vertex_attributes,
             constant_buffers,
             scalar_constants,
@@ -453,27 +633,15 @@ mod tests {
                 &blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
             )
             .subobject(SubobjectKind::SampleMask, &u32::MAX.to_le_bytes())
-            .subobject(
-                SubobjectKind::Rasterizer,
-                &rasterizer_payload(3, 1, true),
-            )
-            .subobject(
-                SubobjectKind::SampleDesc,
-                &sample_desc_payload(1, 0),
-            )
+            .subobject(SubobjectKind::Rasterizer, &rasterizer_payload(3, 1, true))
+            .subobject(SubobjectKind::SampleDesc, &sample_desc_payload(1, 0))
             .subobject(SubobjectKind::InputLayout, &input_layout_payload(0, 0))
-            .subobject(
-                SubobjectKind::PrimitiveTopology,
-                &3u32.to_le_bytes(),
-            )
+            .subobject(SubobjectKind::PrimitiveTopology, &3u32.to_le_bytes())
             .subobject(
                 SubobjectKind::RenderTargetFormats,
                 &render_target_formats_payload(&[28]),
             )
-            .subobject(
-                SubobjectKind::DepthStencilFormat,
-                &0u32.to_le_bytes(),
-            )
+            .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
             .build()
     }
 
@@ -516,7 +684,10 @@ mod tests {
         let elements = [InputElement::parse(&raw).unwrap()];
         let spec = PipelineSpec::derive(&parsed, ShaderStage::Vertex, 0, &elements).unwrap();
         assert_eq!(spec.abi.vertex_buffers[0].step_rate, InputRate::PerInstance);
-        assert_eq!(spec.abi.vertex_attributes[0].format, VertexFormat::Float32x2);
+        assert_eq!(
+            spec.abi.vertex_attributes[0].format,
+            VertexFormat::Float32x2
+        );
     }
 
     #[test]
@@ -580,19 +751,39 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 #[test]
 fn phoenix_v37_2_dxgi_packed_vertex_formats() {
-    for (code, expected) in [(28, VertexFormat::Unorm8x4), (30, VertexFormat::Uint8x4),
-                             (31, VertexFormat::Snorm8x4), (32, VertexFormat::Sint8x4)] {
-        let element = InputElement { semantic_index:0, format:code, slot:0, offset:4, classification:0, step_rate:0 };
+    for (code, expected) in [
+        (28, VertexFormat::Unorm8x4),
+        (30, VertexFormat::Uint8x4),
+        (31, VertexFormat::Snorm8x4),
+        (32, VertexFormat::Sint8x4),
+    ] {
+        let element = InputElement {
+            semantic_index: 0,
+            format: code,
+            slot: 0,
+            offset: 4,
+            classification: 0,
+            step_rate: 0,
+        };
         assert_eq!(element.vertex_format().unwrap(), expected);
-        assert_eq!(expected.byte_width(),4);
-        assert_eq!(expected.components(),4);
+        assert_eq!(expected.byte_width(), 4);
+        assert_eq!(expected.components(), 4);
     }
-    for code in [27,29] {
-        let element = InputElement { semantic_index:0, format:code, slot:0, offset:0, classification:0, step_rate:0 };
-        assert_eq!(element.vertex_format(), Err(AbiError::UnsupportedFormat(code)));
+    for code in [27, 29] {
+        let element = InputElement {
+            semantic_index: 0,
+            format: code,
+            slot: 0,
+            offset: 0,
+            classification: 0,
+            step_rate: 0,
+        };
+        assert_eq!(
+            element.vertex_format(),
+            Err(AbiError::UnsupportedFormat(code))
+        );
     }
 }

@@ -128,9 +128,9 @@ pub struct Deflater {
     dictionary_id: Option<u32>,
 }
 
-    include!("deflate_parts/deflater_setup.rs");
-    include!("deflate_parts/deflater_blocks.rs");
-    include!("deflate_parts/deflater_stream.rs");
+include!("deflate_parts/deflater_setup.rs");
+include!("deflate_parts/deflater_blocks.rs");
+include!("deflate_parts/deflater_stream.rs");
 
 /// Compress `input` as one raw DEFLATE stream.
 pub fn deflate(input: &[u8], level: u8) -> Result<Vec<u8>> {
@@ -190,10 +190,10 @@ pub struct Inflater {
     member_ends: Vec<u64>,
 }
 
-    include!("deflate_parts/inflater_core.rs");
-    include!("deflate_parts/inflater_headers.rs");
-    include!("deflate_parts/inflater_decode.rs");
-    include!("deflate_parts/inflater_finish.rs");
+include!("deflate_parts/inflater_core.rs");
+include!("deflate_parts/inflater_headers.rs");
+include!("deflate_parts/inflater_decode.rs");
+include!("deflate_parts/inflater_finish.rs");
 
 /// Decompress a raw DEFLATE stream, producing at most `max_output` bytes.
 pub fn inflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {

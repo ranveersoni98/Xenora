@@ -946,83 +946,134 @@ fn compute_pipeline_reuse_benchmark() {
     }
 }
 
-
 // PHOENIX_FIRST_LIGHT_V11: native hardware validation; no fixture result is
 // counted as guest execution. Tests fail if Metal does not compile/execute.
 #[test]
 fn phoenix_v11_native_wave64_exchange() {
-    use xenora_shader::native_wave64::{exchange_witness_msl,exchange_witness_reference};
-    let input:Vec<u32>=(0..128u32).map(|i|i.wrapping_mul(0x9e3779b9)^0xa5a50001).collect();
-    let expected=exchange_witness_reference(&input).unwrap();
-    let out=context().run_words_with_group_width(&exchange_witness_msl(),"phoenix_wave64",&input,64).expect("native Wave64 exchange dispatch");
-    assert_eq!(out.output,expected);
+    use xenora_shader::native_wave64::{exchange_witness_msl, exchange_witness_reference};
+    let input: Vec<u32> = (0..128u32)
+        .map(|i| i.wrapping_mul(0x9e3779b9) ^ 0xa5a50001)
+        .collect();
+    let expected = exchange_witness_reference(&input).unwrap();
+    let out = context()
+        .run_words_with_group_width(&exchange_witness_msl(), "phoenix_wave64", &input, 64)
+        .expect("native Wave64 exchange dispatch");
+    assert_eq!(out.output, expected);
 }
 #[test]
 fn phoenix_v11_native_rdna2_alu_dispatch() {
-    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
+    use xenora_shader::native_wave64::{AluAbi, compile_alu_bytes};
     // v_lshl_add_u32 v2,v0,3,s3; s_endpgm. Mixed vector, immediate,
     // scalar source fields match the newly admitted native integer family.
-    let code:Vec<u8>=[0xd7460002u32,(3u32<<18)|(131u32<<9)|256u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:2,scalar_words:vec![(3,7)]};
-    let msl=compile_alu_bytes(&code,&abi).unwrap();
-    let input:Vec<u32>=(0..128u32).map(|i|i^0xdeadbeef).collect();
-    let expected:Vec<u32>=input.iter().map(|v|v.wrapping_shl(3).wrapping_add(7)).collect();
-    let p=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("native decoded mixed ALU dispatch");
-    assert_eq!(p.output,expected);
+    let code: Vec<u8> = [
+        0xd7460002u32,
+        (3u32 << 18) | (131u32 << 9) | 256u32,
+        0xbf810000,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let abi = AluAbi {
+        input_vgpr: 0,
+        lane_vgpr: None,
+        output_vgpr: 2,
+        scalar_words: vec![(3, 7)],
+    };
+    let msl = compile_alu_bytes(&code, &abi).unwrap();
+    let input: Vec<u32> = (0..128u32).map(|i| i ^ 0xdeadbeef).collect();
+    let expected: Vec<u32> = input
+        .iter()
+        .map(|v| v.wrapping_shl(3).wrapping_add(7))
+        .collect();
+    let p = context()
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .expect("native decoded mixed ALU dispatch");
+    assert_eq!(p.output, expected);
 }
 
 // PHOENIX_FIRST_LIGHT_V12: actual native hardware readback for raw SMEM.
 #[test]
-fn phoenix_v12_scalar_pointer_metal_dispatch(){
-    use xenora_shader::native_wave64::{AluAbi,ScalarRegion,compile_alu_bytes_bound};
-    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:1,scalar_words:vec![(4,0x1000),(5,0)]};
-    let words=[0xf4080202u32,0xfa000040,0xbf8cc07f,0x7e020208,0xbf810000];
-    let code:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
+fn phoenix_v12_scalar_pointer_metal_dispatch() {
+    use xenora_shader::native_wave64::{AluAbi, ScalarRegion, compile_alu_bytes_bound};
+    let abi = AluAbi {
+        input_vgpr: 0,
+        lane_vgpr: None,
+        output_vgpr: 1,
+        scalar_words: vec![(4, 0x1000), (5, 0)],
+    };
+    let words = [
+        0xf4080202u32,
+        0xfa000040,
+        0xbf8cc07f,
+        0x7e020208,
+        0xbf810000,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
     // v_mov_b32 v1,s8 is encoded separately and decoded, not synthesized.
-    let region=ScalarRegion{guest_base:0x1000,input_word:0,words:32};
-    let msl=compile_alu_bytes_bound(&code,&abi,&[region],128).unwrap();
-    let input:Vec<u32>=(0..128).map(|i|i^0x12345678).collect();
-    let out=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("native scalar pointer dispatch");
-    assert_eq!(out.output,vec![input[16];128]);
+    let region = ScalarRegion {
+        guest_base: 0x1000,
+        input_word: 0,
+        words: 32,
+    };
+    let msl = compile_alu_bytes_bound(&code, &abi, &[region], 128).unwrap();
+    let input: Vec<u32> = (0..128).map(|i| i ^ 0x12345678).collect();
+    let out = context()
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .expect("native scalar pointer dispatch");
+    assert_eq!(out.output, vec![input[16]; 128]);
 }
 
 // PHOENIX_FIRST_LIGHT_V13: decode and execute binary32 inline 0.5.
 #[test]
-fn phoenix_v13_native_inline_float_dispatch(){
-    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
-    let code:Vec<u8>=[0x060000f0u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:0,scalar_words:vec![]};
-    let msl=compile_alu_bytes(&code,&abi).unwrap();
-    let input:Vec<u32>=(0..128).map(|i|(i as f32*0.25).to_bits()).collect();
-    let expected:Vec<u32>=input.iter().map(|x|(f32::from_bits(*x)+0.5).to_bits()).collect();
-    let out=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("native inline FP32 dispatch");
-    assert_eq!(out.output,expected);
+fn phoenix_v13_native_inline_float_dispatch() {
+    use xenora_shader::native_wave64::{AluAbi, compile_alu_bytes};
+    let code: Vec<u8> = [0x060000f0u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let abi = AluAbi {
+        input_vgpr: 0,
+        lane_vgpr: None,
+        output_vgpr: 0,
+        scalar_words: vec![],
+    };
+    let msl = compile_alu_bytes(&code, &abi).unwrap();
+    let input: Vec<u32> = (0..128).map(|i| (i as f32 * 0.25).to_bits()).collect();
+    let expected: Vec<u32> = input
+        .iter()
+        .map(|x| (f32::from_bits(*x) + 0.5).to_bits())
+        .collect();
+    let out = context()
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .expect("native inline FP32 dispatch");
+    assert_eq!(out.output, expected);
 }
 
 // Explicit structured mask and LDS witness. All 64 threads reach barriers;
 // inactive lanes do not publish vector writes. Not guest shader execution.
 #[test]
-fn phoenix_v13_native_masked_lds_dispatch(){
+fn phoenix_v13_native_masked_lds_dispatch() {
     use xenora_shader::native_wave64::Mask64;
     use xenora_shader::wave64_execution::Execution;
-    let input:Vec<u32>=(0..128).map(|i|i^0x87654321).collect();
-    let mut expected=Vec::new();
-    for group in input.chunks_exact(64){
-        let values:[u32;64]=group.try_into().unwrap();
-        let addresses=std::array::from_fn(|i|i as u32*4);
-        let peer=std::array::from_fn(|i|(i as u32^32)*4);
-        let mut w=Execution::new(256).unwrap();
-        w.lds_write(&addresses,&values).unwrap();
-        let mut result=values;
+    let input: Vec<u32> = (0..128).map(|i| i ^ 0x87654321).collect();
+    let mut expected = Vec::new();
+    for group in input.chunks_exact(64) {
+        let values: [u32; 64] = group.try_into().unwrap();
+        let addresses = std::array::from_fn(|i| i as u32 * 4);
+        let peer = std::array::from_fn(|i| (i as u32 ^ 32) * 4);
+        let mut w = Execution::new(256).unwrap();
+        w.lds_write(&addresses, &values).unwrap();
+        let mut result = values;
         w.enter_if(Mask64(0x55555555_aaaaaaaa)).unwrap();
-        let loaded=w.lds_read(&peer,&values).unwrap();
-        w.write_masked(&mut result,&loaded);
+        let loaded = w.lds_read(&peer, &values).unwrap();
+        w.write_masked(&mut result, &loaded);
         w.enter_else().unwrap();
-        let inverted=std::array::from_fn(|i|!values[i]);
-        w.write_masked(&mut result,&inverted);
-        w.end_if().unwrap();expected.extend_from_slice(&result);
+        let inverted = std::array::from_fn(|i| !values[i]);
+        w.write_masked(&mut result, &inverted);
+        w.end_if().unwrap();
+        expected.extend_from_slice(&result);
     }
-    let msl=r#"#include <metal_stdlib>
+    let msl = r#"#include <metal_stdlib>
 using namespace metal;
 kernel void phoenix_mask_lds(device const uint* in [[buffer(0)]],device uint* out [[buffer(1)]],uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     threadgroup uint scratch[64]; uint v=in[gid]; scratch[lane]=v;
@@ -1032,120 +1083,304 @@ kernel void phoenix_mask_lds(device const uint* in [[buffer(0)]],device uint* ou
     uint result=enabled?scratch[lane^32u]:~v;
     threadgroup_barrier(mem_flags::mem_threadgroup);out[gid]=result;
 }"#;
-    let out=context().run_words_with_group_width(msl,"phoenix_mask_lds",&input,64).expect("native masked LDS dispatch");
-    assert_eq!(out.output,expected);
+    let out = context()
+        .run_words_with_group_width(msl, "phoenix_mask_lds", &input, 64)
+        .expect("native masked LDS dispatch");
+    assert_eq!(out.output, expected);
 }
 
 // PHOENIX_FIRST_LIGHT_V14: execute decoded native log and partial wait on Metal.
 #[test]
-fn phoenix_v14_native_log_dispatch(){
-    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
-    let abi=AluAbi{input_vgpr:3,lane_vgpr:None,output_vgpr:3,scalar_words:vec![]};
-    let code:Vec<u8>=[0x7e064f03u32,0xbf8c3f71,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let input:Vec<u32>=(0..128).map(|i|2.0f32.powi((i%16)-8).to_bits()).collect();
-    let output=context().run_words_with_group_width(&compile_alu_bytes(&code,&abi).unwrap(),"phoenix_native_alu",&input,64).expect("native log dispatch");
-    for (&a,&b) in output.output.iter().zip(&input){assert!((f32::from_bits(a)-f32::from_bits(b).log2()).abs()<0.0001);}
+fn phoenix_v14_native_log_dispatch() {
+    use xenora_shader::native_wave64::{AluAbi, compile_alu_bytes};
+    let abi = AluAbi {
+        input_vgpr: 3,
+        lane_vgpr: None,
+        output_vgpr: 3,
+        scalar_words: vec![],
+    };
+    let code: Vec<u8> = [0x7e064f03u32, 0xbf8c3f71, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let input: Vec<u32> = (0..128)
+        .map(|i| 2.0f32.powi((i % 16) - 8).to_bits())
+        .collect();
+    let output = context()
+        .run_words_with_group_width(
+            &compile_alu_bytes(&code, &abi).unwrap(),
+            "phoenix_native_alu",
+            &input,
+            64,
+        )
+        .expect("native log dispatch");
+    for (&a, &b) in output.output.iter().zip(&input) {
+        assert!((f32::from_bits(a) - f32::from_bits(b).log2()).abs() < 0.0001);
+    }
 }
 
 #[test]
-fn phoenix_v15_native_fmac_exp_dispatch(){
-    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
-    let abi=AluAbi{input_vgpr:0,lane_vgpr:None,output_vgpr:0,scalar_words:vec![]};
+fn phoenix_v15_native_fmac_exp_dispatch() {
+    use xenora_shader::native_wave64::{AluAbi, compile_alu_bytes};
+    let abi = AluAbi {
+        input_vgpr: 0,
+        lane_vgpr: None,
+        output_vgpr: 0,
+        scalar_words: vec![],
+    };
     // v_fmac_f32 v0, 0.25, v0; v_exp_f32 v0,v0; s_endpgm
-    let code:Vec<u8>=[0x560000ffu32,0x3e800000,0x7e004b00,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let input:Vec<u32>=(0..128).map(|i|((i%16)as f32/16.0).to_bits()).collect();
-    let msl=compile_alu_bytes(&code,&abi).unwrap();
-    let output=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("V15 native fmac/exp");
-    for (&a,&b) in output.output.iter().zip(&input){let x=f32::from_bits(b);assert!((f32::from_bits(a)-x.mul_add(0.25,x).exp2()).abs()<0.0001);}
+    let code: Vec<u8> = [0x560000ffu32, 0x3e800000, 0x7e004b00, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let input: Vec<u32> = (0..128)
+        .map(|i| ((i % 16) as f32 / 16.0).to_bits())
+        .collect();
+    let msl = compile_alu_bytes(&code, &abi).unwrap();
+    let output = context()
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .expect("V15 native fmac/exp");
+    for (&a, &b) in output.output.iter().zip(&input) {
+        let x = f32::from_bits(b);
+        assert!((f32::from_bits(a) - x.mul_add(0.25, x).exp2()).abs() < 0.0001);
+    }
 }
 
 #[test]
-fn phoenix_v15_msaa_native_attachments(){
-    let gpu=context();
-    let color=gpu.phoenix_v15_msaa_attachment(1,1,4,false).expect("native 4x color");
-    let depth=gpu.phoenix_v15_msaa_attachment(1,1,4,true).expect("native 4x depth stencil");
-    drop((color,depth));
-    assert!(gpu.phoenix_v15_msaa_attachment(0,1,4,false).is_err());
-    assert!(gpu.phoenix_v15_msaa_attachment(1,1,3,true).is_err());
+fn phoenix_v15_msaa_native_attachments() {
+    let gpu = context();
+    let color = gpu
+        .phoenix_v15_msaa_attachment(1, 1, 4, false)
+        .expect("native 4x color");
+    let depth = gpu
+        .phoenix_v15_msaa_attachment(1, 1, 4, true)
+        .expect("native 4x depth stencil");
+    drop((color, depth));
+    assert!(gpu.phoenix_v15_msaa_attachment(0, 1, 4, false).is_err());
+    assert!(gpu.phoenix_v15_msaa_attachment(1, 1, 3, true).is_err());
 }
 
 // PHOENIX_FIRST_LIGHT_V15
 
 #[test]
-fn phoenix_v16_cross_half_readlane_and_exec(){
-    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
-    let abi=AluAbi{input_vgpr:8,lane_vgpr:Some(4),output_vgpr:8,scalar_words:vec![]};
+fn phoenix_v16_cross_half_readlane_and_exec() {
+    use xenora_shader::native_wave64::{AluAbi, compile_alu_bytes};
+    let abi = AluAbi {
+        input_vgpr: 8,
+        lane_vgpr: Some(4),
+        output_vgpr: 8,
+        scalar_words: vec![],
+    };
     // s0=v8[lane63]; EXEC&=(v4==0); v8=s0 (preserve inactive lanes).
-    let code:Vec<u8>=[0xd7600000u32,0x00017f08,0x7da40880,0x7e100200,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let input:Vec<u32>=(0..128).map(|i|i^0x13579).collect();let mut expected=input.clone();expected[0]=input[63];expected[64]=input[127];
-    let msl=compile_alu_bytes(&code,&abi).unwrap();let output=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("V16 cross-half dispatch");assert_eq!(output.output,expected);
+    let code: Vec<u8> = [
+        0xd7600000u32,
+        0x00017f08,
+        0x7da40880,
+        0x7e100200,
+        0xbf810000,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let input: Vec<u32> = (0..128).map(|i| i ^ 0x13579).collect();
+    let mut expected = input.clone();
+    expected[0] = input[63];
+    expected[64] = input[127];
+    let msl = compile_alu_bytes(&code, &abi).unwrap();
+    let output = context()
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .expect("V16 cross-half dispatch");
+    assert_eq!(output.output, expected);
 }
 #[test]
-fn phoenix_v16_native_heap_alias(){
-    let gpu=context();let a=gpu.phoenix_v16_place_msaa(1,1,4,false,0x400000,None).expect("native color placement");
-    let b=gpu.phoenix_v16_place_msaa(1,1,4,true,0x400000,Some(&a)).expect("native depth alias");assert!(a.aliases(&b));
-    assert!(gpu.phoenix_v16_place_msaa(1,1,4,true,0x800000,Some(&a)).is_err());drop(a);drop(b);
+fn phoenix_v16_native_heap_alias() {
+    let gpu = context();
+    let a = gpu
+        .phoenix_v16_place_msaa(1, 1, 4, false, 0x400000, None)
+        .expect("native color placement");
+    let b = gpu
+        .phoenix_v16_place_msaa(1, 1, 4, true, 0x400000, Some(&a))
+        .expect("native depth alias");
+    assert!(a.aliases(&b));
+    assert!(
+        gpu.phoenix_v16_place_msaa(1, 1, 4, true, 0x800000, Some(&a))
+            .is_err()
+    );
+    drop(a);
+    drop(b);
 }
 
 // PHOENIX_FIRST_LIGHT_V16
 
 #[test]
-fn phoenix_v17_native_scalar_add_and_vcc_halves(){
-    use xenora_shader::native_wave64::{AluAbi,compile_alu_bytes};
-    let abi=AluAbi{input_vgpr:8,lane_vgpr:None,output_vgpr:8,scalar_words:vec![(0,1.25f32.to_bits()),(1,2.5f32.to_bits()),(106,0x80000001),(107,1)]};
-    let input=vec![0u32;128];let gpu=context();
-    let add:Vec<u8>=[0xd5030008u32,0x200,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let msl=compile_alu_bytes(&add,&abi).unwrap();let out=gpu.run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).unwrap();assert_eq!(out.output,vec![3.75f32.to_bits();128]);
-    let mask:Vec<u8>=[0xd5010008u32,0x01a90280,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let msl=compile_alu_bytes(&mask,&abi).unwrap();let out=gpu.run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).unwrap();let expected:Vec<u32>=(0..128).map(|i|u32::from(matches!(i%64,0|31|32))).collect();assert_eq!(out.output,expected);
-    let cmp:Vec<u8>=[0x7d841080u32,0xd5010008,0x01a90280,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let input:Vec<u32>=(0..128).map(|i|if matches!(i%64,2|33|63){0}else{1}).collect();
-    let mut cmp_abi=abi.clone();cmp_abi.scalar_words.clear();let msl=compile_alu_bytes(&cmp,&cmp_abi).unwrap();
-    let out=gpu.run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).unwrap();let expected:Vec<u32>=input.iter().map(|&x|u32::from(x==0)).collect();assert_eq!(out.output,expected);
+fn phoenix_v17_native_scalar_add_and_vcc_halves() {
+    use xenora_shader::native_wave64::{AluAbi, compile_alu_bytes};
+    let abi = AluAbi {
+        input_vgpr: 8,
+        lane_vgpr: None,
+        output_vgpr: 8,
+        scalar_words: vec![
+            (0, 1.25f32.to_bits()),
+            (1, 2.5f32.to_bits()),
+            (106, 0x80000001),
+            (107, 1),
+        ],
+    };
+    let input = vec![0u32; 128];
+    let gpu = context();
+    let add: Vec<u8> = [0xd5030008u32, 0x200, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let msl = compile_alu_bytes(&add, &abi).unwrap();
+    let out = gpu
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .unwrap();
+    assert_eq!(out.output, vec![3.75f32.to_bits(); 128]);
+    let mask: Vec<u8> = [0xd5010008u32, 0x01a90280, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let msl = compile_alu_bytes(&mask, &abi).unwrap();
+    let out = gpu
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .unwrap();
+    let expected: Vec<u32> = (0..128)
+        .map(|i| u32::from(matches!(i % 64, 0 | 31 | 32)))
+        .collect();
+    assert_eq!(out.output, expected);
+    let cmp: Vec<u8> = [0x7d841080u32, 0xd5010008, 0x01a90280, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let input: Vec<u32> = (0..128)
+        .map(|i| if matches!(i % 64, 2 | 33 | 63) { 0 } else { 1 })
+        .collect();
+    let mut cmp_abi = abi.clone();
+    cmp_abi.scalar_words.clear();
+    let msl = compile_alu_bytes(&cmp, &cmp_abi).unwrap();
+    let out = gpu
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .unwrap();
+    let expected: Vec<u32> = input.iter().map(|&x| u32::from(x == 0)).collect();
+    assert_eq!(out.output, expected);
 }
 
 // PHOENIX_FIRST_LIGHT_V17
 
 #[test]
-fn phoenix_v18_native_attachment_clear(){
-    let gpu=context();let c=gpu.phoenix_v16_place_msaa(8,8,4,false,0x400000,None).unwrap();let d=gpu.phoenix_v16_place_msaa(8,8,4,true,0x400000,None).unwrap();
-    gpu.phoenix_v18_clear_msaa(&c,Some([17,45,200,255]),None,None).unwrap();gpu.phoenix_v18_clear_msaa(&d,None,Some(0.5),Some(3)).unwrap();
-    let alias=gpu.phoenix_v16_place_msaa(8,8,4,false,0x400000,Some(&c)).unwrap();assert!(gpu.phoenix_v18_clear_msaa(&c,Some([0;4]),None,None).is_err());drop(alias);
+fn phoenix_v18_native_attachment_clear() {
+    let gpu = context();
+    let c = gpu
+        .phoenix_v16_place_msaa(8, 8, 4, false, 0x400000, None)
+        .unwrap();
+    let d = gpu
+        .phoenix_v16_place_msaa(8, 8, 4, true, 0x400000, None)
+        .unwrap();
+    gpu.phoenix_v18_clear_msaa(&c, Some([17, 45, 200, 255]), None, None)
+        .unwrap();
+    gpu.phoenix_v18_clear_msaa(&d, None, Some(0.5), Some(3))
+        .unwrap();
+    let alias = gpu
+        .phoenix_v16_place_msaa(8, 8, 4, false, 0x400000, Some(&c))
+        .unwrap();
+    assert!(
+        gpu.phoenix_v18_clear_msaa(&c, Some([0; 4]), None, None)
+            .is_err()
+    );
+    drop(alias);
 }
 #[test]
-fn phoenix_v18_resource_pipeline_and_dispatch(){
-    use xenora_shader::native_v15::{KernelAbi,Buffer,StorageImage,compile_wave64};
-    use xenora_metal::texture_pipeline::{MetalRgba8Texture,Rgba8MipLevel,Rgba8TextureDesc};
-    let gpu=context();let abi=KernelAbi{buffers:vec![Buffer{sgpr:0,slot:1,bytes:64}],images:vec![StorageImage{sgpr:8,slot:0,array:false}],initial:vec![(0,0),(2,0)],thread_id:Some(1),..Default::default()};
-    let code:Vec<u8>=[0xe0381000u32,0x80000400,0xf0201f0a,0x00020401,2,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let msl=compile_wave64(&code,&abi).unwrap();assert!(gpu.max_group_width(&msl,"phoenix_native_resources_v15").unwrap()>=64);
-    let initial=vec![0u8;64*4];let desc=Rgba8TextureDesc::new(64,1,1).unwrap();let texture=MetalRgba8Texture::upload(gpu.device(),desc,&[Rgba8MipLevel::new_packed(0,64,1,&initial)]).unwrap();
-    let mut words=vec![0u32;16];words[..4].copy_from_slice(&[1.0f32.to_bits(),0.0f32.to_bits(),1.0f32.to_bits(),1.0f32.to_bits()]);
-    assert_eq!(gpu.phoenix_v18_dispatch_resource_wave64(&msl,&words,&texture).unwrap(),vec![0;64]);assert_eq!(texture.read_back(gpu.device(),gpu.queue(),0).unwrap(),[255u8,0,255,255].repeat(64));
+fn phoenix_v18_resource_pipeline_and_dispatch() {
+    use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
+    use xenora_shader::native_v15::{Buffer, KernelAbi, StorageImage, compile_wave64};
+    let gpu = context();
+    let abi = KernelAbi {
+        buffers: vec![Buffer {
+            sgpr: 0,
+            slot: 1,
+            bytes: 64,
+        }],
+        images: vec![StorageImage {
+            sgpr: 8,
+            slot: 0,
+            array: false,
+        }],
+        initial: vec![(0, 0), (2, 0)],
+        thread_id: Some(1),
+        ..Default::default()
+    };
+    let code: Vec<u8> = [
+        0xe0381000u32,
+        0x80000400,
+        0xf0201f0a,
+        0x00020401,
+        2,
+        0xbf810000,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let msl = compile_wave64(&code, &abi).unwrap();
+    assert!(
+        gpu.max_group_width(&msl, "phoenix_native_resources_v15")
+            .unwrap()
+            >= 64
+    );
+    let initial = vec![0u8; 64 * 4];
+    let desc = Rgba8TextureDesc::new(64, 1, 1).unwrap();
+    let texture = MetalRgba8Texture::upload(
+        gpu.device(),
+        desc,
+        &[Rgba8MipLevel::new_packed(0, 64, 1, &initial)],
+    )
+    .unwrap();
+    let mut words = vec![0u32; 16];
+    words[..4].copy_from_slice(&[
+        1.0f32.to_bits(),
+        0.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    assert_eq!(
+        gpu.phoenix_v18_dispatch_resource_wave64(&msl, &words, &texture)
+            .unwrap(),
+        vec![0; 64]
+    );
+    assert_eq!(
+        texture.read_back(gpu.device(), gpu.queue(), 0).unwrap(),
+        [255u8, 0, 255, 255].repeat(64)
+    );
 }
 
 // PHOENIX_FIRST_LIGHT_V18
 
 #[test]
-fn phoenix_v21_native_cube_and_array_sampling(){
-    let gpu=context();
-    for (dim,n) in [(5,2usize),(5,13),(9,6),(10,12)]{
-        let pixels:Vec<[u8;4]>=(0..n).map(|i|[i as u8+1,0x42,0x88,0xff]).collect();let expected:Vec<u32>=pixels.iter().copied().map(u32::from_le_bytes).collect();
-        assert_eq!(gpu.phoenix_v21_sample_singletons(dim,&pixels).unwrap(),expected);
+fn phoenix_v21_native_cube_and_array_sampling() {
+    let gpu = context();
+    for (dim, n) in [(5, 2usize), (5, 13), (9, 6), (10, 12)] {
+        let pixels: Vec<[u8; 4]> = (0..n).map(|i| [i as u8 + 1, 0x42, 0x88, 0xff]).collect();
+        let expected: Vec<u32> = pixels.iter().copied().map(u32::from_le_bytes).collect();
+        assert_eq!(
+            gpu.phoenix_v21_sample_singletons(dim, &pixels).unwrap(),
+            expected
+        );
     }
-    assert!(gpu.phoenix_v21_sample_singletons(9,&[[0;4];2]).is_err());
+    assert!(gpu.phoenix_v21_sample_singletons(9, &[[0; 4]; 2]).is_err());
 }
 
 // PHOENIX_FIRST_LIGHT_V21
 
 #[test]
-fn phoenix_v29_native_swizzle_readback(){
+fn phoenix_v29_native_swizzle_readback() {
     // DS_SWIZZLE, bit-mode XOR 1; two complete Wave64 groups.
-    let msl=xenora_shader::native_wave64::phoenix_v29_swizzle_witness().unwrap();
-    let input:Vec<u32>=(0..128).map(|i|i*17+3).collect();
-    let result=context().run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).expect("V29 native swizzle");
-    let expected:Vec<u32>=(0..128).map(|i|input[i^1]).collect();
-    assert_eq!(result.output,expected);
+    let msl = xenora_shader::native_wave64::phoenix_v29_swizzle_witness().unwrap();
+    let input: Vec<u32> = (0..128).map(|i| i * 17 + 3).collect();
+    let result = context()
+        .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+        .expect("V29 native swizzle");
+    let expected: Vec<u32> = (0..128).map(|i| input[i ^ 1]).collect();
+    assert_eq!(result.output, expected);
 }
 
 // PHOENIX_FIRST_LIGHT_V29
@@ -1153,47 +1388,90 @@ fn phoenix_v29_native_swizzle_readback(){
 // PHOENIX_FIRST_LIGHT_V31: one independently computed result per lane and op.
 #[test]
 fn phoenix_v31_native_alu_readback_matrix() {
-    let seeds=[0u32,1,u32::MAX,0x80000000,0x80000001,0x3f000000,0xbf000000,0x3fc00000,0xbfc00000,0x40200000,0xc0200000,0x7f800000,0xff800000,0x7fc00000,0x12345678,0x01000001];
-    let input:Vec<u32>=(0..128).map(|i|seeds[i%seeds.len()]).collect();
-    let cases=xenora_shader::native_wave64::phoenix_v31_witnesses(&input).unwrap();
-    assert_eq!(cases.len(),34);
-    let gpu=context();
-    for (name,msl,expected) in cases {
-        let result=gpu.run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).unwrap_or_else(|e|panic!("{name}: {e:?}"));
-        assert_eq!(result.output,expected,"V31 {name}");
+    let seeds = [
+        0u32,
+        1,
+        u32::MAX,
+        0x80000000,
+        0x80000001,
+        0x3f000000,
+        0xbf000000,
+        0x3fc00000,
+        0xbfc00000,
+        0x40200000,
+        0xc0200000,
+        0x7f800000,
+        0xff800000,
+        0x7fc00000,
+        0x12345678,
+        0x01000001,
+    ];
+    let input: Vec<u32> = (0..128).map(|i| seeds[i % seeds.len()]).collect();
+    let cases = xenora_shader::native_wave64::phoenix_v31_witnesses(&input).unwrap();
+    assert_eq!(cases.len(), 34);
+    let gpu = context();
+    for (name, msl, expected) in cases {
+        let result = gpu
+            .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(result.output, expected, "V31 {name}");
     }
 }
 
 // PHOENIX_FIRST_LIGHT_V32
 #[test]
-fn phoenix_v32_native_numeric_comparison_matrix(){
-    let seeds=[0u32,1,0x7fffffff,0x80000000,0xffffffff,0x00008000,0x00007fff,0x80000001,0x3fc00000,0xbfc00000,0x7f800000,0xff800000,0x7fc00000,0x12345678,0x8000ffff,0x0000ffff];
-    let input:Vec<u32>=(0..128).map(|i|seeds[(i+i/32)%seeds.len()])
-        .chain((0..64u32).map(|i| ((i/16)*0x1111_1110)|(i&15))).collect();
-    let cases=xenora_shader::native_wave64::phoenix_v32_witnesses(&input).unwrap();assert_eq!(cases.len(),44);
-    let gpu=context();for (name,msl,expected) in cases{let result=gpu.run_words_with_group_width(&msl,"phoenix_native_alu",&input,64).unwrap_or_else(|e|panic!("{name}: {e:?}"));assert_eq!(result.output,expected,"V32 {name}");}
+fn phoenix_v32_native_numeric_comparison_matrix() {
+    let seeds = [
+        0u32, 1, 0x7fffffff, 0x80000000, 0xffffffff, 0x00008000, 0x00007fff, 0x80000001,
+        0x3fc00000, 0xbfc00000, 0x7f800000, 0xff800000, 0x7fc00000, 0x12345678, 0x8000ffff,
+        0x0000ffff,
+    ];
+    let input: Vec<u32> = (0..128)
+        .map(|i| seeds[(i + i / 32) % seeds.len()])
+        .chain((0..64u32).map(|i| ((i / 16) * 0x1111_1110) | (i & 15)))
+        .collect();
+    let cases = xenora_shader::native_wave64::phoenix_v32_witnesses(&input).unwrap();
+    assert_eq!(cases.len(), 44);
+    let gpu = context();
+    for (name, msl, expected) in cases {
+        let result = gpu
+            .run_words_with_group_width(&msl, "phoenix_native_alu", &input, 64)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(result.output, expected, "V32 {name}");
+    }
 }
 
 // PHOENIX_V34_DIVERGENT_CORE: authored IR, not a live graphics PSO.
 #[test]
 fn phoenix_v34_divergent_native_readback() {
-    use xenora_shader::phoenix_v34_divergent::{metal_source,reference,witnesses,Op,Program};
-    let gpu=context();
-    let input:Vec<u32>=(0..128).map(|i|i+1).collect();
+    use xenora_shader::phoenix_v34_divergent::{Op, Program, metal_source, reference, witnesses};
+    let gpu = context();
+    let input: Vec<u32> = (0..128).map(|i| i + 1).collect();
     for p in witnesses() {
-        let mut expected=Vec::new();
+        let mut expected = Vec::new();
         for group in input.chunks_exact(64) {
-            let words: &[u32;64]=group.try_into().unwrap();
-            expected.extend(reference(&p,words).unwrap());
+            let words: &[u32; 64] = group.try_into().unwrap();
+            expected.extend(reference(&p, words).unwrap());
         }
-        let msl=metal_source(&p).unwrap();
-        let output=gpu.run_words_with_group_width(&msl,"phoenix_v34_divergent",&input,64).expect("divergent Wave64 Metal readback");
-        assert_eq!(output.output,expected);
+        let msl = metal_source(&p).unwrap();
+        let output = gpu
+            .run_words_with_group_width(&msl, "phoenix_v34_divergent", &input, 64)
+            .expect("divergent Wave64 Metal readback");
+        assert_eq!(output.output, expected);
     }
-    let exhausted=Program{ops:vec![Op::While{cond:0,max:2,body:vec![]}],output:0};
-    let msl=metal_source(&exhausted).unwrap();
-    let output=gpu.run_words_with_group_width(&msl,"phoenix_v34_divergent",&input,64).unwrap();
-    assert_eq!(output.output,vec![0xdeadbeefu32;128]);
+    let exhausted = Program {
+        ops: vec![Op::While {
+            cond: 0,
+            max: 2,
+            body: vec![],
+        }],
+        output: 0,
+    };
+    let msl = metal_source(&exhausted).unwrap();
+    let output = gpu
+        .run_words_with_group_width(&msl, "phoenix_v34_divergent", &input, 64)
+        .unwrap();
+    assert_eq!(output.output, vec![0xdeadbeefu32; 128]);
 }
 
 // Authored two-stage validation: consume the divergent kernel's result in a
@@ -1201,14 +1479,24 @@ fn phoenix_v34_divergent_native_readback() {
 // this is not a guest vertex/fragment ABI or a zero-copy GPU handoff.
 #[test]
 fn phoenix_v34_divergent_to_raster_readback() {
-    use xenora_shader::phoenix_v34_divergent::{metal_source,witnesses};
-    let gpu=context();
-    let input:Vec<u32>=(1..=64).collect();
-    let source=metal_source(&witnesses()[0]).unwrap();
-    let result=gpu.run_words_with_group_width(&source,"phoenix_v34_divergent",&input,64).unwrap();
-    assert_eq!([result.output[0],result.output[1],result.output[32]],[11,7,19]);
-    let color=[result.output[0] as f32/255.0,result.output[1] as f32/255.0,result.output[32] as f32/255.0,1.0];
-    let msl=r#"
+    use xenora_shader::phoenix_v34_divergent::{metal_source, witnesses};
+    let gpu = context();
+    let input: Vec<u32> = (1..=64).collect();
+    let source = metal_source(&witnesses()[0]).unwrap();
+    let result = gpu
+        .run_words_with_group_width(&source, "phoenix_v34_divergent", &input, 64)
+        .unwrap();
+    assert_eq!(
+        [result.output[0], result.output[1], result.output[32]],
+        [11, 7, 19]
+    );
+    let color = [
+        result.output[0] as f32 / 255.0,
+        result.output[1] as f32 / 255.0,
+        result.output[32] as f32 / 255.0,
+        1.0,
+    ];
+    let msl = r#"
 #include <metal_stdlib>
 using namespace metal;
 struct Varying { float4 position [[position]]; float4 color; };
@@ -1217,155 +1505,339 @@ vertex Varying authored_vs(uint id [[vertex_id]],device const float4 *pos [[buff
 }
 fragment float4 authored_ps(Varying in [[stage_in]]) { return in.color; }
 "#;
-    let positions=[[-1.0,-1.0,0.5,1.0],[3.0,-1.0,0.5,1.0],[-1.0,3.0,0.5,1.0]];
-    let pixels=gpu.render_rgba8(msl,["authored_vs","authored_ps"],&positions,&[color;3],[8,8],[0,0,0,255]).unwrap();
-    assert_eq!(pixels.len(),8*8*4);
-    for px in pixels.chunks_exact(4) { assert_eq!(px,&[11,7,19,255]); }
+    let positions = [
+        [-1.0, -1.0, 0.5, 1.0],
+        [3.0, -1.0, 0.5, 1.0],
+        [-1.0, 3.0, 0.5, 1.0],
+    ];
+    let pixels = gpu
+        .render_rgba8(
+            msl,
+            ["authored_vs", "authored_ps"],
+            &positions,
+            &[color; 3],
+            [8, 8],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+    assert_eq!(pixels.len(), 8 * 8 * 4);
+    for px in pixels.chunks_exact(4) {
+        assert_eq!(px, &[11, 7, 19, 255]);
+    }
 }
 
 // PHOENIX_V35_DECODED_WAVE: actual decoded instructions, no title-specific bytes.
-fn phoenix_v35_nodes(ops: &[xenora_shader::phoenix_v35_wave::Instruction]) -> Vec<xenora_shader::phoenix_v35_wave::DecodedInstruction> {
+fn phoenix_v35_nodes(
+    ops: &[xenora_shader::phoenix_v35_wave::Instruction],
+) -> Vec<xenora_shader::phoenix_v35_wave::DecodedInstruction> {
     use xenora_shader::phoenix_v35_wave::DecodedInstruction;
-    ops.iter().copied().enumerate().map(|(i,instruction)|DecodedInstruction{offset:i*4,byte_len:4,instruction}).collect()
+    ops.iter()
+        .copied()
+        .enumerate()
+        .map(|(i, instruction)| DecodedInstruction {
+            offset: i * 4,
+            byte_len: 4,
+            instruction,
+        })
+        .collect()
 }
 
 #[test]
 fn phoenix_v35_decoded_mask_restore_and_lane_read() {
-    use xenora_shader::phoenix_v35_wave::*;
     use Instruction::*;
-    use ScalarUnaryOp::MovB32;
     use ScalarSource::Register as S;
-    use VectorSource::{Register as V,Scalar};
-    let mut abi=Abi::register(128,8,8);abi.lane=Some(4);
-    let ops=[
-        ScalarUnary{op:MovB32,dst:0,src:S(126)},
-        ScalarUnary{op:MovB32,dst:1,src:S(127)},
-        NativeReadLane{dst:2,src:8,lane:63},
-        NativeCmpxEqU32{src:4},
-        BranchExecZero{target:24},
-        MoveB32{dst:8,src:Scalar(2)},
-        ScalarUnary{op:MovB32,dst:126,src:S(0)},
-        ScalarUnary{op:MovB32,dst:127,src:S(1)},
-        VectorAlu{op:VectorAluOp::XorB32,dst:8,src0:V(4),src1:8},
+    use ScalarUnaryOp::MovB32;
+    use VectorSource::{Register as V, Scalar};
+    use xenora_shader::phoenix_v35_wave::*;
+    let mut abi = Abi::register(128, 8, 8);
+    abi.lane = Some(4);
+    let ops = [
+        ScalarUnary {
+            op: MovB32,
+            dst: 0,
+            src: S(126),
+        },
+        ScalarUnary {
+            op: MovB32,
+            dst: 1,
+            src: S(127),
+        },
+        NativeReadLane {
+            dst: 2,
+            src: 8,
+            lane: 63,
+        },
+        NativeCmpxEqU32 { src: 4 },
+        BranchExecZero { target: 24 },
+        MoveB32 {
+            dst: 8,
+            src: Scalar(2),
+        },
+        ScalarUnary {
+            op: MovB32,
+            dst: 126,
+            src: S(0),
+        },
+        ScalarUnary {
+            op: MovB32,
+            dst: 127,
+            src: S(1),
+        },
+        VectorAlu {
+            op: VectorAluOp::XorB32,
+            dst: 8,
+            src0: V(4),
+            src1: 8,
+        },
         EndProgram,
     ];
-    let source=compile_decoded(&phoenix_v35_nodes(&ops),&abi).unwrap();
-    let input:Vec<u32>=(0..128).map(|i|0x2000+i).collect();
-    let output=context().run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    let expected:Vec<u32>=(0..128).map(|i|if i%64==0{input[i+63]}else{input[i]^(i%64) as u32}).collect();
-    assert_eq!(read_register_output(&output,&abi).unwrap(),expected);
-    assert!(output.chunks_exact(4).all(|r|r[2]==u32::MAX&&r[3]==u32::MAX));
+    let source = compile_decoded(&phoenix_v35_nodes(&ops), &abi).unwrap();
+    let input: Vec<u32> = (0..128).map(|i| 0x2000 + i).collect();
+    let output = context()
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    let expected: Vec<u32> = (0..128)
+        .map(|i| {
+            if i % 64 == 0 {
+                input[i + 63]
+            } else {
+                input[i] ^ (i % 64) as u32
+            }
+        })
+        .collect();
+    assert_eq!(read_register_output(&output, &abi).unwrap(), expected);
+    assert!(
+        output
+            .chunks_exact(4)
+            .all(|r| r[2] == u32::MAX && r[3] == u32::MAX)
+    );
 }
 
 #[test]
 fn phoenix_v35_scalar_loop_and_fuel() {
-    use xenora_shader::phoenix_v35_wave::*;
     use Instruction::*;
-    use ScalarSource::{Register as S,Immediate as I};
-    let mut abi=Abi::register(64,0,0);abi.scalar_words=vec![(0,3)];
-    let ops=[
-        VectorAlu{op:VectorAluOp::AddNcU32,dst:0,src0:VectorSource::Immediate(1),src1:0},
-        ScalarAlu{op:ScalarAluOp::SubU32,dst:0,src0:S(0),src1:I(1)},
-        ScalarCompare{op:ScalarCompareOp::CmpEqU32,src0:S(0),src1:I(0)},
-        BranchSccZero{target:0},EndProgram,
+    use ScalarSource::{Immediate as I, Register as S};
+    use xenora_shader::phoenix_v35_wave::*;
+    let mut abi = Abi::register(64, 0, 0);
+    abi.scalar_words = vec![(0, 3)];
+    let ops = [
+        VectorAlu {
+            op: VectorAluOp::AddNcU32,
+            dst: 0,
+            src0: VectorSource::Immediate(1),
+            src1: 0,
+        },
+        ScalarAlu {
+            op: ScalarAluOp::SubU32,
+            dst: 0,
+            src0: S(0),
+            src1: I(1),
+        },
+        ScalarCompare {
+            op: ScalarCompareOp::CmpEqU32,
+            src0: S(0),
+            src1: I(0),
+        },
+        BranchSccZero { target: 0 },
+        EndProgram,
     ];
-    let input=vec![100u32;64];let gpu=context();
-    let source=compile_decoded(&phoenix_v35_nodes(&ops),&abi).unwrap();
-    let out=gpu.run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    assert_eq!(read_register_output(&out,&abi).unwrap(),vec![103;64]);
-    abi.max_steps=3;
-    let source=compile_decoded(&phoenix_v35_nodes(&ops),&abi).unwrap();
-    let out=gpu.run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    assert!(read_register_output(&out,&abi).is_err());
+    let input = vec![100u32; 64];
+    let gpu = context();
+    let source = compile_decoded(&phoenix_v35_nodes(&ops), &abi).unwrap();
+    let out = gpu
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    assert_eq!(read_register_output(&out, &abi).unwrap(), vec![103; 64]);
+    abi.max_steps = 3;
+    let source = compile_decoded(&phoenix_v35_nodes(&ops), &abi).unwrap();
+    let out = gpu
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    assert!(read_register_output(&out, &abi).is_err());
 }
 
 #[test]
 fn phoenix_v35_raw_smem_and_wait() {
     use xenora_shader::phoenix_v35_wave::*;
-    let mut abi=Abi::register(64,0,1);
-    abi.scalar_words=vec![(4,0x1000),(5,0)];
-    abi.regions=vec![Region{address:0x1000,words:(0..32).map(|i|i+0xa00).collect()}];
-    let words=[0xf4080202u32,0xfa000040,0xbf8cc07f,0x7e020208,0xbf810000];
-    let raw:Vec<u8>=words.into_iter().flat_map(u32::to_le_bytes).collect();
-    let gpu=context();let input=vec![0u32;64];
-    let msl=compile(&raw,&abi).unwrap();
-    let out=gpu.run_words_flat_with_group_width(&msl,ENTRY,&input,64).unwrap();
-    assert_eq!(read_register_output(&out,&abi).unwrap(),vec![0xa10;64]);
-    let no_wait:Vec<u8>=[words[0],words[1],words[3],words[4]].into_iter().flat_map(u32::to_le_bytes).collect();
-    let out=gpu.run_words_flat_with_group_width(&compile(&no_wait,&abi).unwrap(),ENTRY,&input,64).unwrap();
-    assert!(read_register_output(&out,&abi).is_err());
+    let mut abi = Abi::register(64, 0, 1);
+    abi.scalar_words = vec![(4, 0x1000), (5, 0)];
+    abi.regions = vec![Region {
+        address: 0x1000,
+        words: (0..32).map(|i| i + 0xa00).collect(),
+    }];
+    let words = [
+        0xf4080202u32,
+        0xfa000040,
+        0xbf8cc07f,
+        0x7e020208,
+        0xbf810000,
+    ];
+    let raw: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let gpu = context();
+    let input = vec![0u32; 64];
+    let msl = compile(&raw, &abi).unwrap();
+    let out = gpu
+        .run_words_flat_with_group_width(&msl, ENTRY, &input, 64)
+        .unwrap();
+    assert_eq!(read_register_output(&out, &abi).unwrap(), vec![0xa10; 64]);
+    let no_wait: Vec<u8> = [words[0], words[1], words[3], words[4]]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let out = gpu
+        .run_words_flat_with_group_width(&compile(&no_wait, &abi).unwrap(), ENTRY, &input, 64)
+        .unwrap();
+    assert!(read_register_output(&out, &abi).is_err());
     abi.regions[0].words.truncate(8);
-    let out=gpu.run_words_flat_with_group_width(&compile(&raw,&abi).unwrap(),ENTRY,&input,64).unwrap();
-    assert!(read_register_output(&out,&abi).is_err());
+    let out = gpu
+        .run_words_flat_with_group_width(&compile(&raw, &abi).unwrap(), ENTRY, &input, 64)
+        .unwrap();
+    assert!(read_register_output(&out, &abi).is_err());
 }
 
 #[test]
 fn phoenix_v35_decoded_vertex_positions_to_native_raster() {
-    use xenora_shader::phoenix_v35_wave::*;
     use Instruction::*;
-    use ScalarUnaryOp::MovB32;
     use ScalarSource::Register as S;
+    use ScalarUnaryOp::MovB32;
     use VectorSource::Immediate as I;
-    let mut abi=Abi::register(3,0,0);abi.output=Output::Position;
-    let mov=|dst,value|MoveB32{dst,src:I(value)};
-    let smov=|dst,src|ScalarUnary{op:MovB32,dst,src:S(src)};
-    let ops=[
-        mov(1,(-1.0f32).to_bits()),mov(2,(-1.0f32).to_bits()),
-        mov(3,0.5f32.to_bits()),mov(4,1.0f32.to_bits()),
-        smov(0,126),smov(1,127),
-        VectorCompare{op:VectorCompareOp::CmpEqU32,src0:I(1),src1:0},
-        smov(126,106),smov(127,107),
-        BranchExecZero{target:44},mov(1,3.0f32.to_bits()),
-        smov(126,0),smov(127,1),
-        VectorCompare{op:VectorCompareOp::CmpEqU32,src0:I(2),src1:0},
-        smov(126,106),smov(127,107),
-        BranchExecZero{target:72},mov(2,3.0f32.to_bits()),
-        smov(126,0),smov(127,1),
-        Export{target:ExportTarget::Position0,sources:[1,2,3,4]},EndProgram,
+    use xenora_shader::phoenix_v35_wave::*;
+    let mut abi = Abi::register(3, 0, 0);
+    abi.output = Output::Position;
+    let mov = |dst, value| MoveB32 { dst, src: I(value) };
+    let smov = |dst, src| ScalarUnary {
+        op: MovB32,
+        dst,
+        src: S(src),
+    };
+    let ops = [
+        mov(1, (-1.0f32).to_bits()),
+        mov(2, (-1.0f32).to_bits()),
+        mov(3, 0.5f32.to_bits()),
+        mov(4, 1.0f32.to_bits()),
+        smov(0, 126),
+        smov(1, 127),
+        VectorCompare {
+            op: VectorCompareOp::CmpEqU32,
+            src0: I(1),
+            src1: 0,
+        },
+        smov(126, 106),
+        smov(127, 107),
+        BranchExecZero { target: 44 },
+        mov(1, 3.0f32.to_bits()),
+        smov(126, 0),
+        smov(127, 1),
+        VectorCompare {
+            op: VectorCompareOp::CmpEqU32,
+            src0: I(2),
+            src1: 0,
+        },
+        smov(126, 106),
+        smov(127, 107),
+        BranchExecZero { target: 72 },
+        mov(2, 3.0f32.to_bits()),
+        smov(126, 0),
+        smov(127, 1),
+        Export {
+            target: ExportTarget::Position0,
+            sources: [1, 2, 3, 4],
+        },
+        EndProgram,
     ];
-    let input:Vec<u32>=(0..64).collect();let gpu=context();
-    let source=compile_decoded(&phoenix_v35_nodes(&ops),&abi).unwrap();
-    let result=gpu.run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    let positions: [[f32; 4]; 3] = read_positions(&result,&abi).unwrap().try_into().expect("vertex prepass must export exactly three positions");
-    assert_eq!(positions,[[-1.,-1.,0.5,1.],[3.,-1.,0.5,1.],[-1.,3.,0.5,1.]]);
+    let input: Vec<u32> = (0..64).collect();
+    let gpu = context();
+    let source = compile_decoded(&phoenix_v35_nodes(&ops), &abi).unwrap();
+    let result = gpu
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    let positions: [[f32; 4]; 3] = read_positions(&result, &abi)
+        .unwrap()
+        .try_into()
+        .expect("vertex prepass must export exactly three positions");
+    assert_eq!(
+        positions,
+        [[-1., -1., 0.5, 1.], [3., -1., 0.5, 1.], [-1., 3., 0.5, 1.]]
+    );
     // Geometry comes from the decoded wave prepass. The fragment program is
     // independently authored; this is not a translated guest pixel shader.
-    let msl=r#"
+    let msl = r#"
 #include <metal_stdlib>
 using namespace metal;
 vertex float4 v35_vs(uint i [[vertex_id]],device const float4* positions [[buffer(0)]]) {return positions[i];}
 fragment float4 v35_ps() {return float4(0.0f,1.0f,0.0f,1.0f);}
 "#;
-    let pixels=gpu.render_rgba8(msl,["v35_vs","v35_ps"],&positions,&[[0.;4];3],[8,6],[0,0,0,255]).unwrap();
-    assert_eq!(pixels.len(),8*6*4);
-    assert!(pixels.chunks_exact(4).all(|x|x==[0,255,0,255]));
+    let pixels = gpu
+        .render_rgba8(
+            msl,
+            ["v35_vs", "v35_ps"],
+            &positions,
+            &[[0.; 4]; 3],
+            [8, 6],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+    assert_eq!(pixels.len(), 8 * 6 * 4);
+    assert!(pixels.chunks_exact(4).all(|x| x == [0, 255, 0, 255]));
 }
 
 #[test]
 fn phoenix_v35_raw_decode_and_undefined_vgpr_fault() {
     use xenora_shader::phoenix_v35_wave::*;
-    let abi=Abi::register(64,0,1);
-    let input:Vec<u32>=(0..64).collect();let gpu=context();
-    let raw:Vec<u8>=[0x7e020300u32,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let out=gpu.run_words_flat_with_group_width(&compile(&raw,&abi).unwrap(),ENTRY,&input,64).unwrap();
-    assert_eq!(read_register_output(&out,&abi).unwrap(),input);
-    let bad=[Instruction::MoveB32{dst:1,src:VectorSource::Register(255)},Instruction::EndProgram];
-    let out=gpu.run_words_flat_with_group_width(&compile_decoded(&phoenix_v35_nodes(&bad),&abi).unwrap(),ENTRY,&input,64).unwrap();
-    assert!(read_register_output(&out,&abi).is_err());
-    assert!(gpu.run_words_flat_with_group_width(&compile(&raw,&abi).unwrap(),ENTRY,&input[..63],64).is_err());
+    let abi = Abi::register(64, 0, 1);
+    let input: Vec<u32> = (0..64).collect();
+    let gpu = context();
+    let raw: Vec<u8> = [0x7e020300u32, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let out = gpu
+        .run_words_flat_with_group_width(&compile(&raw, &abi).unwrap(), ENTRY, &input, 64)
+        .unwrap();
+    assert_eq!(read_register_output(&out, &abi).unwrap(), input);
+    let bad = [
+        Instruction::MoveB32 {
+            dst: 1,
+            src: VectorSource::Register(255),
+        },
+        Instruction::EndProgram,
+    ];
+    let out = gpu
+        .run_words_flat_with_group_width(
+            &compile_decoded(&phoenix_v35_nodes(&bad), &abi).unwrap(),
+            ENTRY,
+            &input,
+            64,
+        )
+        .unwrap();
+    assert!(read_register_output(&out, &abi).is_err());
+    assert!(
+        gpu.run_words_flat_with_group_width(&compile(&raw, &abi).unwrap(), ENTRY, &input[..63], 64)
+            .is_err()
+    );
 }
 
 #[test]
 fn phoenix_v35_raw_exec_branch() {
     use xenora_shader::phoenix_v35_wave::*;
-    let mut abi=Abi::register(128,8,8);abi.lane=Some(4);
+    let mut abi = Abi::register(128, 8, 8);
+    abi.lane = Some(4);
     // v_cmpx_eq_u32 0,v4; s_cbranch_execz +1; v_mov_b32 v8,19; end.
-    let raw:Vec<u8>=[0x7da40880u32,0xbf880001,0x7e100293,0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect();
-    let input:Vec<u32>=(0..128).map(|x|x+1000).collect();
-    let result=context().run_words_flat_with_group_width(&compile(&raw,&abi).unwrap(),ENTRY,&input,64).unwrap();
-    let expected:Vec<u32>=input.iter().enumerate().map(|(i,&x)|if i%64==0{19}else{x}).collect();
-    assert_eq!(read_register_output(&result,&abi).unwrap(),expected);
-    assert!(result.chunks_exact(4).all(|x|x[2]==1&&x[3]==0));
+    let raw: Vec<u8> = [0x7da40880u32, 0xbf880001, 0x7e100293, 0xbf810000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let input: Vec<u32> = (0..128).map(|x| x + 1000).collect();
+    let result = context()
+        .run_words_flat_with_group_width(&compile(&raw, &abi).unwrap(), ENTRY, &input, 64)
+        .unwrap();
+    let expected: Vec<u32> = input
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| if i % 64 == 0 { 19 } else { x })
+        .collect();
+    assert_eq!(read_register_output(&result, &abi).unwrap(), expected);
+    assert!(result.chunks_exact(4).all(|x| x[2] == 1 && x[3] == 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,170 +1846,364 @@ fn phoenix_v35_raw_exec_branch() {
 // instructions; no title bytes and no guest executable are involved.
 // ---------------------------------------------------------------------------
 
-fn phoenix_v36_nodes(ops: &[xenora_shader::phoenix_v36_wave::Instruction]) -> Vec<xenora_shader::phoenix_v36_wave::DecodedInstruction> {
+fn phoenix_v36_nodes(
+    ops: &[xenora_shader::phoenix_v36_wave::Instruction],
+) -> Vec<xenora_shader::phoenix_v36_wave::DecodedInstruction> {
     use xenora_shader::phoenix_v36_wave::DecodedInstruction;
-    ops.iter().copied().enumerate().map(|(i,instruction)|DecodedInstruction{offset:i*4,byte_len:4,instruction}).collect()
+    ops.iter()
+        .copied()
+        .enumerate()
+        .map(|(i, instruction)| DecodedInstruction {
+            offset: i * 4,
+            byte_len: 4,
+            instruction,
+        })
+        .collect()
 }
 
 #[test]
 fn phoenix_v36_exec_vcc_saveexec_and_exec_branch() {
-    use xenora_shader::phoenix_v36_wave::*;
     use Instruction::*;
     use ScalarSource::Register as S;
     use VectorSource::{Immediate, Register as V};
-    let abi=Abi::register(64,0,2);
+    use xenora_shader::phoenix_v36_wave::*;
+    let abi = Abi::register(64, 0, 2);
     // `s_*_saveexec_b32` has no b64 encoding in the gfx1030 decoder this ABI
     // targets, so it saves and rewrites EXEC_LO only. The high half is
     // cleared explicitly to make that scope visible, then both halves are
     // restored from the saved values.
-    let ops=[
-        MoveB32{dst:1,src:V(0)},
-        MoveB32{dst:2,src:V(0)},
-        ScalarUnary{op:ScalarUnaryOp::MovB32,dst:0,src:S(126)},
-        ScalarUnary{op:ScalarUnaryOp::MovB32,dst:1,src:S(127)},
-        VectorCompare{op:VectorCompareOp::CmpEqU32,src0:Immediate(1),src1:0},
-        ScalarUnary{op:ScalarUnaryOp::MovB32,dst:127,src:ScalarSource::Immediate(0)},
-        ScalarUnary{op:ScalarUnaryOp::AndSaveExecB32,dst:4,src:S(106)},
-        BranchExecZero{target:32},
-        VectorAlu{op:VectorAluOp::AddNcU32,dst:2,src0:VectorSource::Immediate(100),src1:2},
-        Branch{target:44},
-        VectorAlu{op:VectorAluOp::AddNcU32,dst:2,src0:VectorSource::Immediate(7),src1:2},
-        ScalarUnary{op:ScalarUnaryOp::MovB32,dst:126,src:S(4)},
-        ScalarUnary{op:ScalarUnaryOp::MovB32,dst:127,src:S(1)},
-        VectorAlu{op:VectorAluOp::AddNcU32,dst:3,src0:VectorSource::Immediate(1),src1:0},
+    let ops = [
+        MoveB32 { dst: 1, src: V(0) },
+        MoveB32 { dst: 2, src: V(0) },
+        ScalarUnary {
+            op: ScalarUnaryOp::MovB32,
+            dst: 0,
+            src: S(126),
+        },
+        ScalarUnary {
+            op: ScalarUnaryOp::MovB32,
+            dst: 1,
+            src: S(127),
+        },
+        VectorCompare {
+            op: VectorCompareOp::CmpEqU32,
+            src0: Immediate(1),
+            src1: 0,
+        },
+        ScalarUnary {
+            op: ScalarUnaryOp::MovB32,
+            dst: 127,
+            src: ScalarSource::Immediate(0),
+        },
+        ScalarUnary {
+            op: ScalarUnaryOp::AndSaveExecB32,
+            dst: 4,
+            src: S(106),
+        },
+        BranchExecZero { target: 32 },
+        VectorAlu {
+            op: VectorAluOp::AddNcU32,
+            dst: 2,
+            src0: VectorSource::Immediate(100),
+            src1: 2,
+        },
+        Branch { target: 44 },
+        VectorAlu {
+            op: VectorAluOp::AddNcU32,
+            dst: 2,
+            src0: VectorSource::Immediate(7),
+            src1: 2,
+        },
+        ScalarUnary {
+            op: ScalarUnaryOp::MovB32,
+            dst: 126,
+            src: S(4),
+        },
+        ScalarUnary {
+            op: ScalarUnaryOp::MovB32,
+            dst: 127,
+            src: S(1),
+        },
+        VectorAlu {
+            op: VectorAluOp::AddNcU32,
+            dst: 3,
+            src0: VectorSource::Immediate(1),
+            src1: 0,
+        },
         EndProgram,
     ];
-    let source=compile_decoded(&phoenix_v36_nodes(&ops),&abi).unwrap();
-    let input:Vec<u32>=(0..64).collect();
-    let output=context().run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    let values=read_register_output(&output,&abi).unwrap();
-    let expected:Vec<u32>=(0..64).map(|lane|if lane==1{lane+100}else{lane}).collect();
-    assert_eq!(values,expected,"only the VCC-selected lane takes the divergent add");
+    let source = compile_decoded(&phoenix_v36_nodes(&ops), &abi).unwrap();
+    let input: Vec<u32> = (0..64).collect();
+    let output = context()
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    let values = read_register_output(&output, &abi).unwrap();
+    let expected: Vec<u32> = (0..64)
+        .map(|lane| if lane == 1 { lane + 100 } else { lane })
+        .collect();
+    assert_eq!(
+        values, expected,
+        "only the VCC-selected lane takes the divergent add"
+    );
 }
 
 #[test]
 fn phoenix_v36_dpp_quad_and_row_shift() {
-    use xenora_shader::phoenix_v36_wave::*;
     use Instruction::*;
-    let abi=Abi::register(64,0,1);
-    let quad=DppSource{register:0,kind:DppKind::Dpp16{control:Dpp16Control::QuadPerm([3,2,1,0]),fetch_inactive:false,bound_control:true,row_mask:0xf,bank_mask:0xf}};
-    let row=DppSource{register:0,kind:DppKind::Dpp16{control:Dpp16Control::RowShiftLeft(4),fetch_inactive:true,bound_control:false,row_mask:0xf,bank_mask:0xf}};
-    let ops=[
-        MoveB32{dst:1,src:VectorSource::Dpp(quad)},
-        MoveB32{dst:2,src:VectorSource::Dpp(row)},
+    use xenora_shader::phoenix_v36_wave::*;
+    let abi = Abi::register(64, 0, 1);
+    let quad = DppSource {
+        register: 0,
+        kind: DppKind::Dpp16 {
+            control: Dpp16Control::QuadPerm([3, 2, 1, 0]),
+            fetch_inactive: false,
+            bound_control: true,
+            row_mask: 0xf,
+            bank_mask: 0xf,
+        },
+    };
+    let row = DppSource {
+        register: 0,
+        kind: DppKind::Dpp16 {
+            control: Dpp16Control::RowShiftLeft(4),
+            fetch_inactive: true,
+            bound_control: false,
+            row_mask: 0xf,
+            bank_mask: 0xf,
+        },
+    };
+    let ops = [
+        MoveB32 {
+            dst: 1,
+            src: VectorSource::Dpp(quad),
+        },
+        MoveB32 {
+            dst: 2,
+            src: VectorSource::Dpp(row),
+        },
         EndProgram,
     ];
-    let source=compile_decoded(&phoenix_v36_nodes(&ops),&abi).unwrap();
-    let input:Vec<u32>=(0..64).map(|lane|0x100+lane).collect();
-    let output=context().run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    let values=read_register_output(&output,&abi).unwrap();
-    let expected:Vec<u32>=(0..64).map(|lane|0x100+(lane^3)).collect();
-    assert_eq!(values,expected,"quad_perm [3,2,1,0] reverses each four-lane quad");
+    let source = compile_decoded(&phoenix_v36_nodes(&ops), &abi).unwrap();
+    let input: Vec<u32> = (0..64).map(|lane| 0x100 + lane).collect();
+    let output = context()
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    let values = read_register_output(&output, &abi).unwrap();
+    let expected: Vec<u32> = (0..64).map(|lane| 0x100 + (lane ^ 3)).collect();
+    assert_eq!(
+        values, expected,
+        "quad_perm [3,2,1,0] reverses each four-lane quad"
+    );
 }
 
 #[test]
 fn phoenix_v36_lds_roundtrip_conflict_and_swizzle() {
-    use xenora_shader::phoenix_v36_wave::*;
     use Instruction::*;
-    let abi=Abi::register(64,0,2);
-    let ops=[
-        VectorAlu{op:VectorAluOp::LshlrevB32,dst:1,src0:VectorSource::Immediate(2),src1:0},
-        DataShareWrite{addr:1,data0:0,offset:0},
-        DataShareRead{dst:2,addr:1,offset:0},
+    use xenora_shader::phoenix_v36_wave::*;
+    let abi = Abi::register(64, 0, 2);
+    let ops = [
+        VectorAlu {
+            op: VectorAluOp::LshlrevB32,
+            dst: 1,
+            src0: VectorSource::Immediate(2),
+            src1: 0,
+        },
+        DataShareWrite {
+            addr: 1,
+            data0: 0,
+            offset: 0,
+        },
+        DataShareRead {
+            dst: 2,
+            addr: 1,
+            offset: 0,
+        },
         EndProgram,
     ];
-    let source=compile_decoded(&phoenix_v36_nodes(&ops),&abi).unwrap();
-    let input:Vec<u32>=(0..64).collect();
-    let output=context().run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    let values=read_register_output(&output,&abi).unwrap();
-    assert_eq!(values,input,"distinct per-lane LDS dwords read back unchanged");
+    let source = compile_decoded(&phoenix_v36_nodes(&ops), &abi).unwrap();
+    let input: Vec<u32> = (0..64).collect();
+    let output = context()
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    let values = read_register_output(&output, &abi).unwrap();
+    assert_eq!(
+        values, input,
+        "distinct per-lane LDS dwords read back unchanged"
+    );
     // All lanes store to the same dword: the reference treats the aliasing
     // stores as a conflict and the execution faults.
-    let conflict=[
-        MoveB32{dst:1,src:VectorSource::Immediate(0)},
-        DataShareWrite{addr:1,data0:0,offset:0},
-        DataShareRead{dst:2,addr:1,offset:0},
+    let conflict = [
+        MoveB32 {
+            dst: 1,
+            src: VectorSource::Immediate(0),
+        },
+        DataShareWrite {
+            addr: 1,
+            data0: 0,
+            offset: 0,
+        },
+        DataShareRead {
+            dst: 2,
+            addr: 1,
+            offset: 0,
+        },
         EndProgram,
     ];
-    let bad=compile_decoded(&phoenix_v36_nodes(&conflict),&abi).unwrap();
-    let output=context().run_words_flat_with_group_width(&bad,ENTRY,&input,64).unwrap();
-    assert!(read_register_output(&output,&abi).is_err());
+    let bad = compile_decoded(&phoenix_v36_nodes(&conflict), &abi).unwrap();
+    let output = context()
+        .run_words_flat_with_group_width(&bad, ENTRY, &input, 64)
+        .unwrap();
+    assert!(read_register_output(&output, &abi).is_err());
     // DS swizzle 0x041f is "lane ^ 1" in the audited mapping.
-    let swizzle=[
-        DataShareSwizzle{dst:2,data:0,pattern:0x041f},
+    let swizzle = [
+        DataShareSwizzle {
+            dst: 2,
+            data: 0,
+            pattern: 0x041f,
+        },
         EndProgram,
     ];
-    let source=compile_decoded(&phoenix_v36_nodes(&swizzle),&abi).unwrap();
-    let output=context().run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    let values=read_register_output(&output,&abi).unwrap();
-    let expected:Vec<u32>=(0..64).map(|lane|lane^1).collect();
-    assert_eq!(values,expected);
+    let source = compile_decoded(&phoenix_v36_nodes(&swizzle), &abi).unwrap();
+    let output = context()
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    let values = read_register_output(&output, &abi).unwrap();
+    let expected: Vec<u32> = (0..64).map(|lane| lane ^ 1).collect();
+    assert_eq!(values, expected);
 }
 
 #[test]
 fn phoenix_v36_readlane_and_scalar_resource_load() {
-    use xenora_shader::phoenix_v36_wave::*;
     use Instruction::*;
-    let mut abi=Abi::register(64,0,2);
-    abi.scalar_words=vec![(4,0x2000),(5,0)];
-    abi.regions=vec![Region{address:0x2000,words:(0..16).map(|i|0x5000+i).collect()}];
-    let ops=[
-        NativeReadLane{dst:0,src:0,lane:63},
-        MoveB32{dst:2,src:VectorSource::Scalar(0)},
-        ScalarPointerLoad{dst:6,base:4,offset:8,dwords:1},
+    use xenora_shader::phoenix_v36_wave::*;
+    let mut abi = Abi::register(64, 0, 2);
+    abi.scalar_words = vec![(4, 0x2000), (5, 0)];
+    abi.regions = vec![Region {
+        address: 0x2000,
+        words: (0..16).map(|i| 0x5000 + i).collect(),
+    }];
+    let ops = [
+        NativeReadLane {
+            dst: 0,
+            src: 0,
+            lane: 63,
+        },
+        MoveB32 {
+            dst: 2,
+            src: VectorSource::Scalar(0),
+        },
+        ScalarPointerLoad {
+            dst: 6,
+            base: 4,
+            offset: 8,
+            dwords: 1,
+        },
         WaitScalarLoad,
         EndProgram,
     ];
-    let source=compile_decoded(&phoenix_v36_nodes(&ops),&abi).unwrap();
-    let input:Vec<u32>=(0..64).collect();
-    let output=context().run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    let values=read_register_output(&output,&abi).unwrap();
-    assert_eq!(values,vec![63u32;64],"every lane reads lane 63");
+    let source = compile_decoded(&phoenix_v36_nodes(&ops), &abi).unwrap();
+    let input: Vec<u32> = (0..64).collect();
+    let output = context()
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    let values = read_register_output(&output, &abi).unwrap();
+    assert_eq!(values, vec![63u32; 64], "every lane reads lane 63");
     // Fetching the covered, aligned dword succeeds; an out-of-region offset faults.
-    let mut bad_abi=Abi::register(64,0,2);
-    bad_abi.scalar_words=vec![(4,0x2000),(5,0)];
-    bad_abi.regions=vec![Region{address:0x2000,words:(0..16).map(|i|0x5000+i).collect()}];
-    let out_of_region=[
-        ScalarPointerLoad{dst:6,base:4,offset:0x100,dwords:1},
+    let mut bad_abi = Abi::register(64, 0, 2);
+    bad_abi.scalar_words = vec![(4, 0x2000), (5, 0)];
+    bad_abi.regions = vec![Region {
+        address: 0x2000,
+        words: (0..16).map(|i| 0x5000 + i).collect(),
+    }];
+    let out_of_region = [
+        ScalarPointerLoad {
+            dst: 6,
+            base: 4,
+            offset: 0x100,
+            dwords: 1,
+        },
         WaitScalarLoad,
-        MoveB32{dst:2,src:VectorSource::Scalar(6)},
+        MoveB32 {
+            dst: 2,
+            src: VectorSource::Scalar(6),
+        },
         EndProgram,
     ];
-    let bad=compile_decoded(&phoenix_v36_nodes(&out_of_region),&bad_abi).unwrap();
-    let output=context().run_words_flat_with_group_width(&bad,ENTRY,&input,64).unwrap();
-    assert!(read_register_output(&output,&bad_abi).is_err());
+    let bad = compile_decoded(&phoenix_v36_nodes(&out_of_region), &bad_abi).unwrap();
+    let output = context()
+        .run_words_flat_with_group_width(&bad, ENTRY, &input, 64)
+        .unwrap();
+    assert!(read_register_output(&output, &bad_abi).is_err());
 }
 
 #[test]
 fn phoenix_v36_decoded_vertex_positions_to_native_raster() {
-    use xenora_shader::phoenix_v36_wave::*;
     use Instruction::*;
-    let mut abi=Abi::register(3,0,0);
-    abi.output=Output::Position;
-    let mov=|dst,value|MoveB32{dst,src:VectorSource::Immediate(value)};
-    let ops=[
-        mov(1,(-1.0f32).to_bits()),mov(2,(-1.0f32).to_bits()),
-        mov(3,0.5f32.to_bits()),mov(4,1.0f32.to_bits()),
-        VectorCompare{op:VectorCompareOp::CmpEqU32,src0:VectorSource::Immediate(1),src1:0},
-        NativeCndmaskImmediate{dst:1,src0:(-1.0f32).to_bits(),src1:3.0f32.to_bits()},
-        VectorCompare{op:VectorCompareOp::CmpEqU32,src0:VectorSource::Immediate(2),src1:0},
-        NativeCndmaskImmediate{dst:2,src0:(-1.0f32).to_bits(),src1:3.0f32.to_bits()},
-        Export{target:ExportTarget::Position0,sources:[1,2,3,4]},
+    use xenora_shader::phoenix_v36_wave::*;
+    let mut abi = Abi::register(3, 0, 0);
+    abi.output = Output::Position;
+    let mov = |dst, value| MoveB32 {
+        dst,
+        src: VectorSource::Immediate(value),
+    };
+    let ops = [
+        mov(1, (-1.0f32).to_bits()),
+        mov(2, (-1.0f32).to_bits()),
+        mov(3, 0.5f32.to_bits()),
+        mov(4, 1.0f32.to_bits()),
+        VectorCompare {
+            op: VectorCompareOp::CmpEqU32,
+            src0: VectorSource::Immediate(1),
+            src1: 0,
+        },
+        NativeCndmaskImmediate {
+            dst: 1,
+            src0: (-1.0f32).to_bits(),
+            src1: 3.0f32.to_bits(),
+        },
+        VectorCompare {
+            op: VectorCompareOp::CmpEqU32,
+            src0: VectorSource::Immediate(2),
+            src1: 0,
+        },
+        NativeCndmaskImmediate {
+            dst: 2,
+            src0: (-1.0f32).to_bits(),
+            src1: 3.0f32.to_bits(),
+        },
+        Export {
+            target: ExportTarget::Position0,
+            sources: [1, 2, 3, 4],
+        },
         EndProgram,
     ];
-    let source=compile_decoded(&phoenix_v36_nodes(&ops),&abi).unwrap();
-    let input:Vec<u32>=(0..64).collect();
-    let gpu=context();
-    let result=gpu.run_words_flat_with_group_width(&source,ENTRY,&input,64).unwrap();
-    let positions:[[f32;4];3]=read_positions(&result,&abi).unwrap().try_into().unwrap();
-    assert_eq!(positions,[[-1.,-1.,0.5,1.],[3.,-1.,0.5,1.],[-1.,3.,0.5,1.]]);
-    let msl=r#"
+    let source = compile_decoded(&phoenix_v36_nodes(&ops), &abi).unwrap();
+    let input: Vec<u32> = (0..64).collect();
+    let gpu = context();
+    let result = gpu
+        .run_words_flat_with_group_width(&source, ENTRY, &input, 64)
+        .unwrap();
+    let positions: [[f32; 4]; 3] = read_positions(&result, &abi).unwrap().try_into().unwrap();
+    assert_eq!(
+        positions,
+        [[-1., -1., 0.5, 1.], [3., -1., 0.5, 1.], [-1., 3., 0.5, 1.]]
+    );
+    let msl = r#"
 #include <metal_stdlib>
 using namespace metal;
 vertex float4 v36_vs(uint i [[vertex_id]],device const float4* positions [[buffer(0)]]) {return positions[i];}
 fragment float4 v36_ps() {return float4(0.0f,1.0f,1.0f,1.0f);}
 "#;
-    let pixels=gpu.render_rgba8(msl,["v36_vs","v36_ps"],&positions,&[[0.;4];3],[8,6],[0,0,0,255]).unwrap();
-    assert_eq!(pixels.len(),8*6*4);
-    assert!(pixels.chunks_exact(4).all(|x|x==[0,255,255,255]));
+    let pixels = gpu
+        .render_rgba8(
+            msl,
+            ["v36_vs", "v36_ps"],
+            &positions,
+            &[[0.; 4]; 3],
+            [8, 6],
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+    assert_eq!(pixels.len(), 8 * 6 * 4);
+    assert!(pixels.chunks_exact(4).all(|x| x == [0, 255, 255, 255]));
 }

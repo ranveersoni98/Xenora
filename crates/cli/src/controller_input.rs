@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use xenora_input::controller::element;
-use xenora_loader::services::XInputControllerState;
 use xenora_loader::ServicesState;
+use xenora_loader::services::XInputControllerState;
 
 /// Environment variable consulted when `--controller` is absent.
 pub const CONTROLLER_ENV_VAR: &str = "XENORA_CONTROLLER";
@@ -573,8 +573,7 @@ fn poll_native() -> Vec<RawPad> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ControllerMode, KeyEdge, RawPad, SharedState, key_edges, mode_from_env_value,
-        raw_to_xinput,
+        ControllerMode, KeyEdge, RawPad, SharedState, key_edges, mode_from_env_value, raw_to_xinput,
     };
     use xenora_input::controller::element;
 

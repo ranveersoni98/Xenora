@@ -46,7 +46,10 @@ impl RuntimeTextureLayout {
     /// Returns `true` only when the layout is explicitly linear (`RowMajor` or `0x100`).
     #[must_use]
     pub const fn is_explicit_linear(self) -> bool {
-        matches!(self, Self::RowMajor | Self::RuntimeSwizzle(Self::RUNTIME_SWIZZLE_PREFIX))
+        matches!(
+            self,
+            Self::RowMajor | Self::RuntimeSwizzle(Self::RUNTIME_SWIZZLE_PREFIX)
+        )
     }
 }
 
@@ -370,19 +373,35 @@ fn standard_tile_index(swizzle: SwizzleMode, element: ElementLayout, x: usize, y
         (SwizzleMode::Block4KBS, 4) => (&[1, 2, 32, 128, 512], &[4, 8, 16, 64, 256]),
         (SwizzleMode::Block4KBS, 8) => (&[1, 8, 16, 64, 256], &[2, 4, 32, 128]),
         (SwizzleMode::Block4KBS, 16) => (&[4, 8, 32, 128], &[1, 2, 16, 64]),
-        (SwizzleMode::Block64KBS, 1) => (&[1, 2, 4, 8, 512, 2048, 8192, 32768], &[16, 32, 64, 128, 256, 1024, 4096, 16384]),
-        (SwizzleMode::Block64KBS, 2) => (&[1, 2, 4, 64, 256, 1024, 4096, 16384], &[8, 16, 32, 128, 512, 2048, 8192]),
-        (SwizzleMode::Block64KBS, 4) => (&[1, 2, 32, 128, 512, 2048, 8192], &[4, 8, 16, 64, 256, 1024, 4096]),
-        (SwizzleMode::Block64KBS, 8) => (&[1, 8, 16, 64, 256, 1024, 4096], &[2, 4, 32, 128, 512, 2048]),
+        (SwizzleMode::Block64KBS, 1) => (
+            &[1, 2, 4, 8, 512, 2048, 8192, 32768],
+            &[16, 32, 64, 128, 256, 1024, 4096, 16384],
+        ),
+        (SwizzleMode::Block64KBS, 2) => (
+            &[1, 2, 4, 64, 256, 1024, 4096, 16384],
+            &[8, 16, 32, 128, 512, 2048, 8192],
+        ),
+        (SwizzleMode::Block64KBS, 4) => (
+            &[1, 2, 32, 128, 512, 2048, 8192],
+            &[4, 8, 16, 64, 256, 1024, 4096],
+        ),
+        (SwizzleMode::Block64KBS, 8) => (
+            &[1, 8, 16, 64, 256, 1024, 4096],
+            &[2, 4, 32, 128, 512, 2048],
+        ),
         (SwizzleMode::Block64KBS, 16) => (&[4, 8, 32, 128, 512, 2048], &[1, 2, 16, 64, 256, 1024]),
         _ => unreachable!("standard tile mode and supported element size"),
     };
     let mut index = 0;
     for (i, &mask) in xb.iter().enumerate() {
-        if (x >> i) & 1 != 0 { index |= mask; }
+        if (x >> i) & 1 != 0 {
+            index |= mask;
+        }
     }
     for (i, &mask) in yb.iter().enumerate() {
-        if (y >> i) & 1 != 0 { index |= mask; }
+        if (y >> i) & 1 != 0 {
+            index |= mask;
+        }
     }
     index
 }
@@ -673,8 +692,14 @@ mod tests {
 
     #[test]
     fn runtime_layout_dds_marker_and_usage_flags_stay_distinct() {
-        assert_eq!(RuntimeTextureLayout::from_raw(0), RuntimeTextureLayout::Unknown);
-        assert_eq!(RuntimeTextureLayout::from_raw(1), RuntimeTextureLayout::RowMajor);
+        assert_eq!(
+            RuntimeTextureLayout::from_raw(0),
+            RuntimeTextureLayout::Unknown
+        );
+        assert_eq!(
+            RuntimeTextureLayout::from_raw(1),
+            RuntimeTextureLayout::RowMajor
+        );
         assert!(RuntimeTextureLayout::RowMajor.is_explicit_linear());
         assert!(RuntimeTextureLayout::from_raw(0x100).is_explicit_linear());
         assert!(!RuntimeTextureLayout::Unknown.is_explicit_linear());

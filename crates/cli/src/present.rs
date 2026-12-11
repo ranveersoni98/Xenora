@@ -239,8 +239,12 @@ fn run_window(options: &Options) -> Result<(), String> {
         let initial_scale = window.backingScaleFactor().max(1.0);
         presenter
             .resize(
-                (view.bounds().size.width * initial_scale).round().min(4096.0) as usize,
-                (view.bounds().size.height * initial_scale).round().min(4096.0) as usize,
+                (view.bounds().size.width * initial_scale)
+                    .round()
+                    .min(4096.0) as usize,
+                (view.bounds().size.height * initial_scale)
+                    .round()
+                    .min(4096.0) as usize,
             )
             .map_err(|error| error.to_string())?;
 

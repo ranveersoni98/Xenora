@@ -2574,9 +2574,7 @@ fn reference_op(instruction: Instruction) -> Op {
             imm,
         },
         Instruction::EndProgram => Op::End,
-        unsupported => panic!(
-            "Reference interpreter mapping missing: {unsupported:?}"
-        ),
+        unsupported => panic!("Reference interpreter mapping missing: {unsupported:?}"),
     }
 }
 
@@ -4340,27 +4338,55 @@ const VOP3_INTEGER_ENCODINGS: [(VectorAluVop3Op, u32); 17] = [
 #[test]
 fn phoenix_v36_expanded_decoder_regression() {
     assert_eq!(
-        decode(Architecture::Gfx1030, &0xbf8c3f71u32.to_le_bytes())
-            .unwrap()[0].instruction,
+        decode(Architecture::Gfx1030, &0xbf8c3f71u32.to_le_bytes()).unwrap()[0].instruction,
         Instruction::NativeWaitCounts {
-            vm: 1, exp: 7, lgkm: 63,
+            vm: 1,
+            exp: 7,
+            lgkm: 63,
         }
     );
 
     let cases: &[(&[u32], VectorAluOp, VectorSource)] = &[
-        (&[0x36020680], VectorAluOp::AndB32, VectorSource::Immediate(0)),
-        (&[0x3803fe80], VectorAluOp::OrB32, VectorSource::Immediate(0)),
+        (
+            &[0x36020680],
+            VectorAluOp::AndB32,
+            VectorSource::Immediate(0),
+        ),
+        (
+            &[0x3803fe80],
+            VectorAluOp::OrB32,
+            VectorSource::Immediate(0),
+        ),
         (&[0x3803fe08], VectorAluOp::OrB32, VectorSource::Scalar(8)),
-        (&[0x3803feff, 0xdeadbeef], VectorAluOp::OrB32, VectorSource::Immediate(0xdeadbeef)),
-        (&[0x34020480], VectorAluOp::LshlrevB32, VectorSource::Immediate(0)),
-        (&[0x2dfffe08], VectorAluOp::LshrrevB32, VectorSource::Scalar(8)),
-        (&[0x340204ff, 0xdeadbeef], VectorAluOp::LshlrevB32, VectorSource::Immediate(0xdeadbeef)),
-        (&[0x100206f2], VectorAluOp::MulF32, VectorSource::Immediate(0x3f800000)),
+        (
+            &[0x3803feff, 0xdeadbeef],
+            VectorAluOp::OrB32,
+            VectorSource::Immediate(0xdeadbeef),
+        ),
+        (
+            &[0x34020480],
+            VectorAluOp::LshlrevB32,
+            VectorSource::Immediate(0),
+        ),
+        (
+            &[0x2dfffe08],
+            VectorAluOp::LshrrevB32,
+            VectorSource::Scalar(8),
+        ),
+        (
+            &[0x340204ff, 0xdeadbeef],
+            VectorAluOp::LshlrevB32,
+            VectorSource::Immediate(0xdeadbeef),
+        ),
+        (
+            &[0x100206f2],
+            VectorAluOp::MulF32,
+            VectorSource::Immediate(0x3f800000),
+        ),
     ];
 
     for &(words, op, src0) in cases {
-        let bytes: Vec<u8> = words.iter()
-            .flat_map(|w| w.to_le_bytes()).collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
 
         assert_eq!(
             decode(Architecture::Gfx1030, &bytes).unwrap(),
@@ -4387,7 +4413,12 @@ fn mbcnt_decodes_the_guide_lane_number_example_and_exec_sources() {
     // 128, v0 is 256, exec_lo is 126 and exec_hi is 127. VOP3A packs the
     // opcode in bits 25:16 of the first word (encoding 110101 above them)
     // and SRC0/SRC1/SRC2 in 9-bit fields of the second word.
-    let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    let bytes = |words: &[u32]| {
+        words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
         decode(Architecture::Gfx1030, &bytes(&[0xd765_0000, 0x0201_00c1])).unwrap(),
         vec![DecodedInstruction {
@@ -4456,9 +4487,9 @@ fn mbcnt_decodes_the_guide_lane_number_example_and_exec_sources() {
     // Modifiers, a used SRC2, two literals and float inline constants are
     // refused rather than dropped.
     for words in [
-        &[0xd765_8000, 0x0201_00c1][..],       // CLAMP set
-        &[0xd765_0000, 0x0205_00c1][..],       // SRC2 selector 129 (used)
-        &[0xd765_0000, 0x0001_feff, 0x1][..],  // two literal selectors (255, 255)
+        &[0xd765_8000, 0x0201_00c1][..],      // CLAMP set
+        &[0xd765_0000, 0x0205_00c1][..],      // SRC2 selector 129 (used)
+        &[0xd765_0000, 0x0001_feff, 0x1][..], // two literal selectors (255, 255)
     ] {
         assert!(
             decode(Architecture::Gfx1030, &bytes(words)).is_err(),

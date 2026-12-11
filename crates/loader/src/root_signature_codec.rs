@@ -103,8 +103,11 @@ fn header(version: u32, count: usize, samplers: u32) -> Result<(), RootError> {
 impl RootSignature {
     /// Structural validation for the supported bounded subset. Not the complete D3D12 validator.
     pub fn validate(&self) -> Result<u32, RootError> {
-        header(self.version, self.parameters.len(),
-            u32::try_from(self.static_samplers.len()).map_err(|_| RootError::Bounds)?)?;
+        header(
+            self.version,
+            self.parameters.len(),
+            u32::try_from(self.static_samplers.len()).map_err(|_| RootError::Bounds)?,
+        )?;
         for (i, sampler) in self.static_samplers.iter().enumerate() {
             let filter = sampler[0];
             // D3D12 basic/anisotropic filters and reduction variants.
@@ -115,16 +118,20 @@ impl RootSignature {
                 || !f32::from_bits(sampler[4]).is_finite()
                 || !(1..=16).contains(&sampler[5])
                 || !(1..=8).contains(&sampler[6])
-                || sampler[7] > 2 || sampler[12] > 7
+                || sampler[7] > 2
+                || sampler[12] > 7
                 || f32::from_bits(sampler[8]).is_nan()
                 || f32::from_bits(sampler[9]).is_nan()
-                || f32::from_bits(sampler[8]) > f32::from_bits(sampler[9]) {
+                || f32::from_bits(sampler[8]) > f32::from_bits(sampler[9])
+            {
                 return Err(RootError::Invalid);
             }
             // Same s-register/space may only be reused by disjoint visibility.
-            if self.static_samplers[..i].iter().any(|prev|
-                prev[10] == sampler[10] && prev[11] == sampler[11]
-                    && (prev[12] == 0 || sampler[12] == 0 || prev[12] == sampler[12])) {
+            if self.static_samplers[..i].iter().any(|prev| {
+                prev[10] == sampler[10]
+                    && prev[11] == sampler[11]
+                    && (prev[12] == 0 || sampler[12] == 0 || prev[12] == sampler[12])
+            }) {
                 return Err(RootError::Invalid);
             }
         }
@@ -259,7 +266,9 @@ impl RootSignature {
             });
         }
         let sampler_ptr = u64g(m, desc, 32)?;
-        if samplers != 0 && sampler_ptr == 0 { return Err(RootError::Memory); }
+        if samplers != 0 && sampler_ptr == 0 {
+            return Err(RootError::Memory);
+        }
         let mut static_samplers = Vec::with_capacity(samplers as usize);
         for i in 0..u64::from(samplers) {
             let start = at(sampler_ptr, i * 52)?;
@@ -269,7 +278,12 @@ impl RootSignature {
             }
             static_samplers.push(record);
         }
-        let root = Self { version, flags, parameters, static_samplers };
+        let root = Self {
+            version,
+            flags,
+            parameters,
+            static_samplers,
+        };
         root.validate()?;
         Ok(root)
     }
@@ -278,7 +292,17 @@ impl RootSignature {
         self.validate()?;
         let n = self.parameters.len();
         let mut b = Vec::new();
-        words(&mut b, &[self.version, n as u32, 24, self.static_samplers.len() as u32, 0, self.flags]);
+        words(
+            &mut b,
+            &[
+                self.version,
+                n as u32,
+                24,
+                self.static_samplers.len() as u32,
+                0,
+                self.flags,
+            ],
+        );
         b.resize(24 + 12 * n, 0);
         for (i, p) in self.parameters.iter().enumerate() {
             let h = 24 + i * 12;
@@ -321,8 +345,12 @@ impl RootSignature {
             }
         }
         let sampler_offset = b.len() as u32;
-        for sampler in &self.static_samplers { words(&mut b, sampler); }
-        if b.len() > MAX_PAYLOAD { return Err(RootError::Bounds); }
+        for sampler in &self.static_samplers {
+            words(&mut b, sampler);
+        }
+        if b.len() > MAX_PAYLOAD {
+            return Err(RootError::Bounds);
+        }
         set(&mut b, 16, sampler_offset);
         Ok(b)
     }
@@ -446,7 +474,8 @@ mod tests {
     use super::*;
     fn example(version: u32) -> RootSignature {
         RootSignature {
-            static_samplers: vec![], version,
+            static_samplers: vec![],
+            version,
             flags: 1,
             parameters: vec![
                 Parameter {
@@ -493,7 +522,8 @@ mod tests {
     #[test]
     fn wave18_v1_known_words() {
         let r = RootSignature {
-            static_samplers: vec![], version: 1,
+            static_samplers: vec![],
+            version: 1,
             flags: 0,
             parameters: vec![Parameter {
                 visibility: 5,
@@ -520,7 +550,8 @@ mod tests {
     #[test]
     fn wave18_empty() {
         let r = RootSignature {
-            static_samplers: vec![], version: 1,
+            static_samplers: vec![],
+            version: 1,
             flags: 0,
             parameters: vec![],
         };
@@ -565,13 +596,15 @@ mod tests {
     fn phoenix_v7_static_sampler_roundtrip() {
         for version in [1, 2] {
             let mut r = example(version);
-            r.static_samplers = (0..22).map(|reg|
-                [0x15,1,3,3,0,1,1,0,0,12.0f32.to_bits(),reg,1,0]).collect();
+            r.static_samplers = (0..22)
+                .map(|reg| [0x15, 1, 3, 3, 0, 1, 1, 0, 0, 12.0f32.to_bits(), reg, 1, 0])
+                .collect();
             let b = r.encode_rts0().unwrap();
-            assert_eq!(word(&b,12).unwrap(),22);
+            assert_eq!(word(&b, 12).unwrap(), 22);
             assert_eq!(RootSignature::decode_rts0(&b), Ok(r.clone()));
-            assert!(RootSignature::decode_rts0(&b[..b.len()-1]).is_err());
-            let mut overlapping = b.clone(); set(&mut overlapping,16,24);
+            assert!(RootSignature::decode_rts0(&b[..b.len() - 1]).is_err());
+            let mut overlapping = b.clone();
+            set(&mut overlapping, 16, 24);
             assert!(RootSignature::decode_rts0(&overlapping).is_err());
             r.static_samplers.push(r.static_samplers[0]);
             assert_eq!(r.validate(), Err(RootError::Invalid));
@@ -611,17 +644,46 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 #[test]
 fn phoenix_v9_large_root_table_roundtrip() {
-    let ranges=(0..261u32).map(|i|Range {kind:0,count:1,register:i,space:1,flags:0,offset:i}).collect();
-    let model=RootSignature{version:2,flags:0x401,parameters:vec![Parameter{visibility:0,binding:Binding::Table(ranges)}],static_samplers:vec![]};
-    assert_eq!(model.validate(),Ok(1));
-    assert_eq!(RootSignature::decode_rts0(&model.encode_rts0().unwrap()).unwrap(),model);
-    let mut bad=model.clone();
-    if let Binding::Table(ranges)=&mut bad.parameters[0].binding {
-        ranges.resize(513,Range{kind:0,count:1,register:0,space:1,flags:0,offset:0});
+    let ranges = (0..261u32)
+        .map(|i| Range {
+            kind: 0,
+            count: 1,
+            register: i,
+            space: 1,
+            flags: 0,
+            offset: i,
+        })
+        .collect();
+    let model = RootSignature {
+        version: 2,
+        flags: 0x401,
+        parameters: vec![Parameter {
+            visibility: 0,
+            binding: Binding::Table(ranges),
+        }],
+        static_samplers: vec![],
+    };
+    assert_eq!(model.validate(), Ok(1));
+    assert_eq!(
+        RootSignature::decode_rts0(&model.encode_rts0().unwrap()).unwrap(),
+        model
+    );
+    let mut bad = model.clone();
+    if let Binding::Table(ranges) = &mut bad.parameters[0].binding {
+        ranges.resize(
+            513,
+            Range {
+                kind: 0,
+                count: 1,
+                register: 0,
+                space: 1,
+                flags: 0,
+                offset: 0,
+            },
+        );
     }
     assert!(bad.validate().is_err());
 }

@@ -108,7 +108,10 @@ impl<'a> BitReader<'a> {
     fn finish_remaining(mut self) -> Result<&'a [u8], ZlibError> {
         self.align_byte();
         let unread_bytes = usize::from(self.bit_count / 8);
-        let start = self.pos.checked_sub(unread_bytes).ok_or(ZlibError::Truncated)?;
+        let start = self
+            .pos
+            .checked_sub(unread_bytes)
+            .ok_or(ZlibError::Truncated)?;
         Ok(&self.data[start..])
     }
 }

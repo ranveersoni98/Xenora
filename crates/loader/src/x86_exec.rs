@@ -1047,21 +1047,25 @@ pub fn execute(
         // Use the shared guest write path (permissions, sparse/physical backing,
         // guard pages, code invalidation), never host pointers or a NOP.
         Op::Clzero => {
-            let raw = if insn.addr32 { cpu.gpr[RAX] as u32 as u64 } else { cpu.gpr[RAX] };
+            let raw = if insn.addr32 {
+                cpu.gpr[RAX] as u32 as u64
+            } else {
+                cpu.gpr[RAX]
+            };
             let at = raw & !63u64;
             if !canonical_access(at, 64) {
                 return Err(ExitReason::GeneralProtection);
             }
-            memory.guest_write_bytes(at, &[0u8; 64]).map_err(ExitReason::MemoryFault)?;
+            memory
+                .guest_write_bytes(at, &[0u8; 64])
+                .map_err(ExitReason::MemoryFault)?;
         }
         Op::Clwb | Op::Clflushopt => {
             let RmOperand::Mem(operand) = rm_operand(insn)? else {
                 return Err(ExitReason::IllegalInstruction(0x66));
             };
             let _ = read_mem(memory, address(cpu, &operand), 1)?;
-            std::sync::atomic::fence(
-                std::sync::atomic::Ordering::SeqCst
-            );
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         }
         // PREFETCHh only moves data closer to the processor when the
         // implementation chooses to do so. It fetches no architectural state
@@ -1344,16 +1348,17 @@ fn divide(cpu: &mut CpuState, memory: &mut GuestMemory, insn: &Insn) -> Result<(
     Ok(())
 }
 
-
 // PHOENIX_V25_CLZERO: independently authored CPU fixtures.
 #[cfg(test)]
 mod phoenix_v25_clzero_tests {
     use super::*;
     use crate::memory::MemoryPermissions;
-    use crate::x86_decode::{decode, DecodeError};
+    use crate::x86_decode::{DecodeError, decode};
 
     fn decode_bytes(code: &[u8]) -> Result<Insn, DecodeError<()>> {
-        decode(0x1000, |at| code.get((at - 0x1000) as usize).copied().ok_or(()))
+        decode(0x1000, |at| {
+            code.get((at - 0x1000) as usize).copied().ok_or(())
+        })
     }
 
     #[test]
@@ -1367,10 +1372,15 @@ mod phoenix_v25_clzero_tests {
         assert_eq!(a32.op, Op::Clzero);
         assert_eq!(a32.len, 4);
         for code in [
-            &[0xf0, 0x0f, 1, 0xfc][..], &[0xf2, 0x0f, 1, 0xfc],
-            &[0xf3, 0x0f, 1, 0xfc], &[0x66, 0x0f, 1, 0xfc],
-            &[0x64, 0x0f, 1, 0xfc], &[0x48, 0x0f, 1, 0xfc],
-            &[0x0f, 1, 0xfb], &[0x0f, 1, 0xfd], &[0x0f, 1, 0x3c],
+            &[0xf0, 0x0f, 1, 0xfc][..],
+            &[0xf2, 0x0f, 1, 0xfc],
+            &[0xf3, 0x0f, 1, 0xfc],
+            &[0x66, 0x0f, 1, 0xfc],
+            &[0x64, 0x0f, 1, 0xfc],
+            &[0x48, 0x0f, 1, 0xfc],
+            &[0x0f, 1, 0xfb],
+            &[0x0f, 1, 0xfd],
+            &[0x0f, 1, 0x3c],
         ] {
             assert!(decode_bytes(code).is_err(), "unexpected form {code:02x?}");
         }
@@ -1380,8 +1390,17 @@ mod phoenix_v25_clzero_tests {
     #[test]
     fn phoenix_v25_clzero_alignment_state_and_address32() {
         let mut mem = GuestMemory::new();
-        mem.map_region_with_data(0x4000, 0x1000, MemoryPermissions::READ_WRITE, &[0xa5; 0x1000]).unwrap();
-        for (code, rax) in [(&[0x0f, 1, 0xfc][..], 0x4053u64), (&[0x67, 0x0f, 1, 0xfc][..], 0x1234_0000_0000_40c7)] {
+        mem.map_region_with_data(
+            0x4000,
+            0x1000,
+            MemoryPermissions::READ_WRITE,
+            &[0xa5; 0x1000],
+        )
+        .unwrap();
+        for (code, rax) in [
+            (&[0x0f, 1, 0xfc][..], 0x4053u64),
+            (&[0x67, 0x0f, 1, 0xfc][..], 0x1234_0000_0000_40c7),
+        ] {
             let insn = decode_bytes(code).unwrap();
             let mut cpu = CpuState::new(0x1000, 0x8000);
             cpu.gpr[RAX] = rax;
@@ -1404,7 +1423,13 @@ mod phoenix_v25_clzero_tests {
     #[test]
     fn phoenix_v25_clzero_fault_preserves_cpu_and_readonly_memory() {
         let mut mem = GuestMemory::new();
-        mem.map_region_with_data(0x5000, 0x1000, MemoryPermissions::READ_ONLY, &[0x7b; 0x1000]).unwrap();
+        mem.map_region_with_data(
+            0x5000,
+            0x1000,
+            MemoryPermissions::READ_ONLY,
+            &[0x7b; 0x1000],
+        )
+        .unwrap();
         let insn = decode_bytes(&[0x0f, 1, 0xfc]).unwrap();
         let mut cpu = CpuState::new(0x1000, 0x8000);
         for rax in [0x5001, 0x9001, 0x0000_8000_0000_0000] {

@@ -81,7 +81,9 @@ fn prepare_render_pipeline_validates_caches_and_renders() {
         "vertex_main",
         "fragment_main",
     );
-    let p1 = gpu.prepare_render_pipeline(&desc).expect("prepare pipeline");
+    let p1 = gpu
+        .prepare_render_pipeline(&desc)
+        .expect("prepare pipeline");
     assert_eq!(p1.vertex_buffer_slots, vec![0, 1]);
     assert_eq!(gpu.prepared_pipeline_cache_len(), 1);
 

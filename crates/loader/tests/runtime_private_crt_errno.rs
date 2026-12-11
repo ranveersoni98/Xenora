@@ -32,49 +32,26 @@ fn private_errno_and_integer_conversions() {
 
     g.memory.write_bytes(SCRATCH, b" -1234abc\0").unwrap();
 
-    assert_eq!(
-        g.call("_o_atol", &[SCRATCH]) as i32,
-        -1234
-    );
+    assert_eq!(g.call("_o_atol", &[SCRATCH]) as i32, -1234);
 
     g.memory.write_bytes(SCRATCH, b"99999999999\0").unwrap();
 
-    assert_eq!(
-        g.call("_o_atol", &[SCRATCH]) as i32,
-        i32::MAX
-    );
+    assert_eq!(g.call("_o_atol", &[SCRATCH]) as i32, i32::MAX);
 
     assert_eq!(g.memory.read_u32(private).unwrap(), 34);
     assert_eq!(g.memory.read_u32(public).unwrap(), 77);
 
-    for (i, word) in "-2147483649".encode_utf16()
-        .chain([0]).enumerate()
-    {
-        g.memory.write_u16(
-            SCRATCH + 2 * i as u64, word
-        ).unwrap();
+    for (i, word) in "-2147483649".encode_utf16().chain([0]).enumerate() {
+        g.memory.write_u16(SCRATCH + 2 * i as u64, word).unwrap();
     }
 
-    assert_eq!(
-        g.call("_o__wtoi", &[SCRATCH]) as i32,
-        i32::MIN
-    );
+    assert_eq!(g.call("_o__wtoi", &[SCRATCH]) as i32, i32::MIN);
 
-    for (address, text) in [
-        (SCRATCH, "XeNoRa"),
-        (SCRATCH + 64, "xenora"),
-    ] {
-        for (i, word) in text.encode_utf16()
-            .chain([0]).enumerate()
-        {
-            g.memory.write_u16(
-                address + 2 * i as u64, word
-            ).unwrap();
+    for (address, text) in [(SCRATCH, "XeNoRa"), (SCRATCH + 64, "xenora")] {
+        for (i, word) in text.encode_utf16().chain([0]).enumerate() {
+            g.memory.write_u16(address + 2 * i as u64, word).unwrap();
         }
     }
 
-    assert_eq!(
-        g.call("_o__wcsicmp", &[SCRATCH, SCRATCH + 64]),
-        0
-    );
+    assert_eq!(g.call("_o__wcsicmp", &[SCRATCH, SCRATCH + 64]), 0);
 }

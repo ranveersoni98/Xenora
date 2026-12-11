@@ -191,6 +191,9 @@ fn registry_write_api_set_preserves_invalid_argument_failures() {
         (REGISTRY_API, "RegSetValueExW"),
     ];
     let mut guest = Guest::new(IMPORTS, &[]);
-    assert_eq!(guest.call("RegCreateKeyExW", &[HKCU, 0, 0, 0, 0, 0, 0, 0, 0]), 87);
+    assert_eq!(
+        guest.call("RegCreateKeyExW", &[HKCU, 0, 0, 0, 0, 0, 0, 0, 0]),
+        87
+    );
     assert_eq!(guest.call("RegSetValueExW", &[HKCU, 0, 1, 4, 0, 4]), 87);
 }

@@ -101,12 +101,19 @@ fn validate_event_data(context: &mut ServiceContext<'_>, count: u32, data: u64) 
         return Ok(ERROR_INVALID_PARAMETER);
     }
     for index in 0..count {
-        let base = data.checked_add(16 * u64::from(index)).ok_or_else(|| fault(MemoryError::Overflow))?;
+        let base = data
+            .checked_add(16 * u64::from(index))
+            .ok_or_else(|| fault(MemoryError::Overflow))?;
         let pointer = context.memory.read_u64(base).map_err(fault)?;
-        let size_at = base.checked_add(8).ok_or_else(|| fault(MemoryError::Overflow))?;
+        let size_at = base
+            .checked_add(8)
+            .ok_or_else(|| fault(MemoryError::Overflow))?;
         let size = context.memory.read_u32(size_at).map_err(fault)?;
         if size != 0 {
-            context.memory.validate_access(pointer, size as usize, "read").map_err(fault)?;
+            context
+                .memory
+                .validate_access(pointer, size as usize, "read")
+                .map_err(fault)?;
         }
     }
     Ok(ERROR_SUCCESS)
@@ -191,7 +198,9 @@ pub(crate) fn event_write(
         .read_bytes(descriptor, &mut fixed)
         .map_err(fault)?;
     let status = validate_event_data(context, count, data)?;
-    if status != ERROR_SUCCESS { return Ok(status); }
+    if status != ERROR_SUCCESS {
+        return Ok(status);
+    }
     capture_local_event(context, handle, fixed, None, None, count, data)
 }
 
@@ -227,7 +236,9 @@ pub(crate) fn event_write_transfer(
         }
     }
     let status = validate_event_data(context, count, data)?;
-    if status != ERROR_SUCCESS { return Ok(status); }
+    if status != ERROR_SUCCESS {
+        return Ok(status);
+    }
     capture_local_event(context, handle, fixed, activity_id, related_id, count, data)
 }
 
@@ -330,42 +341,159 @@ pub(crate) fn uuid_create(context: &mut ServiceContext<'_>, output: u64) -> Outc
 }
 
 // PHOENIX 199: classic registration lifetime and validated write-ex path.
-pub(super) fn register_batch199(r:&mut crate::imports::ImportRegistry,state:&std::sync::Arc<ServicesState>){
+pub(super) fn register_batch199(
+    r: &mut crate::imports::ImportRegistry,
+    state: &std::sync::Arc<ServicesState>,
+) {
     use crate::imports::ServiceStatus;
-    use std::sync::{Arc,Mutex};
-    const C:&str="api-ms-win-eventing-classicprovider-l1-1-0.dll";
-    let regs=Arc::new(Mutex::new(BTreeMap::<u64,Vec<u64>>::new()));
-    macro_rules! bind{($m:expr,$n:expr,$f:expr)=>{if r.binding($m,$n).is_none(){r.register_with_status($m,$n,ServiceStatus::Partial,$f);}};}
-    let t=Arc::clone(&regs);bind!(C,"RegisterTraceGuidsW",move |a,_,m|{
-        let entries=a.get(4,m).map_err(fault)?;let mof=a.get(5,m).map_err(fault)?;let resource=a.get(6,m).map_err(fault)?;let out=a.get(7,m).map_err(fault)?;
-        let n=a.r9 as u32 as usize;if n>64||a.r8==0||out==0||mof!=0||resource!=0||!m.can_read(a.r8,16)||!m.can_write(out,8)||(n!=0&&(entries==0||!m.can_read(entries,n*16)||!m.can_write(entries,n*16))){return Ok(87);}
-        if a.rcx!=0&&m.fetch_instruction_byte(a.rcx).is_err(){return Ok(87);}
+    use std::sync::{Arc, Mutex};
+    const C: &str = "api-ms-win-eventing-classicprovider-l1-1-0.dll";
+    let regs = Arc::new(Mutex::new(BTreeMap::<u64, Vec<u64>>::new()));
+    macro_rules! bind {
+        ($m:expr,$n:expr,$f:expr) => {
+            if r.binding($m, $n).is_none() {
+                r.register_with_status($m, $n, ServiceStatus::Partial, $f);
+            }
+        };
+    }
+    let t = Arc::clone(&regs);
+    bind!(C, "RegisterTraceGuidsW", move |a, _, m| {
+        let entries = a.get(4, m).map_err(fault)?;
+        let mof = a.get(5, m).map_err(fault)?;
+        let resource = a.get(6, m).map_err(fault)?;
+        let out = a.get(7, m).map_err(fault)?;
+        let n = a.r9 as u32 as usize;
+        if n > 64
+            || a.r8 == 0
+            || out == 0
+            || mof != 0
+            || resource != 0
+            || !m.can_read(a.r8, 16)
+            || !m.can_write(out, 8)
+            || (n != 0
+                && (entries == 0 || !m.can_read(entries, n * 16) || !m.can_write(entries, n * 16)))
+        {
+            return Ok(87);
+        }
+        if a.rcx != 0 && m.fetch_instruction_byte(a.rcx).is_err() {
+            return Ok(87);
+        }
         // Controller enable callbacks are outside this passive-registration subset.
-        let mut guid=[0;16];m.read_bytes(a.r8,&mut guid).map_err(fault)?;if guid==[0;16]{return Ok(87);}
-        for i in 0..n{let p=m.read_u64(entries+16*i as u64).map_err(fault)?;if p==0||!m.can_read(p,16){return Ok(87);}}
-        let mut t=t.lock().expect("classic ETW");if t.len()>=128{return Ok(8);}
-        let id=NEXT_TOKEN.fetch_add(1,Ordering::Relaxed);let mut handles=Vec::new();
-        for i in 0..n{let h=NEXT_TOKEN.fetch_add(1,Ordering::Relaxed);m.write_u64(entries+16*i as u64+8,h).map_err(fault)?;handles.push(h);}
-        m.write_u64(out,id).map_err(fault)?;t.insert(id,handles);Ok(0)
-    });
-    let t=Arc::clone(&regs);bind!(C,"UnregisterTraceGuids",move |a,_,_|Ok(if t.lock().expect("classic ETW").remove(&a.rcx).is_some(){0}else{6}));
-    let st=Arc::clone(state);bind!(C,"GetTraceLoggerHandle",move |a,c,m|{
-        if a.rcx==0||!m.can_read(a.rcx,48)||m.read_u32(a.rcx).map_err(fault)?<48{return st.fail(c.gs_base,87,u64::MAX);}
-        let h=m.read_u64(a.rcx+8).map_err(fault)?;if st.classic_trace_settings199(h).is_none(){return st.fail(c.gs_base,6,u64::MAX);}Ok(h)
-    });
-    let st=Arc::clone(state);bind!(C,"GetTraceEnableFlags",move |a,c,_|match st.classic_trace_settings199(a.rcx){Some((flags,_))=>{st.set_last_error(c.gs_base,0);Ok(flags as u64)},None=>st.fail(c.gs_base,6,0)});
-    let st=Arc::clone(state);bind!(C,"GetTraceEnableLevel",move |a,c,_|match st.classic_trace_settings199(a.rcx){Some((_,level))=>{st.set_last_error(c.gs_base,0);Ok(level as u64)},None=>st.fail(c.gs_base,6,0)});
-    let st=Arc::clone(state);bind!("api-ms-win-eventing-provider-l1-1-0.dll","EventWriteEx",move |a,_,m|{
-        if !eventing(&st).providers.contains_key(&a.rcx){return Ok(6);}
-        let flags=a.r9 as u32;let activity=a.get(4,m).map_err(fault)?;let related=a.get(5,m).map_err(fault)?;let n=a.get(6,m).map_err(fault)? as u32;let data=a.get(7,m).map_err(fault)?;
-        if flags!=0{return Ok(50);}if a.rdx==0||!m.can_read(a.rdx,16)||n>128||(n!=0&&(data==0||!m.can_read(data,n as usize*16))){return Ok(87);}
-        for p in [activity,related]{if p!=0&&!m.can_read(p,16){return Ok(87);}}
-        let mut total=0usize;for i in 0..n as u64{let p=data+16*i;let ptr=m.read_u64(p).map_err(fault)?;let len=m.read_u32(p+8).map_err(fault)? as usize;total=total.saturating_add(len);if total>65536{return Ok(234);}if len!=0&&!m.can_read(ptr,len){return Ok(87);}}
-        // Matches existing manifest ETW: no controller/listener delivery.
+        let mut guid = [0; 16];
+        m.read_bytes(a.r8, &mut guid).map_err(fault)?;
+        if guid == [0; 16] {
+            return Ok(87);
+        }
+        for i in 0..n {
+            let p = m.read_u64(entries + 16 * i as u64).map_err(fault)?;
+            if p == 0 || !m.can_read(p, 16) {
+                return Ok(87);
+            }
+        }
+        let mut t = t.lock().expect("classic ETW");
+        if t.len() >= 128 {
+            return Ok(8);
+        }
+        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let h = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+            m.write_u64(entries + 16 * i as u64 + 8, h).map_err(fault)?;
+            handles.push(h);
+        }
+        m.write_u64(out, id).map_err(fault)?;
+        t.insert(id, handles);
         Ok(0)
     });
+    let t = Arc::clone(&regs);
+    bind!(C, "UnregisterTraceGuids", move |a, _, _| Ok(
+        if t.lock().expect("classic ETW").remove(&a.rcx).is_some() {
+            0
+        } else {
+            6
+        }
+    ));
+    let st = Arc::clone(state);
+    bind!(C, "GetTraceLoggerHandle", move |a, c, m| {
+        if a.rcx == 0 || !m.can_read(a.rcx, 48) || m.read_u32(a.rcx).map_err(fault)? < 48 {
+            return st.fail(c.gs_base, 87, u64::MAX);
+        }
+        let h = m.read_u64(a.rcx + 8).map_err(fault)?;
+        if st.classic_trace_settings199(h).is_none() {
+            return st.fail(c.gs_base, 6, u64::MAX);
+        }
+        Ok(h)
+    });
+    let st = Arc::clone(state);
+    bind!(
+        C,
+        "GetTraceEnableFlags",
+        move |a, c, _| match st.classic_trace_settings199(a.rcx) {
+            Some((flags, _)) => {
+                st.set_last_error(c.gs_base, 0);
+                Ok(flags as u64)
+            }
+            None => st.fail(c.gs_base, 6, 0),
+        }
+    );
+    let st = Arc::clone(state);
+    bind!(
+        C,
+        "GetTraceEnableLevel",
+        move |a, c, _| match st.classic_trace_settings199(a.rcx) {
+            Some((_, level)) => {
+                st.set_last_error(c.gs_base, 0);
+                Ok(level as u64)
+            }
+            None => st.fail(c.gs_base, 6, 0),
+        }
+    );
+    let st = Arc::clone(state);
+    bind!(
+        "api-ms-win-eventing-provider-l1-1-0.dll",
+        "EventWriteEx",
+        move |a, _, m| {
+            if !eventing(&st).providers.contains_key(&a.rcx) {
+                return Ok(6);
+            }
+            let flags = a.r9 as u32;
+            let activity = a.get(4, m).map_err(fault)?;
+            let related = a.get(5, m).map_err(fault)?;
+            let n = a.get(6, m).map_err(fault)? as u32;
+            let data = a.get(7, m).map_err(fault)?;
+            if flags != 0 {
+                return Ok(50);
+            }
+            if a.rdx == 0
+                || !m.can_read(a.rdx, 16)
+                || n > 128
+                || (n != 0 && (data == 0 || !m.can_read(data, n as usize * 16)))
+            {
+                return Ok(87);
+            }
+            for p in [activity, related] {
+                if p != 0 && !m.can_read(p, 16) {
+                    return Ok(87);
+                }
+            }
+            let mut total = 0usize;
+            for i in 0..n as u64 {
+                let p = data + 16 * i;
+                let ptr = m.read_u64(p).map_err(fault)?;
+                let len = m.read_u32(p + 8).map_err(fault)? as usize;
+                total = total.saturating_add(len);
+                if total > 65536 {
+                    return Ok(234);
+                }
+                if len != 0 && !m.can_read(ptr, len) {
+                    return Ok(87);
+                }
+            }
+            // Matches existing manifest ETW: no controller/listener delivery.
+            Ok(0)
+        }
+    );
 }
-
 
 // PHOENIX XI: local capture. This is opt-in diagnostic instrumentation,
 // not an ETW controller session or a Gaming Services wire interface.
@@ -385,7 +513,9 @@ impl ServicesState {
     /// Explicit per-session diagnostics for an authored provider GUID only.
     /// No events are uploaded or forwarded to the host OS.
     pub fn enable_local_event_capture(&self, provider: [u8; 16]) -> bool {
-        if provider == [0; 16] { return false; }
+        if provider == [0; 16] {
+            return false;
+        }
         let mut state = eventing(self);
         if state.local_capture.contains_key(&provider) || state.local_capture.len() >= 8 {
             return false;
@@ -395,8 +525,11 @@ impl ServicesState {
     }
 
     pub fn drain_local_event_capture(&self, provider: [u8; 16]) -> Vec<LocalEventRecord> {
-        eventing(self).local_capture.get_mut(&provider)
-            .map(|q| q.drain(..).collect()).unwrap_or_default()
+        eventing(self)
+            .local_capture
+            .get_mut(&provider)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub fn disable_local_event_capture(&self, provider: [u8; 16]) -> bool {
@@ -405,34 +538,62 @@ impl ServicesState {
 }
 
 fn capture_local_event(
-    context: &mut ServiceContext<'_>, handle: u64, descriptor: [u8; 16],
-    activity: Option<[u8; 16]>, related: Option<[u8; 16]>, count: u32, data: u64,
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+    descriptor: [u8; 16],
+    activity: Option<[u8; 16]>,
+    related: Option<[u8; 16]>,
+    count: u32,
+    data: u64,
 ) -> Outcome<u32> {
     let provider = {
         let state = eventing(context.state);
-        let Some(&guid) = state.providers.get(&handle) else { return Ok(ERROR_INVALID_HANDLE); };
-        if !state.local_capture.contains_key(&guid) { return Ok(ERROR_SUCCESS); }
+        let Some(&guid) = state.providers.get(&handle) else {
+            return Ok(ERROR_INVALID_HANDLE);
+        };
+        if !state.local_capture.contains_key(&guid) {
+            return Ok(ERROR_SUCCESS);
+        }
         guid
     };
     let mut payloads = Vec::with_capacity(count as usize);
     let mut total = 0usize;
     for index in 0..count {
-        let at = data.checked_add(16 * u64::from(index))
+        let at = data
+            .checked_add(16 * u64::from(index))
             .ok_or_else(|| fault(MemoryError::Overflow))?;
         let ptr = context.memory.read_u64(at).map_err(fault)?;
-        let size_at = at.checked_add(8).ok_or_else(|| fault(MemoryError::Overflow))?;
+        let size_at = at
+            .checked_add(8)
+            .ok_or_else(|| fault(MemoryError::Overflow))?;
         let len = context.memory.read_u32(size_at).map_err(fault)? as usize;
-        total = total.checked_add(len).ok_or_else(|| fault(MemoryError::Overflow))?;
-        if total > LOCAL_CAPTURE_MAX_BYTES { return Ok(234); }
+        total = total
+            .checked_add(len)
+            .ok_or_else(|| fault(MemoryError::Overflow))?;
+        if total > LOCAL_CAPTURE_MAX_BYTES {
+            return Ok(234);
+        }
         let mut bytes = vec![0; len];
-        if len != 0 { context.memory.read_bytes(ptr, &mut bytes).map_err(fault)?; }
+        if len != 0 {
+            context.memory.read_bytes(ptr, &mut bytes).map_err(fault)?;
+        }
         payloads.push(bytes);
     }
     let mut state = eventing(context.state);
-    if state.providers.get(&handle) != Some(&provider) { return Ok(ERROR_INVALID_HANDLE); }
+    if state.providers.get(&handle) != Some(&provider) {
+        return Ok(ERROR_INVALID_HANDLE);
+    }
     if let Some(queue) = state.local_capture.get_mut(&provider) {
-        if queue.len() >= LOCAL_CAPTURE_MAX_RECORDS { queue.pop_front(); }
-        queue.push_back(LocalEventRecord { provider, descriptor, activity, related, payloads });
+        if queue.len() >= LOCAL_CAPTURE_MAX_RECORDS {
+            queue.pop_front();
+        }
+        queue.push_back(LocalEventRecord {
+            provider,
+            descriptor,
+            activity,
+            related,
+            payloads,
+        });
     }
     Ok(ERROR_SUCCESS)
 }
@@ -448,38 +609,59 @@ mod phoenix_xi_tests {
     fn phoenix_xi_capture_is_opt_in_and_copies_payload() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         let guid = [0x47; 16];
         memory.write_bytes(0x10000, &guid).unwrap();
-        memory.write_bytes(0x10100, &[0x12;16]).unwrap();
+        memory.write_bytes(0x10100, &[0x12; 16]).unwrap();
         memory.write_u64(0x10200, 0x10300).unwrap();
         memory.write_u32(0x10208, 3).unwrap();
         memory.write_bytes(0x10300, b"abc").unwrap();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
         assert_eq!(event_register(&mut ctx, 0x10000, 0, 0, 0x10020).unwrap(), 0);
         let handle = ctx.memory.read_u64(0x10020).unwrap();
-        assert_eq!(event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(), 0);
+        assert_eq!(
+            event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(),
+            0
+        );
         assert!(state.drain_local_event_capture(guid).is_empty());
         assert!(state.enable_local_event_capture(guid));
         assert!(!state.enable_local_event_capture(guid));
-        assert_eq!(event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(), 0);
+        assert_eq!(
+            event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(),
+            0
+        );
         ctx.memory.write_bytes(0x10300, b"xyz").unwrap();
         let records = state.drain_local_event_capture(guid);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].payloads, vec![b"abc".to_vec()]);
-        assert_eq!(records[0].descriptor, [0x12;16]);
+        assert_eq!(records[0].descriptor, [0x12; 16]);
         assert!(state.disable_local_event_capture(guid));
         assert_eq!(event_unregister(&mut ctx, handle).unwrap(), 0);
-        assert_eq!(event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(), 6);
+        assert_eq!(
+            event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(),
+            6
+        );
     }
 
     #[test]
     fn phoenix_xi_failed_registration_does_not_leak_provider() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         memory.write_bytes(0x10000, &[0x47; 16]).unwrap();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
         assert!(event_register(&mut ctx, 0x10000, 0, 0, 0x20000).is_err());
         assert!(eventing(&state).providers.is_empty());
     }
@@ -496,14 +678,26 @@ mod phoenix_xvii_batch02_event_tests {
     fn phoenix_xvii_batch02_event_payload_rejects_unmapped_interior() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
-        memory.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE).unwrap();
-        memory.map_region(0x22000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x20000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x22000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         memory.write_u64(0x10000, 0x20fff).unwrap();
         memory.write_u32(0x10008, 4098).unwrap();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
         assert!(validate_event_data(&mut ctx, 1, 0x10000).is_err());
-        ctx.memory.map_region(0x21000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        ctx.memory
+            .map_region(0x21000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         assert_eq!(validate_event_data(&mut ctx, 1, 0x10000), Ok(ERROR_SUCCESS));
     }
 
@@ -511,8 +705,14 @@ mod phoenix_xvii_batch02_event_tests {
     fn phoenix_xvii_batch02_event_activity_failure_preserves_thread_state() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
-        memory.map_region_with_data(0x10000, 16, MemoryPermissions::READ_EXECUTE, &[0x77; 16]).unwrap();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        memory
+            .map_region_with_data(0x10000, 16, MemoryPermissions::READ_EXECUTE, &[0x77; 16])
+            .unwrap();
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
         eventing(&state).activities.insert(1, [0x11; 16]);
         assert!(event_activity_id_control(&mut ctx, 4, 0x10000).is_err());
         assert_eq!(eventing(&state).activities.get(&1), Some(&[0x11; 16]));

@@ -25,10 +25,13 @@ fn legacy_wide_integer_and_narrow_string() {
     format(&mut g, "sample:%d:%d:%hs");
     g.memory.write_bytes(STRING, b"fixture\0").unwrap();
     g.memory.write_u64(VA, 123).unwrap();
-    g.memory.write_u64(VA+8, (-45i32) as u32 as u64).unwrap();
-    g.memory.write_u64(VA+16, STRING).unwrap();
+    g.memory.write_u64(VA + 8, (-45i32) as u32 as u64).unwrap();
+    g.memory.write_u64(VA + 16, STRING).unwrap();
     let expected = "sample:123:-45:fixture";
-    assert_eq!(g.call(SYMBOL, &[0x1d, OUT, 259, FORMAT, 0, VA]), expected.len() as u64);
+    assert_eq!(
+        g.call(SYMBOL, &[0x1d, OUT, 259, FORMAT, 0, VA]),
+        expected.len() as u64
+    );
     assert_text(&g, expected);
 }
 #[test]
@@ -36,7 +39,7 @@ fn legacy_far_and_near_integer_modifiers() {
     let mut g = Guest::new(IMPORTS, &[]);
     format(&mut g, "%Fd:%Nd");
     g.memory.write_u64(VA, 42).unwrap();
-    g.memory.write_u64(VA+8, 7).unwrap();
+    g.memory.write_u64(VA + 8, 7).unwrap();
     assert_eq!(g.call(SYMBOL, &[0x1d, OUT, 32, FORMAT, 0, VA]), 4);
     assert_text(&g, "42:7");
 }

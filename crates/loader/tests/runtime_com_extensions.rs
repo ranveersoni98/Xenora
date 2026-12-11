@@ -428,7 +428,6 @@ fn com_extension_rejects_foreign_objects_without_fabricating_marshaling() {
     guest.call("CoUninitialize", &[]);
 }
 
-
 #[test]
 fn phoenix216_implicit_mta_activation_lifetime() {
     let mut guest = Guest::new(IMPORTS, &routines());
@@ -437,7 +436,10 @@ fn phoenix216_implicit_mta_activation_lifetime() {
     let object = OUT + 0x28;
     let args = [class, 0, 1, iid, object];
     guest.memory.write_bytes(class, &[0x7b; 16]).unwrap();
-    guest.memory.write_bytes(iid, &guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46])).unwrap();
+    guest
+        .memory
+        .write_bytes(iid, &guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]))
+        .unwrap();
     assert_eq!(guest.call("CoCreateInstance", &args), CO_E_NOTINITIALIZED);
     assert_eq!(guest.call("CoIncrementMTAUsage", &[OUT + 0x10]), S_OK);
     let first = guest.u64_at(OUT + 0x10);
@@ -462,6 +464,9 @@ fn phoenix216_implicit_mta_activation_lifetime() {
     assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
     assert_eq!(guest.u32_at(OUT + 8), 1);
     assert_eq!(guest.call("CoDecrementMTAUsage", &[second]), S_OK);
-    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), CO_E_NOTINITIALIZED);
+    assert_eq!(
+        guest.call("CoGetApartmentType", &[OUT, OUT + 8]),
+        CO_E_NOTINITIALIZED
+    );
     assert_eq!(guest.call("CoCreateInstance", &args), CO_E_NOTINITIALIZED);
 }

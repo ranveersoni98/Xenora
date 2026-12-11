@@ -512,13 +512,27 @@ pub(super) fn reg_close_typed(state: &ServicesState, key: u64) -> u64 {
     )
 }
 
-fn phoenix_lookup(r:&GuestRegistry,m:&GuestMemory,key:u64,sub:u64,name:u64)->RegistryResult<u32>{
-    let (root,parent,access)=r.key(key)?;
-    if access & KEY_QUERY_VALUE==0 {return Err(ERROR_ACCESS_DENIED.into());}
-    if root!=HKCU {return Err(ERROR_FILE_NOT_FOUND.into());}
-    let path=relative_path(parent,&read_name(m,sub,true)?)?;
-    let name=canonical_name(&read_name(m,name,true)?);
-    r.keys.get(&path).and_then(|v|v.get(&name)).copied().ok_or(ERROR_FILE_NOT_FOUND.into())
+fn phoenix_lookup(
+    r: &GuestRegistry,
+    m: &GuestMemory,
+    key: u64,
+    sub: u64,
+    name: u64,
+) -> RegistryResult<u32> {
+    let (root, parent, access) = r.key(key)?;
+    if access & KEY_QUERY_VALUE == 0 {
+        return Err(ERROR_ACCESS_DENIED.into());
+    }
+    if root != HKCU {
+        return Err(ERROR_FILE_NOT_FOUND.into());
+    }
+    let path = relative_path(parent, &read_name(m, sub, true)?)?;
+    let name = canonical_name(&read_name(m, name, true)?);
+    r.keys
+        .get(&path)
+        .and_then(|v| v.get(&name))
+        .copied()
+        .ok_or(ERROR_FILE_NOT_FOUND.into())
 }
 
 // PHOENIX XXIV: documented RegGetValueW flags and lookup precedence.
@@ -530,15 +544,21 @@ const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
 
 fn phoenix_get_flags(flags: u32, data: u64, size: u64) -> RegistryResult<()> {
     // Separate registry views remain outside the isolated HKCU model.
-    if flags & !(RRF_TYPE_MASK | RRF_NOEXPAND | RRF_ZEROONFAILURE) != 0
-        || (data != 0 && size == 0) {
+    if flags & !(RRF_TYPE_MASK | RRF_NOEXPAND | RRF_ZEROONFAILURE) != 0 || (data != 0 && size == 0)
+    {
         return Err(ERROR_INVALID_PARAMETER.into());
     }
     Ok(())
 }
 
-fn phoenix_get_dword(r: &GuestRegistry, m: &GuestMemory, key: u64, sub: u64,
-    name: u64, flags: u32) -> RegistryResult<u32> {
+fn phoenix_get_dword(
+    r: &GuestRegistry,
+    m: &GuestMemory,
+    key: u64,
+    sub: u64,
+    name: u64,
+    flags: u32,
+) -> RegistryResult<u32> {
     // A type restriction applies to a value that actually exists.
     let value = phoenix_lookup(r, m, key, sub, name)?;
     let mask = flags & RRF_TYPE_MASK;
@@ -548,156 +568,346 @@ fn phoenix_get_dword(r: &GuestRegistry, m: &GuestMemory, key: u64, sub: u64,
     Ok(value)
 }
 
-fn phoenix_get_zero_on_failure(m: &mut GuestMemory, flags: u32, data: u64,
-    capacity: u32, result: &RegistryResult<()>) -> Result<(), ExitReason> {
-    if matches!(result, Err(RegistryError::Status(_))) && flags & RRF_ZEROONFAILURE != 0
-        && data != 0 && capacity != 0 {
-        if capacity > 1_048_576 { return Err(ExitReason::IllegalInstruction(0xfe)); }
-        m.check_write(data, capacity as usize).map_err(ExitReason::MemoryFault)?;
-        m.write_bytes(data, &vec![0; capacity as usize]).map_err(ExitReason::MemoryFault)?;
+fn phoenix_get_zero_on_failure(
+    m: &mut GuestMemory,
+    flags: u32,
+    data: u64,
+    capacity: u32,
+    result: &RegistryResult<()>,
+) -> Result<(), ExitReason> {
+    if matches!(result, Err(RegistryError::Status(_)))
+        && flags & RRF_ZEROONFAILURE != 0
+        && data != 0
+        && capacity != 0
+    {
+        if capacity > 1_048_576 {
+            return Err(ExitReason::IllegalInstruction(0xfe));
+        }
+        m.check_write(data, capacity as usize)
+            .map_err(ExitReason::MemoryFault)?;
+        m.write_bytes(data, &vec![0; capacity as usize])
+            .map_err(ExitReason::MemoryFault)?;
     }
     Ok(())
 }
 
-pub(super) fn register_phoenix_registry(registry:&mut crate::imports::ImportRegistry,state:&std::sync::Arc<ServicesState>){
+pub(super) fn register_phoenix_registry(
+    registry: &mut crate::imports::ImportRegistry,
+    state: &std::sync::Arc<ServicesState>,
+) {
     use crate::imports::ServiceStatus;
-    const GET:&str="api-ms-win-core-registry-l1-1-0.dll";
-    const DEL:&str="api-ms-win-core-registry-l2-1-0.dll";
-    const MULTI:&str="api-ms-win-core-registry-l1-1-2.dll";
-    let st=std::sync::Arc::clone(state);
-    registry.register_with_status(GET,"RegGetValueW",ServiceStatus::Partial,move |a,c,m|{
-        let ty=a.get(4,m).map_err(ExitReason::MemoryFault)?;
-        let data=a.get(5,m).map_err(ExitReason::MemoryFault)?;
-        let size=a.get(6,m).map_err(ExitReason::MemoryFault)?;
-        let flags=a.r9 as u32;
-        let capacity=if data!=0 && size!=0 {m.read_u32(size).map_err(ExitReason::MemoryFault)?} else {0};
-        let result=(||->RegistryResult<()> {
-            phoenix_get_flags(flags, data, size)?;
-            let value=phoenix_get_dword(&st.guest_registry().lock().expect("guest registry"),m,a.rcx,a.rdx,a.r8,flags)?;
-            if ty!=0 {m.check_write(ty,4)?;}
-            if size!=0 {m.check_write(size,4)?;}
-            if data!=0 && capacity>=4 {m.check_write(data,4)?;}
-            if ty!=0 {m.write_u32(ty,REG_DWORD)?;}
-            if size!=0 {m.write_u32(size,4)?;}
-            if data!=0 {
-                if capacity<4 {return Err(ERROR_MORE_DATA.into());}
-                m.write_u32(data,value)?;
-            }
-            Ok(())
-        })();
-        phoenix_get_zero_on_failure(m, flags, data, capacity, &result)?;
-        status(&st,c.gs_base,result)
-    });
-    let st=std::sync::Arc::clone(state);
-    registry.register_with_status(DEL,"RegDeleteKeyW",ServiceStatus::Partial,move |a,c,m|{
-        let mut r=st.guest_registry().lock().expect("guest registry");
-        let result=(||->RegistryResult<()> {
-            let (root,parent,access)=r.key(a.rcx)?;
-            if root!=HKCU || access&KEY_SET_VALUE==0 {return Err(ERROR_ACCESS_DENIED.into());}
-            let sub=read_name(m,a.rdx,true)?;
-            if sub.is_empty(){return Err(ERROR_INVALID_PARAMETER.into());}
-            let path=relative_path(parent,&sub)?;
-            let prefix=format!("{path}\\");
-            if !r.keys.contains_key(&path){return Err(ERROR_FILE_NOT_FOUND.into());}
-            // Deletion of keys that are still open, or that have children,
-            // is outside this bounded model; do not invalidate live handles.
-            if r.keys.keys().any(|p|p.starts_with(&prefix)) || r.handles.values().any(|h|h.path==path) {
-                return Err(ERROR_ACCESS_DENIED.into());
-            }
-            let removed=r.keys.remove(&path).expect("checked registry key");
-            r.value_count-=removed.len();
-            Ok(())
-        })();
-        status(&st,c.gs_base,result)
-    });
-    let st=std::sync::Arc::clone(state);
-    registry.register_with_status(MULTI,"RegQueryMultipleValuesW",ServiceStatus::Partial,move |a,c,m|{
-        let size=a.get(4,m).map_err(ExitReason::MemoryFault)?;
-        let result=(||->RegistryResult<()> {
-            let count=a.r8 as u32 as usize;
-            if size==0 || count==0 || count>MAX_VALUES || a.rdx==0 {return Err(ERROR_INVALID_PARAMETER.into());}
-            let capacity=m.read_u32(size)?;
-            m.check_write(size,4)?;
-            // VALENTW (x64): name 0, length 8, value pointer 16, type 24.
-            m.validate_access(a.rdx,count*32,"write")?;
-            let r=st.guest_registry().lock().expect("guest registry");
-            let mut values=Vec::with_capacity(count);
-            for i in 0..count {
-                let e=a.rdx.checked_add(i as u64*32).ok_or(MemoryError::Overflow)?;
-                values.push(phoenix_lookup(&r,m,a.rcx,0,m.read_u64(e)?)?);
-            }
-            let needed=(count*4) as u32;
-            if a.r9==0 || capacity<needed {
-                m.write_u32(size,needed)?;
-                return Err(ERROR_MORE_DATA.into());
-            }
-            m.check_write(a.r9,needed as usize)?;
-            // Avoid publishing inconsistent results for overlapping buffers.
-            let desc_end=a.rdx.checked_add(count as u64*32).ok_or(MemoryError::Overflow)?;
-            let data_end=a.r9.checked_add(u64::from(needed)).ok_or(MemoryError::Overflow)?;
-            let size_end=size.checked_add(4).ok_or(MemoryError::Overflow)?;
-            if (a.rdx<data_end && a.r9<desc_end) || (size<desc_end && a.rdx<size_end) || (size<data_end && a.r9<size_end) {
-                return Err(ERROR_INVALID_PARAMETER.into());
-            }
-            for (i,value) in values.into_iter().enumerate(){
-                let e=a.rdx+i as u64*32;
-                let ptr=a.r9+i as u64*4;
-                m.write_u32(ptr,value)?;
-                m.write_u32(e+8,4)?;
-                m.write_u64(e+16,ptr)?;
-                m.write_u32(e+24,REG_DWORD)?;
-            }
-            m.write_u32(size,needed)?;
-            Ok(())
-        })();
-        status(&st,c.gs_base,result)
-    });
+    const GET: &str = "api-ms-win-core-registry-l1-1-0.dll";
+    const DEL: &str = "api-ms-win-core-registry-l2-1-0.dll";
+    const MULTI: &str = "api-ms-win-core-registry-l1-1-2.dll";
+    let st = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        GET,
+        "RegGetValueW",
+        ServiceStatus::Partial,
+        move |a, c, m| {
+            let ty = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            let data = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+            let size = a.get(6, m).map_err(ExitReason::MemoryFault)?;
+            let flags = a.r9 as u32;
+            let capacity = if data != 0 && size != 0 {
+                m.read_u32(size).map_err(ExitReason::MemoryFault)?
+            } else {
+                0
+            };
+            let result = (|| -> RegistryResult<()> {
+                phoenix_get_flags(flags, data, size)?;
+                let value = phoenix_get_dword(
+                    &st.guest_registry().lock().expect("guest registry"),
+                    m,
+                    a.rcx,
+                    a.rdx,
+                    a.r8,
+                    flags,
+                )?;
+                if ty != 0 {
+                    m.check_write(ty, 4)?;
+                }
+                if size != 0 {
+                    m.check_write(size, 4)?;
+                }
+                if data != 0 && capacity >= 4 {
+                    m.check_write(data, 4)?;
+                }
+                if ty != 0 {
+                    m.write_u32(ty, REG_DWORD)?;
+                }
+                if size != 0 {
+                    m.write_u32(size, 4)?;
+                }
+                if data != 0 {
+                    if capacity < 4 {
+                        return Err(ERROR_MORE_DATA.into());
+                    }
+                    m.write_u32(data, value)?;
+                }
+                Ok(())
+            })();
+            phoenix_get_zero_on_failure(m, flags, data, capacity, &result)?;
+            status(&st, c.gs_base, result)
+        },
+    );
+    let st = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        DEL,
+        "RegDeleteKeyW",
+        ServiceStatus::Partial,
+        move |a, c, m| {
+            let mut r = st.guest_registry().lock().expect("guest registry");
+            let result = (|| -> RegistryResult<()> {
+                let (root, parent, access) = r.key(a.rcx)?;
+                if root != HKCU || access & KEY_SET_VALUE == 0 {
+                    return Err(ERROR_ACCESS_DENIED.into());
+                }
+                let sub = read_name(m, a.rdx, true)?;
+                if sub.is_empty() {
+                    return Err(ERROR_INVALID_PARAMETER.into());
+                }
+                let path = relative_path(parent, &sub)?;
+                let prefix = format!("{path}\\");
+                if !r.keys.contains_key(&path) {
+                    return Err(ERROR_FILE_NOT_FOUND.into());
+                }
+                // Deletion of keys that are still open, or that have children,
+                // is outside this bounded model; do not invalidate live handles.
+                if r.keys.keys().any(|p| p.starts_with(&prefix))
+                    || r.handles.values().any(|h| h.path == path)
+                {
+                    return Err(ERROR_ACCESS_DENIED.into());
+                }
+                let removed = r.keys.remove(&path).expect("checked registry key");
+                r.value_count -= removed.len();
+                Ok(())
+            })();
+            status(&st, c.gs_base, result)
+        },
+    );
+    let st = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MULTI,
+        "RegQueryMultipleValuesW",
+        ServiceStatus::Partial,
+        move |a, c, m| {
+            let size = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            let result = (|| -> RegistryResult<()> {
+                let count = a.r8 as u32 as usize;
+                if size == 0 || count == 0 || count > MAX_VALUES || a.rdx == 0 {
+                    return Err(ERROR_INVALID_PARAMETER.into());
+                }
+                let capacity = m.read_u32(size)?;
+                m.check_write(size, 4)?;
+                // VALENTW (x64): name 0, length 8, value pointer 16, type 24.
+                m.validate_access(a.rdx, count * 32, "write")?;
+                let r = st.guest_registry().lock().expect("guest registry");
+                let mut values = Vec::with_capacity(count);
+                for i in 0..count {
+                    let e = a
+                        .rdx
+                        .checked_add(i as u64 * 32)
+                        .ok_or(MemoryError::Overflow)?;
+                    values.push(phoenix_lookup(&r, m, a.rcx, 0, m.read_u64(e)?)?);
+                }
+                let needed = (count * 4) as u32;
+                if a.r9 == 0 || capacity < needed {
+                    m.write_u32(size, needed)?;
+                    return Err(ERROR_MORE_DATA.into());
+                }
+                m.check_write(a.r9, needed as usize)?;
+                // Avoid publishing inconsistent results for overlapping buffers.
+                let desc_end = a
+                    .rdx
+                    .checked_add(count as u64 * 32)
+                    .ok_or(MemoryError::Overflow)?;
+                let data_end =
+                    a.r9.checked_add(u64::from(needed))
+                        .ok_or(MemoryError::Overflow)?;
+                let size_end = size.checked_add(4).ok_or(MemoryError::Overflow)?;
+                if (a.rdx < data_end && a.r9 < desc_end)
+                    || (size < desc_end && a.rdx < size_end)
+                    || (size < data_end && a.r9 < size_end)
+                {
+                    return Err(ERROR_INVALID_PARAMETER.into());
+                }
+                for (i, value) in values.into_iter().enumerate() {
+                    let e = a.rdx + i as u64 * 32;
+                    let ptr = a.r9 + i as u64 * 4;
+                    m.write_u32(ptr, value)?;
+                    m.write_u32(e + 8, 4)?;
+                    m.write_u64(e + 16, ptr)?;
+                    m.write_u32(e + 24, REG_DWORD)?;
+                }
+                m.write_u32(size, needed)?;
+                Ok(())
+            })();
+            status(&st, c.gs_base, result)
+        },
+    );
 }
-
 
 // PHOENIX 197: additional operations on the existing isolated guest registry.
-pub(super) fn register_batch197(registry:&mut crate::imports::ImportRegistry,state:&std::sync::Arc<ServicesState>){
+pub(super) fn register_batch197(
+    registry: &mut crate::imports::ImportRegistry,
+    state: &std::sync::Arc<ServicesState>,
+) {
     use crate::imports::ServiceStatus;
-    let st=std::sync::Arc::clone(state);
-    let module="api-ms-win-core-registry-l1-1-0.dll";
-    if registry.binding(module,"RegOpenCurrentUser").is_none(){registry.register_with_status(module,"RegOpenCurrentUser",ServiceStatus::Partial,move |a,c,m|{
-        let result=(||->RegistryResult<()> {if a.rdx==0{return Err(ERROR_INVALID_PARAMETER.into());}let access=requested_access(a.rcx as u32)?;
-            let mut r=st.guest_registry().lock().expect("guest registry");let h=r.available_handle()?;m.write_u64(a.rdx,h)?;r.insert_handle(h,String::new(),access);Ok(())})();status(&st,c.gs_base,result)
-    });}
-    let st=std::sync::Arc::clone(state);
-    if registry.binding(module,"RegEnumKeyExW").is_none(){registry.register_with_status(module,"RegEnumKeyExW",ServiceStatus::Partial,move |a,c,m|{
-        let reserved=a.get(4,m).map_err(ExitReason::MemoryFault)?;let class=a.get(5,m).map_err(ExitReason::MemoryFault)?;
-        let classlen=a.get(6,m).map_err(ExitReason::MemoryFault)?;let time=a.get(7,m).map_err(ExitReason::MemoryFault)?;
-        let result=(||->RegistryResult<()> {
-            if reserved!=0||a.r8==0||a.r9==0||(class!=0&&classlen==0){return Err(ERROR_INVALID_PARAMETER.into());}
-            let r=st.guest_registry().lock().expect("guest registry");let (root,parent,access)=r.key(a.rcx)?;
-            if root!=HKCU{return Err(259u32.into());}if access&KEY_QUERY_VALUE==0{return Err(ERROR_ACCESS_DENIED.into());}
-            let prefix=if parent.is_empty(){String::new()}else{format!("{parent}\\")};
-            let child=r.keys.keys().filter_map(|k|k.strip_prefix(&prefix)).filter(|s|!s.is_empty()&&!s.contains('\\')).nth(a.rdx as u32 as usize).ok_or(259u32)?;
-            let v:Vec<u16>=child.encode_utf16().chain([0]).collect();let cap=m.read_u32(a.r9)?;
-            if cap<v.len() as u32{return Err(ERROR_MORE_DATA.into());}
-            if class!=0&&m.read_u32(classlen)?==0{return Err(ERROR_MORE_DATA.into());}
-            m.check_write(a.r8,v.len()*2)?;m.check_write(a.r9,4)?;
-            if classlen!=0{m.check_write(classlen,4)?;}if class!=0{m.check_write(class,2)?;}if time!=0{m.check_write(time,8)?;}
-            let b:Vec<u8>=v.iter().copied().flat_map(u16::to_le_bytes).collect();m.write_bytes(a.r8,&b)?;m.write_u32(a.r9,v.len() as u32-1)?;
-            if class!=0{m.write_u16(class,0)?;}if classlen!=0{m.write_u32(classlen,0)?;}if time!=0{m.write_u64(time,0)?;}Ok(())
-        })();status(&st,c.gs_base,result)
-    });}
-    let st=std::sync::Arc::clone(state);let module="api-ms-win-core-registry-l1-1-1.dll";
-    if registry.binding(module,"RegSetKeyValueW").is_none(){registry.register_with_status(module,"RegSetKeyValueW",ServiceStatus::Partial,move |a,c,m|{
-        let data=a.get(4,m).map_err(ExitReason::MemoryFault)?;let size=a.get(5,m).map_err(ExitReason::MemoryFault)?;
-        let result=(||->RegistryResult<()> {
-            if a.r9 as u32!=REG_DWORD{return Err(ERROR_NOT_SUPPORTED.into());}if data==0||size as u32!=DWORD_BYTES{return Err(ERROR_INVALID_PARAMETER.into());}
-            let mut r=st.guest_registry().lock().expect("guest registry");let (root,parent,access)=r.key(a.rcx)?;
-            if root!=HKCU||access&KEY_SET_VALUE==0{return Err(ERROR_ACCESS_DENIED.into());}
-            let path=relative_path(parent,&read_name(m,a.rdx,true)?)?;let name=canonical_name(&read_name(m,a.r8,true)?);let value=m.read_u32(data)?;
-            let mut missing=Vec::new();let mut sofar=String::new();for part in path.split('\\').filter(|s|!s.is_empty()) {if !sofar.is_empty(){sofar.push('\\');}sofar.push_str(part);if !r.keys.contains_key(&sofar){missing.push(sofar.clone());}}
-            let new=!r.keys.get(&path).is_some_and(|v|v.contains_key(&name));if r.keys.len()+missing.len()>MAX_KEYS||(new&&r.value_count>=MAX_VALUES){return Err(ERROR_NOT_ENOUGH_MEMORY.into());}
-            for key in missing{r.keys.insert(key,BTreeMap::new());}r.keys.get_mut(&path).expect("registry path").insert(name,value);if new{r.value_count+=1;}Ok(())
-        })();status(&st,c.gs_base,result)
-    });}
+    let st = std::sync::Arc::clone(state);
+    let module = "api-ms-win-core-registry-l1-1-0.dll";
+    if registry.binding(module, "RegOpenCurrentUser").is_none() {
+        registry.register_with_status(
+            module,
+            "RegOpenCurrentUser",
+            ServiceStatus::Partial,
+            move |a, c, m| {
+                let result = (|| -> RegistryResult<()> {
+                    if a.rdx == 0 {
+                        return Err(ERROR_INVALID_PARAMETER.into());
+                    }
+                    let access = requested_access(a.rcx as u32)?;
+                    let mut r = st.guest_registry().lock().expect("guest registry");
+                    let h = r.available_handle()?;
+                    m.write_u64(a.rdx, h)?;
+                    r.insert_handle(h, String::new(), access);
+                    Ok(())
+                })();
+                status(&st, c.gs_base, result)
+            },
+        );
+    }
+    let st = std::sync::Arc::clone(state);
+    if registry.binding(module, "RegEnumKeyExW").is_none() {
+        registry.register_with_status(
+            module,
+            "RegEnumKeyExW",
+            ServiceStatus::Partial,
+            move |a, c, m| {
+                let reserved = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+                let class = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+                let classlen = a.get(6, m).map_err(ExitReason::MemoryFault)?;
+                let time = a.get(7, m).map_err(ExitReason::MemoryFault)?;
+                let result = (|| -> RegistryResult<()> {
+                    if reserved != 0 || a.r8 == 0 || a.r9 == 0 || (class != 0 && classlen == 0) {
+                        return Err(ERROR_INVALID_PARAMETER.into());
+                    }
+                    let r = st.guest_registry().lock().expect("guest registry");
+                    let (root, parent, access) = r.key(a.rcx)?;
+                    if root != HKCU {
+                        return Err(259u32.into());
+                    }
+                    if access & KEY_QUERY_VALUE == 0 {
+                        return Err(ERROR_ACCESS_DENIED.into());
+                    }
+                    let prefix = if parent.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{parent}\\")
+                    };
+                    let child = r
+                        .keys
+                        .keys()
+                        .filter_map(|k| k.strip_prefix(&prefix))
+                        .filter(|s| !s.is_empty() && !s.contains('\\'))
+                        .nth(a.rdx as u32 as usize)
+                        .ok_or(259u32)?;
+                    let v: Vec<u16> = child.encode_utf16().chain([0]).collect();
+                    let cap = m.read_u32(a.r9)?;
+                    if cap < v.len() as u32 {
+                        return Err(ERROR_MORE_DATA.into());
+                    }
+                    if class != 0 && m.read_u32(classlen)? == 0 {
+                        return Err(ERROR_MORE_DATA.into());
+                    }
+                    m.check_write(a.r8, v.len() * 2)?;
+                    m.check_write(a.r9, 4)?;
+                    if classlen != 0 {
+                        m.check_write(classlen, 4)?;
+                    }
+                    if class != 0 {
+                        m.check_write(class, 2)?;
+                    }
+                    if time != 0 {
+                        m.check_write(time, 8)?;
+                    }
+                    let b: Vec<u8> = v.iter().copied().flat_map(u16::to_le_bytes).collect();
+                    m.write_bytes(a.r8, &b)?;
+                    m.write_u32(a.r9, v.len() as u32 - 1)?;
+                    if class != 0 {
+                        m.write_u16(class, 0)?;
+                    }
+                    if classlen != 0 {
+                        m.write_u32(classlen, 0)?;
+                    }
+                    if time != 0 {
+                        m.write_u64(time, 0)?;
+                    }
+                    Ok(())
+                })();
+                status(&st, c.gs_base, result)
+            },
+        );
+    }
+    let st = std::sync::Arc::clone(state);
+    let module = "api-ms-win-core-registry-l1-1-1.dll";
+    if registry.binding(module, "RegSetKeyValueW").is_none() {
+        registry.register_with_status(
+            module,
+            "RegSetKeyValueW",
+            ServiceStatus::Partial,
+            move |a, c, m| {
+                let data = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+                let size = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+                let result = (|| -> RegistryResult<()> {
+                    if a.r9 as u32 != REG_DWORD {
+                        return Err(ERROR_NOT_SUPPORTED.into());
+                    }
+                    if data == 0 || size as u32 != DWORD_BYTES {
+                        return Err(ERROR_INVALID_PARAMETER.into());
+                    }
+                    let mut r = st.guest_registry().lock().expect("guest registry");
+                    let (root, parent, access) = r.key(a.rcx)?;
+                    if root != HKCU || access & KEY_SET_VALUE == 0 {
+                        return Err(ERROR_ACCESS_DENIED.into());
+                    }
+                    let path = relative_path(parent, &read_name(m, a.rdx, true)?)?;
+                    let name = canonical_name(&read_name(m, a.r8, true)?);
+                    let value = m.read_u32(data)?;
+                    let mut missing = Vec::new();
+                    let mut sofar = String::new();
+                    for part in path.split('\\').filter(|s| !s.is_empty()) {
+                        if !sofar.is_empty() {
+                            sofar.push('\\');
+                        }
+                        sofar.push_str(part);
+                        if !r.keys.contains_key(&sofar) {
+                            missing.push(sofar.clone());
+                        }
+                    }
+                    let new = !r.keys.get(&path).is_some_and(|v| v.contains_key(&name));
+                    if r.keys.len() + missing.len() > MAX_KEYS
+                        || (new && r.value_count >= MAX_VALUES)
+                    {
+                        return Err(ERROR_NOT_ENOUGH_MEMORY.into());
+                    }
+                    for key in missing {
+                        r.keys.insert(key, BTreeMap::new());
+                    }
+                    r.keys
+                        .get_mut(&path)
+                        .expect("registry path")
+                        .insert(name, value);
+                    if new {
+                        r.value_count += 1;
+                    }
+                    Ok(())
+                })();
+                status(&st, c.gs_base, result)
+            },
+        );
+    }
 }
-
 
 #[cfg(test)]
 mod phoenix_xxiv_registry_tests {
@@ -708,33 +918,49 @@ mod phoenix_xxiv_registry_tests {
     fn missing_value_precedes_type_restriction() {
         let mut r = GuestRegistry::new();
         let m = GuestMemory::new();
-        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,2),
-            Err(RegistryError::Status(ERROR_FILE_NOT_FOUND))));
+        assert!(matches!(
+            phoenix_get_dword(&r, &m, HKCU as u64, 0, 0, 2),
+            Err(RegistryError::Status(ERROR_FILE_NOT_FOUND))
+        ));
         r.keys.get_mut("").unwrap().insert(String::new(), 42);
-        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,2),
-            Err(RegistryError::Status(ERROR_UNSUPPORTED_TYPE))));
-        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,0x10), Ok(42)));
-        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,0x18), Ok(42)));
-        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,0xffff), Ok(42)));
+        assert!(matches!(
+            phoenix_get_dword(&r, &m, HKCU as u64, 0, 0, 2),
+            Err(RegistryError::Status(ERROR_UNSUPPORTED_TYPE))
+        ));
+        assert!(matches!(
+            phoenix_get_dword(&r, &m, HKCU as u64, 0, 0, 0x10),
+            Ok(42)
+        ));
+        assert!(matches!(
+            phoenix_get_dword(&r, &m, HKCU as u64, 0, 0, 0x18),
+            Ok(42)
+        ));
+        assert!(matches!(
+            phoenix_get_dword(&r, &m, HKCU as u64, 0, 0, 0xffff),
+            Ok(42)
+        ));
     }
 
     #[test]
     fn documented_flags_and_zero_on_failure() {
-        assert!(phoenix_get_flags(0x2000_0002,1,2).is_ok());
-        assert!(phoenix_get_flags(0x3000_0010,1,2).is_ok());
-        assert!(matches!(phoenix_get_flags(0x8000_0010,1,2),
-            Err(RegistryError::Status(ERROR_INVALID_PARAMETER))));
-        assert!(phoenix_get_flags(0,1,0).is_err());
+        assert!(phoenix_get_flags(0x2000_0002, 1, 2).is_ok());
+        assert!(phoenix_get_flags(0x3000_0010, 1, 2).is_ok());
+        assert!(matches!(
+            phoenix_get_flags(0x8000_0010, 1, 2),
+            Err(RegistryError::Status(ERROR_INVALID_PARAMETER))
+        ));
+        assert!(phoenix_get_flags(0, 1, 0).is_err());
         let mut m = GuestMemory::new();
-        m.map_region(0x10000,4096,MemoryPermissions::READ_WRITE).unwrap();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         m.write_u64(0x10000, u64::MAX).unwrap();
         let error = Err(RegistryError::Status(ERROR_MORE_DATA));
-        phoenix_get_zero_on_failure(&mut m,0x8000_0000,0x10000,4,&error).unwrap();
-        assert_eq!(m.read_u64(0x10000),Ok(u64::MAX));
-        phoenix_get_zero_on_failure(&mut m,RRF_ZEROONFAILURE,0x10000,4,&error).unwrap();
-        assert_eq!(m.read_u64(0x10000),Ok(0xffff_ffff_0000_0000));
-        m.write_u64(0x10000,u64::MAX).unwrap();
-        phoenix_get_zero_on_failure(&mut m,RRF_ZEROONFAILURE,0x10000,4,&Ok(())).unwrap();
-        assert_eq!(m.read_u64(0x10000),Ok(u64::MAX));
+        phoenix_get_zero_on_failure(&mut m, 0x8000_0000, 0x10000, 4, &error).unwrap();
+        assert_eq!(m.read_u64(0x10000), Ok(u64::MAX));
+        phoenix_get_zero_on_failure(&mut m, RRF_ZEROONFAILURE, 0x10000, 4, &error).unwrap();
+        assert_eq!(m.read_u64(0x10000), Ok(0xffff_ffff_0000_0000));
+        m.write_u64(0x10000, u64::MAX).unwrap();
+        phoenix_get_zero_on_failure(&mut m, RRF_ZEROONFAILURE, 0x10000, 4, &Ok(())).unwrap();
+        assert_eq!(m.read_u64(0x10000), Ok(u64::MAX));
     }
 }

@@ -258,13 +258,19 @@ impl Scheduler {
         }
         // A continued run re-derives every wait from the thread table, so no
         // retry credit survives the boundary.
-        self.wake_last_tried.lock().expect("wake generations").clear();
+        self.wake_last_tried
+            .lock()
+            .expect("wake generations")
+            .clear();
         self.bump_wake_generation();
         let mut cix_last = std::time::Instant::now();
         let mut cix_sample = 0usize;
         if self.cix_trace {
             self.cix_steps.lock().expect("CIX counters").clear();
-            eprintln!("[phoenix-cix] start quantum={} coalesce={}", self.quantum, self.cix_coalesce);
+            eprintln!(
+                "[phoenix-cix] start quantum={} coalesce={}",
+                self.quantum, self.cix_coalesce
+            );
         }
         while report.instructions < budget {
             if self.cix_trace {
@@ -285,7 +291,9 @@ impl Scheduler {
         if report.outcome == Outcome::BudgetExhausted && self.all_ended() {
             report.outcome = Outcome::AllThreadsExited;
         }
-        if self.cix_trace { self.cix_snapshot("stop", main_id, &report); }
+        if self.cix_trace {
+            self.cix_snapshot("stop", main_id, &report);
+        }
         let continues = report.outcome == Outcome::BudgetExhausted;
         self.state
             .detach_scheduler(memory, continues.then_some(&report.main));
@@ -340,9 +348,7 @@ impl Scheduler {
                 rip: report.main.rip,
             });
         }
-        if !notifying
-            && let Err(reason) = self.pump_graphics(memory)
-        {
+        if !notifying && let Err(reason) = self.pump_graphics(memory) {
             return Turn::Stop(Outcome::Fault {
                 thread: main_id,
                 reason,
@@ -463,8 +469,16 @@ impl Scheduler {
         let now = self.state.clock.performance_count();
         let steps = self.cix_steps.lock().expect("CIX counters");
         let table = self.state.threads.lock().expect("guest thread table");
-        eprintln!("[phoenix-cix] phase={phase} qpc={now} main_id={main_id} main_rip={:#x} total_steps={} turns={} live_threads={} ready_queue={:?} next_deadline={:?} outcome={:?}",
-            report.main.rip, report.instructions, report.turns, table.threads.len(), table.queue, table.next_deadline(), report.outcome);
+        eprintln!(
+            "[phoenix-cix] phase={phase} qpc={now} main_id={main_id} main_rip={:#x} total_steps={} turns={} live_threads={} ready_queue={:?} next_deadline={:?} outcome={:?}",
+            report.main.rip,
+            report.instructions,
+            report.turns,
+            table.threads.len(),
+            table.queue,
+            table.next_deadline(),
+            report.outcome
+        );
         table.cix_trace(now, &steps);
     }
 
@@ -608,12 +622,19 @@ impl Scheduler {
             .iter()
             .filter(|(_, thread)| thread.suspend == 0)
             .filter_map(|(&id, thread)| match thread.run {
-                RunState::Blocked(sequence) if !self.cix_coalesce || !table.cix_defer_sleep(id, now) => Some((sequence, id)),
+                RunState::Blocked(sequence)
+                    if !self.cix_coalesce || !table.cix_defer_sleep(id, now) =>
+                {
+                    Some((sequence, id))
+                }
                 RunState::Blocked(_) | RunState::Ready => None,
             })
             .collect();
         blocked.sort_unstable();
-        (blocked.into_iter().map(|(_, id)| id).collect(), deadline_due)
+        (
+            blocked.into_iter().map(|(_, id)| id).collect(),
+            deadline_due,
+        )
     }
 
     /// Nothing can run: advance to the next deadline or stop.
@@ -713,10 +734,17 @@ impl Scheduler {
                 let stack: Vec<Option<u64>> = (0..16u64)
                     .map(|i| rsp.checked_add(i * 8).and_then(|p| memory.read_u64(p).ok()))
                     .collect();
-                eprintln!("[phoenix-cx-wait] id={id} main={} teb={:#x} service={:#x} caller={:#x} rsp={rsp:#x} rcx={rcx:#x} rdx={:#x} r8={:#x} r9={:#x} qpc={} stack={stack:x?}",
-                    id == main_id, cpu.gs_base, cpu.rip, caller.unwrap_or(0),
-                    cpu.get(Register::Rdx), cpu.get(Register::R8), cpu.get(Register::R9),
-                    self.state.clock.performance_count());
+                eprintln!(
+                    "[phoenix-cx-wait] id={id} main={} teb={:#x} service={:#x} caller={:#x} rsp={rsp:#x} rcx={rcx:#x} rdx={:#x} r8={:#x} r9={:#x} qpc={} stack={stack:x?}",
+                    id == main_id,
+                    cpu.gs_base,
+                    cpu.rip,
+                    caller.unwrap_or(0),
+                    cpu.get(Register::Rdx),
+                    cpu.get(Register::R8),
+                    cpu.get(Register::R9),
+                    self.state.clock.performance_count()
+                );
             }
         }
         // The engine does not count a call that stops it.

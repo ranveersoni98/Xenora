@@ -197,7 +197,9 @@ impl Com {
     }
 
     pub(super) fn increment_mta216(
-        &mut self, memory: &mut GuestMemory, output: u64,
+        &mut self,
+        memory: &mut GuestMemory,
+        output: u64,
     ) -> Outcome<i32> {
         memory.check_write(output, 8).map_err(fault)?;
         memory.write_u64(output, 0).map_err(fault)?;
@@ -205,9 +207,15 @@ impl Com {
             return Ok(0x8007_000eu32 as i32);
         }
         let serial = self.mta_serial216.checked_add(4).ok_or(NOT_MODELLED)?;
-        let cookie = 0xC0A0_0000_0000_0000u64.checked_add(serial).ok_or(NOT_MODELLED)?;
-        let existing = self.held_mta216.or_else(|| self.apartments.values()
-            .find(|a| !a.single_threaded).map(|a| a.identity));
+        let cookie = 0xC0A0_0000_0000_0000u64
+            .checked_add(serial)
+            .ok_or(NOT_MODELLED)?;
+        let existing = self.held_mta216.or_else(|| {
+            self.apartments
+                .values()
+                .find(|a| !a.single_threaded)
+                .map(|a| a.identity)
+        });
         let (identity, generation) = match existing {
             Some(identity) => (identity, self.next_membership),
             None => {
@@ -245,10 +253,13 @@ impl Com {
         let identity = if single_threaded {
             ApartmentIdentity(membership)
         } else {
-            self.held_mta216.or_else(|| self.apartments
-                .values()
-                .find(|apartment| !apartment.single_threaded)
-                .map(|apartment| apartment.identity))
+            self.held_mta216
+                .or_else(|| {
+                    self.apartments
+                        .values()
+                        .find(|apartment| !apartment.single_threaded)
+                        .map(|apartment| apartment.identity)
+                })
                 .unwrap_or(ApartmentIdentity(membership))
         };
         self.next_membership = membership;
@@ -582,8 +593,12 @@ pub(crate) fn co_create_instance(
         .read_bytes(iid, &mut interface)
         .map_err(fault)?;
     if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
-        eprintln!("[com-activate] clsid={} iid={} context={class_context:#x} outer={outer:#x} teb={:#x}",
-            format_guid(&class), format_guid(&interface), context.teb);
+        eprintln!(
+            "[com-activate] clsid={} iid={} context={class_context:#x} outer={outer:#x} teb={:#x}",
+            format_guid(&class),
+            format_guid(&interface),
+            context.teb
+        );
     }
 
     if let Some(result) = super::wasapi::activate(
@@ -625,8 +640,11 @@ pub(crate) fn co_create_instance(
     }
     // An outer object is refused only after a class is found.
     if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
-        eprintln!("[com-activate] class-not-registered clsid={} iid={}",
-            format_guid(&class), format_guid(&interface));
+        eprintln!(
+            "[com-activate] class-not-registered clsid={} iid={}",
+            format_guid(&class),
+            format_guid(&interface)
+        );
     }
     Ok(REGDB_E_CLASSNOTREG)
 }
@@ -755,9 +773,15 @@ pub(crate) fn co_create_instance_ex(
         return Ok(result);
     }
     let request = super::com_provider::ActivationRequest {
-        clsid: class, iid: iids[0], class_context, outer, teb: context.teb, factory: false,
+        clsid: class,
+        iid: iids[0],
+        class_context,
+        outer,
+        teb: context.teb,
+        factory: false,
     };
-    if let Some(result) = super::com_provider::activate_multiple(context, request, &iids, results)? {
+    if let Some(result) = super::com_provider::activate_multiple(context, request, &iids, results)?
+    {
         return Ok(result);
     }
     // No QueryInterface occurs when class lookup fails. The exact Windows

@@ -389,8 +389,9 @@ pub struct NativeCompute {
     library_in_flight: Mutex<HashMap<LibraryCacheKey, Arc<SingleflightSlot<CachedLibrary>>>>,
     compute_pipeline_in_flight:
         Mutex<HashMap<ComputePipelineKey, Arc<SingleflightSlot<(ComputePipeline, f64, f64)>>>>,
-    render_pipeline_in_flight:
-        Mutex<HashMap<render::PreparedPipelineKey, Arc<SingleflightSlot<Arc<PreparedRenderPipeline>>>>>,
+    render_pipeline_in_flight: Mutex<
+        HashMap<render::PreparedPipelineKey, Arc<SingleflightSlot<Arc<PreparedRenderPipeline>>>>,
+    >,
     // Optional persistent MTLBinaryArchive caches (shards) synchronized after
     // compute_pipelines. Pipeline builds search every attached archive and
     // harvest into one FNV-selected shard; see `archive` module.
@@ -746,19 +747,22 @@ impl NativeCompute {
     /// `newCompilerWithDescriptor:error:`, or when creation fails.
     // used by MTL4 spike step
     #[allow(dead_code)]
-    pub(crate) fn new_metal4_compiler(
-        &self,
-    ) -> Option<Retained<ProtocolObject<dyn MTL4Compiler>>> {
+    pub(crate) fn new_metal4_compiler(&self) -> Option<Retained<ProtocolObject<dyn MTL4Compiler>>> {
         let (major_version, ..) = crate::metalfx::macos_version();
         if major_version < 26 {
             return None;
         }
-        if !self.device.respondsToSelector(sel!(newCompilerWithDescriptor:error:)) {
+        if !self
+            .device
+            .respondsToSelector(sel!(newCompilerWithDescriptor:error:))
+        {
             return None;
         }
         autoreleasepool(|_| {
             let descriptor = MTL4CompilerDescriptor::new();
-            self.device.newCompilerWithDescriptor_error(&descriptor).ok()
+            self.device
+                .newCompilerWithDescriptor_error(&descriptor)
+                .ok()
         })
     }
 
@@ -1147,9 +1151,8 @@ impl NativeCompute {
                     base.archive_lookups = base
                         .archive_lookups
                         .saturating_add(outgoing.archive_lookups);
-                    base.render_lookups = base
-                        .render_lookups
-                        .saturating_add(outgoing.render_lookups);
+                    base.render_lookups =
+                        base.render_lookups.saturating_add(outgoing.render_lookups);
                     base.recorded_functions = base
                         .recorded_functions
                         .saturating_add(outgoing.recorded_functions);
@@ -1189,9 +1192,9 @@ impl NativeCompute {
         // XENORA_BINARY_ARCHIVE_AUTOSAVE=0 disables it (finish-time saves
         // via save_binary_archives are unaffected).
         static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *DISABLED.get_or_init(|| {
-            std::env::var("XENORA_BINARY_ARCHIVE_AUTOSAVE").as_deref() == Ok("0")
-        }) {
+        if *DISABLED
+            .get_or_init(|| std::env::var("XENORA_BINARY_ARCHIVE_AUTOSAVE").as_deref() == Ok("0"))
+        {
             return;
         }
         let path = {

@@ -881,7 +881,7 @@ pub(super) fn check_token_membership_typed(
     output: u64,
 ) -> Result<u64, ExitReason> {
     if token != 0 && token != MACHINE_TOKEN {
-        return super::win32_compat_batch208::membership(state,memory,teb,token,sid,output);
+        return super::win32_compat_batch208::membership(state, memory, teb, token, sid, output);
     }
     if sid == 0 || output == 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
@@ -1072,7 +1072,16 @@ pub(super) fn get_token_information_typed(
     return_length: u64,
 ) -> Result<u64, ExitReason> {
     if token != MACHINE_TOKEN {
-        return super::win32_compat_batch208::information(state,memory,teb,token,class,output,length,return_length);
+        return super::win32_compat_batch208::information(
+            state,
+            memory,
+            teb,
+            token,
+            class,
+            output,
+            length,
+            return_length,
+        );
     }
     if class != 1 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
@@ -1100,64 +1109,104 @@ pub(super) fn get_token_information_typed(
     Ok(1)
 }
 
-fn phoenix_account_text(memory: &crate::memory::GuestMemory, p: u64)
-    -> Result<Option<String>, ExitReason> {
-    if p == 0 { return Ok(None); }
+fn phoenix_account_text(
+    memory: &crate::memory::GuestMemory,
+    p: u64,
+) -> Result<Option<String>, ExitReason> {
+    if p == 0 {
+        return Ok(None);
+    }
     let mut units = Vec::new();
     for i in 0..1024u64 {
-        let address = p.checked_add(2*i).ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+        let address = p.checked_add(2 * i).ok_or(ExitReason::MemoryFault(
+            crate::memory::MemoryError::Overflow,
+        ))?;
         let unit = memory.read_u16(address).map_err(ExitReason::MemoryFault)?;
-        if unit == 0 { return Ok(String::from_utf16(&units).ok()); }
+        if unit == 0 {
+            return Ok(String::from_utf16(&units).ok());
+        }
         units.push(unit);
     }
     Ok(None)
 }
 
 pub(super) fn register_phoenix_account_lookup(
-    registry: &mut crate::imports::ImportRegistry, state: &std::sync::Arc<ServicesState>,
+    registry: &mut crate::imports::ImportRegistry,
+    state: &std::sync::Arc<ServicesState>,
 ) {
     use crate::imports::ServiceStatus;
     let state = std::sync::Arc::clone(state);
     registry.register_with_status(
-        "api-ms-win-security-lsalookup-l2-1-0.dll", "LookupAccountNameW",
-        ServiceStatus::Partial, move |a,c,m| {
+        "api-ms-win-security-lsalookup-l2-1-0.dll",
+        "LookupAccountNameW",
+        ServiceStatus::Partial,
+        move |a, c, m| {
             let teb = c.gs_base;
-            if a.rdx == 0 || a.r9 == 0 {return state.fail(teb,87,0);}
-            let domain = a.get(4,m).map_err(ExitReason::MemoryFault)?;
-            let domain_len = a.get(5,m).map_err(ExitReason::MemoryFault)?;
-            let use_out = a.get(6,m).map_err(ExitReason::MemoryFault)?;
-            if domain_len == 0 || use_out == 0 {return state.fail(teb,87,0);}
+            if a.rdx == 0 || a.r9 == 0 {
+                return state.fail(teb, 87, 0);
+            }
+            let domain = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            let domain_len = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+            let use_out = a.get(6, m).map_err(ExitReason::MemoryFault)?;
+            if domain_len == 0 || use_out == 0 {
+                return state.fail(teb, 87, 0);
+            }
             if a.rcx != 0 {
-                let Some(system) = phoenix_account_text(m,a.rcx)? else {return state.fail(teb,87,0);};
+                let Some(system) = phoenix_account_text(m, a.rcx)? else {
+                    return state.fail(teb, 87, 0);
+                };
                 if !system.is_empty() && system != "." && !system.eq_ignore_ascii_case("XENORA") {
-                    return state.fail(teb,50,0); // no remote domain lookup
+                    return state.fail(teb, 50, 0); // no remote domain lookup
                 }
             }
-            let Some(account) = phoenix_account_text(m,a.rdx)? else {return state.fail(teb,87,0);};
-            if !["xenora","xenora\\xenora",".\\xenora"].iter().any(|n|account.eq_ignore_ascii_case(n)) {
-                return state.fail(teb,1332,0);
+            let Some(account) = phoenix_account_text(m, a.rdx)? else {
+                return state.fail(teb, 87, 0);
+            };
+            if !["xenora", "xenora\\xenora", ".\\xenora"]
+                .iter()
+                .any(|n| account.eq_ignore_ascii_case(n))
+            {
+                return state.fail(teb, 1332, 0);
             }
             let cb = m.read_u32(a.r9).map_err(ExitReason::MemoryFault)?;
             let cch = m.read_u32(domain_len).map_err(ExitReason::MemoryFault)?;
-            if (a.r8 == 0 && cb != 0) || (domain == 0 && cch != 0) {return state.fail(teb,87,0);}
-            m.validate_access(a.r9,4,"write").map_err(ExitReason::MemoryFault)?;
-            m.validate_access(domain_len,4,"write").map_err(ExitReason::MemoryFault)?;
-            let sid_len = MACHINE_SID.len() as u32;
-            let name = "XENORA".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
-            let need = (name.len()/2) as u32;
-            if cb < sid_len || cch < need {
-                m.write_u32(a.r9,sid_len).map_err(ExitReason::MemoryFault)?;
-                m.write_u32(domain_len,need).map_err(ExitReason::MemoryFault)?;
-                return state.fail(teb,122,0);
+            if (a.r8 == 0 && cb != 0) || (domain == 0 && cch != 0) {
+                return state.fail(teb, 87, 0);
             }
-            m.validate_access(a.r8,sid_len as usize,"write").map_err(ExitReason::MemoryFault)?;
-            m.validate_access(domain,name.len(),"write").map_err(ExitReason::MemoryFault)?;
-            m.validate_access(use_out,4,"write").map_err(ExitReason::MemoryFault)?;
-            m.write_bytes(a.r8,&MACHINE_SID).map_err(ExitReason::MemoryFault)?;
-            m.write_bytes(domain,&name).map_err(ExitReason::MemoryFault)?;
-            m.write_u32(a.r9,sid_len).map_err(ExitReason::MemoryFault)?;
-            m.write_u32(domain_len,need-1).map_err(ExitReason::MemoryFault)?;
-            m.write_u32(use_out,1).map_err(ExitReason::MemoryFault)?; // SidTypeUser
+            m.validate_access(a.r9, 4, "write")
+                .map_err(ExitReason::MemoryFault)?;
+            m.validate_access(domain_len, 4, "write")
+                .map_err(ExitReason::MemoryFault)?;
+            let sid_len = MACHINE_SID.len() as u32;
+            let name = "XENORA"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>();
+            let need = (name.len() / 2) as u32;
+            if cb < sid_len || cch < need {
+                m.write_u32(a.r9, sid_len)
+                    .map_err(ExitReason::MemoryFault)?;
+                m.write_u32(domain_len, need)
+                    .map_err(ExitReason::MemoryFault)?;
+                return state.fail(teb, 122, 0);
+            }
+            m.validate_access(a.r8, sid_len as usize, "write")
+                .map_err(ExitReason::MemoryFault)?;
+            m.validate_access(domain, name.len(), "write")
+                .map_err(ExitReason::MemoryFault)?;
+            m.validate_access(use_out, 4, "write")
+                .map_err(ExitReason::MemoryFault)?;
+            m.write_bytes(a.r8, &MACHINE_SID)
+                .map_err(ExitReason::MemoryFault)?;
+            m.write_bytes(domain, &name)
+                .map_err(ExitReason::MemoryFault)?;
+            m.write_u32(a.r9, sid_len)
+                .map_err(ExitReason::MemoryFault)?;
+            m.write_u32(domain_len, need - 1)
+                .map_err(ExitReason::MemoryFault)?;
+            m.write_u32(use_out, 1).map_err(ExitReason::MemoryFault)?; // SidTypeUser
             Ok(1)
-        });
+        },
+    );
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use xenora_ref::{CompareSource, DecodedInstruction, Op, ReferenceError, Source, VectorAlu, decode, execute};
+use xenora_ref::{
+    CompareSource, DecodedInstruction, Op, ReferenceError, Source, VectorAlu, decode, execute,
+};
 
 const ADD: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 const WAIT_READ: [u8; 4] = [0x70, 0x3f, 0x8c, 0xbf];
@@ -54,15 +56,18 @@ fn decodes_v_readfirstlane_b32() {
     let code = bytes(&[0x7e00_0501, 0xbf81_0000]);
     assert_eq!(
         decode(&code),
-        Ok(vec![DecodedInstruction {
-            offset: 0,
-            byte_len: 4,
-            op: Op::ReadFirstLane(0, CompareSource::Vector(1)),
-        }, DecodedInstruction {
-            offset: 4,
-            byte_len: 4,
-            op: Op::End,
-        }])
+        Ok(vec![
+            DecodedInstruction {
+                offset: 0,
+                byte_len: 4,
+                op: Op::ReadFirstLane(0, CompareSource::Vector(1)),
+            },
+            DecodedInstruction {
+                offset: 4,
+                byte_len: 4,
+                op: Op::End,
+            }
+        ])
     );
 }
 
@@ -241,8 +246,16 @@ fn mbcnt_decodes_and_the_guide_lane_chain_executes_in_wave32() {
 fn mbcnt_counts_src0_bits_below_the_lane_plus_src1() {
     // buffer_load v1; wait; v_mov v3, 7; v_mbcnt_lo v2, v1, v3; store v2.
     let code = bytes(&[
-        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e06_0287, 0xd765_0002, 0x0202_0701,
-        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+        0xe030_2000,
+        0x8000_0100,
+        0xbf8c_3f70,
+        0x7e06_0287,
+        0xd765_0002,
+        0x0202_0701,
+        0xe070_2000,
+        0x8001_0200,
+        0xbbfd_0000,
+        0xbf81_0000,
     ]);
     let input: Vec<u32> = (0..32)
         .map(|lane| 0x9e37_79b9u32 ^ (lane as u32).wrapping_mul(0x0101_0101))
@@ -250,9 +263,7 @@ fn mbcnt_counts_src0_bits_below_the_lane_plus_src1() {
     let expected: Vec<u32> = input
         .iter()
         .enumerate()
-        .map(|(lane, mask)| {
-            7 + (*mask & ((1u64 << lane) - 1) as u32).count_ones()
-        })
+        .map(|(lane, mask)| 7 + (*mask & ((1u64 << lane) - 1) as u32).count_ones())
         .collect();
     assert_eq!(execute(&code, &input), Ok(expected));
     // Hand-checked anchors: lane 0 counts nothing, lane 1 counts bit 0.
@@ -266,18 +277,34 @@ fn mbcnt_hi_is_the_src1_move_in_wave32_and_exec_is_only_a_source_when_selected()
     // hi with SRC0 = exec_hi: in Wave32 the high thread-mask half is
     // zero (guide 12.12 note), so v2 keeps the SRC1 move value (16).
     let hi_program = bytes(&[
-        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e04_0290, 0xd766_0002, 0x0202_047f,
-        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+        0xe030_2000,
+        0x8000_0100,
+        0xbf8c_3f70,
+        0x7e04_0290,
+        0xd766_0002,
+        0x0202_047f,
+        0xe070_2000,
+        0x8001_0200,
+        0xbbfd_0000,
+        0xbf81_0000,
     ]);
     assert_eq!(execute(&hi_program, &[0, 0, 0]), Ok(vec![16, 16, 16]));
 
     // Partial EXEC (lanes 0 and 2) with SRC0 = exec_lo explicitly: only
     // lanes 0 and 2 write, counting the supplied mask 0b101 below them.
     let exec_program = bytes(&[
-        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e04_0290, 0xbefe_0380 | 0b101,
-        0xd765_0002, 0x0202_047e, // v_mbcnt_lo v2, exec_lo, v2
-        0xbefe_03c1,             // s_mov exec_lo, -1
-        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+        0xe030_2000,
+        0x8000_0100,
+        0xbf8c_3f70,
+        0x7e04_0290,
+        0xbefe_0380 | 0b101,
+        0xd765_0002,
+        0x0202_047e, // v_mbcnt_lo v2, exec_lo, v2
+        0xbefe_03c1, // s_mov exec_lo, -1
+        0xe070_2000,
+        0x8001_0200,
+        0xbbfd_0000,
+        0xbf81_0000,
     ]);
     assert_eq!(
         execute(&exec_program, &[0, 0, 0, 0]),
@@ -288,10 +315,18 @@ fn mbcnt_hi_is_the_src1_move_in_wave32_and_exec_is_only_a_source_when_selected()
     // over EXEC. Lane 2 therefore counts 2, proving EXEC is not an
     // implicit operand of mbcnt (guide 12.12 pseudocode).
     let minus_one_program = bytes(&[
-        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e04_0290, 0xbefe_0380 | 0b101,
-        0xd765_0002, 0x0201_00c1, // v_mbcnt_lo v2, -1, 0
-        0xbefe_03c1,             // s_mov exec_lo, -1
-        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+        0xe030_2000,
+        0x8000_0100,
+        0xbf8c_3f70,
+        0x7e04_0290,
+        0xbefe_0380 | 0b101,
+        0xd765_0002,
+        0x0201_00c1, // v_mbcnt_lo v2, -1, 0
+        0xbefe_03c1, // s_mov exec_lo, -1
+        0xe070_2000,
+        0x8001_0200,
+        0xbbfd_0000,
+        0xbf81_0000,
     ]);
     assert_eq!(
         execute(&minus_one_program, &[0, 0, 0, 0]),
@@ -301,10 +336,18 @@ fn mbcnt_hi_is_the_src1_move_in_wave32_and_exec_is_only_a_source_when_selected()
     // Empty EXEC suppresses the write entirely (guide 6.2.2): the
     // sentinel in v2 survives on every lane.
     let empty_program = bytes(&[
-        0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e04_0290, 0xbefe_0380,
-        0xd765_0002, 0x0201_00c1, // v_mbcnt_lo v2, -1, 0 under empty EXEC
-        0xbefe_03c1,             // s_mov exec_lo, -1
-        0xe070_2000, 0x8001_0200, 0xbbfd_0000, 0xbf81_0000,
+        0xe030_2000,
+        0x8000_0100,
+        0xbf8c_3f70,
+        0x7e04_0290,
+        0xbefe_0380,
+        0xd765_0002,
+        0x0201_00c1, // v_mbcnt_lo v2, -1, 0 under empty EXEC
+        0xbefe_03c1, // s_mov exec_lo, -1
+        0xe070_2000,
+        0x8001_0200,
+        0xbbfd_0000,
+        0xbf81_0000,
     ]);
     assert_eq!(
         execute(&empty_program, &[0, 0, 0, 0]),

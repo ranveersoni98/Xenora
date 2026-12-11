@@ -845,7 +845,9 @@ impl Options {
                 return Err("--present-window applies to a hosted program".into());
             }
             if self.controller.requested() {
-                return Err("--controller applies to a hosted program with --present-window".into());
+                return Err(
+                    "--controller applies to a hosted program with --present-window".into(),
+                );
             }
             if self.metalfx.requested() {
                 return Err("--metalfx applies to a hosted program with --present-window".into());
@@ -2368,13 +2370,21 @@ mod tests {
             assert!(opts.controller_from_cli, "{extra:?}");
         }
         assert_eq!(
-            parse(&["--controller", "gamepad"]).unwrap().controller.name(),
+            parse(&["--controller", "gamepad"])
+                .unwrap()
+                .controller
+                .name(),
             "auto"
         );
         assert!(parse(&["--controller", "bogus"]).is_err());
         assert!(parse(&["--controller", "auto", "--controller", "off"]).is_err());
         // A controller only makes sense for a hosted program in a window.
-        assert!(parse(&["--controller", "auto"]).unwrap().limits(false).is_err());
+        assert!(
+            parse(&["--controller", "auto"])
+                .unwrap()
+                .limits(false)
+                .is_err()
+        );
         assert!(
             parse(&["--graphics-backend", "metal", "--controller", "auto"])
                 .unwrap()

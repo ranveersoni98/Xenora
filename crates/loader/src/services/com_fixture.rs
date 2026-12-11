@@ -4,23 +4,25 @@
 //! services. Each class has its own interface set and a guest-backed vtable.
 
 mod automation;
-mod winrt;
-#[cfg(feature = "native-xsd")]
-mod schema_fixture;
-#[cfg(feature = "native-xsd")]
-mod schema_dispatch;
 #[cfg(feature = "native-xsd")]
 mod document_fixture;
 #[cfg(feature = "native-xsd")]
 mod public_msxml;
 #[cfg(feature = "native-xsd")]
+mod schema_dispatch;
+#[cfg(feature = "native-xsd")]
+mod schema_fixture;
+mod winrt;
+#[cfg(feature = "native-xsd")]
+pub use document_fixture::{DOCUMENT_CLASS_ID, IID_DOCUMENT_FIXTURE, register_document_fixture};
+#[cfg(feature = "native-xsd")]
 pub(super) use public_msxml::register_public as register_public_msxml;
 #[cfg(feature = "native-xsd")]
-pub use document_fixture::{register_document_fixture, DOCUMENT_CLASS_ID, IID_DOCUMENT_FIXTURE};
+pub use schema_dispatch::{
+    IID_DISPATCH, SCHEMA_DISPATCH_CLASS_ID, register_schema_dispatch_fixture,
+};
 #[cfg(feature = "native-xsd")]
-pub use schema_dispatch::{register_schema_dispatch_fixture, SCHEMA_DISPATCH_CLASS_ID, IID_DISPATCH};
-#[cfg(feature = "native-xsd")]
-pub use schema_fixture::{register_schema_fixture, SCHEMA_CLASS_ID, IID_SCHEMA_FIXTURE};
+pub use schema_fixture::{IID_SCHEMA_FIXTURE, SCHEMA_CLASS_ID, register_schema_fixture};
 
 use super::ServicesState;
 use super::com::{ApartmentIdentity, CO_E_NOTINITIALIZED};
@@ -129,7 +131,6 @@ pub(super) struct Fixture {
     next_registration: u32,
 }
 
-
 // Public COM class lifecycle, explicitly restricted to original fixture
 // factories. No SCM or arbitrary guest vtable invocation is provided.
 const E_INVALIDARG: i32 = super::com::E_INVALIDARG;
@@ -141,12 +142,16 @@ const REGCLS_SUSPENDED: u32 = 4;
 const CLASS_CONTEXTS: u32 = 5;
 // Separate original identities: lookup cannot fall through to an always-on
 // fixture class when a guest registration is suspended or revoked.
-pub const REGISTERED_CLASS_ID: [u8;16] = [0x51,0x37,0x71,0x58,0x90,0x74,0x4e,0x41,0xa0,0x58,0x63,0x6f,0x6d,0,0,3];
-pub const REGISTERED_VALUE_CLASS_ID: [u8;16] = [0x51,0x37,0x71,0x58,0x90,0x74,0x4e,0x41,0xa0,0x58,0x63,0x6f,0x6d,0,0,4];
+pub const REGISTERED_CLASS_ID: [u8; 16] = [
+    0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x63, 0x6f, 0x6d, 0, 0, 3,
+];
+pub const REGISTERED_VALUE_CLASS_ID: [u8; 16] = [
+    0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x63, 0x6f, 0x6d, 0, 0, 4,
+];
 
 #[derive(Clone, Copy)]
 struct ClassRegistration {
-    clsid: [u8;16],
+    clsid: [u8; 16],
     factory: u64,
     class: Class,
     apartment: ApartmentIdentity,
@@ -154,96 +159,214 @@ struct ClassRegistration {
     enabled: bool,
 }
 
-fn registered_kind(clsid: &[u8;16]) -> Option<Class> {
-    if *clsid == REGISTERED_CLASS_ID { Some(Class::Unknown) }
-    else if *clsid == REGISTERED_VALUE_CLASS_ID { Some(Class::Value) }
-    else { None }
-}
-
-impl Fixture {
-    fn registered_class(&self, clsid: &[u8;16], apartment: ApartmentIdentity,
-        contexts: u32) -> Option<ClassRegistration> {
-        if contexts & 0x10 != 0 { return None; }
-        self.registrations.values().find(|r| r.clsid == *clsid && r.enabled
-            && r.apartment == apartment && r.contexts & contexts != 0).copied()
+fn registered_kind(clsid: &[u8; 16]) -> Option<Class> {
+    if *clsid == REGISTERED_CLASS_ID {
+        Some(Class::Unknown)
+    } else if *clsid == REGISTERED_VALUE_CLASS_ID {
+        Some(Class::Value)
+    } else {
+        None
     }
 }
 
-fn register_class(state: &ServicesState, memory: &mut GuestMemory, teb: u64,
-    clsid: u64, factory: u64, contexts: u32, flags: u32, cookie: u64)
-    -> Result<i32, ExitReason> {
-    if cookie == 0 { return Ok(E_POINTER); }
+impl Fixture {
+    fn registered_class(
+        &self,
+        clsid: &[u8; 16],
+        apartment: ApartmentIdentity,
+        contexts: u32,
+    ) -> Option<ClassRegistration> {
+        if contexts & 0x10 != 0 {
+            return None;
+        }
+        self.registrations
+            .values()
+            .find(|r| {
+                r.clsid == *clsid
+                    && r.enabled
+                    && r.apartment == apartment
+                    && r.contexts & contexts != 0
+            })
+            .copied()
+    }
+}
+
+fn register_class(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    clsid: u64,
+    factory: u64,
+    contexts: u32,
+    flags: u32,
+    cookie: u64,
+) -> Result<i32, ExitReason> {
+    if cookie == 0 {
+        return Ok(E_POINTER);
+    }
     memory.check_write(cookie, 4).map_err(fault)?;
     memory.write_u32(cookie, 0).map_err(fault)?;
-    if clsid == 0 || factory == 0 { return Ok(E_INVALIDARG); }
+    if clsid == 0 || factory == 0 {
+        return Ok(E_INVALIDARG);
+    }
     let Some(apartment) = caller_identity(state, memory, teb)? else {
         return Ok(CO_E_NOTINITIALIZED);
     };
     let id = read_guid(memory, clsid)?;
-    let Some(class) = registered_kind(&id) else { return Ok(E_NOTIMPL); };
-    if contexts == 0 || contexts & !CLASS_CONTEXTS != 0
-        || (flags != REGCLS_MULTIPLEUSE && flags != REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED) {
+    let Some(class) = registered_kind(&id) else {
+        return Ok(E_NOTIMPL);
+    };
+    if contexts == 0
+        || contexts & !CLASS_CONTEXTS != 0
+        || (flags != REGCLS_MULTIPLEUSE && flags != REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED)
+    {
         return Ok(E_NOTIMPL);
     }
     let mut f = state.com_fixture.lock().expect("COM fixture");
-    if f.registrations.values().any(|r| r.clsid == id) { return Ok(CO_E_OBJISREG); }
-    if f.registrations.len() >= LIMIT { return Ok(E_OUTOFMEMORY); }
-    let Some(obj) = f.objects.get(&factory) else { return Ok(E_NOTIMPL); };
-    if obj.kind != Kind::Factory || obj.class != class { return Ok(E_INVALIDARG); }
-    if obj.apartment != apartment { return Ok(RPC_E_WRONG_THREAD as u32 as i32); }
-    let Some(refs) = obj.references.checked_add(1) else { return Ok(E_OUTOFMEMORY); };
-    let Some(next) = f.next_registration.checked_add(1) else { return Ok(E_OUTOFMEMORY); };
+    if f.registrations.values().any(|r| r.clsid == id) {
+        return Ok(CO_E_OBJISREG);
+    }
+    if f.registrations.len() >= LIMIT {
+        return Ok(E_OUTOFMEMORY);
+    }
+    let Some(obj) = f.objects.get(&factory) else {
+        return Ok(E_NOTIMPL);
+    };
+    if obj.kind != Kind::Factory || obj.class != class {
+        return Ok(E_INVALIDARG);
+    }
+    if obj.apartment != apartment {
+        return Ok(RPC_E_WRONG_THREAD as u32 as i32);
+    }
+    let Some(refs) = obj.references.checked_add(1) else {
+        return Ok(E_OUTOFMEMORY);
+    };
+    let Some(next) = f.next_registration.checked_add(1) else {
+        return Ok(E_OUTOFMEMORY);
+    };
     // REGCLS_MULTIPLEUSE + LOCAL_SERVER also exposes INPROC_SERVER.
-    let contexts = if contexts & 4 != 0 { contexts | 1 } else { contexts };
+    let contexts = if contexts & 4 != 0 {
+        contexts | 1
+    } else {
+        contexts
+    };
     memory.write_u32(cookie, next).map_err(fault)?;
-    f.objects.get_mut(&factory).expect("validated factory").references = refs;
+    f.objects
+        .get_mut(&factory)
+        .expect("validated factory")
+        .references = refs;
     f.next_registration = next;
-    f.registrations.insert(next, ClassRegistration { clsid: id, factory, class, apartment,
-        contexts, enabled: flags & REGCLS_SUSPENDED == 0 });
+    f.registrations.insert(
+        next,
+        ClassRegistration {
+            clsid: id,
+            factory,
+            class,
+            apartment,
+            contexts,
+            enabled: flags & REGCLS_SUSPENDED == 0,
+        },
+    );
     Ok(0)
 }
 
-fn revoke_class(state: &ServicesState, memory: &mut GuestMemory, teb: u64, cookie: u32)
-    -> Result<i32, ExitReason> {
-    let Some(apartment) = caller_identity(state, memory, teb)? else { return Ok(CO_E_NOTINITIALIZED); };
+fn revoke_class(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    cookie: u32,
+) -> Result<i32, ExitReason> {
+    let Some(apartment) = caller_identity(state, memory, teb)? else {
+        return Ok(CO_E_NOTINITIALIZED);
+    };
     let mut f = state.com_fixture.lock().expect("COM fixture");
-    let Some(r) = f.registrations.get(&cookie).copied() else { return Ok(CO_E_OBJNOTREG); };
-    if r.apartment != apartment { return Ok(RPC_E_WRONG_THREAD as u32 as i32); }
-    let remaining = f.objects.get(&r.factory).ok_or(UNSUPPORTED)?.references.checked_sub(1).ok_or(UNSUPPORTED)?;
-    if remaining == 0 { f.destroy(memory, r.factory)?; }
-    else { f.objects.get_mut(&r.factory).expect("registered factory").references = remaining; }
+    let Some(r) = f.registrations.get(&cookie).copied() else {
+        return Ok(CO_E_OBJNOTREG);
+    };
+    if r.apartment != apartment {
+        return Ok(RPC_E_WRONG_THREAD as u32 as i32);
+    }
+    let remaining = f
+        .objects
+        .get(&r.factory)
+        .ok_or(UNSUPPORTED)?
+        .references
+        .checked_sub(1)
+        .ok_or(UNSUPPORTED)?;
+    if remaining == 0 {
+        f.destroy(memory, r.factory)?;
+    } else {
+        f.objects
+            .get_mut(&r.factory)
+            .expect("registered factory")
+            .references = remaining;
+    }
     f.registrations.remove(&cookie);
     Ok(0)
 }
 
-fn set_class_visibility(state: &ServicesState, memory: &mut GuestMemory, teb: u64,
-    enabled: bool) -> Result<i32, ExitReason> {
-    if caller_identity(state, memory, teb)?.is_none() { return Ok(CO_E_NOTINITIALIZED); }
+fn set_class_visibility(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    enabled: bool,
+) -> Result<i32, ExitReason> {
+    if caller_identity(state, memory, teb)?.is_none() {
+        return Ok(CO_E_NOTINITIALIZED);
+    }
     let mut f = state.com_fixture.lock().expect("COM fixture");
-    for registration in f.registrations.values_mut() { registration.enabled = enabled; }
+    for registration in f.registrations.values_mut() {
+        registration.enabled = enabled;
+    }
     Ok(0)
 }
 
 fn register_class_lifecycle(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     // Only register these APIs in the explicitly enabled original fixture runtime.
     for module in ["ole32.dll", "combase.dll"] {
-        for name in ["CoRegisterClassObject", "CoRevokeClassObject", "CoSuspendClassObjects", "CoResumeClassObjects"] {
-            if registry.has_binding(module, name) { continue; }
+        for name in [
+            "CoRegisterClassObject",
+            "CoRevokeClassObject",
+            "CoSuspendClassObjects",
+            "CoResumeClassObjects",
+        ] {
+            if registry.has_binding(module, name) {
+                continue;
+            }
             let state = Arc::clone(state);
-            registry.register_with_status(module, name, ServiceStatus::Partial, move |args, cpu, memory| {
-                let hr = match name {
-                    "CoRegisterClassObject" => {
-                        let cookie = args.get(4, memory).map_err(fault)?;
-                        register_class(&state, memory, cpu.gs_base, args.rcx, args.rdx,
-                            args.r8 as u32, args.r9 as u32, cookie)
-                    }
-                    "CoRevokeClassObject" => revoke_class(&state, memory, cpu.gs_base, args.rcx as u32),
-                    "CoSuspendClassObjects" => set_class_visibility(&state, memory, cpu.gs_base, false),
-                    "CoResumeClassObjects" => set_class_visibility(&state, memory, cpu.gs_base, true),
-                    _ => unreachable!(),
-                }?;
-                Ok(hr as u32 as u64)
-            });
+            registry.register_with_status(
+                module,
+                name,
+                ServiceStatus::Partial,
+                move |args, cpu, memory| {
+                    let hr = match name {
+                        "CoRegisterClassObject" => {
+                            let cookie = args.get(4, memory).map_err(fault)?;
+                            register_class(
+                                &state,
+                                memory,
+                                cpu.gs_base,
+                                args.rcx,
+                                args.rdx,
+                                args.r8 as u32,
+                                args.r9 as u32,
+                                cookie,
+                            )
+                        }
+                        "CoRevokeClassObject" => {
+                            revoke_class(&state, memory, cpu.gs_base, args.rcx as u32)
+                        }
+                        "CoSuspendClassObjects" => {
+                            set_class_visibility(&state, memory, cpu.gs_base, false)
+                        }
+                        "CoResumeClassObjects" => {
+                            set_class_visibility(&state, memory, cpu.gs_base, true)
+                        }
+                        _ => unreachable!(),
+                    }?;
+                    Ok(hr as u32 as u64)
+                },
+            );
         }
     }
 }
@@ -262,9 +385,17 @@ fn supports(kind: Kind, class: Class, iid: &[u8; 16]) -> bool {
         || (kind == Kind::Object && class == Class::Value && *iid == IID_VALUE)
         || {
             #[cfg(feature = "native-xsd")]
-            { kind == Kind::Object && ((class == Class::Schema && *iid == IID_SCHEMA_FIXTURE) || (class == Class::SchemaDispatch && *iid == IID_DISPATCH) || (class == Class::Document && *iid == IID_DOCUMENT_FIXTURE) || public_msxml::supports_public(class, iid)) }
+            {
+                kind == Kind::Object
+                    && ((class == Class::Schema && *iid == IID_SCHEMA_FIXTURE)
+                        || (class == Class::SchemaDispatch && *iid == IID_DISPATCH)
+                        || (class == Class::Document && *iid == IID_DOCUMENT_FIXTURE)
+                        || public_msxml::supports_public(class, iid))
+            }
             #[cfg(not(feature = "native-xsd"))]
-            { false }
+            {
+                false
+            }
         }
 }
 impl Fixture {
@@ -293,19 +424,39 @@ impl Fixture {
         #[cfg(feature = "native-xsd")]
         let schema_methods: Option<Vec<u64>> = match (kind, class) {
             (Kind::Object, Class::Schema) => Some(self.schema_methods.ok_or(UNSUPPORTED)?.to_vec()),
-            (Kind::Object, Class::SchemaDispatch) => Some(self.schema_dispatch_methods.ok_or(UNSUPPORTED)?.to_vec()),
-            (Kind::Object, Class::Document) => Some(self.document_methods.ok_or(UNSUPPORTED)?.to_vec()),
-            (Kind::Object, Class::PublicSchema) => Some(self.public_schema_methods.clone().ok_or(UNSUPPORTED)?),
-            (Kind::Object, Class::PublicDocument) => Some(self.public_document_methods.clone().ok_or(UNSUPPORTED)?),
-            (Kind::Object, Class::PublicLxElement) => Some(self.lx_element_methods.clone().ok_or(UNSUPPORTED)?),
-            (Kind::Object, Class::PublicLxAttribute) => Some(self.lx_attribute_methods.clone().ok_or(UNSUPPORTED)?),
-            (Kind::Object, Class::PublicLxText) => Some(self.lx_text_methods.clone().ok_or(UNSUPPORTED)?),
-            (Kind::Object, Class::PublicLxList) => Some(self.lx_list_methods.clone().ok_or(UNSUPPORTED)?),
-            (Kind::Object, Class::PublicLxMap) => Some(self.lx_map_methods.clone().ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::SchemaDispatch) => {
+                Some(self.schema_dispatch_methods.ok_or(UNSUPPORTED)?.to_vec())
+            }
+            (Kind::Object, Class::Document) => {
+                Some(self.document_methods.ok_or(UNSUPPORTED)?.to_vec())
+            }
+            (Kind::Object, Class::PublicSchema) => {
+                Some(self.public_schema_methods.clone().ok_or(UNSUPPORTED)?)
+            }
+            (Kind::Object, Class::PublicDocument) => {
+                Some(self.public_document_methods.clone().ok_or(UNSUPPORTED)?)
+            }
+            (Kind::Object, Class::PublicLxElement) => {
+                Some(self.lx_element_methods.clone().ok_or(UNSUPPORTED)?)
+            }
+            (Kind::Object, Class::PublicLxAttribute) => {
+                Some(self.lx_attribute_methods.clone().ok_or(UNSUPPORTED)?)
+            }
+            (Kind::Object, Class::PublicLxText) => {
+                Some(self.lx_text_methods.clone().ok_or(UNSUPPORTED)?)
+            }
+            (Kind::Object, Class::PublicLxList) => {
+                Some(self.lx_list_methods.clone().ok_or(UNSUPPORTED)?)
+            }
+            (Kind::Object, Class::PublicLxMap) => {
+                Some(self.lx_map_methods.clone().ok_or(UNSUPPORTED)?)
+            }
             _ => None,
         };
         #[cfg(feature = "native-xsd")]
-        let allocation_size = schema_methods.as_ref().map_or(48, |methods| 32 + 8 * methods.len() as u64);
+        let allocation_size = schema_methods
+            .as_ref()
+            .map_or(48, |methods| 32 + 8 * methods.len() as u64);
         #[cfg(not(feature = "native-xsd"))]
         let allocation_size = 48;
         let address = match memory.map_heap_allocation(heap, allocation_size as usize) {
@@ -327,8 +478,24 @@ impl Fixture {
             }
             (Kind::Object, Class::Unknown) => {}
             #[cfg(feature = "native-xsd")]
-            (Kind::Object, Class::Schema | Class::SchemaDispatch | Class::Document | Class::PublicSchema | Class::PublicDocument | Class::PublicLxElement | Class::PublicLxAttribute | Class::PublicLxText | Class::PublicLxList | Class::PublicLxMap) => {
-                for (i, method) in schema_methods.expect("schema methods preflighted").iter().enumerate() {
+            (
+                Kind::Object,
+                Class::Schema
+                | Class::SchemaDispatch
+                | Class::Document
+                | Class::PublicSchema
+                | Class::PublicDocument
+                | Class::PublicLxElement
+                | Class::PublicLxAttribute
+                | Class::PublicLxText
+                | Class::PublicLxList
+                | Class::PublicLxMap,
+            ) => {
+                for (i, method) in schema_methods
+                    .expect("schema methods preflighted")
+                    .iter()
+                    .enumerate()
+                {
                     data[32 + i * 8..40 + i * 8].copy_from_slice(&method.to_le_bytes());
                 }
             }
@@ -345,11 +512,20 @@ impl Fixture {
                 references: 1,
                 apartment,
                 #[cfg(feature = "native-xsd")]
-                schema: if kind == Kind::Object && matches!(class, Class::Schema | Class::SchemaDispatch | Class::PublicSchema) { Some(crate::xml_schema::SchemaCache::default()) } else { None },
+                schema: if kind == Kind::Object
+                    && matches!(
+                        class,
+                        Class::Schema | Class::SchemaDispatch | Class::PublicSchema
+                    ) {
+                    Some(crate::xml_schema::SchemaCache::default())
+                } else {
+                    None
+                },
                 #[cfg(feature = "native-xsd")]
                 document: None,
                 #[cfg(feature = "native-xsd")]
-                public_document: (kind == Kind::Object && class == Class::PublicDocument).then(public_msxml::DocumentOptions::default),
+                public_document: (kind == Kind::Object && class == Class::PublicDocument)
+                    .then(public_msxml::DocumentOptions::default),
                 #[cfg(feature = "native-xsd")]
                 lx_view: None,
             },
@@ -364,11 +540,18 @@ impl Fixture {
         }
         let removed = self.objects.remove(&address);
         #[cfg(feature = "native-xsd")]
-        if let Some(owner) = removed.as_ref().and_then(|o|o.lx_view.as_ref()).map(|v|v.owner()) {
-            public_msxml::lx_release_owner(self,memory,owner)?;
+        if let Some(owner) = removed
+            .as_ref()
+            .and_then(|o| o.lx_view.as_ref())
+            .map(|v| v.owner())
+        {
+            public_msxml::lx_release_owner(self, memory, owner)?;
         }
         #[cfg(feature = "native-xsd")]
-        if let Some(cache) = removed.and_then(|o| o.public_document).and_then(|d| d.cache) {
+        if let Some(cache) = removed
+            .and_then(|o| o.public_document)
+            .and_then(|d| d.cache)
+        {
             public_msxml::drop_cache_ref(self, memory, cache)?;
         }
         #[cfg(not(feature = "native-xsd"))]
@@ -418,7 +601,9 @@ pub(super) fn retire_inactive(
 ) -> Result<(), ExitReason> {
     let active = state.com().active_identities();
     let mut fixture = state.com_fixture.lock().expect("COM fixture");
-    fixture.registrations.retain(|_, r| active.contains(&r.apartment));
+    fixture
+        .registrations
+        .retain(|_, r| active.contains(&r.apartment));
     let retired: Vec<u64> = fixture
         .objects
         .iter()
@@ -426,7 +611,9 @@ pub(super) fn retire_inactive(
         .map(|(&address, _)| address)
         .collect();
     for address in retired {
-        if fixture.objects.contains_key(&address) { fixture.destroy(memory, address)?; }
+        if fixture.objects.contains_key(&address) {
+            fixture.destroy(memory, address)?;
+        }
     }
     Ok(())
 }
@@ -460,13 +647,19 @@ pub(super) fn activate(
     let mut fixture = state.com_fixture.lock().expect("COM fixture");
     let registered = registered_kind(request.clsid).is_some();
     let class = if registered {
-        let Some(r) = fixture.registered_class(request.clsid, request.apartment, request.class_context) else {
+        let Some(r) =
+            fixture.registered_class(request.clsid, request.apartment, request.class_context)
+        else {
             return Ok(Some(super::com::REGDB_E_CLASSNOTREG));
         };
         r.class
     } else {
-        let Some(&class) = fixture.classes.get(request.clsid) else { return Ok(None); };
-        if request.class_context & 1 == 0 { return Ok(Some(super::com::REGDB_E_CLASSNOTREG)); }
+        let Some(&class) = fixture.classes.get(request.clsid) else {
+            return Ok(None);
+        };
+        if request.class_context & 1 == 0 {
+            return Ok(Some(super::com::REGDB_E_CLASSNOTREG));
+        }
         class
     };
     let kind = if request.factory {
@@ -481,7 +674,9 @@ pub(super) fn activate(
         return Ok(Some(E_NOINTERFACE));
     }
     if registered && request.factory {
-        let r = fixture.registered_class(request.clsid, request.apartment, request.class_context).ok_or(UNSUPPORTED)?;
+        let r = fixture
+            .registered_class(request.clsid, request.apartment, request.class_context)
+            .ok_or(UNSUPPORTED)?;
         memory.check_write(request.output, 8).map_err(fault)?;
         let obj = fixture.objects.get_mut(&r.factory).ok_or(UNSUPPORTED)?;
         let refs = obj.references.checked_add(1).ok_or(UNSUPPORTED)?;
@@ -513,13 +708,19 @@ pub(super) fn activate_multiple(
     let mut fixture = state.com_fixture.lock().expect("COM fixture");
     let registered = registered_kind(request.clsid).is_some();
     let class = if registered {
-        let Some(r) = fixture.registered_class(request.clsid, request.apartment, request.class_context) else {
+        let Some(r) =
+            fixture.registered_class(request.clsid, request.apartment, request.class_context)
+        else {
             return Ok(Some(super::com::REGDB_E_CLASSNOTREG));
         };
         r.class
     } else {
-        let Some(&class) = fixture.classes.get(request.clsid) else { return Ok(None); };
-        if request.class_context & 1 == 0 { return Ok(Some(super::com::REGDB_E_CLASSNOTREG)); }
+        let Some(&class) = fixture.classes.get(request.clsid) else {
+            return Ok(None);
+        };
+        if request.class_context & 1 == 0 {
+            return Ok(Some(super::com::REGDB_E_CLASSNOTREG));
+        }
         class
     };
     if request.outer != 0 {
@@ -584,7 +785,10 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
             // This fixture's QueryInterface contract requires an explicit
             // apartment membership on the calling worker. Other fixture
             // methods continue to use the process's implicit MTA identity.
-            let apartment = state_query.com().membership(cpu.gs_base).map(|(identity, _)| identity);
+            let apartment = state_query
+                .com()
+                .membership(cpu.gs_base)
+                .map(|(identity, _)| identity);
             if args.r8 == 0 {
                 return Ok(E_POINTER as u32 as u64);
             }
@@ -792,19 +996,27 @@ pub fn register_extensions(registry: &mut ImportRegistry, state: &Arc<ServicesSt
     register_class_lifecycle(registry, state);
 }
 
-
 // Only the original, explicitly enabled COM fixture is used for the runtime
 // provider acceptance test. No commercial class is mapped to this object.
 #[cfg(test)]
 pub(super) fn runtime_test_acquire(
-    state: &ServicesState, memory: &mut GuestMemory, teb: u64,
-    clsid: [u8;16], iid: [u8;16],
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    clsid: [u8; 16],
+    iid: [u8; 16],
 ) -> Result<Option<u64>, ExitReason> {
     retire_inactive(state, memory)?;
-    let Some(apartment) = state.com().identity(teb) else { return Ok(None); };
+    let Some(apartment) = state.com().identity(teb) else {
+        return Ok(None);
+    };
     let mut fixture = state.com_fixture.lock().expect("COM fixture");
-    let Some(&class) = fixture.classes.get(&clsid) else { return Ok(None); };
-    if !supports(Kind::Object, class, &iid) { return Ok(None); }
+    let Some(&class) = fixture.classes.get(&clsid) else {
+        return Ok(None);
+    };
+    if !supports(Kind::Object, class, &iid) {
+        return Ok(None);
+    }
     let address = fixture.allocate(memory, Kind::Object, class, apartment)?;
     Ok((address != 0).then_some(address))
 }
@@ -826,13 +1038,26 @@ mod phoenix_xviii_guest_class_tests {
         register(&mut registry, &state);
         register_class_lifecycle(&mut registry, &state);
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
         assert_eq!(super::super::com::co_initialize_ex(&mut ctx, 0, 2), Ok(0));
         let apartment = state.com().identity(1).unwrap();
-        let factory = state.com_fixture.lock().unwrap().allocate(ctx.memory, Kind::Factory, Class::Unknown, apartment).unwrap();
+        let factory = state
+            .com_fixture
+            .lock()
+            .unwrap()
+            .allocate(ctx.memory, Kind::Factory, Class::Unknown, apartment)
+            .unwrap();
         assert_ne!(factory, 0);
-        ctx.memory.write_bytes(0x10000, &REGISTERED_CLASS_ID).unwrap();
+        ctx.memory
+            .write_bytes(0x10000, &REGISTERED_CLASS_ID)
+            .unwrap();
         ctx.memory.write_bytes(0x10020, &IID_FACTORY).unwrap();
         (state, memory, registry, factory)
     }
@@ -846,40 +1071,85 @@ mod phoenix_xviii_guest_class_tests {
     fn registration_owns_reference_and_visibility() {
         let (state, mut memory, registry, factory) = setup();
         for module in ["ole32.dll", "combase.dll"] {
-            for name in ["CoRegisterClassObject", "CoRevokeClassObject", "CoSuspendClassObjects", "CoResumeClassObjects"] {
+            for name in [
+                "CoRegisterClassObject",
+                "CoRevokeClassObject",
+                "CoSuspendClassObjects",
+                "CoResumeClassObjects",
+            ] {
                 assert!(registry.has_binding(module, name));
             }
         }
-        assert_eq!(lookup(&state, &mut memory, 1), super::super::com::REGDB_E_CLASSNOTREG);
-        assert_eq!(register_class(&state, &mut memory, 1, 0x10000, factory, 4, 5, 0x10060), Ok(0));
+        assert_eq!(
+            lookup(&state, &mut memory, 1),
+            super::super::com::REGDB_E_CLASSNOTREG
+        );
+        assert_eq!(
+            register_class(&state, &mut memory, 1, 0x10000, factory, 4, 5, 0x10060),
+            Ok(0)
+        );
         let cookie = memory.read_u32(0x10060).unwrap();
         assert_ne!(cookie, 0);
-        assert_eq!(state.com_fixture.lock().unwrap().objects[&factory].references, 2);
-        assert_eq!(lookup(&state, &mut memory, 1), super::super::com::REGDB_E_CLASSNOTREG);
+        assert_eq!(
+            state.com_fixture.lock().unwrap().objects[&factory].references,
+            2
+        );
+        assert_eq!(
+            lookup(&state, &mut memory, 1),
+            super::super::com::REGDB_E_CLASSNOTREG
+        );
         assert_eq!(set_class_visibility(&state, &mut memory, 1, true), Ok(0));
         assert_eq!(lookup(&state, &mut memory, 1), 0);
         assert_eq!(memory.read_u64(0x10040), Ok(factory));
-        assert_eq!(state.com_fixture.lock().unwrap().objects[&factory].references, 3);
+        assert_eq!(
+            state.com_fixture.lock().unwrap().objects[&factory].references,
+            3
+        );
         assert_eq!(set_class_visibility(&state, &mut memory, 1, false), Ok(0));
-        assert_eq!(lookup(&state, &mut memory, 1), super::super::com::REGDB_E_CLASSNOTREG);
+        assert_eq!(
+            lookup(&state, &mut memory, 1),
+            super::super::com::REGDB_E_CLASSNOTREG
+        );
         assert_eq!(revoke_class(&state, &mut memory, 1, cookie), Ok(0));
-        assert_eq!(state.com_fixture.lock().unwrap().objects[&factory].references, 2);
-        assert_eq!(revoke_class(&state, &mut memory, 1, cookie), Ok(CO_E_OBJNOTREG));
+        assert_eq!(
+            state.com_fixture.lock().unwrap().objects[&factory].references,
+            2
+        );
+        assert_eq!(
+            revoke_class(&state, &mut memory, 1, cookie),
+            Ok(CO_E_OBJNOTREG)
+        );
     }
 
     #[test]
     fn registered_factory_creates_real_owned_guest_object() {
         let (state, mut memory, _registry, factory) = setup();
-        assert_eq!(register_class(&state, &mut memory, 1, 0x10000, factory, 4, 1, 0x10060), Ok(0));
+        assert_eq!(
+            register_class(&state, &mut memory, 1, 0x10000, factory, 4, 1, 0x10060),
+            Ok(0)
+        );
         memory.write_bytes(0x10020, &IID_UNKNOWN).unwrap();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
-        assert_eq!(super::super::com::co_create_instance(&mut ctx, 0x10000, 0, 1, 0x10020, 0x10040), Ok(0));
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
+        assert_eq!(
+            super::super::com::co_create_instance(&mut ctx, 0x10000, 0, 1, 0x10020, 0x10040),
+            Ok(0)
+        );
         let object = ctx.memory.read_u64(0x10040).unwrap();
         assert_ne!(object, factory);
         assert_ne!(object, 0);
         let table = ctx.memory.read_u64(object).unwrap();
-        for i in 0..3 { let method = ctx.memory.read_u64(table + i*8).unwrap(); assert_ne!(method, 0); }
-        assert_eq!(state.com_fixture.lock().unwrap().objects[&object].references, 1);
+        for i in 0..3 {
+            let method = ctx.memory.read_u64(table + i * 8).unwrap();
+            assert_ne!(method, 0);
+        }
+        assert_eq!(
+            state.com_fixture.lock().unwrap().objects[&object].references,
+            1
+        );
         super::super::com::co_uninitialize(&mut ctx).unwrap();
         let f = state.com_fixture.lock().unwrap();
         assert!(f.registrations.is_empty());
@@ -889,18 +1159,37 @@ mod phoenix_xviii_guest_class_tests {
     #[test]
     fn unknown_class_and_wrong_apartment_remain_unavailable() {
         let (state, mut memory, _registry, factory) = setup();
-        memory.write_bytes(0x10000, &[0x83;16]).unwrap();
-        assert_eq!(register_class(&state, &mut memory, 1, 0x10000, factory, 4, 1, 0x10060), Ok(E_NOTIMPL));
+        memory.write_bytes(0x10000, &[0x83; 16]).unwrap();
+        assert_eq!(
+            register_class(&state, &mut memory, 1, 0x10000, factory, 4, 1, 0x10060),
+            Ok(E_NOTIMPL)
+        );
         assert_eq!(memory.read_u32(0x10060), Ok(0));
         memory.write_bytes(0x10000, &REGISTERED_CLASS_ID).unwrap();
         assert!(register_class(&state, &mut memory, 1, 0x10000, factory, 4, 1, 0x11000).is_err());
-        assert_eq!(state.com_fixture.lock().unwrap().objects[&factory].references, 1);
-        assert_eq!(register_class(&state, &mut memory, 1, 0x10000, factory, 4, 1, 0x10060), Ok(0));
+        assert_eq!(
+            state.com_fixture.lock().unwrap().objects[&factory].references,
+            1
+        );
+        assert_eq!(
+            register_class(&state, &mut memory, 1, 0x10000, factory, 4, 1, 0x10060),
+            Ok(0)
+        );
         let cookie = memory.read_u32(0x10060).unwrap();
-        let mut ctx = ServiceContext { state: &state, teb: 2, memory: &mut memory };
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 2,
+            memory: &mut memory,
+        };
         assert_eq!(super::super::com::co_initialize_ex(&mut ctx, 0, 2), Ok(0));
-        assert_eq!(lookup(&state, &mut memory, 2), super::super::com::REGDB_E_CLASSNOTREG);
-        assert_eq!(revoke_class(&state, &mut memory, 2, cookie), Ok(RPC_E_WRONG_THREAD as u32 as i32));
+        assert_eq!(
+            lookup(&state, &mut memory, 2),
+            super::super::com::REGDB_E_CLASSNOTREG
+        );
+        assert_eq!(
+            revoke_class(&state, &mut memory, 2, cookie),
+            Ok(RPC_E_WRONG_THREAD as u32 as i32)
+        );
         assert_eq!(lookup(&state, &mut memory, 1), 0);
     }
 }

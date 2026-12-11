@@ -394,8 +394,13 @@ impl ThreadTable {
                 Some(Pending::Address(wait)) => wait.address,
                 _ => 0,
             };
-            eprintln!("[phoenix-cix-thread] id={id} teb={:#x} rip={rip:#x} state={:?} suspend={} steps={} wait={kind} target={target:#x} deadline={deadline:?} remaining_ms={remaining_ms:?}",
-                thread.teb, thread.run, thread.suspend, steps.get(&id).copied().unwrap_or(0));
+            eprintln!(
+                "[phoenix-cix-thread] id={id} teb={:#x} rip={rip:#x} state={:?} suspend={} steps={} wait={kind} target={target:#x} deadline={deadline:?} remaining_ms={remaining_ms:?}",
+                thread.teb,
+                thread.run,
+                thread.suspend,
+                steps.get(&id).copied().unwrap_or(0)
+            );
         }
     }
 
@@ -792,7 +797,10 @@ impl ServicesState {
         self.abandon_mutexes(thread.teb);
         self.retire_thread_last_error(thread.teb);
         self.com().retire_thread(thread.teb);
-        self.tokens208.lock().expect("guest tokens").retire(thread.teb);
+        self.tokens208
+            .lock()
+            .expect("guest tokens")
+            .retire(thread.teb);
         self.wasapi
             .lock()
             .expect("WASAPI state")
@@ -1480,7 +1488,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod phoenix_cix_tests {
     use super::*;
@@ -1494,9 +1501,15 @@ mod phoenix_cix_tests {
         assert!(!cix_sleep_not_due(Some(&wait), 10_001));
         assert!(!cix_sleep_not_due(None, 0));
         assert!(!cix_sleep_not_due(Some(&Pending::Sleep(None)), 0));
-        assert!(!cix_sleep_not_due(Some(&Pending::Address(AddressWait {
-            address: 0x1000, deadline: Some(10_000), ticket: 1, woken: false,
-        })), 0));
+        assert!(!cix_sleep_not_due(
+            Some(&Pending::Address(AddressWait {
+                address: 0x1000,
+                deadline: Some(10_000),
+                ticket: 1,
+                woken: false,
+            })),
+            0
+        ));
     }
 
     #[test]
@@ -1507,7 +1520,10 @@ mod phoenix_cix_tests {
         let mut main = CpuState::new(0x1000, 0x2000);
         main.gs_base = 0x3000;
         let id = state.attach_scheduler(&main, &memory).unwrap();
-        assert_eq!(state.sleep_thread(main.gs_base, 1000), Err(ExitReason::GuestBlocked));
+        assert_eq!(
+            state.sleep_thread(main.gs_base, 1000),
+            Err(ExitReason::GuestBlocked)
+        );
         {
             let mut table = state.threads.lock().unwrap();
             table.threads.get_mut(&id).unwrap().run = RunState::Blocked(1);
@@ -1516,10 +1532,19 @@ mod phoenix_cix_tests {
             assert!(!table.cix_defer_sleep(id, 1000 * TICKS_PER_MILLI));
         }
         clock.advance(999 * TICKS_PER_MILLI);
-        assert_eq!(state.sleep_thread(main.gs_base, 1000), Err(ExitReason::GuestBlocked));
+        assert_eq!(
+            state.sleep_thread(main.gs_base, 1000),
+            Err(ExitReason::GuestBlocked)
+        );
         clock.advance(TICKS_PER_MILLI);
         assert_eq!(state.sleep_thread(main.gs_base, 1000), Ok(0));
-        assert!(!state.threads.lock().unwrap().cix_defer_sleep(id, 1000 * TICKS_PER_MILLI));
+        assert!(
+            !state
+                .threads
+                .lock()
+                .unwrap()
+                .cix_defer_sleep(id, 1000 * TICKS_PER_MILLI)
+        );
         state.detach_scheduler(&mut memory, None);
     }
 }

@@ -1647,12 +1647,11 @@ impl NativeCompute {
         {
             return Err(MetalError::new("V36.9 A8", "incompatible native resource"));
         }
-        let tight = w
-            * if src.pixelFormat() == MTLPixelFormat::R8Unorm {
-                1
-            } else {
-                4
-            };
+        let tight = w * if src.pixelFormat() == MTLPixelFormat::R8Unorm {
+            1
+        } else {
+            4
+        };
         let row = tight
             .checked_add(255)
             .ok_or_else(|| MetalError::new("V36.9 A8", "row overflow"))?

@@ -773,13 +773,24 @@ fn compat_destroy_wide(memory: &mut GuestMemory, object: u64) -> Result<u64, Exi
 }
 
 // PHOENIX CII: streambuf locale ABI.
-fn compat_getloc(memory: &mut GuestMemory, shared: &LocaleShared, object: u64, ret: u64) -> Result<u64, ExitReason> {
+fn compat_getloc(
+    memory: &mut GuestMemory,
+    shared: &LocaleShared,
+    object: u64,
+    ret: u64,
+) -> Result<u64, ExitReason> {
     compat_validate(memory, object)?;
-    let wrapper = memory.read_u64(field(object, PLOCALE)?).map_err(ExitReason::MemoryFault)?;
-    let expanded = std::env::var_os("XENORA_MSVC_GETLOC_LAYOUT").as_deref() == Some(std::ffi::OsStr::new("ptr8"));
-    let result = super::msvc_locale::cii_copy_stream_locale(memory, shared, wrapper, ret, object, expanded)?;
+    let wrapper = memory
+        .read_u64(field(object, PLOCALE)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let expanded = std::env::var_os("XENORA_MSVC_GETLOC_LAYOUT").as_deref()
+        == Some(std::ffi::OsStr::new("ptr8"));
+    let result =
+        super::msvc_locale::cii_copy_stream_locale(memory, shared, wrapper, ret, object, expanded)?;
     if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
-        eprintln!("[phoenix-cii-getloc] object={object:#x} wrapper={wrapper:#x} result={result:#x} expanded={expanded}");
+        eprintln!(
+            "[phoenix-cii-getloc] object={object:#x} wrapper={wrapper:#x} result={result:#x} expanded={expanded}"
+        );
     }
     Ok(result)
 }
@@ -800,7 +811,6 @@ fn compat_wide_pninc(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitR
         .map_err(ExitReason::MemoryFault)?;
     Ok(next)
 }
-
 
 /// snextc consumes one character, then peeks the next.
 /// Both virtual paths retain the guest callback contract.
@@ -825,8 +835,7 @@ impl CallbackTask for NextInputTask {
         let (cursor, count) = get_area(memory, self.object)?;
 
         if cursor != 0 && count > 0 {
-            let value = memory.read_u8(cursor)
-                .map_err(ExitReason::MemoryFault)?;
+            let value = memory.read_u8(cursor).map_err(ExitReason::MemoryFault)?;
 
             return Ok(CallbackStep::Return(u64::from(value)));
         }
@@ -856,8 +865,7 @@ fn narrow_next_char(
     let (cursor, count) = get_area(memory, object)?;
 
     if cursor != 0 && count > 0 {
-        memory.read_u8(cursor)
-            .map_err(ExitReason::MemoryFault)?;
+        memory.read_u8(cursor).map_err(ExitReason::MemoryFault)?;
 
         get_area_commit(memory, object)?;
 
@@ -881,7 +889,6 @@ fn narrow_next_char(
 }
 
 fn register_wide_and_public_compatibility(registry: &mut ImportRegistry) {
-
     registry.register_callback_task(
         MODULE,
         "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",

@@ -30,22 +30,12 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | SOPK | 27 | 17 | 16 | 17 | 17 | 17 | 17 | 17 | 5 |
 | SOPP | 36 | 8 | 8 | 8 | 8 | 8 | 4 | 4 | 0 |
 | VINTRP | 3 | 0 | 0 | 2 | 2 | 2 | 0 | 0 | 0 |
-<<<<<<< HEAD
-| VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 10 | 10 | 12 |
-=======
-| VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 39 | 39 | 5 |
->>>>>>> 313c303c3 (vop1: resolve seven operand variants and cite rejected encodings)
-| VOP2 | 47 | 37 | 37 | 37 | 37 | 37 | 7 | 7 | 12 |
+| VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 39 | 39 | 12 || VOP2 | 47 | 37 | 37 | 37 | 37 | 37 | 7 | 7 | 12 |
 | VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 84 | 84 | 21 |
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 20 | 20 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 10 |
 | VOPC | 190 | 44 | 60 | 65 | 65 | 65 | 60 | 60 | 10 |
-<<<<<<< HEAD
-| **Total** | 1465 | 523 | 492 | 550 | 550 | 550 | 342 | 336 | 116 |
-=======
-| **Total** | 1465 | 523 | 492 | 550 | 550 | 550 | 371 | 365 | 109 |
->>>>>>> 313c303c3 (vop1: resolve seven operand variants and cite rejected encodings)
-
+| **Total** | 1465 | 523 | 492 | 550 | 550 | 550 | 371 | 365 | 116 |
 ## Unsupported operand variants
 
 The table counts distinct variant names per family across registry operand rules.

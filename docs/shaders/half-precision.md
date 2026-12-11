@@ -268,7 +268,12 @@ an Apple M1 Max with Metal API and shader validation enabled; independent
 acceptance is pending.
 
 The fixture `vop1-f16-conversions` joins the LLVM three-way comparison, which now
-covers 1,863 instruction comparisons across 247 forms with LLVM 23.1.6.
+covers 1,863 instruction comparisons across 247 forms with LLVM 23.1.6. The
+acceptance suite `tests/acceptance/tests/v9_vop1_fixtures.rs` replays that
+fixture and `vop1-half-rounding-cover.s` with hand-derived binary16 words, and
+passes on the CPU reference and on native Metal with API and shader validation
+(Apple M1 Max). It covers the four rounding forms, both packed saturations, the
+fractional part and the frexp mantissa and exponent.
 
 Still outside the graphics stages: the integer conversions, the packed integer
 and dot forms, non-default packed fields and sampling beside the half math.

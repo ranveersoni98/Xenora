@@ -24,7 +24,6 @@
 //! `the_vop1_fixtures_match_on_native_metal` is the ignored Metal case.
 
 use xenora_shader::{Architecture, ENTRY_POINT, compile};
-
 /// Exact widening of a binary16 normal, subnormal, zero or infinity.
 fn f16_to_f64(half: u16) -> f64 {
     let sign = if half & 0x8000 != 0 { -1.0 } else { 1.0 };
@@ -583,7 +582,6 @@ fn operand_input(len: usize) -> Vec<u32> {
 fn operand_sources_expected(data: &[u32]) -> Vec<u32> {
     vec![0xb702_0984; data.len()]
 }
-
 struct Case {
     name: &'static str,
     forms: &'static [&'static str],
@@ -670,8 +668,7 @@ fn cases() -> Vec<Case> {
             expected: operand_sources_expected,
             bytes: include_bytes!("../../../fixtures/rdna2/vop1-operand-sources.bin"),
         },
-        Case {
-            name: "vop1-f16-conversions",
+        Case {            name: "vop1-f16-conversions",
             forms: &[
                 "v_cvt_f16_f32",
                 "v_cvt_f32_f16",

@@ -160,4 +160,14 @@ six forms, a partial EXEC, an inexact literal and an inline integer, and the
 LLVM three-way check covers each form with every accepted source class.
 Independent acceptance is pending. Xbox hardware agreement is unknown.
 
+The acceptance suite `tests/acceptance/tests/v9_vop1_fixtures.rs` replays six
+checked-in fixtures with hand-derived words: the six integer unary and swap
+forms, the four binary32 rounding forms, the two floor and nearest-integer
+conversions, the three binary32 fractional-part and frexp forms, the six
+binary16 conversions, and the eight binary16 rounding, saturation, fract and
+frexp forms. It passes on the CPU reference and on native Metal with API and
+shader validation (Apple M1 Max), which promotes the 29 VOP1 rows to fixture
+verified. The suite adds two cover fixtures so the floor/nearest and packed
+saturation folds do not cancel.
+
 `tests/acceptance/tests/v9_rounding_fixture.rs` runs the checked-in VOP3A rounding fixture as a headless acceptance case: it drives a directed table of signed zeros, half-integer ties, integers, subnormals, normals and infinities, replays the four IEEE rounding modes on the production reference without a GPU, and reproduces the same image on native Metal with API and shader validation enabled (Apple M1 Max). That evidence promoted the four `_e64` rounding forms to `fixture verified`; independent review remains pending (#2583).

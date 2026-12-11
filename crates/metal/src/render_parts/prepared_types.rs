@@ -133,9 +133,32 @@ pub(crate) struct PreparedPipelineKey {
     attachments: Vec<PreparedBlendAttachment>,
 }
 
+/// Stable FNV-1a hash of a prepared-pipeline key's identity inputs: the
+/// MSL, both entry names, the debug forms of the color formats, depth
+/// format and attachments, and the sample count as little-endian bytes,
+/// separator-joined by the archive module's `fnv1a_64`. Used both to select
+/// a binary-archive shard and as the key stored on the prepared pipeline
+/// for drawn-pipeline bookkeeping; it is not a cryptographic hash.
+pub(crate) fn prepared_key_hash(key: &PreparedPipelineKey) -> u64 {
+    let color_formats_debug = format!("{:?}", key.color_formats);
+    let depth_format_debug = format!("{:?}", key.depth_format);
+    let sample_count_bytes = key.sample_count.to_le_bytes();
+    let attachments_debug = format!("{:?}", key.attachments);
+    crate::archive::fnv1a_64(&[
+        key.msl.as_bytes(),
+        key.entries[0].as_bytes(),
+        key.entries[1].as_bytes(),
+        color_formats_debug.as_bytes(),
+        depth_format_debug.as_bytes(),
+        &sample_count_bytes,
+        attachments_debug.as_bytes(),
+    ])
+}
+
 /// A compiled and validated native `MTLRenderPipelineState` with reflected binding slots.
 pub struct PreparedRenderPipeline {
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pub(crate) key_hash: u64,
     pub color_formats: Vec<PreparedRenderTargetFormat>,
     pub depth_format: PreparedDepthFormat,
     pub sample_count: u32,
@@ -145,6 +168,16 @@ pub struct PreparedRenderPipeline {
     pub vertex_sampler_slots: Vec<u8>,
     pub fragment_texture_slots: Vec<u8>,
     pub fragment_sampler_slots: Vec<u8>,
+}
+
+impl PreparedRenderPipeline {
+    /// FNV-1a hash of the pipeline key this pipeline was built for (the
+    /// `prepared_key_hash` computation); stable across runs for an
+    /// identical key.
+    #[must_use]
+    pub const fn key_hash(&self) -> u64 {
+        self.key_hash
+    }
 }
 
 // SAFETY: Metal pipeline state objects are immutable once created and safe to share across threads.

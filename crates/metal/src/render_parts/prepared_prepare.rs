@@ -99,19 +99,7 @@ impl NativeCompute {
             // before pipeline creation. The guard is held for the rest of
             // this closure (mirroring the compute path) and dropped when
             // the closure returns, before the render_pipelines insert.
-            let color_formats_debug = format!("{:?}", key.color_formats);
-            let depth_format_debug = format!("{:?}", key.depth_format);
-            let attachments_debug = format!("{:?}", key.attachments);
-            let sample_count_bytes = key.sample_count.to_le_bytes();
-            let archive_shard_hash = crate::archive::fnv1a_64(&[
-                key.msl.as_bytes(),
-                key.entries[0].as_bytes(),
-                key.entries[1].as_bytes(),
-                color_formats_debug.as_bytes(),
-                depth_format_debug.as_bytes(),
-                &sample_count_bytes,
-                attachments_debug.as_bytes(),
-            ]);
+            let archive_shard_hash = prepared_key_hash(&key);
             let mut archive_guard = self
                 .binary_archives
                 .lock()
@@ -144,6 +132,7 @@ impl NativeCompute {
                         archive_guard.len(),
                     );
                     archive_guard[shard].add_render_pipeline_functions(&descriptor)?;
+                    self.maybe_autosave_shard(&mut archive_guard[..], shard);
                 }
                 for archive in archive_guard.iter_mut() {
                     archive.record_render_lookup();
@@ -194,6 +183,7 @@ impl NativeCompute {
 
             Ok(PreparedRenderPipeline {
                 pipeline,
+                key_hash: archive_shard_hash,
                 color_formats: desc.color_formats.clone(),
                 depth_format: desc.depth_format,
                 sample_count: desc.sample_count,

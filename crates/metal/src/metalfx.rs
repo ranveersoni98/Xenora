@@ -188,6 +188,19 @@ pub fn macos_major_version() -> isize {
         .majorVersion
 }
 
+/// Running macOS version as `(major, minor, patch)` via `NSProcessInfo`,
+/// the same access pattern as [`macos_major_version`]. This module is
+/// compiled only on macOS, so there is no non-macOS fallback here.
+#[must_use]
+pub fn macos_version() -> (isize, isize, isize) {
+    let version = NSProcessInfo::processInfo().operatingSystemVersion();
+    (
+        version.majorVersion,
+        version.minorVersion,
+        version.patchVersion,
+    )
+}
+
 /// Whether a macOS major version carries the temporal scaler API.
 #[must_use]
 pub const fn os_supports_metalfx_temporal(major_version: isize) -> bool {

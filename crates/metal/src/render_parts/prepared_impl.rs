@@ -192,6 +192,10 @@ impl NativeCompute {
                 "stencil requires depth/stencil attachment",
             ));
         }
+        // Validation passed: this draw will encode with `prepared`, so
+        // record its key hash in the drawn manifest when one is enabled.
+        // No-op when no manifest is enabled.
+        self.record_drawn_pipeline(prepared.key_hash());
 
         autoreleasepool(|_| {
             // SAFETY: The nonzero dimensions are bounded by MAX_PIXELS, and RGBA8Unorm is renderable.

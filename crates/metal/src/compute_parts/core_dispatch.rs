@@ -379,6 +379,7 @@ impl NativeCompute {
                         &mut archive_guard[..],
                     )?;
                 archive_guard[shard].add_compute_function(&function)?;
+                self.maybe_autosave_shard(&mut archive_guard[..], shard);
                 built
             } else {
                 self.device

@@ -7,6 +7,8 @@ exact revision and known limitations.
 ## [Unreleased]
 
 - Fixed CI failures exposed by the wave-101–109 branch: an Actions event policy now explicitly allows `pull_request_target` for the two base-branch PR workflows (GitHub's default public-repo policy had been startup-failing them repo-wide; both workflows still never check out PR code), the semantic-coverage and QA inventory scanners read the decoder/DBT `include!` split files they previously missed (`HANDWRITTEN_FORMS` in `lib_parts/vop3.rs`, `is_native` in `dbt_parts/translate.rs`) with strictness unchanged, the x86-generator tests match the landed CLZERO fixed-r/m sharing semantics, the `mbcnt` fixture joins the assemble list, the semantic-coverage report and runtime inventory are regenerated, and the native-rust job timeout is restored to main's 45 minutes. Verified locally: the generated-status step commands and the audit/QA/semantics/x86 Python suites pass; clippy and the workspace test suites were left to the central run.
+- Added independent XXH32 checksum vectors across stripe boundaries, seeds and input offsets for LZ4 frame validation.
+
 - Prototyped bulk LZ4 frame match copying with overlap-preserving semantics and original boundary vectors; battery-powered comparison is exploratory and independent acceptance remains pending.
 - Added a preliminary AURORA repository and Apple Metal research and original LZ4 benchmark probes covering periodic, mixed and incompressible fixtures; battery-powered timings are exploratory and no speedup is claimed.
 

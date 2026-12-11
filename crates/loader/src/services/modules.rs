@@ -2307,6 +2307,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
                 }
                 let data_load = flags & DATA_FLAGS != 0;
+                let diagnostic = std::env::var_os("XENORA_MODULE_TRACE").is_some();
                 // Already-loaded executable module: count one more reference.
                 let existing = match args.rcx {
                     0 => None,
@@ -2331,6 +2332,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     let mut references = modules.references.lock().expect("module references");
                     if !references.add(handle) {
                         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
+                    }
+                    if diagnostic {
+                        eprintln!(
+                            "[module-load] result=resident handle={handle:#x} flags={flags:#x}"
+                        );
                     }
                     drop(references);
                     modules.sync_peb(memory).map_err(ExitReason::MemoryFault)?;

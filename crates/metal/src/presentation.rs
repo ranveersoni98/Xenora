@@ -413,8 +413,7 @@ impl PresentedTiming {
         self.max_delta_ns.fetch_max(delta_ns, Ordering::Relaxed);
         self.delta_sum_ns.fetch_add(delta_ns, Ordering::Relaxed);
         self.delta_count.fetch_add(1, Ordering::Relaxed);
-        self.delta_buckets[present_delta_bucket(delta_ns)]
-            .fetch_add(1, Ordering::Relaxed);
+        self.delta_buckets[present_delta_bucket(delta_ns)].fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot_into(&self, stats: &mut PresentationStats) {
@@ -2109,6 +2108,10 @@ mod tests {
         assert_eq!(stats.last_present_delta_ns, 750_000_000);
         assert_eq!(stats.min_present_delta_ns, 250_000_000);
         assert_eq!(stats.max_present_delta_ns, 750_000_000);
+        // Both deltas (250 ms and 750 ms) land in the > 50 ms bucket; the
+        // mean is their average.
+        assert_eq!(stats.mean_present_delta_ns, 500_000_000);
+        assert_eq!(stats.present_delta_buckets, [0, 0, 0, 0, 2]);
     }
 
     #[test]
@@ -2126,11 +2129,67 @@ mod tests {
         assert_eq!(stats.last_present_delta_ns, 0);
         assert_eq!(stats.min_present_delta_ns, 0);
         assert_eq!(stats.max_present_delta_ns, 0);
+        // No valid delta was recorded (never-presented and backwards
+        // timestamps are excluded), so the mean and buckets stay at zero.
+        assert_eq!(stats.mean_present_delta_ns, 0);
+        assert_eq!(stats.present_delta_buckets, [0, 0, 0, 0, 0]);
 
         let fresh = PresentationStats::default();
         assert_eq!(fresh.last_presented_time_secs, 0.0);
         assert_eq!(fresh.frames_presented_on_glass, 0);
         assert_eq!(fresh.frames_never_presented, 0);
+        assert_eq!(fresh.mean_present_delta_ns, 0);
+        assert_eq!(fresh.present_delta_buckets, [0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn present_delta_bucket_boundaries() {
+        const MS: u64 = 1_000_000;
+        // < 20 ms bucket, including just below the boundary.
+        assert_eq!(present_delta_bucket(0), 0);
+        assert_eq!(present_delta_bucket(19 * MS + 900_000), 0); // 19.9 ms
+        assert_eq!(present_delta_bucket(20 * MS - 1), 0);
+        // Lower bounds are inclusive.
+        assert_eq!(present_delta_bucket(20 * MS), 1);
+        assert_eq!(present_delta_bucket(28 * MS - 1), 1);
+        assert_eq!(present_delta_bucket(28 * MS), 2);
+        // The 30 Hz cadence (33⅓ ms) sits in the 28–38 ms bucket.
+        assert_eq!(present_delta_bucket(33_333_333), 2); // 33.3 ms
+        assert_eq!(present_delta_bucket(38 * MS - 1), 2);
+        assert_eq!(present_delta_bucket(38 * MS), 3);
+        // Exactly 50 ms stays in the 38–50 ms bucket; only strictly
+        // greater gaps land in the > 50 ms bucket.
+        assert_eq!(present_delta_bucket(50 * MS), 3);
+        assert_eq!(present_delta_bucket(50 * MS + 100_000), 4); // 50.1 ms
+        assert_eq!(present_delta_bucket(u64::MAX), 4);
+    }
+
+    #[test]
+    fn presented_timing_mean_and_buckets_track_recorded_deltas() {
+        let timing = PresentedTiming::new();
+        // A fresh sink has a zero count: the derived mean is 0, not a
+        // division by zero, and every bucket is empty.
+        let mut stats = PresentationStats::default();
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.mean_present_delta_ns, 0);
+        assert_eq!(stats.present_delta_buckets, [0, 0, 0, 0, 0]);
+
+        // Deltas of 10 ms, 30 ms and 60 ms: one frame establishes the
+        // baseline (no delta), the next three each record one delta.
+        timing.record(100.0);
+        timing.record(100.01);
+        timing.record(100.04);
+        timing.record(100.10);
+        // A never-presented timestamp must not enter the cadence aggregates.
+        timing.record(0.0);
+
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.last_present_delta_ns, 60_000_000);
+        assert_eq!(stats.min_present_delta_ns, 10_000_000);
+        assert_eq!(stats.max_present_delta_ns, 60_000_000);
+        // (10 + 30 + 60) ms / 3, integer-divided.
+        assert_eq!(stats.mean_present_delta_ns, 33_333_333);
+        assert_eq!(stats.present_delta_buckets, [1, 0, 1, 0, 1]);
     }
 
     #[test]

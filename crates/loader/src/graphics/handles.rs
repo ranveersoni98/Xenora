@@ -1585,6 +1585,10 @@ pub struct PhoenixV36GraphicsDraw<'a> {
     /// draw here; applying it via a killed-pixel pipeline variant is
     /// future work and is not yet done by any renderer.
     pub quad_mask: u64,
+    /// Depth bounds recorded by console list slot 70/68. Carried to the
+    /// draw here; Metal applies depth bounds at pipeline-descriptor
+    /// level, so no renderer applies this dynamic state yet.
+    pub depth_bounds: (f32, f32),
     pub clear_color: [u8; 4],
     pub initial_pixels: Option<&'a [u8]>,
 }
@@ -1643,6 +1647,10 @@ pub enum GraphicsCommand {
     },
     PhoenixV373QuadMask {
         mask: u64,
+    },
+    PhoenixV374DepthBounds {
+        min: f32,
+        max: f32,
     },
     PhoenixV368Resolve {
         dst: GraphicsHandle,
@@ -1841,6 +1849,7 @@ struct PhoenixV36ExecState {
     stencil_reference: u32,
     blend_factor: [f32; 4],
     quad_mask: u64,
+    depth_bounds: (f32, f32),
     vertex_resource: Option<GraphicsHandle>,
     vertex_offset: usize,
     vertex_stride: usize,
@@ -1872,6 +1881,7 @@ impl PhoenixV36ExecState {
             // All samples enabled until slot 142 records otherwise; this
             // matches the measured PE call (rdx = u64::MAX).
             quad_mask: u64::MAX,
+            depth_bounds: (0.0, 1.0),
             vertex_resource: None,
             vertex_offset: 0,
             vertex_stride: 0,

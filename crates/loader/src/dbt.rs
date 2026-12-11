@@ -751,6 +751,10 @@ impl DbtEngine {
                 guest_memory_calls: 0,
                 profile_helpers: self.profiling,
                 vector_scratch: [0; 2],
+                fast_guest_base: 0,
+                fast_guest_end: 0,
+                fast_host_base: 0,
+                fast_epoch: 0,
             };
 
             self.metrics.dbt_dispatches += 1;

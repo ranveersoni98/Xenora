@@ -308,8 +308,10 @@ impl GraphicsContext {
             .push(list);
         let mut in_flight_resources = Vec::new();
         for command_index in 0..command_count {
-            let cmd = self.command_lists.get(&list).unwrap().commands[command_index].clone();
-            Self::collect_command_resources(&cmd, &mut in_flight_resources);
+            // Borrowed in place: nothing here needs `&mut self`, so the
+            // historical clone only copied each command to walk it.
+            let cmd = &self.command_lists.get(&list).unwrap().commands[command_index];
+            Self::collect_command_resources(cmd, &mut in_flight_resources);
         }
         in_flight_resources.sort_by_key(|handle| handle.id);
         in_flight_resources.dedup();
@@ -339,21 +341,24 @@ impl GraphicsContext {
         };
         let mut st = PhoenixV36ExecState::new();
         for command_index in 0..command_count {
-            let cmd = self.command_lists.get(&list).unwrap().commands[command_index].clone();
             // An unmet wait in the synchronous executor has no producer to
             // pump, so it stays the historical hard error. The cooperative
             // V36 queue suspends instead.
-            let failure =
-                match self.phoenix_v36_apply_command(&mut ctx, &mut st, &cmd, command_index) {
-                    Ok(true) => None,
-                    Ok(false) => Some((
-                        GraphicsError::Unsupported(
-                            "V30 pending memory wait requires asynchronous queue scheduling",
-                        ),
-                        true,
-                    )),
-                    Err(e) => Some((e, false)),
-                };
+            let failure = match self.phoenix_v36_apply_command_at(
+                &mut ctx,
+                &mut st,
+                list,
+                command_index,
+            ) {
+                Ok(true) => None,
+                Ok(false) => Some((
+                    GraphicsError::Unsupported(
+                        "V30 pending memory wait requires asynchronous queue scheduling",
+                    ),
+                    true,
+                )),
+                Err(e) => Some((e, false)),
+            };
             if let Some((e, unmet_wait)) = failure {
                 // Only an unmet wait drops this submission's in-flight entry
                 // (preflight made it unique for this list): no work ran for
@@ -385,11 +390,368 @@ impl GraphicsContext {
         )
     }
 
+    /// Apply the command recorded at `command_index` in `list` without
+    /// cloning the `GraphicsCommand` for the variants handled here.
+    ///
+    /// The variants in `CopyPayload` have entirely `Copy` payloads and
+    /// arm bodies that, after payload extraction, need no borrow of the
+    /// recorded command: statebind assignments to the execution state,
+    /// the pipeline-presence check, and the two barrier arms' resource
+    /// state checks. The payload is extracted under a shared borrow of
+    /// `self.command_lists`, that borrow ends, and the (moved, unchanged)
+    /// arm body runs on the owned payload — the same borrow split the
+    /// callers' clone bought, without copying the whole command enum.
+    /// Every other variant keeps the historical clone-and-apply path in
+    /// `phoenix_v36_apply_command`: memory waits/writes, clears, copies
+    /// and resolves (their bodies interleave `ctx`, `self` and live
+    /// guest-memory access), root-signature/table binds, every draw,
+    /// and the `Vec`-carrying variants (`DrawAbiGeometry`,
+    /// `SetDescriptorHeaps`, `SetGraphicsRoot32BitConstants`), whose
+    /// clone allocates and is left exactly as it was.
+    fn phoenix_v36_apply_command_at(
+        &mut self,
+        ctx: &mut PhoenixV36ExecCtx<'_>,
+        st: &mut PhoenixV36ExecState,
+        list: GraphicsHandle,
+        command_index: usize,
+    ) -> Result<bool, GraphicsError> {
+        enum CopyPayload {
+            SetProvisionedDxilPipeline {
+                id: u32,
+            },
+            SetRdna2Pipeline {
+                pipeline: GraphicsHandle,
+            },
+            SetProvisionedDxilRoot,
+            SetProvisionedDxilTarget {
+                target: GraphicsHandle,
+            },
+            SetProvisionedDxilTopology,
+            ResourceBarrier {
+                resource: GraphicsHandle,
+                before: ResourceStates,
+                after: ResourceStates,
+            },
+            UavBarrier {
+                resource: Option<GraphicsHandle>,
+            },
+            SetRenderTargets {
+                color_target: Option<GraphicsHandle>,
+                clear_color: [u8; 4],
+            },
+            PhoenixV371StencilRef {
+                reference: u32,
+            },
+            PhoenixV372BlendFactor {
+                factor: [f32; 4],
+            },
+            PhoenixV373QuadMask {
+                mask: u64,
+            },
+            PhoenixV374DepthBounds {
+                min: f32,
+                max: f32,
+            },
+            PhoenixV368DepthTarget {
+                depth: Option<GraphicsHandle>,
+            },
+            SetViewport {
+                width: usize,
+                height: usize,
+            },
+            SetScissorRect {
+                left: i32,
+                top: i32,
+                right: i32,
+                bottom: i32,
+            },
+            SetVertexBuffer {
+                resource: GraphicsHandle,
+                offset: usize,
+                stride: usize,
+            },
+            SetIndexBuffer {
+                resource: GraphicsHandle,
+                offset: usize,
+                format: IndexFormat,
+            },
+            ClearIndexBuffer,
+            SetGraphicsRootConstantBufferView {
+                root_parameter_index: u32,
+                buffer_location: u64,
+            },
+            SetGraphicsRootShaderResourceView {
+                root_parameter_index: u32,
+                buffer_location: u64,
+            },
+        }
+        let payload = {
+            let cmd = &self.command_lists.get(&list).unwrap().commands[command_index];
+            match cmd {
+                GraphicsCommand::SetProvisionedDxilPipeline { id } => {
+                    Some(CopyPayload::SetProvisionedDxilPipeline { id: *id })
+                }
+                GraphicsCommand::SetRdna2Pipeline { pipeline } => {
+                    Some(CopyPayload::SetRdna2Pipeline { pipeline: *pipeline })
+                }
+                GraphicsCommand::SetProvisionedDxilRoot => {
+                    Some(CopyPayload::SetProvisionedDxilRoot)
+                }
+                GraphicsCommand::SetProvisionedDxilTarget { target } => {
+                    Some(CopyPayload::SetProvisionedDxilTarget { target: *target })
+                }
+                GraphicsCommand::SetProvisionedDxilTopology => {
+                    Some(CopyPayload::SetProvisionedDxilTopology)
+                }
+                GraphicsCommand::ResourceBarrier {
+                    resource,
+                    before,
+                    after,
+                } => Some(CopyPayload::ResourceBarrier {
+                    resource: *resource,
+                    before: *before,
+                    after: *after,
+                }),
+                GraphicsCommand::UavBarrier { resource } => {
+                    Some(CopyPayload::UavBarrier { resource: *resource })
+                }
+                GraphicsCommand::SetRenderTargets {
+                    color_target,
+                    clear_color,
+                } => Some(CopyPayload::SetRenderTargets {
+                    color_target: *color_target,
+                    clear_color: *clear_color,
+                }),
+                GraphicsCommand::PhoenixV371StencilRef { reference } => {
+                    Some(CopyPayload::PhoenixV371StencilRef { reference: *reference })
+                }
+                GraphicsCommand::PhoenixV372BlendFactor { factor } => {
+                    Some(CopyPayload::PhoenixV372BlendFactor { factor: *factor })
+                }
+                GraphicsCommand::PhoenixV373QuadMask { mask } => {
+                    Some(CopyPayload::PhoenixV373QuadMask { mask: *mask })
+                }
+                GraphicsCommand::PhoenixV374DepthBounds { min, max } => {
+                    Some(CopyPayload::PhoenixV374DepthBounds {
+                        min: *min,
+                        max: *max,
+                    })
+                }
+                GraphicsCommand::PhoenixV368DepthTarget { depth } => {
+                    Some(CopyPayload::PhoenixV368DepthTarget { depth: *depth })
+                }
+                GraphicsCommand::SetViewport { width, height } => {
+                    Some(CopyPayload::SetViewport {
+                        width: *width,
+                        height: *height,
+                    })
+                }
+                GraphicsCommand::SetScissorRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } => Some(CopyPayload::SetScissorRect {
+                    left: *left,
+                    top: *top,
+                    right: *right,
+                    bottom: *bottom,
+                }),
+                GraphicsCommand::SetVertexBuffer {
+                    resource,
+                    offset,
+                    stride,
+                } => Some(CopyPayload::SetVertexBuffer {
+                    resource: *resource,
+                    offset: *offset,
+                    stride: *stride,
+                }),
+                GraphicsCommand::SetIndexBuffer {
+                    resource,
+                    offset,
+                    format,
+                } => Some(CopyPayload::SetIndexBuffer {
+                    resource: *resource,
+                    offset: *offset,
+                    format: *format,
+                }),
+                GraphicsCommand::ClearIndexBuffer => Some(CopyPayload::ClearIndexBuffer),
+                GraphicsCommand::SetGraphicsRootConstantBufferView {
+                    root_parameter_index,
+                    buffer_location,
+                } => Some(CopyPayload::SetGraphicsRootConstantBufferView {
+                    root_parameter_index: *root_parameter_index,
+                    buffer_location: *buffer_location,
+                }),
+                GraphicsCommand::SetGraphicsRootShaderResourceView {
+                    root_parameter_index,
+                    buffer_location,
+                } => Some(CopyPayload::SetGraphicsRootShaderResourceView {
+                    root_parameter_index: *root_parameter_index,
+                    buffer_location: *buffer_location,
+                }),
+                _ => None,
+            }
+        };
+        if let Some(payload) = payload {
+            match payload {
+                CopyPayload::SetProvisionedDxilPipeline { id } => {
+                    st.dxil_id = Some(id);
+                }
+                CopyPayload::SetRdna2Pipeline { pipeline } => {
+                    if !self.rdna2_pipelines.contains_key(&pipeline) {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
+                    st.active_rdna2_pipeline = Some(pipeline);
+                }
+                CopyPayload::SetProvisionedDxilRoot => {
+                    st.dxil_root = true;
+                }
+                CopyPayload::SetProvisionedDxilTarget { target } => {
+                    st.dxil_target = Some(target);
+                    st.target_handle = Some(target);
+                    st.pending_clear = false;
+                }
+                CopyPayload::SetProvisionedDxilTopology => {
+                    st.dxil_triangle = true;
+                }
+                CopyPayload::ResourceBarrier {
+                    resource,
+                    before,
+                    after,
+                } => {
+                    if let Some(r) = self.phoenix_v16_msaa.get_mut(&resource) {
+                        if r.state != before {
+                            return Err(GraphicsError::ResourceLifetimeViolation);
+                        }
+                        r.state = after;
+                        st.phoenix_v18_attachment_work = true;
+                        return Ok(true);
+                    }
+                    let res = self
+                        .resources
+                        .get_mut(&resource)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    if res.state != before && before != ResourceStates::COMMON {
+                        return Err(GraphicsError::ResourceLifetimeViolation);
+                    }
+                    res.state = after;
+                }
+                CopyPayload::UavBarrier { resource } => {
+                    if let Some(handle) = resource {
+                        self.resources
+                            .get(&handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    }
+                }
+                CopyPayload::SetRenderTargets {
+                    color_target,
+                    clear_color,
+                } => {
+                    st.target_handle = color_target;
+                    st.depth_target = None;
+                    st.clear_color = clear_color;
+                    st.pending_clear = true;
+                }
+                CopyPayload::PhoenixV371StencilRef { reference } => {
+                    st.stencil_reference = reference;
+                }
+                CopyPayload::PhoenixV372BlendFactor { factor } => {
+                    st.blend_factor = factor;
+                }
+                CopyPayload::PhoenixV373QuadMask { mask } => {
+                    st.quad_mask = mask;
+                }
+                CopyPayload::PhoenixV374DepthBounds { min, max } => {
+                    st.depth_bounds = (min, max);
+                }
+                CopyPayload::PhoenixV368DepthTarget { depth } => {
+                    st.depth_target = depth;
+                    st.pending_clear = false;
+                    eprintln!("[PHOENIX-V36.8-DSV-BIND] {depth:?}");
+                }
+                CopyPayload::SetViewport { width, height } => {
+                    st.viewport = (width, height);
+                }
+                CopyPayload::SetScissorRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } => {
+                    st.scissor = Some((left, top, right, bottom));
+                }
+                CopyPayload::SetVertexBuffer {
+                    resource,
+                    offset,
+                    stride,
+                } => {
+                    st.vertex_resource = Some(resource);
+                    st.vertex_offset = offset;
+                    st.vertex_stride = stride;
+                }
+                CopyPayload::SetIndexBuffer {
+                    resource,
+                    offset,
+                    format,
+                } => st.index_buffer = Some((resource, offset, format)),
+                CopyPayload::ClearIndexBuffer => st.index_buffer = None,
+                CopyPayload::SetGraphicsRootConstantBufferView {
+                    root_parameter_index,
+                    buffer_location,
+                } => {
+                    let (_, layout) = st
+                        .bindings
+                        .root_signature
+                        .as_ref()
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let parameter = layout
+                        .model
+                        .parameters
+                        .get(root_parameter_index as usize)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let Binding::Descriptor { kind: 2, .. } = parameter.binding else {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    };
+                    st.bindings
+                        .root_cbvs
+                        .insert(root_parameter_index as usize, buffer_location);
+                }
+                CopyPayload::SetGraphicsRootShaderResourceView {
+                    root_parameter_index,
+                    buffer_location,
+                } => {
+                    let (_, layout) = st
+                        .bindings
+                        .root_signature
+                        .as_ref()
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let parameter = layout
+                        .model
+                        .parameters
+                        .get(root_parameter_index as usize)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let Binding::Descriptor { kind: 3, .. } = parameter.binding else {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    };
+                    st.bindings
+                        .root_srvs
+                        .insert(root_parameter_index as usize, buffer_location);
+                }
+            }
+            return Ok(true);
+        }
+        let cmd = self.command_lists.get(&list).unwrap().commands[command_index].clone();
+        self.phoenix_v36_apply_command(ctx, st, &cmd, command_index)
+    }
+
     /// Apply one recorded command to the executing list state.
     ///
     /// Returns `Ok(false)` only for an unmet `WaitValue`: the caller either
     /// suspends (cooperative V36 queue) or fails (synchronous executor). Any
     /// `Ok(true)` command is fully applied; a resumed cursor never re-runs it.
+    /// The `Copy`-payload state-bind and barrier variants handled by
+    /// `phoenix_v36_apply_command_at` never reach this clone path.
     fn phoenix_v36_apply_command(
         &mut self,
         ctx: &mut PhoenixV36ExecCtx<'_>,
@@ -455,26 +817,6 @@ impl GraphicsContext {
                     "[PHOENIX-V30-WRITE] address={address:#x} width={width} value={value:#x}"
                 );
             }
-            GraphicsCommand::SetProvisionedDxilPipeline { id } => {
-                st.dxil_id = Some(*id);
-            }
-            GraphicsCommand::SetRdna2Pipeline { pipeline } => {
-                if !self.rdna2_pipelines.contains_key(pipeline) {
-                    return Err(GraphicsError::InvalidDescriptor);
-                }
-                st.active_rdna2_pipeline = Some(*pipeline);
-            }
-            GraphicsCommand::SetProvisionedDxilRoot => {
-                st.dxil_root = true;
-            }
-            GraphicsCommand::SetProvisionedDxilTarget { target } => {
-                st.dxil_target = Some(*target);
-                st.target_handle = Some(*target);
-                st.pending_clear = false;
-            }
-            GraphicsCommand::SetProvisionedDxilTopology => {
-                st.dxil_triangle = true;
-            }
             GraphicsCommand::DrawProvisionedDxilTriangle => {
                 if !st.dxil_root
                     || !st.dxil_triangle
@@ -529,44 +871,6 @@ impl GraphicsContext {
                 st.pending_clear = false;
                 st.draw_count += 1;
             }
-            GraphicsCommand::ResourceBarrier {
-                resource,
-                before,
-                after,
-            } => {
-                if let Some(r) = self.phoenix_v16_msaa.get_mut(resource) {
-                    if r.state != *before {
-                        return Err(GraphicsError::ResourceLifetimeViolation);
-                    }
-                    r.state = *after;
-                    st.phoenix_v18_attachment_work = true;
-                    return Ok(true);
-                }
-                let res = self
-                    .resources
-                    .get_mut(resource)
-                    .ok_or(GraphicsError::InvalidResourceHandle)?;
-                if res.state != *before && before != &ResourceStates::COMMON {
-                    return Err(GraphicsError::ResourceLifetimeViolation);
-                }
-                res.state = *after;
-            }
-            GraphicsCommand::UavBarrier { resource } => {
-                if let Some(handle) = resource {
-                    self.resources
-                        .get(handle)
-                        .ok_or(GraphicsError::InvalidResourceHandle)?;
-                }
-            }
-            GraphicsCommand::SetRenderTargets {
-                color_target,
-                clear_color: cc,
-            } => {
-                st.target_handle = *color_target;
-                st.depth_target = None;
-                st.clear_color = *cc;
-                st.pending_clear = true;
-            }
             GraphicsCommand::PhoenixV366ColorClear { target, color } => {
                 let r = self
                     .resources
@@ -617,20 +921,6 @@ impl GraphicsContext {
                     st.pending_clear = false;
                 }
             }
-            GraphicsCommand::PhoenixV371StencilRef { reference } => {
-                st.stencil_reference = *reference;
-            }
-            GraphicsCommand::PhoenixV372BlendFactor { factor } => {
-                st.blend_factor = *factor;
-            }
-            GraphicsCommand::PhoenixV373QuadMask { mask } => {
-                st.quad_mask = *mask;
-            }
-            GraphicsCommand::PhoenixV368DepthTarget { depth } => {
-                st.depth_target = *depth;
-                st.pending_clear = false;
-                eprintln!("[PHOENIX-V36.8-DSV-BIND] {depth:?}");
-            }
             GraphicsCommand::PhoenixV18AttachmentClear { target, clear } => {
                 self.phoenix_v18_execute_clear(*target, *clear, memory)?;
                 st.phoenix_v18_attachment_work = true;
@@ -657,26 +947,6 @@ impl GraphicsContext {
                     Self::copy_rgba_rows(&resource.data, width, &mut frame, st.viewport.0);
                     st.rendered_output = Some((st.viewport, frame));
                 }
-            }
-            GraphicsCommand::SetViewport { width, height } => {
-                st.viewport = (*width, *height);
-            }
-            GraphicsCommand::SetScissorRect {
-                left,
-                top,
-                right,
-                bottom,
-            } => {
-                st.scissor = Some((*left, *top, *right, *bottom));
-            }
-            GraphicsCommand::SetVertexBuffer {
-                resource,
-                offset,
-                stride,
-            } => {
-                st.vertex_resource = Some(*resource);
-                st.vertex_offset = *offset;
-                st.vertex_stride = *stride;
             }
             GraphicsCommand::CopyBufferRegion {
                 dst,
@@ -944,12 +1214,6 @@ impl GraphicsContext {
                     dst_res.data[dst_off..dst_end].copy_from_slice(&staged);
                 }
             }
-            GraphicsCommand::SetIndexBuffer {
-                resource,
-                offset,
-                format,
-            } => st.index_buffer = Some((*resource, *offset, *format)),
-            GraphicsCommand::ClearIndexBuffer => st.index_buffer = None,
             GraphicsCommand::DrawAbiGeometry {
                 pipeline,
                 vertex_buffers,
@@ -1141,48 +1405,6 @@ impl GraphicsContext {
                     .entry(*root_parameter_index as usize)
                     .or_default()
                     .extend(*dest_offset..end);
-            }
-            GraphicsCommand::SetGraphicsRootConstantBufferView {
-                root_parameter_index,
-                buffer_location,
-            } => {
-                let (_, layout) = st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let parameter = layout
-                    .model
-                    .parameters
-                    .get(*root_parameter_index as usize)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let Binding::Descriptor { kind: 2, .. } = parameter.binding else {
-                    return Err(GraphicsError::InvalidDescriptor);
-                };
-                st.bindings
-                    .root_cbvs
-                    .insert(*root_parameter_index as usize, *buffer_location);
-            }
-            GraphicsCommand::SetGraphicsRootShaderResourceView {
-                root_parameter_index,
-                buffer_location,
-            } => {
-                let (_, layout) = st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let parameter = layout
-                    .model
-                    .parameters
-                    .get(*root_parameter_index as usize)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let Binding::Descriptor { kind: 3, .. } = parameter.binding else {
-                    return Err(GraphicsError::InvalidDescriptor);
-                };
-                st.bindings
-                    .root_srvs
-                    .insert(*root_parameter_index as usize, *buffer_location);
             }
             GraphicsCommand::DrawIndexedInstanced {
                 index_count_per_instance,
@@ -2020,6 +2242,14 @@ impl GraphicsContext {
                         &coverage,
                     )?;
                 }
+            }
+            // The `Copy`-payload state-bind and barrier variants are
+            // applied by `phoenix_v36_apply_command_at` and never reach
+            // this clone path; every other variant is matched above.
+            _ => {
+                return Err(GraphicsError::Unsupported(
+                    "state-bind command reached clone apply path",
+                ));
             }
         }
         Ok(true)

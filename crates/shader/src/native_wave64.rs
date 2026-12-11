@@ -278,7 +278,16 @@ pub fn compile_alu_bound(instructions:&[Instruction],abi:&AluAbi,regions:&[Scala
                 let value=source(VectorSource::Register(data),&known,&scalar)?;
                 let target=phoenix_v29_swizzle_expr(pattern)?;
                 let name=format!("phoenix_v29_ds_{lane_read_id}");lane_read_id+=1;
-                writeln!(out,"phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); uint {name}=phoenix_v16_lanes[{target}]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+                // The wave_masked rejection above means every lane is active
+                // here and contributes its current VGPR, exactly as the
+                // scratch store did. Admitted patterns provably keep the
+                // source lane in the destination's 32-lane half, so the
+                // in-simdgroup id is target&31 for the 1D 64-wide dispatch.
+                if phoenix_v29_swizzle_within_simdgroup(pattern){
+                    writeln!(out,"uint {name}=simd_shuffle({value},ushort(({target})&31u));").unwrap();
+                }else{
+                    writeln!(out,"phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); uint {name}=phoenix_v16_lanes[{target}]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+                }
                 ds_pending=Some((dst,name));continue;
             }
 
@@ -620,6 +629,12 @@ pub fn phoenix_v29_swizzle_lane(pattern:u16,lane:u32)->Result<u32,&'static str>{
         _=>return Err("unsupported DS swizzle mode"),
     };Ok(hi|target)
 }
+/// Emit-time proof over the static pattern: the source lane stays in the
+/// destination lane's 32-lane half for all 64 lanes (unsupported patterns
+/// return false and keep the scratch path).
+fn phoenix_v29_swizzle_within_simdgroup(pattern:u16)->bool{
+    (0..64u32).all(|lane|phoenix_v29_swizzle_lane(pattern,lane).is_ok_and(|t|t&!31u32==lane&!31u32))
+}
 fn phoenix_v29_swizzle_expr(pattern:u16)->Result<String,&'static str>{
     match pattern{
         0..=0x7fff=>Ok(format!("((lane&32u)|((((lane&31u)&{}u)|{}u)^{}u))",pattern&31,(pattern>>5)&31,(pattern>>10)&31)),
@@ -638,10 +653,32 @@ fn phoenix_v29_swizzle_codegen(){
     assert!(phoenix_v29_swizzle_lane(0xc000,0).is_err());
     let abi=AluAbi{input_vgpr:8,lane_vgpr:None,output_vgpr:9,scalar_words:vec![]};
     let ins=[Instruction::DataShareSwizzle{dst:9,data:8,pattern:0x041f},Instruction::WaitScalarLoad,Instruction::EndProgram];
-    let msl=compile_alu(&ins,&abi).unwrap();assert!(msl.contains("phoenix_v16_group!=64u"));assert!(msl.contains("lane&32u"));assert_eq!(msl.matches("threadgroup_barrier").count(),2);
+    let msl=compile_alu(&ins,&abi).unwrap();assert!(msl.contains("phoenix_v16_group!=64u"));assert!(msl.contains("simd_shuffle(v8,ushort("));assert!(msl.contains("&31u)"));assert_eq!(msl.matches("threadgroup_barrier").count(),0);
     assert!(compile_alu(&[ins[0],ins[2]],&abi).is_err());
     assert!(compile_alu(&[ins[0],Instruction::MoveB32{dst:10,src:VectorSource::Register(9)},ins[1],ins[2]],&abi).is_err());
     assert!(compile_alu(&[Instruction::NativeCmpxEqU32{src:8},ins[0],ins[1],ins[2]],&abi).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v29_swizzle_shuffle_fast_path(){
+    // Every admitted pattern keeps the source in the destination's own
+    // 32-lane half; unsupported encodings keep the scratch fallback.
+    for pattern in 0..0xc000u16{assert!(phoenix_v29_swizzle_within_simdgroup(pattern),"{pattern:#x}");}
+    assert!(!phoenix_v29_swizzle_within_simdgroup(0xc000));
+    let abi=AluAbi{input_vgpr:8,lane_vgpr:None,output_vgpr:9,scalar_words:vec![]};
+    for pattern in [0x041fu16,0x801b]{
+        let ins=[Instruction::DataShareSwizzle{dst:9,data:8,pattern},Instruction::WaitScalarLoad,Instruction::EndProgram];
+        let msl=compile_alu(&ins,&abi).unwrap();
+        assert!(msl.contains("simd_shuffle(v8,ushort("),"{pattern:#x}");assert_eq!(msl.matches("threadgroup_barrier").count(),0,"{pattern:#x}");
+        assert!(msl.contains("v9=phoenix_v29_ds_0;"),"{pattern:#x}");
+    }
+    assert!(compile_alu(&[Instruction::DataShareSwizzle{dst:9,data:8,pattern:0xc000},Instruction::WaitScalarLoad,Instruction::EndProgram],&abi).is_err());
+    // Uniform-broadcast readlane is cross-half for one destination half, so
+    // it never qualifies and keeps the scratch exchange.
+    let read_abi=AluAbi{output_vgpr:8,..abi};
+    let read=[Instruction::NativeReadLane{dst:0,src:8,lane:5},Instruction::MoveB32{dst:8,src:VectorSource::Scalar(0)},Instruction::EndProgram];
+    let msl=compile_alu(&read,&read_abi).unwrap();assert!(!msl.contains("simd_shuffle"));assert_eq!(msl.matches("threadgroup_barrier").count(),2);
 }
 
 // PHOENIX_FIRST_LIGHT_V29

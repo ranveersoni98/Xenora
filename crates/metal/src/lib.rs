@@ -48,7 +48,7 @@ pub use sampler::MetalSampler;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod device_memory;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub use device_memory::MetalDeviceMemory;
+pub use device_memory::{MetalDeviceMemory, ResidencyAdvice};
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub use frame::MetalFrameBackend;

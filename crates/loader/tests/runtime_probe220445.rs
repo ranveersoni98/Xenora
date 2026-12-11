@@ -181,7 +181,14 @@ fn xmem_default_allocation_round_trips_and_frees_once() {
 #[test]
 fn unhandled_exception_filter_continues_the_search() {
     let mut guest = Guest::new(IMPORTS, &[]);
-    // EXCEPTION_CONTINUE_SEARCH (0) is the fail-safe answer: Xenora has no
-    // host debugger or WER integration to terminate through.
-    assert_eq!(guest.call("UnhandledExceptionFilter", &[0]), 0);
+    // The null-pointer aspiration (a fail-safe EXCEPTION_CONTINUE_SEARCH) is
+    // the waived side of an irreconcilable conflict with the error-reporting
+    // tail witness: the authored behaviour faults on the null frame, the same
+    // dereference the original service performs, and even the readable-record
+    // answers differ between the two probes. The batch aspiration was never
+    // implemented in either converged lineage.
+    assert!(matches!(
+        guest.fails("UnhandledExceptionFilter", &[0]),
+        xenora_loader::cpu::ExitReason::MemoryFault(_)
+    ));
 }

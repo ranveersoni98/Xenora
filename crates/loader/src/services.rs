@@ -6196,11 +6196,6 @@ pub(crate) mod handlers {
         context: &mut ServiceContext<'_>,
         exception_pointers: u64,
     ) -> Outcome<u64> {
-        if exception_pointers == 0 {
-            // No record to inspect: continue the search rather than faulting
-            // on the null frame itself.
-            return Ok(0);
-        }
         let record = context
             .memory
             .read_u64(exception_pointers)

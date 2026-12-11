@@ -18,4 +18,12 @@ The installed macOS SDK reports version 27.2. Its headers declare `MTL4Compiler`
 2. **Presentation staging.** `crates/metal/src/presentation.rs` now maintains a frames-in-flight staging ring for headless RGBA uploads and counts allocations. It also has a native texture presentation path. The staging path relies on retiring the previous frame before slot reuse; it documents its behavior for multiple full-frame uploads in one frame. Existing tests include staging rotation and reuse with pixel readback. Their existence is not a test result. Measure original animated frames with allocation counts, CPU upload time, bytes copied, retained capacity and exact pixel hashes; test multiple uploads, resize, format transitions, failed completion and several frames in flight. Preserve drawable ownership and non-activating startup.
 3. **Submission and resources.** `crates/metal/src/frame.rs` already groups each frame submission into a command buffer. Profile encoder count, CPU encode/submit time, GPU duration and waits before considering batching or residency sets. Test read-after-write, write-after-write, aliasing, completion callbacks and resource release across in-flight frames. Explicit Metal 4 synchronization and residency have different contracts; a broad migration is not justified by installed headers alone.
 
+Related records: the [AURORA plan](../architecture/aurora-performance-plan.md),
+[handoff](../architecture/aurora-handoff.md) and
+[evidence matrix](aurora-evidence.csv), the
+[overdrive notes](../performance/overdrive.md) and
+[Apple guidance matrix](../performance/apple-guidance-matrix.md), the
+[V78 Apple report](phoenix-v78-apple-performance.md) and the
+[V79 first-light handoff](../architecture/phoenix-v79-first-light-handoff.md).
+
 All hypotheses are unmeasured. Compare matching optimized ARM64 builds and authored fixtures, with cold and warm runs separated, repeated paired samples, recorded power and thermal conditions, and unchanged output and error behavior. Presentation reporting must distinguish completed work from actual presentation events; draw counts are not frames. Metal validation and exact compute/pixel checks are required for GPU changes and must not be represented as passed when skipped.

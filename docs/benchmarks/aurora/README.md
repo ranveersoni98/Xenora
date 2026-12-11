@@ -1,6 +1,32 @@
 # AURORA exploratory LZ4 baseline
 
-This is an initial synthetic observation, not an accepted performance comparison.
+AURORA is the campaign name used here for native Apple Silicon efficiency
+research (profiling and bounded, measured changes only). This is an initial
+synthetic observation, not an accepted performance comparison.
+
+### How to read evidence claims in this note
+
+The repository records claims in `docs/claims.toml` with an evidence class
+letter. As used there: **A** = executed on the named Apple hardware (for
+example Apple M5) by a native test of this project; **B** = executed
+in isolation, or an independently checked public-specification fact paired
+with such a test; **D** = public documentation or source inspection, not
+executed on Xenora hardware; **E** = third-party documentation; **U** =
+unknown or unverified. Classes C and F are accepted by
+`scripts/audit/claims.sh` but carry no current entries in `claims.toml`.
+A lower class never certifies a higher one: in particular, the
+battery-powered timings below are author-run local observations, not class A
+hardware verification of a general speedup, and agreement with a
+specification-derived reference is not agreement with Xbox hardware (Xenora
+has no Xbox hardware access). The `confidence` column in
+`docs/research/aurora-evidence.csv` is a separate, coarser judgement: **Low**
+means a hypothesis or a single non-protocol local observation; higher
+confidence requires repeated protocol-compliant measurement.
+
+Raw samples cited below live under `artifacts/aurora/`, which is gitignored.
+They are author-attested local artifacts, not committed evidence: a reader
+of a fresh clone cannot re-check the numbers without re-running the
+experiments, and the paths are reproduction instructions, not proof.
 On 2026-12-11, base `db2e368f20c1e4404aac36be3f2a5edcfbb2faf6` was
 measured on an Apple M5, 16 GiB, macOS 27.3, Xcode 27.2, Rust 1.100.0,
 release profile, with 74–75% battery and active concurrent work. The repository
@@ -39,7 +65,10 @@ specific statement or prove a speedup.
 ## Provisional match-copy experiment
 
 Five alternating process pairs, each with two warmups and ten measured decodes,
-were run on battery on the same host with concurrent work. The baseline used
+were run on battery on the same host with concurrent work. Date and exact
+battery percentage were not recorded separately for this section; treat it as
+part of the same 2026-12-11 battery-powered campaign recorded above, under
+the same non-protocol conditions, not as an AC-or-idle result. The baseline used
 the pre-change release executable; the provisional candidate changes only the
 LZ4 match-copy implementation. The median of each run's ten sample times, in
 milliseconds, was:
@@ -63,7 +92,9 @@ game-performance claim.
 
 ## Additional fixture shapes
 
-On the same battery-powered host, two original 4 MiB payloads were generated
+On the same battery-powered host (date and exact battery percentage not
+recorded separately for this section; same non-protocol labelling as the
+match-copy section above), two original 4 MiB payloads were generated
 with Python 3.15.2 and seed `0xA0A0`: pseudorandom noise and alternating
 pseudorandom / 251-byte-period blocks. The latter was encoded with linked
 blocks; the linked flag alone does not prove a cross-block backreference. Both
@@ -123,13 +154,22 @@ fixture-specific hotspot, not a universal bottleneck. Raw profiling output is
 A candidate that explicitly expanded the four checksum accumulator updates
 was compared with the existing implementation in five alternating process
 pairs per fixture (ten samples per run). Median run medians were 1.101 ms
-before and 1.085 ms after for the mixed input, and 1.392 ms before and
-1.383 ms after for the noise input. The ranges overlapped substantially;
+before and 1.085 ms after for the mixed input (run-median ranges
+1.060–1.373 ms before and 1.057–2.102 ms after, recomputed from the raw
+CSVs), and 1.392 ms before and
+1.383 ms after for the noise input (ranges 1.367–1.395 ms before and
+1.369–1.387 ms after). The ranges overlapped substantially;
 these battery-powered results are inconclusive. The production rewrite was
 removed. Raw samples are `artifacts/aurora/compare/{mixed,noise}-xxh-{before,after}-{1..5}.csv`.
 Independent XXH32 reference vectors were retained as regression tests.
 
 ## Exploratory DBT profile
+
+DBT here is dynamic binary translation: Xenora's translated guest-code
+execution path, measured separately for cold translation and warm execution.
+These figures are for this host (Apple M5) only; do not compare them with
+DBT numbers from other hosts or campaigns without matching hardware,
+toolchain, fixture and power conditions.
 
 At source head `09da4a70032edc2a432b6e56c5ea063898be5b5d`, the original
 `xenora-loader` DBT benchmark ran on battery (62%, load about 4.65), with two
@@ -165,7 +205,9 @@ coordination with active memory and CPU owners.
 A second candidate used exact 16-byte chunk iteration for the checksum stripe
 loop. Five alternating battery-powered process pairs again showed no useful
 separation: median run medians were 1.187 ms before and 1.186 ms after for
-mixed data, and 1.590 ms before and 1.591 ms after for noise. The rewrite was
+mixed data (run-median ranges 1.182–1.233 ms before and 1.182–1.188 ms after,
+recomputed from the raw CSVs), and 1.590 ms before and 1.591 ms after for
+noise (ranges 1.532–1.591 ms before and 1.527–1.595 ms after). The rewrite was
 removed. Raw samples are `artifacts/aurora/compare/{mixed,noise}-chunks-{before,after}-{1..5}.csv`.
 
 ## Raw LZ4 block experiment
@@ -220,3 +262,14 @@ and another target directory. Run each binary with `AURORA_CASE=periodic` and
 warmups. `AURORA_SAMPLES` changes the count for profiling. Recheck power,
 thermal state and competing work; final acceptance requires the project timing
 protocol and broader inputs.
+
+## Related records
+
+See also the [performance plan](../../architecture/aurora-performance-plan.md),
+the [AURORA handoff](../../architecture/aurora-handoff.md), the
+[overdrive notes](../../performance/overdrive.md) and the
+[Apple guidance matrix](../../performance/apple-guidance-matrix.md) in
+`docs/performance/`, the [V78 Apple performance report](../../research/phoenix-v78-apple-performance.md),
+and the [V79 first-light handoff](../../architecture/phoenix-v79-first-light-handoff.md).
+Where those records differ in host, power or protocol conditions, their
+conditions govern their own numbers; do not mix timings across hosts.

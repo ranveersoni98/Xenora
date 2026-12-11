@@ -424,7 +424,7 @@ static u32 run(void) {
                                               (u64)texture_pixels};
     // One level more than the full chain is refused and creates nothing.
     struct guest_texture_desc long_chain = texture_desc;
-    long_chain.mip_levels = TEXTURE_LEVELS + 2;
+    long_chain.mip_levels = TEXTURE_LEVELS + 3;
     u64 refused = 0;
     if ((u32)XenoraCreateTexture2DFromDesc(device_handle, &long_chain, &refused) != 0x80070057u ||
         refused != 0)

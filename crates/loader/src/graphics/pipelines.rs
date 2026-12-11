@@ -761,14 +761,27 @@ impl GraphicsContext {
         let sparse = memory
             .clxxvii_sparse_backing(r.desc.base, r.desc.bytes)
             .is_some();
+        // Creation state 0xc0 (shader-resource states assigned by
+        // create_phoenix_v16_msaa) is also admitted: the token is a real
+        // depth texture, and barrier146 texture transitions do not update
+        // this bookkeeping state. Uninitialized depth (clear_mask==0) is
+        // admitted only when depth writes are disabled, with a warning:
+        // the guest bound this DSV without any clear reaching Xenora, so
+        // depth-test reads may observe uninitialized contents.
+        let uninitialized_depth_ok = state[1] == 0 && r.phoenix_v368_clear_mask & 3 != 3;
+        if uninitialized_depth_ok {
+            eprintln!(
+                "[PHOENIX-V36.8-DSV-UNINITIALIZED] h={h:?} depth writes disabled, depth never cleared through Xenora; contents uninitialized"
+            );
+        }
         if format != 20
             || !r.desc.depth
             || r.desc.samples != 1
             || r.device != device
             || (r.desc.width, r.desc.height) != extent
-            || !matches!(r.state.0, 0x10 | 0x20)
-            || (state[1] != 0 && r.state.0 != 0x10)
-            || r.phoenix_v368_clear_mask & 3 != 3
+            || !matches!(r.state.0, 0x10 | 0x20 | 0xc0)
+            || (state[1] != 0 && r.state.0 != 0x10 && r.state.0 != 0xc0)
+            || (r.phoenix_v368_clear_mask & 3 != 3 && !uninitialized_depth_ok)
             || (!physical && !sparse)
         {
             eprintln!(

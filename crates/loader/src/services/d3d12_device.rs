@@ -10647,6 +10647,7 @@ pub(super) fn register_objects(
 
     xbox_device[133] = trampoline(registry, "CreatePlacedResourceX");
     objects.lock().unwrap().3 = xbox_device;
+    let debug_state = Arc::clone(&state);
     registry.register_with_status(
         DLL,
         "D3D12CreateDevice",
@@ -10658,18 +10659,14 @@ pub(super) fn register_objects(
         "D3D12GetDebugInterface",
         ServiceStatus::Partial,
         move |args, _, memory| {
-            if args.rdx != 0 {
-                memory
-                    .check_write(args.rdx, 8)
-                    .map_err(ExitReason::MemoryFault)?;
-                memory
-                    .write_u64(args.rdx, 0)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            if read_iid(memory, args.rcx)?.is_none() {
-                return Ok(INVALID);
-            }
-            Ok(NO_INTERFACE)
+            // The legacy surface never resolved any debug interface; the
+            // documented public interface is served by the typed object model.
+            Ok(super::d3d12::get_debug_interface_raw(
+                &debug_state,
+                memory,
+                args.rcx,
+                args.rdx,
+            ))
         },
     );
     result

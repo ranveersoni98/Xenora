@@ -3053,6 +3053,32 @@ pub(crate) fn d3d12_create_device(
     Ok(result.unwrap_or_else(|error| error) as i32)
 }
 
+/// Raw-args variant of the debug-interface logic, shared with the legacy
+/// `d3d12.dll` implementation which never resolved any debug interface and
+/// now delegates here.
+pub(crate) fn get_debug_interface_raw(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    riid: u64,
+    debug: u64,
+) -> u64 {
+    (|| -> Result<u64, u64> {
+        if debug == 0 {
+            return Err(E_POINTER);
+        }
+        put64(memory, debug, 0)?;
+        let id = read_guid(memory, riid)?;
+        if id != IID_DEBUG {
+            return Err(E_NOINTERFACE);
+        }
+        let mut d = state.d3d12.lock().expect("D3D12 state");
+        let created = d.create(memory, Iface::Debug, Kind::Debug)?;
+        put64(memory, debug, created)?;
+        Ok(S_OK)
+    })()
+    .unwrap_or_else(|error| error)
+}
+
 /// Typed `services.txt` handler for `d3d12.dll!D3D12GetDebugInterface`.
 pub(crate) fn d3d12_get_debug_interface(
     context: &mut ServiceContext<'_>,

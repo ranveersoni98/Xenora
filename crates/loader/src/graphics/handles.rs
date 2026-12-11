@@ -1572,6 +1572,11 @@ pub struct PhoenixV36GraphicsDraw<'a> {
     pub stencil_state: [u32; 7],
     pub stencil_reference: u32,
     pub blend_factor: [f32; 4],
+    /// Sample/quad mask recorded by console list slot 142. `u64::MAX`
+    /// (all samples enabled) is the default. Recorded and carried to the
+    /// draw here; applying it via a killed-pixel pipeline variant is
+    /// future work and is not yet done by any renderer.
+    pub quad_mask: u64,
     pub clear_color: [u8; 4],
     pub initial_pixels: Option<&'a [u8]>,
 }
@@ -1627,6 +1632,9 @@ pub enum GraphicsCommand {
     },
     PhoenixV372BlendFactor {
         factor: [f32; 4],
+    },
+    PhoenixV373QuadMask {
+        mask: u64,
     },
     PhoenixV368Resolve {
         dst: GraphicsHandle,
@@ -1824,6 +1832,7 @@ struct PhoenixV36ExecState {
     depth_target: Option<GraphicsHandle>,
     stencil_reference: u32,
     blend_factor: [f32; 4],
+    quad_mask: u64,
     vertex_resource: Option<GraphicsHandle>,
     vertex_offset: usize,
     vertex_stride: usize,
@@ -1852,6 +1861,9 @@ impl PhoenixV36ExecState {
             // D3D12 default blend factor used by BLEND_FACTOR before any
             // OMSetBlendFactor call.
             blend_factor: [1.0; 4],
+            // All samples enabled until slot 142 records otherwise; this
+            // matches the measured PE call (rdx = u64::MAX).
+            quad_mask: u64::MAX,
             vertex_resource: None,
             vertex_offset: 0,
             vertex_stride: 0,

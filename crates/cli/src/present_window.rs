@@ -9,6 +9,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use xenora::hosted_graphics::{PresentationConfig, WindowFrameObserver};
 
+/// Apple `QOS_CLASS_USER_INITIATED` raw value (`<sys/qos.h>` in the macOS
+/// SDK: `USER_INTERACTIVE=0x21`, `USER_INITIATED=0x19`, `DEFAULT=0x15`,
+/// `UTILITY=0x11`, `BACKGROUND=0x09`); passed to
+/// `pthread_set_qos_class_self_np` as a `u32` so no libc QoS binding is
+/// needed. The guest window worker produces frames against a ~33 ms
+/// deadline, so it uses user-initiated rather than user-interactive.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+unsafe extern "C" {
+    // Available since macOS 10.10; `qos_class_t` is an unsigned int.
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+static GUEST_WORKER_QOS_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn guest_worker_qos_disabled() -> bool {
+    *GUEST_WORKER_QOS_DISABLED
+        .get_or_init(|| std::env::var("XENORA_HOST_QOS").is_ok_and(|value| value == "0"))
+}
+
+/// Set the calling thread's QoS to user-initiated as the first statement of
+/// the guest window worker closure. On macOS ARM64 this calls
+/// `pthread_set_qos_class_self_np`; it never pins the thread and sets no
+/// affinity. `XENORA_HOST_QOS=0` (read once) opts out, mirroring the loader
+/// host-thread helper in `crates/loader/src/tasks.rs`.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn apply_guest_worker_qos() {
+    if guest_worker_qos_disabled() {
+        return;
+    }
+    // SAFETY: the symbol is in libSystem on macOS 10.10+ and takes the
+    // calling thread's QoS class plus a relative priority of 0.
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) };
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub fn run_with_window_config<F>(
     config: PresentationConfig,
@@ -247,6 +286,7 @@ where
         let worker = thread::Builder::new()
             .name("xenora-guest-window-worker".into())
             .spawn(move || {
+                apply_guest_worker_qos();
                 let outcome = worker_fn(observer, worker_stop);
                 let _ = done_tx.send(());
                 outcome
@@ -635,4 +675,10 @@ where
     F: FnOnce(WindowFrameObserver, Arc<AtomicBool>) -> Result<ExitCode, String> + Send + 'static,
 {
     Err("--present-window requires native ARM64 macOS".into())
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn guest_worker_qos_class_constant_matches_apple_sys_qos_h() {
+    assert_eq!(QOS_CLASS_USER_INITIATED, 0x19);
 }

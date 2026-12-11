@@ -25,6 +25,14 @@ fn phoenix_v36_2_barrier_address(raw: &[u8; 32], enabled: bool) -> Result<Option
     if read32(raw, 0) == 2 && raw[4..].iter().all(|b| *b == 0) {
         return Ok(None);
     }
+    // Enhanced-barrier group header shape: [NumBarriers][Type][pointer].
+    // Type 2 (GLOBAL) carries no resource pointer semantics; admit the
+    // observed shape (one barrier, trailing words zero) as a global
+    // ordering barrier with no scoped address. Type 1 (TEXTURE) keeps the
+    // scoped-address admission below.
+    if enabled && read32(raw, 0) == 1 && read32(raw, 4) == 2 && raw[16..].iter().all(|b| *b == 0) {
+        return Ok(None);
+    }
     if enabled && read32(raw, 0) == 1 && read32(raw, 4) == 1 && raw[16..].iter().all(|b| *b == 0) {
         let p = read64(raw, 8);
         if p != 0 && p & 7 == 0 && p.checked_add(8).is_some() {
@@ -131,6 +139,16 @@ fn phoenix_v36_2_barrier_shapes() {
     b = [0u8; 32];
     b[0] = 2;
     assert_eq!(phoenix_v36_2_barrier_address(&b, false).unwrap(), None);
+    // Type-2 (GLOBAL) group header: one barrier, pointer word ignored,
+    // trailing words zero. Requires the same opt-in as type 1.
+    b = [0u8; 32];
+    b[0] = 1;
+    b[4] = 2;
+    b[8..16].copy_from_slice(&0x10080u64.to_le_bytes());
+    assert!(phoenix_v36_2_barrier_address(&b, false).is_err());
+    assert_eq!(phoenix_v36_2_barrier_address(&b, true).unwrap(), None);
+    b[16] = 1;
+    assert!(phoenix_v36_2_barrier_address(&b, true).is_err());
 }
 
 // V36.3: observed frame-associated submission, one list, nonzero token.

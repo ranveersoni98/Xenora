@@ -895,21 +895,13 @@ pub(super) fn register_objects(
                 },
             );
             cxx_vt[126] = trampoline(registry, "ListSlot126State");
-            // Console list slot 142: measured recorder fallback (palmetto
-            // console_slots.md: 142 = state value word from console body
-            // +0x12360), answered 0 and not forwarded on console. Slots
-            // 131/132 are NOT shadowed here: they already carry the
-            // flush-cache-range handlers above, which record into the
-            // list; a no-op shadow once left submitted lists empty.
-            for (slot, name, tag) in [
-                (75usize, "ListSlot75State", "SLOT75"),
-                (142usize, "ListSlot142State", "SLOT142"),
-            ] {
+            // Console list slot 75: measured recorder fallback, answered 0
+            // and not forwarded on console.
+            {
                 let obs_s = Arc::clone(&objects);
-                let tag_s = tag.to_string();
                 registry.register_with_status(
                     PRIVATE,
-                    name,
+                    "ListSlot75State",
                     ServiceStatus::Partial,
                     move |a, _, m| {
                         let _ = m;
@@ -918,13 +910,57 @@ pub(super) fn register_objects(
                             return Err(FAULT);
                         }
                         eprintln!(
-                            "[PHOENIX-V36.9-{tag_s}] list={:#x} rdx={:#x} r8={:#x} r9={:#x}",
+                            "[PHOENIX-V36.9-SLOT75] list={:#x} rdx={:#x} r8={:#x} r9={:#x}",
                             a.rcx, a.rdx, a.r8, a.r9
                         );
                         Ok(0)
                     },
                 );
-                cxx_vt[slot] = trampoline(registry, name);
+                cxx_vt[75] = trampoline(registry, "ListSlot75State");
+            }
+            // Console list slot 142: quad/sample mask (larp slot-table:
+            // records a u64 sample-mask state applied at draw via a
+            // killed-pixel pipeline variant). Record the mask into the
+            // list here; applying it to rendering is future work, so a
+            // non-full mask is logged as a warning instead of silently
+            // rendering differently. Slots 131/132 are NOT shadowed
+            // here: they already carry the flush-cache-range handlers
+            // above, which record into the list; a no-op shadow once
+            // left submitted lists empty.
+            {
+                let st142 = Arc::clone(&state);
+                let obs142 = Arc::clone(&objects);
+                registry.register_with_status(
+                    PRIVATE,
+                    "ListSlot142State",
+                    ServiceStatus::Partial,
+                    move |a, _, _| {
+                        let (handle, mask) = {
+                            let o = obs142.lock().map_err(|_| FAULT)?;
+                            let l = o
+                                .0
+                                .get(&a.rcx)
+                                .filter(|x| x.kind == Kind::List)
+                                .ok_or(FAULT)?;
+                            (l.handle, a.rdx)
+                        };
+                        st142
+                            .graphics
+                            .lock()
+                            .unwrap()
+                            .phoenix_v373_record_quad_mask(handle, mask)
+                            .map_err(|_| FAULT)?;
+                        eprintln!(
+                            "[PHOENIX-V373-QUADMASK] list={:#x} mask={:#x}",
+                            a.rcx, mask
+                        );
+                        if mask != u64::MAX {
+                            eprintln!("[PHOENIX-V373-QUADMASK-WARN] non-full quad mask recorded but not yet applied to pipeline variant — pixels may differ");
+                        }
+                        Ok(0)
+                    },
+                );
+                cxx_vt[142] = trampoline(registry, "ListSlot142State");
             }
         }
         eprintln!(

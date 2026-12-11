@@ -15,6 +15,37 @@ struct RenderFenceState {
 
 struct EventCommand(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
 
+/// One-shot completion rendezvous for a single [`MetalRenderFence::finish`]
+/// wait. The Metal completion handler holds only a weak reference, so after a
+/// timeout the handler that Metal may still invoke owns nothing and upgrades
+/// to `None`.
+struct CompletionSignal {
+    completed: Mutex<bool>,
+    condvar: std::sync::Condvar,
+}
+
+impl CompletionSignal {
+    fn new() -> Self {
+        Self {
+            completed: Mutex::new(false),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock_completed(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.completed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mark_completed(&self) {
+        let mut completed = self.lock_completed();
+        *completed = true;
+        drop(completed);
+        self.condvar.notify_all();
+    }
+}
+
 // SAFETY: As with the compute submission table, committed Metal command
 // buffers move between threads under exclusive access. We only query status
 // and release the retained command under the pending-signal mutex.
@@ -148,19 +179,69 @@ impl MetalRenderFence {
 
     fn finish(command: &EventCommand, timeout: Duration) -> Result<(), MetalError> {
         let started = Instant::now();
+        let status = command.0.status();
+        if super::is_terminal(status) {
+            return check_command_status(&command.0, status);
+        }
+
+        let signal = std::sync::Arc::new(CompletionSignal::new());
+        let handler_signal = std::sync::Arc::downgrade(&signal);
+        let handler =
+            block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                if let Some(signal) = handler_signal.upgrade() {
+                    signal.mark_completed();
+                }
+            });
+        // SAFETY: `handler` matches `MTLCommandBufferHandler` exactly and
+        // captures only a `Weak<CompletionSignal>`. Metal copies and retains
+        // the block until completion (the same pattern as
+        // `addPresentedHandler` in presentation.rs). These buffers are
+        // created privately by `event_command` and already committed; no
+        // other code registers a completion handler on them, and the SDK
+        // documents this as *adding* a block, so a retry after a timeout
+        // adds a second handler whose predecessor holds a dead weak
+        // reference and is a no-op when invoked.
+        unsafe {
+            command
+                .0
+                .addCompletedHandler(block2::RcBlock::as_ptr(&handler))
+        };
+
+        // Close the lost-wakeup race: a completion between the status check
+        // above and handler registration may never invoke the new handler.
+        let status = command.0.status();
+        if super::is_terminal(status) {
+            return check_command_status(&command.0, status);
+        }
+
+        let mut completed = signal.lock_completed();
         loop {
-            let status = command.0.status();
-            if super::is_terminal(status) {
-                return check_command_status(&command.0, status);
+            if *completed {
+                break;
             }
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                drop(completed);
+                let status = command.0.status();
+                if super::is_terminal(status) {
+                    return check_command_status(&command.0, status);
+                }
                 return Err(MetalError::new(
                     "render fence",
                     "event command deadline exceeded",
                 ));
             }
-            std::thread::sleep(remaining.min(Duration::from_micros(250)));
+            let (guard, _) = signal
+                .condvar
+                .wait_timeout(completed, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            completed = guard;
         }
+        drop(completed);
+        // Identical post-wake status check as the former poll loop:
+        // `check_command_status` accepts only `Completed` and otherwise
+        // surfaces the command-buffer error.
+        let status = command.0.status();
+        check_command_status(&command.0, status)
     }
 }

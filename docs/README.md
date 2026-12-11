@@ -13,7 +13,7 @@ retired prototype's fixture and coverage record is in
 
 ## Architecture and technical design
 
-- [AURORA handoff](architecture/aurora-handoff.md), [performance plan](architecture/aurora-performance-plan.md), [repository audit](research/aurora-repository-audit.md), [evidence matrix](research/aurora-evidence.csv), and [exploratory LZ4 baseline](benchmarks/aurora/README.md) — Research in progress, ownership and measurement limits.
+- [AURORA handoff](architecture/aurora-handoff.md), [performance plan](architecture/aurora-performance-plan.md), [repository audit](research/aurora-repository-audit.md), [Apple Metal research](research/aurora-apple-performance.md), [evidence matrix](research/aurora-evidence.csv), and [exploratory LZ4 baseline](benchmarks/aurora/README.md) — Research in progress, ownership and measurement limits.
 
 - [Phoenix V76 handoff](phoenix-v76-handoff.md) — Pinned wave101 baseline, current native fixture evidence, unresolved rendering blockers, and next P0 work.
 

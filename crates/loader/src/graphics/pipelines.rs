@@ -1483,6 +1483,165 @@ impl GraphicsContext {
         let target_handle = st
             .target_handle
             .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let msaa_fmt = self.phoenix_v16_msaa.get(&target_handle).map(|r| {
+            u32::from_le_bytes(r.desc.clear[..4].try_into().unwrap())
+        });
+        if msaa_fmt == Some(28) {
+            // Retained RGBA8 path: same token ring as the BGRA branch
+            // below, but bytes are RGBA end to end (no channel swap).
+            let (device_ok, is_depth, samples, state0, clear_mask, dw, dh, base, bytes) = {
+                let r = self.phoenix_v16_msaa.get(&target_handle).unwrap();
+                (
+                    r.device == device,
+                    r.desc.depth,
+                    r.desc.samples,
+                    r.state.0,
+                    r.phoenix_v368_clear_mask,
+                    r.desc.width as usize,
+                    r.desc.height as usize,
+                    r.desc.base,
+                    r.desc.bytes,
+                )
+            };
+            let (width, height) = st.viewport;
+            if plan.color_format != 28
+                || !device_ok
+                || is_depth
+                || samples != 1
+                || (dw, dh) != (width, height)
+                || st
+                    .scissor
+                    .is_some_and(|x| x != (0, 0, width as i32, height as i32))
+                || (!memory.cxxviii_is_physical_span(base, bytes)
+                    && memory.clxxvii_sparse_backing(base, bytes).is_none())
+            {
+                eprintln!(
+                    "[PHOENIX-V36.6-RGBA-REJECT] target={target_handle:?} state={state0:#x} clear_mask={clear_mask} plan_fmt={} dims={dw}x{dh} viewport={width}x{height}",
+                    plan.color_format
+                );
+                return Err(GraphicsError::Unsupported(
+                    "V36.6 retained RGBA draw state/extent/initialization",
+                ));
+            }
+            if self.phoenix_v16_msaa.iter().any(|(h, x)| {
+                *h != target_handle && x.device == device && x.desc.base == base
+            }) {
+                return Err(GraphicsError::ResourceLifetimeViolation);
+            }
+            let depth: Option<PhoenixV16MsaaToken> = if st.depth_target.is_some() {
+                self.phoenix_v368_depth_for_draw(
+                    st.depth_target,
+                    device,
+                    plan.depth_format,
+                    [
+                        plan.depth_state[0],
+                        u32::from(
+                            plan.depth_state[1] != 0
+                                || (plan.stencil_state[0] != 0
+                                    && plan.stencil_state[2] != 0
+                                    && plan.stencil_state[3..6].iter().any(|&op| op != 1)),
+                        ),
+                    ],
+                    st.viewport,
+                    memory,
+                )?
+            } else if plan.depth_format == 0 {
+                None
+            } else {
+                // Pipeline declares a depth format but the guest bound no
+                // DSV: synthesize a per-execution depth token at the
+                // viewport extent (no guest resource is created).
+                let cached = matches!(&st.synth_depth, Some((_, e)) if *e == (width, height));
+                if !cached {
+                    let factory = self
+                        .phoenix_v16_msaa_factory
+                        .as_ref()
+                        .ok_or(GraphicsError::NativeMetalRequired)?;
+                    let mut clear = [0u8; 20];
+                    clear[..4].copy_from_slice(&20u32.to_le_bytes());
+                    let token = factory(
+                        PhoenixV16MsaaDesc {
+                            base: 0x3800_0000_0000,
+                            bytes: (width as u64)
+                                .saturating_mul(height as u64)
+                                .saturating_mul(8),
+                            width,
+                            height,
+                            samples: 1,
+                            mip_levels: 1,
+                            depth: true,
+                            clear,
+                        },
+                        None,
+                    )?;
+                    st.synth_depth = Some((token, (width, height)));
+                    eprintln!(
+                        "[PHOENIX-V36.6-RGBA-DRAW] synthesized depth token {width}x{height} (guest bound no DSV)"
+                    );
+                }
+                st.synth_depth.as_ref().map(|(token, _)| token.clone())
+            };
+            let token = self
+                .phoenix_v16_msaa
+                .get(&target_handle)
+                .unwrap()
+                .token
+                .clone();
+            let total = width
+                .checked_mul(height)
+                .and_then(|p| p.checked_mul(4))
+                .ok_or(GraphicsError::InvalidViewport)?;
+            let initial = self
+                .phoenix_v369_alpha_read
+                .as_ref()
+                .ok_or(GraphicsError::NativeMetalRequired)?(&token)?;
+            if initial.len() != total {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let prepared = entry
+                .compiled
+                .as_ref()
+                .and_then(|c| c.prepared.as_ref())
+                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let renderer = self
+                .phoenix_v36_graphics_renderer
+                .clone()
+                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let write = self
+                .phoenix_v370_bgra_write
+                .as_ref()
+                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let pixels = renderer(&PhoenixV36GraphicsDraw {
+                prepared,
+                root_packet: &packet,
+                indices,
+                vertex_count: count,
+                viewport: st.viewport,
+                clear_color: st.clear_color,
+                initial_pixels: Some(&initial),
+                color_format: 28,
+                depth: depth.as_ref(),
+                depth_state: plan.depth_state,
+                stencil_state: plan.stencil_state,
+                stencil_reference: st.stencil_reference,
+                blend_factor: st.blend_factor,
+                quad_mask: st.quad_mask,
+                depth_bounds: st.depth_bounds,
+            })?;
+            if pixels.len() != total {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            write(&token, &pixels)?;
+            st.pending_clear = false;
+            st.rendered_output = None;
+            st.draw_count += 1;
+            st.phoenix_v18_attachment_work = true;
+            eprintln!(
+                "[PHOENIX-V36.6-RGBA-DRAW] vertices={count} bytes={total} native=true changed={}",
+                pixels != initial
+            );
+            return Ok(());
+        }
         // V37.0: retain the actual native BGRA8 resource. Draw with the
         // translated shader and its checked ABI, then copy completed native
         // format bytes back to the retained texture. Never present BGRA as RGBA.

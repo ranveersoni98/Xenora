@@ -1850,6 +1850,10 @@ struct PhoenixV36ExecState {
     blend_factor: [f32; 4],
     quad_mask: u64,
     depth_bounds: (f32, f32),
+    /// Depth token synthesized for a draw whose pipeline declares a depth
+    /// format but the guest bound no DSV; cached per list execution by
+    /// (width, height). Token only — no guest resource entry is created.
+    synth_depth: Option<(PhoenixV16MsaaToken, (usize, usize))>,
     vertex_resource: Option<GraphicsHandle>,
     vertex_offset: usize,
     vertex_stride: usize,
@@ -1882,6 +1886,7 @@ impl PhoenixV36ExecState {
             // matches the measured PE call (rdx = u64::MAX).
             quad_mask: u64::MAX,
             depth_bounds: (0.0, 1.0),
+            synth_depth: None,
             vertex_resource: None,
             vertex_offset: 0,
             vertex_stride: 0,

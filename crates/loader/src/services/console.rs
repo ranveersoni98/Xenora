@@ -504,17 +504,39 @@ pub(super) fn peek_console_input_typed(
 
 pub(super) fn read_console_input_typed(
     state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
     teb: u64,
+    handle: u64,
+    buffer: u64,
+    length: u64,
+    count_out: u64,
 ) -> Result<u64, crate::cpu::ExitReason> {
-    use super::ERROR_NOT_SUPPORTED;
+    use super::{
+        ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_SUPPORTED,
+    };
+    if !is_input(handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if count_out == 0 || !memory.can_write(count_out, 4) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    if (buffer == 0 && length != 0) || length > u64::from(u32::MAX) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    // A blocking read with no keyboard would deadlock the only executor.
     state.fail(teb, ERROR_NOT_SUPPORTED, 0)
 }
 
 pub(super) fn generate_console_ctrl_event_typed(
     state: &ServicesState,
     teb: u64,
+    event: u64,
+    process_group: u64,
 ) -> Result<u64, crate::cpu::ExitReason> {
-    use super::ERROR_NOT_SUPPORTED;
+    use super::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    if !matches!(event, 0 | 1) || process_group != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
     state.fail(teb, ERROR_NOT_SUPPORTED, 0)
 }
 

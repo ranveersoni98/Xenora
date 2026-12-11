@@ -6510,9 +6510,9 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "ReadConsoleInputA",
         parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-console-l2-1-0.dll"],
-        failure: "0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang",
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the input device, ERROR_NOACCESS for a null or unwritable count, ERROR_INVALID_PARAMETER for a null buffer with a nonzero length or a length above 4 GiB - 1, and ERROR_NOT_SUPPORTED for a valid read because a blocking read would deadlock the only executor",
         reference: "consoleapi.h ReadConsoleInputA",
         tests: &["runtime_console_input::the_input_buffer_is_empty_and_countable"],
     },
@@ -6521,9 +6521,9 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "ReadConsoleInputW",
         parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-console-l2-1-0.dll"],
-        failure: "0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang",
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the input device, ERROR_NOACCESS for a null or unwritable count, ERROR_INVALID_PARAMETER for a null buffer with a nonzero length or a length above 4 GiB - 1, and ERROR_NOT_SUPPORTED for a valid read because a blocking read would deadlock the only executor",
         reference: "consoleapi.h ReadConsoleInputW",
         tests: &["runtime_console_input::the_input_buffer_is_empty_and_countable"],
     },
@@ -6565,9 +6565,9 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "GenerateConsoleCtrlEvent",
         parameters: &[Parameter { name: "event", kind: "u64" }, Parameter { name: "process_group", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-console-l2-1-0.dll"],
-        failure: "0 with ERROR_NOT_SUPPORTED always: generating a control event would need asynchronous delivery to the one process, machinery the machine does not have",
+        failure: "0 with ERROR_INVALID_PARAMETER for an event other than CTRL_C_EVENT or CTRL_BREAK_EVENT or a process group other than zero, and ERROR_NOT_SUPPORTED for a valid request because no control-event delivery machinery exists",
         reference: "consoleapi.h GenerateConsoleCtrlEvent",
         tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
     },
@@ -11257,9 +11257,9 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "CreateRemoteThread",
         parameters: &[Parameter { name: "process", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }, Parameter { name: "stack", kind: "u64" }, Parameter { name: "start", kind: "ptr" }, Parameter { name: "parameter", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "id_out", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
-        failure: "with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process",
+        failure: "INVALID_HANDLE_VALUE with ERROR_INVALID_HANDLE for a process other than the live one, ERROR_INVALID_PARAMETER for a security descriptor, a null start address, an unsupported flag or an unwritable thread identifier, and ERROR_NOT_SUPPORTED for a valid request because a remote thread has no second process",
         reference: "processthreadsapi.h CreateRemoteThread",
         tests: &["runtime_snapshot::cross_process_machinery_is_honestly_unsupported"],
     },
@@ -11268,9 +11268,9 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "ReadDirectoryChangesW",
         parameters: &[Parameter { name: "directory", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "subtree", kind: "u64" }, Parameter { name: "filter", kind: "u64" }, Parameter { name: "returned", kind: "ptr" }, Parameter { name: "overlapped", kind: "ptr" }, Parameter { name: "completion", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
-        failure: "with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine",
+        failure: "0 with ERROR_INVALID_HANDLE for a null or invalid handle, ERROR_INVALID_PARAMETER for a null buffer with a nonzero length, an overlapped or completion pointer or a length above 4 GiB - 1, ERROR_NOACCESS for an unwritable returned count, and ERROR_NOT_SUPPORTED for a valid synchronous request because no change notifier exists",
         reference: "winbase.h ReadDirectoryChangesW",
         tests: &["runtime_snapshot::cross_process_machinery_is_honestly_unsupported"],
     },
@@ -11356,9 +11356,9 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "UnhandledExceptionFilter",
         parameters: &[Parameter { name: "exception_pointers", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll"],
-        failure: "never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act",
+        failure: "never: a readable EXCEPTION_POINTERS is accepted and zero is the fail-safe answer of a host with no unhandled-filter integration; an unreadable pointer faults the guest",
         reference: "errhandlingapi.h UnhandledExceptionFilter",
         tests: &["runtime_errors::the_error_reporting_tail_answers_its_constant_zero"],
     },
@@ -20272,9 +20272,9 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "NCryptTranslateHandle",
         parameters: &[Parameter { name: "provider", kind: "ptr" }, Parameter { name: "key", kind: "ptr" }, Parameter { name: "legacy_provider", kind: "handle" }, Parameter { name: "legacy_key", kind: "handle" }, Parameter { name: "legacy_spec", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
         result: "u32",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "NTE_NOT_SUPPORTED",
+        failure: "NTE_NOT_SUPPORTED because no legacy CryptoAPI provider or key exists on this machine to translate",
         reference: "ncrypt.h NCryptTranslateHandle",
         tests: &["guest_cng_ncrypt_pfx::guest_cng_ncrypt_pfx_dbt_quantum_sixty_four"],
     },
@@ -22955,33 +22955,33 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "acmDriverDetails",
         parameters: &[Parameter { name: "handle", kind: "handle" }, Parameter { name: "details", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "8 because no driver table is published",
+        failure: "MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details or nonzero flags, and MMSYSERR_NOTSUPPORTED because no driver table is published",
         reference: "msacm.h acmDriverDetails",
-        tests: &["runtime_acm::format_suggestion_answers_sixteen_bit_pcm"],
+        tests: &["runtime_acm::driver_queries_validate_their_arguments"],
     },
     ServiceMetadata {
         library: "msacm32.dll",
         symbol: "acmDriverAdd",
         parameters: &[Parameter { name: "handle_out", kind: "ptr" }, Parameter { name: "instance", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "8 because no driver can be installed",
+        failure: "MMSYSERR_INVALPARAM for a null output and MMSYSERR_NOTSUPPORTED because no installable driver module or guest callback exists",
         reference: "msacm.h acmDriverAdd",
-        tests: &["runtime_acm::format_suggestion_answers_sixteen_bit_pcm"],
+        tests: &["runtime_acm::driver_queries_validate_their_arguments"],
     },
     ServiceMetadata {
         library: "msacm32.dll",
         symbol: "acmDriverRemove",
         parameters: &[Parameter { name: "handle", kind: "handle" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "8 because no driver can be removed",
+        failure: "MMSYSERR_INVALHANDLE for a handle other than the built-in driver and MMSYSERR_NOTSUPPORTED because the built-in driver cannot be removed",
         reference: "msacm.h acmDriverRemove",
-        tests: &["runtime_acm::format_suggestion_answers_sixteen_bit_pcm"],
+        tests: &["runtime_acm::driver_queries_validate_their_arguments"],
     },
     ServiceMetadata {
         library: "msacm32.dll",
@@ -23010,11 +23010,11 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "acmDriverPriority",
         parameters: &[Parameter { name: "handle", kind: "handle" }, Parameter { name: "priority", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "8 because the built-in driver has a fixed priority",
+        failure: "MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for flags outside the documented priority set, and MMSYSERR_NOERROR because one driver has no order to change",
         reference: "msacm.h acmDriverPriority",
-        tests: &["runtime_acm::format_suggestion_answers_sixteen_bit_pcm"],
+        tests: &["runtime_acm::driver_queries_validate_their_arguments"],
     },
     ServiceMetadata {
         library: "msacm32.dll",
@@ -23032,11 +23032,11 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "acmFormatDetails",
         parameters: &[Parameter { name: "handle", kind: "handle" }, Parameter { name: "details", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "8 because no format table is published",
+        failure: "MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details or nonzero flags, and MMSYSERR_NOTSUPPORTED because no format table is published",
         reference: "msacm.h acmFormatDetails",
-        tests: &["runtime_acm::format_suggestion_answers_sixteen_bit_pcm"],
+        tests: &["runtime_acm::driver_queries_validate_their_arguments"],
     },
     ServiceMetadata {
         library: "msacm32.dll",
@@ -23054,33 +23054,33 @@ pub static SERVICES: [ServiceMetadata; 2135] = [
         symbol: "acmFormatTagEnum",
         parameters: &[Parameter { name: "handle", kind: "handle" }, Parameter { name: "details", kind: "ptr" }, Parameter { name: "callback", kind: "ptr" }, Parameter { name: "instance", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "8 because a guest callback is never run by this service",
+        failure: "MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details, a null callback or nonzero flags, and MMSYSERR_NOTSUPPORTED because a guest callback is never run",
         reference: "msacm.h acmFormatTagEnum",
-        tests: &["runtime_acm::format_suggestion_answers_sixteen_bit_pcm"],
+        tests: &["runtime_acm::driver_queries_validate_their_arguments"],
     },
     ServiceMetadata {
         library: "msacm32.dll",
         symbol: "acmFilterEnum",
         parameters: &[Parameter { name: "handle", kind: "handle" }, Parameter { name: "details", kind: "ptr" }, Parameter { name: "callback", kind: "ptr" }, Parameter { name: "instance", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "8 because a guest callback is never run by this service",
+        failure: "MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details, a null callback or nonzero flags, and MMSYSERR_NOTSUPPORTED because a guest callback is never run",
         reference: "msacm.h acmFilterEnum",
-        tests: &["runtime_acm::format_suggestion_answers_sixteen_bit_pcm"],
+        tests: &["runtime_acm::driver_queries_validate_their_arguments"],
     },
     ServiceMetadata {
         library: "msacm32.dll",
         symbol: "acmFilterDetails",
         parameters: &[Parameter { name: "handle", kind: "handle" }, Parameter { name: "details", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "8 because no filter table is published",
+        failure: "MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details or nonzero flags, and MMSYSERR_NOTSUPPORTED because no filter table is published",
         reference: "msacm.h acmFilterDetails",
-        tests: &["runtime_acm::format_suggestion_answers_sixteen_bit_pcm"],
+        tests: &["runtime_acm::driver_queries_validate_their_arguments"],
     },
     ServiceMetadata {
         library: "msacm32.dll",
@@ -28722,7 +28722,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "ReadConsoleInputA", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "ReadConsoleInputA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -28733,7 +28733,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "ReadConsoleInputW", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "ReadConsoleInputW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -28769,7 +28769,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GenerateConsoleCtrlEvent", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "GenerateConsoleCtrlEvent", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -32601,7 +32601,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateRemoteThread", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "CreateRemoteThread", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -32615,7 +32615,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "ReadDirectoryChangesW", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "ReadDirectoryChangesW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -32708,7 +32708,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "UnhandledExceptionFilter", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "UnhandledExceptionFilter", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
@@ -40959,7 +40959,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("ncrypt.dll", "NCryptTranslateHandle", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("ncrypt.dll", "NCryptTranslateHandle", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -43457,7 +43457,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msacm32.dll", "acmDriverDetails", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("msacm32.dll", "acmDriverDetails", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -43467,7 +43467,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msacm32.dll", "acmDriverAdd", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("msacm32.dll", "acmDriverAdd", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -43478,7 +43478,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msacm32.dll", "acmDriverRemove", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("msacm32.dll", "acmDriverRemove", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -43506,7 +43506,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msacm32.dll", "acmDriverPriority", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("msacm32.dll", "acmDriverPriority", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -43527,7 +43527,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msacm32.dll", "acmFormatDetails", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("msacm32.dll", "acmFormatDetails", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -43548,7 +43548,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msacm32.dll", "acmFormatTagEnum", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("msacm32.dll", "acmFormatTagEnum", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -43560,7 +43560,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msacm32.dll", "acmFilterEnum", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("msacm32.dll", "acmFilterEnum", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -43572,7 +43572,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msacm32.dll", "acmFilterDetails", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("msacm32.dll", "acmFilterDetails", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;

@@ -1953,12 +1953,22 @@ pub(super) fn register(registry: &mut ImportRegistry, service: &Arc<ServicesStat
         };
     }
 
-    // No guest IStream model exists.
+    // A guest IStream vtable is foreign code this host cannot re-enter, so the
+    // documented output is cleared and the call reports the explicit boundary
+    // instead of a silent success with an unusable stream.
     registry.register_with_status(
         MFPLAT,
         "MFCreateMFByteStreamOnStream",
-        ServiceStatus::Stub,
-        |_, _, _| Ok(E_NOTIMPL),
+        ServiceStatus::Partial,
+        |args, _, memory| {
+            if args.rcx == 0 || args.rdx == 0 {
+                return Ok(E_POINTER);
+            }
+            if memory.write_u64(args.rdx, 0).is_err() {
+                return Ok(E_POINTER);
+            }
+            Ok(E_NOTIMPL)
+        },
     );
 }
 

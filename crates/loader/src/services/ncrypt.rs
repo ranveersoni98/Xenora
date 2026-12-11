@@ -570,16 +570,21 @@ pub(crate) fn ncrypt_free_object(c: &mut ServiceContext<'_>, h: u64) -> Result<u
 pub(crate) fn ncrypt_is_key_handle(c: &mut ServiceContext<'_>, h: u64) -> Result<bool, ExitReason> {
     Ok(c.state.ncrypt.lock().expect("NCrypt state").key(h).is_ok())
 }
+/// `NCryptTranslateHandle` reports the documented boundary: this machine keeps
+/// no legacy CryptoAPI provider or key, so no handle can be translated and the
+/// answer is `NTE_NOT_SUPPORTED`. The call does not read the legacy handles,
+/// which the synthetic CNG witness asserts.
 pub(crate) fn ncrypt_translate_handle(
     _c: &mut ServiceContext<'_>,
-    _provider: u64,
-    _key: u64,
-    _legacy_provider: u64,
-    _legacy_key: u64,
-    _legacy_spec: u32,
-    _f: u32,
+    provider: u64,
+    key: u64,
+    legacy_provider: u64,
+    legacy_key: u64,
+    legacy_spec: u32,
+    f: u32,
 ) -> Result<u32, ExitReason> {
-    Ok(NOT_SUPPORTED)
+    let _ = (provider, key, legacy_provider, legacy_key, legacy_spec, f);
+    Ok(status(Err(NOT_SUPPORTED)))
 }
 
 pub(crate) fn ncrypt_get_property(

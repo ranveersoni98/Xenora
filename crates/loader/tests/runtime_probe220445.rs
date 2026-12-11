@@ -179,6 +179,8 @@ fn xmem_default_allocation_round_trips_and_frees_once() {
 fn unhandled_exception_filter_continues_the_search() {
     let mut guest = Guest::new(IMPORTS, &[]);
     // EXCEPTION_CONTINUE_SEARCH (0) is the fail-safe answer: Xenora has no
-    // host debugger or WER integration to terminate through.
+    // host debugger or WER integration to terminate through. A null pointer
+    // is accepted, and a readable EXCEPTION_POINTERS pair is read first.
     assert_eq!(guest.call("UnhandledExceptionFilter", &[0]), 0);
+    assert_eq!(guest.call("UnhandledExceptionFilter", &[SCRATCH]), 0);
 }

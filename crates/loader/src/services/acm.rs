@@ -637,6 +637,114 @@ pub(crate) fn acm_driver_close_typed(
     Ok(u64::from(MMSYSERR_NOERROR))
 }
 
+/// `acmDriverAdd` validates its output and refuses to install a driver: no
+/// installable driver module or guest callback exists.
+pub(crate) fn acm_driver_add_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle_out: u64,
+    instance: u64,
+    name: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    let _ = (instance, name, flags);
+    if handle_out == 0 {
+        return refuse(state, teb, MMSYSERR_INVALPARAM);
+    }
+    memory.write_u64(handle_out, 0).map_err(fault)?;
+    refuse(state, teb, MMSYSERR_NOTSUPPORTED)
+}
+
+/// `acmDriverDetails` validates the built-in driver handle and the detail
+/// request, then reports that no driver table is published.
+pub(crate) fn acm_driver_details_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    details: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    if handle != 1 {
+        return refuse(state, teb, MMSYSERR_INVALHANDLE);
+    }
+    if details == 0 || flags != 0 {
+        return refuse(state, teb, MMSYSERR_INVALPARAM);
+    }
+    refuse(state, teb, MMSYSERR_NOTSUPPORTED)
+}
+
+/// `acmDriverRemove` refuses to remove the one built-in driver.
+pub(crate) fn acm_driver_remove_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    let _ = flags;
+    if handle != 1 {
+        return refuse(state, teb, MMSYSERR_INVALHANDLE);
+    }
+    refuse(state, teb, MMSYSERR_NOTSUPPORTED)
+}
+
+/// `acmDriverPriority` validates the built-in handle and the documented
+/// priority flags. With one driver the order cannot change, so it succeeds.
+pub(crate) fn acm_driver_priority_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    priority: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    let _ = priority;
+    const FLAGS: u64 = 0x1 | 0x2 | 0x4;
+    if handle != 1 {
+        return refuse(state, teb, MMSYSERR_INVALHANDLE);
+    }
+    if flags & !FLAGS != 0 || flags == 0 {
+        return refuse(state, teb, MMSYSERR_INVALPARAM);
+    }
+    Ok(u64::from(MMSYSERR_NOERROR))
+}
+
+/// A format, filter or tag enumeration validates its pointers and refuses to
+/// run a guest callback this machine cannot dispatch.
+pub(crate) fn acm_enum_validate_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    details: u64,
+    callback: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    if handle != 1 {
+        return refuse(state, teb, MMSYSERR_INVALHANDLE);
+    }
+    if details == 0 || callback == 0 || flags != 0 {
+        return refuse(state, teb, MMSYSERR_INVALPARAM);
+    }
+    refuse(state, teb, MMSYSERR_NOTSUPPORTED)
+}
+
+/// A format or filter detail request validates its pointers and reports that
+/// the corresponding table is not published.
+pub(crate) fn acm_details_validate_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    details: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    if handle != 1 {
+        return refuse(state, teb, MMSYSERR_INVALHANDLE);
+    }
+    if details == 0 || flags != 0 {
+        return refuse(state, teb, MMSYSERR_INVALPARAM);
+    }
+    refuse(state, teb, MMSYSERR_NOTSUPPORTED)
+}
+
 /// Every enumeration or detail call that would need a guest callback or a
 /// richer driver table returns `MMSYSERR_NOTSUPPORTED`, as the published
 /// contract allows when no driver provides the information.

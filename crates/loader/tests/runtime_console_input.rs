@@ -20,6 +20,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "PeekConsoleInputA"),
     (KERNEL32, "PeekConsoleInputW"),
     (KERNEL32, "ReadConsoleInputA"),
+    (KERNEL32, "ReadConsoleInputW"),
     (KERNEL32, "SetConsoleCP"),
     (KERNEL32, "SetConsoleOutputCP"),
     (KERNEL32, "SetConsoleCtrlHandler"),
@@ -55,6 +56,25 @@ fn the_input_buffer_is_empty_and_countable() {
         guest.call("GetLastError", &[]) & 0xFFFF_FFFF,
         ERROR_NOT_SUPPORTED
     );
+    // The wide form validates the same documented arguments first.
+    assert_eq!(
+        guest.call("ReadConsoleInputW", &[0, SCRATCH + 0x100, 8, COUNT]),
+        0
+    );
+    assert_eq!(
+        guest.call("GetLastError", &[]) & 0xFFFF_FFFF,
+        ERROR_INVALID_HANDLE
+    );
+    assert_eq!(
+        guest.call("ReadConsoleInputW", &[input, SCRATCH + 0x100, 8, 0]),
+        0
+    );
+    assert_eq!(
+        guest.call("GetLastError", &[]) & 0xFFFF_FFFF,
+        ERROR_NOACCESS
+    );
+    assert_eq!(guest.call("ReadConsoleInputW", &[input, 0, 8, COUNT]), 0);
+    assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 87);
 }
 
 #[test]
@@ -108,10 +128,15 @@ fn code_pages_are_utf8_and_control_handlers_are_inert() {
     assert_eq!(guest.call("SetConsoleCtrlHandler", &[SCRATCH, 0]), 1);
     // A null handler cannot be added.
     assert_eq!(guest.call("SetConsoleCtrlHandler", &[0, 1]), 0);
-    // Generating an event needs delivery machinery the machine lacks.
+    // Generating an event needs delivery machinery the machine lacks, but
+    // the documented event and group values are checked first.
     assert_eq!(guest.call("GenerateConsoleCtrlEvent", &[0, 0]), 0);
     assert_eq!(
         guest.call("GetLastError", &[]) & 0xFFFF_FFFF,
         ERROR_NOT_SUPPORTED
     );
+    assert_eq!(guest.call("GenerateConsoleCtrlEvent", &[2, 0]), 0);
+    assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 87);
+    assert_eq!(guest.call("GenerateConsoleCtrlEvent", &[0, 1]), 0);
+    assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 87);
 }

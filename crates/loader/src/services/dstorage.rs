@@ -2530,9 +2530,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     registry.register_with_status(
         XCRDAPI,
         "DStorageGetFactory",
-        ServiceStatus::Stub,
-        |_args: &Win64Args, _cpu: &mut crate::cpu::CpuState, _memory: &mut GuestMemory| {
-            Ok::<u64, ExitReason>(E_NOTIMPL)
+        ServiceStatus::Partial,
+        |args: &Win64Args, _cpu: &mut crate::cpu::CpuState, memory: &mut GuestMemory| {
+            if read_guid(memory, args.rcx).is_none() || !write_output(memory, args.rdx, 0) {
+                return Ok::<u64, ExitReason>(E_POINTER);
+            }
+            // The console factory interface identifiers and vtable order are
+            // not independently established here; the output is cleared and
+            // the call is an explicit console-profile boundary.
+            Ok(E_NOTIMPL)
         },
     );
 

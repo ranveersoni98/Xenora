@@ -373,11 +373,89 @@ fn create_process(
 /// remote thread in another process has no target, directory watching has
 /// no watcher machinery, and a named pipe's cross-process meaning is empty.
 /// Each is honestly unsupported rather than a silent no-op.
-pub(super) fn cross_process_unsupported_typed(
+/// `CreateRemoteThread` validates the documented arguments, then refuses the
+/// remote execution itself: this machine has one process and no remote thread
+/// machinery. The failure still reports the precise documented code.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_remote_thread_typed(
     state: &ServicesState,
+    memory: &mut GuestMemory,
     teb: u64,
+    process: u64,
+    security: u64,
+    stack: u64,
+    start: u64,
+    flags: u64,
+    id_out: u64,
 ) -> Result<u64, ExitReason> {
+    const CREATE_SUSPENDED: u64 = 0x4;
+    const STACK_SIZE_PARAM_IS_A_RESERVATION: u64 = 0x1_0000;
+    let _ = stack;
+    if id_out != 0 && !memory.can_write(id_out, 4) {
+        return state.fail(teb, ERROR_NOACCESS, INVALID_HANDLE);
+    }
+    if id_out != 0 {
+        let _ = memory.write_u32(id_out, 0);
+    }
+    // The process handle is checked first: the live process and its spawned
+    // children are valid, any other handle is invalid regardless of the other
+    // arguments.
+    let valid_process = if process == CURRENT_PROCESS {
+        true
+    } else {
+        let objects = state.objects.lock().expect("guest object state");
+        matches!(
+            objects.owned_handle(process, state.process_id),
+            Some(GuestObject::Process | GuestObject::ChildProcess(_))
+        )
+    };
+    if !valid_process {
+        return state.fail(teb, ERROR_INVALID_HANDLE, INVALID_HANDLE);
+    }
+    if security != 0
+        || start == 0
+        || flags & !(CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION) != 0
+    {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
     state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE)
+}
+
+/// `ReadDirectoryChangesW` checks the documented arguments, then refuses the
+/// watch itself: no change notifier exists on this machine, and an overlapped
+/// or completion-routine request has no asynchronous plumbing either.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_directory_changes_w_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    directory: u64,
+    buffer: u64,
+    length: u64,
+    subtree: u64,
+    filter: u64,
+    returned: u64,
+    overlapped: u64,
+    completion: u64,
+) -> Result<u64, ExitReason> {
+    let _ = (subtree, filter);
+    if directory == 0 || directory == INVALID_HANDLE {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if (buffer == 0 && length != 0)
+        || length > u64::from(u32::MAX)
+        || overlapped != 0
+        || completion != 0
+    {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if returned != 0 && !memory.can_write(returned, 4) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    if returned != 0 {
+        let _ = memory.write_u32(returned, 0);
+    }
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
 }
 
 /// FlushProcessWriteBuffers records one synthetic barrier of hardware memory

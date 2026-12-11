@@ -370,9 +370,19 @@ pub(super) fn output_debug_string_typed(
     Ok(0)
 }
 
-/// UnhandledExceptionFilter answers zero exactly: there is no host
-/// unhandled-filter integration, so the fail-safe answer is the honest one.
-pub(super) fn unhandled_exception_filter_typed() -> Result<u64, ExitReason> {
+/// UnhandledExceptionFilter reads the documented `EXCEPTION_POINTERS` pair
+/// when one is given, then answers zero: there is no host unhandled-filter
+/// integration, so the fail-safe answer is the honest one. An unreadable
+/// pointer faults the guest exactly as the dereference would.
+pub(super) fn unhandled_exception_filter_typed(
+    memory: &crate::memory::GuestMemory,
+    exception_pointers: u64,
+) -> Result<u64, ExitReason> {
+    if exception_pointers != 0 {
+        memory
+            .validate_access(exception_pointers, 16, "read")
+            .map_err(ExitReason::MemoryFault)?;
+    }
     Ok(0)
 }
 

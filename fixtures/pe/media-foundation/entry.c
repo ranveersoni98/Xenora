@@ -162,6 +162,42 @@ static void check_buffer(Object *buffer) {
     CHECK(CALL(buffer,4,0ULL)==0);
 }
 
+static void verify_attribute_values(Object *attrs, Object *other) {
+    static const GUID double_key={0x11111111,0x2222,0x3333,{0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb}};
+    static const GUID string_key={0x22222222,0x3333,0x4444,{0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc}};
+    static const GUID blob_key={0x33333333,0x4444,0x5555,{0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd}};
+    static const GUID uint_key={0x44444444,0x5555,0x6666,{0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee}};
+    WORD text[]={'h','e','l','l','o',0}, copied[8];
+    BYTE blob[]={9,8,7}, copied_blob[3];
+    UINT len=0,size=0,count=0,same=0;
+    U64 bits=0;
+    Variant item={19,{0,0,0},19,0};
+    union { U64 u; double d; } value={0};
+    // SetDouble takes the value in XMM2 by position (object, key, double).
+    CHECK(CALL(attrs,23,&double_key,2.5)==0);
+    CHECK(CALL(attrs,9,&double_key,&bits)==0);
+    value.u=bits;
+    CHECK(value.d==2.5);
+    CHECK(CALL(attrs,25,&string_key,text)==0);
+    CHECK(CALL(attrs,11,&string_key,&len)==0 && len==5);
+    CHECK(CALL(attrs,12,&string_key,(UINT)sizeof(copied),copied,&len)==0 && len==5);
+    for (UINT i=0;i<5;++i) CHECK(copied[i]==text[i]);
+    CHECK(CALL(attrs,26,&blob_key,blob,sizeof(blob))==0);
+    CHECK(CALL(attrs,14,&blob_key,&size)==0 && size==sizeof(blob));
+    CHECK(CALL(attrs,15,&blob_key,(UINT)sizeof(copied_blob),copied_blob,&len)==0 && len==sizeof(blob));
+    for (UINT i=0;i<sizeof(blob);++i) CHECK(copied_blob[i]==blob[i]);
+    CHECK(CALL(attrs,21,&uint_key,19u)==0);
+    CHECK(CALL(attrs,5,&uint_key,&item,&same)==0 && same==1);
+    item.value=20;
+    CHECK(CALL(attrs,5,&uint_key,&item,&same)==0 && same==0);
+    CHECK(CALL(attrs,30,&count)==0 && count==4);
+    CHECK(CALL(attrs,28,0ULL)==0 && CALL(attrs,28,0ULL)==0);
+    CHECK(CALL(attrs,32,other)==0);
+    CHECK(CALL(attrs,6,other,0u,&same)==0 && same==1);
+    CHECK(CALL(attrs,29,0ULL)==0 && CALL(attrs,29,0ULL)==0);
+    CHECK(CALL(attrs,29,0ULL)!=0);
+}
+
 static void verify_objects(void) {
     Object *a=0,*b=0,*copy=0,*sample=0,*query=0,*original=0,*contiguous=0;
     UINT count=0,total=0;
@@ -178,6 +214,14 @@ static void verify_objects(void) {
     CHECK(MFCreateSample(&sample)==0 && sample);
     CHECK(CALL(sample,0,&iid_sample,&query)==0 && query==sample);
     CHECK(RELEASE(query)==1);
+    // A media type is an attribute store with doubles, strings and blobs,
+    // comparison and locking.
+    Object *media=0,*media_copy=0;
+    CHECK(MFCreateMediaType(&media)==0 && media);
+    CHECK(MFCreateMediaType(&media_copy)==0 && media_copy);
+    verify_attribute_values(media,media_copy);
+    CHECK(RELEASE(media_copy)==0);
+    CHECK(RELEASE(media)==0);
     CHECK(CALL(sample,36,(I64)-123456)==0);
     CHECK(CALL(sample,35,&sample_time)==0 && sample_time==-123456);
     CHECK(CALL(sample,38,(I64)234567)==0);

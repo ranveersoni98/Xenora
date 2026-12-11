@@ -2413,6 +2413,12 @@ fn wave15_pcm_source_reader_and_sample_lifetime() {
         (P, "GetNativeMediaType"),
         (P, "ReadSample"),
         (P, "SampleContiguous"),
+        (P, "SampleAttribute7"),
+        (P, "SampleGetBufferCount"),
+        (P, "SampleAddBuffer"),
+        (P, "SampleRemoveBuffer"),
+        (P, "SampleCopyToBuffer"),
+        (P, "ReaderPresentation"),
         (P, "BufferLock"),
         (P, "BufferUnlock"),
         (P, "BufferRelease"),
@@ -2507,6 +2513,41 @@ fn wave15_pcm_source_reader_and_sample_lifetime() {
     assert_eq!(g.u32_at(out + 60), 4);
     let payload = g.u64_at(out + 48);
     assert_eq!(g.u32_at(payload), 0x04030201);
+    // The sample inherits the media type attributes of its source.
+    assert_eq!(g.call("SampleAttribute7", &[sample, key, out + 0x80]), 0);
+    assert_eq!(g.u32_at(out + 0x80), 8000);
+    // A second buffer can be added and removed without disturbing the first.
+    assert_eq!(g.call("SampleGetBufferCount", &[sample, out + 0x84]), 0);
+    assert_eq!(g.u32_at(out + 0x84), 1);
+    assert_eq!(g.call("SampleAddBuffer", &[sample, buffer]), 0);
+    assert_eq!(g.call("SampleGetBufferCount", &[sample, out + 0x84]), 0);
+    assert_eq!(g.u32_at(out + 0x84), 2);
+    assert_eq!(g.call("SampleRemoveBuffer", &[sample, 1]), 0);
+    assert_eq!(
+        g.call("SampleCopyToBuffer", &[sample, out + 0x200, 4, out + 0x88]),
+        0
+    );
+    assert_eq!(g.u32_at(out + 0x88), 4);
+    assert_eq!(g.u32_at(out + 0x200), 0x04030201);
+    // The presentation attribute publishes the stream duration.
+    g.memory
+        .write_bytes(
+            key,
+            &[
+                0x33, 0x0d, 0x99, 0x6c, 0x8e, 0xbb, 0x7a, 0x47, 0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc,
+                0xd8, 0x8a,
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        g.call(
+            "ReaderPresentation",
+            &[reader, 0xffff_fffd, key, out + 0x300]
+        ),
+        0
+    );
+    assert_eq!(g.u16_at(out + 0x300), 21);
+    assert_eq!(g.u64_at(out + 0x308), 2500);
     assert_eq!(g.call("BufferUnlock", &[buffer]), 0);
     assert_eq!(g.call("BufferRelease", &[buffer]), 1);
     assert_eq!(g.call("SampleRelease", &[sample]), 0);
@@ -4509,4 +4550,238 @@ fn wave98_unknown_native_vm_descriptor_is_unchanged() {
     let mut after = [0u8; 32];
     g.memory.read_bytes(SCRATCH, &mut after).unwrap();
     assert_eq!(after, bytes);
+}
+
+#[test]
+fn wave1_attribute_values_compare_and_boundaries() {
+    const MF: &str = "mfplat.dll";
+    const OBJ: &str = "xenora_mf_attributes.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (MF, "MFCreateAttributes"),
+        (MF, "MFCreateMediaType"),
+        (OBJ, "SetItem"),
+        (OBJ, "GetItem"),
+        (OBJ, "GetDouble"),
+        (OBJ, "SetDouble"),
+        (OBJ, "SetString"),
+        (OBJ, "GetStringLength"),
+        (OBJ, "GetString"),
+        (OBJ, "GetAllocatedString"),
+        (OBJ, "SetBlob"),
+        (OBJ, "GetBlobSize"),
+        (OBJ, "GetBlob"),
+        (OBJ, "GetAllocatedBlob"),
+        (OBJ, "Compare"),
+        (OBJ, "CompareItem"),
+        (OBJ, "IsEqual"),
+        (OBJ, "IsCompressedFormat"),
+        (OBJ, "SetGUID"),
+        (OBJ, "LockStore"),
+        (OBJ, "UnlockStore"),
+        (OBJ, "GetRepresentation"),
+        (OBJ, "FreeRepresentation"),
+        (OBJ, "CopyAllItems"),
+        (OBJ, "Release"),
+        ("combase.dll", "CoTaskMemFree"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let objects = SCRATCH + 0x100;
+    let keys = SCRATCH + 0x200;
+    let pv = SCRATCH + 0x300;
+    let result = SCRATCH + 0x340;
+    let text = SCRATCH + 0x400;
+    let str_out = SCRATCH + 0x420;
+    let ptr_out = SCRATCH + 0x460;
+    let len_out = SCRATCH + 0x468;
+    let blob_in = SCRATCH + 0x500;
+    let blob_out = SCRATCH + 0x520;
+    let guid_major = SCRATCH + 0x540;
+    let guid_pcm = SCRATCH + 0x550;
+    let guid_mulaw = SCRATCH + 0x560;
+    let key = |index: u8| keys + u64::from(index) * 16;
+    for index in 1..=5 {
+        g.memory.write_bytes(key(index), &[index; 16]).unwrap();
+    }
+
+    assert_eq!(g.call("MFCreateAttributes", &[objects, 4]), 0);
+    let first = g.u64_at(objects);
+    assert_eq!(g.call("MFCreateAttributes", &[objects + 8, 4]), 0);
+    let second = g.u64_at(objects + 8);
+
+    // A double stored through a PROPVARIANT round-trips through GetDouble.
+    g.memory.write_u16(pv, 5).unwrap();
+    g.memory.write_bytes(pv + 8, &2.5f64.to_le_bytes()).unwrap();
+    assert_eq!(g.call("SetItem", &[first, key(1), pv]), 0);
+    assert_eq!(g.call("GetDouble", &[first, key(1), result]), 0);
+    assert_eq!(g.u64_at(result), 2.5f64.to_bits());
+    assert_eq!(g.call("GetItem", &[first, key(1), pv + 0x20]), 0);
+    assert_eq!(g.u16_at(pv + 0x20), 5);
+
+    // SetDouble takes the value in XMM2 by position (this, key, double).
+    assert_eq!(
+        g.call_with("SetDouble", &[first, key(6)], |cpu| {
+            cpu.xmm[2] = 7.25f64.to_bits() as u128;
+        }),
+        0
+    );
+    assert_eq!(g.call("GetDouble", &[first, key(6), result]), 0);
+    assert_eq!(g.u64_at(result), 7.25f64.to_bits());
+
+    // Strings expose their length, a bounded copy and a task-allocated copy.
+    let hello: Vec<u8> = "hello"
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    g.memory.write_bytes(text, &hello).unwrap();
+    assert_eq!(g.call("SetString", &[first, key(2), text]), 0);
+    assert_eq!(g.call("GetStringLength", &[first, key(2), result]), 0);
+    assert_eq!(g.u32_at(result), 5);
+    assert_eq!(
+        g.call("GetString", &[first, key(2), 6, str_out, len_out]),
+        0
+    );
+    assert_eq!(g.u32_at(len_out), 5);
+    let mut copied = [0; 10];
+    g.memory.read_bytes(str_out, &mut copied).unwrap();
+    assert_eq!(copied, hello[..10]);
+    assert_eq!(
+        g.call("GetString", &[first, key(2), 5, str_out, 0]),
+        0x8007_007a
+    );
+    assert_eq!(
+        g.call("GetAllocatedString", &[first, key(2), ptr_out, len_out]),
+        0
+    );
+    let allocated = g.u64_at(ptr_out);
+    assert_ne!(allocated, 0);
+    assert_eq!(g.u32_at(len_out), 5);
+    let _ = g.call("CoTaskMemFree", &[allocated]);
+
+    // Blobs expose their size, a bounded copy and a task-allocated copy.
+    g.memory.write_bytes(blob_in, &[9, 8, 7]).unwrap();
+    assert_eq!(g.call("SetBlob", &[first, key(3), blob_in, 3]), 0);
+    assert_eq!(g.call("GetBlobSize", &[first, key(3), result]), 0);
+    assert_eq!(g.u32_at(result), 3);
+    assert_eq!(g.call("GetBlob", &[first, key(3), 3, blob_out, len_out]), 0);
+    assert_eq!(g.u32_at(len_out), 3);
+    let mut blob = [0; 3];
+    g.memory.read_bytes(blob_out, &mut blob).unwrap();
+    assert_eq!(blob, [9, 8, 7]);
+    assert_eq!(
+        g.call("GetAllocatedBlob", &[first, key(3), ptr_out, len_out]),
+        0
+    );
+    let allocated = g.u64_at(ptr_out);
+    assert_ne!(allocated, 0);
+    assert_eq!(g.u32_at(len_out), 3);
+    let _ = g.call("CoTaskMemFree", &[allocated]);
+
+    // CompareItem compares one stored value; Compare compares sets.
+    g.memory.write_u16(pv, 19).unwrap();
+    g.memory.write_u32(pv + 8, 7).unwrap();
+    assert_eq!(g.call("SetItem", &[first, key(4), pv]), 0);
+    assert_eq!(g.call("CompareItem", &[first, key(4), pv, result]), 0);
+    assert_eq!(g.u32_at(result), 1);
+    g.memory.write_u32(pv + 8, 8).unwrap();
+    assert_eq!(g.call("CompareItem", &[first, key(4), pv, result]), 0);
+    assert_eq!(g.u32_at(result), 0);
+    assert_eq!(g.call("CopyAllItems", &[first, second]), 0);
+    assert_eq!(g.call("Compare", &[first, second, 0, result]), 0);
+    assert_eq!(g.u32_at(result), 1);
+    assert_eq!(g.call("SetItem", &[second, key(5), pv]), 0);
+    assert_eq!(g.call("Compare", &[first, second, 0, result]), 0);
+    assert_eq!(g.u32_at(result), 1);
+    assert_eq!(g.call("Compare", &[first, second, 1, result]), 0);
+    assert_eq!(g.u32_at(result), 0);
+
+    // Media types answer their compressed flag and compare field by field.
+    const AUDIO: [u8; 16] = [
+        0x61, 0x75, 0x64, 0x73, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+    ];
+    const PCM: [u8; 16] = [
+        1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+    ];
+    const MULAW: [u8; 16] = [
+        7, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+    ];
+    const MAJOR: [u8; 16] = [
+        0x8e, 0xa1, 0xeb, 0x48, 0xc9, 0xf8, 0x87, 0x46, 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a,
+        0x8f,
+    ];
+    const SUBTYPE: [u8; 16] = [
+        0x9a, 0x4c, 0xe3, 0xf7, 0xe8, 0x42, 0x14, 0x47, 0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35,
+        0xe5,
+    ];
+    g.memory.write_bytes(guid_major, &AUDIO).unwrap();
+    g.memory.write_bytes(guid_pcm, &PCM).unwrap();
+    g.memory.write_bytes(guid_mulaw, &MULAW).unwrap();
+    assert_eq!(g.call("MFCreateMediaType", &[objects + 16]), 0);
+    let media_first = g.u64_at(objects + 16);
+    assert_eq!(g.call("MFCreateMediaType", &[objects + 24]), 0);
+    let media_second = g.u64_at(objects + 24);
+    for media in [media_first, media_second] {
+        g.memory.write_bytes(result, &MAJOR).unwrap();
+        assert_eq!(g.call("SetGUID", &[media, result, guid_major]), 0);
+        g.memory.write_bytes(result, &SUBTYPE).unwrap();
+        assert_eq!(g.call("SetGUID", &[media, result, guid_pcm]), 0);
+    }
+    assert_eq!(g.call("IsCompressedFormat", &[media_first, result]), 0);
+    assert_eq!(g.u32_at(result), 0);
+    assert_eq!(g.call("IsEqual", &[media_first, media_second, result]), 0);
+    assert_eq!(g.u32_at(result), 1);
+    g.memory.write_bytes(result, &SUBTYPE).unwrap();
+    assert_eq!(g.call("SetGUID", &[media_second, result, guid_mulaw]), 0);
+    assert_eq!(g.call("IsCompressedFormat", &[media_second, result]), 0);
+    assert_eq!(g.u32_at(result), 1);
+    assert_eq!(g.call("IsEqual", &[media_first, media_second, result]), 0);
+    assert_eq!(g.u32_at(result), 0);
+
+    // The store lock is balanced, and representations stay an explicit
+    // boundary that clears its output.
+    assert_eq!(g.call("LockStore", &[first]), 0);
+    assert_eq!(g.call("LockStore", &[first]), 0);
+    assert_eq!(g.call("UnlockStore", &[first]), 0);
+    assert_eq!(g.call("UnlockStore", &[first]), 0);
+    assert_eq!(g.call("UnlockStore", &[first]), 0x8007_0057);
+    g.memory.write_u64(result, 0xAAAA).unwrap();
+    assert_eq!(
+        g.call("GetRepresentation", &[first, key(5), result]),
+        0x8000_4001
+    );
+    assert_eq!(g.u64_at(result), 0);
+    assert_eq!(g.call("FreeRepresentation", &[first, key(5), 0]), 0);
+
+    for object in [media_second, media_first, second, first] {
+        assert_eq!(g.call("Release", &[object]), 0);
+    }
+}
+
+#[test]
+fn wave1_manual_media_boundaries_clear_their_outputs() {
+    const MF: &str = "mfplat.dll";
+    const XCRD: &str = "xcrdapi.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (MF, "MFCreateMFByteStreamOnStream"),
+        (XCRD, "DStorageGetFactory"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let out = SCRATCH + 0x100;
+    let riid = SCRATCH + 0x200;
+    g.memory.write_bytes(riid, &[1; 16]).unwrap();
+    g.memory.write_u64(out, 0xAAAA).unwrap();
+    assert_eq!(
+        g.call("MFCreateMFByteStreamOnStream", &[0, out]),
+        0x8000_4003
+    );
+    assert_eq!(g.u64_at(out), 0xAAAA);
+    assert_eq!(
+        g.call("MFCreateMFByteStreamOnStream", &[SCRATCH + 0x300, out]),
+        0x8000_4001
+    );
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(g.call("DStorageGetFactory", &[0, out]), 0x8000_4003);
+    assert_eq!(g.call("DStorageGetFactory", &[riid, out]), 0x8000_4001);
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(g.call("DStorageGetFactory", &[riid, 0]), 0x8000_4003);
 }

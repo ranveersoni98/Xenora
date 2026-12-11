@@ -163,27 +163,78 @@ fn open_process_and_read_process_memory_see_the_one_process() {
         guest.call("ReadProcessMemory", &[process, SOURCE, TARGET, 4, COUNT]),
         0
     );
-    // The cross-process forms are honestly unsupported.
+    // A closed process handle is invalid before any other argument is read.
     assert_eq!(
         guest.call("CreateRemoteThread", &[process, 0, 0, 0, 0, 0, 0]),
         u64::MAX
     );
-    assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 50);
+    assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 6);
 }
 
 #[test]
 fn cross_process_machinery_is_honestly_unsupported() {
     let mut guest = Guest::new(IMPORTS, &[]);
-    // A remote thread in another process has no target on a machine with
-    // one process; directory watching has no watcher machinery. Each fails
-    // with the invalid handle value and ERROR_NOT_SUPPORTED rather than a
-    // silent no-op. Local named pipes are covered by runtime_pipes.
+    const ERROR_INVALID_PARAMETER: u64 = 87;
+    // A null directory handle never reaches the missing watcher.
+    assert_eq!(
+        guest.call(
+            "ReadDirectoryChangesW",
+            &[0, SCRATCH, 0x100, 0, 0, SCRATCH + 0x200, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        guest.call("GetLastError", &[]) & 0xFFFF_FFFF,
+        ERROR_INVALID_HANDLE
+    );
+    // A live directory request is refused at the explicit boundary.
     assert_eq!(
         guest.call(
             "ReadDirectoryChangesW",
             &[0x102, SCRATCH, 0x100, 0, 0, SCRATCH + 0x200, 0, 0]
         ),
+        0
+    );
+    assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 50);
+    // An asynchronous request has no plumbing and is an invalid parameter.
+    assert_eq!(
+        guest.call(
+            "ReadDirectoryChangesW",
+            &[
+                0x102,
+                SCRATCH,
+                0x100,
+                0,
+                0,
+                SCRATCH + 0x200,
+                SCRATCH + 0x300,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        guest.call("GetLastError", &[]) & 0xFFFF_FFFF,
+        ERROR_INVALID_PARAMETER
+    );
+    // A remote thread into the live process is validated, then refused.
+    assert_eq!(
+        guest.call(
+            "CreateRemoteThread",
+            &[u64::MAX, 0, 0, SCRATCH, 0, 0, SCRATCH + 0x400]
+        ),
         u64::MAX
     );
     assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 50);
+    assert_eq!(
+        guest.call(
+            "CreateRemoteThread",
+            &[u64::MAX, 0, 0, 0, 0, 0, SCRATCH + 0x400]
+        ),
+        u64::MAX
+    );
+    assert_eq!(
+        guest.call("GetLastError", &[]) & 0xFFFF_FFFF,
+        ERROR_INVALID_PARAMETER
+    );
 }

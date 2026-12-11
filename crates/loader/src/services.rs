@@ -2875,12 +2875,7 @@ pub(crate) mod handlers {
         details: u64,
         flags: u64,
     ) -> Outcome<u64> {
-        let _ = flags;
-        if details == 0 {
-            let teb = context.teb;
-            return super::acm::acm_not_supported_typed(context.state, teb, 0);
-        }
-        super::acm::acm_not_supported_typed(context.state, context.teb, handle)
+        super::acm::acm_driver_details_typed(context.state, context.teb, handle, details, flags)
     }
 
     /// acmDriverAdd cannot install a driver.
@@ -2891,8 +2886,15 @@ pub(crate) mod handlers {
         name: u64,
         flags: u64,
     ) -> Outcome<u64> {
-        let _ = (instance, name, flags);
-        super::acm::acm_not_supported_typed(context.state, context.teb, handle_out)
+        super::acm::acm_driver_add_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            handle_out,
+            instance,
+            name,
+            flags,
+        )
     }
 
     /// acmDriverRemove cannot remove a driver.
@@ -2902,7 +2904,7 @@ pub(crate) mod handlers {
         flags: u64,
     ) -> Outcome<u64> {
         let _ = flags;
-        super::acm::acm_not_supported_typed(context.state, context.teb, handle)
+        super::acm::acm_driver_remove_typed(context.state, context.teb, handle, flags)
     }
 
     /// acmDriverPriority cannot change a driver priority.
@@ -2912,8 +2914,7 @@ pub(crate) mod handlers {
         priority: u64,
         flags: u64,
     ) -> Outcome<u64> {
-        let _ = (priority, flags);
-        super::acm::acm_not_supported_typed(context.state, context.teb, handle)
+        super::acm::acm_driver_priority_typed(context.state, context.teb, handle, priority, flags)
     }
 
     /// acmFormatEnum needs a guest callback, which this service does not run.
@@ -2924,8 +2925,8 @@ pub(crate) mod handlers {
         instance: u64,
         flags: u64,
     ) -> Outcome<u64> {
-        let _ = (details, instance, flags);
-        super::acm::acm_not_supported_typed(context.state, context.teb, callback)
+        let _ = instance;
+        super::acm::acm_enum_validate_typed(context.state, context.teb, 1, details, callback, flags)
     }
 
     /// acmFormatDetails has no format table to describe.
@@ -2935,8 +2936,7 @@ pub(crate) mod handlers {
         details: u64,
         flags: u64,
     ) -> Outcome<u64> {
-        let _ = (details, flags);
-        super::acm::acm_not_supported_typed(context.state, context.teb, handle)
+        super::acm::acm_details_validate_typed(context.state, context.teb, handle, details, flags)
     }
 
     /// acmFormatTagEnum needs a guest callback, which this service does not run.
@@ -2948,8 +2948,15 @@ pub(crate) mod handlers {
         instance: u64,
         flags: u64,
     ) -> Outcome<u64> {
-        let _ = (handle, details, instance, flags);
-        super::acm::acm_not_supported_typed(context.state, context.teb, callback)
+        let _ = instance;
+        super::acm::acm_enum_validate_typed(
+            context.state,
+            context.teb,
+            handle,
+            details,
+            callback,
+            flags,
+        )
     }
 
     /// acmFilterEnum needs a guest callback, which this service does not run.
@@ -2961,8 +2968,15 @@ pub(crate) mod handlers {
         instance: u64,
         flags: u64,
     ) -> Outcome<u64> {
-        let _ = (handle, details, instance, flags);
-        super::acm::acm_not_supported_typed(context.state, context.teb, callback)
+        let _ = instance;
+        super::acm::acm_enum_validate_typed(
+            context.state,
+            context.teb,
+            handle,
+            details,
+            callback,
+            flags,
+        )
     }
 
     /// acmFilterDetails has no filter table to describe.
@@ -2972,8 +2986,7 @@ pub(crate) mod handlers {
         details: u64,
         flags: u64,
     ) -> Outcome<u64> {
-        let _ = (details, flags);
-        super::acm::acm_not_supported_typed(context.state, context.teb, handle)
+        super::acm::acm_details_validate_typed(context.state, context.teb, handle, details, flags)
     }
 
     /// midiOutGetNumDevs reports the one port.
@@ -6352,9 +6365,18 @@ pub(crate) mod handlers {
         flags: u64,
         id_out: u64,
     ) -> Outcome<u64> {
-        let teb = context.teb;
-        let _ = (process, security, stack, start, parameter, flags, id_out);
-        super::process::cross_process_unsupported_typed(context.state, teb)
+        let _ = parameter;
+        super::process::create_remote_thread_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            process,
+            security,
+            stack,
+            start,
+            flags,
+            id_out,
+        )
     }
 
     #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
@@ -6369,11 +6391,19 @@ pub(crate) mod handlers {
         overlapped: u64,
         completion: u64,
     ) -> Outcome<u64> {
-        let teb = context.teb;
-        let _ = (
-            directory, buffer, length, subtree, filter, returned, overlapped, completion,
-        );
-        super::process::cross_process_unsupported_typed(context.state, teb)
+        super::process::read_directory_changes_w_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            directory,
+            buffer,
+            length,
+            subtree,
+            filter,
+            returned,
+            overlapped,
+            completion,
+        )
     }
 
     /// Normalize a local named-pipe path to the key the machine indexes.
@@ -6394,8 +6424,7 @@ pub(crate) mod handlers {
         context: &mut ServiceContext<'_>,
         exception_pointers: u64,
     ) -> Outcome<u64> {
-        let _ = (context, exception_pointers);
-        super::errors::unhandled_exception_filter_typed()
+        super::errors::unhandled_exception_filter_typed(context.memory, exception_pointers)
     }
 
     /// CreateFileMappingW creates a paging-file-backed mapping object.
@@ -15052,9 +15081,12 @@ pub(crate) mod handlers {
         event: u64,
         process_group: u64,
     ) -> Outcome<u64> {
-        let teb = context.teb;
-        let _ = (event, process_group);
-        super::console::generate_console_ctrl_event_typed(context.state, teb)
+        super::console::generate_console_ctrl_event_typed(
+            context.state,
+            context.teb,
+            event,
+            process_group,
+        )
     }
 
     pub fn get_number_of_console_input_events(
@@ -15079,9 +15111,15 @@ pub(crate) mod handlers {
         length: u64,
         count_out: u64,
     ) -> Outcome<u64> {
-        let teb = context.teb;
-        let _ = (handle, buffer, length, count_out);
-        super::console::read_console_input_typed(context.state, teb)
+        super::console::read_console_input_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            handle,
+            buffer,
+            length,
+            count_out,
+        )
     }
 
     pub fn get_thread_group_affinity(

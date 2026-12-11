@@ -527,7 +527,7 @@
       "canonical_symbol": "GenerateConsoleCtrlEvent",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "GenerateConsoleCtrlEvent"
     },
     {
@@ -577,7 +577,7 @@
       "canonical_symbol": "ReadConsoleInputA",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "ReadConsoleInputA"
     },
     {
@@ -587,7 +587,7 @@
       "canonical_symbol": "ReadConsoleInputW",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "ReadConsoleInputW"
     },
     {
@@ -917,7 +917,7 @@
       "canonical_symbol": "UnhandledExceptionFilter",
       "kind": "name",
       "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "UnhandledExceptionFilter"
     },
     {
@@ -3937,7 +3937,7 @@
       "canonical_symbol": "CreateRemoteThread",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "CreateRemoteThread"
     },
     {
@@ -4127,7 +4127,7 @@
       "canonical_symbol": "ReadDirectoryChangesW",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "ReadDirectoryChangesW"
     },
     {
@@ -21532,7 +21532,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "CreateRemoteThread"
     },
@@ -22582,7 +22582,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GenerateConsoleCtrlEvent"
     },
@@ -25472,7 +25472,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ReadConsoleInputA"
     },
@@ -25482,7 +25482,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ReadConsoleInputW"
     },
@@ -25512,7 +25512,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ReadDirectoryChangesW"
     },
@@ -26592,7 +26592,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "UnhandledExceptionFilter"
     },
@@ -27862,7 +27862,7 @@
       "kind": "name",
       "library": "mfplat.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "MFCreateMFByteStreamOnStream"
     },
@@ -27972,7 +27972,7 @@
       "kind": "name",
       "library": "msacm32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "acmDriverAdd"
     },
@@ -27992,7 +27992,7 @@
       "kind": "name",
       "library": "msacm32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "acmDriverDetails"
     },
@@ -28022,7 +28022,7 @@
       "kind": "name",
       "library": "msacm32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "acmDriverPriority"
     },
@@ -28032,7 +28032,7 @@
       "kind": "name",
       "library": "msacm32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "acmDriverRemove"
     },
@@ -28042,7 +28042,7 @@
       "kind": "name",
       "library": "msacm32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "acmFilterDetails"
     },
@@ -28052,7 +28052,7 @@
       "kind": "name",
       "library": "msacm32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "acmFilterEnum"
     },
@@ -28062,7 +28062,7 @@
       "kind": "name",
       "library": "msacm32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "acmFormatDetails"
     },
@@ -28092,7 +28092,7 @@
       "kind": "name",
       "library": "msacm32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "acmFormatTagEnum"
     },
@@ -32182,7 +32182,7 @@
       "kind": "name",
       "library": "ncrypt.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "NCryptTranslateHandle"
     },
@@ -41952,7 +41952,7 @@
       "kind": "name",
       "library": "xcrdapi.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "DStorageGetFactory"
     },
@@ -65922,7 +65922,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "Compare"
     },
@@ -65932,7 +65932,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "CompareItem"
     },
@@ -65972,7 +65972,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "FreeRepresentation"
     },
@@ -65982,7 +65982,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetAllocatedBlob"
     },
@@ -65992,7 +65992,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetAllocatedString"
     },
@@ -66002,7 +66002,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetBlob"
     },
@@ -66012,7 +66012,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetBlobSize"
     },
@@ -66032,7 +66032,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetDouble"
     },
@@ -66052,7 +66052,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetItem"
     },
@@ -66092,7 +66092,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetRepresentation"
     },
@@ -66102,7 +66102,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetString"
     },
@@ -66112,7 +66112,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetStringLength"
     },
@@ -66142,7 +66142,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GetUnknown"
     },
@@ -66152,7 +66152,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "IsCompressedFormat"
     },
@@ -66162,7 +66162,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "IsEqual"
     },
@@ -66172,7 +66172,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "LockStore"
     },
@@ -66202,7 +66202,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SetBlob"
     },
@@ -66212,7 +66212,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SetDouble"
     },
@@ -66232,7 +66232,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SetItem"
     },
@@ -66242,7 +66242,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SetString"
     },
@@ -66272,7 +66272,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SetUnknown"
     },
@@ -66282,7 +66282,7 @@
       "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "UnlockStore"
     },
@@ -66442,7 +66442,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ReaderPresentation"
     },
@@ -66472,7 +66472,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ReaderService"
     },
@@ -66492,7 +66492,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ResolverBeginStream"
     },
@@ -66502,7 +66502,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ResolverBeginURL"
     },
@@ -66512,7 +66512,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ResolverCancel"
     },
@@ -66522,7 +66522,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ResolverEndStream"
     },
@@ -66532,7 +66532,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ResolverEndURL"
     },
@@ -66542,7 +66542,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ResolverFromByteStream"
     },
@@ -66572,7 +66572,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAddBuffer"
     },
@@ -66592,7 +66592,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute10"
     },
@@ -66602,7 +66602,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute11"
     },
@@ -66612,7 +66612,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute12"
     },
@@ -66622,7 +66622,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute13"
     },
@@ -66632,7 +66632,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute14"
     },
@@ -66642,7 +66642,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute15"
     },
@@ -66652,7 +66652,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute16"
     },
@@ -66662,7 +66662,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute17"
     },
@@ -66672,7 +66672,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute18"
     },
@@ -66682,7 +66682,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute19"
     },
@@ -66692,7 +66692,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute20"
     },
@@ -66702,7 +66702,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute21"
     },
@@ -66712,7 +66712,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute22"
     },
@@ -66722,7 +66722,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute23"
     },
@@ -66732,7 +66732,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute24"
     },
@@ -66742,7 +66742,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute25"
     },
@@ -66752,7 +66752,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute26"
     },
@@ -66762,7 +66762,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute27"
     },
@@ -66772,7 +66772,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute28"
     },
@@ -66782,7 +66782,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute29"
     },
@@ -66792,7 +66792,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute3"
     },
@@ -66802,7 +66802,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute30"
     },
@@ -66812,7 +66812,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute31"
     },
@@ -66822,7 +66822,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute32"
     },
@@ -66832,7 +66832,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute4"
     },
@@ -66842,7 +66842,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute5"
     },
@@ -66852,7 +66852,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute6"
     },
@@ -66862,7 +66862,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute7"
     },
@@ -66872,7 +66872,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute8"
     },
@@ -66882,7 +66882,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleAttribute9"
     },
@@ -66902,7 +66902,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleCopyToBuffer"
     },
@@ -66992,7 +66992,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleRemoveAll"
     },
@@ -67002,7 +67002,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SampleRemoveBuffer"
     },
@@ -67052,7 +67052,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SetCurrentPosition"
     },
@@ -67082,7 +67082,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SourceBeginEvent"
     },
@@ -67102,7 +67102,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SourceEndEvent"
     },
@@ -67112,7 +67112,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SourceGetEvent"
     },
@@ -67122,7 +67122,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SourcePause"
     },
@@ -67132,7 +67132,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SourcePresentation"
     },
@@ -67152,7 +67152,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SourceQueueEvent"
     },
@@ -67182,7 +67182,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SourceStart"
     },
@@ -67192,7 +67192,7 @@
       "kind": "name",
       "library": "xenora_mf_pcm.dll",
       "source": "manual",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "SourceStop"
     },
@@ -76618,9 +76618,9 @@
     "libraries": 113,
     "manual_services": 3979,
     "ordinal_aliases": 36,
-    "partial": 5470,
+    "partial": 5560,
     "structural_consistency_findings": 0,
-    "stub": 90,
+    "stub": 0,
     "typed_registry_entries": 2135,
     "typed_services": 2135,
     "wanted_imports": null,

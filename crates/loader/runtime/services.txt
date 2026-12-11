@@ -5101,16 +5101,16 @@ service kernel32.dll PeekConsoleInputW(handle: ptr, buffer: ptr, length: u64, co
 
 service kernel32.dll ReadConsoleInputA(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64
     handler read_console_input
-    status stub
-    fails 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the input device, ERROR_NOACCESS for a null or unwritable count, ERROR_INVALID_PARAMETER for a null buffer with a nonzero length or a length above 4 GiB - 1, and ERROR_NOT_SUPPORTED for a valid read because a blocking read would deadlock the only executor
     ref consoleapi.h ReadConsoleInputA
     alias api-ms-win-core-console-l2-1-0.dll
     test runtime_console_input::the_input_buffer_is_empty_and_countable
 
 service kernel32.dll ReadConsoleInputW(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64
     handler read_console_input
-    status stub
-    fails 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the input device, ERROR_NOACCESS for a null or unwritable count, ERROR_INVALID_PARAMETER for a null buffer with a nonzero length or a length above 4 GiB - 1, and ERROR_NOT_SUPPORTED for a valid read because a blocking read would deadlock the only executor
     ref consoleapi.h ReadConsoleInputW
     alias api-ms-win-core-console-l2-1-0.dll
     test runtime_console_input::the_input_buffer_is_empty_and_countable
@@ -5141,8 +5141,8 @@ service kernel32.dll SetConsoleCtrlHandler(handler: ptr, add: u64) -> u64
 
 service kernel32.dll GenerateConsoleCtrlEvent(event: u64, process_group: u64) -> u64
     handler generate_console_ctrl_event
-    status stub
-    fails 0 with ERROR_NOT_SUPPORTED always: generating a control event would need asynchronous delivery to the one process, machinery the machine does not have
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for an event other than CTRL_C_EVENT or CTRL_BREAK_EVENT or a process group other than zero, and ERROR_NOT_SUPPORTED for a valid request because no control-event delivery machinery exists
     ref consoleapi.h GenerateConsoleCtrlEvent
     alias api-ms-win-core-console-l2-1-0.dll
     test runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert
@@ -8552,16 +8552,16 @@ service kernel32.dll FormatMessageA(flags: u64, source: ptr, identifier: u64, la
 
 service kernel32.dll CreateRemoteThread(process: ptr, security: ptr, stack: u64, start: ptr, parameter: ptr, flags: u64, id_out: ptr) -> u64
     handler create_remote_thread
-    status stub
-    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process
+    status partial
+    fails INVALID_HANDLE_VALUE with ERROR_INVALID_HANDLE for a process other than the live one, ERROR_INVALID_PARAMETER for a security descriptor, a null start address, an unsupported flag or an unwritable thread identifier, and ERROR_NOT_SUPPORTED for a valid request because a remote thread has no second process
     ref processthreadsapi.h CreateRemoteThread
     alias api-ms-win-core-processthreads-l1-1-0.dll
     test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
 
 service kernel32.dll ReadDirectoryChangesW(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64
     handler read_directory_changes_w
-    status stub
-    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a null or invalid handle, ERROR_INVALID_PARAMETER for a null buffer with a nonzero length, an overlapped or completion pointer or a length above 4 GiB - 1, ERROR_NOACCESS for an unwritable returned count, and ERROR_NOT_SUPPORTED for a valid synchronous request because no change notifier exists
     ref winbase.h ReadDirectoryChangesW
     alias api-ms-win-core-processthreads-l1-1-0.dll
     test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
@@ -8624,8 +8624,8 @@ service kernel32.dll SetNamedPipeHandleState(handle: ptr, mode: ptr, max_collect
 
 service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
     handler unhandled_exception_filter
-    status stub
-    fails never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act
+    status partial
+    fails never: a readable EXCEPTION_POINTERS is accepted and zero is the fail-safe answer of a host with no unhandled-filter integration; an unreadable pointer faults the guest
     ref errhandlingapi.h UnhandledExceptionFilter
     alias api-ms-win-core-errorhandling-l1-1-0.dll
     test runtime_errors::the_error_reporting_tail_answers_its_constant_zero
@@ -15240,8 +15240,8 @@ service ncrypt.dll NCryptIsKeyHandle(key: handle) -> bool32
 
 service ncrypt.dll NCryptTranslateHandle(provider: ptr, key: ptr, legacy_provider: handle, legacy_key: handle, legacy_spec: u32, flags: u32) -> u32
     handler ncrypt_translate_handle
-    status stub
-    fails NTE_NOT_SUPPORTED
+    status partial
+    fails NTE_NOT_SUPPORTED because no legacy CryptoAPI provider or key exists on this machine to translate
     ref ncrypt.h NCryptTranslateHandle
     test guest_cng_ncrypt_pfx::guest_cng_ncrypt_pfx_dbt_quantum_sixty_four
 
@@ -16977,23 +16977,23 @@ service msacm32.dll acmDriverEnum(callback: ptr, instance: u64, flags: u64) -> u
 
 service msacm32.dll acmDriverDetails(handle: handle, details: ptr, flags: u64) -> u64
     handler acm_driver_details
-    status stub
-    test runtime_acm::format_suggestion_answers_sixteen_bit_pcm
-    fails 8 because no driver table is published
+    status partial
+    test runtime_acm::driver_queries_validate_their_arguments
+    fails MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details or nonzero flags, and MMSYSERR_NOTSUPPORTED because no driver table is published
     ref msacm.h acmDriverDetails
 
 service msacm32.dll acmDriverAdd(handle_out: ptr, instance: ptr, name: ptr, flags: u64) -> u64
     handler acm_driver_add
-    status stub
-    test runtime_acm::format_suggestion_answers_sixteen_bit_pcm
-    fails 8 because no driver can be installed
+    status partial
+    test runtime_acm::driver_queries_validate_their_arguments
+    fails MMSYSERR_INVALPARAM for a null output and MMSYSERR_NOTSUPPORTED because no installable driver module or guest callback exists
     ref msacm.h acmDriverAdd
 
 service msacm32.dll acmDriverRemove(handle: handle, flags: u64) -> u64
     handler acm_driver_remove
-    status stub
-    test runtime_acm::format_suggestion_answers_sixteen_bit_pcm
-    fails 8 because no driver can be removed
+    status partial
+    test runtime_acm::driver_queries_validate_their_arguments
+    fails MMSYSERR_INVALHANDLE for a handle other than the built-in driver and MMSYSERR_NOTSUPPORTED because the built-in driver cannot be removed
     ref msacm.h acmDriverRemove
 
 service msacm32.dll acmDriverOpen(handle_out: ptr, driver: handle, flags: u64) -> u64
@@ -17012,9 +17012,9 @@ service msacm32.dll acmDriverClose(handle: handle, flags: u64) -> u64
 
 service msacm32.dll acmDriverPriority(handle: handle, priority: u64, flags: u64) -> u64
     handler acm_driver_priority
-    status stub
-    test runtime_acm::format_suggestion_answers_sixteen_bit_pcm
-    fails 8 because the built-in driver has a fixed priority
+    status partial
+    test runtime_acm::driver_queries_validate_their_arguments
+    fails MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for flags outside the documented priority set, and MMSYSERR_NOERROR because one driver has no order to change
     ref msacm.h acmDriverPriority
 
 service msacm32.dll acmFormatEnum(details: ptr, callback: ptr, instance: u64, flags: u64) -> u64
@@ -17026,9 +17026,9 @@ service msacm32.dll acmFormatEnum(details: ptr, callback: ptr, instance: u64, fl
 
 service msacm32.dll acmFormatDetails(handle: handle, details: ptr, flags: u64) -> u64
     handler acm_format_details
-    status stub
-    test runtime_acm::format_suggestion_answers_sixteen_bit_pcm
-    fails 8 because no format table is published
+    status partial
+    test runtime_acm::driver_queries_validate_their_arguments
+    fails MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details or nonzero flags, and MMSYSERR_NOTSUPPORTED because no format table is published
     ref msacm.h acmFormatDetails
 
 service msacm32.dll acmFormatSuggest(source: ptr, dest: ptr, size: u64, flags: u64) -> u64
@@ -17040,23 +17040,23 @@ service msacm32.dll acmFormatSuggest(source: ptr, dest: ptr, size: u64, flags: u
 
 service msacm32.dll acmFormatTagEnum(handle: handle, details: ptr, callback: ptr, instance: u64, flags: u64) -> u64
     handler acm_format_tag_enum
-    status stub
-    test runtime_acm::format_suggestion_answers_sixteen_bit_pcm
-    fails 8 because a guest callback is never run by this service
+    status partial
+    test runtime_acm::driver_queries_validate_their_arguments
+    fails MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details, a null callback or nonzero flags, and MMSYSERR_NOTSUPPORTED because a guest callback is never run
     ref msacm.h acmFormatTagEnum
 
 service msacm32.dll acmFilterEnum(handle: handle, details: ptr, callback: ptr, instance: u64, flags: u64) -> u64
     handler acm_filter_enum
-    status stub
-    test runtime_acm::format_suggestion_answers_sixteen_bit_pcm
-    fails 8 because a guest callback is never run by this service
+    status partial
+    test runtime_acm::driver_queries_validate_their_arguments
+    fails MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details, a null callback or nonzero flags, and MMSYSERR_NOTSUPPORTED because a guest callback is never run
     ref msacm.h acmFilterEnum
 
 service msacm32.dll acmFilterDetails(handle: handle, details: ptr, flags: u64) -> u64
     handler acm_filter_details
-    status stub
-    test runtime_acm::format_suggestion_answers_sixteen_bit_pcm
-    fails 8 because no filter table is published
+    status partial
+    test runtime_acm::driver_queries_validate_their_arguments
+    fails MMSYSERR_INVALHANDLE for a handle other than the built-in driver, MMSYSERR_INVALPARAM for a null details or nonzero flags, and MMSYSERR_NOTSUPPORTED because no filter table is published
     ref msacm.h acmFilterDetails
 
 service msacm32.dll acmStreamOpen(handle_out: ptr, source: ptr, dest: ptr, filter: ptr, callback: ptr, instance: u64, flags: u64) -> u64

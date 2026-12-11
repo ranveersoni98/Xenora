@@ -27,6 +27,14 @@ const IMPORTS: &[(&str, &str)] = &[
     (ACM, "acmStreamConvert"),
     (ACM, "acmDriverOpen"),
     (ACM, "acmDriverClose"),
+    (ACM, "acmDriverAdd"),
+    (ACM, "acmDriverDetails"),
+    (ACM, "acmDriverPriority"),
+    (ACM, "acmDriverRemove"),
+    (ACM, "acmFormatDetails"),
+    (ACM, "acmFilterDetails"),
+    (ACM, "acmFormatTagEnum"),
+    (ACM, "acmFilterEnum"),
 ];
 
 const FORMAT_SOURCE: u64 = SCRATCH;
@@ -1059,4 +1067,75 @@ fn cs_ima_adpcm_tag_negotiates_and_converts_block_aligned() {
     for handle in [encoder, decoder, oracle_handle, oracle_encoder] {
         assert_eq!(guest.call("acmStreamClose", &[handle, 0]), MMSYSERR_NOERROR);
     }
+}
+
+/// The driver, format and filter queries validate their documented arguments
+/// and then report the one-driver table honestly: the built-in driver can be
+/// prioritised as a no-op, but it cannot be removed or enumerated.
+#[test]
+fn driver_queries_validate_their_arguments() {
+    let _serial = serial();
+    let mut guest = Guest::new(IMPORTS, &[]);
+    const MMSYSERR_INVALHANDLE: u64 = 5;
+    const MMSYSERR_NOTSUPPORTED: u64 = 8;
+    const MMSYSERR_INVALPARAM: u64 = 11;
+
+    assert_eq!(
+        guest.call("acmDriverDetails", &[0, HANDLE_OUT, 0]),
+        MMSYSERR_INVALHANDLE
+    );
+    assert_eq!(
+        guest.call("acmDriverDetails", &[1, 0, 0]),
+        MMSYSERR_INVALPARAM
+    );
+    assert_eq!(
+        guest.call("acmDriverDetails", &[1, HANDLE_OUT, 0]),
+        MMSYSERR_NOTSUPPORTED
+    );
+
+    guest.memory.write_bytes(HANDLE_OUT, &[0xAA; 8]).unwrap();
+    assert_eq!(
+        guest.call("acmDriverAdd", &[0, 0, 0, 0]),
+        MMSYSERR_INVALPARAM
+    );
+    assert_eq!(
+        guest.call("acmDriverAdd", &[HANDLE_OUT, 0, 0, 0]),
+        MMSYSERR_NOTSUPPORTED
+    );
+    assert_eq!(guest.u64_at(HANDLE_OUT), 0);
+
+    assert_eq!(guest.call("acmDriverPriority", &[1, 0, 1]), 0);
+    assert_eq!(
+        guest.call("acmDriverPriority", &[1, 0, 8]),
+        MMSYSERR_INVALPARAM
+    );
+    assert_eq!(
+        guest.call("acmDriverPriority", &[2, 0, 1]),
+        MMSYSERR_INVALHANDLE
+    );
+    assert_eq!(
+        guest.call("acmDriverRemove", &[1, 0]),
+        MMSYSERR_NOTSUPPORTED
+    );
+
+    assert_eq!(
+        guest.call("acmFormatTagEnum", &[1, 0, 0, 0, 0]),
+        MMSYSERR_INVALPARAM
+    );
+    assert_eq!(
+        guest.call("acmFormatTagEnum", &[1, HANDLE_OUT, SCRATCH, 0, 0]),
+        MMSYSERR_NOTSUPPORTED
+    );
+    assert_eq!(
+        guest.call("acmFilterEnum", &[1, HANDLE_OUT, SCRATCH, 0, 0]),
+        MMSYSERR_NOTSUPPORTED
+    );
+    assert_eq!(
+        guest.call("acmFormatDetails", &[1, HANDLE_OUT, 0]),
+        MMSYSERR_NOTSUPPORTED
+    );
+    assert_eq!(
+        guest.call("acmFilterDetails", &[1, HANDLE_OUT, 0]),
+        MMSYSERR_NOTSUPPORTED
+    );
 }

@@ -340,6 +340,17 @@ impl Guest {
     /// Call an import with Win64 arguments. Arguments after the fourth go on
     /// the stack after the return address and the home area.
     pub fn run(&mut self, symbol: &str, args: &[u64]) -> (u64, ExitReason) {
+        self.run_with(symbol, args, |_| {})
+    }
+
+    /// Like [`Self::run`], but lets the caller set registers that have no
+    /// positional integer argument, such as XMM2 for a floating-point call.
+    pub fn run_with(
+        &mut self,
+        symbol: &str,
+        args: &[u64],
+        configure: impl FnOnce(&mut CpuState),
+    ) -> (u64, ExitReason) {
         let index = self
             .imports
             .iter()
@@ -362,6 +373,7 @@ impl Guest {
         for (index, register) in nonvolatile.into_iter().enumerate() {
             cpu.set(register, 0x5EED_0000 + index as u64);
         }
+        configure(&mut cpu);
         let result = self.engine.run(&mut cpu, &mut self.memory, 100_000);
         if result.exit_reason == ExitReason::Halt {
             // The service returned to the instruction after its CALL.
@@ -425,7 +437,16 @@ impl Guest {
     }
 
     pub fn call(&mut self, symbol: &str, args: &[u64]) -> u64 {
-        let (rax, exit) = self.run(symbol, args);
+        self.call_with(symbol, args, |_| {})
+    }
+
+    pub fn call_with(
+        &mut self,
+        symbol: &str,
+        args: &[u64],
+        configure: impl FnOnce(&mut CpuState),
+    ) -> u64 {
+        let (rax, exit) = self.run_with(symbol, args, configure);
         assert_eq!(exit, ExitReason::Halt, "{symbol}");
         rax
     }

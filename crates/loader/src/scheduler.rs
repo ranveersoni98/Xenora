@@ -697,12 +697,10 @@ impl Scheduler {
             .map(|registry| registry.module_catalog.clone());
         let modules = catalog.as_ref().and_then(|catalog| catalog.get());
         if std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some()
-            && !(attach_cutoff.is_some() && modules.is_some())
+            && attach_cutoff.is_some()
+            && modules.is_none()
         {
-            eprintln!(
-                "[tls-attach] thread {id} notification skipped cutoff={attach_cutoff:?} modules_present={}",
-                modules.is_some()
-            );
+            eprintln!("[tls-attach] thread {id} notification skipped: catalog unavailable");
         }
         let started = if let (Some(cutoff), Some(modules)) = (attach_cutoff, modules) {
             match begin_notification(modules, &mut cpu, memory, Some(cutoff), None) {

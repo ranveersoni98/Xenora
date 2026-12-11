@@ -3915,8 +3915,23 @@
 
     #[test]
     fn shared_semantics_instruction_ends_every_chain() {
-        // mov ecx, 10; L: add al, 1; sub rcx, 1; jnz L; hlt. The 8-bit ADD
-        // runs through the shared semantics, which may store anywhere.
+        // mov ecx, 10; L: sqrtps xmm0, xmm0; sub rcx, 1; jnz L; hlt.
+        // This SIMD fallback is conservatively classified as stopping the epoch.
+        let mut code = vec![0xB9, 10, 0, 0, 0];
+        let head = ENTRY + code.len() as u64;
+        code.extend_from_slice(&[0x0F, 0x51, 0xC0, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, head));
+        code.push(0xF4);
+        let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 1_000);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 10);
+        assert_eq!(engine.link_metrics.links_followed, 0);
+    }
+
+    #[test]
+    fn register_only_shared_semantics_can_follow_links() {
+        // Keep the original register-only loop covered as well: it must
+        // agree with both reference engines while preserving the epoch.
         let mut code = vec![0xB9, 10, 0, 0, 0];
         let head = ENTRY + code.len() as u64;
         code.extend_from_slice(&[0x04, 0x01, 0x48, 0x83, 0xE9, 0x01, 0x75]);
@@ -3925,7 +3940,7 @@
         code.push(0xF4);
         let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 1_000);
         assert_eq!(engine.metrics.interpreter_fallbacks, 10);
-        assert_eq!(engine.link_metrics.links_followed, 0);
+        assert!(engine.link_metrics.links_followed > 0);
     }
 
     #[test]

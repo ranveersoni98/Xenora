@@ -6,6 +6,9 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Fixed a barrier test fixture to map the guest memory containing its input record before writing it.
+- Corrected root-signature descriptor-range errors to report invalid arguments, and aligned synthetic loader tests with their documented allocation, query and execution contracts.
+
 - Fixed loader unit-test fixtures to use the current code-page pointer contract and resource descriptor fields, restoring their ability to compile.
 
 - Bounded `[ffx-no-provider]` diagnostics in the FidelityFX loader stub (`crates/loader/src/services/ffx_loader_public.rs`): `ffxCreateContext` still reports no provider (4) and `ffxDispatch` still fails (6) with no context fabricated, but the first few failures and powers of two thereafter now say so with a call count. This makes the larp #81 shape — a guest staying on its FidelityFX/FSR path against a context that was never made, dropping every dispatch — distinguishable in logs from unrelated black frames; guest-visible results are unchanged, and Xenora does not rewrite the guest's upscaler pick. Console device slot 88 (`DeserializeComputePipelineStateX` by the #81 taxonomy) remains the generic unsupported thunk in the shared d3d12 registration and is not changed here. Not run in the authoring session (no cargo per task constraint; central compile), and no game-execution claim is made.

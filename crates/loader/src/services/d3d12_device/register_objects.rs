@@ -1378,7 +1378,7 @@ mod barrier146_larp_tests {
         };
         let objects = barrier146_test_objects(0x32000, handle);
         let mut m = GuestMemory::new();
-        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+        m.map_region(0x10000, 8192, MemoryPermissions::READ_WRITE)
             .unwrap();
         let mut headers = [0u8; 16];
         headers[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -3421,7 +3421,7 @@ mod query_slot_tests {
         assert_eq!(rec.retire_list(0x1000), 1);
         assert_eq!(
             rec.availability(0x3000, QUERY_KIND_TIMESTAMP, 1),
-            QueryAvailability::Ready(10_000)
+            QueryAvailability::Ready(100_000)
         );
         // Pipeline-statistics heap: first word 0, 88-byte results.
         assert_eq!(

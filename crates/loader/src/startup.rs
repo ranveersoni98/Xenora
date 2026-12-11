@@ -481,6 +481,48 @@ fn run_startup_with(
             dbt_metrics: engine.metrics,
         });
     }
+    // Register the main image in the dynamic module catalog so guest
+    // worker threads receive THREAD_ATTACH TLS callbacks (the exe CRT
+    // thread init sets each new thread's TLS index/flag; without this the
+    // exe thread_local guard faults on workers — wave-35/36 int3).
+    if let Some(registry) = engine.import_registry.as_ref() {
+        let delta = (layout.image_base as i128) - (pe.image_base as i128);
+        let callbacks: Vec<u64> = tls
+            .as_ref()
+            .map(|t| {
+                t.callbacks
+                    .iter()
+                    .map(|cb| (*cb as i128 + delta) as u64)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let registration = crate::services::modules::DynamicModuleRegistration {
+            name: "main.exe".to_string(),
+            base: layout.image_base,
+            size: pe.size_of_image,
+            exports: None,
+            detach: Some(crate::services::modules::DetachInit {
+                tls_callbacks: callbacks.clone(),
+                dll_main: 0,
+            }),
+            batch_members: Vec::new(),
+        };
+        match crate::services::modules::register_dynamic_module(registry, registration) {
+            Ok(_) => {
+                if std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some() {
+                    eprintln!(
+                        "[tls-attach] registered main image base={:#x} tls_callbacks={}",
+                        layout.image_base,
+                        callbacks.len()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("[tls-attach] main image registration failed: {e:?}");
+            }
+        }
+    }
+
     observe(StartupEvent::Entering {
         step_limit: entry_budget,
     });

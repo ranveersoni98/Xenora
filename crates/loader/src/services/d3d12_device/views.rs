@@ -659,10 +659,7 @@ fn cxliii_create_raw_srv_x(
                 let info = obj.resource.as_ref()?;
                 let lo = info.upload?;
                 if info.device_ptr != a.rcx
-                    || !matches!(
-                        info.dimension,
-                        ResourceDimension::Texture1D | ResourceDimension::Texture2D
-                    )
+                    || info.dimension == ResourceDimension::Buffer
                 {
                     return None;
                 }
@@ -670,6 +667,7 @@ fn cxliii_create_raw_srv_x(
                 let rel_end = rel.checked_add(end)?;
                 (rel_end <= info.bytes as u64).then_some((obj.handle, rel))
             });
+            let mut near: Vec<(u64, u64, u64)> = Vec::new();
             let found = match found {
                 Some(f) => Some(f),
                 None => {
@@ -680,24 +678,30 @@ fn cxliii_create_raw_srv_x(
                         .get(&a.rcx)
                         .filter(|x| x.kind == Kind::Device)
                         .map(|x| x.handle);
+                    near = o
+                        .0
+                        .values()
+                        .filter_map(|obj| {
+                            let info = obj.resource.as_ref()?;
+                            let lo = info.upload?;
+                            Some((lo.abs_diff(base), lo, info.bytes as u64))
+                        })
+                        .collect();
+                    near.sort();
                     drop(o);
-                    let via = dev_handle.and_then(|dev| {
+                    dev_handle.and_then(|dev| {
                         state
                             .graphics
                             .lock()
                             .unwrap()
-                            .phoenix_v16_msaa_containing(dev, base, end)
-                    });
-                    let o = objects.lock().unwrap();
-                    // Re-acquire slot binding is unnecessary: installer
-                    // validates the destination heap slot itself.
-                    let _ = &*o;
-                    via
+                            .phoenix_find_backing_texture(dev, base, end)
+                    })
                 }
             };
             let Some((handle, relative)) = found else {
                 eprintln!(
-                    "[CXLIII-TEXRAW-REJECT] no placed texture contains base={base:#x} end=+{end:#x} tex={tex_width}x{tex_height} fmt={tex_format}"
+                    "[CXLIII-TEXRAW-REJECT] no placed texture contains base={base:#x} end=+{end:#x} tex={tex_width}x{tex_height} fmt={tex_format} nearest_uploads={:?}",
+                    near.iter().take(6).collect::<Vec<_>>()
                 );
                 return Err("texture raw SRV backing not found");
             };

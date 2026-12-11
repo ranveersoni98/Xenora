@@ -1,6 +1,18 @@
 # AURORA performance plan
 
+AURORA is the campaign name used here for native Apple Silicon efficiency
+research (profiling and bounded, measured changes only).
+
 Status: preliminary research gate, not an implementation or performance claim.
+Evidence classes follow `docs/claims.toml` (A: executed on named Apple
+hardware; B: isolated test or independently checked specification fact;
+D: public documentation or inspection; E: third-party documentation;
+U: unknown); a lower class never certifies a higher one. See the
+[benchmark note](../benchmarks/aurora/README.md) for the full legend, the
+[overdrive notes](../performance/overdrive.md) and
+[Apple guidance matrix](../performance/apple-guidance-matrix.md) for
+cross-campaign guidance, the [V78 Apple report](../research/phoenix-v78-apple-performance.md),
+and the [V79 handoff](phoenix-v79-first-light-handoff.md).
 The starting integration revision is `db2e368f20c1e4404aac36be3f2a5edcfbb2faf6`.
 Research coverage and the evidence matrix are being assembled separately. Do
 not start speculative production changes until those records identify an
@@ -24,7 +36,8 @@ samples under `artifacts/aurora/` and report median and spread. Collect
 correctness output alongside timing. Instrumented profiling is separate from
 final timing. A result within noise remains inconclusive.
 
-The original `dbt_bench` provides interpreter, cold DBT and warm DBT workloads
+The original `dbt_bench` provides interpreter, cold DBT (dynamic binary
+translation) and warm DBT workloads
 and optional profiling. `service_dispatch` exercises checked original service
 loops. GPU workloads require the maintainer's shared lock across worktrees;
 no GPU run is authorized by a private lock. The current battery state and

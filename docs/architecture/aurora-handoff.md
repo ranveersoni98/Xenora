@@ -1,5 +1,12 @@
 # AURORA draft handoff
 
+AURORA is the campaign name used here for native Apple Silicon efficiency
+research (profiling and bounded, measured changes only). Evidence classes
+follow `docs/claims.toml` (A: executed on named Apple hardware; B: isolated
+test or independently checked specification fact; D: public documentation
+or inspection; E: third-party documentation; U: unknown); see the
+[benchmark note](../benchmarks/aurora/README.md) for the full legend.
+
 This is an initial checkpoint, not a completed optimization campaign. The
 isolated branch started from `db2e368f20c1e4404aac36be3f2a5edcfbb2faf6`.
 A provisional LZ4 match-copy optimization is under review; independent acceptance has not been completed.
@@ -21,7 +28,12 @@ run workspace, GPU, mutation or sustained-render gates. No other worktree was mo
 
 ## Provisional validation
 
-- `CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=artifacts/aurora/candidate-target cargo test --locked -p xenora-streaming` exited 0 before the final additional boundary assertions: 74 passed, zero failed, zero ignored. The added boundary test then passed separately after the assertions were added (one passed, three filtered).
+- Final rerun including the linked-block chunking change (2026-12-11):
+  `CARGO_BUILD_JOBS=2 rustup run 1.100.0-aarch64-apple-darwin cargo test --locked -p xenora-streaming`
+  exited 0: 79 passed, 0 failed, 0 ignored across all streaming suites
+  (6 + 12 + 6 + 6 + 23 + 11 + 10 + 5). Earlier checkpoints recorded 74 passed
+  before the final boundary assertions and 77 before the last storage test;
+  use the 79 figure for the current tree.
 - `CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=artifacts/aurora/candidate-target cargo clippy --locked -p xenora-streaming --all-targets -- -D warnings` exited 0 after the boundary assertions. The changed source was formatted with `rustfmt --edition 2024`.
 - An independent reviewer ran `cargo test --locked -p xenora-streaming lz4frame` (three unit tests passed, zero ignored) and `cargo test --locked -p xenora-streaming --test lz4frame` (ten passed, zero ignored), using one Cargo job and a separate target directory. Two reviewers independently derived match semantics from the public LZ4 specification and inspected the copy path; their reviews are limited, not acceptance.
 - `cargo fmt --all -- --check` exited 1, reporting existing formatting differences in unrelated workspace files; raw output is `artifacts/aurora/fmt-workspace.log`. Workspace tests, full lint, native GPU and sustained rendering remain unrun. The probe executable and candidate executable were checked with `file`, `lipo -archs`, and `otool -L`: both are arm64 and list libz and libSystem.
@@ -52,3 +64,11 @@ DirectStorage focused tests. Paired battery-powered periodic and literal-only
 measurements, memory observations, commands and raw paths are in the
 [benchmark record](../benchmarks/aurora/README.md). AC-and-idle timing, broader
 workspace checks and GPU validation remain pending; the PR remains draft.
+
+Cross-campaign context: see the [overdrive notes](../performance/overdrive.md)
+and [Apple guidance matrix](../performance/apple-guidance-matrix.md), the
+[V78 Apple report](../research/phoenix-v78-apple-performance.md) and the
+[V79 first-light handoff](phoenix-v79-first-light-handoff.md). DBT
+(dynamic binary translation) figures in the benchmark note are for the
+recorded Apple M5 host only and must not be compared across hosts, toolchains
+or power conditions without matching them.

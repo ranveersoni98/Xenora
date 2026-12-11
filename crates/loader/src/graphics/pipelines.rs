@@ -1367,16 +1367,65 @@ impl GraphicsContext {
             .as_ref()
             .ok_or(GraphicsError::InvalidDescriptor)?;
         let slot = usize::from(plan.root_slot);
-        if *signature != plan.root_signature
-            || !matches!(layout.model.parameters.get(slot).map(|p|&p.binding),Some(Binding::Descriptor{kind:3,register,space,..}) if *register==plan.register && *space==plan.register_space)
+        // The bound root signature need not be the identical COM object the
+        // pipeline was created with: what matters is that its layout at
+        // the plan's slot is the same descriptor binding (kind/register/
+        // space). Distinct-but-equal root signature objects are legal.
+        let _ = signature;
+        if !matches!(layout.model.parameters.get(slot).map(|p|&p.binding),Some(Binding::Descriptor{kind:3,register,space,..}) if *register==plan.register && *space==plan.register_space)
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        let address = *st
-            .bindings
-            .root_srvs
-            .get(&slot)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let address = match st.bindings.root_srvs.get(&slot) {
+            Some(address) => *address,
+            None => {
+                // Bound through a descriptor table instead of a raw root
+                // SRV: resolve slot 0 of the table to its source address.
+                let desc = self.resolve_table(
+                    &st.bindings,
+                    RequiredTableBinding {
+                        parameter: slot,
+                        descriptor_offset: 0,
+                    },
+                    st.bindings.srv_heap,
+                )?;
+                let guest_base = |resource: GraphicsHandle, off: u64| -> Result<u64, GraphicsError> {
+                    let r = self
+                        .resources
+                        .get(&resource)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    r.guest_backing_addr
+                        .ok_or(GraphicsError::InvalidDescriptor)?
+                        .checked_add(off)
+                        .ok_or(GraphicsError::InvalidDescriptor)
+                };
+                match desc {
+                    Descriptor::RawBufferSrv {
+                        resource,
+                        _offset,
+                        ..
+                    }
+                    | Descriptor::R16UintBufferSrv {
+                        resource,
+                        _offset,
+                        ..
+                    }
+                    | Descriptor::R32UintBufferSrv {
+                        resource,
+                        _offset,
+                        ..
+                    } => guest_base(resource, _offset)?,
+                    Descriptor::StructuredBufferSrv {
+                        resource, first, ..
+                    } => guest_base(resource, first)?,
+                    Descriptor::PhoenixV23Structured { base, .. } => base,
+                    Descriptor::PhoenixV22Srgb1d { address, .. } => address,
+                    Descriptor::SparseRawSrv { _address, .. } => _address,
+                    Descriptor::SparseTypedTextureSrv { _address, .. } => _address,
+                    _ => return Err(GraphicsError::InvalidDescriptor),
+                }
+            }
+        };
         if address == 0 || address >> 48 != 0 || address & 3 != 0 {
             return Err(GraphicsError::InvalidGpuAddress);
         }

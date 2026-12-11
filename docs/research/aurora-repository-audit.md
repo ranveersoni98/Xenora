@@ -22,9 +22,11 @@ heads; commit dates were not independently refreshed.
 Fresh issue and PR indexes were enumerated in both states for xcl-mac,
 ScarlettMac, ReVictory-RDNA3, VIctory-xmem, ReVIctory, longroad, MiniXS,
 victory-bogdy and larp-amd. Issue endpoint pages can include PRs; counts of
-issues exclude them. For larpcity, only the open issue index was exhausted:
-722 issues across 17 API pages; closed issues and both PR indexes remain
-unexamined. Metadata enumeration does not mean the full discussions were
+issues exclude them. For larpcity, the open issue index contained 722 issues across 17 API pages;
+the closed issue endpoint contained 3,767 mixed issue/PR entries across 38
+pages. The open PR index contained 933 entries across 10 pages, and the closed
+PR index contained 1,491 across 15. These moving indexes were paginated on
+2026-12-11; substantive screening remains partial. Metadata enumeration does not mean the full discussions were
 screened. Earlier V78 discussions remain historical evidence, not fresh review.
 
 New substantive review was restricted to VIctory-xmem
@@ -39,7 +41,9 @@ reports a stall after a linked change. The #948 discussion reports a later
 integrated fix, while a draft isolated-phase result did not establish an
 end-to-end fix. None is a measured Xenora optimization.
 
-Outstanding: finish larpcity pagination; screen relevant indexes and linked
+Further safe discussions: [cache durability #4348](https://github.com/larpcity/larp/issues/4348) and [PR #4355](https://github.com/larpcity/larp/pull/4355) motivate an independent cache audit; [storage-worker #4372](https://github.com/larpcity/larp/issues/4372) motivates failure-path checks. The bounded stale-readability window in [#4361](https://github.com/larpcity/larp/issues/4361) and [PR #4362](https://github.com/larpcity/larp/pull/4362) is unsuitable for Xenora’s precise invalidation requirements. These reports do not establish Xenora defects or speedups.
+
+Outstanding: screen relevant indexes and linked
 public discussions including failed changes; record dates, detailed counts,
 provenance dispositions, and independent primary references. Exclude
 workload-specific reverse engineering and access bypasses. The

@@ -245,16 +245,27 @@ fn lz4_block_bounded(mut input: &[u8], output: &mut [u8], prefix: &[u8]) -> Opti
         let extra = lz4_length(&mut input, usize::from(token & 15), remaining - 4)?;
         let length = 4 + extra;
         let match_write_start = written;
-        // Matches are copied forward one byte at a time, so an overlapping
-        // match repeats bytes produced earlier in the same copy operation.
-        for index in written..written + length {
-            let logical_source = prefix.len() + index - distance;
-            let byte = if logical_source < prefix.len() {
-                prefix[logical_source]
-            } else {
-                output[logical_source - prefix.len()]
-            };
-            output[index] = byte;
+        if distance <= written {
+            // Copy the existing period first; subsequently copied bytes can
+            // extend the source, matching LZ4's forward overlap semantics.
+            let mut copied = distance.min(length);
+            output.copy_within(written - distance..written - distance + copied, written);
+            while copied < length {
+                let count = copied.min(length - copied);
+                output.copy_within(written..written + count, written + copied);
+                copied += count;
+            }
+        } else {
+            // A linked-block match can begin in the prior block's history.
+            for index in written..written + length {
+                let logical_source = prefix.len() + index - distance;
+                let byte = if logical_source < prefix.len() {
+                    prefix[logical_source]
+                } else {
+                    output[logical_source - prefix.len()]
+                };
+                output[index] = byte;
+            }
         }
         written += length;
         last_match_write_start = Some(match_write_start);
@@ -419,6 +430,51 @@ mod tests {
             0xe85e_a4de
         );
         assert_eq!(xxh32(b"", 42), 0xd5be_6eb8);
+    }
+
+    #[test]
+    fn block_matches_preserve_period_and_history_boundaries() {
+        let cases: &[(&[u8], &[u8], &[u8])] = &[
+            (b"\x14A\x01\x00\x50BCDEF", b"", b"AAAAAAAAABCDEF"),
+            (b"\x24AB\x02\x00\x50CDEFG", b"", b"ABABABABABCDEFG"),
+            (b"\x04\x03\x00\x5012345", b"abc", b"abcabcab12345"),
+            (
+                b"\x84abcdefgh\x08\x00\x50IJKLM",
+                b"",
+                b"abcdefghabcdefghIJKLM",
+            ),
+            (
+                b"\xf4\x01abcdefghijklmnop\x10\x00\x50QRSTU",
+                b"",
+                b"abcdefghijklmnopabcdefghQRSTU",
+            ),
+        ];
+        for &(encoded, prefix, expected) in cases {
+            let mut output = vec![0; expected.len()];
+            assert_eq!(
+                lz4_block_bounded(encoded, &mut output, prefix),
+                Some(expected.len())
+            );
+            assert_eq!(output, expected);
+        }
+        for encoded in [
+            b"\x14A\x00\x00\x50BCDEF".as_slice(),
+            b"\x04\x01\x00\x5012345".as_slice(),
+        ] {
+            assert_eq!(lz4_block_bounded(encoded, &mut [0; 20], b""), None);
+        }
+        // A match cannot reach before linked history, exceed the destination,
+        // or consume a truncated offset or length extension.
+        assert_eq!(
+            lz4_block_bounded(b"\x04\x04\x00\x5012345", &mut [0; 20], b"abc"),
+            None
+        );
+        assert_eq!(
+            lz4_block_bounded(b"\x14A\x01\x00\x50BCDEF", &mut [0; 13], b""),
+            None
+        );
+        assert_eq!(lz4_block_bounded(b"\x10A\x01", &mut [0; 20], b""), None);
+        assert_eq!(lz4_block_bounded(b"\x1fA\x01\x00", &mut [0; 30], b""), None);
     }
 
     #[test]

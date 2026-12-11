@@ -28,3 +28,35 @@ The original executable was built from identical probe source in ignored
 `5939febf58e18044f0c486a8f1ba7d29efa497598ec25bbda7d884f2ed64b2c3`).
 `file` and `lipo -archs` identified arm64; `otool -L` listed system libz and
 libSystem. The output is not Xbox hardware or game execution evidence.
+
+A separate instrumented sample used a debug-symbol release build of the same
+probe extended to 1,000 iterations: `sample <pid> 3 1 -mayDie -file
+artifacts/aurora/lz4-sample.txt`. The sampled call tree recorded 1,499 samples
+containing `lz4_block_bounded`. This identifies a candidate hotspot for this
+fixture only; instrumentation was not used for timing and does not isolate a
+specific statement or prove a speedup.
+
+## Provisional match-copy experiment
+
+Five alternating process pairs, each with two warmups and ten measured decodes,
+were run on battery on the same host with concurrent work. The baseline used
+the pre-change release executable; the provisional candidate changes only the
+LZ4 match-copy implementation. The median of each run's ten sample times, in
+milliseconds, was:
+
+| Pair | Baseline | Candidate |
+| --- | ---: | ---: |
+| 1 | 1.926 | 0.545 |
+| 2 | 2.221 | 0.239 |
+| 3 | 1.952 | 0.249 |
+| 4 | 2.322 | 0.251 |
+| 5 | 2.268 | 0.244 |
+
+The medians of these five run medians were 2.221 ms and 0.249 ms respectively.
+All timed decodes were compared with the independently generated expected
+bytes after timing. Raw samples are `artifacts/aurora/baseline-{1..5}.csv`
+and `artifacts/aurora/candidate-{1..5}.csv`. This single repeated-pattern
+fixture suggests a substantial improvement, but it is exploratory: the
+AC-and-idle protocol, other match patterns, peak RSS, independent acceptance
+and sustained behavior remain unverified. It is not a general throughput or
+game-performance claim.

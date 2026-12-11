@@ -27,6 +27,7 @@ pub(super) fn register_objects(
         "SetFrameIntervalX",
         "ScheduleFrameEventX",
         "WaitFrameEventX",
+        "FrameStatisticsX",
         "Unsupported",
         "AllocatorReset",
         "AllocatorRegisterCallbackX",
@@ -196,6 +197,25 @@ pub(super) fn register_objects(
                         let token = FRAME_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         memory
                             .write_u64(token_out, token)
+                            .map_err(ExitReason::MemoryFault)?;
+                    }
+                    Ok(0)
+                }
+                "FrameStatisticsX" => {
+                    // Device slot 81: statistics(this, token, kinds, count*, out*).
+                    // No frame-event kinds are published: count = 0, S_OK.
+                    if !objects
+                        .lock()
+                        .unwrap()
+                        .0
+                        .get(&args.rcx)
+                        .is_some_and(|x| x.kind == Kind::Device)
+                    {
+                        return Err(FAULT);
+                    }
+                    if args.r9 != 0 {
+                        memory
+                            .write_u32(args.r9, 0)
                             .map_err(ExitReason::MemoryFault)?;
                     }
                     Ok(0)
@@ -518,6 +538,7 @@ pub(super) fn register_objects(
     device[78] = trampoline(registry, "SetFrameIntervalX");
     device[79] = trampoline(registry, "ScheduleFrameEventX");
     device[80] = trampoline(registry, "WaitFrameEventX");
+    device[81] = trampoline(registry, "FrameStatisticsX");
     let mut queue = vec![unsupported; 20];
     queue[..3].copy_from_slice(&base);
     queue[6] = set_name;

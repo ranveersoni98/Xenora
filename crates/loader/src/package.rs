@@ -1293,11 +1293,24 @@ fn register_initial_image(
         }),
         batch_members: Vec::new(),
     };
-    if let Err(e) = crate::services::modules::register_dynamic_module(registry, registration) {
-        eprintln!(
-            "[tls-attach] initial image {} registration failed: {e:?} (worker THREAD_ATTACH notifications unavailable for it)",
-            metadata.file_name
-        );
+    match crate::services::modules::register_dynamic_module(registry, registration) {
+        Ok(_) => {
+            if std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some() {
+                eprintln!(
+                    "[tls-attach] registered initial image {} base={:#x} tls_callbacks={} dll_main={:#x}",
+                    metadata.file_name,
+                    reservation.base,
+                    metadata.tls_callbacks.len(),
+                    dll_main
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "[tls-attach] initial image {} registration failed: {e:?} (worker THREAD_ATTACH notifications unavailable for it)",
+                metadata.file_name
+            );
+        }
     }
 }
 

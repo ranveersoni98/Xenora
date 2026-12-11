@@ -97,6 +97,13 @@ impl Modules {
             }
         }
         dynamic.notifying = !calls.is_empty();
+        if std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some() {
+            eprintln!(
+                "[tls-attach] begin_thread_notification cutoff={attach_cutoff:?} calls={} epoch={}",
+                calls.len(),
+                dynamic.ready_epoch
+            );
+        }
         Ok(calls)
     }
 

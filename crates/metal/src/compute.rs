@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of_val;
@@ -354,6 +354,17 @@ struct BatchCommandSpec<'a> {
     output_slot: usize,
 }
 
+/// Host-side record of prepared pipelines actually drawn from, appended to
+/// `path` one `drawn <hash>` line per newly seen pipeline. `seen` is kept
+/// in memory even when a file append fails so callers can still diff drawn
+/// hashes against the prepared-pipeline cache at shutdown; `warned`
+/// latches the one-time append-failure log.
+struct DrawnManifest {
+    path: std::path::PathBuf,
+    seen: BTreeSet<u64>,
+    warned: bool,
+}
+
 /// A native Metal device and its command queue for the fixture ABI.
 pub struct NativeCompute {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -373,6 +384,21 @@ pub struct NativeCompute {
     // compute_pipelines. Pipeline builds search every attached archive and
     // harvest into one FNV-selected shard; see `archive` module.
     binary_archives: Mutex<Vec<crate::archive::PipelineBinaryArchive>>,
+    // Save path per attached shard (attach order), set only by
+    // `attach_binary_archives_from_paths` and empty otherwise. Parallel to
+    // `binary_archives`; read briefly (cloned, then dropped) by autosave,
+    // which is always called with the `binary_archives` guard held, so the
+    // lock order is binary_archives -> save_paths everywhere.
+    binary_archive_save_paths: Mutex<Vec<std::path::PathBuf>>,
+    // Per shard, the `recorded_functions` count at its last successful save
+    // (0 for a fresh attach); autosave triggers once a shard gains
+    // `ARCHIVE_AUTOSAVE_EVERY_ADDS` functions beyond this baseline.
+    binary_archive_saved_counts: Mutex<Vec<u64>>,
+    // Optional drawn-pipeline manifest: hashes of prepared pipelines that
+    // passed validation and were drawn from, appended to a host file (see
+    // `enable_drawn_pipeline_manifest`). `None` until enabled; recording is
+    // then a no-op.
+    drawn_manifest: Mutex<Option<DrawnManifest>>,
     // When true, render pipeline builds with at least one archive attached use
     // MTLPipelineOptionFailOnBinaryArchiveMiss. Defaults to false; set
     // explicitly via `set_fail_on_binary_archive_miss` (no environment read).
@@ -674,6 +700,9 @@ impl NativeCompute {
                 render_pipelines: Mutex::default(),
                 libraries: Mutex::default(),
                 binary_archives: Mutex::default(),
+                binary_archive_save_paths: Mutex::default(),
+                binary_archive_saved_counts: Mutex::default(),
+                drawn_manifest: Mutex::default(),
                 fail_on_binary_archive_miss: std::sync::atomic::AtomicBool::new(false),
                 batch_barriers: AtomicUsize::new(0),
             })
@@ -925,7 +954,132 @@ impl NativeCompute {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = archives;
+        // A plain attach carries no save paths: reset the autosave state so
+        // a previously attached set's paths can never be saved into by
+        // later adds to these archives. Called with the archive guard held,
+        // keeping the lock order binary_archives -> save paths/counts.
+        self.clear_binary_archive_save_state();
         Ok(())
+    }
+
+    /// Clears the parallel autosave save-path/baseline state. Called with
+    /// the `binary_archives` guard held; each save-state lock is taken and
+    /// dropped separately (never nested inside the other), so the lock
+    /// order is always binary_archives -> save paths, then
+    /// binary_archives -> saved counts.
+    fn clear_binary_archive_save_state(&self) {
+        self.binary_archive_save_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.binary_archive_saved_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Creates or opens one binary archive per path and attaches them all
+    /// as shards (attach order = path order), remembering the paths so
+    /// shards autosave during pipeline creation (see
+    /// `maybe_autosave_shard`).
+    ///
+    /// Every archive is created first; only when all creations succeed are
+    /// they attached (replacing any previously attached archives, exactly
+    /// as [`Self::attach_binary_archives`]). On any error nothing from this
+    /// call is attached and the error is returned; previously attached
+    /// archives stay in place. Each shard's autosave baseline starts at 0,
+    /// which is its `recorded_functions` at attach: `open_or_create`
+    /// initializes that counter to 0, so even a loaded archive counts only
+    /// functions added during this session.
+    pub fn attach_binary_archives_from_paths(
+        &self,
+        paths: &[std::path::PathBuf],
+    ) -> Result<(), MetalError> {
+        let results: Vec<_> = paths
+            .iter()
+            .map(|path| self.create_binary_archive(Some(path)))
+            .collect();
+        let archives: Vec<crate::archive::PipelineBinaryArchive> =
+            results.into_iter().collect::<Result<_, _>>()?;
+        self.attach_binary_archives(archives)?;
+        *self
+            .binary_archive_save_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = paths.to_vec();
+        *self
+            .binary_archive_saved_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = vec![0; paths.len()];
+        Ok(())
+    }
+
+    /// Saves shard `shard` of `archives` to its remembered path when it has
+    /// recorded at least `ARCHIVE_AUTOSAVE_EVERY_ADDS` functions since its
+    /// last successful save.
+    ///
+    /// The caller holds the `binary_archives` guard (passed in as
+    /// `archives`) across its pipeline build, so no other thread adds to
+    /// or saves these archives concurrently. The save path and baseline
+    /// are read under their locks first and both locks are dropped before
+    /// saving; the baseline is updated under its lock only after a
+    /// successful save. Lock order is therefore binary_archives (already
+    /// held by the caller) -> save paths -> saved counts, with no save
+    /// lock held during the save itself. A failed save is logged and
+    /// otherwise ignored: autosave never fails a pipeline build, and the
+    /// next attempt happens only after at least another interval of adds.
+    /// No-op when no save path is remembered for the shard (plain
+    /// `attach_binary_archives` attaches).
+    fn maybe_autosave_shard(
+        &self,
+        archives: &mut [crate::archive::PipelineBinaryArchive],
+        shard: usize,
+    ) {
+        let path = {
+            let paths = self
+                .binary_archive_save_paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            paths.get(shard).cloned()
+        };
+        let Some(path) = path else { return };
+        let baseline = {
+            let counts = self
+                .binary_archive_saved_counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            counts.get(shard).copied()
+        };
+        let Some(baseline) = baseline else { return };
+        let Some(archive) = archives.get(shard) else {
+            return;
+        };
+        if archive.stats().recorded_functions.saturating_sub(baseline)
+            < crate::archive::ARCHIVE_AUTOSAVE_EVERY_ADDS
+        {
+            return;
+        }
+        let Some(archive) = archives.get_mut(shard) else {
+            return;
+        };
+        match archive.save_to_path(&path) {
+            Ok(_) => {
+                let recorded = archive.stats().recorded_functions;
+                let mut counts = self
+                    .binary_archive_saved_counts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(count) = counts.get_mut(shard) {
+                    *count = recorded;
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "xenora-metal: binary archive autosave failed for shard {shard} \
+                     at {}: {error}",
+                    path.display()
+                );
+            }
+        }
     }
 
     /// Detaches and returns the attached binary archive, if any.
@@ -953,20 +1107,26 @@ impl NativeCompute {
                 ),
             ));
         }
-        if guard.is_empty() {
-            Ok(None)
+        let detached = if guard.is_empty() {
+            None
         } else {
-            Ok(Some(guard.remove(0)))
-        }
+            Some(guard.remove(0))
+        };
+        // Autosave state must not outlive the archive set it parallels.
+        self.clear_binary_archive_save_state();
+        Ok(detached)
     }
 
     /// Detaches and returns every attached binary archive, in attach order.
+    /// Also clears the autosave save paths and baselines.
     pub fn detach_binary_archives(&self) -> Vec<crate::archive::PipelineBinaryArchive> {
         let mut guard = self
             .binary_archives
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *guard)
+        let detached = std::mem::take(&mut *guard);
+        self.clear_binary_archive_save_state();
+        detached
     }
 
     /// Atomically saves the attached binary archive to `path`, returning
@@ -1085,6 +1245,112 @@ impl NativeCompute {
     #[must_use]
     pub fn fail_on_binary_archive_miss(&self) -> bool {
         self.fail_on_binary_archive_miss.load(Ordering::Relaxed)
+    }
+
+    /// Enables the drawn-pipeline manifest at `path`: appends a
+    /// `# run device=<device name>` header line now and one
+    /// `drawn <hash>` line per prepared pipeline first drawn from during
+    /// this run (see `record_drawn_pipeline`).
+    ///
+    /// The file is created if absent and appended to if present; its
+    /// parent directory must already exist (the caller ensures it). This
+    /// is best-effort bookkeeping with an `()` result by design: if the
+    /// header cannot be written, the manifest stays disabled, the failure
+    /// is logged once, and drawing proceeds unchanged. Enabling again
+    /// replaces the manifest (and its in-memory seen set) and appends a
+    /// fresh header to the new path.
+    pub fn enable_drawn_pipeline_manifest(&self, path: std::path::PathBuf) {
+        use std::io::Write as _;
+        let header = format!("# run device={}\n", self.device_name());
+        let append = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(header.as_bytes()));
+        match append {
+            Ok(()) => {
+                *self
+                    .drawn_manifest
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(DrawnManifest {
+                    path,
+                    seen: BTreeSet::new(),
+                    warned: false,
+                });
+            }
+            Err(error) => {
+                eprintln!(
+                    "xenora-metal: drawn pipeline manifest disabled; cannot write \
+                     header to {}: {error}",
+                    path.display()
+                );
+                *self
+                    .drawn_manifest
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
+    }
+
+    /// Records that the prepared pipeline with `hash` was drawn from.
+    /// No-op when no manifest is enabled or the hash was already recorded.
+    /// A newly seen hash is appended as `drawn {hash:016x}`; append
+    /// failures are logged once and otherwise ignored (the hash stays in
+    /// the in-memory seen set for shutdown diffing). The manifest lock is
+    /// held across the append so seen-set insertion and file order agree.
+    fn record_drawn_pipeline(&self, hash: u64) {
+        use std::io::Write as _;
+        let mut guard = self
+            .drawn_manifest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(manifest) = guard.as_mut() else {
+            return;
+        };
+        if !manifest.seen.insert(hash) {
+            return;
+        }
+        let line = format!("drawn {hash:016x}\n");
+        let append = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest.path)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Err(error) = append {
+            if !manifest.warned {
+                manifest.warned = true;
+                eprintln!(
+                    "xenora-metal: drawn pipeline manifest append failed for {}: {error}",
+                    manifest.path.display()
+                );
+            }
+        }
+    }
+
+    /// Hashes of prepared pipelines recorded as drawn from while the
+    /// manifest is enabled; empty when no manifest is enabled. Includes
+    /// hashes whose file append failed (see `record_drawn_pipeline`).
+    #[must_use]
+    pub fn drawn_pipeline_key_hashes(&self) -> BTreeSet<u64> {
+        let guard = self
+            .drawn_manifest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|manifest| manifest.seen.clone())
+            .unwrap_or_default()
+    }
+
+    /// Key hash of every pipeline currently in the prepared render
+    /// pipeline cache, in cache iteration order.
+    #[must_use]
+    pub fn prepared_pipeline_key_hashes(&self) -> Vec<u64> {
+        let cache = self
+            .render_pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.keys().map(render::prepared_key_hash).collect()
     }
 }
 include!("compute_parts/texture_readback.rs");

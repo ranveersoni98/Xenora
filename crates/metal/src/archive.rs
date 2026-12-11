@@ -37,6 +37,13 @@ pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 /// counts.
 pub const MAX_ATTACHED_BINARY_ARCHIVES: usize = 64;
 
+/// Number of functions recorded into one shard since its last successful
+/// save at which that shard is saved again automatically during pipeline
+/// creation. This bounds how much harvested work a process exit can lose:
+/// at most one interval of adds per shard is unsaved at any time. Autosave
+/// failures are logged and never fail the pipeline build.
+pub const ARCHIVE_AUTOSAVE_EVERY_ADDS: u64 = 32;
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Telemetry recorded for a [`PipelineBinaryArchive`] instance.
@@ -480,6 +487,67 @@ pub(crate) fn shard_index(hash: u64, shard_count: usize) -> usize {
     usize::try_from(hash % (shard_count as u64)).unwrap_or(0)
 }
 
+/// Maximum slug length produced by [`sanitize_device_slug`].
+const MAX_DEVICE_SLUG_CHARS: usize = 48;
+
+/// Slug for a device name when sanitization leaves nothing usable.
+const UNKNOWN_DEVICE_SLUG: &str = "unknown-device";
+
+/// Filesystem-safe slug for a Metal device name: ASCII-alphanumeric
+/// characters are kept (lowercased), every other run becomes a single `-`,
+/// leading/trailing dashes are trimmed, and the result is capped at 48
+/// characters. A name with no alphanumeric characters (including the empty
+/// name) yields `"unknown-device"` rather than an empty component. The
+/// output is ASCII-only, so the 48-character cap is also a 48-byte cap.
+pub fn sanitize_device_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(MAX_DEVICE_SLUG_CHARS);
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        UNKNOWN_DEVICE_SLUG.to_string()
+    } else {
+        slug
+    }
+}
+
+/// Directory name identifying one binary-archive cache namespace: the
+/// sanitized device slug, the low 32 bits of the FNV-1a 64-bit hash of the
+/// full device name as eight hex digits, the GPU family (`0` when unknown),
+/// the macOS version, and the shader-validation mode. Two devices whose
+/// names sanitize alike still differ here unless their full names also
+/// collide in the low 32 hash bits. This is a cache namespace label, not a
+/// claim about the devices involved.
+pub fn binary_archive_identity_dir(
+    device_name: &str,
+    os: (isize, isize, isize),
+    family: Option<u16>,
+    shader_validation: bool,
+) -> String {
+    let slug = sanitize_device_slug(device_name);
+    let fnv8 = fnv1a_64(&[device_name.as_bytes()]) as u32;
+    let (major, minor, patch) = os;
+    format!(
+        "{slug}-{fnv8:08x}-f{}-macos{major}.{minor}.{patch}-val{}",
+        family.unwrap_or(0),
+        u8::from(shader_validation),
+    )
+}
+
+/// File names for `count` archive shards (`shard-00.metallib`, …). Shard
+/// indexes at or above 100 keep their full decimal width.
+pub fn shard_file_names(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("shard-{index:02}.metallib")).collect()
+}
+
 pub(crate) fn current_shader_validation() -> bool {
     // Apple latches MTL_SHADER_VALIDATION when the first device is
     // created and enables it for any non-zero value. Snapshot the first
@@ -537,8 +605,9 @@ fn path_to_file_url(path: &Path, op: &'static str) -> Result<Retained<NSURL>, Me
 #[cfg(test)]
 mod tests {
     use super::{
-        BinaryArchiveStats, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES, fnv1a_64,
-        shard_index, validate_attached_archive_count, validate_serialized_archive_len,
+        BinaryArchiveStats, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
+        binary_archive_identity_dir, fnv1a_64, sanitize_device_slug, shard_file_names, shard_index,
+        validate_attached_archive_count, validate_serialized_archive_len,
     };
 
     #[test]
@@ -593,5 +662,76 @@ mod tests {
         assert_eq!(stats.recorded_functions, 0);
         assert_eq!(stats.save_count, 0);
         assert!(!stats.opened_existing);
+    }
+
+    #[test]
+    fn sanitize_device_slug_sanitizes_edge_cases() {
+        assert_eq!(sanitize_device_slug(""), "unknown-device");
+        assert_eq!(sanitize_device_slug("!!! ???"), "unknown-device");
+        assert_eq!(sanitize_device_slug("Apple M4 Max"), "apple-m4-max");
+        assert_eq!(sanitize_device_slug("--A  B__C--"), "a-b-c");
+        assert_eq!(sanitize_device_slug("  padded\tname  "), "padded-name");
+        // Non-ASCII characters are separators, never kept.
+        assert_eq!(sanitize_device_slug("GPU—Pro"), "gpu-pro");
+    }
+
+    #[test]
+    fn sanitize_device_slug_caps_at_48_without_trailing_dash() {
+        let truncated = sanitize_device_slug(&"a".repeat(60));
+        assert_eq!(truncated.len(), 48);
+        assert!(truncated.chars().all(|ch| ch == 'a'));
+        // A separator landing exactly on the cap is trimmed away, not kept.
+        let mut name = "a".repeat(47);
+        name.push_str("-bcdef");
+        assert_eq!(sanitize_device_slug(&name), "a".repeat(47));
+    }
+
+    #[test]
+    fn binary_archive_identity_dir_is_deterministic_and_distinct() {
+        let os = (26, 3, 1);
+        let first = binary_archive_identity_dir("Apple M4", os, Some(9), true);
+        assert_eq!(
+            first,
+            binary_archive_identity_dir("Apple M4", os, Some(9), true),
+            "identical inputs must produce the identical directory name"
+        );
+        // The hash component is the low 32 bits of the existing FNV-1a helper.
+        let fnv8 = fnv1a_64(&[b"Apple M4"]) as u32;
+        assert_eq!(
+            first,
+            format!("apple-m4-{fnv8:08x}-f9-macos26.3.1-val1")
+        );
+        // Distinct devices differ even when their slugs would collide.
+        assert_ne!(
+            first,
+            binary_archive_identity_dir("Apple M4!", os, Some(9), true)
+        );
+        assert_ne!(
+            first,
+            binary_archive_identity_dir("Apple M5", os, Some(9), true)
+        );
+        // Unknown family and validation-off encodings.
+        assert!(
+            binary_archive_identity_dir("Apple M4", os, None, false)
+                .ends_with("-f0-macos26.3.1-val0")
+        );
+        assert!(
+            binary_archive_identity_dir("???", (0, 0, 0), Some(7), false)
+                .starts_with("unknown-device-")
+        );
+    }
+
+    #[test]
+    fn shard_file_names_are_numbered_and_formatted() {
+        assert!(shard_file_names(0).is_empty());
+        assert_eq!(shard_file_names(1), ["shard-00.metallib"]);
+        assert_eq!(
+            shard_file_names(3),
+            ["shard-00.metallib", "shard-01.metallib", "shard-02.metallib"]
+        );
+        let many = shard_file_names(101);
+        assert_eq!(many.len(), 101);
+        assert_eq!(many[99], "shard-99.metallib");
+        assert_eq!(many[100], "shard-100.metallib");
     }
 }

@@ -669,9 +669,24 @@ impl GraphicsContext {
                 return Err(GraphicsError::InvalidDescriptor);
             }
         }
-        if let Some(h) = color.filter(|h| self.phoenix_v16_msaa.contains_key(h)) {
+        // The V370 BGRA write path only admits format-87 color entries;
+        // other MSAA-registered formats (e.g. RGBA8) use the generic
+        // render-target recording path below instead of being rejected.
+        let bgra_color = color.filter(|h| {
+            self.phoenix_v16_msaa.get(h).is_some_and(|r| {
+                !r.desc.depth
+                    && r.desc.samples == 1
+                    && u32::from_le_bytes(r.desc.clear[..4].try_into().unwrap()) == 87
+            })
+        });
+        if let Some(h) = bgra_color {
             let r = self.phoenix_v370_color_entry(h, 87)?;
             if r.device != cl.device || self.phoenix_v370_bgra_write.is_none() {
+                eprintln!(
+                    "[PHOENIX-V36.8-OM-REJECT] bgra target={h:?} device_match={} bgra_write={}",
+                    r.device == cl.device,
+                    self.phoenix_v370_bgra_write.is_some()
+                );
                 return Err(GraphicsError::InvalidDescriptor);
             }
             self.command_lists.get_mut(&list).unwrap().commands.push(

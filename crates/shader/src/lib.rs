@@ -16,7 +16,8 @@ pub mod native_v15;
 pub use graphics::{
     ConstantBuffer, GraphicsAbi, InputRate, PIXEL_ENTRY_POINT, ScalarBuffer, ScalarConstant,
     TextureBinding, VERTEX_ENTRY_POINT, VertexAttribute, VertexBuffer, VertexFormat,
-    compile_graphics, compile_graphics_with_abi, compile_graphics_with_stage_abi, validate_graphics_abi,
+    compile_graphics, compile_graphics_with_abi, compile_graphics_with_stage_abi,
+    compile_graphics_with_stage_abi_and_enabled_color_targets, validate_graphics_abi,
 };
 
 pub use xenora_decoder::Architecture;

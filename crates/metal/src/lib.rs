@@ -54,7 +54,7 @@ pub use device_memory::MetalDeviceMemory;
 pub use frame::MetalFrameBackend;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub use metalfx::MetalFxMode;
+pub use metalfx::{MetalFxMode, macos_version};
 
 pub use texture_detile::{
     MAX_DETILE_BLOCKS, MAX_DETILE_BYTES, MAX_DETILE_DIMENSION, MAX_DETILE_SUBRESOURCES,
@@ -81,7 +81,10 @@ pub mod archive;
 
 pub mod resources;
 
-pub use archive::{BinaryArchiveStats, MAX_ARCHIVE_BYTES, PipelineBinaryArchive};
+pub use archive::{
+    BinaryArchiveStats, MAX_ARCHIVE_BYTES, PipelineBinaryArchive, binary_archive_identity_dir,
+    sanitize_device_slug, shard_file_names,
+};
 
 pub use resources::{
     GuestGpuAddress, HeapAllocationKind, HeapArena, HeapArenaStats, HeapBuffer, HeapConfig,

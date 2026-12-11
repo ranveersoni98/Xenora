@@ -32,11 +32,11 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VINTRP | 3 | 0 | 0 | 2 | 2 | 2 | 0 | 0 | 0 |
 | VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 10 | 10 | 12 |
 | VOP2 | 47 | 37 | 37 | 37 | 37 | 37 | 7 | 7 | 12 |
-| VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 84 | 84 | 21 |
+| VOP3 | 416 | 150 | 152 | 152 | 150 | 150 | 84 | 84 | 21 |
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 20 | 20 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 60 | 60 | 10 |
-| **Total** | 1465 | 523 | 492 | 542 | 542 | 542 | 342 | 336 | 116 |
+| **Total** | 1465 | 523 | 494 | 544 | 542 | 542 | 342 | 336 | 116 |
 
 ## Unsupported operand variants
 
@@ -102,6 +102,7 @@ The table counts distinct variant names per family across registry operand rules
 | VOP3 | `vop3_f32_ternary` | `op_sel`, `output_modifiers`, `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOP3 | `vop3_int2_vgpr` | `modifiers`, `src2`, `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_null`, `src_sgpr`, `src_special`, `src_ttmp`, `src_vcc` |
 | VOP3 | `vop3_int3_vgpr` | `modifiers`, `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_null`, `src_sgpr`, `src_special`, `src_ttmp`, `src_vcc` |
+| VOP3 | `vop3_mbcnt` | `modifiers`, `op_sel`, `output_modifiers`, `src2`, `src_float_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOP3 | `vop3_pack_f16` | `op_sel`, `output_modifiers`, `src2`, `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOP3 | `vop3_unary_vgpr` | `modifiers`, `src1`, `src2`, `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_null`, `src_sgpr`, `src_special`, `src_ttmp`, `src_vcc` |
 | VOP3 | `vop3_vgpr2` | `modifiers`, `src2`, `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_null`, `src_sgpr`, `src_special`, `src_ttmp`, `src_vcc` |

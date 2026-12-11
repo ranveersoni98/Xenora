@@ -454,7 +454,13 @@ def build_report(root: Path) -> CoverageReport:
 
     dbt = root / "crates" / "loader" / "src" / "dbt.rs"
     if dbt.exists():
-        report.dbt_symbols = scan_dbt_native_operations(_read(dbt))
+        # dbt.rs includes dbt_parts/*.rs; is_native and the neon_* mappings
+        # live in dbt_parts/translate.rs since the file-split refactor.
+        dbt_texts = [_read(dbt)] + [
+            _read(part)
+            for part in sorted((root / "crates" / "loader" / "src" / "dbt_parts").glob("*.rs"))
+        ]
+        report.dbt_symbols = scan_dbt_native_operations("\n".join(dbt_texts))
     registry = root / "crates" / "loader" / "x86" / "instructions.toml"
     if registry.exists():
         registry_text = _read(registry)

@@ -1280,7 +1280,8 @@ fn register_initial_image(
     let size = u32::try_from(reservation.end - reservation.base).unwrap_or(u32::MAX);
     let dll_main = match metadata.entry {
         ModuleInitializationEntry::DllMain { address } => address,
-        ModuleInitializationEntry::ProcessEntry { .. } | ModuleInitializationEntry::NoEntryPoint => 0,
+        ModuleInitializationEntry::ProcessEntry { .. }
+        | ModuleInitializationEntry::NoEntryPoint => 0,
     };
     let registration = crate::services::modules::DynamicModuleRegistration {
         name: metadata.file_name.clone(),

@@ -32,7 +32,7 @@ concurrent activity prevent protocol-compliant timing until conditions change.
 
 ## Ordered hypotheses
 
-1. **LZ4 streaming:** V78 decodes compressed blocks directly into the final
+1. **LZ4 streaming:** An instrumented sample of the original periodic-frame probe identified the block decoder as a hotspot; see the [exploratory baseline](../benchmarks/aurora/README.md). Investigate safe match expansion separately from destination initialization. V78 decodes compressed blocks directly into the final
    bounded buffer, but its throughput and peak RSS were not measured. Compare
    the same original compressed fixtures against `26e75910f^` and `26e75910f`
    to assess that historical change, separately from any current-base

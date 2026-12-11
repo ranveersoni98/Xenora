@@ -2,7 +2,7 @@
 
 This is an initial checkpoint, not a completed optimization campaign. The
 isolated branch started from `db2e368f20c1e4404aac36be3f2a5edcfbb2faf6`.
-No production optimization or independent acceptance has been completed.
+A provisional LZ4 match-copy optimization is under review; independent acceptance has not been completed.
 Commercial game execution remains unsupported and no Xbox hardware was used.
 
 The [repository audit](../research/aurora-repository-audit.md) lists coverage
@@ -10,15 +10,20 @@ and gaps; the [evidence matrix](../research/aurora-evidence.csv) identifies
 unmeasured hypotheses. The [plan](aurora-performance-plan.md) and
 [work ledger](aurora-work-items.csv) identify ownership and required gates.
 The [exploratory baseline](../benchmarks/aurora/README.md) records an original
-LZ4 workload and its battery-powered samples. There is no paired candidate,
-therefore no speedup, regression, or acceptance claim.
+LZ4 workload and its battery-powered samples. A paired battery-powered experiment is recorded there; it is limited to one synthetic pattern and is not protocol-compliant acceptance evidence.
 
-Next: complete the research gate, profile the authored workload, coordinate
-streaming ownership, and test a measured hypothesis against original linked,
+Next: complete substantive research screening, coordinate streaming ownership, and expand testing of the measured hypothesis against original linked,
 independent, overlapping and malformed frames. CPU and memory results require
 paired runs; GPU work additionally requires the maintainer's shared lock and
 native output verification. The current user has declined AC power, so current
 measurements do not meet the documented AC-and-idle protocol. The draft has not
-run workspace, GPU, mutation or sustained-render gates. No other worktree was
-modified. Rollback consists of reverting this draft's commits; no production
-behavior has changed at this checkpoint.
+run workspace, GPU, mutation or sustained-render gates. No other worktree was modified. Rollback consists of reverting the match-copy commit and retaining the earlier decoder implementation.
+
+## Provisional validation
+
+- `CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=artifacts/aurora/candidate-target cargo test --locked -p xenora-streaming` exited 0 before the final additional boundary assertions: 74 passed, zero failed, zero ignored. The added boundary test then passed separately after the assertions were added (one passed, three filtered).
+- `CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=artifacts/aurora/candidate-target cargo clippy --locked -p xenora-streaming --all-targets -- -D warnings` exited 0 after the boundary assertions. The changed source was formatted with `rustfmt --edition 2024`.
+- An independent reviewer ran `cargo test --locked -p xenora-streaming lz4frame` (three unit tests passed, zero ignored) and `cargo test --locked -p xenora-streaming --test lz4frame` (ten passed, zero ignored), using one Cargo job and a separate target directory. Two reviewers independently derived match semantics from the public LZ4 specification and inspected the copy path; their reviews are limited, not acceptance.
+- `cargo fmt --all -- --check` exited 1, reporting existing formatting differences in unrelated workspace files; raw output is `artifacts/aurora/fmt-workspace.log`. Workspace tests, full lint, native GPU and sustained rendering remain unrun. The probe executable and candidate executable were checked with `file`, `lipo -archs`, and `otool -L`: both are arm64 and list libz and libSystem.
+
+The initial integration base was `db2e368f20c1e4404aac36be3f2a5edcfbb2faf6`; integration commit `d36b9a180d0cd924c495623f9276710b3580814f` was subsequently merged. It changed loader graphics files outside this experiment. Recheck integration and affected tests before marking the draft ready.

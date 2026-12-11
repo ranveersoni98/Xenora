@@ -1685,6 +1685,75 @@ impl GraphicsContext {
         )
     }
 
+    pub(crate) fn create_r8_uint_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bytes = u64::from(element_count);
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::R8UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn clxxvii_create_sparse_r8_srv(
+        &mut self,
+        device: GraphicsHandle,
+        allocation_base: u64,
+        allocation_size: u64,
+        address: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        if element_count == 0 || allocation_size == 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bytes = u64::from(element_count);
+        let end = address.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let allocation_end = allocation_base
+            .checked_add(allocation_size)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if address < allocation_base || end > allocation_end {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::SparseR8UintSrv {
+                _allocation_base: allocation_base,
+                _allocation_size: allocation_size,
+                _address: address,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
     pub(crate) fn create_raw_buffer_unordered_access_view(
         &mut self,
         resource: GraphicsHandle,

@@ -1226,6 +1226,20 @@ enum Descriptor {
         _offset: u64,
         _element_count: u32,
     },
+    /// Typed R8_UINT buffer view (DXGI 62, 1 byte per element).
+    /// Creation does not imply shader execution support.
+    R8UintBufferSrv {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
+    /// Non-owning sparse R8_UINT view; admission only.
+    SparseR8UintSrv {
+        _allocation_base: u64,
+        _allocation_size: u64,
+        _address: u64,
+        _element_count: u32,
+    },
     Cbv {
         resource: GraphicsHandle,
         offset: u64,

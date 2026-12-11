@@ -113,6 +113,10 @@ fn cxliii_parse_raw_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
 
 // Phoenix CLXXV: bounded R16_UINT buffer SRV candidate.
 fn clxxv_parse_r16_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
+    clxxv_parse_typed_srv(raw, 57, 2)
+}
+
+fn clxxv_parse_typed_srv(raw: &[u8; 48], expected_format: u32, element_bytes: u64) -> Option<(u64, u64, u32)> {
     let format = read32(raw, 0);
     let dimension = read32(raw, 4);
     let mapping = read32(raw, 8);
@@ -123,7 +127,7 @@ fn clxxv_parse_r16_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
     let extension = read32(raw, 36);
     let base = read64(raw, 40);
 
-    if format != 57
+    if format != expected_format
         || dimension != 1
         || mapping != 5768
         || stride != 0
@@ -136,8 +140,8 @@ fn clxxv_parse_r16_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
         return None;
     }
 
-    let offset = first.checked_mul(2)?;
-    let bytes = u64::from(count).checked_mul(2)?;
+    let offset = first.checked_mul(element_bytes)?;
+    let bytes = u64::from(count).checked_mul(element_bytes)?;
     base.checked_add(offset.checked_add(bytes)?)?;
 
     Some((base, offset, count))
@@ -673,11 +677,15 @@ fn cxliii_create_raw_srv_x(
             return Ok(());
         }
 
-        let typed = read32(&view_desc, 0) == 57
+        let view_format = read32(&view_desc, 0);
+        let typed = matches!(view_format, 57 | 62)
             && std::env::var_os("XENORA_CLXXV_TYPED_SRV").is_some_and(|v| v == "1");
+        let is_r8 = typed && view_format == 62;
 
         let (base, offset, count) = if typed {
-            clxxv_parse_r16_srv(&view_desc).ok_or("unsupported R16_UINT SRV layout")?
+            let elem = if is_r8 { 1 } else { 2 };
+            clxxv_parse_typed_srv(&view_desc, view_format, elem)
+                .ok_or("unsupported typed SRV layout")?
         } else {
             match cxliii_parse_raw_srv(&view_desc) {
                 Some(parsed) => parsed,
@@ -700,7 +708,7 @@ fn cxliii_create_raw_srv_x(
             }
         };
 
-        let element_bytes = if typed { 2 } else { 4 };
+        let element_bytes = if is_r8 { 1 } else if typed { 2 } else { 4 };
 
         let bytes = u64::from(count)
             .checked_mul(element_bytes)
@@ -795,7 +803,7 @@ fn cxliii_create_raw_srv_x(
                     .handle;
 
             let mut graphics = state.graphics.lock().unwrap();
-            if typed {
+            if typed && !is_r8 {
                 graphics
                     .clxxvii_create_sparse_r16_srv(
                         device_handle,
@@ -806,6 +814,17 @@ fn cxliii_create_raw_srv_x(
                         CpuDescriptorHandle(a.r9),
                     )
                     .map_err(|_| "sparse R16_UINT descriptor rejected")?;
+            } else if is_r8 {
+                graphics
+                    .clxxvii_create_sparse_r8_srv(
+                        device_handle,
+                        allocation_base,
+                        allocation_size,
+                        address,
+                        count,
+                        CpuDescriptorHandle(a.r9),
+                    )
+                    .map_err(|_| "sparse R8_UINT descriptor rejected")?;
             } else {
                 graphics
                     .phoenix_v3_create_sparse_raw_srv(
@@ -894,7 +913,7 @@ fn cxliii_create_raw_srv_x(
         {
             let mut graphics = state.graphics.lock().unwrap();
 
-            if typed {
+            if typed && !is_r8 {
                 graphics
                     .create_r16_uint_buffer_shader_resource_view(
                         handle,
@@ -903,6 +922,15 @@ fn cxliii_create_raw_srv_x(
                         CpuDescriptorHandle(a.r9),
                     )
                     .map_err(|_| "typed SRV installation rejected")?;
+            } else if is_r8 {
+                graphics
+                    .create_r8_uint_buffer_shader_resource_view(
+                        handle,
+                        resource_offset,
+                        count,
+                        CpuDescriptorHandle(a.r9),
+                    )
+                    .map_err(|_| "typed R8 SRV installation rejected")?;
             } else {
                 graphics
                     .create_raw_buffer_shader_resource_view(

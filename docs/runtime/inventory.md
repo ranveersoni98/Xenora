@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 5851 |
+| Canonical services | 5933 |
 | Typed registry services | 2055 |
-| Manual code registrations | 3796 |
-| Canonical libraries | 160 |
+| Manual code registrations | 3878 |
+| Canonical libraries | 161 |
 | Implemented | 537 |
-| Partial | 5233 |
+| Partial | 5315 |
 | Stub | 81 |
 | Data-import services | 26 |
 | Aliases of every kind | 1642 |
@@ -159,8 +159,9 @@ independent acceptance or compatibility claims.
 | <code>xenora_dstorage_internal.dll</code> | <code>xenora-fixture</code> | 31 | 0 | 31 | 0 | 0 | 31 | 0 | 0 |
 | <code>xenora_dwrite_internal.dll</code> | <code>xenora-fixture</code> | 131 | 0 | 131 | 0 | 0 | 131 | 0 | 0 |
 | <code>xenora_dxgi_com.dll</code> | <code>xenora-fixture</code> | 28 | 0 | 28 | 0 | 0 | 28 | 0 | 0 |
+| <code>xenora_dxgi_internal.dll</code> | <code>xenora-fixture</code> | 81 | 0 | 81 | 0 | 0 | 81 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 23 | 21 | 2 | 0 | 22 | 1 | 0 | 0 |
-| <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 74 | 0 | 74 | 0 | 0 | 74 | 0 | 0 |
+| <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 75 | 0 | 75 | 0 | 0 | 75 | 0 | 0 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 111 | 0 | 111 | 0 | 111 | 0 | 0 | 0 |
 | <code>xenora_malloc201.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>xenora_mf_attributes.dll</code> | <code>xenora-fixture</code> | 38 | 0 | 38 | 0 | 0 | 16 | 22 | 0 |

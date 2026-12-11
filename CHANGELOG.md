@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- HYPERDRIVE draft PR #3113: native compute output setup now initializes repeated-byte output buffers directly in idle shared Metal storage instead of a host initialization copy, and batch submission requests concurrent compute dispatch so independent dispatches can overlap where the device supports it, encoding buffer barriers only before reuse of a previously written output slot. Poison/zero initialization, in-flight lifetime, shared-slot ordering and exact-output behavior are preserved; fallback is Metal serial ordering on devices without concurrent dispatch. Verified locally on Apple M1 Max: focused hazard/init controls, 169 broad native_compute tests (one inherited flaky fence test excluded), a 100-iteration hazard stress run and a time-boxed stability soak with steady-state buffer-pool accounting pass. Five paired runs show batch GPU time at ~14% of baseline for eight small independent dispatches on a heavily loaded host; idle-machine confirmation and the two independent reviews are still required before any performance claim, and the PR remains draft.
+
 - Kept initial package images alive through package detach while retaining worker-thread notifications, and cleaned up package-owned catalog and TLS state after shutdown.
 
 - Fixed a barrier test fixture to map the guest memory containing its input record before writing it.

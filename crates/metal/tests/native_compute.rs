@@ -357,7 +357,7 @@ fn batch_submission_matches_individual_word_results() {
     let token = native(context.submit_words_batch(&commands));
     assert_eq!(context.in_flight(), 1);
     assert_eq!(context.queued_commands(), COMMANDS);
-    assert_eq!(context.last_batch_barriers(), COMMANDS - 1);
+    assert_eq!(context.last_batch_barriers(), 0);
     let profiles = native(context.wait_batch(token));
     assert_eq!(profiles.len(), COMMANDS);
     for (index, command) in profiles.iter().enumerate() {
@@ -394,6 +394,91 @@ fn batch_barrier_orders_shared_output_slot() {
     assert_eq!(context.in_flight(), 0);
     assert_eq!(context.queued_commands(), 0);
     assert_eq!(context.tracked(), 0);
+}
+
+#[test]
+fn batch_barrier_covers_nonadjacent_shared_output_slot() {
+    let context = context();
+    let write = fixture("output[0] = input[0];");
+    let independent = fixture("output[id] = input[id] + 1u;");
+    let read = fixture("output[1] = output[0] + input[0];");
+    let seed = [u32::MAX];
+    let independent_input = [7_u32, 9];
+    let unused = [1_u32, 0];
+    let commands = [
+        (write.as_str(), "fixture", seed.as_slice(), 0),
+        (
+            independent.as_str(),
+            "fixture",
+            independent_input.as_slice(),
+            1,
+        ),
+        (read.as_str(), "fixture", unused.as_slice(), 0),
+    ];
+
+    let profiles = native(context.wait_batch(native(context.submit_words_batch(&commands))));
+    assert_eq!(context.last_batch_barriers(), 1);
+    assert_eq!(profiles.len(), 3);
+    assert_eq!(profiles[0].output, [u32::MAX, 0]);
+    assert_eq!(profiles[1].output, [8, 10]);
+    assert_eq!(profiles[2].output, [u32::MAX, 0]);
+}
+
+#[test]
+#[ignore = "long-running stability soak"]
+fn batch_submission_soak_is_stable() {
+    // Time-boxed stability soak for the concurrent batch path. Iterates
+    // mixed independent/shared-slot batches, verifies exact outputs every
+    // round, and asserts the buffer pool reaches a steady state instead of
+    // growing. Default duration is short so a human chooses the soak length
+    // explicitly with XENORA_BATCH_SOAK_SECS.
+    let soak_secs: u64 = std::env::var("XENORA_BATCH_SOAK_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(30);
+    let context = context();
+    let write = fixture("output[0] = input[0];");
+    let independent = fixture("output[id] = input[id] + 1u;");
+    let read = fixture("output[1] = output[0] + input[0];");
+    let seed = [41_u32];
+    let independent_input = [7_u32, 9];
+    let unused = [1_u32, 0];
+    let commands = [
+        (write.as_str(), "fixture", seed.as_slice(), 0),
+        (
+            independent.as_str(),
+            "fixture",
+            independent_input.as_slice(),
+            1,
+        ),
+        (read.as_str(), "fixture", unused.as_slice(), 0),
+    ];
+
+    let start = std::time::Instant::now();
+    let mut rounds = 0_u64;
+    let mut allocations_after_warmup = None;
+    while start.elapsed().as_secs() < soak_secs {
+        let profiles = native(context.wait_batch(native(context.submit_words_batch(&commands))));
+        assert_eq!(profiles[0].output, [41, 42]);
+        assert_eq!(profiles[1].output, [8, 10]);
+        assert_eq!(profiles[2].output, [41, 42]);
+        rounds += 1;
+        if rounds == 8 {
+            allocations_after_warmup = Some(context.buffer_allocations());
+        }
+        if let Some(warm) = allocations_after_warmup {
+            assert_eq!(
+                context.buffer_allocations(),
+                warm,
+                "buffer pool grew after warm-up at round {rounds}"
+            );
+        }
+    }
+    println!(
+        "batch_soak rounds={rounds} secs={soak_secs} allocations={} idle_bytes={}",
+        context.buffer_allocations(),
+        context.idle_buffer_bytes()
+    );
 }
 
 #[test]
@@ -689,6 +774,50 @@ fn compute_buffer_pool_reuses_and_reinitializes_storage() {
     assert_eq!(third.output, [51, 0xA5A5_A5A5]);
     assert_eq!(context.buffer_allocations(), 2);
     assert_eq!(context.idle_buffer_count(), 2);
+}
+
+#[test]
+fn compute_buffer_pool_reinitializes_zeroed_output_storage() {
+    let context = context();
+    let source = fixture("output[id] = input[id] + 1u;");
+    let first = native(context.run_words_profiled(&source, "fixture", &[10, 20]));
+    assert_eq!(first.output, [11, 21]);
+    assert_eq!(context.buffer_allocations(), 2);
+
+    // Reusing the same output allocation for the zeroed memory contract must
+    // clear bytes the partial kernel does not write, not expose the previous
+    // output or the normal diagnostic poison.
+    let partial = fixture("if (id == 0u) { output[id] = input[id] + 1u; }");
+    let second = native(context.run_words_zeroed(&partial, "fixture", &[50, 60]));
+    assert_eq!(second, [51, 0]);
+    assert_eq!(context.buffer_allocations(), 2);
+    assert_eq!(context.idle_buffer_count(), 2);
+}
+
+#[test]
+fn batch_output_slots_are_repoisoned_when_storage_is_reused() {
+    let context = context();
+    let full = fixture("output[id] = input[id] + 1u;");
+    let input_a = [10_u32, 20];
+    let input_b = [30_u32, 40];
+    let warm = [
+        (full.as_str(), "fixture", input_a.as_slice(), 0),
+        (full.as_str(), "fixture", input_b.as_slice(), 1),
+    ];
+    let warm_profiles = native(context.wait_batch(native(context.submit_words_batch(&warm))));
+    assert_eq!(warm_profiles[0].output, [11, 21]);
+    assert_eq!(warm_profiles[1].output, [31, 41]);
+    let allocations = context.buffer_allocations();
+
+    let partial = fixture("if (id == 0u) { output[id] = input[id] + 1u; }");
+    let rerun = [
+        (partial.as_str(), "fixture", input_a.as_slice(), 0),
+        (partial.as_str(), "fixture", input_b.as_slice(), 1),
+    ];
+    let profiles = native(context.wait_batch(native(context.submit_words_batch(&rerun))));
+    assert_eq!(profiles[0].output, [11, 0xA5A5_A5A5]);
+    assert_eq!(profiles[1].output, [31, 0xA5A5_A5A5]);
+    assert_eq!(context.buffer_allocations(), allocations);
 }
 
 #[test]

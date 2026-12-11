@@ -329,12 +329,13 @@ impl NativeCompute {
             | ComputeInput::WordsSampled { words, .. } => Some(pool.acquire(&self.device, words)?),
             ComputeInput::Texture(..) => None,
         };
-        let words = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
-            vec![0; output_word_count]
+        let output_fill = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
+            0x00
         } else {
-            vec![0xA5A5_A5A5; input.len()]
+            0xA5
         };
-        let output_buffer = match pool.acquire(&self.device, &words) {
+        let output_buffer = match pool.acquire_filled(&self.device, output_word_count, output_fill)
+        {
             Ok(buffer) => buffer,
             Err(error) => {
                 if let Some(input) = input_buffer.take() {
@@ -493,7 +494,7 @@ impl NativeCompute {
                     commit_seconds,
                     wait_seconds: 0.0,
                     readback_seconds: 0.0,
-                    output: words,
+                    output: vec![0; output_word_count],
                 })),
                 host_start,
                 command_count: 1,

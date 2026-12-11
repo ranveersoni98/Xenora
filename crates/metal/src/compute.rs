@@ -18,6 +18,7 @@ use objc2_metal::{
     MTL4Compiler, MTL4CompilerDescriptor, MTLBarrierScope, MTLBuffer, MTLCommandBuffer,
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLDispatchType,
     MTLFunction, MTLGPUFamily, MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin,
     MTLPixelFormat, MTLRegion, MTLResidencySet, MTLResourceOptions, MTLSamplerState,
     MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
@@ -143,6 +144,42 @@ impl BufferPool {
                 })?
         };
         self.allocations += 1;
+        Ok(buffer)
+    }
+
+    /// Acquire a shared output buffer and initialize every byte directly in
+    /// its final storage. This is for repeated-byte initialization patterns;
+    /// unlike [`Self::acquire`] it does not need a temporary initialized host
+    /// vector merely to copy that pattern into Metal storage.
+    fn acquire_filled(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        word_count: usize,
+        fill: u8,
+    ) -> Result<SharedBuffer, MetalError> {
+        let byte_len = word_count
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| MetalError::new("buffer bounds", "output byte count overflowed"))?;
+        let buffer =
+            if let Some(index) = self.idle.iter().position(|idle| idle.byte_len == byte_len) {
+                let idle = self.idle.swap_remove(index);
+                self.idle_bytes -= idle.byte_len;
+                idle.buffer
+            } else {
+                let buffer = device
+                    .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| {
+                        MetalError::new("newBufferWithLength", "shared buffer allocation failed")
+                    })?;
+                self.allocations += 1;
+                buffer
+            };
+        // SAFETY: This shared buffer is idle, owned by this checkout and at
+        // least byte_len bytes long. It is not visible to a GPU command until
+        // encoding below, so the CPU may initialize its whole output extent.
+        unsafe {
+            std::ptr::write_bytes(buffer.contents().cast::<u8>().as_ptr(), fill, byte_len);
+        }
         Ok(buffer)
     }
 

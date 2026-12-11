@@ -75,9 +75,12 @@ impl NativeCompute {
     ///
     /// Each tuple is `(source, entry, input, output_slot)`. Distinct slots are
     /// independent and receive their own output buffers; a reused slot shares
-    /// one output buffer. A buffer-scope barrier is encoded between consecutive
-    /// dispatches, including across shared slots, so a later dispatch can read
-    /// an earlier write. Slots must be below the batch length. The trusted-kernel
+    /// one output buffer. A buffer-scope barrier is encoded before each reuse
+    /// of a previously written slot, so a later dispatch can read an earlier
+    /// write. Independent dispatches are encoded into a concurrent encoder
+    /// and may overlap where the device supports concurrent compute dispatch;
+    /// unsupported devices use Metal's serial fallback. Slots must be below
+    /// the batch length. The trusted-kernel
     /// requirements of [`Self::submit_words`] apply to every command. Use
     /// [`Self::wait_batch`] with the returned token to collect every output.
     ///
@@ -214,13 +217,9 @@ impl NativeCompute {
                 }
             }
         }
-        let poison: Vec<Vec<u32>> = slot_words
-            .iter()
-            .map(|&words| vec![0xA5A5_A5A5; words])
-            .collect();
         let mut outputs = Vec::with_capacity(slot_count);
-        for words in &poison {
-            match pool.acquire(&self.device, words) {
+        for &words in &slot_words {
+            match pool.acquire_filled(&self.device, words, 0xA5) {
                 Ok(buffer) => outputs.push(buffer),
                 Err(error) => {
                     for input in inputs.into_iter().flatten() {
@@ -266,8 +265,29 @@ impl NativeCompute {
             command.encodeWaitForEvent_value(gate.as_ref(), 1);
         }
 
+        // A command may overlap another command when their buffer sets are
+        // disjoint. Inputs and outputs are distinct checked-out buffers within
+        // a batch, so the only possible cross-command hazard is reuse of the
+        // same output slot. Encode a barrier immediately before every such
+        // reuse, including non-adjacent reuse; independent boundaries need no
+        // ordering command. The batch cap keeps this slot bitset lossless.
+        let mut seen_slots = 0_u16;
+        let mut barrier_before = Vec::with_capacity(commands.len());
+        for fixture in commands {
+            let slot_bit = 1_u16 << fixture.output_slot;
+            barrier_before.push(seen_slots & slot_bit != 0);
+            seen_slots |= slot_bit;
+        }
+        let barrier_count = barrier_before.iter().filter(|&&needed| needed).count();
+
         let encode_start = Instant::now();
-        let encoder = match command.computeCommandEncoder() {
+        // Concurrent dispatch lets independent batch commands overlap on
+        // hardware that supports it. Metal transparently returns the serial
+        // equivalent where unsupported; hazard barriers below still make every
+        // shared-slot reuse ordered on either encoder kind.
+        let encoder = match command
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        {
             Some(encoder) => encoder,
             None => {
                 drop(table);
@@ -288,11 +308,7 @@ impl NativeCompute {
                 encoder.setBuffer_offset_atIndex(inputs[index].as_deref(), 0, 0);
                 encoder.setBuffer_offset_atIndex(Some(&outputs[fixture.output_slot]), 0, 1);
             }
-            encoder.dispatchThreads_threadsPerThreadgroup(
-                size(fixture.input.len()),
-                size(widths[index]),
-            );
-            if index + 1 < commands.len() {
+            if barrier_before[index] {
                 if !encoder.respondsToSelector(sel!(memoryBarrierWithScope:)) {
                     drop(table);
                     self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
@@ -303,11 +319,14 @@ impl NativeCompute {
                 }
                 encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             }
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                size(fixture.input.len()),
+                size(widths[index]),
+            );
         }
         encoder.endEncoding();
         let encode_seconds = encode_start.elapsed().as_secs_f64();
-        self.batch_barriers
-            .store(commands.len() - 1, Ordering::Relaxed);
+        self.batch_barriers.store(barrier_count, Ordering::Relaxed);
 
         let resources = InFlightResources {
             command,

@@ -564,7 +564,10 @@ pub enum Op {
     /// VOP1 32-bit integer or bit form: VDST and SRC0 (VGPR, SGPR, `vcc_lo`,
     /// inline integer or literal). Writes neither VCC nor SCC.
     VectorUnary(VectorUnary, u8, CompareSource),
-    /// VOP1 `v_swap_b32` (opcode 101): exchanges VDST and the SRC0 VGPR.
+    /// PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2, `v_readfirstlane_b32`.
+    /// The destination field is an SGPR (s0-s105); it receives the SRC0
+    /// value of lane 0 of the wave.
+    ReadFirstLane(u8, CompareSource),    /// VOP1 `v_swap_b32` (opcode 101): exchanges VDST and the SRC0 VGPR.
     Swap(u8, u8),
     /// DS indexed dword write. `offset` is the combined byte offset.
     DataShareWrite {
@@ -4634,7 +4637,17 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     decode_vector_source(*lo, *packed, tail, offset, "unsupported VOP2 source")?;
                 (Op::VectorInteger(kind, dst, src0, vsrc1), length)
             }
-            // VOP1 integer forms (bits 31-25 = 0b0111111): VDST bits 17-24,
+            // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2 (bits 9-16), SDST in
+            // bits 17-24 (s0-s105 only, as for the SOP1 forms).
+            [lo, packed, upper, tag @ 0x7e..=0x7f, tail @ ..]
+                if (packed >> 1) | ((upper & 1) << 7) == 2
+                    && ((upper >> 1) | ((tag & 1) << 7)) <= 105 =>
+            {
+                let dst = (upper >> 1) | ((tag & 1) << 7);
+                let (src0, length) =
+                    decode_vector_source(*lo, *packed, tail, offset, "unsupported VOP1 source")?;
+                (Op::ReadFirstLane(dst, src0), length)
+            }            // VOP1 integer forms (bits 31-25 = 0b0111111): VDST bits 17-24,
             // OP 9-16, SRC0 0-8.
             [lo, packed, upper, tag @ 0x7e..=0x7f, tail @ ..]
                 if VectorUnary::from_opcode((packed >> 1) | ((upper & 1) << 7)).is_some() =>
@@ -6263,6 +6276,12 @@ fn execute_wave(
                     scalar_dynamic[start..start + usize::from(dwords)].fill(true);
                     runtime_masks[start..start + usize::from(dwords)].fill(false);
                 }
+                Op::ReadFirstLane(dst, CompareSource::Vector(_)) => {
+                    // The SGPR holds lane 0's vector value, which varies by
+                    // wave even when this wave's concrete value is known.
+                    scalar_dynamic[usize::from(dst)] = true;
+                    runtime_masks[usize::from(dst)] = false;
+                }
                 Op::ScalarUnary(kind, dst, _) => {
                     use ScalarUnary::*;
                     match kind {
@@ -7844,7 +7863,23 @@ fn execute_wave(
                     results[lane] = Some((dst, value));
                 }
             }
-            Op::VectorUnary(kind, dst, src0) => {
+            // PHOENIX_V70_READFIRSTLANE: the destination field is an SGPR
+            // (s0-s105); it receives the lane-0 value of the source, read
+            // unconditionally as for a scalar write (uniform sources copy
+            // identically; varying sources take lane 0's register). The
+            // pending-scalar write check runs before this match through
+            // `scalar_destination`, as for the other SGPR writers.
+            Op::ReadFirstLane(dst, src0) => {
+                if dst < 8 {
+                    return Err(error(offset, "write to a reserved resource SGPR"));
+                }
+                let value = match src0 {
+                    CompareSource::Vector(register) => read(0, register)?,
+                    CompareSource::Scalar(register) => read_scalar(Source::Register(register))?,
+                    CompareSource::Immediate(bits) => bits,
+                };
+                scalars[usize::from(dst)] = Some(value);
+            }            Op::VectorUnary(kind, dst, src0) => {
                 if exec != 0 {
                     // Sources are checked once for the wave, as for VOP2.
                     match src0 {
@@ -8853,7 +8888,8 @@ fn scalar_destination(op: Op) -> Option<usize> {
         Op::ScalarMove(dst, _)
         | Op::ScalarUnary(_, dst, _)
         | Op::Scalar(_, dst, ..)
-        | Op::CompareVop3 { dst, .. } => Some(usize::from(dst)),
+        | Op::CompareVop3 { dst, .. }
+        | Op::ReadFirstLane(dst, _) => Some(usize::from(dst)),
         Op::ScalarImmediate(kind, dst, _) if !matches!(kind, ScalarImmediate::Compare(_)) => {
             Some(usize::from(dst))
         }
@@ -8885,6 +8921,7 @@ fn scalar_sources(op: Op) -> impl Iterator<Item = usize> {
         Op::ScalarImmediate(kind, register, _) if kind != ScalarImmediate::Move => {
             [reg(register), None, None, None]
         }
+        Op::ReadFirstLane(_, CompareSource::Scalar(src)) => [reg(src), None, None, None],
         _ => [None, None, None, None],
     };
     sources
@@ -8983,6 +9020,30 @@ mod tests {
         let input = [0, 1, u32::MAX, 0u32.wrapping_sub(0x1234_5678)];
         let expected = [0x1234_5678, 0x1234_5679, 0x1234_5677, 0];
         assert_eq!(execute(FIXTURE, &input), Ok(expected.to_vec()));
+    }
+
+    #[test]
+    fn readfirstlane_writes_an_sgpr_with_the_lane_zero_value() {
+        // buffer_load_dword v1, v0, s[0:3], 0; s_waitcnt lgkmcnt(0);
+        // v_readfirstlane_b32 s9, v1 (VOP1 opcode 2; the destination field
+        // bits 17-24 are an SGPR index); v_mov_b32 v2, s9;
+        // buffer_store_dword v0, v2, s[0:3], 0; s_endpgm.
+        let code = [
+            0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e12_0501, 0x7e04_0209, 0xe070_2000, 0x8001_0200,
+            0xbbfd_0000, 0xbf81_0000,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+        // Every lane stores lane 0's loaded input, read back through the SGPR.
+        assert_eq!(
+            execute(&code, &[0x1111_2222, 0x3333_4444, 0x5555_6666]),
+            Ok(vec![0x1111_2222; 3])
+        );
+        // The same-numbered VGPR is not written: reading v9 fails instead.
+        let mut vgpr_read = code.clone();
+        vgpr_read[16..20].copy_from_slice(&0x7e04_0309u32.to_le_bytes()); // v_mov_b32 v2, v9
+        assert!(execute(&vgpr_read, &[1, 2]).is_err());
     }
 
     #[test]

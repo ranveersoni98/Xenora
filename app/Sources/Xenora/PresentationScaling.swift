@@ -214,6 +214,16 @@ struct PresentationScalingPlan: Equatable, Sendable {
         return plan
     }
 
+    /// The same plan after temporal scaling failed, degrading to spatial
+    /// scaling for this frame (which itself falls back to conventional on
+    /// failure), keeping the failure visible.
+    func fallingBackToSpatial(because reason: String) -> PresentationScalingPlan {
+        var plan = self
+        plan.path = .metalFXSpatial
+        plan.note = [note, reason + " Using MetalFX spatial scaling."].compactMap { $0 }.joined(separator: " ")
+        return plan
+    }
+
     var summary: String {
         switch path {
         case .conventional: "Conventional \(input) → \(output)"
@@ -238,12 +248,25 @@ struct GraphicsSettings: Codable, Equatable, Sendable {
     /// Upscaling in the Guest Presentation window. Off keeps the guest's
     /// pixels unaltered apart from bilinear filtering.
     var presentationUpscaling = UpscalingMode.off
+    /// MetalFX temporal upscaling, matching the CLI's `--metalfx` option
+    /// (`off` when false, `temporal` when true; off by default). When true it
+    /// wins over `presentationUpscaling` in the Guest Presentation window.
+    /// Temporal scaling still needs depth, motion vectors and jitter from the
+    /// renderer; without them the surface falls back visibly, as
+    /// `PresentationScalingPlan` describes.
+    var metalfxTemporal = false
+
+    /// The upscaling mode the guest surface runs.
+    var effectiveUpscalingMode: UpscalingMode {
+        metalfxTemporal ? .metalFXTemporal : presentationUpscaling
+    }
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion
         case presentationUpscaling
+        case metalfxTemporal
     }
 
     init(from decoder: Decoder) throws {
@@ -253,6 +276,10 @@ struct GraphicsSettings: Codable, Equatable, Sendable {
         if let raw = try? container.decodeIfPresent(String.self, forKey: .presentationUpscaling),
            let mode = UpscalingMode(rawValue: raw) {
             presentationUpscaling = mode
+        }
+        // Older stored JSON has no such key; the default above (off) stands.
+        if let value = try? container.decodeIfPresent(Bool.self, forKey: .metalfxTemporal) {
+            metalfxTemporal = value
         }
     }
 

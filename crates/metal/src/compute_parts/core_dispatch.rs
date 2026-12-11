@@ -1,3 +1,243 @@
+use std::sync::Condvar;
+
+// ---- Singleflight (shared by library, compute-pipeline, and render-pipeline builds) ----
+//
+// One leader per key runs `compile` while followers for the same key wait on
+// the leader's slot and then share its outcome. This removes duplicate
+// compilation of identical work without holding any cache lock across a
+// compile: the registry lock is taken only to register/join and to remove
+// the entry, and the slot lock is taken only to publish/wait. Lock order is
+// therefore flat -- registry, then (after it is dropped) slot, then (after
+// that is dropped) registry again; no two of these locks are ever held at
+// once, and no cache lock is held while waiting or compiling. Distinct keys
+// proceed in parallel; Metal bounds how many compilation tasks actually run
+// at once (`MTLDevice.maximumConcurrentCompilationTaskCount`, already
+// maximized in `NativeCompute::new` unless opted out).
+
+/// Cloneable snapshot of a [`MetalError`] for sharing with singleflight
+/// followers. `MetalError` itself is not `Clone` (it owns `detail`), so the
+/// leader publishes this snapshot and every participant rebuilds its own
+/// `MetalError` from the same `operation`/`detail` strings.
+#[derive(Clone)]
+struct SharedMetalError {
+    operation: &'static str,
+    detail: String,
+}
+
+impl SharedMetalError {
+    fn from_metal_error(error: &MetalError) -> Self {
+        Self {
+            operation: error.operation,
+            detail: error.detail.clone(),
+        }
+    }
+
+    fn into_metal_error(self) -> MetalError {
+        MetalError::new(self.operation, self.detail)
+    }
+}
+
+/// How [`singleflight`] reacts when the registry mutex is poisoned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingleflightPoison {
+    /// Recover the registry with `PoisonError::into_inner` and singleflight
+    /// normally. Matches the `compute_pipelines`/`render_pipelines` policy.
+    Recover,
+    /// Skip the registry and run `compile` uncached, exactly once, on this
+    /// thread. Matches the `libraries` policy of distrusting a poisoned map.
+    CompileUncached,
+}
+
+struct SingleflightState<V> {
+    result: Option<Result<V, SharedMetalError>>,
+    /// Threads currently waiting for `result`; maintained for test
+    /// synchronization (see `waiter_count`).
+    waiters: usize,
+}
+
+/// One in-flight compilation's outcome slot, shared by its leader and
+/// followers via `Arc`. The first published result wins; followers clone it.
+struct SingleflightSlot<V> {
+    state: Mutex<SingleflightState<V>>,
+    ready: Condvar,
+}
+
+impl<V> SingleflightSlot<V> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SingleflightState {
+                result: None,
+                waiters: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Publish the outcome and wake every follower. A second publish is
+    /// ignored so a late guard can never overwrite a real result.
+    fn publish(&self, result: Result<V, SharedMetalError>) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.result.is_none() {
+                state.result = Some(result);
+            }
+        }
+        self.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiters
+    }
+}
+
+impl<V: Clone> SingleflightSlot<V> {
+    /// Block until the leader publishes, without holding any cache lock.
+    fn wait_for_result(&self) -> Result<V, SharedMetalError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiters = state.waiters.saturating_add(1);
+        loop {
+            if let Some(result) = &state.result {
+                let result = result.clone();
+                state.waiters = state.waiters.saturating_sub(1);
+                return result;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Remove `slot` from the registry if it is still the registered entry.
+/// Matches by identity, so it can never remove a successor's entry.
+fn remove_singleflight_entry<K, V>(
+    in_flight: &Mutex<HashMap<K, Arc<SingleflightSlot<V>>>>,
+    slot: &Arc<SingleflightSlot<V>>,
+) {
+    let mut map = in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, candidate| !Arc::ptr_eq(candidate, slot));
+}
+
+/// Safety net for the leader: if the compile closure unwinds (panics)
+/// before publishing, followers must still wake and the registry entry must
+/// still be removed. On the normal path `completed` is set before the entry
+/// is removed explicitly and this drop is a no-op. With `panic = abort`
+/// there is no unwinding and no cleanup is possible; the process is exiting
+/// anyway, so no thread can be left waiting on a dead leader in-process.
+struct SingleflightLeaderGuard<'a, K, V> {
+    in_flight: &'a Mutex<HashMap<K, Arc<SingleflightSlot<V>>>>,
+    slot: Arc<SingleflightSlot<V>>,
+    completed: bool,
+}
+
+impl<K, V> Drop for SingleflightLeaderGuard<'_, K, V> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.slot.publish(Err(SharedMetalError {
+            operation: "singleflight",
+            detail: "compile leader panicked before publishing a result".to_string(),
+        }));
+        remove_singleflight_entry(self.in_flight, &self.slot);
+    }
+}
+
+/// Register `key` in `map` or join the existing entry. Returns the slot and
+/// whether this caller is the leader that must run `compile`.
+fn register_singleflight<K, V>(
+    map: &mut HashMap<K, Arc<SingleflightSlot<V>>>,
+    key: K,
+) -> (Arc<SingleflightSlot<V>>, bool)
+where
+    K: Eq + std::hash::Hash,
+{
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            (Arc::clone(entry.get()), false)
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let slot = Arc::new(SingleflightSlot::new());
+            entry.insert(Arc::clone(&slot));
+            (slot, true)
+        }
+    }
+}
+
+/// Run `compile` once per key among concurrent callers; followers for the
+/// same key wait (holding no locks) and share the leader's result or error.
+/// Returns the value and whether this caller led. The registry entry is
+/// removed on every exit path (success, error, and leader panic via
+/// [`SingleflightLeaderGuard`]); this is deduplication of concurrent work,
+/// not a cache -- a call arriving after removal compiles again unless the
+/// caller's own cache (populated inside `compile`, before publishing) hits.
+fn singleflight<K, V, F>(
+    in_flight: &Mutex<HashMap<K, Arc<SingleflightSlot<V>>>>,
+    key: K,
+    compile: F,
+    poison_policy: SingleflightPoison,
+) -> Result<(V, bool), MetalError>
+where
+    K: Eq + std::hash::Hash + Send,
+    V: Clone + Send,
+    F: FnOnce() -> Result<V, MetalError>,
+{
+    let (slot, is_leader) = match in_flight.lock() {
+        Ok(mut map) => register_singleflight(&mut map, key),
+        Err(poisoned) => match poison_policy {
+            SingleflightPoison::Recover => {
+                let mut map = poisoned.into_inner();
+                register_singleflight(&mut map, key)
+            }
+            SingleflightPoison::CompileUncached => {
+                return compile().map(|value| (value, true));
+            }
+        },
+    };
+
+    if !is_leader {
+        return slot
+            .wait_for_result()
+            .map(|value| (value, false))
+            .map_err(SharedMetalError::into_metal_error);
+    }
+
+    let mut guard = SingleflightLeaderGuard {
+        in_flight,
+        slot: Arc::clone(&slot),
+        completed: false,
+    };
+    let shared = match compile() {
+        Ok(value) => Ok(value),
+        Err(error) => Err(SharedMetalError::from_metal_error(&error)),
+    };
+    slot.publish(match &shared {
+        Ok(value) => Ok(value.clone()),
+        Err(error) => Err(error.clone()),
+    });
+    guard.completed = true;
+    remove_singleflight_entry(in_flight, &slot);
+    drop(guard);
+    shared
+        .map(|value| (value, true))
+        .map_err(SharedMetalError::into_metal_error)
+}
+
+/// Identity of a cached compute pipeline: the same triple
+/// [`NativeCompute::prepare_compute_pipeline`] has always matched on
+/// (`CachedPipeline`'s fields). Full source and entry text, never a hash.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ComputePipelineKey {
+    source: Box<str>,
+    entry: Box<str>,
+    shader_validation: bool,
+}
+
 impl NativeCompute {
     fn run_profiled_words(
         &self,
@@ -270,15 +510,19 @@ impl NativeCompute {
         options: &MTLCompileOptions,
     ) -> Result<CachedLibrary, MetalError> {
         // Memoize by full source plus the compile-option state read back from
-        // `options` (see `LibraryCacheKey`). The lock is held only to look up
-        // or insert; compilation runs outside it, so concurrent misses may
-        // compile the same source twice and keep the stored library. A
-        // poisoned lock compiles uncached rather than trusting the map.
-        let key = LibraryCacheKey {
+        // `options` (see `LibraryCacheKey`). The cache lock is held only to
+        // look up or insert. Concurrent misses on the same key are
+        // singleflighted: one leader compiles (holding no lock) and inserts
+        // into the cache before publishing, so followers and the next caller
+        // share that one library instead of compiling duplicates. A poisoned
+        // cache lock compiles uncached rather than trusting the map, exactly
+        // as before; a poisoned registry likewise bypasses singleflight.
+        let make_key = || LibraryCacheKey {
             source: source.into(),
             math_mode: options.mathMode(),
             math_floating_point_functions: options.mathFloatingPointFunctions(),
         };
+        let key = make_key();
         let compile = |uncached_source: &str| {
             self.device
                 .newLibraryWithSource_options_error(
@@ -300,22 +544,30 @@ impl NativeCompute {
             }
             Err(_) => return compile(source),
         }
-        let library = compile(source)?;
-        match self.libraries.lock() {
-            Ok(mut cache) => {
-                let room = cache.len() < MAX_CACHED_LIBRARIES;
-                Ok(match cache.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        Retained::clone(entry.into_mut())
+        let (library, _leader) = singleflight(
+            &self.library_in_flight,
+            key,
+            || {
+                let library = compile(source)?;
+                match self.libraries.lock() {
+                    Ok(mut cache) => {
+                        let room = cache.len() < MAX_CACHED_LIBRARIES;
+                        Ok(match cache.entry(make_key()) {
+                            std::collections::hash_map::Entry::Occupied(entry) => {
+                                Retained::clone(entry.into_mut())
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) if room => {
+                                Retained::clone(entry.insert(library))
+                            }
+                            std::collections::hash_map::Entry::Vacant(_) => library,
+                        })
                     }
-                    std::collections::hash_map::Entry::Vacant(entry) if room => {
-                        Retained::clone(entry.insert(library))
-                    }
-                    std::collections::hash_map::Entry::Vacant(_) => library,
-                })
-            }
-            Err(_) => Ok(library),
-        }
+                    Err(_) => Ok(library),
+                }
+            },
+            SingleflightPoison::CompileUncached,
+        )?;
+        Ok(library)
     }
 
     fn prepare_compute_pipeline(
@@ -328,89 +580,123 @@ impl NativeCompute {
         // compile options (safe math, precise functions, default language,
         // no macros) and unspecialized functions. Any configurable options
         // must become part of the key before they are used here.
-        let mut cache = self
-            .compute_pipelines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = cache.iter().position(|cached| {
-            cached.source.as_ref() == source
-                && cached.entry.as_ref() == entry
-                && cached.shader_validation == shader_validation
-        }) {
-            let cached = cache.remove(index).expect("position in the locked cache");
-            let pipeline = cached.pipeline.clone();
-            cache.push_back(cached);
-            return Ok((pipeline, 0.0, 0.0));
-        }
-
-        // Serialize cache misses in this context so concurrent requests for
-        // one key share the same build. The submission table is unlocked here.
-        let options = compile_options()?;
-        let library_start = Instant::now();
-        let library = self.compile_library(source, &options)?;
-        let library_seconds = library_start.elapsed().as_secs_f64();
-        let function = find_function(&library, entry)?;
-        let pipeline_start = Instant::now();
-        let pipeline = {
-            let mut archive_guard = self
-                .binary_archives
+        //
+        // The cache lock is held only for the lookup/touch below and for the
+        // insert/evict inside the leader closure. Compilation and pipeline
+        // creation run lock-free: concurrent requests for the same key are
+        // singleflighted onto one build, and different keys build in
+        // parallel (bounded inside Metal by
+        // `maximumConcurrentCompilationTaskCount`).
+        {
+            let mut cache = self
+                .compute_pipelines
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !archive_guard.is_empty() {
-                if archive_guard
-                    .iter()
-                    .any(|archive| archive.shader_validation() != shader_validation)
-                {
-                    return Err(MetalError::new(
-                        "prepare_compute_pipeline",
-                        "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
-                    ));
-                }
-                // Search every attached shard; harvest into the
-                // FNV-selected shard for this (source, entry) key.
-                let shard = crate::archive::shard_index(
-                    crate::archive::fnv1a_64(&[source.as_bytes(), entry.as_bytes()]),
-                    archive_guard.len(),
-                );
-                let built =
-                    crate::archive::PipelineBinaryArchive::compile_compute_pipeline_with_archives(
-                        &self.device,
-                        &function,
-                        &mut archive_guard[..],
-                    )?;
-                archive_guard[shard].add_compute_function(&function)?;
-                self.maybe_autosave_shard(&mut archive_guard[..], shard);
-                built
-            } else {
-                self.device
-                    .newComputePipelineStateWithFunction_error(&function)
-                    .map_err(|error| {
-                        MetalError::new(
-                            "newComputePipelineStateWithFunction",
-                            error.localizedDescription().to_string(),
-                        )
-                    })?
+            if let Some(index) = cache.iter().position(|cached| {
+                cached.source.as_ref() == source
+                    && cached.entry.as_ref() == entry
+                    && cached.shader_validation == shader_validation
+            }) {
+                let cached = cache.remove(index).expect("position in the locked cache");
+                let pipeline = cached.pipeline.clone();
+                cache.push_back(cached);
+                return Ok((pipeline, 0.0, 0.0));
             }
-        };
-        let pipeline_seconds = pipeline_start.elapsed().as_secs_f64();
-        if shader_validation {
-            verify_shader_validation(&pipeline)?;
         }
 
-        // Bound owned key text to 1 MiB. A valid oversized key can run
-        // uncached, so this budget does not alter source or entry validation.
-        if entry.len() <= MAX_SOURCE_BYTES.saturating_sub(source.len()) {
-            if cache.len() == MAX_CACHED_PIPELINES {
-                cache.pop_front();
-            }
-            cache.push_back(CachedPipeline {
-                source: source.into(),
-                entry: entry.into(),
-                shader_validation,
-                pipeline: pipeline.clone(),
-            });
-        }
-        Ok((pipeline, library_seconds, pipeline_seconds))
+        let key = ComputePipelineKey {
+            source: source.into(),
+            entry: entry.into(),
+            shader_validation,
+        };
+        let ((pipeline, library_seconds, pipeline_seconds), leader) = singleflight(
+            &self.compute_pipeline_in_flight,
+            key,
+            || -> Result<(ComputePipeline, f64, f64), MetalError> {
+                let options = compile_options()?;
+                let library_start = Instant::now();
+                let library = self.compile_library(source, &options)?;
+                let library_seconds = library_start.elapsed().as_secs_f64();
+                let function = find_function(&library, entry)?;
+                let pipeline_start = Instant::now();
+                let pipeline = {
+                    let mut archive_guard = self
+                        .binary_archives
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if archive_guard.is_empty() {
+                        // No archives attached: do not hold the archive lock
+                        // across creation.
+                        drop(archive_guard);
+                        self.device
+                            .newComputePipelineStateWithFunction_error(&function)
+                            .map_err(|error| {
+                                MetalError::new(
+                                    "newComputePipelineStateWithFunction",
+                                    error.localizedDescription().to_string(),
+                                )
+                            })?
+                    } else {
+                        if archive_guard
+                            .iter()
+                            .any(|archive| archive.shader_validation() != shader_validation)
+                        {
+                            return Err(MetalError::new(
+                                "prepare_compute_pipeline",
+                                "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
+                            ));
+                        }
+                        // Search every attached shard; harvest into the
+                        // FNV-selected shard for this (source, entry) key.
+                        let shard = crate::archive::shard_index(
+                            crate::archive::fnv1a_64(&[source.as_bytes(), entry.as_bytes()]),
+                            archive_guard.len(),
+                        );
+                        let built = crate::archive::PipelineBinaryArchive::compile_compute_pipeline_with_archives(
+                            &self.device,
+                            &function,
+                            &mut archive_guard[..],
+                        )?;
+                        archive_guard[shard].add_compute_function(&function)?;
+                        self.maybe_autosave_shard(&mut archive_guard[..], shard);
+                        built
+                    }
+                };
+                let pipeline_seconds = pipeline_start.elapsed().as_secs_f64();
+                if shader_validation {
+                    verify_shader_validation(&pipeline)?;
+                }
+
+                // Bound owned key text to 1 MiB. A valid oversized key can run
+                // uncached, so this budget does not alter source or entry validation.
+                // Eviction is unchanged: at capacity the least-recently-used
+                // front entry is dropped before the new back entry is pushed.
+                if entry.len() <= MAX_SOURCE_BYTES.saturating_sub(source.len()) {
+                    let mut cache = self
+                        .compute_pipelines
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if cache.len() == MAX_CACHED_PIPELINES {
+                        cache.pop_front();
+                    }
+                    cache.push_back(CachedPipeline {
+                        source: source.into(),
+                        entry: entry.into(),
+                        shader_validation,
+                        pipeline: pipeline.clone(),
+                    });
+                }
+                Ok((pipeline, library_seconds, pipeline_seconds))
+            },
+            SingleflightPoison::Recover,
+        )?;
+        // Followers reuse the leader's pipeline exactly like a cache hit
+        // under the old serialized lock, including zeroed stage timings.
+        Ok(if leader {
+            (pipeline, library_seconds, pipeline_seconds)
+        } else {
+            (pipeline, 0.0, 0.0)
+        })
     }
 
     fn pipeline_group_width_limit(
@@ -485,4 +771,245 @@ impl NativeCompute {
         })
     }
 
+}
+
+#[cfg(test)]
+mod singleflight_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestMap = Mutex<HashMap<String, Arc<SingleflightSlot<String>>>>;
+
+    /// Spin (bounded) until some thread is recorded as waiting on `key`'s
+    /// slot, so leader closures can release deterministically once a real
+    /// follower has joined -- no sleeps, no timing races.
+    fn wait_for_waiter(map: &TestMap, key: &str) {
+        for _ in 0..10_000_000 {
+            let slot = {
+                let guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.get(key).map(Arc::clone)
+            };
+            if slot.is_some_and(|slot| slot.waiter_count() > 0) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("no follower waiter appeared for key {key}");
+    }
+
+    fn wait_for_calls(calls: &AtomicUsize, expected: usize) {
+        for _ in 0..10_000_000 {
+            if calls.load(Ordering::SeqCst) >= expected {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("compile closure did not start");
+    }
+
+    #[test]
+    fn leader_compiles_once_and_followers_share_the_value() {
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let follower_calls = Arc::new(AtomicUsize::new(0));
+
+        let leader_map = Arc::clone(&map);
+        let leader_calls = Arc::clone(&calls);
+        let leader = std::thread::spawn(move || {
+            singleflight(
+                &leader_map,
+                "key".to_string(),
+                || {
+                    leader_calls.fetch_add(1, Ordering::SeqCst);
+                    wait_for_waiter(&leader_map, "key");
+                    Ok("compiled".to_string())
+                },
+                SingleflightPoison::Recover,
+            )
+        });
+        wait_for_calls(&calls, 1);
+
+        let follower_map = Arc::clone(&map);
+        let follower_counter = Arc::clone(&follower_calls);
+        let follower = std::thread::spawn(move || {
+            singleflight(
+                &follower_map,
+                "key".to_string(),
+                || {
+                    follower_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok("follower-compiled".to_string())
+                },
+                SingleflightPoison::Recover,
+            )
+        });
+
+        let (leader_value, leader_flag) = leader
+            .join()
+            .expect("leader thread panicked")
+            .expect("leader singleflight failed");
+        let (follower_value, follower_flag) = follower
+            .join()
+            .expect("follower thread panicked")
+            .expect("follower singleflight failed");
+        assert_eq!(leader_value, "compiled");
+        assert_eq!(follower_value, "compiled");
+        assert!(leader_flag);
+        assert!(!follower_flag);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(follower_calls.load(Ordering::SeqCst), 0);
+        assert!(map.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    }
+
+    #[test]
+    fn leader_error_is_shared_with_followers() {
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let leader_map = Arc::clone(&map);
+        let leader_calls = Arc::clone(&calls);
+        let leader = std::thread::spawn(move || {
+            singleflight(
+                &leader_map,
+                "key".to_string(),
+                || {
+                    leader_calls.fetch_add(1, Ordering::SeqCst);
+                    wait_for_waiter(&leader_map, "key");
+                    Err(MetalError::new("syntheticCompile", "synthetic failure"))
+                },
+                SingleflightPoison::Recover,
+            )
+        });
+        wait_for_calls(&calls, 1);
+
+        let follower_map = Arc::clone(&map);
+        let follower = std::thread::spawn(move || {
+            singleflight(
+                &follower_map,
+                "key".to_string(),
+                || Ok("follower-compiled".to_string()),
+                SingleflightPoison::Recover,
+            )
+        });
+
+        let leader_error = leader
+            .join()
+            .expect("leader thread panicked")
+            .expect_err("leader must fail");
+        let follower_error = follower
+            .join()
+            .expect("follower thread panicked")
+            .expect_err("follower must share the leader error");
+        assert_eq!(leader_error.operation, "syntheticCompile");
+        assert_eq!(leader_error.detail, "synthetic failure");
+        assert_eq!(follower_error.operation, leader_error.operation);
+        assert_eq!(follower_error.detail, leader_error.detail);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(map.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    }
+
+    #[test]
+    fn entry_removed_after_completion_and_keys_are_independent() {
+        let map: TestMap = Mutex::new(HashMap::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let compile = |calls: &AtomicUsize| -> Result<String, MetalError> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok("value".to_string())
+        };
+        // Same key sequentially: singleflight is not a cache, so the second
+        // call compiles again after the first entry was removed.
+        let (first, _) = singleflight(&map, "a".to_string(), || compile(&calls), SingleflightPoison::Recover)
+            .expect("first call failed");
+        let (second, _) = singleflight(&map, "a".to_string(), || compile(&calls), SingleflightPoison::Recover)
+            .expect("second call failed");
+        let (other, _) = singleflight(&map, "b".to_string(), || compile(&calls), SingleflightPoison::Recover)
+            .expect("other-key call failed");
+        assert_eq!(first, "value");
+        assert_eq!(second, "value");
+        assert_eq!(other, "value");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(map.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    }
+
+    #[test]
+    fn leader_panic_wakes_followers_and_removes_the_entry() {
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let leader_map = Arc::clone(&map);
+        let leader_calls = Arc::clone(&calls);
+        let leader = std::thread::spawn(move || {
+            singleflight(
+                &leader_map,
+                "key".to_string(),
+                || -> Result<String, MetalError> {
+                    leader_calls.fetch_add(1, Ordering::SeqCst);
+                    wait_for_waiter(&leader_map, "key");
+                    panic!("synthetic leader panic");
+                },
+                SingleflightPoison::Recover,
+            )
+        });
+        wait_for_calls(&calls, 1);
+
+        let follower_map = Arc::clone(&map);
+        let follower = std::thread::spawn(move || {
+            singleflight(
+                &follower_map,
+                "key".to_string(),
+                || Ok("follower-compiled".to_string()),
+                SingleflightPoison::Recover,
+            )
+        });
+
+        assert!(leader.join().is_err(), "leader panic must propagate");
+        let follower_error = follower
+            .join()
+            .expect("follower thread panicked")
+            .expect_err("follower must get the leader-panic error, not hang");
+        assert_eq!(follower_error.operation, "singleflight");
+        assert!(follower_error.detail.contains("panicked"), "{follower_error}");
+        assert!(map.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    }
+
+    #[test]
+    fn poisoned_registry_recovers_or_bypasses_per_policy() {
+        // Poison in place: panic while holding the registry lock (caught so
+        // the test thread survives).
+        let recover_map: TestMap = Mutex::new(HashMap::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = recover_map.lock().expect("lock before poisoning");
+            panic!("synthetic poisoning panic");
+        }));
+        assert!(recover_map.is_poisoned());
+        let (value, leader) = singleflight(
+            &recover_map,
+            "key".to_string(),
+            || Ok("recovered".to_string()),
+            SingleflightPoison::Recover,
+        )
+        .expect("recovered singleflight failed");
+        assert_eq!(value, "recovered");
+        assert!(leader);
+
+        let bypass_map: TestMap = Mutex::new(HashMap::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = bypass_map.lock().expect("lock before poisoning");
+            panic!("synthetic poisoning panic");
+        }));
+        assert!(bypass_map.is_poisoned());
+        let (value, leader) = singleflight(
+            &bypass_map,
+            "key".to_string(),
+            || Ok("bypassed".to_string()),
+            SingleflightPoison::CompileUncached,
+        )
+        .expect("bypass singleflight failed");
+        assert_eq!(value, "bypassed");
+        assert!(leader);
+        // Bypass never registers, so the map stays empty once recovered.
+        assert!(bypass_map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+    }
 }

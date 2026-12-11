@@ -299,6 +299,17 @@ pub struct PresentationStats {
     pub min_present_delta_ns: u64,
     /// Largest on-glass present gap seen, in nanoseconds.
     pub max_present_delta_ns: u64,
+    /// Mean on-glass present gap, in nanoseconds: the cumulative delta sum
+    /// divided by the delta count at snapshot time, or 0 when no delta has
+    /// been recorded yet. Unlike `max_present_delta_ns`, a single startup
+    /// stall cannot poison this value forever.
+    pub mean_present_delta_ns: u64,
+    /// Counts of on-glass present gaps by duration bucket, in nanoseconds:
+    /// `[0]` < 20 ms, `[1]` 20–28 ms, `[2]` 28–38 ms, `[3]` 38–50 ms
+    /// (50 ms inclusive), `[4]` > 50 ms. The entries sum to the number of
+    /// deltas recorded; the bucket containing 33⅓ ms (`[2]`) is the 30 Hz
+    /// cadence bucket when pacing is active.
+    pub present_delta_buckets: [u64; 5],
 }
 
 impl PresentationStats {
@@ -323,6 +334,28 @@ struct PresentedTiming {
     last_delta_ns: AtomicU64,
     min_delta_ns: AtomicU64,
     max_delta_ns: AtomicU64,
+    delta_sum_ns: AtomicU64,
+    delta_count: AtomicU64,
+    delta_buckets: [AtomicU64; 5],
+}
+
+/// Bucket index for an on-glass present gap, in nanoseconds:
+/// `< 20 ms`, `20–28 ms`, `28–38 ms`, `38–50 ms`, `> 50 ms`. Lower bounds
+/// are inclusive; the 38–50 ms bucket also includes exactly 50 ms, so only
+/// gaps strictly greater than 50 ms land in the last bucket.
+const fn present_delta_bucket(delta_ns: u64) -> usize {
+    const MS: u64 = 1_000_000;
+    if delta_ns < 20 * MS {
+        0
+    } else if delta_ns < 28 * MS {
+        1
+    } else if delta_ns < 38 * MS {
+        2
+    } else if delta_ns <= 50 * MS {
+        3
+    } else {
+        4
+    }
 }
 
 impl PresentedTiming {
@@ -335,6 +368,15 @@ impl PresentedTiming {
             // Sentinel: no delta recorded yet (see `snapshot_into`).
             min_delta_ns: AtomicU64::new(u64::MAX),
             max_delta_ns: AtomicU64::new(0),
+            delta_sum_ns: AtomicU64::new(0),
+            delta_count: AtomicU64::new(0),
+            delta_buckets: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
         }
     }
 
@@ -369,6 +411,10 @@ impl PresentedTiming {
         self.last_delta_ns.store(delta_ns, Ordering::Relaxed);
         self.min_delta_ns.fetch_min(delta_ns, Ordering::Relaxed);
         self.max_delta_ns.fetch_max(delta_ns, Ordering::Relaxed);
+        self.delta_sum_ns.fetch_add(delta_ns, Ordering::Relaxed);
+        self.delta_count.fetch_add(1, Ordering::Relaxed);
+        self.delta_buckets[present_delta_bucket(delta_ns)]
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot_into(&self, stats: &mut PresentationStats) {
@@ -384,6 +430,21 @@ impl PresentedTiming {
         } else {
             self.min_delta_ns.load(Ordering::Relaxed)
         };
+        // Mean is derived here, at snapshot time, from the cumulative sum
+        // and count; `checked_div` yields 0 when no delta was recorded.
+        let delta_count = self.delta_count.load(Ordering::Relaxed);
+        stats.mean_present_delta_ns = self
+            .delta_sum_ns
+            .load(Ordering::Relaxed)
+            .checked_div(delta_count)
+            .unwrap_or(0);
+        for (count, bucket) in stats
+            .present_delta_buckets
+            .iter_mut()
+            .zip(self.delta_buckets.iter())
+        {
+            *count = bucket.load(Ordering::Relaxed);
+        }
     }
 }
 
@@ -503,6 +564,27 @@ pub struct PresentedFrame {
     pub sequence: u64,
     pub texture: Retained<ProtocolObject<dyn MTLTexture>>,
 }
+
+/// A retained GPU texture handed to the present path as a frame source
+/// (see [`PresentFrame::encode_present_texture`]). Alias so CLI-side
+/// observer types can name the source without depending on
+/// `objc2-metal` directly. The caller retains the texture until the
+/// presenting command buffer completes; see the ordering obligations
+/// on `encode_present_texture`.
+pub struct TextureFrameSource(pub Retained<ProtocolObject<dyn MTLTexture>>);
+
+impl Clone for TextureFrameSource {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+// SAFETY: MTLTexture objects are thread-safe for retain/release and for
+// encoder use; the only cross-thread sharing of this wrapper is through
+// the present-window mailbox lock, and the texture is retained until the
+// presenting command buffer completes (see encode_present_texture).
+unsafe impl Send for TextureFrameSource {}
+unsafe impl Sync for TextureFrameSource {}
 
 impl NativeCompute {
     /// Create a headless presenter with a bounded ring of shared RGBA8 textures.
@@ -1007,6 +1089,27 @@ impl MetalPresenter {
                 command,
             })
         })
+    }
+
+    /// Present one caller-supplied GPU texture with zero CPU frame
+    /// copies: acquire a frame, encode it from `source` via
+    /// [`PresentFrame::encode_present_texture`], and finish it. The
+    /// acquisition/retirement and present semantics are exactly
+    /// [`Self::acquire_frame`]'s plus `finish`'s; callers that need to
+    /// count a failed drawable acquisition themselves (the window
+    /// mailbox loop) should use those two steps directly instead.
+    ///
+    /// See `encode_present_texture` for the source validation rules and
+    /// the caller's retention/ordering obligations.
+    pub fn present_texture(
+        &mut self,
+        source: &ProtocolObject<dyn MTLTexture>,
+        filter: UpscaleFilter,
+        aspect_fit: Option<(usize, usize)>,
+    ) -> Result<PresentedFrame, MetalError> {
+        let mut frame = self.acquire_frame()?;
+        frame.encode_present_texture(source, filter, aspect_fit)?;
+        frame.finish()
     }
 
     /// Highest contiguous frame number with both a signaled event and a
@@ -1575,8 +1678,7 @@ impl PresentFrame<'_> {
         // be in the source usage; otherwise the conventional quad
         // samples the source, exactly like a spatial encode failure in
         // the bytes path.
-        let mut sampled_texture: Retained<ProtocolObject<dyn MTLTexture>> =
-            Message::retain(source);
+        let mut sampled_texture: Retained<ProtocolObject<dyn MTLTexture>> = Message::retain(source);
         if self.presenter.metalfx_mode == MetalFxMode::Spatial {
             let config = MetalFxSpatialConfig::new(
                 (src_width, src_height),
@@ -1586,13 +1688,8 @@ impl PresentFrame<'_> {
                 .presenter
                 .spatial_stage
                 .ensure(&self.presenter.device, config)
-                && source
-                    .usage()
-                    .contains(prepared.required_color_usage)
-                && self
-                    .presenter
-                    .spatial_stage
-                    .encode(&self.command, source)
+                && source.usage().contains(prepared.required_color_usage)
+                && self.presenter.spatial_stage.encode(&self.command, source)
             {
                 sampled_texture = prepared.output_texture.clone();
             }
@@ -1609,8 +1706,11 @@ impl PresentFrame<'_> {
         );
         if route == PresentTextureRoute::Blit {
             self.encode_present_blit(source)?;
-            self.presenter.stats.texture_frames_presented =
-                self.presenter.stats.texture_frames_presented.saturating_add(1);
+            self.presenter.stats.texture_frames_presented = self
+                .presenter
+                .stats
+                .texture_frames_presented
+                .saturating_add(1);
             self.presenter.stats.texture_blit_frames_presented = self
                 .presenter
                 .stats
@@ -1622,8 +1722,7 @@ impl PresentFrame<'_> {
                 .stats
                 .total_encode_ns
                 .saturating_add(elapsed_ns);
-            self.presenter.stats.max_encode_ns =
-                self.presenter.stats.max_encode_ns.max(elapsed_ns);
+            self.presenter.stats.max_encode_ns = self.presenter.stats.max_encode_ns.max(elapsed_ns);
             self.presenter.stats.last_source_extent = (src_width, src_height);
             self.presenter.stats.last_target_extent = (dst_width, dst_height);
             return Ok(stage);
@@ -1638,8 +1737,11 @@ impl PresentFrame<'_> {
             (src_width, src_height),
             (dst_width, dst_height),
         )?;
-        self.presenter.stats.texture_frames_presented =
-            self.presenter.stats.texture_frames_presented.saturating_add(1);
+        self.presenter.stats.texture_frames_presented = self
+            .presenter
+            .stats
+            .texture_frames_presented
+            .saturating_add(1);
         Ok(stage)
     }
 
@@ -1778,6 +1880,127 @@ impl PresentFrame<'_> {
 /// testable without a GPU.
 fn timed_pacing_allowed(present_30hz_pacing: bool, display_link_active: bool) -> bool {
     present_30hz_pacing && !display_link_active
+}
+
+/// Primitive facts about a candidate texture source, gathered from the
+/// live `MTLTexture` by `PresentFrame::encode_present_texture` and
+/// judged by [`validate_texture_source`]. Splitting collection from
+/// judgement keeps every refusal testable without a GPU.
+struct TextureSourceFacts {
+    same_device: bool,
+    is_target_itself: bool,
+    is_framebuffer_only: bool,
+    is_memoryless: bool,
+    has_shader_read: bool,
+    is_2d: bool,
+    sample_count: usize,
+    array_length: usize,
+    depth: usize,
+    mip_levels: usize,
+    width: usize,
+    height: usize,
+    format: MTLPixelFormat,
+}
+
+/// Refuse a texture source the present quad/blit cannot legally sample.
+/// Rules mirror the documented `MTLTexture` contracts: textures from a
+/// `CAMetalLayer` drawable may be framebuffer-only, and such a texture
+/// "can only be used with a MTLAttachmentDescriptor, and cannot be used
+/// as a texture argument for MTLRenderCommandEncoder,
+/// MTLBlitCommandEncoder, or MTLComputeCommandEncoder" (MTLTexture.h);
+/// memoryless textures have no backing storage and blits against them
+/// are disallowed (MTLResource.h); sampling requires the
+/// `MTLTextureUsageShaderRead` usage bit (MTLTexture.h). Depth/stencil
+/// formats are refused because the present fragment declares
+/// `texture2d<float>`, which cannot sample them; the extent rule is the
+/// same bounded contract as the bytes path.
+fn validate_texture_source(facts: &TextureSourceFacts) -> Result<(), MetalError> {
+    let refusal = |detail: &str| {
+        MetalError::new(
+            "encode_present_texture",
+            format!("texture source refused: {detail}"),
+        )
+    };
+    if !facts.same_device {
+        return Err(refusal("source device is not the presenter device"));
+    }
+    if facts.is_target_itself {
+        return Err(refusal("source is this frame's own render target"));
+    }
+    if facts.is_framebuffer_only {
+        return Err(refusal(
+            "source is framebuffer-only (layer drawable textures cannot be sampled or blitted)",
+        ));
+    }
+    if facts.is_memoryless {
+        return Err(refusal(
+            "source uses memoryless storage (no backing, blits disallowed)",
+        ));
+    }
+    if !facts.has_shader_read {
+        return Err(refusal(
+            "source usage lacks MTLTextureUsageShaderRead (the present quad samples it)",
+        ));
+    }
+    if !facts.is_2d
+        || facts.sample_count != 1
+        || facts.array_length != 1
+        || facts.depth != 1
+        || facts.mip_levels == 0
+    {
+        return Err(refusal(
+            "source must be a single-sample, single-slice 2D texture with a level 0",
+        ));
+    }
+    if matches!(
+        facts.format,
+        MTLPixelFormat::Depth32Float
+            | MTLPixelFormat::Depth32Float_Stencil8
+            | MTLPixelFormat::Depth24Unorm_Stencil8
+            | MTLPixelFormat::X32_Stencil8
+    ) {
+        return Err(refusal(
+            "source pixel format is depth/stencil; the present quad samples texture2d<float>",
+        ));
+    }
+    validate_present_extent(facts.width, facts.height)
+        .map_err(|_| refusal("source extent is outside the bounded presentation contract"))
+}
+
+/// How a validated texture source reaches the target: a GPU blit when
+/// the documented whole-surface prerequisites hold, otherwise the
+/// sampling quad (which also performs format conversion).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentTextureRoute {
+    Blit,
+    Quad,
+}
+
+/// Pure route decision for [`PresentFrame::encode_present_texture`]:
+/// blit only on identical format and extent, a full-target viewport
+/// (no letterbox/crop), a non-framebuffer-only target (layer drawables
+/// are framebuffer-only render attachments, never blit destinations),
+/// and when the sampled texture is still the caller's source (not a
+/// MetalFX spatial intermediate, which the quad must sample instead).
+fn present_texture_route(
+    source_format: MTLPixelFormat,
+    target_format: MTLPixelFormat,
+    source_extent: (usize, usize),
+    target_extent: (usize, usize),
+    viewport_is_full_target: bool,
+    target_is_framebuffer_only: bool,
+    sampled_is_source: bool,
+) -> PresentTextureRoute {
+    if source_format == target_format
+        && source_extent == target_extent
+        && viewport_is_full_target
+        && !target_is_framebuffer_only
+        && sampled_is_source
+    {
+        PresentTextureRoute::Blit
+    } else {
+        PresentTextureRoute::Quad
+    }
 }
 
 /// Presenter MetalFX mode from `XENORA_METALFX`, read once at construction
@@ -2060,6 +2283,244 @@ mod tests {
             error
                 .to_string()
                 .contains("drawable does not match configured device, format or extent")
+        );
+    }
+
+    fn valid_texture_source_facts() -> TextureSourceFacts {
+        TextureSourceFacts {
+            same_device: true,
+            is_target_itself: false,
+            is_framebuffer_only: false,
+            is_memoryless: false,
+            has_shader_read: true,
+            is_2d: true,
+            sample_count: 1,
+            array_length: 1,
+            depth: 1,
+            mip_levels: 1,
+            width: 64,
+            height: 64,
+            format: MTLPixelFormat::RGBA8Unorm,
+        }
+    }
+
+    #[test]
+    fn texture_source_validation_accepts_sampleable_source_and_refuses_each_contract_break() {
+        // The happy shape (a shared ShaderRead RGBA8 2D texture on the
+        // presenter's device) passes.
+        assert!(validate_texture_source(&valid_texture_source_facts()).is_ok());
+
+        let refusals: &[(&str, fn(&mut TextureSourceFacts))] = &[
+            ("source device is not the presenter device", |f| {
+                f.same_device = false
+            }),
+            ("source is this frame's own render target", |f| {
+                f.is_target_itself = true
+            }),
+            ("framebuffer-only", |f| f.is_framebuffer_only = true),
+            ("memoryless", |f| f.is_memoryless = true),
+            ("lacks MTLTextureUsageShaderRead", |f| {
+                f.has_shader_read = false
+            }),
+            ("single-sample", |f| f.is_2d = false),
+            ("single-sample", |f| f.sample_count = 4),
+            ("single-sample", |f| f.array_length = 2),
+            ("single-sample", |f| f.depth = 2),
+            ("single-sample", |f| f.mip_levels = 0),
+            ("depth/stencil", |f| {
+                f.format = MTLPixelFormat::Depth32Float_Stencil8
+            }),
+            ("outside the bounded presentation contract", |f| f.width = 0),
+            ("outside the bounded presentation contract", |f| {
+                f.height = MAX_PRESENT_DIMENSION + 1
+            }),
+        ];
+        for (expected, mutate) in refusals {
+            let mut facts = valid_texture_source_facts();
+            mutate(&mut facts);
+            let error = validate_texture_source(&facts).unwrap_err();
+            assert_eq!(error.operation, "encode_present_texture");
+            assert!(
+                error.to_string().contains(expected),
+                "expected refusal containing {expected:?}, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn texture_present_route_blits_only_on_identical_format_extent_full_viewport() {
+        let rgba = MTLPixelFormat::RGBA8Unorm;
+        let bgra = MTLPixelFormat::BGRA8Unorm;
+        // Identical format/extent, full viewport, blit-able target,
+        // sampled texture is the caller's source: the GPU blit route.
+        assert_eq!(
+            present_texture_route(rgba, rgba, (64, 64), (64, 64), true, false, true),
+            PresentTextureRoute::Blit
+        );
+        // Layer drawable targets are framebuffer-only: quad (which is
+        // also a render attachment and therefore legal there).
+        assert_eq!(
+            present_texture_route(bgra, bgra, (64, 64), (64, 64), true, true, true),
+            PresentTextureRoute::Quad
+        );
+        // Format conversion (RGBA8 source into BGRA8 drawable) is the
+        // quad's job.
+        assert_eq!(
+            present_texture_route(rgba, bgra, (64, 64), (64, 64), true, false, true),
+            PresentTextureRoute::Quad
+        );
+        // Scaling and letterboxing need the quad's viewport/scissor.
+        assert_eq!(
+            present_texture_route(rgba, rgba, (32, 32), (64, 64), true, false, true),
+            PresentTextureRoute::Quad
+        );
+        assert_eq!(
+            present_texture_route(rgba, rgba, (64, 64), (128, 64), false, false, true),
+            PresentTextureRoute::Quad
+        );
+        // A MetalFX spatial intermediate must be sampled, not blitted.
+        assert_eq!(
+            present_texture_route(rgba, rgba, (64, 64), (64, 64), true, false, false),
+            PresentTextureRoute::Quad
+        );
+    }
+
+    fn shared_rgba8_source(
+        gpu: &NativeCompute,
+        width: usize,
+        height: usize,
+        usage: MTLTextureUsage,
+        pixels: &[u8],
+    ) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        // SAFETY: dimensions are small literals at the call sites and
+        // RGBA8Unorm is valid on all Apple GPUs.
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                PRESENT_PIXEL_FORMAT,
+                width,
+                height,
+                false,
+            )
+        };
+        descriptor.setStorageMode(MTLStorageMode::Shared);
+        descriptor.setUsage(usage);
+        let texture = gpu
+            .device()
+            .newTextureWithDescriptor(&descriptor)
+            .expect("source texture allocation");
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        let ptr = NonNull::new(pixels.as_ptr().cast_mut().cast::<c_void>()).unwrap();
+        // SAFETY: `pixels` is exactly width*height*4 tightly packed bytes.
+        unsafe {
+            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, width * 4);
+        }
+        texture
+    }
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn texture_present_scales_source_without_uploading_through_source_ring() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(8, 4).unwrap();
+        let mut source_pixels = vec![0u8; 4 * 2 * 4];
+        for (index, px) in source_pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[(index * 32) as u8, 128, 255 - (index * 16) as u8, 255]);
+        }
+        let source = shared_rgba8_source(
+            &gpu,
+            4,
+            2,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+            &source_pixels,
+        );
+        let presented = presenter
+            .present_texture(&source, UpscaleFilter::Bilinear, Some((16, 9)))
+            .unwrap();
+        presenter.flush().unwrap();
+        let stats = presenter.stats();
+        assert_eq!(stats.texture_frames_presented, 1);
+        assert_eq!(stats.texture_blit_frames_presented, 0);
+        // No reusable source texture was allocated or reused: the
+        // caller's texture was sampled in place.
+        assert_eq!(stats.source_texture_allocations, 0);
+        assert_eq!(stats.source_texture_reuses, 0);
+        // SAFETY: `flush` completed every submitted frame writing the
+        // retained ring texture, and no later acquire can reuse it yet.
+        let read = unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, 8, 4) }.unwrap();
+        assert_eq!(read.len(), 8 * 4 * 4);
+        assert!(read.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert!(read.iter().any(|&byte| byte != 0));
+    }
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn texture_present_blits_identical_extent_headless_target() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(8, 4).unwrap();
+        let mut source_pixels = vec![0u8; 8 * 4 * 4];
+        for (index, px) in source_pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[(index * 7) as u8, (index * 13) as u8, 200, 255]);
+        }
+        let source = shared_rgba8_source(
+            &gpu,
+            8,
+            4,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+            &source_pixels,
+        );
+        let presented = presenter
+            .present_texture(&source, UpscaleFilter::Bilinear, None)
+            .unwrap();
+        presenter.flush().unwrap();
+        let stats = presenter.stats();
+        assert_eq!(stats.texture_frames_presented, 1);
+        assert_eq!(stats.texture_blit_frames_presented, 1);
+        assert_eq!(stats.source_texture_allocations, 0);
+        // SAFETY: `flush` completed the blit into the retained ring
+        // texture, and no later acquire can reuse it yet.
+        let read = unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, 8, 4) }.unwrap();
+        assert_eq!(read, source_pixels);
+    }
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn texture_present_refuses_sources_the_quad_cannot_sample() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
+        // A render-target-only texture (the usage `render_rgba8`
+        // allocates its readback targets with) lacks ShaderRead: the
+        // present quad must refuse it, not feed it to the sampler.
+        let unreadable = shared_rgba8_source(&gpu, 4, 4, MTLTextureUsage::RenderTarget, &[0u8; 64]);
+        let Err(error) = presenter.present_texture(&unreadable, UpscaleFilter::Bilinear, None)
+        else {
+            panic!("unreadable source must be refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("lacks MTLTextureUsageShaderRead"),
+            "{error}"
+        );
+
+        // The frame's own target can never be its sample source.
+        let mut frame = presenter.acquire_frame().unwrap();
+        let own_target: Retained<ProtocolObject<dyn MTLTexture>> = Message::retain(frame.texture());
+        let Err(error) = frame.encode_present_texture(&own_target, UpscaleFilter::Bilinear, None)
+        else {
+            panic!("own-target source must be refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("source is this frame's own render target"),
+            "{error}"
         );
     }
 }

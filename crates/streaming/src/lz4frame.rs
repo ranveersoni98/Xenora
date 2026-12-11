@@ -438,6 +438,7 @@ mod tests {
             (b"\x14A\x01\x00\x50BCDEF", b"", b"AAAAAAAAABCDEF"),
             (b"\x24AB\x02\x00\x50CDEFG", b"", b"ABABABABABCDEFG"),
             (b"\x04\x03\x00\x5012345", b"abc", b"abcabcab12345"),
+            (b"\x14d\x04\x00\x5012345", b"abc", b"dabcdabcd12345"),
             (
                 b"\x84abcdefgh\x08\x00\x50IJKLM",
                 b"",

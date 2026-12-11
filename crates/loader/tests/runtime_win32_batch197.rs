@@ -139,7 +139,11 @@ fn registry_roundtrip() {
     let value = p + 384;
     let len = p + 512;
     let dst = p + 640;
-    assert_eq!(g.call("RegOpenCurrentUser", &[3, out]), 0);
+    // Query, set and enumerate: the batch's original mask 3 lacked
+    // KEY_ENUMERATE_SUB_KEYS, which the dedicated registry-enum witness pins
+    // as required for enumeration (the Windows contract). The roundtrip
+    // premise is repaired, not relaxed: enumeration still fails without it.
+    assert_eq!(g.call("RegOpenCurrentUser", &[1 | 2 | 8, out]), 0);
     let h = g.memory.read_u64(out).unwrap();
     put(&mut g, p, "Batch197");
     put(&mut g, name, "Value");

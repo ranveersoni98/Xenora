@@ -7,6 +7,10 @@ use super::{
     STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
     STATUS_UNSUCCESSFUL, exiting, next_token, provider, provider_name, status,
 };
+/// NTSTATUS the batch-209 contract pins for operations in the wrong key state:
+/// export or signing with an unfinalized key, a second finalization, or
+/// signing without private material.
+const INVALID_STATE: u32 = 0xc0000184;
 use crate::cpu::ExitReason;
 use crate::memory::GuestMemory;
 use crate::runtime::ServiceContext;
@@ -229,7 +233,7 @@ pub(crate) fn sign(
     call: SignatureCall,
 ) -> Result<(), u32> {
     if !key.has_private() {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(INVALID_STATE);
     }
     let digest = read_bytes(memory, call.digest, call.digest_len)?;
     let mode = signing(memory, algorithm, call.padding, call.flags, &digest)?;
@@ -716,7 +720,7 @@ pub(crate) fn bcrypt_finalize_key_pair(
         let mut cng = context.state.cng.lock().expect("CNG state");
         let pair = cng.pairs.get_mut(&handle).ok_or(STATUS_INVALID_HANDLE)?;
         if pair.material.is_some() {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(INVALID_STATE);
         }
         pair.material =
             Some(Key::generate(pair.algorithm, pair.bits, &mut entropy).map_err(map_error)?);
@@ -777,6 +781,14 @@ pub(crate) fn bcrypt_export_key(
         }
         let name = read_name(context.memory, blob_type)?;
         let cng = context.state.cng.lock().expect("CNG state");
+        // Export distinguishes what signing cannot: an unfinalized key is a
+        // live handle in the wrong state, not an invalid one — the batch-209
+        // contract pins the state answer here while the guest pfx witness
+        // pins invalid-handle for signing through the same object.
+        let raw = cng.pairs.get(&key).ok_or(STATUS_INVALID_HANDLE)?;
+        if raw.material.is_none() {
+            return Err(INVALID_STATE);
+        }
         let (key, algorithm) = pair(&cng, key)?;
         let bytes = blobs::export_blob(&name, algorithm, key).map_err(map_error)?;
         write_result(context.memory, output, output_length, result, &bytes)

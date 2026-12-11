@@ -10,6 +10,7 @@ impl GraphicsContext {
             | Descriptor::RawBufferUav { resource, .. }
             | Descriptor::R16UintBufferSrv { resource, .. }
             | Descriptor::R32UintBufferSrv { resource, .. }
+            | Descriptor::R8UintBufferSrv { resource, .. }
             | Descriptor::StructuredBufferSrv { resource, .. }
             | Descriptor::LargeTextureSrv { resource, .. }
             | Descriptor::PhoenixV17MsaaSrv { resource, .. } => Some(resource),

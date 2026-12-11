@@ -511,6 +511,25 @@ fn new_rtv_heap_core(
         match allocate(m, &mut o, Kind::ViewHeap, h, Some(a.rcx), vt) {
             Ok(Some(ptr)) => {
                 o.0.get_mut(&ptr).ok_or(FAULT)?.descriptor_backing = backing;
+                if cpu_address == 0 {
+                    // Synthetic handle bases are not guest mappings; console
+                    // guests write descriptor structs directly into heap
+                    // memory, so map the handle range (best-effort: host
+                    // slots stay authoritative for binds).
+                    let base = u64::from(h.id) << 32;
+                    let span = u64::from(count) * 32;
+                    if let Ok(size) = usize::try_from(span) {
+                        if let Err(e) = m.map_region(
+                            base,
+                            size,
+                            crate::memory::MemoryPermissions::READ_WRITE,
+                        ) {
+                            eprintln!(
+                                "[descriptor-heap] guest mapping skipped base={base:#x} span={span:#x}: {e:?}"
+                            );
+                        }
+                    }
+                }
                 m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
                 return Ok(0);
             }
@@ -588,6 +607,21 @@ fn new_rtv_heap_core(
         slots,
     });
     o.0.get_mut(&ptr).unwrap().descriptor_backing = backing;
+    if cpu_address == 0 {
+        // Token bases are synthetic handles, not guest mappings; map the
+        // range best-effort so direct guest writes do not fault.
+        if let Ok(size) = usize::try_from(span) {
+            if let Err(e) = m.map_region(
+                base,
+                size,
+                crate::memory::MemoryPermissions::READ_WRITE,
+            ) {
+                eprintln!(
+                    "[descriptor-heap] guest mapping skipped base={base:#x} span={span:#x}: {e:?}"
+                );
+            }
+        }
+    }
     m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
     Ok(0)
 }

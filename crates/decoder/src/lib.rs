@@ -1642,7 +1642,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             }
             _ => {}
         }
-        let (src, len) = vector_src0(first, bytes, op.assembly_name())?;
+        let (src, len) = vop1_unary_src0(op, first, bytes)?;
         return Ok((Instruction::VectorUnary { op, dst, src }, len));
     }
     if let Some(op) = VectorSwapOp::from_word(first) {
@@ -2670,6 +2670,71 @@ fn vector_compare(
     }
     let (src0, len) = vector_src0(first, bytes, mnemonic)?;
     Ok((Instruction::VectorCompare { op, src0, src1 }, len))
+}
+
+/// SRC0 selectors from guide Table 20 that the VOP1 path resolves itself.
+const VCC_HI: u32 = 107;
+const M0: u32 = 124;
+const NULL_SOURCE: u32 = 125;
+
+/// The SRC0 of a VOP1 unary form. On top of the generic vector sources it
+/// carries the classes Table 20 gives for VOP1 alone: `vcc_hi`, `m0`, `null`
+/// and the nine inline floats, whose bit pattern follows the source width.
+fn vop1_unary_src0(
+    op: VectorUnaryOp,
+    first: u32,
+    bytes: &[u8],
+) -> Result<(VectorSource, u8), DecodeErrorKind> {
+    let selector = first & 0x1ff;
+    if let Some(bits) = vop1_inline_float(op.semantics().operands, selector) {
+        return Ok((VectorSource::Immediate(bits), 4));
+    }
+    match selector {
+        VCC_HI => Ok((VectorSource::Scalar(VCC_HI as u8), 4)),
+        M0 => Ok((VectorSource::Scalar(M0 as u8), 4)),
+        NULL_SOURCE => Ok((VectorSource::Immediate(0), 4)),
+        _ => vector_src0(first, bytes, op.assembly_name()),
+    }
+}
+
+/// Inline float SRC0 selectors 240-248 (guide Table 20): one binary32 bit
+/// pattern when the form reads a binary32 source, the binary16 pattern when
+/// the form reads a binary16 source. Integer-source rules reject them.
+fn vop1_inline_float(rule: OperandRule, selector: u32) -> Option<u32> {
+    let half = match rule {
+        OperandRule::Vop1F32 | OperandRule::Vop1HalfFromF32 => false,
+        OperandRule::Vop1HalfToF32 | OperandRule::Vop1HalfToInt | OperandRule::Vop1HalfRound => {
+            true
+        }
+        _ => return None,
+    };
+    let single = match selector {
+        240 => 0x3f00_0000, // +0.5
+        241 => 0xbf00_0000, // -0.5
+        242 => 0x3f80_0000, // +1.0
+        243 => 0xbf80_0000, // -1.0
+        244 => 0x4000_0000, // +2.0
+        245 => 0xc000_0000, // -2.0
+        246 => 0x4080_0000, // +4.0
+        247 => 0xc080_0000, // -4.0
+        248 => 0x3e22_f983, // 1/(2*pi)
+        _ => return None,
+    };
+    if !half {
+        return Some(single);
+    }
+    Some(match selector {
+        240 => 0x3800,
+        241 => 0xb800,
+        242 => 0x3c00,
+        243 => 0xbc00,
+        244 => 0x4000,
+        245 => 0xc000,
+        246 => 0x4400,
+        247 => 0xc400,
+        // Guide Table 20 pins the binary16 pattern of 1/(2*pi).
+        _ => 0x3118,
+    })
 }
 
 /// The 9-bit SRC0 of a VOP1, VOP2 or VOPC word: a VGPR, `s0-s105`, `vcc_lo`,

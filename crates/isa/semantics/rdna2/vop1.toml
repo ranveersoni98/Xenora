@@ -6,9 +6,10 @@ family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vector_source" }]
 max_literals = 1
-unsupported = [
-  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_float_inline", "src_special",
-]
+unsupported = ["src_exec", "src_float_inline", "src_special"]
+# Guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temporaries. The
+# fixture ABI runs no trap handler, so no TTMP value exists to read.
+illegal = { src_ttmp = "guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps" }
 
 # Both operands are read and written by swap; SRC0 must select a VGPR.
 [operand_rules.vop1_swap]
@@ -16,10 +17,21 @@ family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vgpr" }]
 max_literals = 0
-unsupported = [
-  "src_sgpr", "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-  "src_float_inline", "src_special", "src_literal",
-]
+# Guide 12.8 printed page 149: V_SWAP_B32 writes S0 back, so only a VGPR is a
+# legal SRC0. Every scalar, inline, literal and special selector is rejected.
+unsupported = []
+
+[operand_rules.vop1_swap.illegal]
+src_sgpr = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_vcc = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_exec = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_m0 = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_ttmp = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_null = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_inline = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_float_inline = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_special = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
+src_literal = "guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR"
 
 [[form]]
 name = "V_NOT_B32"
@@ -134,10 +146,8 @@ family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vector_source" }]
 max_literals = 1
-unsupported = [
-  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline", "src_float_inline",
-  "src_special", "src_nan",
-]
+unsupported = ["src_exec", "src_inline", "src_special", "src_nan"]
+illegal = { src_ttmp = "guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps" }
 
 [[form]]
 name = "V_TRUNC_F32"
@@ -328,30 +338,24 @@ family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vector_source" }]
 max_literals = 1
-unsupported = [
-  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-  "src_float_inline", "src_special", "src_nan",
-]
+unsupported = ["src_exec", "src_inline", "src_special", "src_nan"]
+illegal = { src_ttmp = "guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps" }
 
 [operand_rules.vop1_half_from_f32]
 family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vector_source" }]
 max_literals = 1
-unsupported = [
-  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-  "src_float_inline", "src_special", "src_nan",
-]
+unsupported = ["src_exec", "src_inline", "src_special", "src_nan"]
+illegal = { src_ttmp = "guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps" }
 
 [operand_rules.vop1_half_from_int]
 family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vector_source" }]
 max_literals = 1
-unsupported = [
-  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_float_inline",
-  "src_special",
-]
+unsupported = ["src_exec", "src_float_inline", "src_special"]
+illegal = { src_ttmp = "guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps" }
 
 [[form]]
 name = "V_CVT_F32_F16"
@@ -446,10 +450,8 @@ family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vector_source" }]
 max_literals = 1
-unsupported = [
-  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-  "src_float_inline", "src_special", "src_nan",
-]
+unsupported = ["src_exec", "src_inline", "src_special", "src_nan"]
+illegal = { src_ttmp = "guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps" }
 
 [[form]]
 name = "V_CVT_U16_F16"
@@ -598,20 +600,16 @@ family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vector_source" }]
 max_literals = 1
-unsupported = [
-  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-  "src_float_inline", "src_special", "src_nan",
-]
+unsupported = ["src_exec", "src_inline", "src_special", "src_nan"]
+illegal = { src_ttmp = "guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps" }
 
 [operand_rules.vop1_packed_sat]
 family = "VOP1"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
 src = [{ field = "SRC0", class = "vector_source" }]
 max_literals = 1
-unsupported = [
-  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_float_inline",
-  "src_special",
-]
+unsupported = ["src_exec", "src_float_inline", "src_special"]
+illegal = { src_ttmp = "guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps" }
 
 [[form]]
 name = "V_TRUNC_F16"

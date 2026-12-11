@@ -30,13 +30,21 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | SOPK | 27 | 17 | 16 | 17 | 17 | 17 | 17 | 17 | 5 |
 | SOPP | 36 | 8 | 8 | 8 | 8 | 8 | 4 | 4 | 0 |
 | VINTRP | 3 | 0 | 0 | 2 | 2 | 2 | 0 | 0 | 0 |
+<<<<<<< HEAD
 | VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 10 | 10 | 12 |
+=======
+| VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 39 | 39 | 5 |
+>>>>>>> 313c303c3 (vop1: resolve seven operand variants and cite rejected encodings)
 | VOP2 | 47 | 37 | 37 | 37 | 37 | 37 | 7 | 7 | 12 |
 | VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 84 | 84 | 21 |
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 20 | 20 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 10 |
 | VOPC | 190 | 44 | 60 | 65 | 65 | 65 | 60 | 60 | 10 |
+<<<<<<< HEAD
 | **Total** | 1465 | 523 | 492 | 550 | 550 | 550 | 342 | 336 | 116 |
+=======
+| **Total** | 1465 | 523 | 492 | 550 | 550 | 550 | 371 | 365 | 109 |
+>>>>>>> 313c303c3 (vop1: resolve seven operand variants and cite rejected encodings)
 
 ## Unsupported operand variants
 
@@ -77,15 +85,15 @@ The table counts distinct variant names per family across registry operand rules
 | SOPP | `sopp_branch` | None listed |
 | SOPP | `sopp_end` | None listed |
 | SOPP | `sopp_wait` | None listed |
-| VOP1 | `vop1_f32` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_nan`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
-| VOP1 | `vop1_half_from_f32` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_nan`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
-| VOP1 | `vop1_half_from_int` | `src_exec`, `src_float_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
-| VOP1 | `vop1_half_round` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_nan`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
-| VOP1 | `vop1_half_to_f32` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_nan`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
-| VOP1 | `vop1_half_to_int` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_nan`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
-| VOP1 | `vop1_packed_sat` | `src_exec`, `src_float_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
-| VOP1 | `vop1_swap` | `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_null`, `src_sgpr`, `src_special`, `src_ttmp`, `src_vcc` |
-| VOP1 | `vop1_vgpr` | `src_exec`, `src_float_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
+| VOP1 | `vop1_f32` | `src_exec`, `src_inline`, `src_nan`, `src_special` |
+| VOP1 | `vop1_half_from_f32` | `src_exec`, `src_inline`, `src_nan`, `src_special` |
+| VOP1 | `vop1_half_from_int` | `src_exec`, `src_float_inline`, `src_special` |
+| VOP1 | `vop1_half_round` | `src_exec`, `src_inline`, `src_nan`, `src_special` |
+| VOP1 | `vop1_half_to_f32` | `src_exec`, `src_inline`, `src_nan`, `src_special` |
+| VOP1 | `vop1_half_to_int` | `src_exec`, `src_inline`, `src_nan`, `src_special` |
+| VOP1 | `vop1_packed_sat` | `src_exec`, `src_float_inline`, `src_special` |
+| VOP1 | `vop1_swap` | None listed |
+| VOP1 | `vop1_vgpr` | `src_exec`, `src_float_inline`, `src_special` |
 | VOP2 | `vop2_f16` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_nan`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOP2 | `vop2_f32` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_nan`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOP2 | `vop2_f32_legacy` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
@@ -112,3 +120,30 @@ The table counts distinct variant names per family across registry operand rules
 | VOPC | `vopc_vcc_f32` | `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOPC | `vopc_vcc_half` | `src_exec`, `src_float_inline`, `src_literal`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOPC | `vopc_vcc_pair` | `src_exec`, `src_float_inline`, `src_literal`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc` |
+
+## Rejected operand encodings
+
+These selectors are not legal sources for the operand rule: the ISA
+encoding or the instruction's read/write contract excludes them. They are
+rejected at decode with the cited rule, not counted as unsupported.
+
+| Family | Operand rule | Variant | Citation |
+| --- | --- | --- | --- |
+| VOP1 | `vop1_f32` | `src_ttmp` | guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps |
+| VOP1 | `vop1_half_from_f32` | `src_ttmp` | guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps |
+| VOP1 | `vop1_half_from_int` | `src_ttmp` | guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps |
+| VOP1 | `vop1_half_round` | `src_ttmp` | guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps |
+| VOP1 | `vop1_half_to_f32` | `src_ttmp` | guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps |
+| VOP1 | `vop1_half_to_int` | `src_ttmp` | guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps |
+| VOP1 | `vop1_packed_sat` | `src_ttmp` | guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps |
+| VOP1 | `vop1_swap` | `src_exec` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_float_inline` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_inline` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_literal` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_m0` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_null` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_sgpr` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_special` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_ttmp` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_swap` | `src_vcc` | guide 12.8 p.149: V_SWAP_B32 writes S0, so SRC0 must be a VGPR |
+| VOP1 | `vop1_vgpr` | `src_ttmp` | guide 6.2 Table 20: TTMP0-15 are privileged trap-handler temps |

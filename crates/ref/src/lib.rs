@@ -2441,6 +2441,24 @@ impl VectorUnary {
         )
     }
 
+    /// The forms whose S0 is a binary16 value, so selectors 240-248 supply the
+    /// binary16 inline constant pattern (guide Table 20).
+    fn reads_half_source(self) -> bool {
+        matches!(
+            self,
+            Self::ConvertF16ToF32
+                | Self::ConvertF16ToU16
+                | Self::ConvertF16ToI16
+                | Self::TruncateF16
+                | Self::FloorF16
+                | Self::CeilingF16
+                | Self::RoundNearestEvenF16
+                | Self::FractF16
+                | Self::FrexpMantF16
+                | Self::FrexpExpI16F16
+        )
+    }
+
     /// D for S0, or `None` for an input outside the modeled domain.
     fn apply(self, s0: u32) -> Option<u32> {
         match self {
@@ -4658,8 +4676,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 if kind.is_float() && (128..=208).contains(&selector) {
                     return Err(error(offset, "integer inline constant as binary32 source"));
                 }
-                let (src0, length) =
-                    decode_vector_source(*lo, *packed, tail, offset, "unsupported VOP1 source")?;
+                let (src0, length) = decode_vop1_source(kind, *lo, *packed, tail, offset)?;
                 (Op::VectorUnary(kind, dst, src0), length)
             }
             // v_swap_b32: SRC0 must be a VGPR (256-511), since it is written.
@@ -5341,6 +5358,61 @@ fn decode_scalar(
 
 /// A vector SRC0 selector (bits 0-8: `lo` and bit 0 of `packed`): s0-s105 or
 /// `vcc_lo` (106), an inline integer, a literal dword from `tail`, or a VGPR.
+/// The SRC0 of a VOP1 unary form. On top of the generic vector sources it
+/// carries `vcc_hi`, `m0`, `null` and the inline float selectors 240-248 with
+/// the bit pattern of the source width (guide Table 20).
+fn decode_vop1_source(
+    kind: VectorUnary,
+    lo: u8,
+    packed: u8,
+    tail: &[u8],
+    offset: usize,
+) -> Result<(CompareSource, usize), ReferenceError> {
+    let selector = u16::from(lo) | (u16::from(packed & 1) << 8);
+    if kind.is_float()
+        && let Some(bits) = vop1_inline_float(kind.reads_half_source(), selector)
+    {
+        return Ok((CompareSource::Immediate(bits), 4));
+    }
+    Ok(match selector {
+        107 => (CompareSource::Scalar(VCC_HI as u8), 4),
+        124 => (CompareSource::Scalar(M0 as u8), 4),
+        125 => (CompareSource::Immediate(0), 4),
+        _ => decode_vector_source(lo, packed, tail, offset, "unsupported VOP1 source")?,
+    })
+}
+
+/// Binary32 (or binary16) bit pattern of inline float selectors 240-248. The
+/// guide pins the binary16 pattern of 1/(2*pi) to 0x3118.
+fn vop1_inline_float(half: bool, selector: u16) -> Option<u32> {
+    let single = match selector {
+        240 => 0x3f00_0000,
+        241 => 0xbf00_0000,
+        242 => 0x3f80_0000,
+        243 => 0xbf80_0000,
+        244 => 0x4000_0000,
+        245 => 0xc000_0000,
+        246 => 0x4080_0000,
+        247 => 0xc080_0000,
+        248 => 0x3e22_f983,
+        _ => return None,
+    };
+    if !half {
+        return Some(single);
+    }
+    Some(match selector {
+        240 => 0x3800,
+        241 => 0xb800,
+        242 => 0x3c00,
+        243 => 0xbc00,
+        244 => 0x4000,
+        245 => 0xc000,
+        246 => 0x4400,
+        247 => 0xc400,
+        _ => 0x3118,
+    })
+}
+
 fn decode_vector_source(
     lo: u8,
     packed: u8,

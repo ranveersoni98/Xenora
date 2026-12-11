@@ -176,7 +176,14 @@ def read_declarations(registry, identified):
             for variant in unsupported
         ):
             raise ValueError(f"{location}: invalid unsupported list")
-        rules[name] = (family, set(unsupported))
+        illegal = rule.get("illegal", {})
+        if not isinstance(illegal, dict) or any(
+            not re.fullmatch(r"[a-zA-Z0-9_]+", variant)
+            or not isinstance(citation, str) or not citation.strip()
+            for variant, citation in illegal.items()
+        ):
+            raise ValueError(f"{location}: invalid illegal table")
+        rules[name] = (family, set(unsupported), dict(illegal))
 
     declared = set()
     # An encoding variant declares its base form in another encoding family.
@@ -281,7 +288,7 @@ def collect_coverage(identified, registry, decoder, status):
         identified, encoded, declared, decoder, lowered, lowered, reference, metal,
     )]
     unsupported = defaultdict(set)
-    for family, variants in rules.values():
+    for family, variants, _ in rules.values():
         unsupported[family].update(variants)
     return {
         family: (*[count[family] for count in counts], len(unsupported[family]))
@@ -322,9 +329,27 @@ def render_report(counts, rules):
         "| --- | --- | --- |",
     ])
     for family, name, variants in sorted((family, name, variants)
-                                          for name, (family, variants) in rules.items()):
+                                          for name, (family, variants, _) in rules.items()):
         names = ", ".join(f"`{variant}`" for variant in sorted(variants))
         lines.append(f"| {family} | `{name}` | {names or 'None listed'} |")
+    illegal = sorted(
+        (family, name, variant, citation)
+        for name, (family, _, citations) in rules.items()
+        for variant, citation in citations.items()
+    )
+    lines.extend([
+        "",
+        "## Rejected operand encodings",
+        "",
+        "These selectors are not legal sources for the operand rule: the ISA",
+        "encoding or the instruction's read/write contract excludes them. They are",
+        "rejected at decode with the cited rule, not counted as unsupported.",
+        "",
+        "| Family | Operand rule | Variant | Citation |",
+        "| --- | --- | --- | --- |",
+    ])
+    for family, name, variant, citation in illegal:
+        lines.append(f"| {family} | `{name}` | `{variant}` | {citation} |")
     return "\n".join(lines) + "\n"
 
 

@@ -105,7 +105,13 @@ The root file holds:
   (an SGPR, an inline integer -16 to 64, or a literal word) and at most one
   literal. A rule's `unsupported` list names the encodings it rejects, which
   stay unsupported instead of being guessed. The list must name exactly the
-  encodings the decoder rejects.
+  encodings the decoder rejects. A rule may also carry an `illegal` table that
+  maps a variant name to its citation. These selectors are excluded by the ISA
+  encoding or by the instruction's read/write contract, so they are rejected at
+  decode and listed separately from unsupported variants in the coverage
+  report. An `illegal` name must not also appear in `unsupported`, and every
+  entry needs a citation. For example, `v_swap_b32` writes its SRC0 back, so
+  only a VGPR is legal there (guide 12.8, printed page 149).
 
 Each `[[form]]` entry has exactly these fields. A missing or unknown field is an
 error.

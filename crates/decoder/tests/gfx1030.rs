@@ -229,6 +229,32 @@ fn decodes_wave32_vop3_binary32_compares_and_input_modifiers() {
     }
 }
 
+/// Guide 12.8 printed page 149: V_SWAP_B32 writes S0 back to its source, so
+/// only a VGPR SRC0 is a legal encoding. Every other Table 20 selector is
+/// rejected, not decoded as a copy.
+#[test]
+fn rejects_illegal_vop1_swap_source_encodings() {
+    // ENCODING 0_111111, VDST 0, opcode 101, SRC0 in the low nine bits.
+    let base = 0x7e00_ca00;
+    for selector in [
+        0, 106, 107, 108, 124, 125, 126, 127, 129, 200, 240, 248, 255,
+    ] {
+        let word: u32 = base | selector;
+        let code: Vec<_> = word.to_le_bytes().to_vec();
+        let error = decode(Architecture::Gfx1030, &code).unwrap_err();
+        assert!(
+            matches!(
+                error.kind,
+                DecodeErrorKind::UnsupportedForm {
+                    mnemonic: "v_swap_b32",
+                    ..
+                }
+            ),
+            "{word:#010x}: {error}"
+        );
+    }
+}
+
 #[test]
 fn rejects_unsupported_wave32_vop3_binary32_compare_modifiers() {
     let first = 0xd401_0004;

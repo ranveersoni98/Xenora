@@ -23,11 +23,15 @@ round to nearest, ties to even (`MODE.FP_ROUND = 0`) and denormals allowed
 VOP1 e32 encodes the destination in VDST[24:17], the opcode in OP[16:9] and the
 source in SRC0[8:0] (§13.3.2, printed page 249). The source domain is narrowed
 the same way as the binary32 forms: a VGPR, a normal SGPR (0-105), `vcc_lo`
-(106) or one literal word (255). Integer inline constants are refused for the
-two binary16/binary32 conversions because the guide does not say how a float
-operation reads them; the special, exec, m0, ttmp and null selectors are refused
-for every form. The integer-to-half forms also accept inline integers and
-literals and read the low 16 bits of the source.
+(106), `vcc_hi` (107), `m0` (124), NULL (125), one literal word (255) or, for
+the float-source forms, one of the inline floats 240-248. A binary16 source
+reads the binary16 pattern of the inline constant (0x3800 for `+0.5`,
+0x3118 for `1/(2*pi)`, guide Table 20); a binary32 source reads the binary32
+pattern. Integer inline constants are refused for the two binary16/binary32
+conversions because the guide does not say how a float operation reads them.
+TTMP0-15 are privileged trap-handler temporaries and are rejected; the
+exec and special selectors stay unsupported. The integer-to-half forms accept
+inline integers and literals and read the low 16 bits of the source.
 
 The 16-bit destination forms write the binary16 result into the low 16 bits of
 the destination VGPR. The guide does not state what happens to the upper 16

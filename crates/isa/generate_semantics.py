@@ -715,10 +715,7 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vector_source"}],
             "max_literals": 1,
         },
-        "unsupported": {
-            "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_float_inline",
-            "src_special",
-        },
+        "unsupported": {"src_exec", "src_float_inline", "src_special"},
         "kind": "vector_unary",
     },
     # Binary32 rounding: the guide does not say how a float operation reads an
@@ -732,10 +729,7 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vector_source"}],
             "max_literals": 1,
         },
-        "unsupported": {
-            "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-            "src_float_inline", "src_special", "src_nan",
-        },
+        "unsupported": {"src_exec", "src_inline", "src_special", "src_nan"},
         "kind": "vector_unary",
     },
     # Half-precision conversions: the destination width is 16 for the
@@ -750,10 +744,7 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vector_source"}],
             "max_literals": 1,
         },
-        "unsupported": {
-            "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-            "src_float_inline", "src_special", "src_nan",
-        },
+        "unsupported": {"src_exec", "src_inline", "src_special", "src_nan"},
         "kind": "vector_unary",
     },
     "vop1_half_from_f32": {
@@ -765,10 +756,7 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vector_source"}],
             "max_literals": 1,
         },
-        "unsupported": {
-            "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-            "src_float_inline", "src_special", "src_nan",
-        },
+        "unsupported": {"src_exec", "src_inline", "src_special", "src_nan"},
         "kind": "vector_unary",
         "width": 16,
     },
@@ -781,10 +769,7 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vector_source"}],
             "max_literals": 1,
         },
-        "unsupported": {
-            "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-            "src_float_inline", "src_special", "src_nan",
-        },
+        "unsupported": {"src_exec", "src_inline", "src_special", "src_nan"},
         "kind": "vector_unary",
         "width": 16,
     },
@@ -797,10 +782,7 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vector_source"}],
             "max_literals": 1,
         },
-        "unsupported": {
-            "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null",
-            "src_float_inline", "src_special",
-        },
+        "unsupported": {"src_exec", "src_float_inline", "src_special"},
         "kind": "vector_unary",
         "width": 16,
     },
@@ -813,10 +795,7 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vector_source"}],
             "max_literals": 1,
         },
-        "unsupported": {
-            "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
-            "src_float_inline", "src_special", "src_nan",
-        },
+        "unsupported": {"src_exec", "src_inline", "src_special", "src_nan"},
         "kind": "vector_unary",
         "width": 16,
     },
@@ -829,10 +808,7 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vector_source"}],
             "max_literals": 1,
         },
-        "unsupported": {
-            "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null",
-            "src_float_inline", "src_special",
-        },
+        "unsupported": {"src_exec", "src_float_inline", "src_special"},
         "kind": "vector_unary",
         "width": 16,
     },
@@ -845,7 +821,8 @@ OPERAND_RULES = {
             "src": [{"field": "SRC0", "class": "vgpr"}],
             "max_literals": 0,
         },
-        "unsupported": {
+        "unsupported": set(),
+        "illegal": {
             "src_sgpr", "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
             "src_float_inline", "src_special", "src_literal",
         },
@@ -1783,7 +1760,24 @@ def _check_rule(name, rule, errors):
         errors.append(
             f"operand rule {name}: unsupported combos differ from those the decoder rejects"
         )
-    declared = {key: value for key, value in rule.items() if key != "unsupported"}
+    # An illegal encoding is rejected by the decoded ISA rules, not an
+    # unsupported value class: every name needs a citation.
+    illegal = rule.get("illegal", {})
+    if not isinstance(illegal, dict):
+        errors.append(f"operand rule {name}: illegal must be a table of citations")
+    else:
+        bad = sorted(set(illegal) - ALL_COMBOS)
+        if bad:
+            errors.append(f"operand rule {name}: unknown illegal combos {bad}")
+        overlap = sorted(set(illegal) & set(unsupported))
+        if overlap:
+            errors.append(f"operand rule {name}: illegal and unsupported overlap {overlap}")
+        empty = sorted(key for key, value in illegal.items()
+                       if not isinstance(value, str) or not value.strip())
+        if empty:
+            errors.append(f"operand rule {name}: illegal combos without a citation {empty}")
+    declared = {key: value for key, value in rule.items()
+                if key not in ("unsupported", "illegal")}
     if declared != implemented["shape"]:
         errors.append(
             f"operand rule {name}: declaration differs from the decoder's implemented rule"

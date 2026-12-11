@@ -14,8 +14,13 @@ the encoding in section 13.3.2, and the execution mask (EXEC) in section 3.3.
 | `v_swap_b32` | Exchange the old values of two vector general-purpose registers (VGPRs). A register swapped with itself keeps its value. |
 
 The unary forms accept a VGPR, scalar register `s0`–`s105`, `vcc_lo` (the low
-half of the vector condition code), inline integer `-16`–`64`, or a literal
-word as SRC0. Swap requires a VGPR as SRC0 because it writes both operands.
+half of the vector condition code), `vcc_hi`, `m0`, NULL (which reads zero),
+inline integer `-16`–`64`, or a literal word as SRC0. `vcc_hi` and `m0` must
+hold a known value at translation, which a preceding `s_mov_b32` establishes.
+TTMP0-15 are privileged trap-handler temporaries (guide Table 20) and are
+rejected. Swap requires a VGPR as SRC0 because it writes both operands; every
+other SRC0 selector is an illegal encoding for that form and is rejected with
+the guide 12.8 page 149 citation recorded in the registry.
 Both operands of swap must be initialized when EXEC is nonzero. The compute
 ABI reserves `v0` for indexing and requires waiting for buffer loads before
 using or overwriting their destination. Inactive lanes retain their old
@@ -49,10 +54,17 @@ the pseudocode in guide section 12.8 (page 140 of the 30 November 2020 guide).
 | `v_rndne_f32_e32` | Round to nearest, ties to even. |
 | `v_floor_f32_e32` | Round toward -infinity. |
 
-SRC0 is a VGPR, `s0`–`s105`, `vcc_lo` or a literal word. Integer inline
+SRC0 is a VGPR, `s0`–`s105`, `vcc_lo`, `vcc_hi`, `m0`, NULL, a literal word,
+or one of the nine inline floats 240-248 (`+0.5`, `-0.5`, `+1.0`, `-1.0`,
+`+2.0`, `-2.0`, `+4.0`, `-4.0` and `1/(2*pi)`; guide Table 20). Integer inline
 constants are refused, because the guide does not say whether a float operation
-reads them as integer bits or as converted values. Float inline constants stay
-outside the VOP1 subset. EXEC, VCC and SCC behave as for the integer forms.
+reads them as integer bits or as converted values. TTMP0-15 are privileged and
+rejected. EXEC, VCC and SCC behave as for the integer forms.
+
+The acceptance fixture `vop1-operand-sources.s` reads `vcc_hi`, `m0` and NULL
+and folds the inline float selectors through the four rounding forms, the
+fractional part and the two half conversions; its expected word is derived by
+hand from Table 20.
 
 The results depend on the MODE register (guide sections 3.5 and 6.4) in two
 ways, and Xenora does not model MODE writes:
@@ -113,8 +125,9 @@ Six more VOP1 forms convert an integer to binary32, defined in guide section
 | `v_cvt_f32_ubyte0_e32` to `v_cvt_f32_ubyte3_e32` | `(float)S0.u[8n+7:8n]`, unsigned byte n. |
 
 SRC0 takes the same sources as the integer forms, including inline integers
-`-16`-`64`, which convert as their values. Float inline constants stay outside
-the VOP1 subset. EXEC, VCC and SCC behave as for the integer forms.
+`-16`-`64`, which convert as their values, plus `vcc_hi`, `m0` and NULL. Float
+inline constants are refused for these integer-source forms because their
+integer reading is undefined. EXEC, VCC and SCC behave as for the integer forms.
 
 A byte, and any I32 or U32 magnitude below 2^24, converts exactly. From 2^24
 up the result can be inexact, and the guide gives "0.5ULP accuracy" with the

@@ -242,6 +242,10 @@ fn snapshot_engine_serves_process_thread_module_and_heap_lists() {
 #[test]
 fn snapshot_iterators_validate_sizes_and_ends() {
     let mut guest = Guest::new(IMPORTS, &[]);
+    // The module-list expectations below premise a harness with no mapped
+    // image; the shared constructor declares one by default, so it is
+    // cleared explicitly, the same repair the modules witness carries.
+    guest.memory.clear_main_image();
     assert_eq!(guest.call("CreateToolhelp32Snapshot", &[0, 0]), u64::MAX);
     assert_eq!(guest.error() & 0xFFFF_FFFF, ERROR_INVALID_PARAMETER);
     // The process id is ignored for a process list: all processes are

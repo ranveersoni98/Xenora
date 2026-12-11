@@ -116,7 +116,9 @@ fn is_invalid_handle(error: &GraphicsError) -> bool {
 /// violation is `E_ACCESSDENIED`, and any other error is `E_FAIL`.
 fn binding_hresult(error: &GraphicsError) -> u64 {
     match error {
-        GraphicsError::InvalidDescriptor | GraphicsError::Unsupported(_) => invalid_arg(),
+        GraphicsError::InvalidDescriptor
+        | GraphicsError::DescriptorRangeBeyondCapacity { .. }
+        | GraphicsError::Unsupported(_) => invalid_arg(),
         GraphicsError::ResourceLifetimeViolation => access_denied(),
         _ => hresult(error),
     }

@@ -38,7 +38,7 @@ pub(crate) struct GuestPresentPlane {
     pub colour_space: u32,
 }
 
-/// Index of the base plane: the first HDR10 plane, if any. Under an HDR10
+/// Index of the base plane: the first HDR10 plane, or the first plane. Under an HDR10
 /// output the guest gives the interface plane first (sRGB) and the scene
 /// second (HDR10 colour space), and the scene is the base the interface is
 /// laid over; otherwise the caller keeps plane 0 as the base. Mirrors
@@ -47,6 +47,7 @@ pub(crate) fn present_base_plane_index(planes: &[PresentPlane]) -> Option<usize>
     planes
         .iter()
         .position(|plane| plane.colour_space == HDR10_COLOUR_SPACE)
+        .or_else(|| (!planes.is_empty()).then_some(0))
 }
 
 /// Parse and validate every record of a guest `PresentX` planes array.

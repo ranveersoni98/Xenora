@@ -1136,7 +1136,7 @@ mod phoenix_clxviii_tests {
             .map_virtual_allocation(0, 12288, MemoryPermissions::READ_WRITE)
             .unwrap();
 
-        let result = m.map_xmem_allocation(0, 64 * 1024 * 1024, MemoryPermissions::READ_WRITE);
+        let result = m.map_virtual_allocation(0, 64 * 1024 * 1024, MemoryPermissions::READ_WRITE);
 
         let enabled = std::env::var_os("XENORA_CLXVIII_XMEM_BUDGET").is_some_and(|v| v == "1");
 
@@ -1151,11 +1151,11 @@ mod phoenix_clxviii_tests {
             assert_eq!(m.read_u8(arena + 0x3ffffff), Ok(0xa5));
 
             assert!(
-                m.map_xmem_allocation(0, 64 * 1024 * 1024, MemoryPermissions::READ_WRITE,)
+                m.map_virtual_allocation(0, 64 * 1024 * 1024, MemoryPermissions::READ_WRITE,)
                     .is_err()
             );
 
-            assert!(m.release_xmem_allocation(arena));
+            assert!(m.release_virtual_allocation(arena));
         } else {
             assert!(result.is_err());
         }

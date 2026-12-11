@@ -265,7 +265,10 @@
         };
 
         m.write_bytes(p, &UNKNOWN).unwrap();
-        assert_eq!(ds(&reg, &mut m, "DStorageGetFactory", [p, p + 0x40, 0, 0]), Ok(0));
+        assert_eq!(
+            invoke(&reg, &mut m, DLL, "DStorageGetFactory", p, p + 0x40, 0, 0, p + 0x300),
+            Ok(0)
+        );
         let factory = m.read_u64(p + 0x40).unwrap();
         m.write_u64(p + 0x300 + 40, p + 0x48).unwrap();
         assert_eq!(ds(&reg, &mut m, "FactorySlot5", [factory, 1, 0, p]), Ok(0));

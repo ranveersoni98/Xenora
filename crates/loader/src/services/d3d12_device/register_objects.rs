@@ -695,8 +695,10 @@ pub(super) fn register_objects(
         list[19] = trampoline(registry, "PhoenixV368ResolveSubresource");
     }
 
-    // Console and desktop slot 24: OMSetStencilRef(uint32).
-    if std::env::var_os("XENORA_PHOENIX_V36_8_ATTACHMENTS").is_some_and(|v| v == "1") {
+    // Console and desktop slot 24: OMSetStencilRef(uint32). Slots 23/24 are
+    // spec slots in every layout (larp table + D3D12 agree); register them
+    // unconditionally instead of behind the attachments opt-in.
+    {
         let st = Arc::clone(state);
         let obs = Arc::clone(&objects);
         registry.register_with_status(

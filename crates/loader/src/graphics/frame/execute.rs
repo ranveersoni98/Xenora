@@ -1242,7 +1242,10 @@ impl GraphicsContext {
         if let Some(native) = &timeline.native {
             native(FenceOperation::Signal(value))?;
         }
-        timeline.last_signal = value;
+        // Queue-completion signaling is monotonic: a stale/collector value
+        // must never rewind the recorded signal (completed-value readers
+        // would then observe a fence going backwards).
+        timeline.last_signal = timeline.last_signal.max(value);
         Ok(())
     }
 

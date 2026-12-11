@@ -1919,7 +1919,7 @@ struct PhoenixV36ExecCtx<'a> {
     backend_id: GraphicsBackendId,
     rdna2_backend: Option<Rdna2PipelineRenderer>,
     rdna2_geometry_backend: Option<Rdna2GeometryRenderer>,
-    rdna2_pipelines_snapshot: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
+    rdna2_pipelines_snapshot: Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>>,
 }
 
 /// Command Queue for command list submission and execution.
@@ -2329,6 +2329,13 @@ pub struct GraphicsContext {
         Option<Arc<dyn Fn(&PhoenixV16MsaaToken) -> Result<Vec<u8>, GraphicsError> + Send + Sync>>,
     provisioned_dxil: Option<ProvisionedDxil>,
     rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
+    /// Bumped on every rdna2_pipelines insert/remove; the snapshot cache
+    /// below is reused while the version is unchanged (the map holds
+    /// ~17k entries with MSL strings — cloning it per pump step was the
+    /// dominant host cost in the PE frame loop).
+    rdna2_pipelines_version: u64,
+    rdna2_snapshot_cache:
+        Option<(u64, Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>>)>,
     swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
     address_r8_resources: Vec<GraphicsHandle>,
     rdna2_compiler: Option<Rdna2PipelineCompiler>,

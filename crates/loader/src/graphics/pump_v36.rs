@@ -145,7 +145,7 @@ impl GraphicsContext {
                     backend_id:self.backend_id,
                     rdna2_backend:self.rdna2_renderer.clone(),
                     rdna2_geometry_backend:self.rdna2_geometry_renderer.clone(),
-                    rdna2_pipelines_snapshot:self.rdna2_pipelines.clone(),
+                    rdna2_pipelines_snapshot:self.rdna2_pipelines_snapshot_arc(),
                 };
                 let mut cursor=next;
                 let mut applied_count=0usize;

@@ -217,6 +217,7 @@ impl GraphicsContext {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.rdna2_pipelines.remove(&pipeline);
+        self.bump_rdna2_pipelines_version();
         Ok(())
     }
 

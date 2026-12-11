@@ -49,6 +49,8 @@ impl GraphicsContext {
             phoenix_v368_resolve: None,
             provisioned_dxil: None,
             rdna2_pipelines: HashMap::new(),
+            rdna2_pipelines_version: 0,
+            rdna2_snapshot_cache: None,
             swizzle_modes: HashMap::new(),
             address_r8_resources: Vec::new(),
             rdna2_compiler: None,
@@ -87,6 +89,29 @@ impl GraphicsContext {
             frame: frame::FrameState::default(),
             gpu_addresses: GpuAddressSpace::default(),
         }
+    }
+
+    /// Shared snapshot of the pipeline registry for execution contexts:
+    /// cloned only when the registry version changed since the last
+    /// snapshot; otherwise an Arc clone. Semantics match the historical
+    /// per-step deep clone (a guest-created pipeline between steps is
+    /// visible from the next step because creation bumps the version).
+    pub(crate) fn rdna2_pipelines_snapshot_arc(
+        &mut self,
+    ) -> Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>> {
+        let version = self.rdna2_pipelines_version;
+        if let Some((cached_version, arc)) = &self.rdna2_snapshot_cache {
+            if *cached_version == version {
+                return Arc::clone(arc);
+            }
+        }
+        let arc = Arc::new(self.rdna2_pipelines.clone());
+        self.rdna2_snapshot_cache = Some((version, Arc::clone(&arc)));
+        arc
+    }
+
+    fn bump_rdna2_pipelines_version(&mut self) {
+        self.rdna2_pipelines_version = self.rdna2_pipelines_version.wrapping_add(1);
     }
 
     pub fn set_phoenix_v16_msaa_factory<F>(&mut self, f: F)
@@ -1353,6 +1378,7 @@ impl GraphicsContext {
                 phoenix_v36_graphics: Some(plan),
             },
         );
+        self.bump_rdna2_pipelines_version();
         eprintln!(
             "[PHOENIX-V36-GRAPHICS-PSO] native Metal pipeline prepared; handle={} root_slot={}",
             handle.to_u64(),
@@ -1988,6 +2014,7 @@ impl GraphicsContext {
                 phoenix_v36_graphics: None,
             },
         );
+        self.bump_rdna2_pipelines_version();
         Ok(handle)
     }
 
@@ -2037,6 +2064,7 @@ impl GraphicsContext {
                 phoenix_v36_graphics: None,
             },
         );
+        self.bump_rdna2_pipelines_version();
         Ok(handle)
     }
 
@@ -2281,6 +2309,7 @@ impl GraphicsContext {
                 phoenix_v36_graphics: None,
             },
         );
+        self.bump_rdna2_pipelines_version();
         if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
             eprintln!(
                 "[PHOENIX-V43-STAGE-PSO] prepared handle={}",

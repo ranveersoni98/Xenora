@@ -405,6 +405,11 @@ pub struct NativeCompute {
     // (0 for a fresh attach); autosave triggers once a shard gains
     // `ARCHIVE_AUTOSAVE_EVERY_ADDS` functions beyond this baseline.
     binary_archive_saved_counts: Mutex<Vec<u64>>,
+    // Per shard, whether its last autosave failed; a failed shard stops
+    // retrying until the next attach (serialize failures are expensive
+    // and usually deterministic, e.g. a shard holding a pipeline kind the
+    // archiver rejects). Finish-time saves still attempt every shard.
+    binary_archive_save_failed: Mutex<Vec<bool>>,
     // Optional drawn-pipeline manifest: hashes of prepared pipelines that
     // passed validation and were drawn from, appended to a host file (see
     // `enable_drawn_pipeline_manifest`). `None` until enabled; recording is
@@ -716,6 +721,7 @@ impl NativeCompute {
                 binary_archives: Mutex::default(),
                 binary_archive_save_paths: Mutex::default(),
                 binary_archive_saved_counts: Mutex::default(),
+                binary_archive_save_failed: Mutex::default(),
                 drawn_manifest: Mutex::default(),
                 fail_on_binary_archive_miss: std::sync::atomic::AtomicBool::new(false),
                 batch_barriers: AtomicUsize::new(0),
@@ -1012,6 +1018,10 @@ impl NativeCompute {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.binary_archive_save_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Creates or opens one binary archive per path and attaches them all
@@ -1046,6 +1056,10 @@ impl NativeCompute {
             .binary_archive_saved_counts
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = vec![0; paths.len()];
+        *self
+            .binary_archive_save_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = vec![false; paths.len()];
         Ok(())
     }
 
@@ -1078,6 +1092,15 @@ impl NativeCompute {
             paths.get(shard).cloned()
         };
         let Some(path) = path else { return };
+        {
+            let failed = self
+                .binary_archive_save_failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if failed.get(shard).copied().unwrap_or(false) {
+                return;
+            }
+        }
         let baseline = {
             let counts = self
                 .binary_archive_saved_counts
@@ -1111,9 +1134,16 @@ impl NativeCompute {
             Err(error) => {
                 eprintln!(
                     "xenora-metal: binary archive autosave failed for shard {shard} \
-                     at {}: {error}",
+                     at {}: {error} (autosave disabled for this shard until reattach)",
                     path.display()
                 );
+                let mut failed = self
+                    .binary_archive_save_failed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(slot) = failed.get_mut(shard) {
+                    *slot = true;
+                }
             }
         }
     }

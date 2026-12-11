@@ -96,6 +96,31 @@ impl GraphicsContext {
     /// snapshot; otherwise an Arc clone. Semantics match the historical
     /// per-step deep clone (a guest-created pipeline between steps is
     /// visible from the next step because creation bumps the version).
+    ///
+    /// When the version changed but the cached snapshot Arc is uniquely
+    /// owned (the previous execution context was dropped, the usual
+    /// pump/submit shape), the cached map is updated in place instead
+    /// of deep-cloning every entry (compiled MSL strings, plan code,
+    /// ABIs) again: destroyed handles are retained out, inserted and
+    /// shape-changed entries are cloned in, and unchanged entries keep
+    /// their existing allocation. Creation bumps the version per
+    /// pipeline, so a full re-clone at the first step after a creation
+    /// burst costs one deep clone of the whole ~17k-entry registry per
+    /// such step; the in-place update clones each entry into a snapshot
+    /// at most once per snapshot lifetime, plus one hash lookup per
+    /// live entry per changed-version snapshot.
+    ///
+    /// Soundness rests on the registry's insert-once shape, audited
+    /// across the loader: entries are inserted under a fresh
+    /// `allocate_handle` handle, removed by `destroy_rdna2_pipeline`,
+    /// and the sole in-place fill is `phoenix_v27_roots` right after
+    /// insertion in `phoenix_v27_create_direct_pipeline`, before the
+    /// handle can escape, and version-bumped there. The shape check
+    /// re-clones an overlapping entry whose checked fields changed, so
+    /// that fill is picked up even if a snapshot somehow observed the
+    /// pre-fill entry. A future in-place mutation that changes neither
+    /// presence nor a checked field must extend the shape check (or
+    /// replace the entry instead of mutating it).
     fn rdna2_pipelines_snapshot_arc(
         &mut self,
     ) -> Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>> {
@@ -105,9 +130,59 @@ impl GraphicsContext {
                 return Arc::clone(arc);
             }
         }
-        let arc = Arc::new(self.rdna2_pipelines.clone());
+        // Disjoint field borrows: read the live registry while the
+        // cached snapshot is updated in place.
+        let live = &self.rdna2_pipelines;
+        if let Some((cached_version, arc)) = &mut self.rdna2_snapshot_cache {
+            if let Some(snapshot) = Arc::get_mut(arc) {
+                snapshot.retain(|handle, _| live.contains_key(handle));
+                for (handle, entry) in live.iter() {
+                    let unchanged = snapshot.get(handle).is_some_and(|old| {
+                        !Self::rdna2_pipeline_entry_shape_differs(old, entry)
+                    });
+                    if !unchanged {
+                        snapshot.insert(*handle, entry.clone());
+                    }
+                }
+                *cached_version = version;
+                return Arc::clone(arc);
+            }
+        }
+        let arc = Arc::new(live.clone());
         self.rdna2_snapshot_cache = Some((version, Arc::clone(&arc)));
         arc
+    }
+
+    /// Whether two registry entries for one handle differ in any field
+    /// the incremental snapshot update checks: device, ABI, compiled
+    /// MSL / texture use / prepared identity, and plan presence. See
+    /// `rdna2_pipelines_snapshot_arc` for the invariant this relies on.
+    fn rdna2_pipeline_entry_shape_differs(
+        old: &Rdna2PipelineEntry,
+        new: &Rdna2PipelineEntry,
+    ) -> bool {
+        if old.device.to_u64() != new.device.to_u64() || old.abi != new.abi {
+            return true;
+        }
+        if old.phoenix_v44.is_some() != new.phoenix_v44.is_some()
+            || old.phoenix_v36_graphics.is_some() != new.phoenix_v36_graphics.is_some()
+            || old.phoenix_v27_roots.is_some() != new.phoenix_v27_roots.is_some()
+        {
+            return true;
+        }
+        match (&old.compiled, &new.compiled) {
+            (None, None) => false,
+            (Some(old), Some(new)) => {
+                old.msl != new.msl
+                    || old.uses_textures != new.uses_textures
+                    || match (&old.prepared, &new.prepared) {
+                        (None, None) => false,
+                        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                        _ => true,
+                    }
+            }
+            _ => true,
+        }
     }
 
     fn bump_rdna2_pipelines_version(&mut self) {
@@ -834,6 +909,256 @@ impl GraphicsContext {
         Ok(Some(r.token.clone()))
     }
 
+    /// Depth token for a draw whose pipeline declares a depth format but
+    /// the guest bound no DSV. Format 0 needs no token. The factory only
+    /// creates `D32_FLOAT_S8X24_UINT` (DXGI 20 =
+    /// `MTLPixelFormat::Depth32Float_Stencil8`, the same format
+    /// `PreparedDepthFormat::from_dxgi(20)` prepares), so any other
+    /// non-zero format is rejected instead of synthesizing a token whose
+    /// pixel format would mismatch the prepared pipeline. A newly created
+    /// token is cleared to depth 1.0 / stencil 0 before it is cached or
+    /// used: the draw loads (never clears) its depth attachment, so an
+    /// uncleared token would make the first draw's depth/stencil tests
+    /// read uninitialized heap contents. A failed clear leaves nothing
+    /// cached, so the next draw retries creation instead of reusing an
+    /// uninitialized token. The cache is keyed by extent only, which is
+    /// sound because the token format is fixed above and the execution
+    /// state (hence the device and factory) is per list execution.
+    fn phoenix_v368_synth_depth_for_draw(
+        &mut self,
+        st: &mut PhoenixV36ExecState,
+        format: u32,
+        extent: (usize, usize),
+    ) -> Result<Option<PhoenixV16MsaaToken>, GraphicsError> {
+        if format == 0 {
+            return Ok(None);
+        }
+        if format != 20 {
+            return Err(GraphicsError::Unsupported(
+                "synthesized depth requires DXGI_FORMAT_D32_FLOAT_S8X24_UINT (20)",
+            ));
+        }
+        let cached = matches!(&st.synth_depth, Some((_, e)) if *e == extent);
+        if cached {
+            return Ok(st.synth_depth.as_ref().map(|(token, _)| token.clone()));
+        }
+        let factory = self
+            .phoenix_v16_msaa_factory
+            .as_ref()
+            .ok_or(GraphicsError::NativeMetalRequired)?
+            .clone();
+        let (width, height) = extent;
+        let bytes = (width as u64)
+            .checked_mul(height as u64)
+            .and_then(|n| n.checked_mul(8))
+            .ok_or(GraphicsError::InvalidViewport)?;
+        let mut clear = [0u8; 20];
+        clear[..4].copy_from_slice(&20u32.to_le_bytes());
+        let token = factory(
+            PhoenixV16MsaaDesc {
+                base: 0x3800_0000_0000,
+                bytes,
+                width,
+                height,
+                samples: 1,
+                mip_levels: 1,
+                depth: true,
+                clear,
+            },
+            None,
+        )?;
+        let clear_depth = self
+            .phoenix_v18_clear
+            .as_ref()
+            .ok_or(GraphicsError::NativeMetalRequired)?;
+        clear_depth(
+            &token,
+            PhoenixV18Clear::Depth {
+                flags: 3,
+                depth: 1.0,
+                stencil: 0,
+            },
+        )?;
+        st.synth_depth = Some((token, extent));
+        eprintln!(
+            "[PHOENIX-V36.6-RGBA-DRAW] synthesized depth token {width}x{height} (guest bound no DSV)"
+        );
+        Ok(st.synth_depth.as_ref().map(|(token, _)| token.clone()))
+    }
+}
+
+#[cfg(test)]
+mod phoenix_v368_synth_depth_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn counting_factory(
+        created: Arc<AtomicUsize>,
+        descs: Arc<Mutex<Vec<PhoenixV16MsaaDesc>>>,
+    ) -> impl Fn(
+        PhoenixV16MsaaDesc,
+        Option<&PhoenixV16MsaaToken>,
+    ) -> Result<PhoenixV16MsaaToken, GraphicsError>
+    + Send
+    + Sync
+    + 'static {
+        move |desc, alias| {
+            assert!(alias.is_none());
+            let n = created.fetch_add(1, Ordering::SeqCst) + 1;
+            descs.lock().unwrap().push(desc);
+            Ok(Arc::new(n as u32))
+        }
+    }
+
+    fn recording_clear(
+        cleared: Arc<Mutex<Vec<PhoenixV18Clear>>>,
+    ) -> impl Fn(&PhoenixV16MsaaToken, PhoenixV18Clear) -> Result<(), GraphicsError>
+    + Send
+    + Sync
+    + 'static {
+        move |_token, clear| {
+            cleared.lock().unwrap().push(clear);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn synth_depth_clears_created_token_once_and_reuses_it_per_extent() {
+        let mut ctx = GraphicsContext::new();
+        let created = Arc::new(AtomicUsize::new(0));
+        let descs = Arc::new(Mutex::new(Vec::new()));
+        let cleared = Arc::new(Mutex::new(Vec::new()));
+        ctx.set_phoenix_v16_msaa_factory(counting_factory(
+            Arc::clone(&created),
+            Arc::clone(&descs),
+        ));
+        ctx.set_phoenix_v18_clear(recording_clear(Arc::clone(&cleared)));
+        let mut st = PhoenixV36ExecState::new();
+
+        let first = ctx
+            .phoenix_v368_synth_depth_for_draw(&mut st, 20, (4, 3))
+            .unwrap();
+        let second = ctx
+            .phoenix_v368_synth_depth_for_draw(&mut st, 20, (4, 3))
+            .unwrap();
+        assert!(first.is_some());
+        assert!(Arc::ptr_eq(first.as_ref().unwrap(), second.as_ref().unwrap()));
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        {
+            let descs = descs.lock().unwrap();
+            assert_eq!(descs.len(), 1);
+            assert!(descs[0].depth);
+            assert_eq!(
+                (descs[0].width, descs[0].height, descs[0].samples),
+                (4, 3, 1)
+            );
+            assert_eq!(descs[0].bytes, 4 * 3 * 8);
+            assert_eq!(
+                u32::from_le_bytes(descs[0].clear[..4].try_into().unwrap()),
+                20
+            );
+        }
+        {
+            let cleared = cleared.lock().unwrap();
+            assert_eq!(cleared.len(), 1);
+            let PhoenixV18Clear::Depth {
+                flags,
+                depth,
+                stencil,
+            } = cleared[0]
+            else {
+                panic!("synthesized depth token must be cleared as depth, not color");
+            };
+            assert_eq!((flags, stencil), (3, 0));
+            assert_eq!(depth.to_bits(), 1.0f32.to_bits());
+        }
+
+        // An extent change creates and clears a fresh token.
+        let third = ctx
+            .phoenix_v368_synth_depth_for_draw(&mut st, 20, (8, 3))
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            first.as_ref().unwrap(),
+            third.as_ref().unwrap()
+        ));
+        assert_eq!(created.load(Ordering::SeqCst), 2);
+        assert_eq!(cleared.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn synth_depth_format_gate_rejects_non_d32s8_without_creating() {
+        let mut ctx = GraphicsContext::new();
+        let created = Arc::new(AtomicUsize::new(0));
+        let descs = Arc::new(Mutex::new(Vec::new()));
+        let cleared = Arc::new(Mutex::new(Vec::new()));
+        ctx.set_phoenix_v16_msaa_factory(counting_factory(
+            Arc::clone(&created),
+            Arc::clone(&descs),
+        ));
+        ctx.set_phoenix_v18_clear(recording_clear(Arc::clone(&cleared)));
+        let mut st = PhoenixV36ExecState::new();
+
+        // Format 0 (DXGI_FORMAT_UNKNOWN: no depth) needs no token.
+        assert!(ctx
+            .phoenix_v368_synth_depth_for_draw(&mut st, 0, (4, 3))
+            .unwrap()
+            .is_none());
+
+        // Only DXGI 20 (D32_FLOAT_S8X24_UINT) matches the token the
+        // factory creates; D32_FLOAT (40) must not create a D32S8 token.
+        assert!(matches!(
+            ctx.phoenix_v368_synth_depth_for_draw(&mut st, 40, (4, 3)),
+            Err(GraphicsError::Unsupported(_))
+        ));
+        assert_eq!(created.load(Ordering::SeqCst), 0);
+        assert!(st.synth_depth.is_none());
+        assert!(cleared.lock().unwrap().is_empty());
+
+        // A cached format-20 token is not handed to a format-40 pipeline.
+        assert!(ctx
+            .phoenix_v368_synth_depth_for_draw(&mut st, 20, (4, 3))
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            ctx.phoenix_v368_synth_depth_for_draw(&mut st, 40, (4, 3)),
+            Err(GraphicsError::Unsupported(_))
+        ));
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn synth_depth_without_clear_backend_fails_without_caching() {
+        let mut ctx = GraphicsContext::new();
+        let created = Arc::new(AtomicUsize::new(0));
+        let descs = Arc::new(Mutex::new(Vec::new()));
+        ctx.set_phoenix_v16_msaa_factory(counting_factory(
+            Arc::clone(&created),
+            Arc::clone(&descs),
+        ));
+        let mut st = PhoenixV36ExecState::new();
+
+        // No clear backend: the first draw would load uninitialized
+        // depth, so creation must fail and leave nothing cached.
+        assert!(matches!(
+            ctx.phoenix_v368_synth_depth_for_draw(&mut st, 20, (4, 3)),
+            Err(GraphicsError::NativeMetalRequired)
+        ));
+        assert!(st.synth_depth.is_none());
+
+        let cleared = Arc::new(Mutex::new(Vec::new()));
+        ctx.set_phoenix_v18_clear(recording_clear(Arc::clone(&cleared)));
+        assert!(ctx
+            .phoenix_v368_synth_depth_for_draw(&mut st, 20, (4, 3))
+            .unwrap()
+            .is_some());
+        assert_eq!(created.load(Ordering::SeqCst), 2);
+        assert_eq!(cleared.lock().unwrap().len(), 1);
+    }
+}
+
+impl GraphicsContext {
     pub(crate) fn phoenix_v18_validate_attachment(
         &self,
         device: GraphicsHandle,
@@ -1623,35 +1948,11 @@ impl GraphicsContext {
                 // Pipeline declares a depth format but the guest bound no
                 // DSV: synthesize a per-execution depth token at the
                 // viewport extent (no guest resource is created).
-                let cached = matches!(&st.synth_depth, Some((_, e)) if *e == (width, height));
-                if !cached {
-                    let factory = self
-                        .phoenix_v16_msaa_factory
-                        .as_ref()
-                        .ok_or(GraphicsError::NativeMetalRequired)?;
-                    let mut clear = [0u8; 20];
-                    clear[..4].copy_from_slice(&20u32.to_le_bytes());
-                    let token = factory(
-                        PhoenixV16MsaaDesc {
-                            base: 0x3800_0000_0000,
-                            bytes: (width as u64)
-                                .saturating_mul(height as u64)
-                                .saturating_mul(8),
-                            width,
-                            height,
-                            samples: 1,
-                            mip_levels: 1,
-                            depth: true,
-                            clear,
-                        },
-                        None,
-                    )?;
-                    st.synth_depth = Some((token, (width, height)));
-                    eprintln!(
-                        "[PHOENIX-V36.6-RGBA-DRAW] synthesized depth token {width}x{height} (guest bound no DSV)"
-                    );
-                }
-                st.synth_depth.as_ref().map(|(token, _)| token.clone())
+                self.phoenix_v368_synth_depth_for_draw(
+                    st,
+                    plan.depth_format,
+                    (width, height),
+                )?
             };
             let token = self
                 .phoenix_v16_msaa
@@ -2357,6 +2658,9 @@ impl GraphicsContext {
             .get_mut(&h)
             .ok_or(GraphicsError::InvalidDescriptor)?
             .phoenix_v27_roots = Some(plan);
+        // The fill is a registry mutation after the insertion bump:
+        // bump again so a snapshot cache predating the fill refreshes.
+        self.bump_rdna2_pipelines_version();
         Ok(h)
     }
     fn phoenix_v27_draw_constants(
@@ -2483,5 +2787,110 @@ impl GraphicsContext {
             return Err(GraphicsError::InvalidDescriptor);
         }
         Ok(streams)
+    }
+}
+
+#[cfg(test)]
+mod pipeline_snapshot_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn entry(device: GraphicsHandle, msl: &str) -> Rdna2PipelineEntry {
+        Rdna2PipelineEntry {
+            phoenix_v44: None,
+            phoenix_v36_graphics: None,
+            phoenix_v27_roots: None,
+            device,
+            compiled: Some(CompiledRdna2Pipeline {
+                msl: msl.to_owned(),
+                uses_textures: false,
+                prepared: None,
+            }),
+            abi: None,
+        }
+    }
+
+    fn insert(ctx: &mut GraphicsContext, entry: Rdna2PipelineEntry) -> GraphicsHandle {
+        let handle = ctx.allocate_handle();
+        ctx.rdna2_pipelines.insert(handle, entry);
+        ctx.bump_rdna2_pipelines_version();
+        handle
+    }
+
+    #[test]
+    fn pipeline_snapshot_incremental_reuses_arc_allocations() {
+        let mut ctx = GraphicsContext::new();
+        let device = ctx.create_device().unwrap();
+        let a = insert(&mut ctx, entry(device, "msl-a"));
+        let first = ctx.rdna2_pipelines_snapshot_arc();
+        let first_arc = Arc::as_ptr(&first);
+        let first_msl = first[&a].compiled.as_ref().unwrap().msl.as_ptr();
+        assert_eq!(first.len(), 1);
+        drop(first);
+
+        let b = insert(&mut ctx, entry(device, "msl-b"));
+        let second = ctx.rdna2_pipelines_snapshot_arc();
+        // Same cached Arc allocation, updated in place: the unchanged
+        // entry's MSL allocation was not re-cloned.
+        assert_eq!(Arc::as_ptr(&second), first_arc);
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            second[&a].compiled.as_ref().unwrap().msl.as_ptr(),
+            first_msl
+        );
+        assert_eq!(second[&b].compiled.as_ref().unwrap().msl.as_str(), "msl-b");
+
+        // Unchanged version: the fast path returns the same Arc.
+        let third = ctx.rdna2_pipelines_snapshot_arc();
+        assert!(Arc::ptr_eq(&second, &third));
+    }
+
+    #[test]
+    fn pipeline_snapshot_falls_back_when_shared_and_applies_removal() {
+        let mut ctx = GraphicsContext::new();
+        let device = ctx.create_device().unwrap();
+        let a = insert(&mut ctx, entry(device, "msl-a"));
+        let b = insert(&mut ctx, entry(device, "msl-b"));
+
+        let held = ctx.rdna2_pipelines_snapshot_arc();
+        ctx.destroy_rdna2_pipeline(a).unwrap();
+        // `held` keeps the cached Arc shared, so the next snapshot must
+        // fall back to a fresh clone rather than mutate `held` in place.
+        let after_removal = ctx.rdna2_pipelines_snapshot_arc();
+        assert!(!Arc::ptr_eq(&held, &after_removal));
+        assert!(held.contains_key(&a), "held snapshot must be immutable");
+        assert!(!after_removal.contains_key(&a));
+        assert!(after_removal.contains_key(&b));
+
+        let after_arc = Arc::as_ptr(&after_removal);
+        drop(held);
+        drop(after_removal);
+        let c = insert(&mut ctx, entry(device, "msl-c"));
+        let later = ctx.rdna2_pipelines_snapshot_arc();
+        assert_eq!(Arc::as_ptr(&later), after_arc);
+        assert!(!later.contains_key(&a));
+        assert!(later.contains_key(&b));
+        assert!(later.contains_key(&c));
+    }
+
+    #[test]
+    fn pipeline_snapshot_incremental_refreshes_shape_changed_entry() {
+        let mut ctx = GraphicsContext::new();
+        let device = ctx.create_device().unwrap();
+        let a = insert(&mut ctx, entry(device, "msl-a"));
+        let first = ctx.rdna2_pipelines_snapshot_arc();
+        let first_arc = Arc::as_ptr(&first);
+        drop(first);
+        assert!(ctx.rdna2_pipelines[&a].abi.is_none());
+
+        // The presence-flip fill `phoenix_v27_create_direct_pipeline`
+        // performs on `phoenix_v27_roots`, exercised here through the
+        // ABI presence flip the shape check also covers.
+        ctx.rdna2_pipelines.get_mut(&a).unwrap().abi = Some(GraphicsAbi::default());
+        ctx.bump_rdna2_pipelines_version();
+
+        let second = ctx.rdna2_pipelines_snapshot_arc();
+        assert_eq!(Arc::as_ptr(&second), first_arc);
+        assert!(second[&a].abi.is_some());
     }
 }

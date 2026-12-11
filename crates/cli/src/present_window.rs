@@ -13,6 +13,20 @@ use xenora::hosted_graphics::{
 
 use crate::runner::controller_input::{KeyEdge, SharedState};
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::cell::Cell;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use objc2::rc::{Allocated, Retained};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use objc2_app_kit::{NSApplication, NSWindow, NSWindowOcclusionState};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use objc2_foundation::{NSObject, NSObjectProtocol};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use objc2_quartz_core::{CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate};
+
 /// Apple `QOS_CLASS_USER_INITIATED` raw value (`<sys/qos.h>` in the macOS
 /// SDK: `USER_INTERACTIVE=0x21`, `USER_INITIATED=0x19`, `DEFAULT=0x15`,
 /// `UTILITY=0x11`, `BACKGROUND=0x09`); passed to
@@ -50,6 +64,130 @@ fn apply_guest_worker_qos() {
     // SAFETY: the symbol is in libSystem on macOS 10.10+ and takes the
     // calling thread's QoS class plus a relative priority of 0.
     let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) };
+}
+
+/// Phase 0/A `CAMetalDisplayLink` spike state (opt-in via
+/// `XENORA_DISPLAY_LINK=1`; inert otherwise, see the setup site in
+/// `run_with_window_config_and_texture_observer`).
+///
+/// Borrow discipline: this is the only mutable tick state, and it is
+/// private to the delegate object. The `Cell`s are mutated only from the
+/// delegate callback itself, on the main run loop thread. The window
+/// loop never borrows these ivars -- in particular never across
+/// `nextEventMatchingMask_...`, the call during which run-loop callbacks
+/// (including this delegate) fire and would re-enter an outstanding
+/// borrow. The loop's one read is after teardown invalidation. There is
+/// no shared `Rc<RefCell<...>>` state for the callback to alias.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+struct DisplayLinkSpikeIvars {
+    window: Retained<NSWindow>,
+    app: Retained<NSApplication>,
+    tick_count: Cell<u64>,
+    prev_target_timestamp: Cell<f64>,
+    prev_target_presentation_timestamp: Cell<f64>,
+    has_prev: Cell<bool>,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+objc2::define_class!(
+    // SAFETY:
+    // - `NSObject` has no subclassing requirements relevant here.
+    // - `DisplayLinkSpikeDelegate` does not implement `Drop`; the runtime
+    //   releases the ivars when the last strong reference (the retained
+    //   local in the window loop) drops at scope end.
+    // - The class is main-thread-only, matching the main run loop the
+    //   display link is added to, so callbacks cannot race setup given
+    //   on that same thread.
+    #[unsafe(super(NSObject))]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DisplayLinkSpikeIvars]
+    struct DisplayLinkSpikeDelegate;
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    unsafe impl NSObjectProtocol for DisplayLinkSpikeDelegate {}
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    unsafe impl CAMetalDisplayLinkDelegate for DisplayLinkSpikeDelegate {
+        #[unsafe(method(metalDisplayLink:needsUpdate:))]
+        fn metalDisplayLink_needsUpdate(
+            &self,
+            link: &CAMetalDisplayLink,
+            update: &CAMetalDisplayLinkUpdate,
+        ) {
+            let ivars = self.ivars();
+            let tick = ivars.tick_count.get() + 1;
+            ivars.tick_count.set(tick);
+            // Spike rule: never touch `update.drawable()` here. Phase A
+            // must not present from the callback, and retaining the
+            // pre-acquired drawable would starve the layer's drawable
+            // pool; the system releases it when this callback returns.
+            let target = update.targetTimestamp();
+            let target_presentation = update.targetPresentationTimestamp();
+            let (dt_target_ms, dt_presentation_ms) = if ivars.has_prev.get() {
+                (
+                    format!(
+                        "{:.3}",
+                        (target - ivars.prev_target_timestamp.get()) * 1000.0
+                    ),
+                    format!(
+                        "{:.3}",
+                        (target_presentation - ivars.prev_target_presentation_timestamp.get())
+                            * 1000.0
+                    ),
+                )
+            } else {
+                ("n/a".to_string(), "n/a".to_string())
+            };
+            ivars.prev_target_timestamp.set(target);
+            ivars
+                .prev_target_presentation_timestamp
+                .set(target_presentation);
+            ivars.has_prev.set(true);
+            let occluded = !ivars
+                .window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
+            eprintln!(
+                "[display-link] tick={} dt_target_ms={} dt_presentation_ms={} target_timestamp={:.6} target_presentation_timestamp={:.6} occluded={} window_visible={} app_active={} link_paused={}",
+                tick,
+                dt_target_ms,
+                dt_presentation_ms,
+                target,
+                target_presentation,
+                occluded,
+                ivars.window.isVisible(),
+                ivars.app.isActive(),
+                link.isPaused()
+            );
+        }
+    }
+);
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl DisplayLinkSpikeDelegate {
+    fn new_spike(
+        mtm: MainThreadMarker,
+        window: Retained<NSWindow>,
+        app: Retained<NSApplication>,
+    ) -> Retained<Self> {
+        let allocated: Allocated<Self> = mtm.alloc();
+        let this = allocated.set_ivars(DisplayLinkSpikeIvars {
+            window,
+            app,
+            tick_count: Cell::new(0),
+            prev_target_timestamp: Cell::new(0.0),
+            prev_target_presentation_timestamp: Cell::new(0.0),
+            has_prev: Cell::new(false),
+        });
+        // SAFETY: `this` was just allocated with its ivars set; sending
+        // `NSObject`'s `init` returns the retained, initialized object.
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+
+    fn tick_count(&self) -> u64 {
+        self.ivars().tick_count.get()
+    }
 }
 
 /// Run the window loop with the original pixel-only worker contract.
@@ -108,13 +246,16 @@ where
     use objc2::MainThreadMarker;
     use objc2::msg_send;
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEventMask, NSEventType,
         NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowStyleMask,
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSString};
+    use objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSRunLoop, NSRunLoopCommonModes, NSString,
+    };
+    use objc2_quartz_core::{CAFrameRateRange, CAMetalDisplayLink};
     use xenora_metal::{NativeCompute, PresentationPreset, UpscaleFilter, retina_drawable_extent};
 
     // One queued guest frame: either the legacy CPU byte packet (one
@@ -554,6 +695,67 @@ where
         }
         let mut last_thermal_check = window_started;
 
+        // Phase 0/A CAMetalDisplayLink spike, opt-in only: with
+        // `XENORA_DISPLAY_LINK` unset or not `"1"` this is `None`, no
+        // link is created, `set_display_link_active` is never called,
+        // and the loop below is the legacy loop unchanged. When enabled
+        // the link only counts ticks in its delegate (which never
+        // presents and never touches `update.drawable()`); the legacy
+        // loop still does all presenting for this phase.
+        //
+        // The delegate and link are retained strongly in this local for
+        // the whole loop (the link's `delegate` property is weak, so
+        // dropping either local early would silently stop ticks). The
+        // loop body never borrows the delegate's ivars; see
+        // `DisplayLinkSpikeIvars`. No app activation is performed here,
+        // preserving the startup invariant above: Phase A's question is
+        // precisely whether ticks fire while never activated.
+        let display_link_spike = if std::env::var("XENORA_DISPLAY_LINK")
+            .is_ok_and(|value| value == "1")
+        {
+            let delegate = DisplayLinkSpikeDelegate::new_spike(mtm, window.clone(), app.clone());
+            let link = CAMetalDisplayLink::initWithMetalLayer(mtm.alloc(), &layer);
+            link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            link.setPreferredFrameLatency(2.0);
+            link.setPreferredFrameRateRange(CAFrameRateRange {
+                minimum: 30.0,
+                maximum: 30.0,
+                preferred: 30.0,
+            });
+            link.setPaused(false);
+            let run_loop = NSRunLoop::currentRunLoop();
+            // SAFETY: added on the main thread to that thread's current
+            // run loop in common modes, matching the modes the legacy
+            // loop pumps via `nextEventMatchingMask_...` below.
+            unsafe { link.addToRunLoop_forMode(&run_loop, NSRunLoopCommonModes) };
+            // Only after the link is on the run loop: this flag makes
+            // the presenter refuse timed presents (which assert under an
+            // active display link). No callback can interleave between
+            // the add and this call, because callbacks only fire when
+            // this thread pumps the run loop, i.e. inside the loop.
+            presenter.set_display_link_active(true);
+            let range = link.preferredFrameRateRange();
+            let maximum_frames_per_second = match window.screen() {
+                Some(screen) => screen.maximumFramesPerSecond().to_string(),
+                None => "unavailable".to_string(),
+            };
+            eprintln!(
+                "[display-link] spike enabled XENORA_DISPLAY_LINK=1 latency={} range_readback={}/{}/{} maximumFramesPerSecond={} app_active={} occluded={}",
+                link.preferredFrameLatency(),
+                range.minimum,
+                range.maximum,
+                range.preferred,
+                maximum_frames_per_second,
+                app.isActive(),
+                !window
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::Visible)
+            );
+            Some((delegate, link))
+        } else {
+            None
+        };
+
         loop {
             if pending_fullscreen {
                 pending_fullscreen = false;
@@ -829,6 +1031,22 @@ where
             // No sleep here: the next iteration's deadline-anchored wait
             // at the top of the loop blocks in AppKit / on the mailbox
             // condvar until the next event, packet, or frame deadline.
+        }
+
+        // Spike teardown (no-op when the gate was off): pause and
+        // invalidate before clearing the presenter flag, and read the
+        // final tick count only after invalidation -- the loop is no
+        // longer pumping the run loop, so no callback can fire between
+        // the invalidate and this read. The retained locals themselves
+        // drop at scope end, releasing delegate and link.
+        if let Some((delegate, link)) = &display_link_spike {
+            link.setPaused(true);
+            link.invalidate();
+            presenter.set_display_link_active(false);
+            eprintln!(
+                "[display-link] spike stopped ticks={} (no callback presented)",
+                delegate.tick_count()
+            );
         }
 
         presenter.flush().map_err(|e| e.to_string())?;

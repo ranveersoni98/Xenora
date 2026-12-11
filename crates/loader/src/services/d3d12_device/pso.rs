@@ -12,6 +12,69 @@
 // PHOENIX_COMPUTE_BATCH_V8: slot 62 is the six-argument extended compute
 // creator, not the four-argument graphics stream method. Parse only the
 // common compute descriptor prefix and never allocate an unusable PSO.
+// SLOT86_NUMERIC_CACHE: memoize the numeric-container extraction in the
+// slot-86 ingestion loop. The guest enumerates tens of thousands of PSO
+// attempts (35,100 prepared in the PE boot) over only a few hundred
+// distinct shader containers, and every attempt re-ran container parsing,
+// XDAT census and code unpacking for both stages before any state gate
+// was reached. The extraction is a pure function of (stage, container
+// bytes) -- it reads no guest memory, no live backend and no env opt-in
+// -- so an exact-content key is sound, following the V44 plan-cache
+// precedent in `phoenix_v44_parts/plan_cache.rs`. Callers receive clones
+// and may truncate `program.code`, so a hit can never be poisoned by an
+// earlier caller's mutation. Only the extraction result is cached:
+// container admission (V36/V33B acceptance), `phoenix_v70_capture_slot86`
+// and native compilation still run per attempt, and failures of native
+// creation are never memoized (a backend installed later must be able to
+// turn an earlier unsupported attempt into a success). Bounded: at the
+// entry cap the cache stops inserting (no eviction).
+const SLOT86_NUMERIC_CACHE_MAX: usize = 4096;
+static SLOT86_NUMERIC_CACHE: Mutex<
+    BTreeMap<Vec<u8>, Result<Vec<crate::cci::PhoenixV3Program>, &'static str>>,
+> = Mutex::new(BTreeMap::new());
+
+fn slot86_numeric_cache_key(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(blob.len() + 16);
+    key.extend_from_slice(stage.name().as_bytes());
+    key.push(0);
+    key.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    key.extend_from_slice(blob);
+    key
+}
+
+fn slot86_numeric_cache_get(
+    key: &[u8],
+) -> Option<Result<Vec<crate::cci::PhoenixV3Program>, &'static str>> {
+    match SLOT86_NUMERIC_CACHE.lock() {
+        Ok(cache) => cache.get(key).cloned(),
+        Err(_) => None,
+    }
+}
+
+fn slot86_numeric_cache_put(
+    key: Vec<u8>,
+    value: Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+) {
+    if let Ok(mut cache) = SLOT86_NUMERIC_CACHE.lock() {
+        if cache.len() < SLOT86_NUMERIC_CACHE_MAX {
+            cache.insert(key, value);
+        }
+    }
+}
+
+fn slot86_extract_numeric_cached(
+    blob: &[u8],
+    expected: crate::cci::ShaderStage,
+) -> Result<Vec<crate::cci::PhoenixV3Program>, &'static str> {
+    let key = slot86_numeric_cache_key(expected, blob);
+    if let Some(cached) = slot86_numeric_cache_get(&key) {
+        return cached;
+    }
+    let result = crate::cci::phoenix_v3_extract_numeric_programs(blob, expected);
+    slot86_numeric_cache_put(key, result.clone());
+    result
+}
+
 fn phoenix_v8_compute_pso(
     objects: &Mutex<Objects>,
     a: &Win64Args,
@@ -257,7 +320,7 @@ fn slot86_create_pipeline_state(
             Err(error) => {
                 // PHOENIX_V42_SLOT86_RESOURCE: failure of the authored parser
                 // is not a container rejection if numeric ingestion succeeds.
-                match crate::cci::phoenix_v3_extract_numeric_programs(blob, *expected) {
+                match slot86_extract_numeric_cached(blob, *expected) {
                     Ok(mut programs) if programs.len() == 1 => {
                         let mut program = programs.pop().unwrap();
                         // PHOENIX_V70_SLOT86_CAPTURE: record the numeric program
@@ -580,20 +643,39 @@ fn slot86_create_pipeline_state(
     }
     let vertex_code = linked_vertex.as_deref().unwrap_or(vertex_code);
 
-    let mut o = objects.lock().map_err(|_| FAULT)?;
-    let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
-        if trace {
-            eprintln!("[SLOT86] device validation rejected: invalid device object");
+    // SLOT86_HOLD: snapshot the device under a brief Objects lock, then drop
+    // it before native compilation. Holding `objects` across translation
+    // and Metal pipeline creation (the previous shape) stalled every other
+    // object service -- FrameStatisticsX, Release, resource creation --
+    // behind one pipeline's compile. This mirrors the larp split
+    // (`pipeline/make.rs`): host pipelines are made without the
+    // title-input lock held, and only a draw asking for that pipeline waits
+    // (`ready`/`wait_for`); everything else proceeds. The guest call itself
+    // still blocks until the native pipeline exists and no handle is
+    // published before `create_*` succeeds below -- Xenora has no
+    // per-pipeline pending object a draw could wait on, so deferring the
+    // return (success before creation) would hand the guest a phantom.
+    // The device is re-validated under a fresh Objects lock before
+    // allocation, since another guest thread may release it while the
+    // compile runs unlocked.
+    let dev_handle = {
+        let o = objects.lock().map_err(|_| FAULT)?;
+        let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
+            if trace {
+                eprintln!("[SLOT86] device validation rejected: invalid device object");
+            }
+            return Ok(INVALID);
+        };
+        if d.references == u32::MAX {
+            if trace {
+                eprintln!(
+                    "[SLOT86] pipeline ownership rejected: device reference count exhausted"
+                );
+            }
+            return Ok(OUT_OF_MEMORY);
         }
-        return Ok(INVALID);
+        d.handle
     };
-    if d.references == u32::MAX {
-        if trace {
-            eprintln!("[SLOT86] pipeline ownership rejected: device reference count exhausted");
-        }
-        return Ok(OUT_OF_MEMORY);
-    }
-    let dev_handle = d.handle;
     let pipeline_handle = {
         let mut g = state.graphics.lock().map_err(|_| FAULT)?;
         let native_result = if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
@@ -680,14 +762,31 @@ fn slot86_create_pipeline_state(
             spec.abi.vertex_buffers.len()
         );
     }
-    match allocate(
-        m,
-        &mut o,
-        Kind::Rdna2Pipeline,
-        pipeline_handle,
-        Some(a.rcx),
-        vt,
-    ) {
+    // Re-validate the device and allocate under a fresh Objects lock (see
+    // SLOT86_HOLD). The lock is dropped before the failure path takes the
+    // graphics lock to destroy the just-created pipeline, so this call
+    // never nests Objects -> graphics outside the compile above.
+    let (device_live, allocated) = {
+        let mut o = objects.lock().map_err(|_| FAULT)?;
+        let device_live = o
+            .0
+            .get(&a.rcx)
+            .is_some_and(|x| x.kind == Kind::Device && x.references != u32::MAX);
+        let allocated = if device_live {
+            allocate(
+                m,
+                &mut o,
+                Kind::Rdna2Pipeline,
+                pipeline_handle,
+                Some(a.rcx),
+                vt,
+            )
+        } else {
+            Ok(None)
+        };
+        (device_live, allocated)
+    };
+    match allocated {
         Ok(Some(pointer)) => {
             m.write_u64(a.r9, pointer)
                 .map_err(ExitReason::MemoryFault)?;
@@ -695,7 +794,13 @@ fn slot86_create_pipeline_state(
         }
         result => {
             if trace {
-                eprintln!("[SLOT86] pipeline object allocation rejected: {result:?}");
+                if device_live {
+                    eprintln!("[SLOT86] pipeline object allocation rejected: {result:?}");
+                } else {
+                    eprintln!(
+                        "[SLOT86] device validation rejected: device released during pipeline compilation"
+                    );
+                }
             }
             let _ = state
                 .graphics
@@ -704,9 +809,274 @@ fn slot86_create_pipeline_state(
                 .destroy_rdna2_pipeline(pipeline_handle);
             match result {
                 Err(error) => Err(error),
+                _ if !device_live => Ok(INVALID),
                 _ => Ok(OUT_OF_MEMORY),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pso_tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::graphics::CompiledRdna2Pipeline;
+    use crate::memory::MemoryPermissions;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use xenora_shader::{Architecture, CompileError, GraphicsAbi};
+
+    const VERTEX_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-vs.bin");
+    const PIXEL_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-ps.bin");
+
+    fn call(
+        registry: &ImportRegistry,
+        module: &str,
+        name: &str,
+        memory: &mut GuestMemory,
+        args: [u64; 4],
+    ) -> u64 {
+        let binding = registry.binding(module, name).unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        (binding.handler)(
+            &Win64Args {
+                rcx: args[0],
+                rdx: args[1],
+                r8: args[2],
+                r9: args[3],
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            memory,
+        )
+        .unwrap()
+    }
+
+    fn input_elements() -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (index, offset) in [(0usize, 0u32), (1, 16)] {
+            let at = index * 32;
+            out[at + 12..at + 16].copy_from_slice(&2u32.to_le_bytes());
+            out[at + 16..at + 20].copy_from_slice(&0u32.to_le_bytes());
+            out[at + 20..at + 24].copy_from_slice(&offset.to_le_bytes());
+        }
+        out
+    }
+
+    fn pipeline_stream(
+        vertex: (u64, u64),
+        pixel: (u64, u64),
+        input_pointer: u64,
+        input_count: u32,
+    ) -> Vec<u8> {
+        crate::pipeline_stream::PipelineStreamBuilder::new()
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::RootSignature,
+                &crate::pipeline_stream::root_signature_payload(0),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::VertexShader,
+                &crate::pipeline_stream::shader_payload(vertex.0, vertex.1),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::PixelShader,
+                &crate::pipeline_stream::shader_payload(pixel.0, pixel.1),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::Blend,
+                &crate::pipeline_stream::blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::SampleMask,
+                &u32::MAX.to_le_bytes(),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::Rasterizer,
+                &crate::pipeline_stream::rasterizer_payload(3, 1, true),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::SampleDesc,
+                &crate::pipeline_stream::sample_desc_payload(1, 0),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::InputLayout,
+                &crate::pipeline_stream::input_layout_payload(input_pointer, input_count),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::PrimitiveTopology,
+                &3u32.to_le_bytes(),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::RenderTargetFormats,
+                &crate::pipeline_stream::render_target_formats_payload(&[28]),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::DepthStencilFormat,
+                &0u32.to_le_bytes(),
+            )
+            .build()
+    }
+
+    #[test]
+    fn pso_numeric_cache_get_put_clones_and_stage_key() {
+        let program = crate::cci::PhoenixV3Program {
+            record: crate::cci::NativeRecordCensus {
+                slot: "VS",
+                code_offset: 0,
+                code_size: 4,
+                wave32: false,
+                root_count: 0,
+                resource_count: 0,
+                roots: Vec::new(),
+                used: Vec::new(),
+                vgprs: 0,
+            },
+            code: vec![1, 2, 3, 4],
+        };
+        let key = slot86_numeric_cache_key(
+            crate::cci::ShaderStage::Vertex,
+            b"pso-cache-test-blob",
+        );
+        slot86_numeric_cache_put(key.clone(), Ok(vec![program.clone()]));
+        let mut got = slot86_numeric_cache_get(&key)
+            .expect("cache hit")
+            .expect("cached Ok");
+        assert_eq!(got, vec![program]);
+        // Callers truncate the returned code (the V33B admission path); the
+        // cached entry must keep the full extraction.
+        got[0].code.truncate(2);
+        let again = slot86_numeric_cache_get(&key)
+            .expect("cache hit")
+            .expect("cached Ok");
+        assert_eq!(again[0].code, vec![1, 2, 3, 4]);
+
+        // The stage is part of the key: the same bytes as a pixel container
+        // are a different extraction.
+        let pixel_key = slot86_numeric_cache_key(
+            crate::cci::ShaderStage::Pixel,
+            b"pso-cache-test-blob",
+        );
+        assert_ne!(key, pixel_key);
+        assert!(slot86_numeric_cache_get(&pixel_key).is_none());
+
+        // Extraction failures cache as failures (pure parse of identical
+        // bytes), distinct from a miss.
+        let err_key = slot86_numeric_cache_key(
+            crate::cci::ShaderStage::Vertex,
+            b"pso-cache-test-err",
+        );
+        slot86_numeric_cache_put(err_key.clone(), Err("synthetic"));
+        assert_eq!(
+            slot86_numeric_cache_get(&err_key),
+            Some(Err("synthetic"))
+        );
+    }
+
+    #[test]
+    fn pso_compile_runs_without_holding_objects_lock() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        for base in [0x8000u64, 0x10000, 0x20000] {
+            m.map_region(base, 0x2000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        m.write_bytes(0x10000, &DEVICE).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let device = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        m.write_bytes(0x20400, &input_elements()).unwrap();
+
+        // Backend whose compiler probes the Objects lock from inside the
+        // compile: success is possible only if slot 86 dropped the lock
+        // before calling into the graphics backend (SLOT86_HOLD). The call
+        // must still complete synchronously with a real pipeline object.
+        let probe_objects = Arc::clone(&objects);
+        let objects_free = Arc::new(AtomicBool::new(false));
+        let objects_free_probe = Arc::clone(&objects_free);
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    if let Ok(_held) = probe_objects.try_lock() {
+                        objects_free_probe.store(true, Ordering::SeqCst);
+                    }
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error: CompileError| {
+                        GraphicsError::BackendError(error.to_string())
+                    })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl,
+                        prepared: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
+
+        let vs =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        m.write_bytes(0x20000, &vs).unwrap();
+        m.write_bytes(ps_at, &ps).unwrap();
+        let stream = pipeline_stream(
+            (0x20000, vs.len() as u64),
+            (ps_at, ps.len() as u64),
+            0x20400,
+            2,
+        );
+        m.write_bytes(0x21000, &stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        m.write_u64(0x20808, 0x21000).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(
+            call(
+                &mut registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            0
+        );
+        assert!(
+            objects_free.load(Ordering::SeqCst),
+            "native compilation ran while the Objects lock was held"
+        );
+        let pointer = m.read_u64(0x20920).unwrap();
+        assert_ne!(pointer, 0);
+        let (kind, handle) = {
+            let objects = objects.lock().unwrap();
+            let object = objects.0.get(&pointer).expect("the pipeline object");
+            (object.kind, object.handle)
+        };
+        assert_eq!(kind, Kind::Rdna2Pipeline);
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .destroy_rdna2_pipeline(handle)
+            .expect("the pipeline was executable");
     }
 }
 

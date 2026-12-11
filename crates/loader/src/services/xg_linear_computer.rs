@@ -2,7 +2,7 @@
 //! Experimental native-name boundary for bounded explicit linear 1D/2D
 //! textures. No tiled formats, arbitrary resource layouts or GPU simulation.
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::PROCESS_HEAP;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -12,8 +12,14 @@ const INVALID: u64 = 0x80070057;
 const POINTER: u64 = 0x80004003;
 const UNSUPPORTED: u64 = 0x80004001;
 const OOM: u64 = 0x8007000e;
+const FAIL: u64 = 0x80004005;
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xfe);
-const SLOTS: [&str; 12] = [
+// The reference computer vtable has 13 slots (offsets 0x00..=0x60):
+// larp `crates/larp-hle/src/modules/xg.rs` VTABLE (13 entries). The guest
+// reads slot 12 (0x60) through the self pointer at object+0, so the inline
+// table needs room for it: 8 (self word) + 13 * 8 = 112 bytes.
+const OBJECT_BYTES: usize = 112;
+const SLOTS: [&str; 13] = [
     "AddRef",
     "Release",
     "GetResourceLayout",
@@ -26,6 +32,7 @@ const SLOTS: [&str; 12] = [
     "CopyFrom",
     "GetResourceTiling",
     "Reserved11",
+    "Reserved12",
 ];
 // Internal address computer: explicit host-selected mode, not an Xbox enum.
 // AMD standard modes were measured against public Mesa AddrLib at
@@ -367,7 +374,7 @@ fn parse_with_policy(d: &[u8; 56], experimental: bool) -> Result<(SurfaceLayout,
     let width = q(16);
     let height = w(24);
     let layers = h(28);
-    let mips = h(30);
+    let raw_mips = h(30);
     if !matches!(dim, 2 | 3) && !(dim == 4 && experimental && phoenix_v4_surface_mode(d).is_some())
     {
         return Err(UNSUPPORTED);
@@ -379,12 +386,20 @@ fn parse_with_policy(d: &[u8; 56], experimental: bool) -> Result<(SurfaceLayout,
         || (dim == 3 && height > 16384)
         || layers == 0
         || layers > 2048
-        || mips == 0
     {
         return Err(INVALID);
     }
+    // MipLevels == 0 names the full chain down to 1x1 (D3D12_RESOURCE_DESC
+    // semantics; larp Texture::new expands 0 the same way). Count the levels
+    // that fit the largest dimension instead of refusing the description.
     let max_dim = width.max(u64::from(height));
-    if u32::from(mips) > 64 - max_dim.leading_zeros() {
+    let full_mips = 64 - max_dim.leading_zeros();
+    let mips = if raw_mips == 0 {
+        u16::try_from(full_mips).map_err(|_| INVALID)?
+    } else {
+        raw_mips
+    };
+    if u32::from(mips) > full_mips {
         return Err(INVALID);
     }
     let experimental_mode = if experimental {
@@ -540,6 +555,46 @@ impl SurfaceLayout {
         slice_off.checked_add(mip_off)?.checked_add(in_mip)
     }
 
+    /// Bounded `GetResourceTiling` data for the single plane: total 64 KiB
+    /// tiles, the tile shape in elements, and one entry per subresource in
+    /// slice-major (`slice * mips + mip`) order. Only the 64 KiB standard
+    /// mode has a tile list; this no-tail model reports every mip as a
+    /// standard mip (packed count zero) with start tiles taken from this
+    /// file's own mip placement, matching larp's tiling() field order.
+    fn resource_tiling(self) -> Option<(u32, [u32; 3], Vec<(u32, u16, u16, u32)>)> {
+        if self.swizzle != xenora_texture::SwizzleMode::Block64KBS
+            || self.alignment != 65536
+            || self.dim == 4
+        {
+            return None;
+        }
+        let (_, mw0, mh0) = self.mip_layout(0)?;
+        let first_surface = SurfaceComputer::new(mw0, mh0, self.element, self.swizzle)?;
+        let (tile_w, tile_h) = first_surface.layout.tile_extent_elements();
+        let total_tiles = (self.total_bytes / 65536) as u32;
+        let shape = [tile_w as u32, tile_h as u32, 1];
+        let mut entries = Vec::new();
+        for slice in 0..u64::from(self.layers) {
+            for level in 0..u32::from(self.mips) {
+                let (offset, mw, mh) = self.mip_layout(level)?;
+                let surface = SurfaceComputer::new(mw, mh, self.element, self.swizzle)?;
+                let pitch_elems = surface.pitch_bytes / self.element;
+                let rows = if surface.pitch_bytes == 0 {
+                    0
+                } else {
+                    surface.size() / surface.pitch_bytes
+                };
+                entries.push((
+                    (pitch_elems / tile_w as u64) as u32,
+                    (rows / tile_h as u64) as u16,
+                    1,
+                    ((slice * self.layer_bytes + offset) / 65536) as u32,
+                ));
+            }
+        }
+        Some((total_tiles, shape, entries))
+    }
+
     // Serialize the bounded layout. This layout is based on the reported
     // public XCL interface, not a certified SDK ABI.
     fn layout(self) -> Vec<u8> {
@@ -552,56 +607,73 @@ impl SurfaceLayout {
         }
         q(&mut b, 0, self.total_bytes);
         q(&mut b, 8, self.alignment);
-        w(&mut b, 16, 1);
-        w(&mut b, 20, u32::from(self.mips));
+        // Header order is MipLevels then Planes (larp LayoutOut repr(C):
+        // mips at 0x10, plane count at 0x14). This model has one plane.
+        w(&mut b, 16, u32::from(self.mips));
+        w(&mut b, 20, 1);
         w(&mut b, 0x1b38, self.dim);
         let p = 0x18;
         w(&mut b, p, 1);
         q(&mut b, p + 8, self.total_bytes);
-        q(&mut b, p + 0x10, self.total_bytes);
+        // Plane slice size is one array slice's whole mip chain, not the
+        // whole resource: the title reads this field as its slice stride.
+        q(&mut b, p + 0x10, self.layer_bytes);
         q(&mut b, p + 0x20, self.alignment);
         w(&mut b, p + 0x28, self.element as u32);
-        w(&mut b, p + 0x2c, 1);
-        let r = p + 0x38;
-        let padded = (self.pitch / self.element) as u32;
-        q(&mut b, r, self.total_bytes);
-        q(&mut b, r + 0x10, self.layer_bytes);
-        for (o, v) in [
-            (0x18, padded),
-            (0x1c, self.pitch as u32),
-            (0x20, self.alignment as u32),
-            (0x24, padded),
-            (0x28, self.height),
-            (0x2c, 1),
-            (0x30, self.width as u32),
-            (0x34, self.height),
-            (0x38, self.width as u32),
-            (0x3c, self.height),
-            (0x40, u32::from(self.layers)),
-            (0x44, 1),
-            (0x60, 1),
-        ] {
-            w(&mut b, r + o, v);
-        }
-        if self.mips == 1 {
-            let padded_rows = if self.dim == 2 {
+        // No-tail model: every mip is a standard mip, so the standard count
+        // is the mip count and the tail count at p+0x30 stays zero.
+        w(&mut b, p + 0x2c, u32::from(self.mips));
+        let swizzle_word = match self.swizzle {
+            xenora_texture::SwizzleMode::Linear => 0,
+            xenora_texture::SwizzleMode::Micro256BS => 1,
+            xenora_texture::SwizzleMode::Block4KBS => 5,
+            xenora_texture::SwizzleMode::Block64KBS => 9,
+            _ => unreachable!("unsupported surface mode"),
+        };
+        // One 0x70-byte mip entry per level. Size, offset and slice size are
+        // title-read fields; offsets follow this file's mip placement.
+        for level in 0..u32::from(self.mips) {
+            let r = p + 0x38 + level as usize * 0x70;
+            let Some((offset, mw, mh)) = self.mip_layout(level) else {
+                continue;
+            };
+            let Some(surface) = SurfaceComputer::new(mw, mh, self.element, self.swizzle) else {
+                continue;
+            };
+            let mip_bytes = surface.size();
+            let pitch_bytes = surface.pitch_bytes;
+            let pitch_elems = (pitch_bytes / self.element) as u32;
+            let padded_rows = if pitch_bytes == 0 {
+                0
+            } else {
+                (mip_bytes / pitch_bytes) as u32
+            };
+            let depth_or_array = if self.dim == 4 {
                 1
             } else {
-                self.layer_bytes / self.pitch
+                u32::from(self.layers)
             };
-
-            w(&mut b, r + 0x28, padded_rows as u32);
-            w(
-                &mut b,
-                r + 0x48,
-                match self.swizzle {
-                    xenora_texture::SwizzleMode::Linear => 0,
-                    xenora_texture::SwizzleMode::Micro256BS => 1,
-                    xenora_texture::SwizzleMode::Block4KBS => 5,
-                    xenora_texture::SwizzleMode::Block64KBS => 9,
-                    _ => unreachable!("unsupported surface mode"),
-                },
-            );
+            q(&mut b, r, mip_bytes);
+            q(&mut b, r + 0x08, offset);
+            q(&mut b, r + 0x10, mip_bytes);
+            for (o, v) in [
+                (0x18, pitch_elems),
+                (0x1c, pitch_bytes as u32),
+                (0x20, self.alignment as u32),
+                (0x24, pitch_elems),
+                (0x28, padded_rows),
+                (0x2c, depth_or_array),
+                (0x30, mw as u32),
+                (0x34, mh),
+                (0x38, mw as u32),
+                (0x3c, mh),
+                (0x40, depth_or_array),
+                (0x44, 1),
+                (0x48, swizzle_word),
+                (0x60, 1),
+            ] {
+                w(&mut b, r + o, v);
+            }
         }
         b
     }
@@ -635,13 +707,27 @@ fn phoenix_v7_copy_surface(
     if row < row_bytes {
         return Err(INVALID);
     }
-    let linear_len = row
+    let slice_len = row
         .checked_mul(u64::from(height) - 1)
         .and_then(|n| n.checked_add(row_bytes))
         .ok_or(INVALID)?;
-    if depth != 0 && depth < linear_len {
+    // The depth (slice) pitch only bounds the copy when the subresource
+    // holds more than one depth slice. Every layout this file admits has
+    // depth 1 (the dimension-4 case is a singleton volume), so the pitch
+    // is otherwise ignored rather than rejected when it is smaller than
+    // one slice, matching larp's tile/detile walk validation.
+    let depth_slices = if layout.dim == 4 {
+        u64::from(layout.layers)
+    } else {
+        1
+    };
+    if depth_slices > 1 && depth < slice_len {
         return Err(INVALID);
     }
+    let linear_len = (depth_slices - 1)
+        .checked_mul(depth)
+        .and_then(|n| n.checked_add(slice_len))
+        .ok_or(INVALID)?;
     let tiled_len = surface.size();
     if tiled_len > CAP || linear_len > CAP {
         return Err(UNSUPPORTED);
@@ -706,6 +792,52 @@ fn disjoint(a: u64, n: u64, b: u64, m: u64) -> bool {
         _ => false,
     }
 }
+
+/// Checked Release decrement: `None` at zero instead of a wrapping
+/// subtraction (release) or a panic (debug).
+fn release_refs(refs: u32) -> Option<u32> {
+    refs.checked_sub(1)
+}
+
+/// Zero slot 6's bit-position out-word. Larp's `element_offset` writes 0
+/// there whenever the pointer is non-null. Returns false without writing
+/// when the word cannot be zeroed safely: it overlaps this computer
+/// object (writing would corrupt the inline vtable) or is not writable.
+/// Callers report false as the 0 offset sentinel instead of trapping.
+fn zero_texel_bit(object: u64, bit: u64, m: &mut crate::memory::GuestMemory) -> bool {
+    if bit == 0 {
+        return true;
+    }
+    if !disjoint(object, OBJECT_BYTES as u64, bit, 4)
+        || m.validate_access(bit, 4, "write").is_err()
+    {
+        return false;
+    }
+    m.write_u32(bit, 0).is_ok()
+}
+
+/// Result for a slot called on a computer this registry does not own
+/// (never created, or already released to zero). The value accessors and
+/// the unimplemented slots answer with their ordinary results — 0 for
+/// the mip/texel offsets (slot 6 also zeroes `*bit`, as larp does) and
+/// E_NOTIMPL for slots 7/11/12 — instead of the guest-killing LIMIT
+/// trap. Every other slot keeps the pre-existing trap.
+fn unknown_computer(
+    slot: usize,
+    a: &Win64Args,
+    m: &mut crate::memory::GuestMemory,
+) -> Result<u64, ExitReason> {
+    match slot {
+        5 => Ok(0),
+        6 => {
+            let bit = a.get(7, m).map_err(fault)?;
+            let _ = zero_texel_bit(a.rcx, bit, m);
+            Ok(0)
+        }
+        7 | 11 | 12 => Ok(UNSUPPORTED),
+        _ => Err(LIMIT),
+    }
+}
 pub(super) fn register(registry: &mut ImportRegistry) {
     // If a preceding wave has already added the export, retain that owner.
     if registry
@@ -719,14 +851,16 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         let shared = Arc::clone(&shared);
         registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
             let mut st = shared.lock().expect("XG computer state");
-            let c = st.get_mut(&a.rcx).ok_or(LIMIT)?;
+            let Some(c) = st.get_mut(&a.rcx) else {
+                return unknown_computer(slot, a, m);
+            };
             match slot {
                 0 => {
                     c.refs = c.refs.checked_add(1).ok_or(LIMIT)?;
                     Ok(u64::from(c.refs))
                 }
                 1 => {
-                    c.refs -= 1;
+                    c.refs = release_refs(c.refs).ok_or(LIMIT)?;
                     let n = c.refs;
                     if n == 0 {
                         st.remove(&a.rcx);
@@ -742,7 +876,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                     }
                     let b = c.layout.layout();
                     if m.validate_access(a.rdx, b.len(), "write").is_err()
-                        || !disjoint(a.rcx, 104, a.rdx, b.len() as u64)
+                        || !disjoint(a.rcx, OBJECT_BYTES as u64, a.rdx, b.len() as u64)
                     {
                         return Ok(INVALID);
                     }
@@ -751,31 +885,43 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                 }
                 3 => Ok(c.layout.total_bytes),
                 4 => Ok(c.layout.alignment),
-                5 => c.layout.mip_offset(a.rdx as u32, a.r8 as u32).ok_or(LIMIT),
+                // Value-returning accessors report 0 for a plane/mip that
+                // does not exist instead of faulting the guest: larp's
+                // element_offset returns 0 outside the texture (an error
+                // code returned as an offset made titles read wild memory),
+                // and the Scarlett GDK shim's mip-offset accessor does the
+                // same for out-of-range plane/mip.
+                5 => Ok(c.layout.mip_offset(a.rdx as u32, a.r8 as u32).unwrap_or(0)),
                 6 => {
-                    let y = a.get(4, m).map_err(fault)?;
-                    let slice = a.get(5, m).map_err(fault)?;
-                    let sample = a.get(6, m).map_err(fault)?;
+                    // y, slice and sample are UINT arguments: the callee
+                    // reads the low 32 bits of each stack slot, as slot 8/9
+                    // already do for their pitches.
+                    let y = u64::from(a.get(4, m).map_err(fault)? as u32);
+                    let slice = u64::from(a.get(5, m).map_err(fault)? as u32);
+                    let sample = u64::from(a.get(6, m).map_err(fault)? as u32);
                     let bit = a.get(7, m).map_err(fault)?;
-                    let offset = c
-                        .layout
-                        .texel(a.rdx as u32, a.r8 as u32, a.r9, y, slice, sample)
-                        .ok_or(LIMIT)?;
-                    if bit != 0 {
-                        if !disjoint(a.rcx, 104, bit, 4) {
-                            return Err(LIMIT);
-                        }
-                        m.write_u32(bit, 0).map_err(fault)?;
+                    // Larp's element_offset zeroes *bit and returns 0
+                    // outside the texture. A bit pointer that cannot be
+                    // zeroed safely (overlapping this object, or not
+                    // writable) reports the same 0 sentinel instead of
+                    // trapping the guest or corrupting the object.
+                    if !zero_texel_bit(a.rcx, bit, m) {
+                        return Ok(0);
                     }
-                    Ok(offset)
+                    Ok(c.layout
+                        .texel(a.rdx as u32, a.r8 as u32, a.r9, y, slice, sample)
+                        .unwrap_or(0))
                 }
                 8 | 9 => {
                     // Win64 XG interface: CopyInto(tiled,plane,subresource,linear,row,depth)
                     // CopyFrom(linear,plane,subresource,sample,tiled,row,depth).
+                    // The sample argument is ignored: titles pass 0 and the
+                    // supported layouts are single-sample, so there is no
+                    // sample selection to honor or reject (larp copy_from
+                    // likewise discards it).
                     let (tiled,linear,row,depth) = if slot == 8 {
                         (a.rdx, a.get(4,m).map_err(fault)?, a.get(5,m).map_err(fault)?, a.get(6,m).map_err(fault)?)
                     } else {
-                        if a.get(4,m).map_err(fault)? as u32 != 0 { return Ok(UNSUPPORTED); }
                         (a.get(5,m).map_err(fault)?, a.rdx, a.get(6,m).map_err(fault)?, a.get(7,m).map_err(fault)?)
                     };
                     // PHOENIX_COMPUTE_BATCH_V8: pitches are UINT, not pointer-sized.
@@ -787,7 +933,90 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                     }
                     Ok(result.err().unwrap_or(0))
                 }
-                10 => Ok(UNSUPPORTED),
+                10 => {
+                    // GetResourceTiling(tiles*, packed*, shape*, count*,
+                    // first, tilings*), mirroring larp's tiling(): non-64KiB
+                    // layouts fail with E_FAIL, the 3D case is E_NOTIMPL,
+                    // and count is in/out (a null tilings pointer queries
+                    // the available count without writing entries).
+                    let tiles_ptr = a.rdx;
+                    let packed_ptr = a.r8;
+                    let shape_ptr = a.r9;
+                    let count_ptr = a.get(4, m).map_err(fault)?;
+                    let first = a.get(5, m).map_err(fault)? as u32;
+                    let out_ptr = a.get(6, m).map_err(fault)?;
+                    let Some((total_tiles, shape, entries)) = c.layout.resource_tiling() else {
+                        if c.layout.dim == 4
+                            && c.layout.swizzle == xenora_texture::SwizzleMode::Block64KBS
+                            && c.layout.alignment == 65536
+                        {
+                            return Ok(UNSUPPORTED);
+                        }
+                        return Ok(FAIL);
+                    };
+                    let count_in = if count_ptr == 0 {
+                        0
+                    } else {
+                        if m.validate_access(count_ptr, 4, "write").is_err() {
+                            return Ok(INVALID);
+                        }
+                        m.read_u32(count_ptr).map_err(fault)?
+                    };
+                    let available = (entries.len() as u32).saturating_sub(first);
+                    let wanted = if count_ptr != 0 && out_ptr != 0 {
+                        available.min(count_in)
+                    } else {
+                        0
+                    };
+                    if wanted > 0
+                        && m.validate_access(out_ptr, wanted as usize * 12, "write").is_err()
+                    {
+                        return Ok(INVALID);
+                    }
+                    if tiles_ptr != 0 {
+                        if m.validate_access(tiles_ptr, 4, "write").is_err() {
+                            return Ok(INVALID);
+                        }
+                        m.write_u32(tiles_ptr, total_tiles).map_err(fault)?;
+                    }
+                    if packed_ptr != 0 {
+                        // PackedMips { u8 standard, u8 packed, u32 tiles,
+                        // u32 start }: no-tail model, packed count zero.
+                        let mut packed = [0u8; 12];
+                        packed[0] = c.layout.mips as u8;
+                        if m.validate_access(packed_ptr, 12, "write").is_err() {
+                            return Ok(INVALID);
+                        }
+                        m.write_bytes(packed_ptr, &packed).map_err(fault)?;
+                    }
+                    if shape_ptr != 0 {
+                        if m.validate_access(shape_ptr, 12, "write").is_err() {
+                            return Ok(INVALID);
+                        }
+                        for (i, value) in shape.iter().enumerate() {
+                            m.write_u32(shape_ptr + 4 * i as u64, *value)
+                                .map_err(fault)?;
+                        }
+                    }
+                    for i in 0..wanted {
+                        let entry = entries[(first + i) as usize];
+                        let at = out_ptr + u64::from(i) * 12;
+                        m.write_u32(at, entry.0).map_err(fault)?;
+                        m.write_u16(at + 4, entry.1).map_err(fault)?;
+                        m.write_u16(at + 6, entry.2).map_err(fault)?;
+                        m.write_u32(at + 8, entry.3).map_err(fault)?;
+                    }
+                    if count_ptr != 0 {
+                        let value = if out_ptr == 0 { available } else { wanted };
+                        m.write_u32(count_ptr, value).map_err(fault)?;
+                    }
+                    Ok(0)
+                }
+                // GetTexelCoordinate, the view-descriptor slot and the slot
+                // at 0x60 stay unimplemented, as in larp's unused slots:
+                // report E_NOTIMPL as the result instead of faulting the
+                // guest for probing them.
+                7 | 11 | 12 => Ok(UNSUPPORTED),
                 _ => Err(LIMIT),
             }
         });
@@ -834,11 +1063,11 @@ pub(super) fn register(registry: &mut ImportRegistry) {
             if st.len() >= 128 {
                 return Ok(OOM);
             }
-            let object = match m.map_heap_allocation(PROCESS_HEAP, 104) {
+            let object = match m.map_heap_allocation(PROCESS_HEAP, OBJECT_BYTES) {
                 Ok(p) => p,
                 Err(_) => return Ok(OOM),
             };
-            let mut b = Vec::with_capacity(104);
+            let mut b = Vec::with_capacity(OBJECT_BYTES);
             b.extend_from_slice(&(object + 8).to_le_bytes());
             for e in entries {
                 b.extend_from_slice(&e.to_le_bytes());
@@ -1203,6 +1432,312 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn vtable_has_thirteen_slots_and_object_room_for_slot12() {
+        // larp's computer vtable has 13 entries (0x00..=0x60); the guest
+        // reaches slot 12 through [object] + 0x60, which must land inside
+        // the allocation instead of on heap slack.
+        assert_eq!(SLOTS.len(), 13);
+        assert_eq!(OBJECT_BYTES, 8 + 13 * 8);
+        assert_eq!(SLOTS[6], "GetTexelOffset");
+        assert_eq!(SLOTS[10], "GetResourceTiling");
+        assert_eq!(SLOTS[12], "Reserved12");
+        // Slot 12 lives at vtable offset 0x60 through the self word at
+        // object+8, and its 8 bytes end exactly at the allocation end.
+        assert_eq!(8 + 0x60 + 8, OBJECT_BYTES);
+    }
+    #[test]
+    fn mips_zero_expands_to_full_chain() {
+        // desc(): 1D 65x1 RGBA8 linear. Full chain is 7 levels (65..1);
+        // every level from mip 1 on pads to one 256-byte row.
+        let mut d = desc();
+        d[30..32].copy_from_slice(&0u16.to_le_bytes());
+        let (l, canonical) = parse(&d).unwrap();
+        assert_eq!(canonical, 0x100);
+        assert_eq!(l.mips, 7);
+        assert_eq!(l.layer_bytes, 512 + 6 * 256);
+        assert_eq!(l.total_bytes, 2048);
+        // An explicit count past the full chain is still refused.
+        d[30..32].copy_from_slice(&8u16.to_le_bytes());
+        assert_eq!(parse(&d), Err(INVALID));
+    }
+    #[test]
+    fn resource_layout_header_plane_and_mip_fields() {
+        // 2D 64x4 RGBA8 linear, 2 layers, 2 mips: layer = 1024 + 512.
+        let mut d = [0u8; 56];
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[16..24].copy_from_slice(&64u64.to_le_bytes());
+        d[24..28].copy_from_slice(&4u32.to_le_bytes());
+        d[28..30].copy_from_slice(&2u16.to_le_bytes());
+        d[30..32].copy_from_slice(&2u16.to_le_bytes());
+        d[32..36].copy_from_slice(&28u32.to_le_bytes());
+        d[36..40].copy_from_slice(&1u32.to_le_bytes());
+        d[44..48].copy_from_slice(&0x100u32.to_le_bytes());
+        let (l, _) = parse(&d).unwrap();
+        assert_eq!((l.layer_bytes, l.total_bytes), (1536, 3072));
+        let b = l.layout();
+        let qu = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let wu = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        // Header: MipLevels at 0x10, Planes at 0x14 (not swapped).
+        assert_eq!((wu(0x10), wu(0x14)), (2, 1));
+        // Plane 0 at 0x18: size is the whole resource, slice size one layer.
+        assert_eq!(qu(0x18 + 8), 3072);
+        assert_eq!(qu(0x18 + 0x10), 1536);
+        assert_eq!(wu(0x18 + 0x2c), 2);
+        assert_eq!(wu(0x18 + 0x30), 0);
+        // Mip 0 at 0x50: per-mip size/slice, padded[2] is the array size.
+        assert_eq!(qu(0x50), 1024);
+        assert_eq!(qu(0x58), 0);
+        assert_eq!(qu(0x60), 1024);
+        assert_eq!(wu(0x50 + 0x2c), 2);
+        assert_eq!(wu(0x50 + 0x30), 64);
+        assert_eq!(wu(0x50 + 0x40), 2);
+        // Mip 1 at 0x50 + 0x70: own entry, not zeros.
+        let m1 = 0x50 + 0x70;
+        assert_eq!(qu(m1), 512);
+        assert_eq!(qu(m1 + 8), 1024);
+        assert_eq!(qu(m1 + 0x10), 512);
+        assert_eq!(wu(m1 + 0x18), 64); // pitch texels (256 b / 4 b)
+        assert_eq!(wu(m1 + 0x1c), 256); // pitch bytes
+        assert_eq!(wu(m1 + 0x28), 2); // padded rows (512 / 256)
+        assert_eq!(wu(m1 + 0x30), 32); // width elements
+        assert_eq!(wu(m1 + 0x34), 2); // height elements
+        assert_eq!(wu(m1 + 0x48), 0); // linear swizzle word
+    }
+    #[test]
+    fn resource_layout_swizzle_word_written_for_every_mip() {
+        // Regression: the swizzle word used to be written only when
+        // mips == 1, leaving multi-mip entries at swizzle 0.
+        let mut d = [0u8; 56];
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[16..24].copy_from_slice(&256u64.to_le_bytes());
+        d[24..28].copy_from_slice(&128u32.to_le_bytes());
+        d[28..30].copy_from_slice(&1u16.to_le_bytes());
+        d[30..32].copy_from_slice(&2u16.to_le_bytes());
+        d[32..36].copy_from_slice(&61u32.to_le_bytes());
+        d[36..40].copy_from_slice(&1u32.to_le_bytes());
+        d[44..48].copy_from_slice(&0x105u32.to_le_bytes());
+        let (l, _) = parse(&d).unwrap();
+        let b = l.layout();
+        assert_eq!(u32::from_le_bytes(b[0x98..0x9c].try_into().unwrap()), 5);
+        assert_eq!(
+            u32::from_le_bytes(b[0xc0 + 0x48..0xc0 + 0x4c].try_into().unwrap()),
+            5
+        );
+        assert_eq!(
+            u64::from_le_bytes(b[0xc0..0xc0 + 8].try_into().unwrap()),
+            8192
+        );
+    }
+    #[test]
+    fn resource_tiling_block64_entries() {
+        // R8 256x128, Block64KBS, 2 layers, 1 mip: one 64 KiB tile per
+        // layer, tile shape 256x256 elements for 1-byte elements.
+        let mut d = [0u8; 56];
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[16..24].copy_from_slice(&256u64.to_le_bytes());
+        d[24..28].copy_from_slice(&128u32.to_le_bytes());
+        d[28..30].copy_from_slice(&2u16.to_le_bytes());
+        d[30..32].copy_from_slice(&1u16.to_le_bytes());
+        d[32..36].copy_from_slice(&61u32.to_le_bytes());
+        d[36..40].copy_from_slice(&1u32.to_le_bytes());
+        d[44..48].copy_from_slice(&0x109u32.to_le_bytes());
+        let (l, _) = parse(&d).unwrap();
+        let (tiles, shape, entries) = l.resource_tiling().unwrap();
+        assert_eq!(tiles, 2);
+        assert_eq!(shape, [256, 256, 1]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (1, 1, 1, 0));
+        assert_eq!(entries[1], (1, 1, 1, 1));
+        // Linear and 4 KiB layouts have no tile list.
+        let (linear, _) = parse(&desc()).unwrap();
+        assert!(linear.resource_tiling().is_none());
+        let mut d4 = d;
+        d4[44..48].copy_from_slice(&0x105u32.to_le_bytes());
+        let (l4, _) = parse(&d4).unwrap();
+        assert!(l4.resource_tiling().is_none());
+    }
+    #[test]
+    fn release_refs_is_checked_at_zero() {
+        assert_eq!(release_refs(0), None);
+        assert_eq!(release_refs(1), Some(0));
+        assert_eq!(release_refs(41), Some(40));
+    }
+    #[test]
+    fn zero_texel_bit_only_writes_a_safe_word() {
+        let mut m = crate::memory::GuestMemory::new();
+        for base in [0x40000, 0x50000] {
+            m.map_region(base, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        m.write_u32(0x40000, 0xdead_beef).unwrap();
+        assert!(zero_texel_bit(0x50000, 0x40000, &mut m));
+        assert_eq!(m.read_u32(0x40000).unwrap(), 0);
+        // Null needs no write and is not a failure.
+        assert!(zero_texel_bit(0x50000, 0, &mut m));
+        // Unmapped: no write and no trap.
+        assert!(!zero_texel_bit(0x50000, 0xffff_ffff_ffff_f000, &mut m));
+        // Overlapping the computer object would corrupt its inline
+        // vtable; the word there stays untouched.
+        m.write_u32(0x50000 + 16, 0x1122_3344).unwrap();
+        assert!(!zero_texel_bit(0x50000, 0x50000 + 16, &mut m));
+        assert_eq!(m.read_u32(0x50000 + 16).unwrap(), 0x1122_3344);
+    }
+    #[test]
+    fn xg_handler_tiling_offsets_unknown_this_and_refs() {
+        let mut registry = crate::imports::ImportRegistry::new();
+        register(&mut registry);
+        let handler = |module: &str, name: &str| {
+            registry
+                .resolve(
+                    module,
+                    &crate::import_table::ImportName::Name(name.to_owned()),
+                )
+                .expect("registered XG handler")
+                .handler
+                .clone()
+        };
+        let mut m = crate::memory::GuestMemory::new();
+        for base in [0x10000, 0x11000, 0x12000, 0x13000] {
+            m.map_region(base, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        // R8 256x128, 2 layers, 1 mip, Block64KBS: the strict-parse
+        // descriptor from resource_tiling_block64_entries.
+        let mut d = [0u8; 56];
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[16..24].copy_from_slice(&256u64.to_le_bytes());
+        d[24..28].copy_from_slice(&128u32.to_le_bytes());
+        d[28..30].copy_from_slice(&2u16.to_le_bytes());
+        d[30..32].copy_from_slice(&1u16.to_le_bytes());
+        d[32..36].copy_from_slice(&61u32.to_le_bytes());
+        d[36..40].copy_from_slice(&1u32.to_le_bytes());
+        d[44..48].copy_from_slice(&0x109u32.to_le_bytes());
+        m.write_bytes(0x10000, &d).unwrap();
+        let args = |rcx: u64, rdx: u64, r8: u64, r9: u64| crate::imports::Win64Args {
+            rcx,
+            rdx,
+            r8,
+            r9,
+            rsp: 0x13000,
+        };
+        macro_rules! call {
+            ($handler:expr, $args:expr) => {
+                ($handler)(
+                    &$args,
+                    &mut crate::cpu::CpuState::default(),
+                    &mut m,
+                )
+            };
+        }
+        let create = handler(DLL, "XGCreateTextureComputer");
+        assert_eq!(call!(create, args(0x10000, 0x11000, 0, 0)), Ok(0));
+        let object = m.read_u64(0x11000).unwrap();
+        assert_ne!(object, 0);
+        // Slot 12 is reachable through the self word inside the
+        // 112-byte allocation: [object] + 0x60 is slot 12's entry.
+        let slot12 = m.read_u64(m.read_u64(object).unwrap() + 0x60).unwrap();
+        assert_ne!(slot12, 0);
+        assert_eq!(slot12, m.read_u64(object + 8 + 12 * 8).unwrap());
+        // Slot 10, null out: available count is reported, no entries.
+        // Scratch: tiles 0x12000, packed 0x12100, shape 0x12200,
+        // count 0x12300, entries 0x12400; stack args at rsp+40/48/56.
+        let tiling = handler(PRIVATE, "GetResourceTiling");
+        m.write_u32(0x12300, 999).unwrap();
+        m.write_u64(0x13000 + 40, 0x12300).unwrap();
+        m.write_u64(0x13000 + 48, 0).unwrap();
+        m.write_u64(0x13000 + 56, 0).unwrap();
+        assert_eq!(call!(tiling, args(object, 0x12000, 0x12100, 0x12200)), Ok(0));
+        assert_eq!(m.read_u32(0x12000).unwrap(), 2);
+        let mut packed = [0u8; 12];
+        m.read_bytes(0x12100, &mut packed).unwrap();
+        assert_eq!(packed[0], 1); // standard mips: no-tail model
+        assert_eq!(packed[1], 0); // packed mips
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(packed[8..12].try_into().unwrap()), 0);
+        assert_eq!(m.read_u32(0x12200).unwrap(), 256);
+        assert_eq!(m.read_u32(0x12204).unwrap(), 256);
+        assert_eq!(m.read_u32(0x12208).unwrap(), 1);
+        assert_eq!(m.read_u32(0x12300).unwrap(), 2);
+        // Slot 10 with a 1-entry buffer: one entry written, count is
+        // the written count, and the next entry's bytes are untouched.
+        m.write_u32(0x12300, 1).unwrap();
+        m.write_bytes(0x12400 + 12, &[0xaa; 12]).unwrap();
+        m.write_u64(0x13000 + 56, 0x12400).unwrap();
+        assert_eq!(call!(tiling, args(object, 0x12000, 0x12100, 0x12200)), Ok(0));
+        assert_eq!(m.read_u32(0x12300).unwrap(), 1);
+        assert_eq!(m.read_u32(0x12400).unwrap(), 1);
+        let mut whd = [0u8; 4];
+        m.read_bytes(0x12404, &mut whd).unwrap();
+        assert_eq!(u16::from_le_bytes(whd[0..2].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(whd[2..4].try_into().unwrap()), 1);
+        assert_eq!(m.read_u32(0x12408).unwrap(), 0);
+        let mut tail = [0u8; 12];
+        m.read_bytes(0x12400 + 12, &mut tail).unwrap();
+        assert_eq!(tail, [0xaa; 12]);
+        // Slot 10 past the end: first=1 leaves one available, first=99
+        // leaves none (larp tiling count semantics).
+        m.write_u32(0x12300, 999).unwrap();
+        m.write_u64(0x13000 + 48, 1).unwrap();
+        m.write_u64(0x13000 + 56, 0).unwrap();
+        assert_eq!(call!(tiling, args(object, 0x12000, 0x12100, 0x12200)), Ok(0));
+        assert_eq!(m.read_u32(0x12300).unwrap(), 1);
+        m.write_u32(0x12300, 999).unwrap();
+        m.write_u64(0x13000 + 48, 99).unwrap();
+        assert_eq!(call!(tiling, args(object, 0x12000, 0x12100, 0x12200)), Ok(0));
+        assert_eq!(m.read_u32(0x12300).unwrap(), 0);
+        // Slot 6: stack args y/slice/sample/bit at rsp+40/48/56/64.
+        // Slice 1 texel (16, 0) is 65536 (slice) + 512 (in-tile).
+        let texel = handler(PRIVATE, "GetTexelOffset");
+        m.write_u32(0x12000, 0xdead_beef).unwrap();
+        m.write_u64(0x13000 + 40, 0).unwrap();
+        m.write_u64(0x13000 + 48, 1).unwrap();
+        m.write_u64(0x13000 + 56, 0).unwrap();
+        m.write_u64(0x13000 + 64, 0x12000).unwrap();
+        assert_eq!(call!(texel, args(object, 0, 0, 16)), Ok(66048));
+        assert_eq!(m.read_u32(0x12000).unwrap(), 0);
+        // Slot 6 out of range returns 0 and still zeroes *bit.
+        m.write_u32(0x12000, 0xdead_beef).unwrap();
+        assert_eq!(call!(texel, args(object, 0, 0, 256)), Ok(0));
+        assert_eq!(m.read_u32(0x12000).unwrap(), 0);
+        // Slot 6 with a bit pointer into the object or unmapped
+        // returns 0 instead of trapping, and writes nothing there.
+        let vtable_word = m.read_u32(object + 16).unwrap();
+        m.write_u64(0x13000 + 48, 0).unwrap();
+        m.write_u64(0x13000 + 64, object + 16).unwrap();
+        assert_eq!(call!(texel, args(object, 0, 0, 16)), Ok(0));
+        assert_eq!(m.read_u32(object + 16).unwrap(), vtable_word);
+        m.write_u64(0x13000 + 64, 0xffff_ffff_ffff_f000).unwrap();
+        assert_eq!(call!(texel, args(object, 0, 0, 16)), Ok(0));
+        // Slot 5 out of range (one mip, one plane) reports 0.
+        let mip_off = handler(PRIVATE, "GetMipOffset");
+        assert_eq!(call!(mip_off, args(object, 0, 0, 0)), Ok(0));
+        assert_eq!(call!(mip_off, args(object, 0, 1, 0)), Ok(0));
+        assert_eq!(call!(mip_off, args(object, 9, 0, 0)), Ok(0));
+        // Slots 7/11/12 are E_NOTIMPL stubs on a known computer and on
+        // an unknown one; unknown slot 5/6 answer 0 (slot 6 zeroes
+        // *bit), while unknown AddRef keeps the pre-existing trap.
+        for name in ["Reserved7", "Reserved11", "Reserved12"] {
+            let stub = handler(PRIVATE, name);
+            assert_eq!(call!(stub, args(object, 0, 0, 0)), Ok(UNSUPPORTED));
+            assert_eq!(call!(stub, args(0x7fff_0000, 0, 0, 0)), Ok(UNSUPPORTED));
+        }
+        assert_eq!(call!(mip_off, args(0x7fff_0000, 0, 0, 0)), Ok(0));
+        m.write_u32(0x12000, 0xdead_beef).unwrap();
+        m.write_u64(0x13000 + 64, 0x12000).unwrap();
+        assert_eq!(call!(texel, args(0x7fff_0000, 0, 0, 16)), Ok(0));
+        assert_eq!(m.read_u32(0x12000).unwrap(), 0);
+        let add_ref = handler(PRIVATE, "AddRef");
+        assert_eq!(call!(add_ref, args(0x7fff_0000, 0, 0, 0)), Err(LIMIT));
+        // AddRef/Release counts are unchanged; the release after the
+        // count reaches zero is the unknown-computer trap, not an
+        // underflow.
+        let release = handler(PRIVATE, "Release");
+        assert_eq!(call!(add_ref, args(object, 0, 0, 0)), Ok(2));
+        assert_eq!(call!(release, args(object, 0, 0, 0)), Ok(1));
+        assert_eq!(call!(release, args(object, 0, 0, 0)), Ok(0));
+        assert_eq!(call!(release, args(object, 0, 0, 0)), Err(LIMIT));
+    }
 }
 
 #[cfg(test)]
@@ -1242,6 +1777,12 @@ mod phoenix_v7_copy_tests {
         assert!(
             phoenix_v7_copy_surface(layout, &mut m, 0x40000, 0x40000, 0, 0, 4, 4, true).is_err()
         );
+        // The depth pitch is ignored for a depth-1 subresource: 0 and
+        // values below one slice both copy (larp walk validation).
+        phoenix_v7_copy_surface(layout, &mut m, 0x40000, 0x60000, 0, 0, 4, 0, true).unwrap();
+        phoenix_v7_copy_surface(layout, &mut m, 0x40000, 0x60000, 0, 0, 4, 1, false).unwrap();
+        m.read_bytes(0x60000, &mut out).unwrap();
+        assert_eq!(out, [7, 8, 9, 10]);
     }
 }
 

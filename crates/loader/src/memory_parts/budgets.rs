@@ -279,7 +279,7 @@ impl GuestMemory {
         size: usize,
         permissions: MemoryPermissions,
     ) -> Result<u64, MemoryError> {
-        self.map_dynamic_allocation(requested_base, size, permissions, AllocationKind::Xmem)
+        self.map_xmem_allocation_sized(requested_base, size, permissions, ALLOCATION_GRANULARITY)
     }
 
     /// XMem allocation at a caller-requested alignment through the dynamic
@@ -294,13 +294,122 @@ impl GuestMemory {
         if alignment == 0 || !alignment.is_power_of_two() {
             return Err(MemoryError::AllocationFailed);
         }
-        self.map_dynamic_allocation_aligned(
-            0,
+        self.map_xmem_allocation_sized(0, size, permissions, alignment)
+    }
+
+    /// Phased XMem placement: dense host-backed bytes first, demand-backed
+    /// (sparse) bytes once the shared Virtual/XMem dense budget is full.
+    ///
+    /// The guest-visible title limit reported by `XMemGetWorkingSetStatistics`
+    /// (Series X: 13.5 GiB modelled) is several orders of magnitude above the
+    /// 64 MiB (128 MiB opt-in) dense budget, and boot-time texture
+    /// allocations legitimately exceed that budget: a single 2048x2048 RGBA
+    /// texture with mips is ~21 MiB. Failing those allocations returned NULL
+    /// from `XMemAlloc`/`XMemAllocDefault`, although the guest address space
+    /// it was promised is modelled, its host backing need not be committed
+    /// up front.
+    ///
+    /// Trade-off, and why host memory stays bounded: a sparse allocation
+    /// commits no host bytes at allocation time. The first nonzero write to
+    /// each 4 KiB page materializes it, preflighted atomically against the
+    /// Wave50 resident budget (`wave50_check_new_pages`, derived from host
+    /// RAM and clamped, env-overridable) -- the same resident pool the
+    /// Wave49 GPU-VA path already draws on. Logical sparse bytes draw on
+    /// the Wave50 logical pool shared with that path. A guest that writes
+    /// nonzero data to every sparse page therefore still stops at the
+    /// resident cap (the write fails, nothing is partially applied); a
+    /// guest that allocates more than the logical pool is refused at
+    /// allocation time. Host commit is thus bounded by dense budget +
+    /// resident cap, never by guest logical size.
+    ///
+    /// Sparse regions keep `AllocationKind::Xmem`: exact-base release,
+    /// working-set accounting and protection rejection behave exactly as
+    /// for dense XMem regions, and no sparse-GPU-VA surface (`Wave49Committed`
+    /// release/decommit/protection) can observe them. Only `Virtual`
+    /// allocations keep failing at the dense budget.
+    fn map_xmem_allocation_sized(
+        &mut self,
+        requested_base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+        alignment: u64,
+    ) -> Result<u64, MemoryError> {
+        let dense_used = self.dynamic_bytes(AllocationKind::Xmem) as u64;
+        let dense_budget = clxviii_dynamic_budget(AllocationKind::Xmem) as u64;
+        if size == 0 || (size as u64) <= dense_budget.saturating_sub(dense_used) {
+            return self.map_dynamic_allocation_aligned(
+                requested_base,
+                size,
+                permissions,
+                AllocationKind::Xmem,
+                alignment,
+            );
+        }
+        self.map_xmem_sparse_allocation(requested_base, size, permissions, alignment)
+    }
+
+    /// Overflow placement for [`Self::map_xmem_allocation_sized`]: one
+    /// demand-backed region, no host bytes committed. See that method for
+    /// the accounting contract.
+    fn map_xmem_sparse_allocation(
+        &mut self,
+        requested_base: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+        alignment: u64,
+    ) -> Result<u64, MemoryError> {
+        // Logical pool is shared with the Wave49 GPU-VA and PhoenixPhysical
+        // regions: `wave50_xmem_usage` already counts every `Wave49`-data
+        // region by length, whatever its allocation kind, so the sparse
+        // XMem region inserted below draws on the same pool exactly once.
+        let (logical_used, _) = self.wave50_xmem_usage();
+        let logical_cap = self.wave50_budget().logical;
+        if (size as u64) > logical_cap.saturating_sub(logical_used) {
+            return Err(MemoryError::AllocationFailed);
+        }
+        // One region per allocation, mirroring the heap/HostCom region-count
+        // bound in `map_dynamic_allocation_aligned`: the logical cap bounds
+        // total bytes, this bounds table growth from many tiny requests.
+        let sparse_regions = self
+            .regions
+            .iter()
+            .filter(|region| {
+                region.allocation == AllocationKind::Xmem
+                    && matches!(region.data, RegionData::Wave49 { .. })
+            })
+            .count();
+        if sparse_regions >= 262_144 {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let base = if requested_base == 0 {
+            self.find_dynamic_base_aligned(size, alignment)?
+        } else {
+            requested_base
+        };
+        // `insert_region` builds demand-backed pages only for
+        // `Wave49Committed`; insert under that kind to reuse its exact
+        // overlap/reservation checks, then retag ownership as XMem. No
+        // guest-visible state is observable between the two steps (one
+        // `&mut self`, no callouts), and the retagged region is
+        // indistinguishable from a dense XMem region to ownership queries.
+        self.insert_region(
+            base,
             size,
             permissions,
-            AllocationKind::Xmem,
-            alignment,
-        )
+            &[],
+            AllocationKind::Wave49Committed,
+        )?;
+        let region = self
+            .regions
+            .iter_mut()
+            .find(|region| {
+                region.base == base
+                    && region.allocation == AllocationKind::Wave49Committed
+                    && region.data.len() == size
+            })
+            .expect("sparse XMem region just inserted");
+        region.allocation = AllocationKind::Xmem;
+        Ok(base)
     }
 
     /// Committed private bytes outside XMem allocations, and bytes held by
@@ -329,8 +438,11 @@ impl GuestMemory {
         (private, xmem)
     }
 
-    /// Bytes mapped in total, held by virtual allocations, and held by heap
-    /// blocks. Each of the last two kinds is bounded by [`DYNAMIC_BUDGET`].
+    /// Bytes mapped in total, held by dense virtual allocations, and held by
+    /// heap blocks. Dense-backed bytes of each kind are bounded by
+    /// [`DYNAMIC_BUDGET`]; demand-backed XMem overflow regions hold no dense
+    /// bytes and are accounted by the Wave50 logical/resident budgets (see
+    /// `map_xmem_allocation_sized`).
     pub(crate) fn usage(&self) -> (u64, u64, u64) {
         let mapped = self
             .regions
@@ -560,15 +672,25 @@ impl GuestMemory {
         Ok(base)
     }
 
+    /// Host-backed (dense) bytes held by one allocation kind. The
+    /// Virtual/XMem pair shares one budget, but only their dense bytes draw
+    /// on it: demand-backed XMem overflow regions (`map_xmem_sparse_allocation`)
+    /// commit nothing at allocation time and are bounded instead by the
+    /// Wave50 logical pool at allocation and the resident pool at first
+    /// write. Virtual regions are always dense (the virtual-commit paths
+    /// assert it), so Virtual accounting is unchanged; heap and other kinds
+    /// are dense by construction and keep counting every region.
     fn dynamic_bytes(&self, allocation: AllocationKind) -> usize {
         self.regions
             .iter()
             .filter(|region| match allocation {
                 AllocationKind::Heap(_) => matches!(region.allocation, AllocationKind::Heap(_)),
-                AllocationKind::Virtual | AllocationKind::Xmem => matches!(
-                    region.allocation,
-                    AllocationKind::Virtual | AllocationKind::Xmem
-                ),
+                AllocationKind::Virtual | AllocationKind::Xmem => {
+                    matches!(
+                        region.allocation,
+                        AllocationKind::Virtual | AllocationKind::Xmem
+                    ) && matches!(region.data, RegionData::Dense(_))
+                }
                 _ => region.allocation == allocation,
             })
             .map(|region| region.data.len())
@@ -725,5 +847,122 @@ mod xmem_budget_tests {
         assert_eq!(memory.xmem_working_set_bytes(), (0, 0x1000));
         assert!(memory.release_xmem_allocation(base));
         assert_eq!(memory.xmem_working_set_bytes(), (0, 0));
+    }
+
+    fn region_data(memory: &GuestMemory, base: u64) -> &RegionData {
+        &memory
+            .regions
+            .iter()
+            .find(|region| region.base == base)
+            .expect("live region")
+            .data
+    }
+
+    #[test]
+    fn xmem_dense_path_ignores_sparse_resident_cap() {
+        // Dense bytes are already host-backed under the dynamic budget, so a
+        // zero Wave50 resident allowance must not gate dense writes.
+        let mut memory = GuestMemory::new();
+        memory.wave50_limits = Some(Wave50Budget {
+            logical: 4096,
+            resident: 0,
+        });
+        let base = memory
+            .map_xmem_allocation(0, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(matches!(region_data(&memory, base), RegionData::Dense(_)));
+        memory.write_u8(base, 0x5a).unwrap();
+        assert_eq!(memory.read_u8(base), Ok(0x5a));
+    }
+
+    #[test]
+    fn xmem_overflow_falls_back_to_sparse_without_exceeding_wave50_pools() {
+        // Fill the shared Virtual/XMem dense budget exactly, then confirm
+        // further XMem allocations succeed demand-backed while Virtual
+        // allocations still fail, sparse logical use stops at the Wave50
+        // logical cap, and first-write materialization stops atomically at
+        // the resident cap (one 4 KiB page here).
+        let budget = clxviii_dynamic_budget(AllocationKind::Xmem);
+        let mut memory = GuestMemory::new();
+        memory.wave50_limits = Some(Wave50Budget {
+            logical: 0x3000,
+            resident: W49_PAGE as u64,
+        });
+        let dense_fill = memory
+            .map_xmem_allocation(0, budget, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(matches!(
+            region_data(&memory, dense_fill),
+            RegionData::Dense(_)
+        ));
+
+        let sparse1 = memory
+            .map_xmem_allocation(0, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(matches!(
+            region_data(&memory, sparse1),
+            RegionData::Wave49 { .. }
+        ));
+        assert_eq!(memory.read_u8(sparse1 + 0x1fff), Ok(0));
+        memory.write_u8(sparse1, 0x5a).unwrap();
+        // Second page would exceed the one-page resident allowance: the
+        // write fails whole, the untouched page still reads zero, and the
+        // materialized page keeps its bytes.
+        assert!(memory.write_u8(sparse1 + 4096, 0xa5).is_err());
+        assert_eq!(memory.read_u8(sparse1 + 4096), Ok(0));
+        assert_eq!(memory.read_u8(sparse1), Ok(0x5a));
+
+        let sparse2 = memory
+            .map_xmem_allocation_aligned(0x1000, MemoryPermissions::READ_WRITE, 0x10_0000)
+            .unwrap();
+        assert_eq!(sparse2 % 0x10_0000, 0);
+        assert!(matches!(
+            region_data(&memory, sparse2),
+            RegionData::Wave49 { .. }
+        ));
+        // Logical sparse use accounts against the shared Wave50 pool;
+        // resident use is only the one materialized page. Dense fill bytes
+        // are not logical-pool bytes.
+        assert_eq!(memory.wave50_xmem_usage(), (0x3000, W49_PAGE as u64));
+        assert_eq!(memory.xmem_working_set_bytes(), (0, budget as u64 + 0x3000));
+
+        // Logical pool full: the next overflow allocation is refused.
+        assert!(
+            memory
+                .map_xmem_allocation(0, 0x1000, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+        // Virtual has no sparse overflow path and still fails at the dense
+        // budget; a zero-size XMem marker still succeeds through dense.
+        assert!(
+            memory
+                .map_virtual_allocation(0, 0x1000, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+        assert!(
+            memory
+                .map_xmem_allocation(0, 0, MemoryPermissions::READ_WRITE)
+                .is_ok()
+        );
+
+        // Releasing sparse2 frees logical room; a caller-requested base is
+        // honoured on the sparse path exactly as on the dense path.
+        assert!(memory.release_xmem_allocation(sparse2));
+        const REQUESTED: u64 = 0x0000_0005_0000_0000;
+        let requested = memory
+            .map_xmem_allocation(REQUESTED, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(requested, REQUESTED);
+        assert!(matches!(
+            region_data(&memory, requested),
+            RegionData::Wave49 { .. }
+        ));
+
+        // Release is by exact XMem base and drops logical + resident use.
+        assert!(memory.release_xmem_allocation(sparse1));
+        assert!(!memory.release_xmem_allocation(sparse1));
+        assert!(memory.read_u8(sparse1).is_err());
+        assert_eq!(memory.wave50_xmem_usage(), (0x1000, 0));
+        assert!(memory.release_xmem_allocation(dense_fill));
     }
 }

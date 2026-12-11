@@ -13,6 +13,7 @@
 
 use crate::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, Register};
 use crate::dbt::DbtEngine;
+use crate::graphics::GraphicsContext;
 use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::ServicesState;
@@ -436,30 +437,64 @@ impl Scheduler {
     /// Each pump already runs until a pass makes no progress, so one call
     /// is maximal up to its internal bound.
     ///
-    /// This advances fence completion inside the graphics context but does
-    /// not write slot-12 completed-value cells; those addresses live in the
-    /// D3D12 object table and only fence service calls sync them. A thread
-    /// blocked in a fence or wait service still observes the new completion
-    /// when `wake` re-dispatches that service.
+    /// Slot-12 cells are published to the pumps here: a guest spinning on
+    /// its fence's completed-value cell in ordinary memory made no fence
+    /// service call for the scheduler to piggyback on, so pumping with an
+    /// empty cell list would leave Signal-job completions invisible to it
+    /// forever. The fence addresses live in the D3D12 object table, which
+    /// `ServicesState` cannot reach (its `Arc` is captured by the service
+    /// closures), so the fence service republishes a snapshot of them in
+    /// `fences.rs` whenever it allocates or syncs a cell; the snapshot is
+    /// fetched before the graphics lock is taken, so its cache lock is
+    /// never held across the graphics lock (lock order in `fences.rs`
+    /// publish paths is objects, then graphics, then that cache — a leaf).
+    /// Each snapshotted cell is revalidated under the graphics lock —
+    /// its fence must still exist and the cell must still be mapped — so a
+    /// release since the snapshot (which destroys the fence handle and
+    /// frees the cell) drops the entry instead of publishing into freed
+    /// guest memory.
     fn pump_graphics(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
+        let snapshot = self.state.scheduler_fence_cell_snapshot();
         let mut graphics = self.state.graphics.lock().expect("guest graphics state");
         let frame_pending = graphics.frame_pending_submissions();
+        let cells: Vec<_> = snapshot
+            .into_iter()
+            .filter(|&(fence, cell)| {
+                graphics.fence_completed_value(fence).is_ok() && memory.read_u64(cell).is_ok()
+            })
+            .collect();
+        let completed_values = |graphics: &GraphicsContext| {
+            cells
+                .iter()
+                .map(|&(fence, _)| graphics.fence_completed_value(fence).ok())
+                .collect::<Vec<_>>()
+        };
+        let before = completed_values(&graphics);
         // Same sentinel and logging as the fence service boundaries. Their
         // `FAULT` constant is module-private to `d3d12_device`.
-        graphics.phoenix_v33_pump(memory).map_err(|error| {
-            eprintln!("[PHOENIX-V33-PUMP] {error:?}");
-            ExitReason::IllegalInstruction(0xfe)
-        })?;
-        graphics.phoenix_v36_pump(memory).map_err(|error| {
-            eprintln!("[PHOENIX-V36-PUMP] {error:?}");
-            ExitReason::IllegalInstruction(0xfe)
-        })?;
+        graphics
+            .phoenix_v33_pump_with_cells(memory, &cells)
+            .map_err(|error| {
+                eprintln!("[PHOENIX-V33-PUMP] {error:?}");
+                ExitReason::IllegalInstruction(0xfe)
+            })?;
+        graphics
+            .phoenix_v36_pump_with_cells(memory, &cells)
+            .map_err(|error| {
+                eprintln!("[PHOENIX-V36-PUMP] {error:?}");
+                ExitReason::IllegalInstruction(0xfe)
+            })?;
         // Fence services do not signal the scheduler hooks, and the pumps
-        // return no progress flag; an observable frame-pending change is
-        // the cheap progress signal available here. V33/V36 job progress
-        // without it is still caught by the forced wake when no thread is
-        // ready, before `idle` can declare deadlock.
-        if graphics.frame_pending_submissions() != frame_pending {
+        // return no progress flag; an observable frame-pending change or
+        // a changed completed value in any snapshotted fence is the cheap
+        // progress signal available here. The completed-value check also
+        // covers a Signal job that completes a fence without changing the
+        // frame-pending count. Remaining V33/V36 job progress is still
+        // caught by the forced wake when no thread is ready, before
+        // `idle` can declare deadlock.
+        if graphics.frame_pending_submissions() != frame_pending
+            || fence_values_changed(&before, &completed_values(&graphics))
+        {
             self.bump_wake_generation();
         }
         Ok(())
@@ -934,6 +969,17 @@ enum Stop {
     Outcome(Outcome),
 }
 
+/// Whether any snapshotted fence's completed value changed across a pump.
+/// `before` and `after` are built from the same cell list in the same
+/// order, so a length difference can only mean the list itself changed.
+fn fence_values_changed(before: &[Option<u64>], after: &[Option<u64>]) -> bool {
+    before.len() != after.len()
+        || before
+            .iter()
+            .zip(after)
+            .any(|(previous, current)| previous != current)
+}
+
 /// Whether a blocked thread's pending call is worth re-dispatching: always
 /// when forced, on its first retry, or when a signal bumped the generation
 /// since the retry that last refused it.
@@ -943,7 +989,7 @@ fn wake_retry_due(last_tried: Option<u64>, generation: u64, forced: bool) -> boo
 
 #[cfg(test)]
 mod wake_gate_tests {
-    use super::wake_retry_due;
+    use super::{fence_values_changed, wake_retry_due};
 
     #[test]
     fn unchanged_generation_skips_retry() {
@@ -959,5 +1005,18 @@ mod wake_gate_tests {
     fn first_retry_and_forced_pass_are_always_due() {
         assert!(wake_retry_due(None, 0, false));
         assert!(wake_retry_due(Some(7), 7, true));
+    }
+
+    #[test]
+    fn unchanged_completed_values_are_not_progress() {
+        assert!(!fence_values_changed(&[], &[]));
+        assert!(!fence_values_changed(&[Some(3), None], &[Some(3), None]));
+    }
+
+    #[test]
+    fn advanced_completed_value_is_progress() {
+        assert!(fence_values_changed(&[Some(3)], &[Some(4)]));
+        assert!(fence_values_changed(&[None], &[Some(0)]));
+        assert!(fence_values_changed(&[Some(1), Some(2)], &[Some(1)]));
     }
 }

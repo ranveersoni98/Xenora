@@ -620,7 +620,9 @@ fn phoenix_d3d12_xs_device_queue_frame_pacing_and_feature_queries() {
     assert_eq!(vcall(&mut g, 78, &[device, 0, 16_667, 1, 0]), 0);
     assert_eq!(vcall(&mut g, 79, &[device, 0, 0, 0, 0]), 0);
     let token = base + 0x280;
-    assert_eq!(vcall(&mut g, 80, &[device, 0, 0, 0, 0, token]), 0);
+    // Zero-timeout poll with TOKEN_ON_TIMEOUT (flags=2): larp semantics
+    // answer S_FALSE, consume no tick, but mint the origin token.
+    assert_eq!(vcall(&mut g, 80, &[device, 0, 0, 2, token]), 1);
     assert!(g.u64_at(token) >= 1);
 
     // Close command list before releasing, then clean COM teardown

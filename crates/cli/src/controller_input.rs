@@ -8,10 +8,16 @@
 //! pushed into the guest's XInput slots through the loader's public
 //! `ServicesState::set_xinput_controller`, which is the same state the
 //! guest-facing `XInputGetState` and GameInput v0 services serialize. In
-//! `keyboard` mode pad buttons instead become synthetic Mac key events
-//! posted to this process's window by the present-window loop; no guest
-//! keyboard service exists today, so that mode cannot reach a game that
-//! polls XInput/GameInput. `off` (the default) starts no thread.
+//! `keyboard` mode pad buttons additionally become synthetic Mac key
+//! events posted to this process's window by the present-window loop,
+//! and the physical keyboard is published as a virtual pad in guest
+//! XInput slot 0: the window loop records held key codes in
+//! [`SharedState`] (`record_key`), the poll thread maps them with
+//! [`pressed_keys_to_xinput`] (the `xenora-input` default bindings:
+//! WASD left stick, Enter/Space A, arrows D-pad, Tab Start) and
+//! publishes through the same setter, so a guest polling
+//! XInput/GameInput sees keyboard input with no guest keyboard
+//! service. `off` (the default) starts no thread.
 //!
 //! macOS access follows the `doctor_devices` idiom: `AnyClass::get` plus
 //! `msg_send`, guarded by `respondsToSelector`, so no
@@ -20,12 +26,13 @@
 //! positional element bits of `xenora-input`, mirroring the Swift app's
 //! `ControllerInput.swift` extended-gamepad mapping.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use xenora_input::controller::element;
+use xenora_input::keyboard::{KeyboardConfig, KeyboardTranslator};
 use xenora_loader::ServicesState;
 use xenora_loader::services::XInputControllerState;
 
@@ -40,7 +47,9 @@ pub enum ControllerMode {
     Off,
     /// Poll `GCController` pads into guest XInput/GameInput slots 0..3.
     Auto,
-    /// Poll pads into synthetic Mac key events for this process's window.
+    /// Poll pads into synthetic Mac key events for this process's window,
+    /// and publish the physical keyboard as a virtual pad in guest
+    /// XInput slot 0 (see [`pressed_keys_to_xinput`]).
     Keyboard,
 }
 
@@ -196,7 +205,6 @@ const KEY_FOR_ELEMENT: [(u32, u16); 10] = [
 /// for a pad seen for the first time, so every held button goes down.
 #[must_use]
 pub fn key_edges(prev: Option<&RawPad>, cur: &RawPad) -> Vec<KeyEdge> {
-    use std::collections::BTreeSet;
     let before: BTreeSet<u16> = prev.map_or_else(BTreeSet::new, |pad| pressed_keycodes(pad));
     let now: BTreeSet<u16> = pressed_keycodes(cur);
     let mut edges = Vec::new();
@@ -215,7 +223,41 @@ pub fn key_edges(prev: Option<&RawPad>, cur: &RawPad) -> Vec<KeyEdge> {
     edges
 }
 
-fn pressed_keycodes(raw: &RawPad) -> std::collections::BTreeSet<u16> {
+/// Maps the currently held physical keyboard keys (Carbon virtual key
+/// codes) to one guest XInput snapshot for the virtual keyboard pad.
+///
+/// The binding table is the `xenora-input` default configuration, by
+/// physical key position so it does not depend on the keyboard layout:
+/// `W`/`A`/`S`/`D` drive the left stick at full deflection, with
+/// diagonals normalized to unit length and opposite directions
+/// cancelling; Return and Space press A; Escape and Delete press B;
+/// `X` and `Y` press the X and Y buttons; the arrow keys press the
+/// D-pad; `Q`/`E` are the left/right shoulders; `Z`/`C` are full left/
+/// right triggers; Tab is Start, `V` is Back, and the left/right Shift
+/// keys are the left/right thumb-stick clicks. The Guide button and
+/// the right stick have no key binding and stay neutral. Unbound keys
+/// (including the present window's `1`/`2`/`F` shortcuts) and repeated
+/// key codes change nothing. The default configuration has no stick
+/// ramp, so the snapshot does not depend on time.
+#[must_use]
+pub fn pressed_keys_to_xinput(pressed: &[u16]) -> XInputControllerState {
+    let mut translator = KeyboardTranslator::new(KeyboardConfig::default());
+    for &key in pressed {
+        translator.key_down(key, 0);
+    }
+    let pad = translator.state(0);
+    XInputControllerState {
+        buttons: pad.buttons,
+        left_trigger: pad.left_trigger,
+        right_trigger: pad.right_trigger,
+        left_x: pad.left_x,
+        left_y: pad.left_y,
+        right_x: pad.right_x,
+        right_y: pad.right_y,
+    }
+}
+
+fn pressed_keycodes(raw: &RawPad) -> BTreeSet<u16> {
     KEY_FOR_ELEMENT
         .iter()
         .filter(|(bit, _)| raw.elements & bit != 0)
@@ -236,6 +278,7 @@ pub struct SharedState {
 struct SharedInner {
     pads: Vec<RawPad>,
     key_edges: VecDeque<KeyEdge>,
+    pressed_keys: BTreeSet<u16>,
 }
 
 impl SharedState {
@@ -244,6 +287,7 @@ impl SharedState {
             inner: Mutex::new(SharedInner {
                 pads: Vec::new(),
                 key_edges: VecDeque::new(),
+                pressed_keys: BTreeSet::new(),
             }),
         }
     }
@@ -267,6 +311,31 @@ impl SharedState {
     /// Removes and returns every queued key transition (window loop only).
     pub fn take_key_edges(&self) -> Vec<KeyEdge> {
         self.lock().key_edges.drain(..).collect()
+    }
+
+    /// Records one physical key transition fed by the present-window
+    /// loop (`KeyDown`/`KeyUp`, repeats included: recording a held key
+    /// again is a no-op). Unbound keys are stored too; the mapping in
+    /// [`pressed_keys_to_xinput`] ignores them.
+    pub fn record_key(&self, keycode: u16, down: bool) {
+        let mut inner = self.lock();
+        if down {
+            inner.pressed_keys.insert(keycode);
+        } else {
+            inner.pressed_keys.remove(&keycode);
+        }
+    }
+
+    /// Snapshot of the currently held physical key codes, sorted.
+    pub fn pressed_keys(&self) -> Vec<u16> {
+        self.lock().pressed_keys.iter().copied().collect()
+    }
+
+    /// The guest XInput snapshot for the held physical keys; see
+    /// [`pressed_keys_to_xinput`].
+    #[must_use]
+    pub fn keyboard_xinput_state(&self) -> XInputControllerState {
+        pressed_keys_to_xinput(&self.pressed_keys())
     }
 
     /// Number of pads in the latest snapshot.
@@ -299,8 +368,9 @@ impl Drop for ControllerPoll {
 
 /// Starts the dedicated `xenora-controller-poll` thread. `guest` is a weak
 /// handle to the run's service state: the thread upgrades it each tick to
-/// publish snapshots and exits when the state is gone. In `keyboard` mode
-/// the guest state is never touched.
+/// publish snapshots and exits when the state is gone. In `keyboard`
+/// mode only slot 0 is published, from the keyboard snapshot in
+/// `shared`; slots 1..3 are never touched.
 pub fn start(
     guest: Weak<ServicesState>,
     shared: Arc<SharedState>,
@@ -309,9 +379,10 @@ pub fn start(
     let stop = Arc::new(AtomicBool::new(false));
     if mode == ControllerMode::Keyboard {
         eprintln!(
-            "[controller] keyboard mode: synthetic Mac key events will be posted to this window; \
-             no guest keyboard service exists, so games polling XInput/GameInput will not see them \
-             (use --controller auto for guest controllers)"
+            "[controller] keyboard mode: physical keyboard publishes to guest XInput slot 0 \
+             (Enter/Space=A, WASD=left stick, arrows=D-pad, Tab=Start); \
+             physical pads still post synthetic Mac key events to this window only \
+             (use --controller auto for guest gamepads)"
         );
     } else if mode.requested() {
         eprintln!(
@@ -368,6 +439,14 @@ fn poll_loop(
                     edges.extend(key_edges(Some(pad), &RawPad::default()));
                 }
                 shared.push_key_edges(edges);
+                // Guest-visible virtual keyboard pad: slot 0 stays
+                // connected for the whole mode (the keyboard is always
+                // present) and neutral until keys are held. Re-publishing
+                // an unchanged snapshot does not advance the guest packet
+                // number, so this costs nothing while idle.
+                if let Some(state) = guest.upgrade() {
+                    state.set_xinput_controller(0, Some(shared.keyboard_xinput_state()));
+                }
             }
             ControllerMode::Off => {}
         }
@@ -377,11 +456,17 @@ fn poll_loop(
     }
     // Disconnect every slot this thread filled so a later run phase never
     // observes a stale pad through a still-live service state.
-    if mode == ControllerMode::Auto
-        && let Some(state) = guest.upgrade()
-    {
-        for slot in 0..MAX_PADS {
-            state.set_xinput_controller(slot as u32, None);
+    if let Some(state) = guest.upgrade() {
+        match mode {
+            ControllerMode::Auto => {
+                for slot in 0..MAX_PADS {
+                    state.set_xinput_controller(slot as u32, None);
+                }
+            }
+            ControllerMode::Keyboard => {
+                state.set_xinput_controller(0, None);
+            }
+            ControllerMode::Off => {}
         }
     }
 }
@@ -573,7 +658,8 @@ fn poll_native() -> Vec<RawPad> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ControllerMode, KeyEdge, RawPad, SharedState, key_edges, mode_from_env_value, raw_to_xinput,
+        ControllerMode, KeyEdge, RawPad, SharedState, key_edges, mode_from_env_value,
+        pressed_keys_to_xinput, raw_to_xinput,
     };
     use xenora_input::controller::element;
 
@@ -724,5 +810,116 @@ mod tests {
             }]
         );
         assert!(shared.take_key_edges().is_empty());
+    }
+
+    #[test]
+    fn pressed_keys_map_common_keys_to_guest_xinput() {
+        use xenora_input::buttons;
+        use xenora_input::keyboard::keycode;
+
+        // Menu advancement: Enter (and Space) press A, Tab presses Start.
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::RETURN]).buttons,
+            buttons::A
+        );
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::SPACE]).buttons,
+            buttons::A
+        );
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::TAB]).buttons,
+            buttons::START
+        );
+
+        // Arrow keys press the D-pad bits.
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::UP_ARROW, keycode::LEFT_ARROW]).buttons,
+            buttons::DPAD_UP | buttons::DPAD_LEFT
+        );
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::DOWN_ARROW, keycode::RIGHT_ARROW]).buttons,
+            buttons::DPAD_DOWN | buttons::DPAD_RIGHT
+        );
+
+        // WASD drives the left stick at full deflection; a diagonal is
+        // normalized to unit length and opposites cancel.
+        let up = pressed_keys_to_xinput(&[keycode::ANSI_W]);
+        assert_eq!((up.left_x, up.left_y), (0, 32767));
+        let left = pressed_keys_to_xinput(&[keycode::ANSI_A]);
+        assert_eq!((left.left_x, left.left_y), (-32768, 0));
+        let diagonal = pressed_keys_to_xinput(&[keycode::ANSI_W, keycode::ANSI_D]);
+        assert_eq!((diagonal.left_x, diagonal.left_y), (23170, 23170));
+        let cancelled = pressed_keys_to_xinput(&[keycode::ANSI_W, keycode::ANSI_S]);
+        assert_eq!((cancelled.left_x, cancelled.left_y), (0, 0));
+
+        // Face buttons, shoulders, stick clicks, Back and full triggers.
+        let rest = pressed_keys_to_xinput(&[
+            keycode::ESCAPE,
+            keycode::DELETE,
+            keycode::ANSI_X,
+            keycode::ANSI_Y,
+            keycode::ANSI_Q,
+            keycode::ANSI_E,
+            keycode::ANSI_V,
+            keycode::SHIFT,
+            keycode::RIGHT_SHIFT,
+            keycode::ANSI_Z,
+            keycode::ANSI_C,
+        ]);
+        assert_eq!(
+            rest.buttons,
+            buttons::B
+                | buttons::X
+                | buttons::Y
+                | buttons::LEFT_SHOULDER
+                | buttons::RIGHT_SHOULDER
+                | buttons::BACK
+                | buttons::LEFT_THUMB
+                | buttons::RIGHT_THUMB
+        );
+        assert_eq!((rest.left_trigger, rest.right_trigger), (255, 255));
+        // No right-stick keys exist, and Guide is never bound.
+        assert_eq!((rest.right_x, rest.right_y), (0, 0));
+        assert_eq!(rest.buttons & buttons::GUIDE, 0);
+
+        // Unbound keys (keycode 0x03 is physical F, the window's
+        // fullscreen toggle) and repeats change nothing.
+        assert_eq!(
+            pressed_keys_to_xinput(&[0x03, 0x03]),
+            pressed_keys_to_xinput(&[])
+        );
+        assert_eq!(
+            pressed_keys_to_xinput(&[keycode::RETURN, keycode::RETURN]),
+            pressed_keys_to_xinput(&[keycode::RETURN])
+        );
+    }
+
+    #[test]
+    fn shared_state_records_physical_keys_for_the_guest_pad() {
+        use xenora_input::buttons;
+        use xenora_input::keyboard::keycode;
+
+        let shared = SharedState::new();
+        assert_eq!(shared.pressed_keys(), Vec::<u16>::new());
+        assert_eq!(
+            shared.keyboard_xinput_state(),
+            pressed_keys_to_xinput(&[])
+        );
+
+        shared.record_key(keycode::RETURN, true);
+        shared.record_key(keycode::SPACE, true);
+        // A repeat key-down is a no-op, and key-up releases only its key.
+        shared.record_key(keycode::RETURN, true);
+        shared.record_key(0x03, true);
+        assert_eq!(
+            shared.pressed_keys(),
+            vec![0x03, keycode::RETURN, keycode::SPACE]
+        );
+        assert_eq!(shared.keyboard_xinput_state().buttons, buttons::A);
+
+        shared.record_key(keycode::RETURN, false);
+        shared.record_key(keycode::SPACE, false);
+        assert_eq!(shared.pressed_keys(), vec![0x03]);
+        assert_eq!(shared.keyboard_xinput_state().buttons, 0);
     }
 }

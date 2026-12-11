@@ -31,6 +31,18 @@ impl GraphicsHandle {
             generation: (val >> 32) as u32,
         }
     }
+
+    /// The next monotonic handle id after `id`, or a named exhaustion
+    /// error at [`MAX_GRAPHICS_HANDLE_ID`]. Ids start at 1 (0 is `NULL`)
+    /// and are never recycled, so the successor must fail closed at the
+    /// ceiling instead of wrapping onto `NULL` or a live object.
+    pub const fn checked_successor_id(id: u32) -> Result<u32, GraphicsError> {
+        if id >= MAX_GRAPHICS_HANDLE_ID {
+            Err(GraphicsError::HandleIdPoolExhausted { last_id: id })
+        } else {
+            Ok(id + 1)
+        }
+    }
 }
 
 /// D3D12 Command List Type.
@@ -114,6 +126,20 @@ pub enum GraphicsError {
     CommandListAlreadyClosed,
     EmptyCommandList,
     InvalidDescriptor,
+    /// A descriptor range or heap request exceeds the capacity of the heap
+    /// class it was validated against: 64 for the public and execution
+    /// paths, `MAX_COM_DESCRIPTORS_PER_HEAP` for COM heaps and COM root
+    /// tables. The numbers travel with the error so a trace can tell a
+    /// title-scale range from a small public table without guessing.
+    DescriptorRangeBeyondCapacity {
+        start: u32,
+        count: u32,
+        capacity: u32,
+    },
+    /// The monotonic graphics handle id pool reached its ceiling. Ids are
+    /// never recycled, so the next id must fail closed instead of wrapping
+    /// to `NULL` (0) or onto a live object.
+    HandleIdPoolExhausted { last_id: u32 },
     InvalidViewport,
     /// A scissor rectangle with `right < left` or `bottom < top`.
     InvalidScissorRect,
@@ -174,6 +200,19 @@ impl std::fmt::Display for GraphicsError {
             Self::CommandListAlreadyClosed => write!(f, "command list has already been closed"),
             Self::EmptyCommandList => write!(f, "attempted to submit an empty command list"),
             Self::InvalidDescriptor => write!(f, "invalid descriptor or descriptor range"),
+            Self::DescriptorRangeBeyondCapacity {
+                start,
+                count,
+                capacity,
+            } => write!(
+                f,
+                "[descriptor-capacity] range start={start} count={count} end={} exceeds heap capacity {capacity}",
+                u64::from(*start) + u64::from(*count)
+            ),
+            Self::HandleIdPoolExhausted { last_id } => write!(
+                f,
+                "[handle-pool] graphics handle id pool exhausted at last_id={last_id} (max {MAX_GRAPHICS_HANDLE_ID}); refusing to wrap"
+            ),
             Self::InvalidViewport => write!(f, "invalid viewport extent or bounds"),
             Self::InvalidScissorRect => write!(f, "invalid scissor rectangle bounds"),
             Self::Memory(e) => write!(f, "guest memory error: {e}"),
@@ -280,10 +319,34 @@ impl IndexFormat {
     }
 }
 
-/// Descriptors the public graphics API or root-table parser admits.
+/// Descriptors the public graphics API and the execution-side root-table
+/// planner admit. COM root tables describing title-scale ranges are
+/// validated against `MAX_COM_DESCRIPTORS_PER_HEAP` instead; binding
+/// such a table still fails closed against the actually bound heap.
 pub const MAX_DESCRIPTORS_PER_HEAP: u32 = 64;
-/// Bound COM heap storage independently of the smaller root-table parser limit.
+/// Bound COM heap storage independently of the smaller public limit. This
+/// is the uncapped host view-heap size (2^21) the larp title binds against;
+/// empty slots above [`DENSE_DESCRIPTOR_SLOT_LIMIT`] are sparse, so
+/// admitting a title-sized heap costs no dense per-slot allocation.
 pub(crate) const MAX_COM_DESCRIPTORS_PER_HEAP: u32 = 2_097_152;
+/// Descriptor slots in the shader heap a title was observed requesting
+/// (Phoenix CXXXI / the first-light handoff): within the COM ceiling and
+/// stored sparsely here. Larp's portable 1,000,000-view host layout ends
+/// the title's slots at 606,782 (1,000,000 less 2 and its 131,072 single
+/// plus 262,144 staged reserves); the 2^21 uncapped layout ends them at
+/// 1,703,934, which covers this request.
+pub const OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS: u32 = 1_245_184;
+/// Largest monotonic graphics handle id. Descriptor-heap creation already
+/// refuses ids at 2^31 (their synthetic handle bases would reach the GPU
+/// descriptor space), so the pool ceiling is 2^31 - 1: the checked
+/// successor in [`GraphicsHandle::checked_successor_id`] fails closed
+/// there instead of wrapping.
+pub const MAX_GRAPHICS_HANDLE_ID: u32 = (1 << 31) - 1;
+/// Heaps with more than this many descriptors store only filled slots.
+pub(crate) const DENSE_DESCRIPTOR_SLOT_LIMIT: u32 = 4096;
+
+const _: () = assert!(OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS <= MAX_COM_DESCRIPTORS_PER_HEAP);
+const _: () = assert!(MAX_DESCRIPTORS_PER_HEAP < MAX_COM_DESCRIPTORS_PER_HEAP);
 /// Largest width and height of a texture that a shader resource view reads.
 pub const MAX_TEXTURE_DIMENSION: u32 = 64;
 pub const MAX_STANDARD_TILED_DIMENSION: u32 = 256;
@@ -888,31 +951,53 @@ impl RootSignature {
         }
     }
 
-    /// Resolve APPEND offsets and enforce the bounded table capacity shared
-    /// by every shader-visible heap in this runtime.
+    /// Resolve APPEND offsets under the public/execution table capacity.
+    /// Execution-side planners keep this bound; COM signature creation
+    /// uses [`Self::table_offsets_with_capacity`] with the COM ceiling.
     fn table_offsets(ranges: &[Rts0Range]) -> Result<Vec<u32>, GraphicsError> {
+        Self::table_offsets_with_capacity(ranges, MAX_DESCRIPTORS_PER_HEAP)
+    }
+
+    /// Resolve APPEND offsets and enforce `capacity` as the end of the
+    /// last range. A count, an end past `capacity`, or a start-plus-count
+    /// that wraps `u32` fails with the range numbers attached
+    /// ([`GraphicsError::DescriptorRangeBeyondCapacity`]); nothing is
+    /// clamped or wrapped.
+    fn table_offsets_with_capacity(
+        ranges: &[Rts0Range],
+        capacity: u32,
+    ) -> Result<Vec<u32>, GraphicsError> {
         let mut cursor = 0u32;
         let mut offsets = Vec::with_capacity(ranges.len());
         for range in ranges {
-            if range.count == 0 || range.count > MAX_DESCRIPTORS_PER_HEAP {
-                return Err(GraphicsError::Unsupported(
-                    "descriptor range outside heap capacity",
-                ));
-            }
             let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
                 cursor
             } else {
                 range.offset
             };
-            let end = start
-                .checked_add(range.count)
-                .ok_or(GraphicsError::Unsupported(
-                    "descriptor range outside heap capacity",
-                ))?;
-            if end > MAX_DESCRIPTORS_PER_HEAP {
-                return Err(GraphicsError::Unsupported(
-                    "descriptor range outside heap capacity",
-                ));
+            if range.count == 0 {
+                return Err(GraphicsError::Unsupported("empty descriptor range"));
+            }
+            if range.count > capacity {
+                return Err(GraphicsError::DescriptorRangeBeyondCapacity {
+                    start,
+                    count: range.count,
+                    capacity,
+                });
+            }
+            let end = start.checked_add(range.count).ok_or(
+                GraphicsError::DescriptorRangeBeyondCapacity {
+                    start,
+                    count: range.count,
+                    capacity,
+                },
+            )?;
+            if end > capacity {
+                return Err(GraphicsError::DescriptorRangeBeyondCapacity {
+                    start,
+                    count: range.count,
+                    capacity,
+                });
             }
             offsets.push(start);
             cursor = end;
@@ -960,7 +1045,19 @@ impl RootSignature {
         for (parameter, parameter_desc) in model.parameters.iter().enumerate() {
             match &parameter_desc.binding {
                 Binding::Table(ranges) => {
-                    let offsets = Self::table_offsets(ranges)?;
+                    // Public signatures keep the 64-descriptor execution
+                    // bound. COM signatures may describe ranges at the
+                    // title's heap scale (up to MAX_COM_DESCRIPTORS_PER_HEAP)
+                    // as metadata: binding a table is still validated
+                    // against the bound heap's real slot count at execution,
+                    // so a small heap fails closed there, never by wrapping
+                    // or clamping the declared range here.
+                    let capacity = if require_textured_pair {
+                        MAX_DESCRIPTORS_PER_HEAP
+                    } else {
+                        MAX_COM_DESCRIPTORS_PER_HEAP
+                    };
+                    let offsets = Self::table_offsets_with_capacity(ranges, capacity)?;
                     let pixel_visible = matches!(parameter_desc.visibility, 0 | 5);
                     for (range, start) in ranges.iter().zip(offsets) {
                         let kind = Self::range_kind(range.kind, !require_textured_pair)?;
@@ -1296,14 +1393,26 @@ enum DescriptorSlots {
 
 impl DescriptorSlots {
     fn new(count: u32) -> Result<Self, GraphicsError> {
+        // Callers already bound COM heaps at this ceiling; keep the
+        // storage layer fail-closed with the numbers attached so no
+        // future caller can mint an over-ceiling sparse heap by omission.
+        if count > MAX_COM_DESCRIPTORS_PER_HEAP {
+            return Err(GraphicsError::DescriptorRangeBeyondCapacity {
+                start: 0,
+                count,
+                capacity: MAX_COM_DESCRIPTORS_PER_HEAP,
+            });
+        }
         let len = count as usize;
-        if count > 4096 {
+        if count > DENSE_DESCRIPTOR_SLOT_LIMIT {
             return Ok(Self::Sparse {
                 len,
                 filled: HashMap::new(),
             });
         }
         let mut slots = Vec::new();
+        // Keep this exact message: the D3D12 heap service matches it to
+        // map host allocation failure to E_OUTOFMEMORY.
         slots
             .try_reserve_exact(len)
             .map_err(|_| GraphicsError::Unsupported("descriptor heap allocation failed"))?;
@@ -1355,6 +1464,150 @@ impl DescriptorSlots {
             Self::Dense(slots) => slots.iter().flatten().copied().any(predicate),
             Self::Sparse { filled, .. } => filled.values().copied().any(predicate),
         }
+    }
+}
+
+#[test]
+fn handles_descriptor_range_reports_capacity_numbers() {
+    let range = |count: u32, offset: u32| Rts0Range {
+        kind: 0,
+        count,
+        register: 0,
+        space: 0,
+        flags: 0,
+        offset,
+    };
+    // One past the public capacity, at the legacy entry point.
+    assert!(matches!(
+        RootSignature::table_offsets(&[range(MAX_DESCRIPTORS_PER_HEAP + 1, 0)]),
+        Err(GraphicsError::DescriptorRangeBeyondCapacity {
+            start: 0,
+            count: 65,
+            capacity: 64,
+        })
+    ));
+    // Two in-capacity ranges whose APPEND end crosses the capacity.
+    assert!(matches!(
+        RootSignature::table_offsets(&[
+            range(40, DESCRIPTOR_RANGE_OFFSET_APPEND),
+            range(40, DESCRIPTOR_RANGE_OFFSET_APPEND),
+        ]),
+        Err(GraphicsError::DescriptorRangeBeyondCapacity {
+            start: 40,
+            count: 40,
+            capacity: 64,
+        })
+    ));
+    // A start whose end wraps u32 fails closed, never wraps to a small end.
+    let wrapped = RootSignature::table_offsets(&[range(2, u32::MAX - 1)]).unwrap_err();
+    assert_eq!(
+        wrapped,
+        GraphicsError::DescriptorRangeBeyondCapacity {
+            start: u32::MAX - 1,
+            count: 2,
+            capacity: 64,
+        }
+    );
+    let shown = format!("{wrapped}");
+    assert!(shown.contains("[descriptor-capacity]"), "{shown}");
+    assert!(shown.contains("capacity 64"), "{shown}");
+    // Empty ranges stay a named rejection, not a zero-width admission.
+    assert!(matches!(
+        RootSignature::table_offsets(&[range(0, 0)]),
+        Err(GraphicsError::Unsupported("empty descriptor range"))
+    ));
+}
+
+#[test]
+fn handles_com_root_table_admits_title_scale_but_public_does_not() {
+    let model = |count: u32| Rts0RootSignature {
+        static_samplers: vec![],
+        version: 2,
+        flags: 0,
+        parameters: vec![Rts0Parameter {
+            visibility: 0,
+            binding: Binding::Table(vec![Rts0Range {
+                kind: 0,
+                count,
+                register: 0,
+                space: 0,
+                flags: 0,
+                offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
+            }]),
+        }],
+    };
+    let device = GraphicsHandle {
+        id: 1,
+        generation: 1,
+    };
+    // The observed title heap scale is admitted as COM signature metadata.
+    let admitted =
+        RootSignature::from_com_model(device, model(OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS))
+            .unwrap();
+    assert!(admitted.srv.is_none() && admitted.sampler.is_none());
+    // The same range on the public, textured-pair path keeps the 64 bound
+    // and now says so with its numbers.
+    assert!(matches!(
+        RootSignature::from_model(device, model(OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS)),
+        Err(GraphicsError::DescriptorRangeBeyondCapacity {
+            start: 0,
+            count: OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS,
+            capacity: MAX_DESCRIPTORS_PER_HEAP,
+        })
+    ));
+    // Past the COM ceiling fails closed even on the COM path.
+    assert!(matches!(
+        RootSignature::from_com_model(device, model(MAX_COM_DESCRIPTORS_PER_HEAP + 1)),
+        Err(GraphicsError::DescriptorRangeBeyondCapacity {
+            start: 0,
+            count,
+            capacity: MAX_COM_DESCRIPTORS_PER_HEAP,
+        }) if count == MAX_COM_DESCRIPTORS_PER_HEAP + 1
+    ));
+}
+
+#[test]
+fn handles_sparse_descriptor_slots_cover_the_title_heap() {
+    let mut slots = DescriptorSlots::new(OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS).unwrap();
+    assert_eq!(slots.len(), OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS as usize);
+    let last = (OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS - 1) as usize;
+    assert!(slots.get(last).is_none());
+    slots.set(last, Some(Descriptor::NullCbv)).unwrap();
+    assert!(matches!(slots.get(last), Some(Descriptor::NullCbv)));
+    // Past the logical end is an error, not a wrap onto slot 0.
+    assert!(matches!(
+        slots.set(OBSERVED_TITLE_DESCRIPTOR_HEAP_SLOTS as usize, Some(Descriptor::NullCbv)),
+        Err(GraphicsError::InvalidDescriptor)
+    ));
+    assert!(matches!(
+        DescriptorSlots::new(MAX_COM_DESCRIPTORS_PER_HEAP + 1),
+        Err(GraphicsError::DescriptorRangeBeyondCapacity {
+            start: 0,
+            count,
+            capacity: MAX_COM_DESCRIPTORS_PER_HEAP,
+        }) if count == MAX_COM_DESCRIPTORS_PER_HEAP + 1
+    ));
+}
+
+#[test]
+fn handles_handle_id_pool_fails_closed_at_its_ceiling() {
+    assert_eq!(GraphicsHandle::checked_successor_id(0), Ok(1));
+    assert_eq!(
+        GraphicsHandle::checked_successor_id(MAX_GRAPHICS_HANDLE_ID - 1),
+        Ok(MAX_GRAPHICS_HANDLE_ID)
+    );
+    // At and past the ceiling the successor is a named error: never the
+    // wrapped NULL id 0 and never a recycled live id.
+    for stuck in [MAX_GRAPHICS_HANDLE_ID, MAX_GRAPHICS_HANDLE_ID + 1, u32::MAX] {
+        let err = GraphicsHandle::checked_successor_id(stuck).unwrap_err();
+        assert_eq!(
+            err,
+            GraphicsError::HandleIdPoolExhausted { last_id: stuck }
+        );
+        assert!(
+            format!("{err}").contains("[handle-pool]"),
+            "{err}"
+        );
     }
 }
 
@@ -1763,6 +2016,20 @@ pub enum GraphicsCommand {
         start_index_location: u32,
         base_vertex_location: i32,
         start_instance_location: u32,
+    },
+    /// `Dispatch`: run `pipeline`'s compute program over a grid of
+    /// `group_count_x` × `group_count_y` × `group_count_z` thread groups.
+    /// Recording only for now: no execution arm exists yet, so submitting a
+    /// list containing a `Dispatch` fails at execution with
+    /// `GraphicsError::Unsupported` instead of dropping the work silently.
+    /// Root signature, descriptor heaps and tables are not captured here;
+    /// like `DrawInstanced`, they remain execution-time bound state set by
+    /// the preceding `Set*` commands in the same list.
+    Dispatch {
+        pipeline: GraphicsHandle,
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
     },
     /// Draw a triangle list through a pipeline created with explicit ABI
     /// metadata. The caller supplies the exact buffer streams the ABI names.

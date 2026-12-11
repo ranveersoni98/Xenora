@@ -1,3 +1,43 @@
+/// Apply per-attachment blend state to a render pipeline descriptor.
+///
+/// Independent blend is per attachment: attachment `i` takes
+/// `attachments[i]` verbatim (write mask, blending flag, and the RGB
+/// and alpha factors and operations). Alpha-to-coverage is never
+/// enabled here: Metal takes it only from the descriptor's
+/// `alphaToCoverageEnabled` flag, `PreparedBlendAttachment` carries
+/// no such state, and guest alpha-to-coverage and logic-op pipelines
+/// are rejected upstream before a prepared descriptor exists (Metal
+/// has no logic-op API). The flag is set explicitly rather than
+/// relying on the default.
+fn apply_prepared_blend(
+    descriptor: &MTLRenderPipelineDescriptor,
+    color_formats: &[PreparedRenderTargetFormat],
+    attachments: &[PreparedBlendAttachment],
+) {
+    debug_assert_eq!(attachments.len(), color_formats.len());
+    descriptor.setAlphaToCoverageEnabled(false);
+    for (index, format) in color_formats.iter().enumerate() {
+        // SAFETY: color_formats.len() is validated to be in 1..=8 by the caller.
+        let attachment = unsafe {
+            descriptor
+                .colorAttachments()
+                .objectAtIndexedSubscript(index)
+        };
+        attachment.setPixelFormat(format.metal());
+        let blend_cfg = attachments[index];
+        attachment.setWriteMask(blend_cfg.write_mask.metal());
+        attachment.setBlendingEnabled(blend_cfg.blend.is_some());
+        if let Some(blend) = blend_cfg.blend {
+            attachment.setSourceRGBBlendFactor(blend.source_rgb.metal());
+            attachment.setDestinationRGBBlendFactor(blend.destination_rgb.metal());
+            attachment.setRgbBlendOperation(blend.rgb_operation.metal());
+            attachment.setSourceAlphaBlendFactor(blend.source_alpha.metal());
+            attachment.setDestinationAlphaBlendFactor(blend.destination_alpha.metal());
+            attachment.setAlphaBlendOperation(blend.alpha_operation.metal());
+        }
+    }
+}
+
 impl NativeCompute {
     /// Compile MSL, resolve entry points, build an `MTLRenderPipelineState` with
     /// reflection, and cache it by full pipeline state identity.
@@ -73,29 +113,7 @@ impl NativeCompute {
                         descriptor.setFragmentFunction(Some(&fragment));
                         descriptor.setRasterSampleCount(desc.sample_count as usize);
 
-                        for (index, format) in desc.color_formats.iter().enumerate() {
-                            // SAFETY: color_formats.len() is validated to be in 1..=8.
-                            let attachment = unsafe {
-                                descriptor
-                                    .colorAttachments()
-                                    .objectAtIndexedSubscript(index)
-                            };
-                            attachment.setPixelFormat(format.metal());
-                            let blend_cfg = key.attachments[index];
-                            attachment.setWriteMask(blend_cfg.write_mask.metal());
-                            attachment.setBlendingEnabled(blend_cfg.blend.is_some());
-                            if let Some(blend) = blend_cfg.blend {
-                                attachment.setSourceRGBBlendFactor(blend.source_rgb.metal());
-                                attachment.setDestinationRGBBlendFactor(
-                                    blend.destination_rgb.metal(),
-                                );
-                                attachment.setRgbBlendOperation(blend.rgb_operation.metal());
-                                attachment.setSourceAlphaBlendFactor(blend.source_alpha.metal());
-                                attachment
-                                    .setDestinationAlphaBlendFactor(blend.destination_alpha.metal());
-                                attachment.setAlphaBlendOperation(blend.alpha_operation.metal());
-                            }
-                        }
+                        apply_prepared_blend(&descriptor, &desc.color_formats, &key.attachments);
 
                         if desc.depth_format != PreparedDepthFormat::None {
                             descriptor.setDepthAttachmentPixelFormat(desc.depth_format.metal());
@@ -172,10 +190,30 @@ impl NativeCompute {
                             }
                         }
 
+                        // Binary-archive trace (XENORA_BINARY_ARCHIVE_TRACE=1):
+                        // this interval starts just before Metal creation
+                        // and is dropped just after harvest/autosave, so
+                        // it spans exactly the archive-guard-held section.
+                        // Nested add_render/serialize_to_url intervals on
+                        // this thread are expected; any such interval from
+                        // another thread overlapping this one would mean the
+                        // guard was not held across creation.
+                        let mut archive_trace = crate::archive::BinaryArchiveTraceGuard::begin(
+                            "render_create",
+                            archive_guard
+                                .as_ref()
+                                .map(|guard| crate::archive::archive_trace_identities(&guard[..]))
+                                .unwrap_or_else(|| "-".to_string()),
+                            format!(
+                                "attached={} harvest_shard={:?}",
+                                archive_guard.as_ref().map_or(0, |guard| guard.len()),
+                                harvest_shard
+                            ),
+                        );
                         let mut reflection: Option<
                             Retained<MTLAutoreleasedRenderPipelineReflection>,
                         > = None;
-                        let pipeline = self
+                        let created_pipeline = self
                             .device
                             .newRenderPipelineStateWithDescriptor_options_reflection_error(
                                 &descriptor,
@@ -187,7 +225,11 @@ impl NativeCompute {
                                     "newRenderPipelineStateWithDescriptor",
                                     error.localizedDescription().to_string(),
                                 )
-                            })?;
+                            });
+                        if created_pipeline.is_err() {
+                            archive_trace.set_outcome("err");
+                        }
+                        let pipeline = created_pipeline?;
                         // Creation succeeded: harvest this descriptor's
                         // functions into the FNV-selected shard (still
                         // under the archive guard, so no concurrent
@@ -199,6 +241,8 @@ impl NativeCompute {
                             guard[shard].add_render_pipeline_functions(&descriptor)?;
                             self.maybe_autosave_shard(&mut guard[..], shard);
                         }
+                        archive_trace.set_outcome("ok");
+                        drop(archive_trace);
                         drop(kept_archives);
                         drop(archive_guard);
                         let reflection = reflection.ok_or_else(|| {
@@ -281,4 +325,85 @@ impl NativeCompute {
             .clear();
     }
 
+}
+
+#[cfg(test)]
+mod prepared_blend_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_blend_applies_independent_state_per_target() {
+        autoreleasepool(|_| {
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            let formats = [
+                PreparedRenderTargetFormat::Rgba8Unorm,
+                PreparedRenderTargetFormat::Bgra8Unorm,
+            ];
+            let attachments = [
+                PreparedBlendAttachment {
+                    blend: Some(BlendState {
+                        source_rgb: BlendFactor::SourceAlpha,
+                        destination_rgb: BlendFactor::OneMinusSourceAlpha,
+                        rgb_operation: BlendOperation::Add,
+                        source_alpha: BlendFactor::One,
+                        destination_alpha: BlendFactor::Zero,
+                        alpha_operation: BlendOperation::Add,
+                    }),
+                    write_mask: ColorWriteMask {
+                        red: true,
+                        green: true,
+                        blue: true,
+                        alpha: false,
+                    },
+                },
+                PreparedBlendAttachment {
+                    blend: None,
+                    write_mask: ColorWriteMask {
+                        red: false,
+                        green: false,
+                        blue: false,
+                        alpha: true,
+                    },
+                },
+            ];
+            apply_prepared_blend(&descriptor, &formats, &attachments);
+
+            // SAFETY: indices 0 and 1 are within the descriptor's 8 attachments.
+            let att0 = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+            let att1 = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(1) };
+            assert_eq!(att0.pixelFormat(), MTLPixelFormat::RGBA8Unorm);
+            assert!(att0.isBlendingEnabled());
+            assert_eq!(
+                att0.writeMask(),
+                MTLColorWriteMask::Red | MTLColorWriteMask::Green | MTLColorWriteMask::Blue
+            );
+            assert_eq!(att0.sourceRGBBlendFactor(), MTLBlendFactor::SourceAlpha);
+            assert_eq!(
+                att0.destinationRGBBlendFactor(),
+                MTLBlendFactor::OneMinusSourceAlpha
+            );
+            assert_eq!(att0.rgbBlendOperation(), MTLBlendOperation::Add);
+            assert_eq!(att0.sourceAlphaBlendFactor(), MTLBlendFactor::One);
+            assert_eq!(att0.destinationAlphaBlendFactor(), MTLBlendFactor::Zero);
+            assert_eq!(att0.alphaBlendOperation(), MTLBlendOperation::Add);
+
+            assert_eq!(att1.pixelFormat(), MTLPixelFormat::BGRA8Unorm);
+            assert!(!att1.isBlendingEnabled());
+            assert_eq!(att1.writeMask(), MTLColorWriteMask::Alpha);
+        });
+    }
+
+    #[test]
+    fn prepared_blend_never_enables_alpha_to_coverage() {
+        autoreleasepool(|_| {
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            descriptor.setAlphaToCoverageEnabled(true);
+            apply_prepared_blend(
+                &descriptor,
+                &[PreparedRenderTargetFormat::Rgba8Unorm],
+                &[PreparedBlendAttachment::default()],
+            );
+            assert!(!descriptor.isAlphaToCoverageEnabled());
+        });
+    }
 }

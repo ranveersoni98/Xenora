@@ -9,7 +9,9 @@ struct BlockContext {
     /// The engine's verification epoch for this call, or [`STOPPED_EPOCH`]
     /// once no further link may be followed: an exit or fault is recorded, a
     /// store may have written translated guest code, or the shared semantics
-    /// ran. The dispatcher then advances the engine's epoch.
+    /// ran an instruction they could not prove cannot write translated code
+    /// (see [`shared_semantics_epoch_effect`]). The dispatcher then advances
+    /// the engine's epoch.
     epoch: u64,
     /// Instructions the running block and the blocks after it may still use
     /// beyond what the dispatcher needs left to select a full block. Following
@@ -276,6 +278,199 @@ extern "C" fn write_aligned_u256_helper(ctx: *mut BlockContext, addr: u64) {
     write_u256_helper(ctx, addr);
 }
 
+/// What one shared-semantics ([`x86_exec::execute`]) instruction may do to
+/// the chain epoch, decided from its decoded form before it runs.
+enum SharedEpochEffect {
+    /// The instruction cannot write guest memory, or writes only bytes
+    /// [`note_store`] has shown to lie outside every cached block's pages.
+    /// The epoch (and with it every verified link target and the inline-load
+    /// cache) survives the call.
+    Preserve,
+    /// A store through the explicit memory operand at this address and width.
+    /// [`note_store`] stops the epoch iff they touch a code page, exactly as
+    /// for a native store helper.
+    Store { address: u64, size: u64 },
+    /// Anything not proven above: implicit-memory writes (stack pushes,
+    /// string destinations, `CLZERO`), multi-address forms, and every
+    /// SIMD/float/AVX fallback. Stop the chain before the instruction runs,
+    /// as this helper always did.
+    Stop,
+}
+
+/// Classify one instruction run through the shared semantics.
+///
+/// The classification is a whitelist over the integer arms of
+/// `x86_exec::execute`, verified arm by arm against that function: each
+/// `Preserve`/`Store` case names the `write_reg`/`write_rm` path the arm
+/// takes for that encoding. With no memory operand, `write_rm` writes a
+/// register, so the register forms of those arms cannot touch guest memory;
+/// with one, an arm either only reads it (`read_rm` into a register), or
+/// stores through `write_rm` at [`x86_exec::address`] with `rm_size` bytes,
+/// computed here from the pre-instruction CPU exactly as the arm computes it
+/// (no listed writer changes a base/index register before its store).
+/// Excluded on purpose, and therefore `Stop`: `POP` with a memory operand
+/// (its store address uses the incremented `RSP`), `PUSH`/`CALL`/`PUSHFQ`
+/// (implicit stack store), the string operations (implicit `RDI` store or
+/// reads this helper does not model), `CMPXCHG8B` and `FXSAVE` (wide stores
+/// whose span is not `rm_size`), gathers (VSIB: several addresses), and all
+/// ops that fall through to the SIMD/float/AVX executors.
+fn shared_semantics_epoch_effect(cpu: &CpuState, insn: &Insn) -> SharedEpochEffect {
+    use SharedEpochEffect::{Preserve, Stop};
+    // Whether the arm's destination is the ModRM register field rather than
+    // the `rm` operand (see `write_dst` in `x86_exec`).
+    let dest_is_reg = matches!(
+        insn.encoding,
+        Encoding::RegRm | Encoding::RegRmImm | Encoding::AccImm
+    );
+    match insn.memory() {
+        Some(operand) if !operand.vsib => {
+            if matches!(
+                insn.op,
+                Op::Push
+                    | Op::Pop
+                    | Op::Call
+                    | Op::Cmpxchg8b
+                    | Op::Fxsave
+                    | Op::Movs
+                    | Op::Stos
+                    | Op::Lods
+                    | Op::Scas
+                    | Op::Cmps
+            ) {
+                return Stop;
+            }
+            let writes = match insn.op {
+                Op::Add | Op::Adc | Op::Sub | Op::Sbb | Op::And | Op::Or | Op::Xor => !dest_is_reg,
+                Op::Inc | Op::Dec | Op::Neg | Op::Not | Op::Movnti | Op::Setcc | Op::Xadd
+                | Op::Cmpxchg | Op::Shld | Op::Shrd | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr
+                | Op::Shl | Op::Shr | Op::Sar | Op::Bts | Op::Btr | Op::Btc => true,
+                Op::Mov => insn.encoding != Encoding::RegRm,
+                Op::Movbe => insn.encoding == Encoding::RmReg,
+                Op::Xchg => insn.encoding != Encoding::OpReg,
+                _ => false,
+            };
+            if writes {
+                return SharedEpochEffect::Store {
+                    address: x86_exec::address(cpu, &operand),
+                    size: u64::from(insn.rm_size.max(1)),
+                };
+            }
+            let reads_only = match insn.op {
+                Op::Add | Op::Adc | Op::Sub | Op::Sbb | Op::And | Op::Or | Op::Xor => dest_is_reg,
+                Op::Cmp | Op::Test | Op::Movzx | Op::Movsx | Op::Movsxd | Op::Lea | Op::Mul
+                | Op::Imul | Op::Imul2 | Op::Div | Op::Idiv | Op::Cmov | Op::Bt | Op::Bsf
+                | Op::Bsr | Op::Popcnt | Op::Crc32 | Op::Tzcnt | Op::Lzcnt | Op::Andn | Op::Blsi
+                | Op::Blsmsk | Op::Blsr | Op::Bextr | Op::Bzhi | Op::Shlx | Op::Shrx | Op::Sarx
+                | Op::Rorx | Op::Pdep | Op::Pext | Op::Mulx | Op::Fxrstor | Op::Clwb
+                | Op::Clflushopt | Op::Jmp => true,
+                Op::Mov | Op::Movbe => insn.encoding == Encoding::RegRm,
+                _ => false,
+            };
+            if reads_only { Preserve } else { Stop }
+        }
+        Some(_) => Stop,
+        None => {
+            // No explicit operand: only the enumerated integer arms whose
+            // every no-memory path writes registers/flags or merely reads
+            // the stack. Implicit writers (`Push`, `Pushfq`, `Call`,
+            // `Clzero`) and all SIMD fallbacks are absent on purpose.
+            let register_only = !insn.lock
+                && matches!(
+                    insn.op,
+                    Op::Add
+                        | Op::Or
+                        | Op::Adc
+                        | Op::Sbb
+                        | Op::And
+                        | Op::Sub
+                        | Op::Xor
+                        | Op::Cmp
+                        | Op::Test
+                        | Op::Inc
+                        | Op::Dec
+                        | Op::Neg
+                        | Op::Not
+                        | Op::Mov
+                        | Op::Movzx
+                        | Op::Movsx
+                        | Op::Movsxd
+                        | Op::Lea
+                        | Op::Xchg
+                        | Op::Xadd
+                        | Op::Cmpxchg
+                        | Op::Bswap
+                        | Op::Cwde
+                        | Op::Cdq
+                        | Op::Shld
+                        | Op::Shrd
+                        | Op::Rol
+                        | Op::Ror
+                        | Op::Rcl
+                        | Op::Rcr
+                        | Op::Shl
+                        | Op::Shr
+                        | Op::Sar
+                        | Op::Mul
+                        | Op::Imul
+                        | Op::Imul2
+                        | Op::Div
+                        | Op::Idiv
+                        | Op::Cmov
+                        | Op::Setcc
+                        | Op::Bt
+                        | Op::Bts
+                        | Op::Btr
+                        | Op::Btc
+                        | Op::Bsf
+                        | Op::Bsr
+                        | Op::Popcnt
+                        | Op::Tzcnt
+                        | Op::Lzcnt
+                        | Op::Crc32
+                        | Op::Andn
+                        | Op::Blsi
+                        | Op::Blsmsk
+                        | Op::Blsr
+                        | Op::Bextr
+                        | Op::Bzhi
+                        | Op::Shlx
+                        | Op::Shrx
+                        | Op::Sarx
+                        | Op::Rorx
+                        | Op::Pdep
+                        | Op::Pext
+                        | Op::Mulx
+                        | Op::Pop
+                        | Op::Leave
+                        | Op::Popfq
+                        | Op::Ret
+                        | Op::Jmp
+                        | Op::Jcc
+                        | Op::Loop
+                        | Op::Loope
+                        | Op::Loopne
+                        | Op::Jrcxz
+                        | Op::Nop
+                        | Op::Lfence
+                        | Op::Mfence
+                        | Op::Sfence
+                        | Op::Fninit
+                        | Op::Cpuid
+                        | Op::Rdtsc
+                        | Op::Rdtscp
+                        | Op::Cld
+                        | Op::Std
+                        | Op::Clc
+                        | Op::Stc
+                        | Op::Cmc
+                        | Op::Lahf
+                        | Op::Sahf
+                );
+            if register_only { Preserve } else { Stop }
+        }
+    }
+}
+
 /// Execute one decoded instruction through the shared semantics.
 extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
     ctx: *mut BlockContext,
@@ -285,9 +480,18 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
     unsafe {
         (*ctx).helper_instructions += 1;
         if !PRESERVE_EPOCH {
-            // General shared semantics can store translated code without
-            // passing through `note_store`.
-            (*ctx).epoch = STOPPED_EPOCH;
+            // The shared semantics can store guest memory without passing
+            // through the store helpers. Stop the chain unless the decoded
+            // form proves the store (if any) cannot touch translated code:
+            // register-only and read-only forms keep the epoch, explicit
+            // stores go through the same `note_store` code-page test as
+            // native stores, and everything else still stops the chain
+            // before it runs. Fault and exit paths below stop it regardless.
+            match shared_semantics_epoch_effect(&*cpu, &*insn) {
+                SharedEpochEffect::Preserve => {}
+                SharedEpochEffect::Stop => (*ctx).epoch = STOPPED_EPOCH,
+                SharedEpochEffect::Store { address, size } => note_store(ctx, address, size),
+            }
         }
         // Preserving an epoch never re-enables a chain stopped by an earlier
         // store. Fault and exit paths below always stop the chain.
@@ -435,10 +639,13 @@ extern "C" fn read_u16_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
 /// epoch no helper can move a dense region's bytes: store helpers write dense
 /// bytes in place, read helpers only split a region while consuming a guard
 /// page on a fault that ends the block before any further inline load, and
-/// the only shared-semantics path that preserves the epoch is the
-/// register-only packed arithmetic that cannot touch guest memory. Every
-/// other memory-touching path sets `epoch` to [`STOPPED_EPOCH`] before it can
-/// mutate anything, which the emitted check treats as a miss.
+/// the shared-semantics paths that preserve the epoch are register-only
+/// forms, memory reads (a faulting one records an exit, which stops the
+/// epoch before any further inline load), and explicit stores
+/// [`note_store`] has just proven lie outside every code page before the
+/// store runs — they write data bytes in place like the store helpers do.
+/// Every other memory-touching path sets `epoch` to [`STOPPED_EPOCH`] before
+/// it can mutate anything, which the emitted check treats as a miss.
 ///
 /// `size` arrives in X2 and is 1, 2, 4 or 8; the value is returned zero
 /// extended in X0, as the ordinary load helpers return it.
@@ -625,6 +832,166 @@ mod fast_load_probe_tests {
         assert_eq!(fast_load_probe(&mut ctx, 0x2000, 1), 9);
         assert_eq!(ctx.fast_epoch, 0);
         assert_eq!(ctx.exit_reason, None);
+    }
+
+    fn decode_one(code: &[u8]) -> Insn {
+        crate::x86_decode::decode(0x1000, |at| {
+            code.get((at - 0x1000) as usize).copied().ok_or(())
+        })
+        .unwrap()
+    }
+
+    fn cpu_with(reg: Register, value: u64) -> CpuState {
+        let mut cpu = CpuState::new(0x1000, 0);
+        cpu.gpr[reg as usize] = value;
+        cpu
+    }
+
+    #[test]
+    fn shared_effect_preserves_register_and_read_only_forms() {
+        let cpu = cpu_with(Register::Rax, 0x3000);
+        let preserve: &[&[u8]] = &[
+            &[0x48, 0xC1, 0xE0, 0x03], // shl rax, 3
+            &[0x48, 0xF7, 0xF0],       // div rax
+            &[0x48, 0x0F, 0xAF, 0xC1], // imul rax, rcx
+            &[0x48, 0x8B, 0x00],       // mov rax, [rax]
+            &[0x48, 0x3B, 0x00],       // cmp rax, [rax]
+            &[0x48, 0x6B, 0x00, 0x03], // imul rax, [rax], 3
+            &[0x0F, 0xB6, 0x00],       // movzx eax, byte [rax]
+            &[0x58],                   // pop rax (stack read, register write)
+        ];
+        for code in preserve {
+            let insn = decode_one(code);
+            assert!(
+                matches!(
+                    shared_semantics_epoch_effect(&cpu, &insn),
+                    SharedEpochEffect::Preserve
+                ),
+                "{code:02x?} ({:?}) must preserve the epoch",
+                insn.op
+            );
+        }
+    }
+
+    #[test]
+    fn shared_effect_reports_explicit_stores_with_address_and_size() {
+        let cpu = cpu_with(Register::Rax, 0x3000);
+        let store = |code: &[u8]| {
+            let insn = decode_one(code);
+            match shared_semantics_epoch_effect(&cpu, &insn) {
+                SharedEpochEffect::Store { address, size } => (address, size),
+                _ => panic!("{code:02x?} ({:?}) must be an explicit store", insn.op),
+            }
+        };
+        assert_eq!(store(&[0x48, 0xC1, 0x20, 0x02]), (0x3000, 8)); // shl qword [rax], 2
+        assert_eq!(store(&[0x89, 0x08]), (0x3000, 4)); // mov [rax], ecx
+        assert_eq!(store(&[0x01, 0x08]), (0x3000, 4)); // add [rax], ecx
+        assert_eq!(store(&[0xF0, 0x01, 0x08]), (0x3000, 4)); // lock add [rax], ecx
+        // RIP-relative: the 8-byte instruction ends at 0x1008, displacement 0.
+        assert_eq!(store(&[0x48, 0xC1, 0x25, 0x00, 0x00, 0x00, 0x00, 0x02]), (0x1008, 8));
+    }
+
+    #[test]
+    fn shared_effect_stops_everything_unproven() {
+        let cpu = cpu_with(Register::Rax, 0x3000);
+        let stop: &[&[u8]] = &[
+            &[0x50],                   // push rax (implicit stack store)
+            &[0xFF, 0x30],             // push qword [rax]
+            &[0xFF, 0xD0],             // call rax (implicit stack store)
+            &[0x8F, 0x00],             // pop qword [rax] (RSP-shifted address)
+            &[0x0F, 0xAE, 0x00],       // fxsave [rax]
+            &[0xA5],                   // movsw (implicit RDI store)
+            &[0x0F, 0x01, 0xFC],       // clzero (implicit 64-byte store)
+            &[0x66, 0x0F, 0xEB, 0xC0], // por xmm0, xmm0 (SIMD fallback)
+        ];
+        for code in stop {
+            let insn = decode_one(code);
+            assert!(
+                matches!(
+                    shared_semantics_epoch_effect(&cpu, &insn),
+                    SharedEpochEffect::Stop
+                ),
+                "{code:02x?} ({:?}) must stop the epoch",
+                insn.op
+            );
+        }
+    }
+
+    #[test]
+    fn helper_shift_register_keeps_epoch_and_links() {
+        let mut memory = GuestMemory::new();
+        let mut ctx = ctx_for(&mut memory);
+        let mut cpu = cpu_with(Register::Rax, 0x21);
+        let insn = decode_one(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+        execute_helper::<false>(&mut ctx, &mut cpu, &insn);
+        assert_eq!(cpu.gpr[Register::Rax as usize], 0x21 << 3);
+        assert_eq!(ctx.epoch, 7);
+        assert_eq!(ctx.exit_reason, None);
+    }
+
+    #[test]
+    fn helper_memory_read_keeps_epoch() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x2000, 8, MemoryPermissions::READ_WRITE, &3u64.to_le_bytes())
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        let mut cpu = cpu_with(Register::Rbx, 0x2000);
+        let insn = decode_one(&[0x48, 0x8B, 0x03]); // mov rax, [rbx]
+        execute_helper::<false>(&mut ctx, &mut cpu, &insn);
+        assert_eq!(cpu.gpr[Register::Rax as usize], 3);
+        assert_eq!(ctx.epoch, 7);
+        assert_eq!(ctx.exit_reason, None);
+    }
+
+    #[test]
+    fn helper_store_to_data_keeps_epoch_but_store_to_code_stops_it() {
+        for code_page in [false, true] {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region_with_data(
+                    0x2000,
+                    8,
+                    MemoryPermissions::READ_WRITE,
+                    &3u64.to_le_bytes(),
+                )
+                .unwrap();
+            let mut ctx = ctx_for(&mut memory);
+            if code_page {
+                ctx.code_start = 0x2000;
+                ctx.code_end = 0x2008;
+                ctx.code_pages = CodePages {
+                    runs: vec![(0x2, 0x3)],
+                };
+            }
+            let mut cpu = cpu_with(Register::Rax, 0x2000);
+            let insn = decode_one(&[0x48, 0xC1, 0x20, 0x02]); // shl qword [rax], 2
+            execute_helper::<false>(&mut ctx, &mut cpu, &insn);
+            // The store itself always runs; only the chain epoch differs.
+            assert_eq!(memory.read_u64(0x2000).unwrap(), 12);
+            assert_eq!(ctx.exit_reason, None);
+            if code_page {
+                assert_eq!(ctx.epoch, STOPPED_EPOCH);
+            } else {
+                assert_eq!(ctx.epoch, 7);
+            }
+        }
+    }
+
+    #[test]
+    fn helper_push_still_stops_the_epoch() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x3000, 0x20, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        let mut cpu = CpuState::new(0x1000, 0x3010);
+        cpu.gpr[Register::Rax as usize] = 0xdead;
+        let insn = decode_one(&[0x50]); // push rax
+        execute_helper::<false>(&mut ctx, &mut cpu, &insn);
+        assert_eq!(ctx.epoch, STOPPED_EPOCH);
+        assert_eq!(cpu.gpr[Register::Rsp as usize], 0x3008);
+        assert_eq!(memory.read_u64(0x3008).unwrap(), 0xdead);
     }
 }
 

@@ -1376,12 +1376,25 @@ impl NativeCompute {
                 ),
             ));
         }
+        // Binary-archive trace (XENORA_BINARY_ARCHIVE_TRACE=1): begun only
+        // after the archive guard is held and the count check passed, so
+        // this interval does not include lock-acquisition waiting. The
+        // per-shard serialize_to_url intervals nest inside it (same
+        // thread, original shard pointers; replacements installed by
+        // `replace_archive_after_save` appear there, not here).
+        let mut archive_trace = crate::archive::BinaryArchiveTraceGuard::begin(
+            "finish_save",
+            crate::archive::archive_trace_identities(&guard[..]),
+            format!("shards={} paths={}", guard.len(), paths.len()),
+        );
         let mut saved = Vec::with_capacity(guard.len());
         for shard in 0..guard.len() {
             let bytes = guard[shard].save_to_path(&paths[shard])?;
             saved.push(bytes);
             self.replace_archive_after_save(&mut guard[shard], &paths[shard], shard);
         }
+        archive_trace.set_outcome("ok");
+        drop(archive_trace);
         {
             let mut counts = self
                 .binary_archive_saved_counts

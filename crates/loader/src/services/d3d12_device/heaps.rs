@@ -65,6 +65,31 @@ fn parse_heap_descriptor(raw: &[u8], layout: HeapLayout) -> Option<HeapDescripto
     })
 }
 
+/// Bit separating GPU descriptor handles from CPU ones in the graphics
+/// model (`graphics::handles` keeps the same boundary private there).
+/// CPU token ranges stay below it: a handle at or past it decodes as a
+/// GPU handle, not a CPU descriptor.
+const GPU_DESCRIPTOR_SPACE: u64 = 1 << 63;
+
+/// End of the half-open range `[base, base + span)`, or `None` when the
+/// range wraps the guest address space. Heap creation fails closed on
+/// `None` instead of wrapping into a false non-overlap or an alias of
+/// low guest memory, which the unchecked additions this replaces could
+/// do (a panic in debug builds, a silent wrap in release ones).
+fn heap_range_end(base: u64, span: u64) -> Option<u64> {
+    base.checked_add(span)
+}
+
+/// Whether `[base, base + span)` overlaps `[other_base, other_base +
+/// other_span)`. A range whose end wraps counts as overlapping, so
+/// creation is refused rather than admitted under a wrapped end.
+fn heap_ranges_overlap(base: u64, span: u64, other_base: u64, other_span: u64) -> bool {
+    match (heap_range_end(base, span), heap_range_end(other_base, other_span)) {
+        (Some(end), Some(other_end)) => base < other_end && other_base < end,
+        _ => true,
+    }
+}
+
 /// How the heap-start vtable methods return their eight-byte handles. This is
 /// a property of the whole session: every heap shares one vtable, so a caller
 /// reads a handle the same way whichever input layout created the heap. It is
@@ -475,8 +500,12 @@ fn new_rtv_heap_core(
             .values()
             .filter_map(|obj| obj.rtv.as_ref())
             .any(|other| {
-                let end = other.base + other.slots.len() as u64 * RTV_INCREMENT;
-                cpu_address < end && other.base < cpu_address + requested_span
+                heap_ranges_overlap(
+                    cpu_address,
+                    requested_span,
+                    other.base,
+                    other.slots.len() as u64 * RTV_INCREMENT,
+                )
             })
     {
         refuse_heap!(INVALID, "CPU range overlaps an RTV or DSV heap");
@@ -508,6 +537,30 @@ fn new_rtv_heap_core(
             }
             Err(_) => refuse_heap!(UNSUPPORTED, "graphics heap model rejected descriptor"),
         };
+        if cpu_address == 0 {
+            // Synthetic ranges share the RTV token space (`heap_id << 32`
+            // reaches the token base `0x6000_0000_0000` at id `0x6000`):
+            // refuse a heap aliasing a live RTV/DSV heap instead of
+            // mapping guest memory over both.
+            let synthetic_base = u64::from(h.id) << 32;
+            let synthetic_span = u64::from(count) * RTV_INCREMENT;
+            let aliases_rtv = o
+                .0
+                .values()
+                .filter_map(|obj| obj.rtv.as_ref())
+                .any(|other| {
+                    heap_ranges_overlap(
+                        synthetic_base,
+                        synthetic_span,
+                        other.base,
+                        other.slots.len() as u64 * RTV_INCREMENT,
+                    )
+                });
+            if aliases_rtv {
+                g.destroy_descriptor_heap(h).map_err(|_| FAULT)?;
+                refuse_heap!(INVALID, "synthetic heap range overlaps an RTV or DSV heap");
+            }
+        }
         match allocate(m, &mut o, Kind::ViewHeap, h, Some(a.rcx), vt) {
             Ok(Some(ptr)) => {
                 o.0.get_mut(&ptr).ok_or(FAULT)?.descriptor_backing = backing;
@@ -517,8 +570,14 @@ fn new_rtv_heap_core(
                     // memory, so map the handle range (best-effort: host
                     // slots stay authoritative for binds).
                     let base = u64::from(h.id) << 32;
-                    let span = u64::from(count) * 32;
-                    if let Ok(size) = usize::try_from(span) {
+                    let span = u64::from(count) * RTV_INCREMENT;
+                    // A wrapped range would alias low guest memory when
+                    // mapped; skip it (host slots stay authoritative).
+                    if heap_range_end(base, span).is_none() {
+                        eprintln!(
+                            "[descriptor-heap] guest mapping skipped base={base:#x} span={span:#x}: range wraps guest address space"
+                        );
+                    } else if let Ok(size) = usize::try_from(span) {
                         if let Err(e) = m.map_region(
                             base,
                             size,
@@ -564,17 +623,41 @@ fn new_rtv_heap_core(
     } else {
         token_base
     };
+    // A token range must stay below the GPU handle space: past it, its
+    // handles decode as GPU handles in the graphics model. The checked
+    // token arithmetic above only bounds the range below 2^64.
+    if cpu_address == 0
+        && heap_range_end(base, span).is_none_or(|end| end > GPU_DESCRIPTOR_SPACE)
+    {
+        refuse_heap!(OUT_OF_MEMORY, "RTV token space exhausted");
+    }
     if o.0
         .values()
         .filter_map(|obj| obj.rtv.as_ref())
         .any(|other| {
-            let other_end = other
-                .base
-                .saturating_add(other.slots.len() as u64 * RTV_INCREMENT);
-            base < other_end && other.base < base.saturating_add(span)
+            heap_ranges_overlap(
+                base,
+                span,
+                other.base,
+                other.slots.len() as u64 * RTV_INCREMENT,
+            )
         })
     {
         refuse_heap!(INVALID, "RTV or DSV CPU range overlaps existing heap");
+    }
+    // Token bases share the synthetic handle space shader heaps use
+    // (`heap_id << 32`, reaching `0x6000_0000_0000` at heap id `0x6000`):
+    // refuse a token range aliasing a live shader heap instead of
+    // mapping guest memory over both. Explicit-address ranges were
+    // already checked above; token ranges were not.
+    if cpu_address == 0
+        && state
+            .graphics
+            .lock()
+            .unwrap()
+            .cpu_descriptor_range_overlaps(base, span)
+    {
+        refuse_heap!(INVALID, "CPU range overlaps a shader descriptor heap");
     }
     let mut slots = Vec::new();
     if slots.try_reserve_exact(count as usize).is_err() {
@@ -609,8 +692,13 @@ fn new_rtv_heap_core(
     o.0.get_mut(&ptr).unwrap().descriptor_backing = backing;
     if cpu_address == 0 {
         // Token bases are synthetic handles, not guest mappings; map the
-        // range best-effort so direct guest writes do not fault.
-        if let Ok(size) = usize::try_from(span) {
+        // range best-effort so direct guest writes do not fault. A wrapped
+        // range is never mapped: it would alias low guest memory.
+        if heap_range_end(base, span).is_none() {
+            eprintln!(
+                "[descriptor-heap] guest mapping skipped base={base:#x} span={span:#x}: range wraps guest address space"
+            );
+        } else if let Ok(size) = usize::try_from(span) {
             if let Err(e) = m.map_region(
                 base,
                 size,
@@ -624,4 +712,140 @@ fn new_rtv_heap_core(
     }
     m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod heap_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    /// `heap_range_end` is the checked replacement for the unchecked
+    /// `base + span` additions heap creation used while testing range
+    /// overlap: a wrapped end must be reported, never wrapped into a
+    /// false non-overlap.
+    #[test]
+    fn heap_range_end_reports_wrap() {
+        assert_eq!(heap_range_end(0x1000, 0x20), Some(0x1020));
+        assert_eq!(heap_range_end(0x1000, 0), Some(0x1000));
+        assert_eq!(heap_range_end(u64::MAX, 0), Some(u64::MAX));
+        assert_eq!(heap_range_end(u64::MAX, 1), None);
+        assert_eq!(heap_range_end(u64::MAX - 31, 32), None);
+        assert_eq!(heap_range_end(u64::MAX - 32, 32), Some(u64::MAX));
+    }
+
+    #[test]
+    fn heap_ranges_overlap_is_half_open_and_fails_closed_on_wrap() {
+        // Adjacent ranges share no slot.
+        assert!(!heap_ranges_overlap(0x1000, 0x20, 0x1020, 0x20));
+        assert!(!heap_ranges_overlap(0x1020, 0x20, 0x1000, 0x20));
+        // Contained and partial overlaps, from either side.
+        assert!(heap_ranges_overlap(0x1000, 0x100, 0x1040, 0x20));
+        assert!(heap_ranges_overlap(0x1000, 0x100, 0x10f0, 0x20));
+        assert!(heap_ranges_overlap(0x1040, 0x20, 0x1000, 0x100));
+        // A range whose end wraps counts as overlapping (creation then
+        // fails closed) whichever side wraps.
+        assert!(heap_ranges_overlap(u64::MAX - 31, 32, 0x1000, 0x20));
+        assert!(heap_ranges_overlap(0x1000, 0x20, u64::MAX - 31, 32));
+    }
+
+    /// Shared device setup for the token-aliasing tests: a device object
+    /// plus the argument block every `new_rtv_heap_inner` caller builds.
+    fn heap_test_device(
+        state: &Arc<ServicesState>,
+        objects: &Mutex<Objects>,
+    ) -> (GuestMemory, Win64Args) {
+        let mut memory = GuestMemory::new();
+        for base in [0x8000, 0x10000] {
+            memory
+                .map_region(base, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory.write_bytes(0x10040, &RTV_HEAP).unwrap();
+        assert_eq!(
+            create_xbox_device_object(state, objects, &mut memory, &DEVICE, 0x10100).unwrap(),
+            0
+        );
+        let device = memory.read_u64(0x10100).unwrap();
+        let args = Win64Args {
+            rcx: device,
+            rdx: 0x10200,
+            r8: 0x10040,
+            r9: 0x10108,
+            rsp: 0x8000,
+        };
+        (memory, args)
+    }
+
+    fn heap_write_rtv_desc(memory: &mut GuestMemory, args: &Win64Args) {
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&2u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&64u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&0u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&1u32.to_le_bytes());
+        memory.write_bytes(args.rdx, &raw).unwrap();
+    }
+
+    /// An RTV heap whose synthetic token range aliases a live shader
+    /// heap must be refused, not mapped over it. Token bases start at
+    /// `0x6000_0000_0000`, the synthetic base of shader heap id `0x6000`;
+    /// the pre-created shader heap below sits exactly there.
+    #[test]
+    fn heap_rtv_token_range_aliasing_shader_heap_is_refused() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let (mut memory, args) = heap_test_device(&state, &objects);
+        let device_handle = objects.lock().unwrap().0.get(&args.rcx).unwrap().handle;
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .create_com_descriptor_heap_at(device_handle, 0, 64, true, Some(0x6000_0000_0000))
+            .unwrap();
+        heap_write_rtv_desc(&mut memory, &args);
+        let mut reason = "none";
+        assert_eq!(
+            new_rtv_heap_core(
+                &state,
+                &objects,
+                &[0; 11],
+                &args,
+                &mut memory,
+                HeapLayout::Standard16,
+                &mut reason
+            )
+            .unwrap(),
+            INVALID
+        );
+        assert_eq!(reason, "CPU range overlaps a shader descriptor heap");
+        assert_eq!(memory.read_u64(args.r9).unwrap(), 0);
+    }
+
+    /// The same RTV creation succeeds when no shader heap aliases its
+    /// token range.
+    #[test]
+    fn heap_rtv_token_heap_without_alias_is_created() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let (mut memory, args) = heap_test_device(&state, &objects);
+        heap_write_rtv_desc(&mut memory, &args);
+        assert_eq!(
+            new_rtv_heap_inner(
+                &state,
+                &objects,
+                &[0; 11],
+                &args,
+                &mut memory,
+                HeapLayout::Standard16
+            )
+            .unwrap(),
+            0
+        );
+        assert_ne!(memory.read_u64(args.r9).unwrap(), 0);
+    }
 }

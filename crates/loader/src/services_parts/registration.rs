@@ -54,6 +54,208 @@ fn xmem_allocate(
     mem.map_xmem_allocation(alloc_addr, aligned_size, MemoryPermissions::READ_WRITE)
 }
 
+/// The guest keyboard stand-in behind the `user32` key-state services below.
+///
+/// Xenora captures no physical keyboard: host keys reach the guest only as
+/// XInput snapshots (the app's keyboard-to-pad translator, or `--controller
+/// auto`). A guest that polls the keyboard instead of the pad -- the Win32
+/// `GetAsyncKeyState` pattern -- therefore saw no input at all, and a title
+/// waiting on its start screen for Enter/Escape could never advance. This
+/// stand-in derives virtual keys from the most recent XInput publication,
+/// the inverse of LARP's keyboard stand-in pad (`FALLBACK_BUTTONS` and
+/// `fallback()` in larp's `gameinput.rs`): A reads as Return/Space, B as
+/// Backspace, Start/Menu as Escape/Tab, View as V, the face buttons as the
+/// X/Y letters, shoulders as Q/E, triggers past half way as Z/C, stick
+/// clicks as the shifts, the D-pad as the arrows, and stick deflection past
+/// half travel as WASD (left) and IJKL (right). Every other virtual key
+/// reads up, toggle state reads off, and `XInputEnable(false)` reads as no
+/// keys, matching the neutral state `XInputGetState` returns then. A press
+/// and release that both fall between two guest queries is missed: like the
+/// pad snapshot itself, this is sampled state, not an event queue.
+struct GuestKeyboard {
+    down: [bool; 256],
+    /// Raised edges not yet reported (and cleared) by `GetAsyncKeyState`.
+    pressed_since: [bool; 256],
+}
+
+impl GuestKeyboard {
+    fn refresh(&mut self, state: &ServicesState) {
+        let now = guest_keyboard_down(state);
+        for (pressed, (was, is)) in self
+            .pressed_since
+            .iter_mut()
+            .zip(self.down.iter().zip(now.iter()))
+        {
+            if *is && !*was {
+                *pressed = true;
+            }
+        }
+        self.down = now;
+    }
+}
+
+fn guest_keyboard_down(state: &ServicesState) -> [bool; 256] {
+    let mut down = [false; 256];
+    if !state.xinput_input_enabled() {
+        return down;
+    }
+    let Some(publication) = state.xinput_publication(None) else {
+        return down;
+    };
+    let pad = publication.gamepad;
+    // Public XInput button bits (Win32 XInput.h assignments).
+    const DPAD_UP: u16 = 0x0001;
+    const DPAD_DOWN: u16 = 0x0002;
+    const DPAD_LEFT: u16 = 0x0004;
+    const DPAD_RIGHT: u16 = 0x0008;
+    const START: u16 = 0x0010;
+    const BACK: u16 = 0x0020;
+    const LEFT_THUMB: u16 = 0x0040;
+    const RIGHT_THUMB: u16 = 0x0080;
+    const LEFT_SHOULDER: u16 = 0x0100;
+    const RIGHT_SHOULDER: u16 = 0x0200;
+    const A: u16 = 0x1000;
+    const B: u16 = 0x2000;
+    const X: u16 = 0x4000;
+    const Y: u16 = 0x8000;
+    // Virtual keys (WinUser.h).
+    const VK_BACK: usize = 0x08;
+    const VK_TAB: usize = 0x09;
+    const VK_RETURN: usize = 0x0D;
+    const VK_SHIFT_LEFT: usize = 0xA0;
+    const VK_SHIFT_RIGHT: usize = 0xA1;
+    const VK_ESCAPE: usize = 0x1B;
+    const VK_SPACE: usize = 0x20;
+    const VK_LEFT: usize = 0x25;
+    const VK_UP: usize = 0x26;
+    const VK_RIGHT: usize = 0x27;
+    const VK_DOWN: usize = 0x28;
+    let held = |bit: u16, vk: usize, down: &mut [bool; 256]| {
+        if pad.buttons & bit != 0 {
+            down[vk] = true;
+        }
+    };
+    held(A, VK_RETURN, &mut down);
+    held(A, VK_SPACE, &mut down);
+    held(B, VK_BACK, &mut down);
+    held(X, usize::from(b'X'), &mut down);
+    held(Y, usize::from(b'Y'), &mut down);
+    held(START, VK_ESCAPE, &mut down);
+    held(START, VK_TAB, &mut down);
+    held(BACK, usize::from(b'V'), &mut down);
+    held(DPAD_UP, VK_UP, &mut down);
+    held(DPAD_DOWN, VK_DOWN, &mut down);
+    held(DPAD_LEFT, VK_LEFT, &mut down);
+    held(DPAD_RIGHT, VK_RIGHT, &mut down);
+    held(LEFT_SHOULDER, usize::from(b'Q'), &mut down);
+    held(RIGHT_SHOULDER, usize::from(b'E'), &mut down);
+    held(LEFT_THUMB, VK_SHIFT_LEFT, &mut down);
+    held(RIGHT_THUMB, VK_SHIFT_RIGHT, &mut down);
+    // Triggers past half way count as down, as LARP's host edge lines do.
+    if pad.left_trigger >= 128 {
+        down[usize::from(b'Z')] = true;
+    }
+    if pad.right_trigger >= 128 {
+        down[usize::from(b'C')] = true;
+    }
+    // Stick deflection past half travel reads as WASD / IJKL.
+    const HALF: i16 = 16384;
+    if pad.left_x > HALF {
+        down[usize::from(b'D')] = true;
+    } else if pad.left_x < -HALF {
+        down[usize::from(b'A')] = true;
+    }
+    if pad.left_y > HALF {
+        down[usize::from(b'W')] = true;
+    } else if pad.left_y < -HALF {
+        down[usize::from(b'S')] = true;
+    }
+    if pad.right_x > HALF {
+        down[usize::from(b'L')] = true;
+    } else if pad.right_x < -HALF {
+        down[usize::from(b'J')] = true;
+    }
+    if pad.right_y > HALF {
+        down[usize::from(b'I')] = true;
+    } else if pad.right_y < -HALF {
+        down[usize::from(b'K')] = true;
+    }
+    down
+}
+
+/// Register the stand-in keyboard's three polling services. All three are
+/// `Partial`: the state is derived from pad snapshots (see [`GuestKeyboard`]),
+/// not captured from a physical keyboard, and there is no message-queue
+/// key state behind `GetKeyState`.
+fn register_guest_keyboard(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    let keyboard = Arc::new(Mutex::new(GuestKeyboard {
+        down: [false; 256],
+        pressed_since: [false; 256],
+    }));
+
+    let keys = Arc::clone(&keyboard);
+    let host = Arc::clone(state);
+    registry.register_with_status(
+        "user32.dll",
+        "GetAsyncKeyState",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let vk = args.rcx as u32 as usize;
+            if vk > 0xff {
+                return Ok(0);
+            }
+            let mut keys = keys.lock().expect("guest keyboard state");
+            keys.refresh(&host);
+            let pressed = keys.pressed_since[vk];
+            keys.pressed_since[vk] = false;
+            let down = u16::from(keys.down[vk]) << 15;
+            Ok(u64::from(down | u16::from(pressed)))
+        },
+    );
+
+    let keys = Arc::clone(&keyboard);
+    let host = Arc::clone(state);
+    registry.register_with_status(
+        "user32.dll",
+        "GetKeyState",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let vk = args.rcx as u32 as usize;
+            if vk > 0xff {
+                return Ok(0);
+            }
+            let mut keys = keys.lock().expect("guest keyboard state");
+            keys.refresh(&host);
+            // The low toggle bit stays clear: no key of the stand-in toggles.
+            Ok(u64::from(u16::from(keys.down[vk]) << 15))
+        },
+    );
+
+    let keys = Arc::clone(&keyboard);
+    let host = Arc::clone(state);
+    registry.register_with_status(
+        "user32.dll",
+        "GetKeyboardState",
+        ServiceStatus::Partial,
+        move |args, cpu, mem| {
+            let output = args.rcx;
+            if output == 0 || !mem.can_write(output, 256) {
+                return host.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+            }
+            let mut keys = keys.lock().expect("guest keyboard state");
+            keys.refresh(&host);
+            let mut bytes = [0u8; 256];
+            for (slot, down) in bytes.iter_mut().zip(keys.down.iter()) {
+                *slot = u8::from(*down) << 7;
+            }
+            if mem.write_bytes(output, &bytes).is_err() {
+                return host.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+            }
+            Ok(1)
+        },
+    );
+}
+
 /// Register the services generated from `runtime/services.txt` and the
 /// hand-written fixture services.
 pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
@@ -264,6 +466,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt_callbacks::register(registry, &state);
     errors::register(registry, &state);
     user32::register(registry, &state);
+    register_guest_keyboard(registry, &state);
     xinput::register(registry, &state);
     iocp::register(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
@@ -1407,5 +1610,121 @@ mod xmem_tests {
             (0, 0x3000),
             "all three placements are XMem-owned exactly once"
         );
+    }
+}
+
+#[cfg(test)]
+mod guest_keyboard_tests {
+    use super::*;
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::imports::Win64Args;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    fn state_with_pad(pad: Option<XInputControllerState>) -> Arc<ServicesState> {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        if let Some(pad) = pad {
+            assert!(state.set_xinput_controller(0, Some(pad)));
+        }
+        state
+    }
+
+    fn call(
+        registry: &ImportRegistry,
+        memory: &mut GuestMemory,
+        symbol: &str,
+        arg: u64,
+    ) -> u64 {
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, arg);
+        let descriptor = registry
+            .resolve("user32.dll", &ImportName::Name(symbol.to_owned()))
+            .unwrap();
+        (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+    }
+
+    #[test]
+    fn stand_in_keyboard_is_up_without_a_pad_or_while_input_is_disabled() {
+        assert!(guest_keyboard_down(&state_with_pad(None)).iter().all(|down| !down));
+        let state = state_with_pad(Some(XInputControllerState {
+            buttons: 0x1000 | 0x0010,
+            ..XInputControllerState::default()
+        }));
+        state.set_xinput_input_enabled(false);
+        assert!(
+            guest_keyboard_down(&state).iter().all(|down| !down),
+            "XInputEnable(false) neutralizes the pad, so it neutralizes its stand-in keys"
+        );
+    }
+
+    #[test]
+    fn pad_snapshot_maps_to_the_documented_virtual_keys() {
+        // START | A | DPAD_UP | LB, left trigger full, left stick past half.
+        let state = state_with_pad(Some(XInputControllerState {
+            buttons: 0x0010 | 0x1000 | 0x0001 | 0x0100,
+            left_trigger: 255,
+            left_x: 20000,
+            ..XInputControllerState::default()
+        }));
+        let down = guest_keyboard_down(&state);
+        for vk in [
+            0x1Busize,
+            0x09,
+            0x0D,
+            0x20,
+            0x26,
+            usize::from(b'Q'),
+            usize::from(b'Z'),
+            usize::from(b'D'),
+        ] {
+            assert!(down[vk], "virtual key {vk:#04x} reads down");
+        }
+        for vk in [0x08usize, usize::from(b'X'), usize::from(b'C'), usize::from(b'A')] {
+            assert!(!down[vk], "virtual key {vk:#04x} reads up");
+        }
+    }
+
+    #[test]
+    fn async_key_state_reports_press_edges_once_and_keyboard_state_fills_the_array() {
+        let state = state_with_pad(None);
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        // No pad connected: even the Start stand-in keys read up.
+        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x0D), 0);
+        assert_eq!(call(&registry, &mut memory, "GetKeyState", 0x1B), 0);
+
+        // Press A + Start: Return and Escape are down, and the first async
+        // read for each carries the pressed-since-last-call low bit.
+        assert!(state.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000 | 0x0010,
+                ..XInputControllerState::default()
+            })
+        ));
+        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x0D), 0x8001);
+        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x0D), 0x8000);
+        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x1B), 0x8001);
+        assert_eq!(call(&registry, &mut memory, "GetKeyState", 0x1B), 0x8000);
+        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x58), 0);
+
+        // The 256-byte array form: high bits only, at the virtual-key offsets.
+        memory.write_bytes(0x1200, &[0xaa; 256]).unwrap();
+        assert_eq!(call(&registry, &mut memory, "GetKeyboardState", 0x1200), 1);
+        assert_eq!(memory.read_u8(0x1200 + 0x0D).unwrap(), 0x80);
+        assert_eq!(memory.read_u8(0x1200 + 0x1B).unwrap(), 0x80);
+        assert_eq!(memory.read_u8(0x1200 + 0x58).unwrap(), 0);
+        assert_eq!(call(&registry, &mut memory, "GetKeyboardState", 0), 0);
+
+        // Release: no key stays down and no stale edge is reported.
+        assert!(state.set_xinput_controller(0, Some(XInputControllerState::default())));
+        assert_eq!(call(&registry, &mut memory, "GetAsyncKeyState", 0x0D), 0);
+        assert_eq!(call(&registry, &mut memory, "GetKeyboardState", 0x1200), 1);
+        assert_eq!(memory.read_u8(0x1200 + 0x0D).unwrap(), 0);
     }
 }

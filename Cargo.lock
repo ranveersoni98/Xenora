@@ -539,6 +539,7 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation",
+ "objc2-quartz-core",
  "sha2",
  "xenora-decoder",
  "xenora-import-gen",

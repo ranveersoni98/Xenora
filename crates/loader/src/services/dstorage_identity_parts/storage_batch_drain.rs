@@ -13,6 +13,8 @@
         completed: usize,
         failed: usize,
         cancelled: usize,
+        fence_signaled: usize,
+        fence_failed: usize,
         output_bytes: u64,
         worker_jobs: usize,
         widest_batch: usize,
@@ -113,6 +115,40 @@
                     marker(f, m, a, i, if abort { ABORT } else { hr })?;
                     hr = 0;
                 }
+                Command::SignalFence(fence, value) => {
+                    // In-order fence signal: every copy queued before this
+                    // command has already run in this drain. A failed copy
+                    // does not suppress the signal (the status entry, not
+                    // the fence, reports the copy failure), and a failed
+                    // signal never poisons a status entry. On abort the
+                    // signal is dropped and only the retained reference
+                    // is released, so close/release cannot leak it.
+                    match f.d3d_fence.clone() {
+                        Some(handlers) => {
+                            if abort {
+                                let _ = handlers.release_ref(fence, m);
+                            } else {
+                                match handlers.signal(fence, value, m) {
+                                    Ok(0) => stats.fence_signaled += 1,
+                                    Ok(signal_hr) => {
+                                        stats.fence_failed += 1;
+                                        eprintln!(
+                                            "[DS-FENCE-FAIL] queue={p:#x} fence={fence:#x} value={value} hr={signal_hr:#x}"
+                                        );
+                                    }
+                                    Err(error) => {
+                                        stats.fence_failed += 1;
+                                        eprintln!(
+                                            "[DS-FENCE-FAIL] queue={p:#x} fence={fence:#x} value={value} fault={error:?}"
+                                        );
+                                    }
+                                }
+                                let _ = handlers.release_ref(fence, m);
+                            }
+                        }
+                        None => stats.fence_failed += 1,
+                    }
+                }
                 Command::SetEvent(event) if !abort => {
                     let mut event = event.lock().expect("guest waitable state");
                     let Waitable::Event { signaled, .. } = &mut *event else {
@@ -129,12 +165,14 @@
             && stats.completed + stats.failed + stats.cancelled != 0
         {
             eprintln!(
-                "[DS-DRAIN] queue={p:#x} completed={} failed={} cancelled={} output_bytes={} \
+                "[DS-DRAIN] queue={p:#x} completed={} failed={} cancelled={} fence_signaled={} fence_failed={} output_bytes={} \
                  worker_jobs={} worker_batch={} worker_read_bytes={} worker_decoded_bytes={} \
                  worker_input_growths={} worker_read_ns={} worker_decode_ns={} drain_ns={} pending_hr={hr:#x}",
                 stats.completed,
                 stats.failed,
                 stats.cancelled,
+                stats.fence_signaled,
+                stats.fence_failed,
                 stats.output_bytes,
                 stats.worker_jobs,
                 stats.widest_batch,

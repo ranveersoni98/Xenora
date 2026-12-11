@@ -37,13 +37,21 @@ fn list_batch3_method(
                 .map_err(ExitReason::MemoryFault)?;
             m.read_bytes(src_loc, &mut src_raw)
                 .map_err(ExitReason::MemoryFault)?;
-            if read32(&dst_raw, 8) != 0 || read32(&src_raw, 8) != 1 {
+            let dst_type = read32(&dst_raw, 8);
+            let src_type = read32(&src_raw, 8);
+            // Type 0 names a texture subresource, type 1 a placed
+            // footprint in a buffer. Texture->buffer (destination type 1)
+            // keeps failing closed: reading texels back into the title's
+            // buffer needs a deferred guest-memory write this recorder
+            // does not have, so it must not be silently dropped.
+            if dst_type != 0 || (src_type != 0 && src_type != 1) {
                 return Err(FAULT);
             }
             let dst_ptr = read64(&dst_raw, 0);
             let dst_mip = read32(&dst_raw, 16);
             let src_ptr = read64(&src_raw, 0);
             let src_offset = read64(&src_raw, 16);
+            let src_subresource = read32(&src_raw, 16);
             let row_pitch = read32(&src_raw, 40);
             let dst_res =
                 o.0.get(&dst_ptr)
@@ -63,6 +71,40 @@ fn list_batch3_method(
                     .is_none_or(|r| r.device_ptr != device)
             {
                 return Err(FAULT);
+            }
+            if src_type == 0 {
+                // Texture->texture: admit only the whole-resource shape
+                // (origin corner and no source box, checked above, and
+                // subresource 0 on both sides) and record it through the
+                // CopyResource path. That recorder re-checks two distinct
+                // same-device Texture2D resources of equal size and format
+                // (single-subresource RGBA8, neither swizzled, destination
+                // not guest-backed) and its executor re-checks the
+                // COPY_DEST / COPY_SOURCE states after barriers, reading a
+                // guest-backed source from guest memory. Every slice
+                // (offset, box, mip or array subresource), read-back,
+                // swizzled, multi-mip or non-RGBA8 shape fails closed here
+                // or in that recorder rather than copying the wrong bytes.
+                if dst_mip != 0
+                    || src_subresource != 0
+                    || dst_res
+                        .resource
+                        .as_ref()
+                        .is_none_or(|r| r.dimension != ResourceDimension::Texture2D)
+                    || src_res
+                        .resource
+                        .as_ref()
+                        .is_none_or(|r| r.dimension != ResourceDimension::Texture2D)
+                {
+                    return Err(FAULT);
+                }
+                state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .phoenix_v27_cmd_copy_resource(list_handle, dst_res.handle, src_res.handle)
+                    .map_err(|_| FAULT)?;
+                return Ok(0);
             }
             state
                 .graphics
@@ -257,6 +299,241 @@ fn list_batch3_method(
             Ok(0)
         }
         _ => Err(FAULT),
+    }
+}
+
+#[cfg(test)]
+mod copy_texture_region_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    const STACK: u64 = 0x8000;
+    const DST_LOC: u64 = 0x9000;
+    const SRC_LOC: u64 = 0x9030;
+    const SRC_GUEST: u64 = 0x2_0000;
+    const DST_GUEST: u64 = 0x2_1000;
+    const PATTERN: [u8; 16] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ];
+
+    struct Fixture {
+        state: Arc<ServicesState>,
+        objects: Mutex<Objects>,
+        memory: GuestMemory,
+        list_ptr: u64,
+        list_handle: GraphicsHandle,
+        queue: GraphicsHandle,
+        dst_ptr: u64,
+        src_ptr: u64,
+        dst_handle: GraphicsHandle,
+    }
+
+    fn write_loc(memory: &mut GuestMemory, at: u64, resource: u64, kind: u32, sub: u64) {
+        let mut raw = [0u8; 48];
+        raw[0..8].copy_from_slice(&resource.to_le_bytes());
+        raw[8..12].copy_from_slice(&kind.to_le_bytes());
+        raw[16..24].copy_from_slice(&sub.to_le_bytes());
+        memory.write_bytes(at, &raw).unwrap();
+    }
+
+    fn fixture(
+        src_guest: Option<u64>,
+        dst_guest: Option<u64>,
+        src_width: u64,
+    ) -> Fixture {
+        let state = Arc::new(ServicesState::new(Arc::new(
+            super::super::MockClock::new(0),
+        )));
+        let mut memory = GuestMemory::new();
+        for at in [STACK, DST_LOC, SRC_GUEST, DST_GUEST] {
+            memory
+                .map_region(at, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory.write_bytes(SRC_GUEST, &PATTERN).unwrap();
+        let (device, alloc_handle, list_handle, queue, src_handle, dst_handle) = {
+            let mut g = state.graphics.lock().unwrap();
+            let device = g.create_device().unwrap();
+            let alloc = g
+                .create_command_allocator(device, CommandListType::Direct)
+                .unwrap();
+            let list = g
+                .create_command_list(device, alloc, CommandListType::Direct)
+                .unwrap();
+            let queue = g
+                .create_command_queue(device, CommandListType::Direct)
+                .unwrap();
+            let src = g
+                .create_committed_resource(
+                    device,
+                    ResourceDesc {
+                        dimension: ResourceDimension::Texture2D,
+                        width: src_width,
+                        height: 2,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        format_rgba8: true,
+                    },
+                    ResourceStates::COPY_SOURCE,
+                    src_guest,
+                )
+                .unwrap();
+            let dst = g
+                .create_committed_resource(
+                    device,
+                    ResourceDesc {
+                        dimension: ResourceDimension::Texture2D,
+                        width: 2,
+                        height: 2,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        format_rgba8: true,
+                    },
+                    ResourceStates::COPY_DEST,
+                    dst_guest,
+                )
+                .unwrap();
+            (device, alloc, list, queue, src, dst)
+        };
+        let mut objects = Objects::default();
+        let dev_ptr = allocate(&mut memory, &mut objects, Kind::Device, device, None, &[0u64; 3])
+            .unwrap()
+            .unwrap();
+        let alloc_ptr = allocate(
+            &mut memory,
+            &mut objects,
+            Kind::Allocator,
+            alloc_handle,
+            Some(dev_ptr),
+            &[0u64; 3],
+        )
+        .unwrap()
+        .unwrap();
+        let list_ptr = allocate(
+            &mut memory,
+            &mut objects,
+            Kind::List,
+            list_handle,
+            Some(alloc_ptr),
+            &[0u64; 3],
+        )
+        .unwrap()
+        .unwrap();
+        let mut make_resource = |objects: &mut Objects,
+                             handle: GraphicsHandle,
+                             width: u64,
+                             state: ResourceStates|
+         -> u64 {
+            let ptr = allocate(
+                &mut memory,
+                objects,
+                Kind::Resource,
+                handle,
+                Some(dev_ptr),
+                &[0u64; 3],
+            )
+            .unwrap()
+            .unwrap();
+            objects.0.get_mut(&ptr).unwrap().resource = Some(ResourceInfo {
+                bytes: (width * 2 * 4) as usize,
+                upload: None,
+                dimension: ResourceDimension::Texture2D,
+                width,
+                height: 2,
+                mip_levels: 1,
+                format: 28,
+                initial_state: state.0,
+                flags: 0,
+                device_ptr: dev_ptr,
+                maps: 0,
+            });
+            ptr
+        };
+        let src_ptr = make_resource(&mut objects, src_handle, src_width, ResourceStates::COPY_SOURCE);
+        let dst_ptr = make_resource(&mut objects, dst_handle, 2, ResourceStates::COPY_DEST);
+        write_loc(&mut memory, DST_LOC, dst_ptr, 0, 0);
+        write_loc(&mut memory, SRC_LOC, src_ptr, 0, 0);
+        Fixture {
+            state,
+            objects: Mutex::new(objects),
+            memory,
+            list_ptr,
+            list_handle,
+            queue,
+            dst_ptr,
+            src_ptr,
+            dst_handle,
+        }
+    }
+
+    fn call(f: &mut Fixture, name: &str, dst_x: u64, src_box: u64) -> Result<u64, ExitReason> {
+        f.memory.write_u64(STACK + 40, 0).unwrap();
+        f.memory.write_u64(STACK + 48, SRC_LOC).unwrap();
+        f.memory.write_u64(STACK + 56, src_box).unwrap();
+        let args = Win64Args {
+            rcx: f.list_ptr,
+            rdx: DST_LOC,
+            r8: dst_x,
+            r9: 0,
+            rsp: STACK,
+        };
+        list_batch3_method(name, &f.state, &f.objects, &args, &f.memory)
+    }
+
+    fn execute_and_check_dst(f: &Fixture) {
+        {
+            let mut g = f.state.graphics.lock().unwrap();
+            g.close_command_list(f.list_handle).unwrap();
+            g.execute_command_list(f.queue, f.list_handle, &f.memory)
+                .unwrap();
+        }
+        let g = f.state.graphics.lock().unwrap();
+        assert_eq!(g.resource_bytes(f.dst_handle).unwrap(), &PATTERN[..]);
+    }
+
+    #[test]
+    fn copy_texture_region_texture_to_texture_guest_backed_source() {
+        for name in ["ListCopyTextureRegion", "ListCopyTextureRegionX"] {
+            let mut f = fixture(Some(SRC_GUEST), None, 2);
+            assert_eq!(call(&mut f, name, 0, 0).unwrap(), 0, "{name}");
+            execute_and_check_dst(&f);
+        }
+    }
+
+    #[test]
+    fn copy_texture_region_texture_rejects_nonwhole_shapes() {
+        let mut f = fixture(Some(SRC_GUEST), None, 2);
+        // A destination corner other than the origin is a slice.
+        assert!(call(&mut f, "ListCopyTextureRegion", 1, 0).is_err());
+        // A source box would make it a region copy, not a whole copy.
+        assert!(call(&mut f, "ListCopyTextureRegion", 0, DST_LOC).is_err());
+        // A nonzero source subresource is not the whole texture.
+        write_loc(&mut f.memory, SRC_LOC, f.src_ptr, 0, 1);
+        assert!(call(&mut f, "ListCopyTextureRegion", 0, 0).is_err());
+        write_loc(&mut f.memory, SRC_LOC, f.src_ptr, 0, 0);
+        // Texture->buffer read-back is not recorded by this handler.
+        write_loc(&mut f.memory, DST_LOC, f.dst_ptr, 1, 0);
+        assert!(call(&mut f, "ListCopyTextureRegion", 0, 0).is_err());
+        write_loc(&mut f.memory, DST_LOC, f.dst_ptr, 0, 0);
+        // Copying a resource onto itself is rejected by the recorder.
+        write_loc(&mut f.memory, SRC_LOC, f.dst_ptr, 0, 0);
+        assert!(call(&mut f, "ListCopyTextureRegion", 0, 0).is_err());
+        write_loc(&mut f.memory, SRC_LOC, f.src_ptr, 0, 0);
+        // None of the failures above recorded a command: the whole-texture
+        // shape still records and executes on the same list.
+        assert_eq!(call(&mut f, "ListCopyTextureRegion", 0, 0).unwrap(), 0);
+        execute_and_check_dst(&f);
+    }
+
+    #[test]
+    fn copy_texture_region_texture_rejects_guest_destination_and_mismatch() {
+        // The CopyResource executor does not write guest memory for a
+        // texture destination, so a guest-backed destination fails closed.
+        let mut f = fixture(Some(SRC_GUEST), Some(DST_GUEST), 2);
+        assert!(call(&mut f, "ListCopyTextureRegion", 0, 0).is_err());
+        // Differing extents are a CopyResource mismatch, not a clipped copy.
+        let mut f = fixture(Some(SRC_GUEST), None, 4);
+        assert!(call(&mut f, "ListCopyTextureRegion", 0, 0).is_err());
     }
 }
 

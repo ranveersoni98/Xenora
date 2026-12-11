@@ -9,7 +9,7 @@
 //! pointers, adds the backing heap to an `MTLResidencySet`, and releases heap
 //! intervals deterministically when owned handles drop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::{NonNull, copy_nonoverlapping};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,8 +25,12 @@ use objc2_metal::{
     MTLRegion, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions, MTLSize,
     MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
-use xenora_texture::{SamplerError, TextureMetadata};
+use xenora_texture::{
+    AddressMode, BorderColor, FilterMode, SamplerDesc as TextureSamplerDesc, SamplerError,
+    TextureMetadata,
+};
 
+use crate::sampler::MetalSampler;
 use crate::texture_pipeline::Rgba8TextureDesc;
 use crate::{MetalError, NativeCompute, Rgba8MipLevel};
 
@@ -1749,5 +1753,811 @@ impl NativeCompute {
             blit.endEncoding();
             crate::compute::complete_command(&cmd)
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sampler creation and caching.
+//
+// Root-signature blobs carry static samplers as 13-word
+// `D3D12_STATIC_SAMPLER_DESC` records. The loader preserves those words, but
+// its execution paths reject or drop them, and the only Metal-side sampler
+// cache was private to the frame backend, keyed by float equality that
+// treats the border colour as significant even when no axis reads it. This
+// region extracts and validates the static records without losing any word,
+// converts only the subset a Metal sampler can represent (rejecting the
+// rest instead of silently dropping it), and caches created samplers under
+// a canonical bit-exact key.
+
+/// Upper bound on samplers held by one [`MetalSamplerCache`]. Matches the
+/// frame backend's private cache bound.
+pub const MAX_CACHED_METAL_SAMPLERS: usize = 64;
+
+/// One static sampler decoded from a root-signature record, with every
+/// identity word preserved: filter, the three address modes, LOD bias,
+/// maximum anisotropy, comparison function, border colour code, LOD range,
+/// and the register, space and visibility it binds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticSamplerDesc {
+    /// `D3D12_FILTER` code: bits 0, 2 and 4 select linear mip, magnification
+    /// and minification filtering; 0x15 is anisotropic, 0x40 marks a
+    /// comparison filter, and 0x80/0x100 select minimum/maximum reduction.
+    pub filter: u32,
+    /// Address modes for U, V and W (`D3D12_TEXTURE_ADDRESS_MODE`, 1..=5).
+    pub address: [u32; 3],
+    /// Bias added to the computed mip level. Finite, but not representable
+    /// in `xenora_texture::SamplerDesc`.
+    pub mip_lod_bias: f32,
+    /// Maximum anisotropy samples, 1..=16. Only an anisotropic filter reads
+    /// it; a Metal sampler created from the converted descriptor cannot
+    /// hold it.
+    pub max_anisotropy: u32,
+    /// `D3D12_COMPARISON_FUNC`, 1..=8. Only a comparison filter reads it.
+    pub comparison: u32,
+    /// `D3D12_STATIC_BORDER_COLOR` code: 0 transparent black, 1 opaque
+    /// black, 2 opaque white, 3 a custom colour this layer cannot hold.
+    pub border: u32,
+    /// Least mip level sampled; never NaN and never above `max_lod`.
+    pub min_lod: f32,
+    /// Greatest mip level sampled; never NaN.
+    pub max_lod: f32,
+    /// Shader register (`s#`) the static sampler binds.
+    pub shader_register: u32,
+    /// Register space the static sampler binds in.
+    pub register_space: u32,
+    /// `D3D12_SHADER_VISIBILITY` the static sampler is visible to.
+    pub shader_visibility: u32,
+}
+
+impl StaticSamplerDesc {
+    /// Decode and validate one 13-word `D3D12_STATIC_SAMPLER_DESC` record,
+    /// using the same field bounds the root-signature codec enforces.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError`] for any out-of-range word.
+    pub fn from_words(words: [u32; 13]) -> Result<Self, MetalError> {
+        let invalid = |detail: &'static str| MetalError::new("static sampler", detail);
+        let filter = words[0];
+        // D3D12 basic/anisotropic filters and reduction variants; the base
+        // combinations of the mip/magnification/minification bits, the
+        // anisotropic value, and the anisotropic comparison value.
+        let base_filter = filter & 0x7f;
+        if filter & !0x1ff != 0 || !matches!(base_filter, 0 | 1 | 4 | 5 | 16 | 17 | 20 | 21 | 0x55)
+        {
+            return Err(invalid("filter outside the supported D3D12 set"));
+        }
+        if !words[1..4].iter().all(|mode| (1..=5).contains(mode)) {
+            return Err(invalid("address mode outside 1..=5"));
+        }
+        let mip_lod_bias = f32::from_bits(words[4]);
+        if !mip_lod_bias.is_finite() {
+            return Err(invalid("MipLODBias is not finite"));
+        }
+        if !(1..=16).contains(&words[5]) {
+            return Err(invalid("MaxAnisotropy outside 1..=16"));
+        }
+        if !(1..=8).contains(&words[6]) {
+            return Err(invalid("ComparisonFunc outside 1..=8"));
+        }
+        if words[7] > 3 {
+            return Err(invalid("BorderColor outside 0..=3"));
+        }
+        let (min_lod, max_lod) = (f32::from_bits(words[8]), f32::from_bits(words[9]));
+        if min_lod.is_nan() || max_lod.is_nan() || min_lod > max_lod {
+            return Err(invalid("LOD range is NaN or inverted"));
+        }
+        if words[12] > 7 {
+            return Err(invalid("ShaderVisibility outside 0..=7"));
+        }
+        Ok(Self {
+            filter,
+            address: [words[1], words[2], words[3]],
+            mip_lod_bias,
+            max_anisotropy: words[5],
+            comparison: words[6],
+            border: words[7],
+            min_lod,
+            max_lod,
+            shader_register: words[10],
+            register_space: words[11],
+            shader_visibility: words[12],
+        })
+    }
+
+    /// The thirteen record words, in `D3D12_STATIC_SAMPLER_DESC` order.
+    #[must_use]
+    pub fn words(&self) -> [u32; 13] {
+        [
+            self.filter,
+            self.address[0],
+            self.address[1],
+            self.address[2],
+            self.mip_lod_bias.to_bits(),
+            self.max_anisotropy,
+            self.comparison,
+            self.border,
+            self.min_lod.to_bits(),
+            self.max_lod.to_bits(),
+            self.shader_register,
+            self.register_space,
+            self.shader_visibility,
+        ]
+    }
+
+    /// The ten identity words that decide whether two static samplers are
+    /// the same sampler: everything except the register, space and
+    /// visibility they bind. Bit-exact, so `-0.0` bias and `0.0` bias are
+    /// distinct identities here even though they sample alike.
+    #[must_use]
+    pub fn identity_words(&self) -> [u32; 10] {
+        self.words()[..10].try_into().expect("ten identity words")
+    }
+
+    /// Convert to the 2D sampler descriptor a native Metal sampler is
+    /// created from. The W address mode is validated but not carried: the
+    /// target descriptor has no W axis, as in the loader's own conversions.
+    ///
+    /// Fields Metal cannot represent fail closed rather than being dropped:
+    /// a nonzero LOD bias, an anisotropic filter above one sample,
+    /// a comparison or reduction filter, and a custom border colour read
+    /// by a border axis. A comparison function or anisotropy above one on
+    /// a filter that does not read them is ignored, as D3D12 ignores it.
+    /// A negative minimum LOD clamps to zero, since no mip level lies
+    /// below zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError`] for any unrepresentable field.
+    pub fn to_texture_sampler_desc(&self) -> Result<TextureSamplerDesc, MetalError> {
+        let unsupported = |detail: &'static str| MetalError::new("static sampler", detail);
+        // Re-check the record bounds here as well: the fields are public,
+        // so a caller can construct a record `from_words` would refuse.
+        if self.filter & !0x1ff != 0
+            || !matches!(self.filter & 0x7f, 0 | 1 | 4 | 5 | 16 | 17 | 20 | 21 | 0x55)
+            || self.border > 3
+        {
+            return Err(unsupported(
+                "filter or border colour outside the supported set",
+            ));
+        }
+        if self.filter & 0x180 != 0 {
+            return Err(unsupported("reduction sampler filter"));
+        }
+        if self.filter & 0x40 != 0 {
+            return Err(unsupported("comparison sampler filter"));
+        }
+        if self.filter & 0x7f == 0x15 && self.max_anisotropy > 1 {
+            return Err(unsupported("anisotropy above one sample"));
+        }
+        if self.mip_lod_bias != 0.0 {
+            return Err(unsupported("nonzero MipLODBias"));
+        }
+        let address_mode = |code: u32| match code {
+            1 => Ok(AddressMode::Wrap),
+            2 => Ok(AddressMode::Mirror),
+            3 => Ok(AddressMode::ClampToEdge),
+            4 => Ok(AddressMode::ClampToBorder),
+            5 => Ok(AddressMode::MirrorOnce),
+            _ => Err(unsupported("address mode outside 1..=5")),
+        };
+        let (address_u, address_v) = (
+            address_mode(self.address[0])?,
+            address_mode(self.address[1])?,
+        );
+        // The W mode is not carried by the 2D descriptor, but an invalid
+        // code is still a malformed record, not a mode to guess at.
+        address_mode(self.address[2])?;
+        let reads_border = [address_u, address_v].contains(&AddressMode::ClampToBorder);
+        // A custom border colour (code 3) names a table entry this layer
+        // does not have; only an axis that reads the border is affected.
+        let border_color = match (reads_border, self.border) {
+            (false, _) => BorderColor::TransparentBlack,
+            (true, 0) => BorderColor::TransparentBlack,
+            (true, 1) => BorderColor::OpaqueBlack,
+            (true, 2) => BorderColor::OpaqueWhite,
+            (true, _) => return Err(unsupported("custom border colour")),
+        };
+        let linear = |bit: u32| {
+            if self.filter & bit == 0 {
+                FilterMode::Nearest
+            } else {
+                FilterMode::Linear
+            }
+        };
+        let desc = TextureSamplerDesc {
+            min_filter: linear(0x10),
+            mag_filter: linear(0x04),
+            mip_filter: linear(0x01),
+            address_u,
+            address_v,
+            min_lod: self.min_lod.max(0.0),
+            max_lod: self.max_lod,
+            explicit_mip: None,
+            border_color,
+        };
+        desc.validate()
+            .map_err(|err| MetalError::new("static sampler", err.to_string()))?;
+        Ok(desc)
+    }
+}
+
+/// Find the one static sampler bound to `s<shader_register>` in
+/// `register_space` and visible to the stage `shader_visibility`
+/// (`D3D12_SHADER_VISIBILITY_ALL`, 0, matches every stage).
+///
+/// # Errors
+///
+/// Returns [`MetalError`] when no record binds there, or when more than one
+/// does; the caller must not guess which sampler a draw used.
+pub fn find_static_sampler<'a>(
+    samplers: &'a [StaticSamplerDesc],
+    shader_register: u32,
+    register_space: u32,
+    shader_visibility: u32,
+) -> Result<&'a StaticSamplerDesc, MetalError> {
+    let mut found: Option<&StaticSamplerDesc> = None;
+    for sampler in samplers {
+        if sampler.shader_register == shader_register
+            && sampler.register_space == register_space
+            && (sampler.shader_visibility == 0 || sampler.shader_visibility == shader_visibility)
+        {
+            if found.is_some() {
+                return Err(MetalError::new(
+                    "static sampler",
+                    "more than one static sampler binds the register",
+                ));
+            }
+            found = Some(sampler);
+        }
+    }
+    found.ok_or_else(|| {
+        MetalError::new(
+            "static sampler",
+            format!(
+                "no static sampler binds s{shader_register} in space {register_space} \
+                 for visibility {shader_visibility}"
+            ),
+        )
+    })
+}
+
+/// Canonical identity of one created Metal sampler state. Float fields are
+/// keyed by bits, so a cached state is never confused with a different
+/// one through float equality quirks, and the border colour counts only
+/// when an axis reads it, since Metal ignores it otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct SamplerCacheKey {
+    min_filter: u8,
+    mag_filter: u8,
+    mip_filter: u8,
+    address_u: u8,
+    address_v: u8,
+    border_color: u8,
+    min_lod_bits: u32,
+    max_lod_bits: u32,
+    explicit_mip: Option<u32>,
+}
+
+fn filter_code(filter: FilterMode) -> u8 {
+    match filter {
+        FilterMode::Nearest => 0,
+        FilterMode::Linear => 1,
+    }
+}
+
+fn filter_mode(code: u8) -> FilterMode {
+    match code {
+        1 => FilterMode::Linear,
+        _ => FilterMode::Nearest,
+    }
+}
+
+fn address_code(mode: AddressMode) -> u8 {
+    match mode {
+        AddressMode::ClampToEdge => 0,
+        AddressMode::Wrap => 1,
+        AddressMode::Mirror => 2,
+        AddressMode::MirrorOnce => 3,
+        AddressMode::ClampToBorder => 4,
+    }
+}
+
+fn address_mode(code: u8) -> AddressMode {
+    match code {
+        1 => AddressMode::Wrap,
+        2 => AddressMode::Mirror,
+        3 => AddressMode::MirrorOnce,
+        4 => AddressMode::ClampToBorder,
+        _ => AddressMode::ClampToEdge,
+    }
+}
+
+fn border_code(color: BorderColor) -> u8 {
+    match color {
+        BorderColor::TransparentBlack => 0,
+        BorderColor::OpaqueBlack => 1,
+        BorderColor::OpaqueWhite => 2,
+    }
+}
+
+fn border_color(code: u8) -> BorderColor {
+    match code {
+        1 => BorderColor::OpaqueBlack,
+        2 => BorderColor::OpaqueWhite,
+        _ => BorderColor::TransparentBlack,
+    }
+}
+
+impl SamplerCacheKey {
+    /// Canonical key for `desc`. Fails exactly when descriptor validation
+    /// fails, so a NaN LOD never reaches the bit key.
+    fn from_desc(desc: &TextureSamplerDesc) -> Result<Self, MetalError> {
+        desc.validate()
+            .map_err(|err| MetalError::new("sampler validation", err.to_string()))?;
+        let reads_border = [desc.address_u, desc.address_v].contains(&AddressMode::ClampToBorder);
+        // `-0.0` and `0.0` clamp identically in Metal; key both as `0.0`.
+        let lod_bits = |lod: f32| if lod == 0.0 { 0 } else { lod.to_bits() };
+        Ok(Self {
+            min_filter: filter_code(desc.min_filter),
+            mag_filter: filter_code(desc.mag_filter),
+            mip_filter: filter_code(desc.mip_filter),
+            address_u: address_code(desc.address_u),
+            address_v: address_code(desc.address_v),
+            border_color: if reads_border {
+                border_code(desc.border_color)
+            } else {
+                border_code(BorderColor::TransparentBlack)
+            },
+            min_lod_bits: lod_bits(desc.min_lod),
+            max_lod_bits: lod_bits(desc.max_lod),
+            explicit_mip: desc.explicit_mip,
+        })
+    }
+
+    /// The canonical descriptor this key creates samplers from.
+    fn desc(&self) -> TextureSamplerDesc {
+        TextureSamplerDesc {
+            min_filter: filter_mode(self.min_filter),
+            mag_filter: filter_mode(self.mag_filter),
+            mip_filter: filter_mode(self.mip_filter),
+            address_u: address_mode(self.address_u),
+            address_v: address_mode(self.address_v),
+            min_lod: f32::from_bits(self.min_lod_bits),
+            max_lod: f32::from_bits(self.max_lod_bits),
+            explicit_mip: self.explicit_mip,
+            border_color: border_color(self.border_color),
+        }
+    }
+}
+
+/// Bounded insertion-ordered sampler entries plus hit accounting. The
+/// oldest entry is evicted first when the bound is reached, mirroring the
+/// frame backend's cache; callers keep their own clone alive.
+struct SamplerCacheState<V> {
+    entries: BTreeMap<SamplerCacheKey, V>,
+    insertion_order: VecDeque<SamplerCacheKey>,
+    hits: u64,
+    misses: u64,
+}
+
+impl<V> SamplerCacheState<V> {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            insertion_order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: &SamplerCacheKey) -> Option<&V> {
+        match self.entries.get(key) {
+            Some(value) => {
+                self.hits += 1;
+                Some(value)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn insert(&mut self, key: SamplerCacheKey, value: V) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, value);
+            return;
+        }
+        while self.entries.len() >= MAX_CACHED_METAL_SAMPLERS {
+            match self.insertion_order.pop_front() {
+                Some(oldest) => {
+                    self.entries.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.insertion_order.push_back(key);
+        self.entries.insert(key, value);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Snapshot of one [`MetalSamplerCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SamplerCacheStats {
+    /// Samplers currently held by the cache.
+    pub cached_samplers: usize,
+    /// Lookups served from the cache.
+    pub hits: u64,
+    /// Lookups that created a new sampler.
+    pub misses: u64,
+}
+
+/// Device-bound cache of created `MTLSamplerState` objects, keyed by
+/// canonical sampler state. Equal states share one native sampler; a
+/// descriptor for a different device is refused rather than served the
+/// wrong device's state.
+pub struct MetalSamplerCache {
+    device: SendSync<Retained<ProtocolObject<dyn MTLDevice>>>,
+    state: Arc<Mutex<SamplerCacheState<MetalSampler>>>,
+}
+
+impl MetalSamplerCache {
+    /// Create an empty cache whose samplers belong to `device`.
+    #[must_use]
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Self {
+        Self {
+            device: SendSync(Retained::from(device)),
+            state: Arc::new(Mutex::new(SamplerCacheState::new())),
+        }
+    }
+
+    /// The cached sampler for `desc`'s canonical state, creating it on
+    /// `device` on a miss. Creation goes through
+    /// [`MetalSampler::new`] with the canonical descriptor, so the
+    /// returned sampler's descriptor is the canonical form: a border
+    /// colour no axis reads becomes transparent black, and `-0.0` LOD
+    /// bounds become `0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError`] if `device` is not the cache's device, if
+    /// the descriptor fails validation, or if Metal refuses creation.
+    pub fn get_or_create(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        desc: TextureSamplerDesc,
+    ) -> Result<MetalSampler, MetalError> {
+        if !std::ptr::eq(Retained::as_ptr(&self.device.0), device) {
+            return Err(MetalError::new(
+                "device mismatch",
+                "sampler cache belongs to a different Metal device",
+            ));
+        }
+        let key = SamplerCacheKey::from_desc(&desc)?;
+        let mut state = self.lock();
+        if let Some(held) = state.get(&key) {
+            return Ok(held.clone());
+        }
+        let sampler = MetalSampler::new(device, key.desc())?;
+        state.insert(key, sampler.clone());
+        Ok(sampler)
+    }
+
+    /// The cached sampler for one static root-signature sampler, converting
+    /// it first. Unrepresentable static fields fail closed; see
+    /// [`StaticSamplerDesc::to_texture_sampler_desc`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError`] for the same reasons as
+    /// [`MetalSamplerCache::get_or_create`] and for any unrepresentable
+    /// static field.
+    pub fn get_or_create_static(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        sampler: &StaticSamplerDesc,
+    ) -> Result<MetalSampler, MetalError> {
+        self.get_or_create(device, sampler.to_texture_sampler_desc()?)
+    }
+
+    /// Snapshot of cached count and hit/miss accounting.
+    #[must_use]
+    pub fn stats(&self) -> SamplerCacheStats {
+        let state = self.lock();
+        SamplerCacheStats {
+            cached_samplers: state.len(),
+            hits: state.hits,
+            misses: state.misses,
+        }
+    }
+
+    /// Whether the cache currently holds no sampler.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SamplerCacheState<MetalSampler>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    fn static_words(filter: u32) -> [u32; 13] {
+        // Clamp on every axis plus a register-free binding; the words a
+        // test cares about are overwritten before use.
+        [filter, 3, 3, 3, 0, 1, 1, 0, 0, f32::MAX.to_bits(), 0, 0, 0]
+    }
+
+    fn key_for(desc: &TextureSamplerDesc) -> SamplerCacheKey {
+        SamplerCacheKey::from_desc(desc).expect("valid sampler descriptor")
+    }
+
+    #[test]
+    fn sampler_static_words_round_trip_and_identity() {
+        let mut words = static_words(0x15);
+        words[4] = (-0.5f32).to_bits();
+        words[5] = 4;
+        words[6] = 2;
+        words[7] = 2;
+        words[8] = 0.5f32.to_bits();
+        words[10] = 3;
+        words[11] = 1;
+        words[12] = 5;
+        let sampler = StaticSamplerDesc::from_words(words).expect("valid static sampler");
+        assert_eq!(sampler.words(), words);
+        assert_eq!(&sampler.identity_words(), &words[..10]);
+        assert_eq!(sampler.address, [3, 3, 3]);
+        assert_eq!(sampler.mip_lod_bias, -0.5);
+    }
+
+    #[test]
+    fn sampler_static_words_reject_out_of_range_fields() {
+        let cases: &[(&str, [u32; 13])] = &[
+            ("filter mask", {
+                let mut w = static_words(0);
+                w[0] = 0x200;
+                w
+            }),
+            ("filter base", {
+                let mut w = static_words(0);
+                w[0] = 2;
+                w
+            }),
+            ("address mode", {
+                let mut w = static_words(0);
+                w[2] = 6;
+                w
+            }),
+            ("non-finite bias", {
+                let mut w = static_words(0);
+                w[4] = f32::INFINITY.to_bits();
+                w
+            }),
+            ("zero anisotropy", {
+                let mut w = static_words(0);
+                w[5] = 0;
+                w
+            }),
+            ("comparison zero", {
+                let mut w = static_words(0);
+                w[6] = 0;
+                w
+            }),
+            ("border code", {
+                let mut w = static_words(0);
+                w[7] = 4;
+                w
+            }),
+            ("inverted LOD", {
+                let mut w = static_words(0);
+                w[8] = 2.0f32.to_bits();
+                w[9] = 1.0f32.to_bits();
+                w
+            }),
+            ("NaN LOD", {
+                let mut w = static_words(0);
+                w[9] = f32::NAN.to_bits();
+                w
+            }),
+            ("visibility", {
+                let mut w = static_words(0);
+                w[12] = 8;
+                w
+            }),
+        ];
+        for (name, words) in cases {
+            let error = StaticSamplerDesc::from_words(*words)
+                .expect_err("out-of-range static sampler accepted");
+            assert_eq!(error.operation, "static sampler", "{name}");
+        }
+    }
+
+    #[test]
+    fn sampler_static_conversion_maps_filters_addresses_and_border() {
+        // Trilinear (0x15 with one anisotropy sample), wrap/mirror, and an
+        // opaque-white border read by the V axis.
+        let mut words = static_words(0x15);
+        words[1] = 1;
+        words[2] = 4;
+        words[7] = 2;
+        words[8] = (-1.0f32).to_bits();
+        words[9] = 3.0f32.to_bits();
+        let sampler = StaticSamplerDesc::from_words(words).expect("valid static sampler");
+        let desc = sampler
+            .to_texture_sampler_desc()
+            .expect("representable static sampler");
+        assert_eq!(desc.min_filter, FilterMode::Linear);
+        assert_eq!(desc.mag_filter, FilterMode::Linear);
+        assert_eq!(desc.mip_filter, FilterMode::Linear);
+        assert_eq!(desc.address_u, AddressMode::Wrap);
+        assert_eq!(desc.address_v, AddressMode::ClampToBorder);
+        assert_eq!(desc.border_color, BorderColor::OpaqueWhite);
+        // A negative minimum LOD clamps to level zero.
+        assert_eq!(desc.min_lod, 0.0);
+        assert_eq!(desc.max_lod, 3.0);
+
+        let point = StaticSamplerDesc::from_words(static_words(0))
+            .expect("valid static sampler")
+            .to_texture_sampler_desc()
+            .expect("point sampler converts");
+        assert_eq!(point.min_filter, FilterMode::Nearest);
+        assert_eq!(point.mag_filter, FilterMode::Nearest);
+        assert_eq!(point.mip_filter, FilterMode::Nearest);
+    }
+
+    #[test]
+    fn sampler_static_conversion_rejects_unrepresentable_fields() {
+        let mut cases: Vec<[u32; 13]> = Vec::new();
+        // Anisotropic filtering above one sample.
+        let mut w = static_words(0x15);
+        w[5] = 4;
+        cases.push(w);
+        // Comparison anisotropic filter.
+        let mut w = static_words(0x55);
+        w[5] = 4;
+        cases.push(w);
+        // Minimum-reduction filter.
+        cases.push(static_words(0x95));
+        // Nonzero LOD bias: Metal has no field for it in this descriptor.
+        let mut w = static_words(0);
+        w[4] = (-0.5f32).to_bits();
+        cases.push(w);
+        // Custom border colour read by the U axis.
+        let mut w = static_words(0);
+        w[1] = 4;
+        w[7] = 3;
+        cases.push(w);
+        for words in cases {
+            let sampler = StaticSamplerDesc::from_words(words).expect("valid static sampler");
+            let error = sampler
+                .to_texture_sampler_desc()
+                .expect_err("unrepresentable static sampler converted");
+            assert_eq!(error.operation, "static sampler");
+        }
+    }
+
+    #[test]
+    fn sampler_static_conversion_ignores_unused_border_colour() {
+        // Code 3 names a custom colour, but no axis reads the border, so
+        // D3D12 never reads it and the conversion is transparent black.
+        let mut words = static_words(0);
+        words[7] = 3;
+        let desc = StaticSamplerDesc::from_words(words)
+            .expect("valid static sampler")
+            .to_texture_sampler_desc()
+            .expect("unused custom border converts");
+        assert_eq!(desc.border_color, BorderColor::TransparentBlack);
+    }
+
+    #[test]
+    fn sampler_cache_key_canonicalizes_border_and_zero_lod() {
+        let mut white_clamp = TextureSamplerDesc::nearest_clamp();
+        white_clamp.border_color = BorderColor::OpaqueWhite;
+        let key = key_for(&white_clamp);
+        assert_eq!(key, key_for(&TextureSamplerDesc::nearest_clamp()));
+        assert_eq!(key.desc().border_color, BorderColor::TransparentBlack);
+
+        // The same colour counts once an axis reads the border.
+        let mut white_border = white_clamp;
+        white_border.address_v = AddressMode::ClampToBorder;
+        assert_ne!(key_for(&white_border), key);
+        assert_eq!(
+            key_for(&white_border).desc().border_color,
+            BorderColor::OpaqueWhite
+        );
+
+        // `-0.0` and `0.0` LOD bounds are one canonical state.
+        let mut negative_zero = TextureSamplerDesc::nearest_clamp();
+        negative_zero.min_lod = -0.0;
+        negative_zero.max_lod = -0.0;
+        assert_eq!(
+            key_for(&negative_zero),
+            key_for(&TextureSamplerDesc::nearest_clamp())
+        );
+
+        // An explicit mip is not a Metal state, but the cached sampler's
+        // descriptor must still report what the caller asked for.
+        let explicit = TextureSamplerDesc::nearest_clamp().with_explicit_mip(2);
+        assert_ne!(
+            key_for(&explicit),
+            key_for(&TextureSamplerDesc::nearest_clamp())
+        );
+        assert_eq!(key_for(&explicit).desc().explicit_mip, Some(2));
+    }
+
+    #[test]
+    fn sampler_cache_key_rejects_invalid_lod_range() {
+        let mut desc = TextureSamplerDesc::nearest_clamp();
+        desc.min_lod = f32::NAN;
+        let error =
+            SamplerCacheKey::from_desc(&desc).expect_err("NaN LOD reached the sampler cache key");
+        assert_eq!(error.operation, "sampler validation");
+    }
+
+    #[test]
+    fn sampler_cache_state_evicts_oldest_and_counts() {
+        let mut state: SamplerCacheState<u32> = SamplerCacheState::new();
+        assert!(state.is_empty());
+        for ordinal in 0..(MAX_CACHED_METAL_SAMPLERS as u32 + 1) {
+            let mut key = key_for(&TextureSamplerDesc::nearest_clamp());
+            key.explicit_mip = Some(ordinal);
+            state.insert(key, ordinal);
+        }
+        assert_eq!(state.len(), MAX_CACHED_METAL_SAMPLERS);
+        let oldest = {
+            let mut key = key_for(&TextureSamplerDesc::nearest_clamp());
+            key.explicit_mip = Some(0);
+            key
+        };
+        assert!(state.get(&oldest).is_none());
+        let newest = {
+            let mut key = key_for(&TextureSamplerDesc::nearest_clamp());
+            key.explicit_mip = Some(MAX_CACHED_METAL_SAMPLERS as u32);
+            key
+        };
+        assert_eq!(
+            state.get(&newest),
+            Some(&(MAX_CACHED_METAL_SAMPLERS as u32))
+        );
+        assert_eq!((state.hits, state.misses), (1, 1));
+    }
+
+    #[test]
+    fn sampler_find_static_sampler_is_unique_or_an_error() {
+        let mut pixel_words = static_words(0);
+        pixel_words[10] = 2;
+        pixel_words[12] = 5;
+        let mut all_words = pixel_words;
+        all_words[12] = 0;
+        let mut other_register = pixel_words;
+        other_register[10] = 3;
+        let samplers = [
+            StaticSamplerDesc::from_words(pixel_words).expect("valid static sampler"),
+            StaticSamplerDesc::from_words(all_words).expect("valid static sampler"),
+            StaticSamplerDesc::from_words(other_register).expect("valid static sampler"),
+        ];
+        // Register 2 is bound for every stage and for the pixel stage:
+        // ambiguous for a pixel-stage lookup, unique for a vertex lookup.
+        let ambiguous =
+            find_static_sampler(&samplers, 2, 0, 5).expect_err("ambiguous static sampler accepted");
+        assert_eq!(ambiguous.operation, "static sampler");
+        let vertex = find_static_sampler(&samplers, 2, 0, 1).expect("vertex-visible sampler");
+        assert_eq!(vertex.shader_visibility, 0);
+        let missing =
+            find_static_sampler(&samplers, 9, 0, 5).expect_err("unbound register accepted");
+        assert_eq!(missing.operation, "static sampler");
     }
 }

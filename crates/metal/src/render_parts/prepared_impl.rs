@@ -1,3 +1,40 @@
+/// Whether a single-attachment prepared pipeline may draw through
+/// `render_prepared_bindings_impl`.
+///
+/// The default (non-raw) wrapper is RGBA8-only because its callers expect
+/// RGBA8 bytes back. Raw callers already accept native-format bytes. A
+/// retained target is the third case: no bytes leave the texture, so the
+/// binding requirement is not RGBA8 but exact format identity with the
+/// target (see `retained_target_matches`), e.g. a BGRA8Unorm pipeline
+/// (DXGI 87) rendering in place into a BGRA8Unorm token texture.
+fn retained_target_format_allowed(
+    raw_format: bool,
+    format: PreparedRenderTargetFormat,
+    target_texture_present: bool,
+) -> bool {
+    raw_format
+        || target_texture_present
+        || format == PreparedRenderTargetFormat::Rgba8Unorm
+}
+
+/// Exact-match predicate for an in-place retained render target: the
+/// texture's pixel format must be the pipeline output format
+/// (`format.metal()`, so Bgra8Unorm never aliases Rgba8Unorm and
+/// Bgra8Srgb never aliases Bgra8Unorm — either would silently swap
+/// channels or reinterpret sRGB), the extent must equal the draw
+/// extent, and the texture must be single-sample like the pipeline.
+fn retained_target_matches(
+    format: PreparedRenderTargetFormat,
+    texture_format: MTLPixelFormat,
+    texture_extent: [usize; 2],
+    texture_sample_count: usize,
+    extent: [usize; 2],
+) -> bool {
+    format.metal() == texture_format
+        && texture_extent == extent
+        && texture_sample_count == 1
+}
+
 impl NativeCompute {
     // Preserve the original single-sampler API for existing callers.
     #[allow(clippy::too_many_arguments)]
@@ -104,7 +141,11 @@ impl NativeCompute {
                 && prepared.depth_format != PreparedDepthFormat::Depth32FloatStencil8)
                 || (depth.is_none() && prepared.depth_format != PreparedDepthFormat::None))
             || prepared.sample_count != 1
-            || (!raw_format && prepared.color_formats[0] != PreparedRenderTargetFormat::Rgba8Unorm)
+            || !retained_target_format_allowed(
+                raw_format,
+                prepared.color_formats[0],
+                target_texture.is_some(),
+            )
         {
             return Err(MetalError::new(
                 "render_with_prepared_pipeline",
@@ -144,6 +185,32 @@ impl NativeCompute {
                 "render_with_prepared_pipeline",
                 "initial_pixels length does not match viewport",
             ));
+        }
+        // In-place retained rendering: the target texture already holds
+        // the prior contents, so an initial upload would be erased by
+        // the load action (and vice versa the upload needs its own
+        // fresh texture). Reject the combination up front, and require
+        // the target's format/extent/samples to match this pipeline
+        // exactly before the draw is recorded or encoded.
+        if let Some(target) = target_texture {
+            if initial_pixels.is_some() {
+                return Err(MetalError::new(
+                    "render_into_texture",
+                    "initial_pixels upload not allowed with in-place target",
+                ));
+            }
+            if !retained_target_matches(
+                format,
+                target.pixelFormat(),
+                [target.width(), target.height()],
+                target.sampleCount(),
+                [width, height],
+            ) {
+                return Err(MetalError::new(
+                    "render_into_texture",
+                    "target format/extent mismatch",
+                ));
+            }
         }
 
         for &slot in &prepared.vertex_buffer_slots {
@@ -200,7 +267,7 @@ impl NativeCompute {
         self.record_drawn_pipeline(prepared.key_hash());
 
         autoreleasepool(|_| {
-            // SAFETY: The nonzero dimensions are bounded by MAX_PIXELS, and RGBA8Unorm is renderable.
+            // SAFETY: dimensions are validated nonzero/bounded above and `format` is a prepared-pipeline render-target format.
             let texture_descriptor = unsafe {
                 MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                     format.metal(),
@@ -211,16 +278,10 @@ impl NativeCompute {
             };
             texture_descriptor.setStorageMode(MTLStorageMode::Shared);
             texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
+            // Retained target: format/extent/samples were matched against
+            // `format` and the draw extent before encoding (above), so the
+            // texture is used as-is — no fresh allocation, upload, or copy.
             let texture = if let Some(target) = target_texture {
-                if target.pixelFormat() != format.metal()
-                    || target.width() != width
-                    || target.height() != height
-                {
-                    return Err(MetalError::new(
-                        "render_into_texture",
-                        "target format/extent mismatch",
-                    ));
-                }
                 target.clone()
             } else {
                 self.device
@@ -239,12 +300,8 @@ impl NativeCompute {
             let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             color.setTexture(Some(&texture));
             if target_texture.is_some() {
-                if initial_pixels.is_some() {
-                    return Err(MetalError::new(
-                        "render_into_texture",
-                        "initial_pixels upload not allowed with in-place target",
-                    ));
-                }
+                // `initial_pixels` with a retained target was rejected
+                // during validation; load preserves prior contents.
                 color.setLoadAction(MTLLoadAction::Load);
             } else if let Some(existing) = initial_pixels {
                 let region = MTLRegion {
@@ -255,7 +312,7 @@ impl NativeCompute {
                         depth: 1,
                     },
                 };
-                // SAFETY: existing has length width * height * 4 and texture is RGBA8Unorm Shared.
+                // SAFETY: existing has length width * height * bpp (checked above) and the fresh texture is `format`, Shared.
                 unsafe {
                     texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                         region,
@@ -448,6 +505,11 @@ impl NativeCompute {
             }
             drop(retained_buffers);
 
+            // In-place retained target: the completed draw already lives
+            // in the caller's texture. Skip the CPU readback entirely
+            // (also required for Private-storage tokens, which cannot be
+            // read with `getBytes`); the single completion wait above is
+            // the only remaining synchronization.
             if target_texture.is_some() {
                 return Ok(Vec::new());
             }
@@ -460,7 +522,7 @@ impl NativeCompute {
                     depth: 1,
                 },
             };
-            // SAFETY: out has length width * height * 4 and texture is RGBA8Unorm Shared.
+            // SAFETY: out has length width * height * bpp and the fresh texture is `format`, Shared.
             unsafe {
                 texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
                     NonNull::new(out.as_mut_ptr().cast()).expect("non-null pixel buffer"),
@@ -471,5 +533,93 @@ impl NativeCompute {
             }
             Ok(out)
         })
+    }
+}
+
+#[cfg(test)]
+mod retained_target_tests {
+    use super::*;
+
+    #[test]
+    fn retained_target_admits_non_rgba_but_absent_target_keeps_existing_gates() {
+        use PreparedRenderTargetFormat as F;
+        // DXGI 87 is the BGRA token format used by the retained path.
+        assert_eq!(F::from_dxgi(87), Some(F::Bgra8Unorm));
+        // In-place retained: format is binding identity, not RGBA-only.
+        assert!(retained_target_format_allowed(false, F::Bgra8Unorm, true));
+        assert!(retained_target_format_allowed(false, F::Rgba16Float, true));
+        assert!(retained_target_format_allowed(false, F::R8Unorm, true));
+        // No retained target: pre-existing behavior is preserved — the
+        // default wrapper stays RGBA8-only and raw stays native-format.
+        assert!(!retained_target_format_allowed(false, F::Bgra8Unorm, false));
+        assert!(retained_target_format_allowed(false, F::Rgba8Unorm, false));
+        assert!(retained_target_format_allowed(true, F::Bgra8Unorm, false));
+    }
+
+    #[test]
+    fn retained_target_match_requires_exact_format_extent_and_single_sample() {
+        use PreparedRenderTargetFormat as F;
+        let extent = [640, 480];
+        // BGRA pipeline into a BGRA token of the same extent: exact.
+        assert!(retained_target_matches(
+            F::Bgra8Unorm,
+            MTLPixelFormat::BGRA8Unorm,
+            extent,
+            1,
+            extent,
+        ));
+        // Channel-swap traps: BGRA output into an RGBA token (or the
+        // reverse) must never be accepted as a match.
+        assert!(!retained_target_matches(
+            F::Bgra8Unorm,
+            MTLPixelFormat::RGBA8Unorm,
+            extent,
+            1,
+            extent,
+        ));
+        assert!(!retained_target_matches(
+            F::Rgba8Unorm,
+            MTLPixelFormat::BGRA8Unorm,
+            extent,
+            1,
+            extent,
+        ));
+        // sRGB is a different encoding, not an alias of the linear format.
+        assert!(!retained_target_matches(
+            F::Bgra8Srgb,
+            MTLPixelFormat::BGRA8Unorm,
+            extent,
+            1,
+            extent,
+        ));
+        assert!(retained_target_matches(
+            F::Bgra8Srgb,
+            MTLPixelFormat::BGRA8Unorm_sRGB,
+            extent,
+            1,
+            extent,
+        ));
+        // Extent and sample count are part of the identity too.
+        assert!(!retained_target_matches(
+            F::Bgra8Unorm,
+            MTLPixelFormat::BGRA8Unorm,
+            [639, 480],
+            1,
+            extent,
+        ));
+        assert!(!retained_target_matches(
+            F::Bgra8Unorm,
+            MTLPixelFormat::BGRA8Unorm,
+            [640, 479],
+            1,
+            extent,
+        ));
+        assert!(!retained_target_matches(
+            F::Bgra8Unorm,
+            MTLPixelFormat::BGRA8Unorm,
+            extent,
+            4,
+            extent,
+        ));
     }
 }

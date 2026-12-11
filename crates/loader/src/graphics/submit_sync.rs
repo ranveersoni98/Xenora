@@ -72,6 +72,42 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Decode a root-table base in either handle space a guest can hold,
+    /// returning the heap id, slot index and the canonical GPU-space handle
+    /// draw-time resolution (`resolve_table`) expects.
+    ///
+    /// Xenora's minted GPU handles carry `GPU_DESCRIPTOR_SPACE` over
+    /// `heap_id << 32`, but a console heap created at a guest address
+    /// (`create_com_descriptor_heap_at` with `cpu_base`) is addressed by
+    /// that guest base plus `slot * increment` — the shape the console
+    /// `ListSetRootTable` slot passes through raw, and the shape larp's
+    /// heap model uses (`start + index * step`, range-checked against the
+    /// heap end). The CPU-space decode already bounds-checks against the
+    /// heap's slots, and heap creation refuses ranges that would alias the
+    /// synthetic space, so the two forms cannot name different live heaps.
+    /// Normalizing here keeps a console-form bind resolvable at the draw
+    /// without touching the draw-time decoder.
+    fn decode_root_table_base(&self, value: u64) -> Option<(u32, usize, GpuDescriptorHandle)> {
+        let (heap_id, index) = match Self::decode_descriptor_handle(value, true) {
+            Some(decoded) => decoded,
+            None => {
+                let (handle, index) = self.decode_cpu_descriptor_handle(value)?;
+                (handle.id, index as usize)
+            }
+        };
+        let offset = u64::try_from(index)
+            .ok()?
+            .checked_mul(u64::from(DESCRIPTOR_HANDLE_INCREMENT))?;
+        if offset > u32::MAX as u64 {
+            return None;
+        }
+        Some((
+            heap_id,
+            index,
+            GpuDescriptorHandle(GPU_DESCRIPTOR_SPACE | u64::from(heap_id) << 32 | offset),
+        ))
+    }
+
     /// Whether a recorded command names a resource.
     fn command_references_resource(command: &GraphicsCommand, resource: GraphicsHandle) -> bool {
         match command {
@@ -279,7 +315,7 @@ impl GraphicsContext {
         &mut self,
         queue: GraphicsHandle,
         list: GraphicsHandle,
-        memory_access: PhoenixV27Memory<'_>,
+        mut memory_access: PhoenixV27Memory<'_>,
         backend_renderer: Option<&BackendRenderer<'_>>,
         backend_id: GraphicsBackendId,
     ) -> Result<ExecutionOutcome, GraphicsError> {
@@ -296,6 +332,21 @@ impl GraphicsContext {
             return Err(GraphicsError::Unsupported(
                 "V36 pending queue cannot run synchronous list",
             ));
+        }
+        // Fence-wait region: a synchronous list's queue waits may name a
+        // fence whose signal is queued behind a suspended list on another
+        // queue (cross-queue wait). Pump the cooperative queues first, as
+        // the service-boundary pumps do, so a producer that can run signals
+        // before this queue's waits are applied; larp drains every queue's
+        // held work after each submission and signal for the same reason.
+        // Best-effort: a producer queue that still cannot run leaves its
+        // fence unreached and `apply_queue_waits` below keeps the historical
+        // timeout, and a failed producer queue surfaces at its own pump
+        // boundaries as before. Read-only memory cannot pump, so the
+        // historical path is unchanged there.
+        if let PhoenixV27Memory::Live(memory) = &mut memory_access {
+            let _ = self.phoenix_v33_pump(&mut **memory);
+            let _ = self.phoenix_v36_pump(&mut **memory);
         }
         self.apply_queue_waits(queue, backend_id)?;
         let (device, list_type, command_count) = {
@@ -636,6 +687,13 @@ impl GraphicsContext {
                         }
                         r.state = after;
                         st.phoenix_v18_attachment_work = true;
+                        // Timestamp deferral: an MSAA barrier can be a
+                        // list's last command; flush before this exit too.
+                        if command_index + 1
+                            == self.command_lists.get(&list).unwrap().commands.len()
+                        {
+                            self.phoenix_v36_flush_pending_timestamps(ctx, list)?;
+                        }
                         return Ok(true);
                     }
                     let res = self
@@ -749,10 +807,67 @@ impl GraphicsContext {
                         .insert(root_parameter_index as usize, buffer_location);
                 }
             }
+            // Timestamp deferral: a state-bind can be the last command
+            // after a deferred timestamp; flush on completion here.
+            if command_index + 1 == self.command_lists.get(&list).unwrap().commands.len() {
+                self.phoenix_v36_flush_pending_timestamps(ctx, list)?;
+            }
             return Ok(true);
         }
         let cmd = self.command_lists.get(&list).unwrap().commands[command_index].clone();
-        self.phoenix_v36_apply_command(ctx, st, &cmd, command_index)
+        let applied = self.phoenix_v36_apply_command(ctx, st, &cmd, command_index)?;
+        // Timestamp deferral: only a fully applied last command completes
+        // the flight; an unmet wait (`applied == false`) never flushes.
+        if applied && command_index + 1 == self.command_lists.get(&list).unwrap().commands.len() {
+            self.phoenix_v36_flush_pending_timestamps(ctx, list)?;
+        }
+        Ok(applied)
+    }
+
+    /// Store every `PhoenixV33bTimestamp` recorded in `list`, in recorded
+    /// order, sampling the 100 MHz virtual clock at store time.
+    ///
+    /// Called exactly when the list's last command has applied, which is
+    /// immediately before both callers retire the submission
+    /// (`phoenix_v36_finish_list`: counters, presentation, in-flight
+    /// removal) with no guest-visible point in between. The pending set
+    /// is derived from the recording itself: the cooperative cursor
+    /// advances monotonically and never replays a completed command, so
+    /// by the last command every timestamp has applied exactly once and
+    /// none is stored twice. A list that suspends or fails before its
+    /// last command stores nothing. This mirrors larp's `defer_write` /
+    /// `Late::Write` landing only after the flight has run.
+    fn phoenix_v36_flush_pending_timestamps(
+        &mut self,
+        ctx: &mut PhoenixV36ExecCtx<'_>,
+        list: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        let mut addresses = Vec::new();
+        if let Some(recorded) = self.command_lists.get(&list) {
+            for command in &recorded.commands {
+                if let GraphicsCommand::PhoenixV33bTimestamp { address } = command {
+                    addresses.push(*address);
+                }
+            }
+        }
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let PhoenixV27Memory::Live(m) = &mut ctx.memory_access else {
+            return Err(GraphicsError::Unsupported(
+                "V33B timestamp requires live memory",
+            ));
+        };
+        for address in addresses {
+            Self::phoenix_v33_store(
+                &mut self.resources,
+                m,
+                address,
+                8,
+                monotonic_nanos() / 10,
+            )?;
+        }
+        Ok(())
     }
 
     /// Apply one recorded command to the executing list state.
@@ -799,18 +914,23 @@ impl GraphicsContext {
                 }
             }
             GraphicsCommand::PhoenixV33bTimestamp { address } => {
-                let PhoenixV27Memory::Live(m) = &mut ctx.memory_access else {
+                // Bottom-of-pipe timestamp: never stored at its place. The
+                // store is deferred to flight completion
+                // (`phoenix_v36_flush_pending_timestamps`, run when the
+                // list's last command applies, immediately before
+                // `phoenix_v36_finish_list` retires the submission), so a
+                // list suspended after this command cannot publish it
+                // early to a title CPU polling it without a fence. Only
+                // the live-memory and alignment admission stays here;
+                // the store arithmetic is rechecked at the flush.
+                let PhoenixV27Memory::Live(_) = &ctx.memory_access else {
                     return Err(GraphicsError::Unsupported(
                         "V33B timestamp requires live memory",
                     ));
                 };
-                Self::phoenix_v33_store(
-                    &mut self.resources,
-                    m,
-                    *address,
-                    8,
-                    monotonic_nanos() / 10,
-                )?;
+                if *address == 0 || *address % 8 != 0 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
             }
             GraphicsCommand::PhoenixV30WriteValue {
                 address,
@@ -1318,14 +1438,18 @@ impl GraphicsContext {
                         "root signature belongs to another device",
                     ));
                 }
-                // A different root signature invalidates every root
-                // argument; setting the bound one again keeps them.
-                if st
+                // A root signature whose validated layout differs
+                // invalidates every root argument; re-setting the bound
+                // layout keeps them. Distinct signature objects with equal
+                // layouts are indistinguishable to every root consumer —
+                // the wave-17 root-SRV resolution compares the slot
+                // binding, not the creating handle — so handle identity
+                // alone must not drop live tables or constants.
+                if !st
                     .bindings
                     .root_signature
                     .as_ref()
-                    .map(|(handle, _)| handle)
-                    != Some(root_signature)
+                    .is_some_and(|(_, bound)| bound == &layout)
                 {
                     st.bindings.clear_root_bindings();
                 }
@@ -1348,7 +1472,14 @@ impl GraphicsContext {
                 let Binding::Table(ranges) = &parameter.binding else {
                     return Err(GraphicsError::InvalidDescriptor);
                 };
-                let sampler_table = ranges[0].kind == 3;
+                // The codec rejects empty and mixed-kind tables at creation
+                // (root_signature_codec.rs), so the first range decides the
+                // heap type; the guard keeps a directly constructed model
+                // from panicking here instead of failing closed.
+                let Some(first_range) = ranges.first() else {
+                    return Err(GraphicsError::InvalidDescriptor);
+                };
+                let sampler_table = first_range.kind == 3;
                 let bound_heap = if sampler_table {
                     st.bindings.sampler_heap
                 } else {
@@ -1358,7 +1489,12 @@ impl GraphicsContext {
                 // the table's type, and every descriptor in every range
                 // must fit that heap. Descriptor contents are read at the
                 // draw so destroying or rewriting a slot is observed then.
-                let (heap_id, index) = Self::decode_descriptor_handle(base.0, true)
+                // Console guests pass the guest-address form of the base
+                // (see `decode_root_table_base`); the canonical GPU form is
+                // what gets stored, so draw-time resolution decodes it in
+                // the one space it expects.
+                let (heap_id, index, canonical_base) = self
+                    .decode_root_table_base(base.0)
                     .ok_or(GraphicsError::InvalidDescriptor)?;
                 if bound_heap != Some(heap_id) {
                     return Err(GraphicsError::InvalidDescriptor);
@@ -1377,7 +1513,7 @@ impl GraphicsContext {
                 // time; a stale slot faults here instead of at the GPU.
                 self.check_table_descriptors_live(heap, ranges, index)?;
                 let parameter = *root_parameter_index as usize;
-                st.bindings.tables[parameter] = Some(*base);
+                st.bindings.tables[parameter] = Some(canonical_base);
                 st.bindings.table_revisions[parameter] = Some(heap.revision);
             }
             GraphicsCommand::SetGraphicsRoot32BitConstants {
@@ -2414,5 +2550,344 @@ impl GraphicsContext {
             height,
             draw_count: st.draw_count,
         })
+    }
+}
+
+#[cfg(test)]
+mod root_binding_tests {
+    use super::*;
+
+    fn root_table_and_constants_model(constant_count: u32) -> Rts0RootSignature {
+        Rts0RootSignature {
+            version: 2,
+            flags: 0,
+            static_samplers: vec![],
+            parameters: vec![
+                Rts0Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![Rts0Range {
+                        kind: 0,
+                        count: 2,
+                        register: 0,
+                        space: 0,
+                        flags: 0,
+                        offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
+                    }]),
+                },
+                Rts0Parameter {
+                    visibility: 5,
+                    binding: Binding::Constants {
+                        register: 5,
+                        space: 0,
+                        count: constant_count,
+                    },
+                },
+            ],
+        }
+    }
+
+    /// A console heap at a guest address can be named by a root table in
+    /// the guest-address form (`cpu_base + slot * increment`, the raw value
+    /// the console `ListSetRootTable` slot forwards) and in Xenora's minted
+    /// GPU form; both decode to the same canonical GPU handle the draw
+    /// resolves. Unaligned and foreign values fail closed.
+    #[test]
+    fn root_table_base_decodes_console_cpu_and_gpu_forms() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let gpu_start = g.gpu_descriptor_handle_for_heap_start(heap).unwrap();
+        assert_eq!(
+            g.decode_root_table_base(0x20_000 + 32),
+            Some((heap.id, 1, GpuDescriptorHandle(gpu_start.0 + 32)))
+        );
+        assert_eq!(
+            g.decode_root_table_base(gpu_start.0 + 64),
+            Some((heap.id, 2, GpuDescriptorHandle(gpu_start.0 + 64)))
+        );
+        assert_eq!(g.decode_root_table_base(0x20_000 + 16), None);
+        // One past the last slot and an address in no heap fail closed.
+        assert_eq!(g.decode_root_table_base(0x20_000 + 4 * 32), None);
+        assert_eq!(g.decode_root_table_base(0x60_000), None);
+    }
+
+    /// End to end through the root-bind arms: a console-form table base is
+    /// stored in canonical GPU form, re-setting an equal-layout root
+    /// signature object keeps the table and constants, and a signature
+    /// with a different layout still clears them.
+    #[test]
+    fn root_table_console_base_and_equal_signature_keep_bindings() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let gpu_start = g.gpu_descriptor_handle_for_heap_start(heap).unwrap();
+        let model = root_table_and_constants_model(4);
+        let root_a = g
+            .create_com_root_signature_model(device, model.clone())
+            .unwrap();
+        let root_b = g.create_com_root_signature_model(device, model).unwrap();
+        let root_c = g
+            .create_com_root_signature_model(device, root_table_and_constants_model(8))
+            .unwrap();
+        assert_ne!(root_a, root_b);
+        let allocator = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, allocator, CommandListType::Direct)
+            .unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let snapshot = g.rdna2_pipelines_snapshot_arc();
+        let memory = GuestMemory::new();
+        let mut ctx = PhoenixV36ExecCtx {
+            queue,
+            list,
+            device,
+            list_type: CommandListType::Direct,
+            memory_access: PhoenixV27Memory::ReadOnly(&memory),
+            backend_renderer: None,
+            textured_renderer: None,
+            backend_id: GraphicsBackendId::SoftwareReference,
+            rdna2_backend: None,
+            rdna2_geometry_backend: None,
+            rdna2_pipelines_snapshot: snapshot,
+        };
+        let mut st = PhoenixV36ExecState::new();
+        let heaps = GraphicsCommand::SetDescriptorHeaps { heaps: vec![heap] };
+        let sig_a = GraphicsCommand::SetGraphicsRootSignature { root_signature: root_a };
+        let table = GraphicsCommand::SetGraphicsRootDescriptorTable {
+            root_parameter_index: 0,
+            base: GpuDescriptorHandle(0x20_000),
+        };
+        let constants = GraphicsCommand::SetGraphicsRoot32BitConstants {
+            root_parameter_index: 1,
+            dest_offset: 0,
+            values: vec![1, 2],
+        };
+        let sig_b = GraphicsCommand::SetGraphicsRootSignature { root_signature: root_b };
+        let sig_c = GraphicsCommand::SetGraphicsRootSignature { root_signature: root_c };
+        for cmd in [&heaps, &sig_a, &table, &constants] {
+            assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, cmd, 0).unwrap());
+        }
+        // Console-form base normalized to the canonical GPU handle.
+        assert_eq!(
+            st.bindings.tables[0],
+            Some(GpuDescriptorHandle(gpu_start.0))
+        );
+        assert_eq!(st.bindings.root_constants[&1], vec![1, 2, 0, 0]);
+        // Equal layout under a new signature object: bindings survive.
+        assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &sig_b, 0).unwrap());
+        assert_eq!(
+            st.bindings.tables[0],
+            Some(GpuDescriptorHandle(gpu_start.0))
+        );
+        assert_eq!(st.bindings.root_constants[&1], vec![1, 2, 0, 0]);
+        // Different layout: bindings are invalidated as before.
+        assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &sig_c, 0).unwrap());
+        assert_eq!(st.bindings.tables[0], None);
+        assert!(st.bindings.root_constants.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fence_wait_tests {
+    use super::*;
+
+    struct CrossQueueFenceFixture {
+        g: GraphicsContext,
+        m: GuestMemory,
+        producer_q: GraphicsHandle,
+        consumer_q: GraphicsHandle,
+        fence: GraphicsHandle,
+        consumer: GraphicsHandle,
+    }
+
+    /// Producer list suspended at a `WaitValue` on the cell, with its fence
+    /// signal queued behind it on its own queue; consumer queue waits on
+    /// that fence, then runs a wait-free synchronous list.
+    fn cross_queue_fence_fixture(cell: u64) -> CrossQueueFenceFixture {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let pa = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let ca = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let producer = g.create_command_list(d, pa, CommandListType::Direct).unwrap();
+        let consumer = g.create_command_list(d, ca, CommandListType::Direct).unwrap();
+        let producer_q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let consumer_q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let f = g.create_fence(d, 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.write_bytes(0x10000, &cell.to_le_bytes()).unwrap();
+        g.phoenix_v30_record_wait(producer, &m, 0x10000, 8, 3, 1, u64::MAX)
+            .unwrap();
+        g.phoenix_v30_record_write(producer, &m, 0x10008, 4, 42).unwrap();
+        g.close_command_list(producer).unwrap();
+        g.phoenix_v30_record_write(consumer, &m, 0x1000c, 4, 77).unwrap();
+        g.close_command_list(consumer).unwrap();
+        g.phoenix_v36_enqueue(producer_q, &[producer]).unwrap();
+        g.queue_signal(producer_q, f, 5).unwrap();
+        g.queue_wait(consumer_q, f, 5).unwrap();
+        CrossQueueFenceFixture {
+            g,
+            m,
+            producer_q,
+            consumer_q,
+            fence: f,
+            consumer,
+        }
+    }
+
+    #[test]
+    fn fence_wait_sync_execute_pumps_queued_producer_signal() {
+        // The producer's wait is already met in memory, so pumping it at
+        // the synchronous execute applies its signal (value 5) before the
+        // consumer queue's wait is checked, and the consumer list runs.
+        let mut fx = cross_queue_fence_fixture(1);
+        assert_eq!(fx.g.fence_completed_value(fx.fence).unwrap(), 0);
+        fx.g.phoenix_v27_execute_guest_lists_with(
+            fx.consumer_q,
+            &[fx.consumer],
+            &mut fx.m,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fx.m.read_u32(0x10008).unwrap(), 42);
+        assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 77);
+        assert_eq!(fx.g.fence_completed_value(fx.fence).unwrap(), 5);
+        assert!(!fx.g.phoenix_v36_pending(fx.producer_q));
+    }
+
+    #[test]
+    fn fence_wait_sync_execute_still_times_out_when_producer_cannot_signal() {
+        // The producer's wait is unmet, so no pump can reach its signal:
+        // the consumer keeps the historical fence timeout, its list does
+        // not run, and the producer stays suspended (never a fake pass).
+        let mut fx = cross_queue_fence_fixture(0);
+        let result = fx.g.phoenix_v27_execute_guest_lists_with(
+            fx.consumer_q,
+            &[fx.consumer],
+            &mut fx.m,
+            false,
+        );
+        assert!(
+            matches!(&result, Err(GraphicsError::FenceTimeout { .. })),
+            "expected fence timeout, got {result:?}"
+        );
+        assert_eq!(fx.m.read_u32(0x10008).unwrap(), 0);
+        assert_eq!(fx.m.read_u32(0x1000c).unwrap(), 0);
+        assert_eq!(fx.g.fence_completed_value(fx.fence).unwrap(), 0);
+        assert!(fx.g.phoenix_v36_pending(fx.producer_q));
+        assert_eq!(fx.g.queue_retired_submissions(fx.consumer_q).unwrap(), 0);
+    }
+
+    #[test]
+    fn fence_signal_completed_value_is_monotonic() {
+        // A CPU signal publishes its value to the completed value at once;
+        // an equal re-signal is admitted, a decreasing one is refused and
+        // never rewinds what waiters and fence cells observe.
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let f = g.create_fence(d, 0).unwrap();
+        g.fence_signal(f, 5).unwrap();
+        assert_eq!(g.fence_completed_value(f).unwrap(), 5);
+        g.fence_signal(f, 5).unwrap();
+        assert_eq!(g.fence_completed_value(f).unwrap(), 5);
+        assert!(g.fence_signal(f, 3).is_err());
+        assert_eq!(g.fence_completed_value(f).unwrap(), 5);
+    }
+}
+
+/// Timestamp-deferral region: `PhoenixV33bTimestamp` stores land only
+/// when the flight completes (larp `defer_write` / `Late::Write`), never
+/// at the timestamp's place in a list that then suspends.
+#[cfg(test)]
+mod timestamp_deferred_tests {
+    use super::*;
+
+    fn fixture() -> (GraphicsContext, GuestMemory, GraphicsHandle, GraphicsHandle, GraphicsHandle) {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.write_bytes(0x10008, &u64::MAX.to_le_bytes()).unwrap();
+        (g, m, l, q, a)
+    }
+
+    #[test]
+    fn timestamp_deferred_until_v36_wait_completes() {
+        let (mut g, mut m, l, q, _a) = fixture();
+        g.phoenix_v33b_record_timestamp(l, &m, 0x10008).unwrap();
+        g.phoenix_v30_record_wait(l, &m, 0x10000, 8, 7, 1, u64::MAX)
+            .unwrap();
+        g.phoenix_v30_record_write(l, &m, 0x10010, 4, 19).unwrap();
+        g.close_command_list(l).unwrap();
+        g.phoenix_v36_enqueue(q, &[l]).unwrap();
+        g.phoenix_v36_pump(&mut m).unwrap();
+        // Suspended at the wait after applying the timestamp command:
+        // the cell still holds the sentinel, nothing retired.
+        assert!(g.phoenix_v36_pending(q));
+        assert_eq!(m.read_u64(0x10008).unwrap(), u64::MAX);
+        assert_eq!(m.read_u32(0x10010).unwrap(), 0);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+        let before = monotonic_nanos() / 10;
+        m.write_bytes(0x10000, &1u64.to_le_bytes()).unwrap();
+        g.phoenix_v36_pump(&mut m).unwrap();
+        let after = monotonic_nanos() / 10;
+        assert!(!g.phoenix_v36_pending(q));
+        assert!((before..=after).contains(&m.read_u64(0x10008).unwrap()));
+        assert_eq!(m.read_u32(0x10010).unwrap(), 19);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    }
+
+    #[test]
+    fn timestamp_deferred_until_sync_completion_when_last() {
+        let (mut g, mut m, l, q, _a) = fixture();
+        g.phoenix_v30_record_write(l, &m, 0x10010, 4, 19).unwrap();
+        g.phoenix_v33b_record_timestamp(l, &m, 0x10008).unwrap();
+        g.close_command_list(l).unwrap();
+        let before = monotonic_nanos() / 10;
+        g.phoenix_v27_execute_guest_lists_with(q, &[l], &mut m, false)
+            .unwrap();
+        let after = monotonic_nanos() / 10;
+        assert!((before..=after).contains(&m.read_u64(0x10008).unwrap()));
+        assert_eq!(m.read_u32(0x10010).unwrap(), 19);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
+    }
+
+    #[test]
+    fn timestamp_deferred_across_step_budget_to_copy_tail() {
+        let (mut g, mut m, l, q, _a) = fixture();
+        g.phoenix_v33b_record_timestamp(l, &m, 0x10008).unwrap();
+        // 63 writes fill the first step's 64-command budget with the
+        // timestamp; the viewport (a copy-payload state-bind) is last.
+        for i in 0..63u64 {
+            g.phoenix_v30_record_write(l, &m, 0x10010 + i * 4, 4, 1000 + i)
+                .unwrap();
+        }
+        g.cmd_set_viewport(l, 4, 3).unwrap();
+        g.close_command_list(l).unwrap();
+        g.phoenix_v36_enqueue(q, &[l]).unwrap();
+        assert!(g.phoenix_v36_step(q, &mut m, &[]).unwrap());
+        assert!(g.phoenix_v36_pending(q));
+        assert_eq!(m.read_u64(0x10008).unwrap(), u64::MAX);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+        let before = monotonic_nanos() / 10;
+        g.phoenix_v36_pump(&mut m).unwrap();
+        let after = monotonic_nanos() / 10;
+        assert!(!g.phoenix_v36_pending(q));
+        assert!((before..=after).contains(&m.read_u64(0x10008).unwrap()));
+        assert_eq!(m.read_u32(0x10010 + 62 * 4).unwrap(), 1062);
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 1);
     }
 }

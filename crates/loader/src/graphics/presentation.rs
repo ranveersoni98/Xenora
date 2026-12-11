@@ -1,3 +1,211 @@
+/// Colour space of an HDR10 (PQ over BT.2020) plane:
+/// `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`. Matches larp's
+/// `HDR10_COLOUR_SPACE` (`larp-gpu/src/queue.rs`).
+pub(crate) const HDR10_COLOUR_SPACE: u32 = 12;
+
+/// Upper bound on planes admitted by one console present. The guest hands
+/// the display one or two planes (a scene plane plus, where its video
+/// settings ask for a user interface of its own size, a second plane its
+/// HUD phase draws the whole interface into); eight leaves headroom while
+/// keeping guest-memory walks and composition bounded and checked.
+pub(crate) const MAX_PRESENT_PLANES: usize = 8;
+
+/// Bytes per guest plane record in a `PresentX` planes array: 72-byte
+/// records holding the frame token at +0, the resource count at +8, the
+/// resources pointer at +16, the source pointer at +24, the placement
+/// pointer at +32, and the colour space at +0x28 (larp's `queue::Plane`).
+const PRESENT_PLANE_RECORD_BYTES: u64 = 72;
+
+/// One resolved display plane for
+/// [`GraphicsContext::present_display_planes`]: a validated texture handle
+/// plus the colour space from its guest plane record. Only the plane's
+/// first resource is presented, mirroring larp's present, which shows each
+/// plane's first resource. Source and placement are not interpreted: every
+/// plane covers the whole output, as larp composes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentPlane {
+    pub resource: GraphicsHandle,
+    pub colour_space: u32,
+}
+
+/// One guest plane record parsed by [`parse_guest_present_planes`], before
+/// the caller maps `first_resource` (a guest object pointer) to a handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestPresentPlane {
+    pub token: u64,
+    pub count: u32,
+    pub first_resource: u64,
+    pub colour_space: u32,
+}
+
+/// Index of the base plane: the first HDR10 plane, if any. Under an HDR10
+/// output the guest gives the interface plane first (sRGB) and the scene
+/// second (HDR10 colour space), and the scene is the base the interface is
+/// laid over; otherwise the caller keeps plane 0 as the base. Mirrors
+/// larp's `queue::base_plane`.
+pub(crate) fn present_base_plane_index(planes: &[PresentPlane]) -> Option<usize> {
+    planes
+        .iter()
+        .position(|plane| plane.colour_space == HDR10_COLOUR_SPACE)
+}
+
+/// Parse and validate every record of a guest `PresentX` planes array.
+///
+/// Admission is fail-closed: the count must be in `1..=MAX_PRESENT_PLANES`,
+/// the array must be readable, and each plane must name at least one
+/// resource whose array is readable and whose first entry is a nonzero,
+/// aligned guest pointer. An empty plane is rejected rather than silently
+/// dropped, so a malformed array can never present a partial frame. Each
+/// admitted plane is logged by index with its token, resource count,
+/// resources array, first resource, and colour space. Only the first
+/// resource of each plane is recorded, as larp presents it.
+pub(crate) fn parse_guest_present_planes(
+    memory: &GuestMemory,
+    planes: u64,
+    desc: u64,
+) -> Result<Vec<GuestPresentPlane>, GraphicsError> {
+    fn reject(planes: u64, desc: u64, reason: &str) -> GraphicsError {
+        eprintln!(
+            "[PHOENIX-MULTIPLANE-PARSE-REJECT] planes={planes} desc={desc:#x} {reason}"
+        );
+        GraphicsError::InvalidDescriptor
+    }
+    if planes == 0 || planes > MAX_PRESENT_PLANES as u64 {
+        return Err(reject(planes, desc, "plane count out of range"));
+    }
+    if desc == 0 || desc % 8 != 0 {
+        return Err(reject(planes, desc, "plane array is null or unaligned"));
+    }
+    let bytes = planes
+        .checked_mul(PRESENT_PLANE_RECORD_BYTES)
+        .ok_or_else(|| reject(planes, desc, "plane array size overflow"))?;
+    let bytes =
+        usize::try_from(bytes).map_err(|_| reject(planes, desc, "plane array size overflow"))?;
+    if !memory.can_read(desc, bytes) {
+        return Err(reject(planes, desc, "plane array not readable"));
+    }
+    let mut parsed = Vec::with_capacity(planes as usize);
+    for index in 0..planes {
+        let base = desc
+            .checked_add(index * PRESENT_PLANE_RECORD_BYTES)
+            .ok_or_else(|| reject(planes, desc, "plane record address overflow"))?;
+        let count_addr = base
+            .checked_add(8)
+            .ok_or_else(|| reject(planes, desc, "plane record address overflow"))?;
+        let resources_addr = base
+            .checked_add(16)
+            .ok_or_else(|| reject(planes, desc, "plane record address overflow"))?;
+        let colour_space_addr = base
+            .checked_add(0x28)
+            .ok_or_else(|| reject(planes, desc, "plane record address overflow"))?;
+        let token = memory
+            .read_u64(base)
+            .map_err(|_| reject(planes, desc, "unreadable plane token"))?;
+        let count = memory
+            .read_u32(count_addr)
+            .map_err(|_| reject(planes, desc, "unreadable plane resource count"))?;
+        let resources = memory
+            .read_u64(resources_addr)
+            .map_err(|_| reject(planes, desc, "unreadable plane resources pointer"))?;
+        let colour_space = memory
+            .read_u32(colour_space_addr)
+            .map_err(|_| reject(planes, desc, "unreadable plane colour space"))?;
+        if count == 0 {
+            eprintln!(
+                "[PHOENIX-MULTIPLANE-PARSE-REJECT] plane={index} token={token:#x} empty resource list"
+            );
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if resources == 0 || resources % 8 != 0 || !memory.can_read(resources, 8) {
+            eprintln!(
+                "[PHOENIX-MULTIPLANE-PARSE-REJECT] plane={index} token={token:#x} resources={resources:#x} unreadable"
+            );
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let first_resource = memory
+            .read_u64(resources)
+            .map_err(|_| reject(planes, desc, "unreadable first plane resource"))?;
+        if first_resource == 0 || first_resource % 8 != 0 {
+            eprintln!(
+                "[PHOENIX-MULTIPLANE-PARSE-REJECT] plane={index} token={token:#x} first_resource={first_resource:#x} invalid"
+            );
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        eprintln!(
+            "[PHOENIX-MULTIPLANE-PLANE] index={index} token={token:#x} count={count} resources={resources:#x} first_resource={first_resource:#x} colour_space={colour_space}"
+        );
+        parsed.push(GuestPresentPlane {
+            token,
+            count,
+            first_resource,
+            colour_space,
+        });
+    }
+    eprintln!("[PHOENIX-MULTIPLANE-PARSED] planes={planes} desc={desc:#x}");
+    Ok(parsed)
+}
+
+/// Compose premultiplied RGBA8 planes into one presented frame buffer.
+///
+/// The base plane is copied verbatim; each overlay is then laid over the
+/// accumulated frame in order, stretched over the whole output when its
+/// size differs (nearest neighbour). Blending takes the overlay's colours
+/// as already weighted by its alpha (source ONE, destination one minus
+/// source alpha), matching larp's plane pass: a transparent overlay leaves
+/// the frame unchanged and an opaque one replaces it. All dimensions are
+/// bounded to the present path's 4096 limit and every buffer length is
+/// checked against its declared size.
+pub(crate) fn compose_present_planes(
+    base_width: usize,
+    base_height: usize,
+    base: &[u8],
+    overlays: &[(usize, usize, &[u8])],
+) -> Result<Vec<u8>, GraphicsError> {
+    fn expected_len(width: usize, height: usize) -> Option<usize> {
+        width.checked_mul(height).and_then(|n| n.checked_mul(4))
+    }
+    if base_width == 0
+        || base_height == 0
+        || base_width > 4096
+        || base_height > 4096
+        || expected_len(base_width, base_height) != Some(base.len())
+    {
+        return Err(GraphicsError::InvalidDescriptor);
+    }
+    for &(width, height, pixels) in overlays {
+        if width == 0
+            || height == 0
+            || width > 4096
+            || height > 4096
+            || expected_len(width, height) != Some(pixels.len())
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+    }
+    let mut out = base.to_vec();
+    for &(overlay_width, overlay_height, source) in overlays {
+        for dst_y in 0..base_height {
+            let src_y = dst_y * overlay_height / base_height;
+            for dst_x in 0..base_width {
+                let src_x = dst_x * overlay_width / base_width;
+                let src_index = (src_y * overlay_width + src_x) * 4;
+                let dst_index = (dst_y * base_width + dst_x) * 4;
+                let alpha = u32::from(source[src_index + 3]);
+                let inverse = 255 - alpha;
+                for channel in 0..3 {
+                    let blended = u32::from(source[src_index + channel])
+                        + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
+                    out[dst_index + channel] = blended.min(255) as u8;
+                }
+                let blended_alpha =
+                    alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
+                out[dst_index + 3] = blended_alpha.min(255) as u8;
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl GraphicsContext {
     /// Install an optional native presenter invoked during explicit swapchain Present.
     pub fn set_native_presenter<F>(&mut self, presenter: F)
@@ -209,45 +417,216 @@ impl GraphicsContext {
     // console PresentX; a clear-only frame never sets this bit.
     pub fn phoenix_v36_5_native_draw_presented(&self)->bool {self.phoenix_v36_5_presented_draw}
 
-    pub(crate) fn phoenix_v36_4_present_display(&mut self,queue:GraphicsHandle,target:GraphicsHandle)->Result<(),GraphicsError>{
-        let q=self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
-        if q.list_type!=CommandListType::Direct || q.phoenix_v36_failed || q.phoenix_v33_failed
-            || self.phoenix_v36_pending(queue) || self.phoenix_v33_pending(queue) || self.frame.pending_on(queue)
-            || self.queues.values().any(|q|q.in_flight.iter().any(|s|s.resources.contains(&target))) {
-            return Err(GraphicsError::ResourceLifetimeViolation);
+    pub(crate) fn phoenix_v36_4_present_display(
+        &mut self,
+        queue: GraphicsHandle,
+        target: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        self.present_display_planes(
+            queue,
+            &[PresentPlane {
+                resource: target,
+                colour_space: 0,
+            }],
+        )
+    }
+
+    /// Present one or more guest display planes through the native
+    /// presenter, composing them into a single frame buffer first.
+    ///
+    /// Every plane passes the same admission the single-plane path always
+    /// applied (direct queue with no pending or in-flight work, matching
+    /// device, guest-backed RGBA8 Texture2D at one mip/array level, an
+    /// allowed present state, and a rendered or cleared epoch); a plane
+    /// that fails rejects the whole present before the presenter runs, so
+    /// no plane is ever shown half-admitted. The base plane is the first
+    /// HDR10 plane when one is present, else plane 0; the remaining planes
+    /// are blended over it in the order given (see
+    /// [`compose_present_planes`]). The output size is the base plane's
+    /// size. On success every plane's presented epoch advances to its
+    /// rendered epoch and its draw count since present resets, the total
+    /// draw count is recorded, and a genuine draw on any plane (including
+    /// a HUD plane over a clear-only transparent base) sets the sticky
+    /// presented-draw evidence. A clear-only frame never sets that bit.
+    pub(crate) fn present_display_planes(
+        &mut self,
+        queue: GraphicsHandle,
+        planes: &[PresentPlane],
+    ) -> Result<(), GraphicsError> {
+        if planes.is_empty() || planes.len() > MAX_PRESENT_PLANES {
+            eprintln!(
+                "[PHOENIX-MULTIPLANE-PRESENT-REJECT] planes={} out of range",
+                planes.len()
+            );
+            return Err(GraphicsError::InvalidDescriptor);
         }
-        let r=self.resources.get(&target).ok_or(GraphicsError::InvalidResourceHandle)?;
-        eprintln!("[PHOENIX-V36.5-PRESENT-STATE] target={target:?} state={:#x} backing={:?} clear_epoch={} draw_epoch={} presented_epoch={} draws={} bytes={}",r.state.0,r.guest_backing_addr,r.phoenix_v36_4_clear_epoch,r.rendered_epoch,r.presented_epoch,r.draw_count_since_present,r.data.len());
-        let w=usize::try_from(r.desc.width).map_err(|_|GraphicsError::InvalidDescriptor)?;
-        let h=r.desc.height as usize;
-        if r.device!=q.device || r.guest_backing_addr.is_none() || r.desc.dimension!=ResourceDimension::Texture2D
-            || r.texture_format!=Some(TextureFormat::Rgba8Unorm) || r.desc.depth_or_array_size!=1 || r.desc.mip_levels!=1
-            || !matches!(r.state.0,0|4|8) || w==0 || h==0 || w>4096 || h>4096
-            || w.checked_mul(h).and_then(|n|n.checked_mul(4))!=Some(r.data.len())
-            || (r.rendered_epoch==0 && r.phoenix_v36_4_clear_epoch==0) {
-            return Err(GraphicsError::ResourceLifetimeViolation);
+        if planes
+            .iter()
+            .enumerate()
+            .any(|(i, plane)| planes[..i].iter().any(|other| other.resource == plane.resource))
+        {
+            eprintln!("[PHOENIX-MULTIPLANE-PRESENT-REJECT] duplicate plane resource");
+            return Err(GraphicsError::InvalidDescriptor);
         }
-        if self.backend_id!=GraphicsBackendId::MetalNative {return Err(GraphicsError::NativeMetalRequired);}
-        let seq=self.present_sequence.checked_add(1).ok_or(GraphicsError::SubmissionFailed)?;
-        let pixels=r.data.clone();let draws=r.draw_count_since_present;
-        let genuine_draw=draws>0 && r.rendered_epoch>r.presented_epoch
-            && r.last_submitted_ns<=r.last_gpu_completed_ns
-            && r.last_gpu_completed_ns<=monotonic_nanos();
-        self.native_presenter.as_ref().ok_or(GraphicsError::NativeMetalRequired)?(&pixels,w,h,seq)?;
-        self.phoenix_v36_5_presented_draw|=genuine_draw;
-        if std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT").is_some_and(|v|v=="1"){
-            let mut hash=0xcbf29ce484222325u64;let mut varied=false;
-            if let Some(first)=pixels.get(..4){for p in pixels.chunks_exact(4){varied|=p!=first;for &b in p{hash=(hash^u64::from(b)).wrapping_mul(0x100000001b3);}}}
-            eprintln!("[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={draws}");
+        let base_index = present_base_plane_index(planes).unwrap_or(0);
+        let device = {
+            let q = self
+                .queues
+                .get(&queue)
+                .ok_or(GraphicsError::InvalidQueueHandle)?;
+            if q.list_type != CommandListType::Direct
+                || q.phoenix_v36_failed
+                || q.phoenix_v33_failed
+                || self.phoenix_v36_pending(queue)
+                || self.phoenix_v33_pending(queue)
+                || self.frame.pending_on(queue)
+                || self.queues.values().any(|q| {
+                    q.in_flight.iter().any(|submission| {
+                        planes
+                            .iter()
+                            .any(|plane| submission.resources.contains(&plane.resource))
+                    })
+                })
+            {
+                return Err(GraphicsError::ResourceLifetimeViolation);
+            }
+            q.device
+        };
+        struct PlaneSnapshot {
+            handle: GraphicsHandle,
+            width: usize,
+            height: usize,
+            pixels: Vec<u8>,
+            draws: usize,
+            rendered_epoch: u64,
+            genuine_draw: bool,
         }
-        eprintln!("[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={draws}");
-        let r=self.resources.get_mut(&target).ok_or(GraphicsError::InvalidResourceHandle)?;
-        r.presented_epoch=r.rendered_epoch;r.draw_count_since_present=0;
-        self.present_sequence=seq;
-        if let Ok(mut pres)=self.last_presentation.lock(){
-            pres.width=w;pres.height=h;pres.pixels=pixels;pres.frame_index=seq;pres.draw_count=draws;pres.backend=Some(self.backend_id);
+        let now = monotonic_nanos();
+        let mut snapshots = Vec::with_capacity(planes.len());
+        for (index, plane) in planes.iter().enumerate() {
+            let r = self
+                .resources
+                .get(&plane.resource)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            eprintln!(
+                "[PHOENIX-V36.5-PRESENT-STATE] target={:?} state={:#x} backing={:?} clear_epoch={} draw_epoch={} presented_epoch={} draws={} bytes={} plane={index} base={} colour_space={}",
+                plane.resource,
+                r.state.0,
+                r.guest_backing_addr,
+                r.phoenix_v36_4_clear_epoch,
+                r.rendered_epoch,
+                r.presented_epoch,
+                r.draw_count_since_present,
+                r.data.len(),
+                index == base_index,
+                plane.colour_space,
+            );
+            let w = usize::try_from(r.desc.width).map_err(|_| GraphicsError::InvalidDescriptor)?;
+            let h = r.desc.height as usize;
+            if r.device != device
+                || r.guest_backing_addr.is_none()
+                || r.desc.dimension != ResourceDimension::Texture2D
+                || r.texture_format != Some(TextureFormat::Rgba8Unorm)
+                || r.desc.depth_or_array_size != 1
+                || r.desc.mip_levels != 1
+                || !matches!(r.state.0, 0 | 4 | 8)
+                || w == 0
+                || h == 0
+                || w > 4096
+                || h > 4096
+                || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(r.data.len())
+                || (r.rendered_epoch == 0 && r.phoenix_v36_4_clear_epoch == 0)
+            {
+                eprintln!(
+                    "[PHOENIX-MULTIPLANE-PRESENT-REJECT] plane={index} target={:?} failed plane validation",
+                    plane.resource
+                );
+                return Err(GraphicsError::ResourceLifetimeViolation);
+            }
+            snapshots.push(PlaneSnapshot {
+                handle: plane.resource,
+                width: w,
+                height: h,
+                pixels: r.data.clone(),
+                draws: r.draw_count_since_present,
+                rendered_epoch: r.rendered_epoch,
+                genuine_draw: r.draw_count_since_present > 0
+                    && r.rendered_epoch > r.presented_epoch
+                    && r.last_submitted_ns <= r.last_gpu_completed_ns
+                    && r.last_gpu_completed_ns <= now,
+            });
         }
-        eprintln!("[PHOENIX-V36.4-PRESENTED] seq={seq} target={target:?} size={w}x{h} draws={draws}; explicit guest plane");
+        if self.backend_id != GraphicsBackendId::MetalNative {
+            return Err(GraphicsError::NativeMetalRequired);
+        }
+        let (width, height) = (snapshots[base_index].width, snapshots[base_index].height);
+        let overlays: Vec<(usize, usize, &[u8])> = snapshots
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != base_index)
+            .map(|(_, snapshot)| (snapshot.width, snapshot.height, snapshot.pixels.as_slice()))
+            .collect();
+        let pixels = compose_present_planes(
+            width,
+            height,
+            &snapshots[base_index].pixels,
+            &overlays,
+        )?;
+        let total_draws = snapshots
+            .iter()
+            .fold(0usize, |acc, snapshot| acc.saturating_add(snapshot.draws));
+        let genuine_draw = snapshots.iter().any(|snapshot| snapshot.genuine_draw);
+        let seq = self
+            .present_sequence
+            .checked_add(1)
+            .ok_or(GraphicsError::SubmissionFailed)?;
+        self.native_presenter
+            .as_ref()
+            .ok_or(GraphicsError::NativeMetalRequired)?(&pixels, width, height, seq)?;
+        self.phoenix_v36_5_presented_draw |= genuine_draw;
+        if std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT").is_some_and(|v| v == "1") {
+            let mut hash = 0xcbf29ce484222325u64;
+            let mut varied = false;
+            if let Some(first) = pixels.get(..4) {
+                for p in pixels.chunks_exact(4) {
+                    varied |= p != first;
+                    for &b in p {
+                        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                    }
+                }
+            }
+            eprintln!(
+                "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws}"
+            );
+        }
+        eprintln!(
+            "[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={total_draws}"
+        );
+        for snapshot in &snapshots {
+            let r = self
+                .resources
+                .get_mut(&snapshot.handle)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            r.presented_epoch = snapshot.rendered_epoch;
+            r.draw_count_since_present = 0;
+        }
+        self.present_sequence = seq;
+        if let Ok(mut pres) = self.last_presentation.lock() {
+            pres.width = width;
+            pres.height = height;
+            pres.pixels = pixels;
+            pres.frame_index = seq;
+            pres.draw_count = total_draws;
+            pres.backend = Some(self.backend_id);
+        }
+        eprintln!(
+            "[PHOENIX-MULTIPLANE-PRESENTED] seq={seq} planes={} base={base_index} size={width}x{height} draws={total_draws}",
+            planes.len()
+        );
+        eprintln!(
+            "[PHOENIX-V36.4-PRESENTED] seq={seq} target={:?} size={width}x{height} draws={total_draws}; explicit guest planes",
+            snapshots[base_index].handle
+        );
         Ok(())
     }
 
@@ -378,4 +757,316 @@ impl GraphicsContext {
         Ok(sc.buffers)
     }
 
+}
+
+#[cfg(test)]
+mod multiplane_present_tests {
+    use super::*;
+
+    fn presentable_plane(
+        g: &mut GraphicsContext,
+        device: GraphicsHandle,
+        backing: u64,
+        width: u64,
+        height: u32,
+        pixels: &[u8],
+        rendered_epoch: u64,
+        clear_epoch: u64,
+        draws: usize,
+    ) -> GraphicsHandle {
+        let handle = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width,
+                    height,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::UNORDERED_ACCESS,
+                None,
+            )
+            .unwrap();
+        g.clxvi_bind_guest_backing(handle, backing).unwrap();
+        let resource = g.resources.get_mut(&handle).unwrap();
+        assert_eq!(resource.data.len(), pixels.len());
+        resource.data.copy_from_slice(pixels);
+        resource.rendered_epoch = rendered_epoch;
+        resource.phoenix_v36_4_clear_epoch = clear_epoch;
+        resource.draw_count_since_present = draws;
+        resource.last_submitted_ns = 1;
+        resource.last_gpu_completed_ns = 1;
+        handle
+    }
+
+    fn capturing_presenter(
+        g: &mut GraphicsContext,
+    ) -> Arc<Mutex<Vec<(Vec<u8>, usize, usize, u64)>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        g.set_native_presenter(move |pixels, width, height, sequence| {
+            captured
+                .lock()
+                .unwrap()
+                .push((pixels.to_vec(), width, height, sequence));
+            Ok(())
+        });
+        seen
+    }
+
+    #[test]
+    fn compose_blends_premultiplied_overlays_in_order() {
+        // A transparent overlay leaves the base unchanged.
+        assert_eq!(
+            compose_present_planes(1, 1, &[10, 20, 30, 255], &[(1, 1, &[0, 0, 0, 0])]).unwrap(),
+            vec![10, 20, 30, 255]
+        );
+        // An opaque overlay replaces the base.
+        assert_eq!(
+            compose_present_planes(1, 1, &[10, 20, 30, 255], &[(1, 1, &[200, 100, 50, 255])])
+                .unwrap(),
+            vec![200, 100, 50, 255]
+        );
+        // Premultiplied half-alpha overlay: colour adds over
+        // dst * (1 - alpha), so r = 50 + 100*127/255 = 100, g = b = 50,
+        // a = 128 + 255*127/255 = 255 (rounded integer blend).
+        assert_eq!(
+            compose_present_planes(1, 1, &[100, 100, 100, 255], &[(1, 1, &[50, 0, 0, 128])])
+                .unwrap(),
+            vec![100, 50, 50, 255]
+        );
+        // Order matters: opaque red first, then premultiplied half-blue
+        // over it gives r = 255*127/255 = 127, b = 255.
+        assert_eq!(
+            compose_present_planes(
+                1,
+                1,
+                &[0, 0, 0, 255],
+                &[(1, 1, &[255, 0, 0, 255]), (1, 1, &[0, 0, 255, 128])],
+            )
+            .unwrap(),
+            vec![127, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn compose_stretches_overlays_over_the_whole_base() {
+        // A 1x1 opaque overlay fills a 2x2 base.
+        assert_eq!(
+            compose_present_planes(
+                2,
+                2,
+                &[10, 10, 10, 255].repeat(4).as_slice(),
+                &[(1, 1, &[200, 200, 200, 255])],
+            )
+            .unwrap(),
+            vec![200, 200, 200, 255].repeat(4)
+        );
+        // A wider overlay is sampled nearest-neighbour over the base:
+        // dst x 0,1 map to src x 0,2 of a 4-wide overlay.
+        let overlay: Vec<u8> = [1u8, 2, 3, 4]
+            .iter()
+            .flat_map(|&v| [v, v, v, 255])
+            .collect();
+        assert_eq!(
+            compose_present_planes(2, 1, &[0, 0, 0, 255].repeat(2).as_slice(), &[(4, 1, &overlay)])
+                .unwrap(),
+            vec![1, 1, 1, 255, 3, 3, 3, 255]
+        );
+    }
+
+    #[test]
+    fn compose_rejects_mismatched_buffers() {
+        assert_eq!(
+            compose_present_planes(2, 2, &[0; 15], &[]),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            compose_present_planes(1, 1, &[0; 4], &[(2, 2, &[0; 15])]),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            compose_present_planes(0, 1, &[], &[]),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+    }
+
+    #[test]
+    fn base_plane_is_the_first_hdr10_plane() {
+        let plane = |colour_space| PresentPlane {
+            resource: GraphicsHandle::NULL,
+            colour_space,
+        };
+        assert_eq!(present_base_plane_index(&[]), None);
+        assert_eq!(present_base_plane_index(&[plane(0)]), Some(0));
+        assert_eq!(present_base_plane_index(&[plane(0), plane(12)]), Some(1));
+        assert_eq!(
+            present_base_plane_index(&[plane(12), plane(12)]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn parse_reads_every_plane_record() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // Plane 0 at 0x10000: token, one resource, sRGB colour space.
+        memory.write_u64(0x10000, 0xaa).unwrap();
+        memory.write_u32(0x10008, 1).unwrap();
+        memory.write_u64(0x10010, 0x10100).unwrap();
+        memory.write_u32(0x10028, 0).unwrap();
+        // Plane 1 at 0x10048: token, two resources, HDR10 colour space.
+        memory.write_u64(0x10048, 0xbb).unwrap();
+        memory.write_u32(0x10050, 2).unwrap();
+        memory.write_u64(0x10058, 0x10108).unwrap();
+        memory.write_u32(0x10070, HDR10_COLOUR_SPACE).unwrap();
+        memory.write_u64(0x10100, 0x20000).unwrap();
+        memory.write_u64(0x10108, 0x21000).unwrap();
+
+        assert_eq!(
+            parse_guest_present_planes(&memory, 2, 0x10000).unwrap(),
+            vec![
+                GuestPresentPlane {
+                    token: 0xaa,
+                    count: 1,
+                    first_resource: 0x20000,
+                    colour_space: 0,
+                },
+                GuestPresentPlane {
+                    token: 0xbb,
+                    count: 2,
+                    first_resource: 0x21000,
+                    colour_space: HDR10_COLOUR_SPACE,
+                },
+            ]
+        );
+        assert!(parse_guest_present_planes(&memory, 0, 0x10000).is_err());
+        assert!(parse_guest_present_planes(&memory, 9, 0x10000).is_err());
+        assert!(parse_guest_present_planes(&memory, 1, 0x10004).is_err());
+        assert!(parse_guest_present_planes(&memory, 1, 0x30000).is_err());
+        // An empty plane is rejected, not silently dropped.
+        memory.write_u32(0x10008, 0).unwrap();
+        assert!(parse_guest_present_planes(&memory, 1, 0x10000).is_err());
+    }
+
+    #[test]
+    fn present_composes_a_hud_over_a_transparent_base() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        // Plane 0 alone is transparent black (clear-only, never drawn);
+        // the HUD plane carries the picture.
+        let base = presentable_plane(&mut g, device, 0x10000, 2, 2, &[0; 16], 0, 1, 0);
+        let hud_pixels: Vec<u8> = [200, 30, 10, 255].repeat(4);
+        let hud = presentable_plane(&mut g, device, 0x20000, 2, 2, &hud_pixels, 1, 0, 2);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+
+        g.present_display_planes(
+            queue,
+            &[
+                PresentPlane {
+                    resource: base,
+                    colour_space: 0,
+                },
+                PresentPlane {
+                    resource: hud,
+                    colour_space: 0,
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), vec![(hud_pixels.clone(), 2, 2, 1)]);
+        assert!(g.phoenix_v36_5_native_draw_presented());
+        assert_eq!(g.present_sequence, 1);
+        assert_eq!(g.resources[&base].presented_epoch, 0);
+        assert_eq!(g.resources[&base].draw_count_since_present, 0);
+        assert_eq!(g.resources[&hud].presented_epoch, 1);
+        assert_eq!(g.resources[&hud].draw_count_since_present, 0);
+        let presentation = g.last_presentation.lock().unwrap();
+        assert_eq!(presentation.pixels, hud_pixels);
+        assert_eq!(presentation.draw_count, 2);
+    }
+
+    #[test]
+    fn present_honours_the_hdr10_base_plane() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        // Guest order: interface plane first, HDR10 scene second. The
+        // scene is the base; the interface is laid over it.
+        let scene_pixels: Vec<u8> = [10, 20, 30, 255].repeat(4);
+        let scene = presentable_plane(&mut g, device, 0x10000, 2, 2, &scene_pixels, 1, 0, 1);
+        let mut ui_pixels = vec![0, 0, 0, 0].repeat(2);
+        ui_pixels.extend([100, 110, 120, 255].repeat(2));
+        let ui = presentable_plane(&mut g, device, 0x20000, 2, 2, &ui_pixels, 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+
+        g.present_display_planes(
+            queue,
+            &[
+                PresentPlane {
+                    resource: ui,
+                    colour_space: 0,
+                },
+                PresentPlane {
+                    resource: scene,
+                    colour_space: HDR10_COLOUR_SPACE,
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut expected = vec![10, 20, 30, 255].repeat(2);
+        expected.extend([100, 110, 120, 255].repeat(2));
+        assert_eq!(*seen.lock().unwrap(), vec![(expected, 2, 2, 1)]);
+        assert_eq!(g.resources[&scene].presented_epoch, 1);
+        assert_eq!(g.resources[&ui].presented_epoch, 1);
+        assert_eq!(g.resources[&scene].draw_count_since_present, 0);
+        assert_eq!(g.resources[&ui].draw_count_since_present, 0);
+    }
+
+    #[test]
+    fn present_rejects_empty_duplicate_unknown_and_unrendered_planes() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let base = presentable_plane(&mut g, device, 0x10000, 2, 2, &[9; 16], 1, 0, 1);
+        let unrendered = presentable_plane(&mut g, device, 0x20000, 2, 2, &[0; 16], 0, 0, 0);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            resource,
+            colour_space: 0,
+        };
+
+        assert_eq!(
+            g.present_display_planes(queue, &[]),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            g.present_display_planes(queue, &[plane(base), plane(base)]),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            g.present_display_planes(queue, &[plane(GraphicsHandle::NULL)]),
+            Err(GraphicsError::InvalidResourceHandle)
+        );
+        assert_eq!(
+            g.present_display_planes(queue, &[plane(base), plane(unrendered)]),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
+        // A rejected present shows nothing and advances nothing.
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(g.present_sequence, 0);
+        assert_eq!(g.resources[&base].presented_epoch, 0);
+        assert_eq!(g.resources[&base].draw_count_since_present, 1);
+        assert!(!g.phoenix_v36_5_native_draw_presented());
+    }
 }

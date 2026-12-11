@@ -319,11 +319,39 @@ pub struct PresentationStats {
     /// deltas recorded; the bucket containing 33⅓ ms (`[2]`) is the 30 Hz
     /// cadence bucket when pacing is active.
     pub present_delta_buckets: [u64; 5],
+    /// Frames whose command-buffer GPU interval (`GPUStartTime` to
+    /// `GPUEndTime`) was sampled once, at retirement in `retire_through`.
+    /// A frame counts only when the guard in `gpu_duration_ns` accepts its
+    /// timestamps; a frame whose timestamps fail that guard is not counted
+    /// here (and is never re-sampled — see the sampling watermark on
+    /// `MetalPresenter`).
+    pub gpu_sampled_frames: u64,
+    /// Cumulative GPU execution time over `gpu_sampled_frames`, in
+    /// nanoseconds. Saturating: it clamps at `u64::MAX` rather than
+    /// wrapping on absurd timestamps.
+    pub gpu_ns_total: u64,
+    /// Largest single sampled GPU execution time, in nanoseconds.
+    pub gpu_ns_max: u64,
+    /// GPU execution time of the most recently sampled frame, in nanoseconds.
+    pub gpu_ns_last: u64,
+    /// Sampled frames whose GPU execution time was strictly over 33 ms
+    /// (`> 33_000_000` ns; exactly 33 ms does not count) — the frames that
+    /// could not have held a 30 Hz cadence on GPU time alone.
+    pub gpu_ns_over_33ms: u64,
 }
 
 impl PresentationStats {
     pub const fn average_encode_ns(&self) -> u64 {
         match self.total_encode_ns.checked_div(self.frames_submitted) {
+            Some(value) => value,
+            None => 0,
+        }
+    }
+
+    /// Mean sampled GPU execution time (`gpu_ns_total / gpu_sampled_frames`),
+    /// or 0 when no frame has been sampled yet.
+    pub const fn average_gpu_ns(&self) -> u64 {
+        match self.gpu_ns_total.checked_div(self.gpu_sampled_frames) {
             Some(value) => value,
             None => 0,
         }
@@ -364,6 +392,47 @@ const fn present_delta_bucket(delta_ns: u64) -> usize {
         3
     } else {
         4
+    }
+}
+
+/// GPU execution time strictly above this counts toward
+/// [`PresentationStats::gpu_ns_over_33ms`].
+const GPU_OVER_33MS_NS: u64 = 33_000_000;
+
+/// Convert a command buffer's `GPUStartTime`/`GPUEndTime` pair (seconds)
+/// to a GPU execution duration in nanoseconds, or `None` when the pair
+/// cannot be trusted. The guard mirrors `render.rs` (which additionally
+/// requires a strictly positive duration there): the start must be
+/// finite and `> 0.0` (0.0 means the GPU never started the buffer), the
+/// end must be finite, and the end must not precede the start. An exactly
+/// zero duration (`end == start`) is accepted and yields `Some(0)`.
+/// Pure so the guard is testable without a GPU.
+fn gpu_duration_ns(gpu_start_secs: f64, gpu_end_secs: f64) -> Option<u64> {
+    if !gpu_start_secs.is_finite()
+        || gpu_start_secs <= 0.0
+        || !gpu_end_secs.is_finite()
+        || gpu_end_secs < gpu_start_secs
+    {
+        return None;
+    }
+    let scaled_ns = (gpu_end_secs - gpu_start_secs) * 1_000_000_000.0;
+    if scaled_ns >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(scaled_ns.round() as u64)
+    }
+}
+
+/// Fold one sampled GPU execution duration into the `gpu_*` fields.
+/// Pure (apart from `stats`) so the accumulation is testable without a
+/// GPU. Counters saturate rather than wrapping.
+fn record_gpu_sample(stats: &mut PresentationStats, duration_ns: u64) {
+    stats.gpu_sampled_frames = stats.gpu_sampled_frames.saturating_add(1);
+    stats.gpu_ns_total = stats.gpu_ns_total.saturating_add(duration_ns);
+    stats.gpu_ns_max = stats.gpu_ns_max.max(duration_ns);
+    stats.gpu_ns_last = duration_ns;
+    if duration_ns > GPU_OVER_33MS_NS {
+        stats.gpu_ns_over_33ms = stats.gpu_ns_over_33ms.saturating_add(1);
     }
 }
 
@@ -489,6 +558,12 @@ pub struct MetalPresenter {
     height: usize,
     next_sequence: u64,
     retired_sequence: u64,
+    /// Watermark: highest frame sequence already considered for GPU-time
+    /// sampling in `retire_through` (whether its timestamps were accepted
+    /// or rejected by `gpu_duration_ns`). Each sequence is sampled at
+    /// most once, even though `retire_through` may be called repeatedly
+    /// for the same target sequence.
+    gpu_sampled_sequence: u64,
     submitted: VecDeque<SubmittedFrame>,
     source_ring: [Option<CachedSourceTexture>; MAX_PRESENT_FRAMES_IN_FLIGHT],
     /// Reusable staging buffers for `encode_upload_rgba8`, one per
@@ -735,6 +810,7 @@ impl NativeCompute {
             height,
             next_sequence: 1,
             retired_sequence: 0,
+            gpu_sampled_sequence: 0,
             submitted: VecDeque::with_capacity(MAX_PRESENT_FRAMES_IN_FLIGHT),
             source_ring: [None, None, None],
             staging_buffers: RefCell::new(StagingBufferRing::new()),
@@ -781,6 +857,9 @@ impl MetalPresenter {
         snapshot.staging_buffer_allocations = snapshot
             .staging_buffer_allocations
             .saturating_add(self.staging_buffers.borrow().allocations);
+        // The `gpu_*` fields need no folding here: they live in the plain
+        // stats (retirement is `&mut self`), so the clone above already
+        // carries the accumulated samples.
         self.presented_timing.snapshot_into(&mut snapshot);
         snapshot
     }
@@ -1218,6 +1297,29 @@ impl MetalPresenter {
             .front()
             .is_some_and(|frame| frame.sequence <= sequence)
         {
+            // `wait_for_frame` succeeded: for a not-yet-retired target it
+            // only returns once every queued frame up to `sequence` was
+            // observed `Completed` (a terminal status) with its shared
+            // event signaled, so each such command buffer's GPU
+            // timestamps are final. Sample them here, before the frame
+            // is popped. The watermark advances on the first attempt
+            // whether or not the timestamps pass the guard, so each
+            // sequence is sampled at most once across repeated calls.
+            let (frame_sequence, duration_ns) = {
+                let frame = self.submitted.front().expect("front checked above");
+                let duration_ns = if frame.sequence > self.gpu_sampled_sequence {
+                    gpu_duration_ns(frame.command.GPUStartTime(), frame.command.GPUEndTime())
+                } else {
+                    None
+                };
+                (frame.sequence, duration_ns)
+            };
+            if frame_sequence > self.gpu_sampled_sequence {
+                self.gpu_sampled_sequence = frame_sequence;
+                if let Some(duration_ns) = duration_ns {
+                    record_gpu_sample(&mut self.stats, duration_ns);
+                }
+            }
             let frame = self.submitted.pop_front().expect("front checked above");
             self.retired_sequence = frame.sequence;
         }
@@ -2273,6 +2375,63 @@ mod tests {
         assert_eq!(present_delta_bucket(50 * MS), 3);
         assert_eq!(present_delta_bucket(50 * MS + 100_000), 4); // 50.1 ms
         assert_eq!(present_delta_bucket(u64::MAX), 4);
+    }
+
+    #[test]
+    fn gpu_duration_ns_accepts_only_started_finite_ordered_intervals() {
+        // Binary-exact intervals keep the ns expectations free of float noise.
+        assert_eq!(gpu_duration_ns(100.0, 100.25), Some(250_000_000));
+        assert_eq!(gpu_duration_ns(100.0, 100.015625), Some(15_625_000));
+        // `end == start` is accepted (zero-length execution), unlike the
+        // strictly-positive guard in `render.rs`.
+        assert_eq!(gpu_duration_ns(100.0, 100.0), Some(0));
+        // A zero or negative start means the GPU never started the buffer.
+        assert_eq!(gpu_duration_ns(0.0, 1.0), None);
+        assert_eq!(gpu_duration_ns(-1.0, 1.0), None);
+        // The end must not precede the start.
+        assert_eq!(gpu_duration_ns(100.0, 99.0), None);
+        // Non-finite timestamps are rejected on either side.
+        assert_eq!(gpu_duration_ns(f64::NAN, 100.0), None);
+        assert_eq!(gpu_duration_ns(100.0, f64::NAN), None);
+        assert_eq!(gpu_duration_ns(f64::INFINITY, f64::INFINITY), None);
+        assert_eq!(gpu_duration_ns(100.0, f64::INFINITY), None);
+        assert_eq!(gpu_duration_ns(100.0, f64::NEG_INFINITY), None);
+        // An absurd-but-finite interval saturates instead of wrapping.
+        assert_eq!(gpu_duration_ns(1.0, f64::MAX), Some(u64::MAX));
+    }
+
+    #[test]
+    fn gpu_sample_accumulation_tracks_total_max_last_and_over_33ms() {
+        let mut stats = PresentationStats::default();
+        assert_eq!(stats.gpu_sampled_frames, 0);
+        assert_eq!(stats.gpu_ns_total, 0);
+        assert_eq!(stats.gpu_ns_max, 0);
+        assert_eq!(stats.gpu_ns_last, 0);
+        assert_eq!(stats.gpu_ns_over_33ms, 0);
+        assert_eq!(stats.average_gpu_ns(), 0);
+
+        record_gpu_sample(&mut stats, 16_000_000);
+        // Exactly 33 ms is not *over* 33 ms.
+        record_gpu_sample(&mut stats, 33_000_000);
+        record_gpu_sample(&mut stats, 33_333_333);
+        record_gpu_sample(&mut stats, 5_000_000);
+        assert_eq!(stats.gpu_sampled_frames, 4);
+        assert_eq!(stats.gpu_ns_total, 87_333_333);
+        assert_eq!(stats.gpu_ns_max, 33_333_333);
+        assert_eq!(stats.gpu_ns_last, 5_000_000);
+        assert_eq!(stats.gpu_ns_over_33ms, 1);
+        assert_eq!(stats.average_gpu_ns(), 21_833_333);
+
+        // Counters saturate rather than wrapping on absurd durations.
+        let mut stats = PresentationStats::default();
+        record_gpu_sample(&mut stats, u64::MAX);
+        record_gpu_sample(&mut stats, u64::MAX);
+        assert_eq!(stats.gpu_sampled_frames, 2);
+        assert_eq!(stats.gpu_ns_total, u64::MAX);
+        assert_eq!(stats.gpu_ns_max, u64::MAX);
+        assert_eq!(stats.gpu_ns_last, u64::MAX);
+        assert_eq!(stats.gpu_ns_over_33ms, 2);
+        assert_eq!(stats.average_gpu_ns(), u64::MAX / 2);
     }
 
     #[test]

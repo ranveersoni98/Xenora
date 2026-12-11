@@ -1,6 +1,1408 @@
+/// Frame interval clock for device slots 78-81 (`SetFrameIntervalX`,
+/// `ScheduleFrameEventX`, `WaitFrameEventX`, `FrameStatisticsX`).
+///
+/// This mirrors larp's `frame.rs` clock: the title sets an interval and
+/// waits for each frame to begin; ticks are absolute from the clock start
+/// (lateness never accumulates); a new interval restarts the clock from
+/// now, after the last tick handed out, so tick numbers stay absolute
+/// across interval changes. Unlike the previous independent atomics, the
+/// epoch (start, interval, first tick, per-kind last tick) lives behind
+/// one lock, as larp's `CLOCK` mutex does, so a wait never mixes a new
+/// interval with the old epoch's start or first tick when an interval
+/// change lands mid-frame.
+const FRAME_INTERVAL_DEFAULT_NS: u64 = 16_667_000;
+const FRAME_KIND_ORIGIN: u32 = 0;
+/// `flags` bit: make the frame's token even if an origin wait times out
+/// (larp `TOKEN_ON_TIMEOUT`, frame.rs:25).
+const FRAME_TOKEN_ON_TIMEOUT: u64 = 2;
+
+fn frame_kind_slot(kind: u32) -> usize {
+    // Origin, vblank, flip and later kinds (larp `last()`, frame.rs:132).
+    (kind as usize).min(2)
+}
+
+/// The interval a `SetFrameIntervalX` length asks for: microseconds, with
+/// zero selecting the sixtieth (larp `set_interval`, frame.rs:95).
+fn frame_interval_ns_from_length_us(length_us: u32) -> u64 {
+    if length_us == 0 {
+        FRAME_INTERVAL_DEFAULT_NS
+    } else {
+        (u64::from(length_us) * 1_000).max(1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameWaitDecision {
+    tick: u64,
+    /// Nanoseconds until `tick`; zero when the tick has already passed.
+    wait_ns: u64,
+    /// The time-out came first: no tick is consumed (larp frame.rs:191).
+    timed_out: bool,
+    /// An origin wait (kind 0) hands out the new frame's token, on success
+    /// or on a time-out the title asked to token (larp frame.rs:206).
+    mint_token: bool,
+}
+
+struct FrameIntervalClock {
+    start_ns: u64,
+    interval_ns: u64,
+    /// The tick number at `start_ns` (ticks go on across interval changes).
+    first_tick: u64,
+    /// Per event kind: the last tick a wait for it ended on.
+    last_tick: [u64; 3],
+}
+
+impl FrameIntervalClock {
+    fn started(start_ns: u64, interval_ns: u64) -> Self {
+        Self {
+            start_ns,
+            interval_ns: interval_ns.max(1),
+            first_tick: 0,
+            last_tick: [0; 3],
+        }
+    }
+
+    /// A new interval starts from now, after the last tick handed out
+    /// (larp `restart`, frame.rs:79).
+    fn restart(&mut self, now_ns: u64, interval_ns: u64) {
+        self.first_tick = self.last_tick.iter().copied().max().unwrap_or(0);
+        self.start_ns = now_ns;
+        self.interval_ns = interval_ns.max(1);
+    }
+
+    /// Consume `tick` for `kind` (a wait that ended on it, larp
+    /// frame.rs:196). Never moves a kind's last tick backwards.
+    fn consume(&mut self, kind: u32, tick: u64) {
+        let slot = &mut self.last_tick[frame_kind_slot(kind)];
+        *slot = (*slot).max(tick);
+    }
+
+    /// The next tick after `now_ns` and after the last one a wait for
+    /// `kind` ended on, how long until it, and whether `timeout_ms`
+    /// comes first (larp `next_tick` + the wait body's time-out and
+    /// missed-tick rules, frame.rs:139-198). Pure: consuming the tick is
+    /// the caller's `consume`, only on a non-timed-out decision.
+    fn decision(
+        &self,
+        kind: u32,
+        now_ns: u64,
+        timeout_ms: u32,
+        flags: u64,
+    ) -> FrameWaitDecision {
+        let interval_ns = u128::from(self.interval_ns.max(1));
+        let elapsed = u128::from(now_ns.saturating_sub(self.start_ns));
+        let last = self.last_tick[frame_kind_slot(kind)];
+        let raw_tick = (u128::from(self.first_tick) + elapsed / interval_ns + 1)
+            .max(u128::from(last) + 1);
+        let mut tick = u64::try_from(raw_tick).unwrap_or(u64::MAX);
+        let at = u128::from(tick.saturating_sub(self.first_tick)) * interval_ns;
+        let mut wait_ns = u64::try_from(at.saturating_sub(elapsed)).unwrap_or(u64::MAX);
+        let limit_ns = u64::from(timeout_ms).saturating_mul(1_000_000);
+        // A blocking wait for an event that has happened since the last
+        // wait for it ended ends at once, on the tick that passed; polls
+        // (a time-out shorter than the wait) answer as before
+        // (larp frame.rs:181-189).
+        if limit_ns >= wait_ns && tick > last.saturating_add(1) {
+            tick -= 1;
+            wait_ns = 0;
+        }
+        let timed_out = wait_ns > limit_ns;
+        FrameWaitDecision {
+            tick,
+            wait_ns,
+            timed_out,
+            mint_token: kind == FRAME_KIND_ORIGIN
+                && (!timed_out || flags & FRAME_TOKEN_ON_TIMEOUT != 0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_interval_clock_tests {
+    use super::*;
+
+    #[test]
+    fn frame_wait_decision_paces_to_next_tick() {
+        let clock = FrameIntervalClock::started(0, 16_667_000);
+        let wait = clock.decision(0, 5_000_000, 1_000, 0);
+        assert_eq!(
+            wait,
+            FrameWaitDecision {
+                tick: 1,
+                wait_ns: 11_667_000,
+                timed_out: false,
+                mint_token: true,
+            }
+        );
+    }
+
+    #[test]
+    fn frame_wait_missed_tick_snapback_blocking_not_poll() {
+        let mut clock = FrameIntervalClock::started(0, 16_667_000);
+        clock.consume(0, 1);
+        // 5 ms past the tick-3 boundary: the event already happened.
+        let now = 55_001_000;
+        let blocking = clock.decision(0, now, 1_000, 0);
+        assert_eq!(blocking.tick, 3);
+        assert_eq!(blocking.wait_ns, 0);
+        assert!(!blocking.timed_out);
+        assert!(blocking.mint_token);
+        // A poll (time-out shorter than the wait) does not snap back.
+        let poll = clock.decision(0, now, 0, 2);
+        assert_eq!(poll.tick, 4);
+        assert_eq!(poll.wait_ns, 11_667_000);
+        assert!(poll.timed_out);
+        assert!(poll.mint_token, "token-on-timeout mints on a poll");
+        let poll_no_flag = clock.decision(0, now, 0, 0);
+        assert!(poll_no_flag.timed_out);
+        assert!(!poll_no_flag.mint_token);
+        // Decisions alone consume nothing.
+        assert_eq!(clock.last_tick[0], 1);
+    }
+
+    #[test]
+    fn frame_timeout_does_not_consume_tick() {
+        let clock = FrameIntervalClock::started(0, 16_667_000);
+        let first = clock.decision(0, 5_000_000, 0, 0);
+        let second = clock.decision(0, 5_000_000, 0, 0);
+        assert!(first.timed_out && !first.mint_token);
+        assert_eq!(first.tick, second.tick, "a time-out leaves the tick");
+        assert_eq!(clock.last_tick[0], 0);
+    }
+
+    #[test]
+    fn frame_late_waits_stay_on_the_tick_grid() {
+        // Each frame runs 2 ms past its tick; the blocking origin wait
+        // must land on the tick that passed, not walk one tick ahead
+        // of the grid every frame.
+        let mut clock = FrameIntervalClock::started(0, 16_667_000);
+        let mut ticks = Vec::new();
+        for now in [18_667_000, 35_334_000, 52_001_000] {
+            let wait = clock.decision(0, now, 1_000, 0);
+            assert_eq!(wait.wait_ns, 0, "late blocking wait at {now}");
+            clock.consume(0, wait.tick);
+            ticks.push(wait.tick);
+        }
+        assert_eq!(ticks, [1, 2, 3]);
+    }
+
+    #[test]
+    fn frame_interval_restart_keeps_ticks_absolute() {
+        let mut clock = FrameIntervalClock::started(0, 10_000_000);
+        clock.consume(0, 2);
+        // Mid-frame interval change at 25 ms: ticks are not renumbered.
+        clock.restart(25_000_000, 33_333_000);
+        assert_eq!(clock.first_tick, 2);
+        let wait = clock.decision(0, 35_000_000, 1_000, 0);
+        assert_eq!(wait.tick, 3);
+        assert_eq!(wait.wait_ns, 23_333_000);
+        // Across kinds the new epoch starts after the furthest tick.
+        let mut clock = FrameIntervalClock::started(0, 10_000_000);
+        clock.consume(0, 5);
+        clock.consume(2, 7);
+        clock.restart(100_000_000, 20_000_000);
+        assert_eq!(clock.first_tick, 7);
+        let flip = clock.decision(2, 105_000_000, 1_000, 0);
+        assert_eq!(flip.tick, 8);
+        assert_eq!(flip.wait_ns, 15_000_000);
+    }
+
+    #[test]
+    fn frame_wait_kind_clamps_and_only_origin_mints() {
+        assert_eq!(frame_kind_slot(99), 2);
+        assert_eq!(frame_kind_slot(u32::MAX), 2);
+        let mut clock = FrameIntervalClock::started(0, 10_000_000);
+        clock.consume(99, 4);
+        assert_eq!(clock.last_tick[2], 4);
+        let flip = clock.decision(99, 0, 1_000, FRAME_TOKEN_ON_TIMEOUT);
+        assert_eq!(flip.tick, 5);
+        assert!(!flip.timed_out);
+        assert!(!flip.mint_token, "only the origin event makes tokens");
+        let origin = clock.decision(0, 0, 1_000, 0);
+        assert!(origin.mint_token);
+    }
+
+    #[test]
+    fn frame_interval_length_zero_is_the_sixtieth() {
+        assert_eq!(frame_interval_ns_from_length_us(0), 16_667_000);
+        assert_eq!(frame_interval_ns_from_length_us(16_667), 16_667_000);
+        assert_eq!(frame_interval_ns_from_length_us(33_333), 33_333_000);
+    }
+}
+
+/// Command-list query slots 28-30 (`BeginQuery`, `EndQuery`,
+/// `ResolveQueryData`).
+///
+/// Layout evidence (larp): `MORE_METHODS` puts begin/end/resolve at slots
+/// 28/29/30 (0xe0/0xe8/0xf0, list.rs:2957-2959) and the newer-console
+/// shift only moves slots >= 59 (list.rs:2980-2982), so 28-30 are the
+/// same in both console layouts. Xenora before this section: the newer
+/// console table cleared 28..55 to unsupported in
+/// `phoenix_v33b_console_base` (lists.rs:63-83), so all three trapped;
+/// the desktop `list` table is legacy-compressed in 28..52
+/// (28=SetDescriptorHeaps there) and is left untouched here. Query-heap
+/// creation already existed in query_signature.rs (CLXXI) with the note
+/// that execution was outside its contract; this section is that
+/// execution recording, kept loader-side as immediate state (no
+/// GraphicsCommand variant exists for queries).
+///
+/// Semantics follow larp's query handling where Xenora can match it:
+/// unknown heap / out-of-range index / heap-kind mismatch are ignored
+/// with a named log, never a trap (larp query.rs:90-97, 420-468: the
+/// layer returns void; boot may poll queries). A non-list `this` still
+/// faults, like the marker handlers in this file. Values are larp's
+/// fallback answers, not measured GPU results (list.rs:2052-2058):
+/// occlusion the host did not count reads `1 << 20` samples visible
+/// (larp query.rs:40-42 `OLD`), binary occlusion reads visible (1),
+/// pipeline statistics read 0 over 88 bytes, and timestamps read the
+/// end stamp in the existing 100 MHz virtual domain
+/// (`QueueGetTimestampFrequency` in this file; the same domain
+/// `PhoenixV33bTimestamp` samples at execution). Availability is
+/// not-ready until retire: `EndQuery` seals a slot as ended-pending on
+/// its list, and only the reset of that list (which D3D12 only allows
+/// after the previous recording finished) flips it to ready, wired in
+/// the `ListReset`/`ListResetX` arms below. `ResolveQueryData` writes
+/// ready values only, and only into a destination resource with a
+/// CPU-mapped upload backing; unmapped destinations keep their values
+/// in this recorder and are logged, never written through the COM
+/// pointer.
+const QUERY_KIND_OCCLUSION: u32 = 0;
+const QUERY_KIND_BINARY_OCCLUSION: u32 = 1;
+const QUERY_KIND_TIMESTAMP: u32 = 2;
+const QUERY_KIND_PIPELINE_STATISTICS: u32 = 3;
+const QUERY_HEAP_TYPE_OCCLUSION: u32 = 0;
+const QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1;
+const QUERY_HEAP_TYPE_PIPELINE_STATISTICS: u32 = 2;
+/// larp query.rs:42 `OLD`: the uncounted-occlusion answer (visible).
+const QUERY_UNCOUNTED_OCCLUSION: u64 = 1 << 20;
+
+fn query_kind_matches_heap(heap_type: u32, kind: u32) -> bool {
+    match heap_type {
+        QUERY_HEAP_TYPE_OCCLUSION => {
+            matches!(kind, QUERY_KIND_OCCLUSION | QUERY_KIND_BINARY_OCCLUSION)
+        }
+        QUERY_HEAP_TYPE_TIMESTAMP => kind == QUERY_KIND_TIMESTAMP,
+        QUERY_HEAP_TYPE_PIPELINE_STATISTICS => kind == QUERY_KIND_PIPELINE_STATISTICS,
+        _ => false,
+    }
+}
+
+/// Bytes per resolved query (larp list.rs:2052-2058).
+fn query_result_stride(kind: u32) -> u64 {
+    match kind {
+        QUERY_KIND_OCCLUSION | QUERY_KIND_BINARY_OCCLUSION | QUERY_KIND_TIMESTAMP => 8,
+        QUERY_KIND_PIPELINE_STATISTICS => 88,
+        _ => 16,
+    }
+}
+
+/// The fallback value sealed at `EndQuery` (or at close for a query left
+/// open, larp query.rs:582-589). Timestamps use the 100 MHz domain.
+fn query_fallback_value(kind: u32, stamp_ns: u64) -> u64 {
+    match kind {
+        QUERY_KIND_OCCLUSION => QUERY_UNCOUNTED_OCCLUSION,
+        QUERY_KIND_BINARY_OCCLUSION => 1,
+        QUERY_KIND_TIMESTAMP => stamp_ns / 10,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuerySlotState {
+    Idle,
+    Open,
+    /// Ended on `list`, not yet retired: availability is not-ready.
+    Ended,
+    /// Retired: the value may be resolved into a destination.
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuerySlot {
+    state: QuerySlotState,
+    list: u64,
+    kind: u32,
+    value: u64,
+}
+
+impl Default for QuerySlot {
+    fn default() -> Self {
+        Self {
+            state: QuerySlotState::Idle,
+            list: 0,
+            kind: 0,
+            value: 0,
+        }
+    }
+}
+
+struct QueryHeapRecord {
+    /// Creation descriptor `[heap_type, count, node]` (CLXXI).
+    desc: [u32; 3],
+    slots: Vec<QuerySlot>,
+}
+
+#[derive(Default)]
+struct QueryRecorder {
+    heaps: BTreeMap<u64, QueryHeapRecord>,
+}
+
+type QueryRecorderShared = Arc<Mutex<QueryRecorder>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryBeginOutcome {
+    Admitted,
+    /// Begun again while open on a list: the prior count is discarded
+    /// (larp query.rs:431-435).
+    Rebegun,
+    IgnoredBadIndex,
+    IgnoredKindMismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryEndOutcome {
+    Admitted,
+    /// Not open on this list (begun elsewhere or never): sealed with the
+    /// fallback value, still pending retire (larp query.rs:472-477).
+    EndedWithoutBegin,
+    IgnoredBadIndex,
+    IgnoredKindMismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryAvailability {
+    Ready(u64),
+    NotReady,
+    UnknownHeap,
+    BadIndex,
+    KindMismatch,
+}
+
+impl QueryRecorder {
+    fn record(&mut self, heap: u64, desc: [u32; 3]) -> &mut QueryHeapRecord {
+        self.heaps.entry(heap).or_insert_with(|| QueryHeapRecord {
+            desc,
+            slots: vec![
+                QuerySlot::default();
+                (desc[1] as usize).min(CLXXI_MAX_QUERIES as usize)
+            ],
+        })
+    }
+
+    fn begin(
+        &mut self,
+        list: u64,
+        heap: u64,
+        desc: [u32; 3],
+        kind: u32,
+        index: u32,
+    ) -> QueryBeginOutcome {
+        let record = self.record(heap, desc);
+        let heap_type = record.desc[0];
+        let Some(slot) = record.slots.get_mut(index as usize) else {
+            return QueryBeginOutcome::IgnoredBadIndex;
+        };
+        if !query_kind_matches_heap(heap_type, kind) {
+            return QueryBeginOutcome::IgnoredKindMismatch;
+        }
+        let rebegun = slot.state == QuerySlotState::Open;
+        *slot = QuerySlot {
+            state: QuerySlotState::Open,
+            list,
+            kind,
+            value: 0,
+        };
+        if rebegun {
+            QueryBeginOutcome::Rebegun
+        } else {
+            QueryBeginOutcome::Admitted
+        }
+    }
+
+    fn end(
+        &mut self,
+        list: u64,
+        heap: u64,
+        desc: [u32; 3],
+        kind: u32,
+        index: u32,
+        stamp_ns: u64,
+    ) -> QueryEndOutcome {
+        let record = self.record(heap, desc);
+        let heap_type = record.desc[0];
+        let Some(slot) = record.slots.get_mut(index as usize) else {
+            return QueryEndOutcome::IgnoredBadIndex;
+        };
+        if !query_kind_matches_heap(heap_type, kind) {
+            return QueryEndOutcome::IgnoredKindMismatch;
+        }
+        let admitted = slot.state == QuerySlotState::Open && slot.list == list;
+        *slot = QuerySlot {
+            state: QuerySlotState::Ended,
+            list,
+            kind,
+            value: query_fallback_value(kind, stamp_ns),
+        };
+        if admitted {
+            QueryEndOutcome::Admitted
+        } else {
+            QueryEndOutcome::EndedWithoutBegin
+        }
+    }
+
+    /// Still-open queries on `list` end pending retire with the fallback
+    /// value (larp query.rs `close`, 574-589). Returns how many ended.
+    fn close_list(&mut self, list: u64, stamp_ns: u64) -> usize {
+        let mut ended = 0;
+        for record in self.heaps.values_mut() {
+            for slot in &mut record.slots {
+                if slot.state == QuerySlotState::Open && slot.list == list {
+                    slot.value = query_fallback_value(slot.kind, stamp_ns);
+                    slot.state = QuerySlotState::Ended;
+                    ended += 1;
+                }
+            }
+        }
+        ended
+    }
+
+    /// Ended queries on `list` become ready. Returns how many retired.
+    fn retire_list(&mut self, list: u64) -> usize {
+        let mut retired = 0;
+        for record in self.heaps.values_mut() {
+            for slot in &mut record.slots {
+                if slot.state == QuerySlotState::Ended && slot.list == list {
+                    slot.state = QuerySlotState::Ready;
+                    retired += 1;
+                }
+            }
+        }
+        retired
+    }
+
+    /// Reset of `list`: its previous recording has finished (the
+    /// D3D12 reset contract), so ended queries retire; never-ended opens
+    /// are dropped (larp query.rs `reset`, 605-614). Returns
+    /// `(retired, dropped_open)`.
+    fn on_list_reset(&mut self, list: u64) -> (usize, usize) {
+        let mut dropped = 0;
+        for record in self.heaps.values_mut() {
+            for slot in &mut record.slots {
+                if slot.state == QuerySlotState::Open && slot.list == list {
+                    *slot = QuerySlot::default();
+                    dropped += 1;
+                }
+            }
+        }
+        let retired = self.retire_list(list);
+        (retired, dropped)
+    }
+
+    fn availability(&self, heap: u64, kind: u32, index: u32) -> QueryAvailability {
+        let Some(record) = self.heaps.get(&heap) else {
+            return QueryAvailability::UnknownHeap;
+        };
+        if !query_kind_matches_heap(record.desc[0], kind) {
+            return QueryAvailability::KindMismatch;
+        }
+        let Some(slot) = record.slots.get(index as usize) else {
+            return QueryAvailability::BadIndex;
+        };
+        if slot.state == QuerySlotState::Ready {
+            if slot.kind != kind {
+                return QueryAvailability::KindMismatch;
+            }
+            QueryAvailability::Ready(slot.value)
+        } else {
+            QueryAvailability::NotReady
+        }
+    }
+}
+
+fn list_object_is_list(objects: &Mutex<Objects>, list: u64) -> Result<bool, ExitReason> {
+    let o = objects.lock().map_err(|_| FAULT)?;
+    Ok(o.0.get(&list).is_some_and(|x| x.kind == Kind::List))
+}
+
+fn list_query_heap_desc(
+    objects: &Mutex<Objects>,
+    heap: u64,
+) -> Result<Option<[u32; 3]>, ExitReason> {
+    let o = objects.lock().map_err(|_| FAULT)?;
+    Ok(o.0.get(&heap)
+        .filter(|x| x.kind == Kind::QueryHeap)
+        .and_then(|x| x.clxxi_query_heap))
+}
+
+/// Slot 28 `BeginQuery(heap, kind, index)`: record the query open on
+/// this list (void). Unknown heaps and mismatches are ignored with a
+/// named log, as larp's layer does (query.rs:420-460).
+fn list_begin_query(
+    recorder: &QueryRecorderShared,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+) -> Result<u64, ExitReason> {
+    if !list_object_is_list(objects, a.rcx)? {
+        return Err(FAULT);
+    }
+    let kind = a.r8 as u32;
+    let index = a.r9 as u32;
+    let Some(desc) = list_query_heap_desc(objects, a.rdx)? else {
+        eprintln!(
+            "[query-begin-ignored] list={:#x} heap={:#x} kind={kind} index={index} reason=unknown-query-heap",
+            a.rcx, a.rdx
+        );
+        return Ok(0);
+    };
+    let outcome = recorder
+        .lock()
+        .map_err(|_| FAULT)?
+        .begin(a.rcx, a.rdx, desc, kind, index);
+    eprintln!(
+        "[query-begin] list={:#x} heap={:#x} heap_type={} kind={kind} index={index} outcome={outcome:?}",
+        a.rcx, a.rdx, desc[0]
+    );
+    Ok(0)
+}
+
+/// Slot 29 `EndQuery(heap, kind, index)`: seal the slot ended-pending on
+/// this list with its fallback value (void; see the section comment).
+fn list_end_query(
+    recorder: &QueryRecorderShared,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+) -> Result<u64, ExitReason> {
+    if !list_object_is_list(objects, a.rcx)? {
+        return Err(FAULT);
+    }
+    let kind = a.r8 as u32;
+    let index = a.r9 as u32;
+    let Some(desc) = list_query_heap_desc(objects, a.rdx)? else {
+        eprintln!(
+            "[query-end-ignored] list={:#x} heap={:#x} kind={kind} index={index} reason=unknown-query-heap",
+            a.rcx, a.rdx
+        );
+        return Ok(0);
+    };
+    let stamp_ns = crate::graphics::monotonic_nanos();
+    let outcome = recorder
+        .lock()
+        .map_err(|_| FAULT)?
+        .end(a.rcx, a.rdx, desc, kind, index, stamp_ns);
+    eprintln!(
+        "[query-end] list={:#x} heap={:#x} heap_type={} kind={kind} index={index} outcome={outcome:?} value={} availability=ended-pending-retire",
+        a.rcx,
+        a.rdx,
+        desc[0],
+        query_fallback_value(kind, stamp_ns)
+    );
+    Ok(0)
+}
+
+/// Slot 30 `ResolveQueryData(heap, kind, first, count, dest, offset)`:
+/// write each ready query's value into the destination, in
+/// `first..min(first+count, heap count)` (larp query.rs:145-157 clamps
+/// the same way). Not-ready slots leave the destination untouched, so a
+/// reader gated on its fence never observes a value before retire.
+/// Writes go to the destination resource's CPU-mapped upload backing
+/// only; a destination without one keeps its values in the recorder.
+fn list_resolve_query_data(
+    recorder: &QueryRecorderShared,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !list_object_is_list(objects, a.rcx)? {
+        return Err(FAULT);
+    }
+    let kind = a.r8 as u32;
+    let first = a.r9 as u32;
+    let count = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
+    let dest = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+    let offset = a.get(6, m).map_err(ExitReason::MemoryFault)?;
+    let Some(desc) = list_query_heap_desc(objects, a.rdx)? else {
+        eprintln!(
+            "[query-resolve-ignored] list={:#x} heap={:#x} kind={kind} first={first} count={count} reason=unknown-query-heap",
+            a.rcx, a.rdx
+        );
+        return Ok(0);
+    };
+    if dest == 0 {
+        eprintln!(
+            "[query-resolve-ignored] list={:#x} heap={:#x} kind={kind} first={first} count={count} reason=null-destination",
+            a.rcx, a.rdx
+        );
+        return Ok(0);
+    }
+    let dest_upload = {
+        let o = objects.lock().map_err(|_| FAULT)?;
+        o.0.get(&dest)
+            .filter(|x| x.kind == Kind::Resource)
+            .and_then(|x| x.resource.as_ref())
+            .and_then(|i| i.upload)
+    };
+    let stride = query_result_stride(kind);
+    let end = first.saturating_add(count);
+    let inside = end.min(desc[1]);
+    let snapshot: Vec<QueryAvailability> = {
+        let rec = recorder.lock().map_err(|_| FAULT)?;
+        (first..inside)
+            .map(|i| rec.availability(a.rdx, kind, i))
+            .collect()
+    };
+    let mut ready = 0usize;
+    let mut pending = 0usize;
+    let mut mismatched = 0usize;
+    for (rel, avail) in snapshot.iter().enumerate() {
+        match avail {
+            QueryAvailability::Ready(value) => {
+                ready += 1;
+                if let Some(base) = dest_upload {
+                    let addr = base
+                        .checked_add(offset)
+                        .and_then(|b| b.checked_add(rel as u64 * stride))
+                        .ok_or(FAULT)?;
+                    for piece in 0..stride / 8 {
+                        let at = addr.checked_add(piece * 8).ok_or(FAULT)?;
+                        let word = if piece == 0 { *value } else { 0 };
+                        m.write_u64(at, word).map_err(ExitReason::MemoryFault)?;
+                    }
+                }
+            }
+            QueryAvailability::KindMismatch => mismatched += 1,
+            _ => pending += 1,
+        }
+    }
+    eprintln!(
+        "[query-resolve] list={:#x} heap={:#x} kind={kind} first={first} count={count} inside={inside} beyond={} ready={ready} pending={pending} mismatched={mismatched} dest={dest:#x} dest_upload={dest_upload:#x?} offset={offset:#x} stride={stride}",
+        a.rcx,
+        a.rdx,
+        end.saturating_sub(inside)
+    );
+    Ok(0)
+}
+
 #[cfg(test)]
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let _ = register_objects(registry, state);
+}
+
+// Slot 146 (BarrierX) enhanced groups, in the wire layout larp reads from
+// the title (`crates/larp-gpu/src/barriers.rs`): a 16-byte group header is
+// `{kind u32, count u32, records *const u8}` (larp `Group`, size-asserted
+// 16), kind 1 = TEXTURE and 2 = BUFFER (larp `GROUP_TEXTURE` /
+// `GROUP_BUFFER`). A texture record is 64 bytes with pResource at offset
+// 24 (sync[2], access[2], layout[2], resource, subresource range, flags;
+// larp `TextureRecord`); a buffer record is 40 bytes with pResource at
+// offset 16 (sync[2], access[2], resource, offset, size; larp
+// `BufferRecord`).
+//
+// Xenora's pre-existing handler (`phoenix_v36_2_barrier146`, queues.rs)
+// reads the header fields in the opposite order (`{num, type, ptr}` with
+// type 2 = GLOBAL), assumes 40-byte texture records with pResource at
+// offset 32, and records exactly one global UAV barrier per call. The
+// two readings coincide for the observed `[1][1][ptr]` shape but diverge
+// for `[1][2][ptr]`: larp reads one texture group of two records,
+// Xenora reads one global barrier and never looks at the records. PE log
+// shapes (`artifacts/phoenix-v21-full.log`) show both forms with the
+// same records pointer, which fits the larp reading (1 vs 2 texture
+// records), not a type change. The wrapper below keeps the existing
+// admission and global recording untouched and, only when that succeeded
+// under the barrier146 opt-in, additionally records what the larp layout
+// states: a state transition for a texture whose layout changes and a
+// scoped UAV barrier per named resource. Without the transitions a copy
+// into a texture the guest brought to COPY_DEST through slot 146 alone
+// fails Xenora's execution state gate (`submit_sync.rs` requires
+// COPY_DEST for copy destinations), and a texture the guest sampled
+// after slot 146 stays in its creation state. The scoped barriers also
+// retain each named resource for submission and give execution a
+// per-resource ordering marker where today there is only the call-wide
+// global marker. Xenora's `UavBarrier` execution is a handle check
+// (`submit_sync.rs`), so the sync/access masks cannot be applied beyond
+// the transition / scoped-marker distinction in this layer; within one
+// Metal command buffer encoder order provides the visibility the masks
+// ask for, and across lists Xenora executes submissions sequentially.
+
+const BARRIER146_GROUP_TEXTURE: u32 = 1;
+const BARRIER146_GROUP_BUFFER: u32 = 2;
+const BARRIER146_GROUP_HEADER_LEN: usize = 16;
+const BARRIER146_TEXTURE_RECORD_LEN: usize = 64;
+const BARRIER146_BUFFER_RECORD_LEN: usize = 40;
+const BARRIER146_TEXTURE_RESOURCE_OFFSET: usize = 24;
+const BARRIER146_BUFFER_RESOURCE_OFFSET: usize = 16;
+const BARRIER146_MAX_GROUPS: u32 = 256;
+const BARRIER146_MAX_RECORDS: u32 = 1024;
+// D3D12_BARRIER_SYNC_SPLIT (larp barriers.rs sync-name table) and NONE.
+const BARRIER146_SYNC_SPLIT: u32 = 0x8000_0000;
+const BARRIER146_SYNC_NONE: u32 = 0;
+const BARRIER146_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+// Sync/access bits in the image of the title's mappings (larp barriers.rs
+// `SYNC_IMAGE` / `ACCESS_IMAGE`); the SPLIT bit is masked out before the
+// sync test. A value outside them becomes larp's FULL global barrier;
+// here it suppresses only the layout transition below, the scoped
+// ordering still records (the call-wide global already recorded).
+const BARRIER146_SYNC_KNOWN: u32 =
+    0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
+const BARRIER146_ACCESS_KNOWN: u32 = 0x1
+    | 0x2
+    | 0x4
+    | 0x8
+    | 0x10
+    | 0x20
+    | 0x40
+    | 0x80
+    | 0x200
+    | 0x400
+    | 0x800
+    | 0x1000
+    | 0x2000
+    | 0x10000;
+// D3D12_BARRIER_LAYOUT values (larp barriers.rs layout constants).
+const BARRIER146_LAYOUT_UNDEFINED: u32 = u32::MAX;
+const BARRIER146_LAYOUT_GENERIC_READ: u32 = 1;
+const BARRIER146_LAYOUT_RENDER_TARGET: u32 = 2;
+const BARRIER146_LAYOUT_UNORDERED_ACCESS: u32 = 3;
+const BARRIER146_LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+const BARRIER146_LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
+const BARRIER146_LAYOUT_SHADER_RESOURCE: u32 = 6;
+const BARRIER146_LAYOUT_COPY_SOURCE: u32 = 7;
+const BARRIER146_LAYOUT_COPY_DEST: u32 = 8;
+const BARRIER146_LAYOUT_RESOLVE_SOURCE: u32 = 9;
+const BARRIER146_LAYOUT_RESOLVE_DEST: u32 = 10;
+const BARRIER146_LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
+const BARRIER146_LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const BARRIER146_LAYOUT_DISPLAYED: u32 = 31;
+
+/// The legacy resource state for an enhanced-barrier layout: the inverse
+/// of larp `state_layout` (legacy state -> layout). Combined read states
+/// map to the union Xenora's descriptor/copy gates accept as a whole:
+/// D3D12 GENERIC_READ is 0xac3, but its INDIRECT_ARGUMENT bit is outside
+/// the descriptor-read subset (`pipelines.rs`), so 0x8c3 drops that bit;
+/// DIRECT_GENERIC_READ adds DEPTH_READ. DISPLAYED (the console back
+/// buffer, larp layout 31) and UNDEFINED both land on COMMON, as in
+/// larp `side` / `made_in`. Unknown layouts have no legacy state here.
+fn barrier146_layout_state(layout: u32) -> Option<ResourceStates> {
+    Some(match layout {
+        0 | BARRIER146_LAYOUT_UNDEFINED | BARRIER146_LAYOUT_DISPLAYED => ResourceStates::COMMON,
+        BARRIER146_LAYOUT_GENERIC_READ => ResourceStates(0x8c3),
+        BARRIER146_LAYOUT_RENDER_TARGET => ResourceStates::RENDER_TARGET,
+        BARRIER146_LAYOUT_UNORDERED_ACCESS => ResourceStates::UNORDERED_ACCESS,
+        BARRIER146_LAYOUT_DEPTH_STENCIL_WRITE => ResourceStates::DEPTH_WRITE,
+        BARRIER146_LAYOUT_DEPTH_STENCIL_READ => ResourceStates::DEPTH_READ,
+        BARRIER146_LAYOUT_SHADER_RESOURCE => ResourceStates(
+            ResourceStates::NON_PIXEL_SHADER_RESOURCE.0 | ResourceStates::PIXEL_SHADER_RESOURCE.0,
+        ),
+        BARRIER146_LAYOUT_COPY_SOURCE => ResourceStates::COPY_SOURCE,
+        BARRIER146_LAYOUT_COPY_DEST => ResourceStates::COPY_DEST,
+        BARRIER146_LAYOUT_RESOLVE_SOURCE => ResourceStates(0x2000),
+        BARRIER146_LAYOUT_RESOLVE_DEST => ResourceStates(0x1000),
+        BARRIER146_LAYOUT_SHADING_RATE_SOURCE => ResourceStates(0x100_0000),
+        BARRIER146_LAYOUT_DIRECT_GENERIC_READ => ResourceStates(0x8e3),
+        _ => return None,
+    })
+}
+
+/// The `(before, after)` legacy transition for a layout change, or
+/// `None` when the mapped states are equal (a pure sync/access barrier
+/// changes no Xenora state). For after-states the MSAA recording path
+/// accepts (`recording.rs`: 0, RENDER_TARGET, DEPTH_WRITE/READ,
+/// shader-resource and their union) the guest's mapped before is kept,
+/// because MSAA execution checks it exactly. For every other after-state
+/// the before is the COMMON wildcard `submit_sync.rs` accepts for
+/// generic resources, so a lossy first-barrier mapping (combined read
+/// states, a creation state Xenora stored differently) cannot fault
+/// execution of an otherwise valid list.
+fn barrier146_transition(
+    before_layout: u32,
+    after_layout: u32,
+) -> Option<(ResourceStates, ResourceStates)> {
+    let before = barrier146_layout_state(before_layout)?;
+    let after = barrier146_layout_state(after_layout)?;
+    if before == after {
+        return None;
+    }
+    let before = if matches!(after.0, 0x0 | 0x4 | 0x10 | 0x20 | 0x40 | 0x80 | 0xc0) {
+        before
+    } else {
+        ResourceStates::COMMON
+    };
+    Some((before, after))
+}
+
+fn barrier146_masks_known(sync: [u32; 2], access: [u32; 2]) -> bool {
+    sync.iter()
+        .all(|s| (*s & !BARRIER146_SYNC_SPLIT) & !BARRIER146_SYNC_KNOWN == 0)
+        && access
+            .iter()
+            .all(|a| *a == BARRIER146_ACCESS_NO_ACCESS || *a & !BARRIER146_ACCESS_KNOWN == 0)
+}
+
+/// One texture record's recording decision: `(transition, scoped_uav)`.
+/// A split *begin* half (SyncAfter SPLIT, SyncBefore not) transitions
+/// nothing — larp's legacy BEGIN_ONLY case (`list.rs` `host_barrier`:
+/// "its second half transitions") — the end half carries the layout
+/// change. Unknown sync/access masks suppress the transition only.
+fn barrier146_texture_entry(
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+) -> (Option<(ResourceStates, ResourceStates)>, bool) {
+    let split_begin_only =
+        sync[1] & BARRIER146_SYNC_SPLIT != 0 && sync[0] & BARRIER146_SYNC_SPLIT == 0;
+    if split_begin_only || !barrier146_masks_known(sync, access) {
+        return (None, true);
+    }
+    (barrier146_transition(layout[0], layout[1]), true)
+}
+
+/// One buffer record's scoped ordering: larp `take` drops an entry whose
+/// SyncBefore or SyncAfter is NONE (it orders nothing); the call-wide
+/// global barrier the established handler already recorded covers the
+/// ordering such an entry would have contributed.
+fn barrier146_buffer_scoped(sync: [u32; 2]) -> bool {
+    sync[0] != BARRIER146_SYNC_NONE && sync[1] != BARRIER146_SYNC_NONE
+}
+
+/// Parse `count` larp-layout group headers `{kind, count, records}`.
+/// Unknown kinds (including a PC-style GLOBAL group, which larp's title
+/// reader maps to its FULL global barrier) reject the whole plan: the
+/// established handler's global recording remains the only record.
+fn barrier146_parse_group_headers(
+    bytes: &[u8],
+    count: usize,
+) -> Option<Vec<(u32, u32, u64)>> {
+    if count == 0 || bytes.len() < count.checked_mul(BARRIER146_GROUP_HEADER_LEN)? {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = i * BARRIER146_GROUP_HEADER_LEN;
+        let kind = read32(bytes, at);
+        let records = read32(bytes, at + 4);
+        let ptr = read64(bytes, at + 8);
+        match kind {
+            BARRIER146_GROUP_TEXTURE | BARRIER146_GROUP_BUFFER => {}
+            _ => return None,
+        }
+        if records == 0 || records > BARRIER146_MAX_RECORDS || ptr == 0 || ptr & 7 != 0 {
+            return None;
+        }
+        groups.push((kind, records, ptr));
+    }
+    Some(groups)
+}
+
+/// `(sync, access, layout, resource)` of one 64-byte texture record;
+/// pResource is at offset 24 (see the layout note above).
+fn barrier146_texture_record(
+    raw: &[u8],
+) -> Option<([u32; 2], [u32; 2], [u32; 2], u64)> {
+    if raw.len() < BARRIER146_TEXTURE_RECORD_LEN {
+        return None;
+    }
+    Some((
+        [read32(raw, 0), read32(raw, 4)],
+        [read32(raw, 8), read32(raw, 12)],
+        [read32(raw, 16), read32(raw, 20)],
+        read64(raw, BARRIER146_TEXTURE_RESOURCE_OFFSET),
+    ))
+}
+
+/// `(sync, resource)` of one 40-byte buffer record; pResource at 16.
+fn barrier146_buffer_record(raw: &[u8]) -> Option<([u32; 2], u64)> {
+    if raw.len() < BARRIER146_BUFFER_RECORD_LEN {
+        return None;
+    }
+    Some((
+        [read32(raw, 0), read32(raw, 4)],
+        read64(raw, BARRIER146_BUFFER_RESOURCE_OFFSET),
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Barrier146Entry {
+    resource: GraphicsHandle,
+    transition: Option<(ResourceStates, ResourceStates)>,
+    scoped_uav: bool,
+}
+
+/// Build the larp-layout plan for one slot-146 call without recording
+/// anything. All-or-nothing: any unreadable array, unaligned/null
+/// pointer, unknown group kind, or resource pointer that is not a
+/// registered Xenora resource discards the whole plan, so a misread
+/// (e.g. a Xenora-layout group) can never record a transition for the
+/// wrong resource; the established handler's global barrier then stands
+/// alone, exactly as before this wrapper existed.
+fn barrier146_larp_plan(
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &GuestMemory,
+) -> Vec<Barrier146Entry> {
+    let count = a.rdx as u32;
+    if count == 0
+        || count > BARRIER146_MAX_GROUPS
+        || a.r8 == 0
+        || !m.can_read(a.r8, count as usize * BARRIER146_GROUP_HEADER_LEN)
+    {
+        eprintln!(
+            "[BARRIER146-LARP] group array unreadable count={count} groups={:#x}; global-only",
+            a.r8
+        );
+        return Vec::new();
+    }
+    let mut headers = vec![0u8; count as usize * BARRIER146_GROUP_HEADER_LEN];
+    if m.read_bytes(a.r8, &mut headers).is_err() {
+        eprintln!("[BARRIER146-LARP] group array read failed; global-only");
+        return Vec::new();
+    }
+    let Some(groups) = barrier146_parse_group_headers(&headers, count as usize) else {
+        eprintln!("[BARRIER146-LARP] headers not in larp layout (kind,count,ptr); global-only");
+        return Vec::new();
+    };
+    let o = match objects.lock() {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let mut entries = Vec::new();
+    for (kind, records, ptr) in groups {
+        let record_len = if kind == BARRIER146_GROUP_TEXTURE {
+            BARRIER146_TEXTURE_RECORD_LEN
+        } else {
+            BARRIER146_BUFFER_RECORD_LEN
+        };
+        let len = records as usize * record_len;
+        if !m.can_read(ptr, len) {
+            eprintln!(
+            "[BARRIER146-LARP] record array unreadable kind={kind} records={records} ptr={ptr:#x}; global-only"
+        );
+            return Vec::new();
+        }
+        let mut raw = vec![0u8; len];
+        if m.read_bytes(ptr, &mut raw).is_err() {
+            eprintln!("[BARRIER146-LARP] record array read failed kind={kind} ptr={ptr:#x}; global-only");
+            return Vec::new();
+        }
+        for j in 0..records as usize {
+            let rec = &raw[j * record_len..(j + 1) * record_len];
+            let (transition, scoped_uav, res_ptr) = if kind == BARRIER146_GROUP_TEXTURE {
+                let Some((sync, access, layout, res_ptr)) = barrier146_texture_record(rec)
+                else {
+                    return Vec::new();
+                };
+                let (transition, scoped_uav) = barrier146_texture_entry(sync, access, layout);
+                (transition, scoped_uav, res_ptr)
+            } else {
+                let Some((sync, res_ptr)) = barrier146_buffer_record(rec) else {
+                    return Vec::new();
+                };
+                (None, barrier146_buffer_scoped(sync), res_ptr)
+            };
+            if res_ptr == 0 || res_ptr & 7 != 0 {
+                eprintln!(
+                    "[BARRIER146-LARP] bad resource pointer kind={kind} record={j} ptr={res_ptr:#x}; global-only"
+                );
+                return Vec::new();
+            }
+            let Some(handle) = o
+                .0
+                .get(&res_ptr)
+                .filter(|x| x.kind == Kind::Resource)
+                .map(|x| x.handle)
+            else {
+                eprintln!(
+                    "[BARRIER146-LARP] unregistered resource kind={kind} record={j} ptr={res_ptr:#x}; global-only"
+                );
+                return Vec::new();
+            };
+            entries.push(Barrier146Entry {
+                resource: handle,
+                transition,
+                scoped_uav,
+            });
+        }
+    }
+    entries
+}
+
+/// Record a validated plan into the list named by `a.rcx`, after the
+/// established handler's global barrier. A transition the recording
+/// layer refuses (e.g. an MSAA after-state outside its allowlist) is
+/// logged and skipped; its scoped ordering still records. Recording
+/// failures never fault the guest call: the global barrier is already
+/// recorded and the established admission succeeded.
+fn barrier146_apply_larp_plan(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    entries: &[Barrier146Entry],
+) {
+    let list = {
+        let o = match objects.lock() {
+            Ok(o) => o,
+            Err(_) => return,
+        };
+        o.0.get(&a.rcx)
+            .filter(|x| x.kind == Kind::List)
+            .map(|x| x.handle)
+    };
+    let Some(list) = list else {
+        eprintln!("[BARRIER146-LARP] list {:#x} not found; plan dropped", a.rcx);
+        return;
+    };
+    let mut g = match state.graphics.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    for entry in entries {
+        if let Some((before, after)) = entry.transition
+            && let Err(e) = g.cmd_resource_barrier(list, entry.resource, before, after)
+        {
+            eprintln!(
+                "[BARRIER146-LARP] transition resource={:?} {before:?}->{after:?} refused: {e:?}; scoped ordering still recorded",
+                entry.resource
+            );
+        }
+        if entry.scoped_uav
+            && let Err(e) = g.cmd_uav_barrier(list, Some(entry.resource))
+        {
+            eprintln!(
+                "[BARRIER146-LARP] scoped UAV resource={:?} refused: {e:?}",
+                entry.resource
+            );
+        }
+    }
+}
+
+/// Slot 146 entry point used by the registered closure: the established
+/// handler first (admission unchanged, one global UAV barrier), then the
+/// larp-layout plan above when the opt-in is on. When the opt-in is off
+/// this is exactly the established handler, legacy shape included.
+fn barrier146_with_larp_groups(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &GuestMemory,
+    enabled: bool,
+) -> Result<u64, ExitReason> {
+    if !enabled {
+        return phoenix_v36_2_barrier146(state, objects, a, m, enabled);
+    }
+    let plan = barrier146_larp_plan(objects, a, m);
+    let result = phoenix_v36_2_barrier146(state, objects, a, m, enabled)?;
+    if !plan.is_empty() {
+        eprintln!(
+            "[BARRIER146-LARP] applying {} enhanced entr{} beyond the established global barrier",
+            plan.len(),
+            if plan.len() == 1 { "y" } else { "ies" }
+        );
+        barrier146_apply_larp_plan(state, objects, a, &plan);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod barrier146_larp_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    const SYNC_ALL: u32 = 0x1;
+    const SYNC_COPY: u32 = 0x200;
+    const ACCESS_COMMON: u32 = 0;
+    const ACCESS_COPY_DEST: u32 = 0x400;
+    const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+
+    fn barrier146_test_objects(resource_ptr: u64, handle: GraphicsHandle) -> Mutex<Objects> {
+        let mut objects = Objects::default();
+        objects.0.insert(
+            resource_ptr,
+            Object {
+                kind: Kind::Resource,
+                references: 1,
+                handle,
+                parent: None,
+                resource: None,
+                rtv: None,
+                descriptor_backing: None,
+                fence_completed_cell: None,
+                dxil_pipeline: None,
+                dxil_mode: false,
+                cxviii_queue_desc: None,
+                cxx_list_desc: None,
+                cxxviii_placed_desc: None,
+                clxxi_query_heap: None,
+                clxxix_signature: None,
+                clxxxvi_page_pools: ClxxxviPagePools::default(),
+                clxvi_backing: None,
+                phoenix_v28_callback: None,
+                dxgi: None,
+            },
+        );
+        Mutex::new(objects)
+    }
+
+    #[test]
+    fn barrier146_layout_state_mapping() {
+        assert_eq!(barrier146_layout_state(0), Some(ResourceStates::COMMON));
+        assert_eq!(
+            barrier146_layout_state(8),
+            Some(ResourceStates::COPY_DEST)
+        );
+        assert_eq!(
+            barrier146_layout_state(7),
+            Some(ResourceStates::COPY_SOURCE)
+        );
+        assert_eq!(
+            barrier146_layout_state(6),
+            Some(ResourceStates(0xc0)),
+            "shader-resource layout is the PS|VS union both shader stages accept"
+        );
+        assert_eq!(
+            barrier146_layout_state(2),
+            Some(ResourceStates::RENDER_TARGET)
+        );
+        assert_eq!(
+            barrier146_layout_state(3),
+            Some(ResourceStates::UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            barrier146_layout_state(BARRIER146_LAYOUT_UNDEFINED),
+            Some(ResourceStates::COMMON)
+        );
+        assert_eq!(
+            barrier146_layout_state(BARRIER146_LAYOUT_DISPLAYED),
+            Some(ResourceStates::COMMON)
+        );
+        assert_eq!(barrier146_layout_state(12), None);
+        assert_eq!(barrier146_layout_state(20), None);
+    }
+
+    #[test]
+    fn barrier146_transition_before_rules() {
+        // After-state outside the MSAA allowlist: COMMON wildcard before.
+        assert_eq!(
+            barrier146_transition(3, 8),
+            Some((ResourceStates::COMMON, ResourceStates::COPY_DEST))
+        );
+        // After-state inside the allowlist: guest's mapped before kept.
+        assert_eq!(
+            barrier146_transition(8, 6),
+            Some((ResourceStates::COPY_DEST, ResourceStates(0xc0)))
+        );
+        assert_eq!(
+            barrier146_transition(BARRIER146_LAYOUT_UNDEFINED, 2),
+            Some((ResourceStates::COMMON, ResourceStates::RENDER_TARGET))
+        );
+        // No mapped change (pure sync/access barrier): no transition.
+        assert_eq!(barrier146_transition(8, 8), None);
+        assert_eq!(barrier146_transition(31, 0), None);
+        // Unknown layout: no invented transition.
+        assert_eq!(barrier146_transition(0, 12), None);
+    }
+
+    #[test]
+    fn barrier146_texture_entry_split_and_masks() {
+        // COPY_DEST -> SHADER_RESOURCE with ordinary masks transitions.
+        let (transition, scoped) = barrier146_texture_entry(
+            [SYNC_COPY, SYNC_ALL],
+            [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            [8, 6],
+        );
+        assert_eq!(
+            transition,
+            Some((ResourceStates::COPY_DEST, ResourceStates(0xc0)))
+        );
+        assert!(scoped);
+        // Split begin half: SyncAfter SPLIT only. No transition yet.
+        let (transition, scoped) =
+            barrier146_texture_entry([SYNC_ALL, BARRIER146_SYNC_SPLIT], [0, 0], [8, 0]);
+        assert_eq!(transition, None);
+        assert!(scoped);
+        // Split end half: SyncBefore SPLIT carries the layout change.
+        let (transition, _) = barrier146_texture_entry(
+            [BARRIER146_SYNC_SPLIT, SYNC_ALL],
+            [0, ACCESS_SHADER_RESOURCE],
+            [0, 6],
+        );
+        assert_eq!(
+            transition,
+            Some((ResourceStates::COMMON, ResourceStates(0xc0)))
+        );
+        // NONE sync paired with NO_ACCESS is a known pair (larp side()).
+        let (transition, _) = barrier146_texture_entry(
+            [0, 0],
+            [BARRIER146_ACCESS_NO_ACCESS, BARRIER146_ACCESS_NO_ACCESS],
+            [0, 8],
+        );
+        assert_eq!(
+            transition,
+            Some((ResourceStates::COMMON, ResourceStates::COPY_DEST))
+        );
+        // A sync bit outside the title mapping image suppresses only the
+        // transition, never the scoped ordering.
+        let (transition, scoped) =
+            barrier146_texture_entry([0x2, SYNC_ALL], [0, 0], [0, 8]);
+        assert_eq!(transition, None);
+        assert!(scoped);
+    }
+
+    #[test]
+    fn barrier146_buffer_scoped_drops_none_sync_halves() {
+        assert!(barrier146_buffer_scoped([SYNC_ALL, SYNC_COPY]));
+        assert!(!barrier146_buffer_scoped([0, SYNC_COPY]));
+        assert!(!barrier146_buffer_scoped([SYNC_COPY, 0]));
+        assert!(barrier146_buffer_scoped([
+            BARRIER146_SYNC_SPLIT,
+            BARRIER146_SYNC_SPLIT
+        ]));
+    }
+
+    #[test]
+    fn barrier146_headers_pe_shapes() {
+        // Observed PE shapes under the larp reading: [kind=1][count][ptr].
+        for count in [1u32, 2] {
+            let mut headers = [0u8; 16];
+            headers[0..4].copy_from_slice(&1u32.to_le_bytes());
+            headers[4..8].copy_from_slice(&count.to_le_bytes());
+            headers[8..16].copy_from_slice(&0x1c041f7c60u64.to_le_bytes());
+            assert_eq!(
+                barrier146_parse_group_headers(&headers, 1),
+                Some(vec![(1, count, 0x1c041f7c60)])
+            );
+        }
+        // Buffer kind is 2 in the larp layout.
+        let mut headers = [0u8; 16];
+        headers[0..4].copy_from_slice(&2u32.to_le_bytes());
+        headers[4..8].copy_from_slice(&3u32.to_le_bytes());
+        headers[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        assert_eq!(
+            barrier146_parse_group_headers(&headers, 1),
+            Some(vec![(2, 3, 0x20000)])
+        );
+        // Unknown kind, zero records, null records pointer, truncation.
+        headers[0..4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(barrier146_parse_group_headers(&headers, 1), None);
+        headers[0..4].copy_from_slice(&1u32.to_le_bytes());
+        headers[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(barrier146_parse_group_headers(&headers, 1), None);
+        headers[4..8].copy_from_slice(&1u32.to_le_bytes());
+        headers[8..16].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(barrier146_parse_group_headers(&headers, 1), None);
+        assert_eq!(barrier146_parse_group_headers(&headers[..8], 1), None);
+        assert_eq!(barrier146_parse_group_headers(&headers, 0), None);
+    }
+
+    #[test]
+    fn barrier146_record_offsets() {
+        // Texture record: resource at byte 24, not 32 (queues.rs bug).
+        let mut raw = [0u8; 64];
+        raw[0..4].copy_from_slice(&SYNC_ALL.to_le_bytes());
+        raw[16..20].copy_from_slice(&8u32.to_le_bytes());
+        raw[20..24].copy_from_slice(&6u32.to_le_bytes());
+        raw[24..32].copy_from_slice(&0x30000u64.to_le_bytes());
+        raw[32..36].copy_from_slice(&0xdeadbeefu32.to_le_bytes());
+        let (sync, _access, layout, resource) = barrier146_texture_record(&raw).unwrap();
+        assert_eq!(sync, [SYNC_ALL, 0]);
+        assert_eq!(layout, [8, 6]);
+        assert_eq!(resource, 0x30000);
+        assert_eq!(barrier146_texture_record(&raw[..63]), None);
+        // Buffer record: resource at byte 16.
+        let mut raw = [0u8; 40];
+        raw[4..8].copy_from_slice(&SYNC_COPY.to_le_bytes());
+        raw[16..24].copy_from_slice(&0x40000u64.to_le_bytes());
+        let (sync, resource) = barrier146_buffer_record(&raw).unwrap();
+        assert_eq!(sync, [0, SYNC_COPY]);
+        assert_eq!(resource, 0x40000);
+        assert_eq!(barrier146_buffer_record(&raw[..39]), None);
+    }
+
+    #[test]
+    fn barrier146_plan_texture_group_and_unregistered_discard() {
+        let handle = GraphicsHandle {
+            id: 77,
+            generation: 1,
+        };
+        let objects = barrier146_test_objects(0x30000, handle);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 8192, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // One texture group, two records at 0x11000: COMMON->COPY_DEST,
+        // then a split-begin half COPY_DEST->COMMON (no transition).
+        let mut headers = [0u8; 16];
+        headers[0..4].copy_from_slice(&1u32.to_le_bytes());
+        headers[4..8].copy_from_slice(&2u32.to_le_bytes());
+        headers[8..16].copy_from_slice(&0x11000u64.to_le_bytes());
+        m.write_bytes(0x10000, &headers).unwrap();
+        let mut rec0 = [0u8; 64];
+        rec0[0..4].copy_from_slice(&SYNC_ALL.to_le_bytes());
+        rec0[4..8].copy_from_slice(&SYNC_COPY.to_le_bytes());
+        rec0[8..12].copy_from_slice(&ACCESS_COMMON.to_le_bytes());
+        rec0[12..16].copy_from_slice(&ACCESS_COPY_DEST.to_le_bytes());
+        rec0[20..24].copy_from_slice(&8u32.to_le_bytes());
+        rec0[24..32].copy_from_slice(&0x30000u64.to_le_bytes());
+        let mut rec1 = [0u8; 64];
+        rec1[0..4].copy_from_slice(&SYNC_ALL.to_le_bytes());
+        rec1[4..8].copy_from_slice(&BARRIER146_SYNC_SPLIT.to_le_bytes());
+        rec1[16..20].copy_from_slice(&8u32.to_le_bytes());
+        rec1[24..32].copy_from_slice(&0x30000u64.to_le_bytes());
+        m.write_bytes(0x11000, &rec0).unwrap();
+        m.write_bytes(0x11040, &rec1).unwrap();
+        let args = Win64Args {
+            rcx: 0,
+            rdx: 1,
+            r8: 0x10000,
+            r9: 0,
+            rsp: 0x8000,
+        };
+        let plan = barrier146_larp_plan(&objects, &args, &m);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].resource, handle);
+        assert_eq!(
+            plan[0].transition,
+            Some((ResourceStates::COMMON, ResourceStates::COPY_DEST))
+        );
+        assert!(plan[0].scoped_uav);
+        assert_eq!(plan[1].transition, None, "split begin half must not transition");
+        assert!(plan[1].scoped_uav);
+        // A record naming an unregistered resource discards the plan.
+        let mut bad = rec0;
+        bad[24..32].copy_from_slice(&0x31000u64.to_le_bytes());
+        m.write_bytes(0x11000, &bad).unwrap();
+        assert!(barrier146_larp_plan(&objects, &args, &m).is_empty());
+    }
+
+    #[test]
+    fn barrier146_plan_buffer_group() {
+        let handle = GraphicsHandle {
+            id: 78,
+            generation: 1,
+        };
+        let objects = barrier146_test_objects(0x32000, handle);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut headers = [0u8; 16];
+        headers[0..4].copy_from_slice(&2u32.to_le_bytes());
+        headers[4..8].copy_from_slice(&1u32.to_le_bytes());
+        headers[8..16].copy_from_slice(&0x11000u64.to_le_bytes());
+        m.write_bytes(0x10000, &headers).unwrap();
+        let mut rec = [0u8; 40];
+        rec[0..4].copy_from_slice(&SYNC_ALL.to_le_bytes());
+        rec[4..8].copy_from_slice(&SYNC_COPY.to_le_bytes());
+        rec[16..24].copy_from_slice(&0x32000u64.to_le_bytes());
+        m.write_bytes(0x11000, &rec).unwrap();
+        let args = Win64Args {
+            rcx: 0,
+            rdx: 1,
+            r8: 0x10000,
+            r9: 0,
+            rsp: 0x8000,
+        };
+        let plan = barrier146_larp_plan(&objects, &args, &m);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].resource, handle);
+        assert_eq!(plan[0].transition, None);
+        assert!(plan[0].scoped_uav);
+    }
 }
 
 pub(super) fn register_objects(
@@ -9,27 +1411,16 @@ pub(super) fn register_objects(
 ) -> Arc<Mutex<Objects>> {
     let objects = Arc::new(Mutex::new(Objects::default()));
     // Frame-clock state shared by the four frame handlers registered
-    // below. Mirrors the tick arithmetic of larp's `frame.rs` clock
-    // (interval set by the title, ticks counted from the clock start,
-    // one consumed tick per event kind), adapted to Xenora's
-    // cooperative guest executor: waits evaluate the tick and return
-    // without parking the host thread (a host sleep here would stall
-    // every guest thread this executor multiplexes).
-    static FRAME_INTERVAL_NS: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(16_667_000);
-    static FRAME_CLOCK_START_NS: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    static FRAME_CLOCK_STARTED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    static FRAME_FIRST_TICK: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+    // below: one locked clock, as larp's `CLOCK`/`FRAME` pair
+    // (frame.rs:35-36), holding the whole epoch so an interval change
+    // and a tick computation cannot interleave across epochs.
+    static FRAME_CLOCK: Mutex<Option<FrameIntervalClock>> = Mutex::new(None);
     static FRAME_TOKENS: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
-    static FRAME_LAST_TICK: [std::sync::atomic::AtomicU64; 3] = [
-        std::sync::atomic::AtomicU64::new(0),
-        std::sync::atomic::AtomicU64::new(0),
-        std::sync::atomic::AtomicU64::new(0),
-    ];
+    // Query-slot (28-30) recorder shared by the ListClose/ListReset arms
+    // in the loop below and the query handlers registered after
+    // CreateQueryHeap; see the query section above register_objects.
+    let query_recorder: QueryRecorderShared = Arc::new(Mutex::new(QueryRecorder::default()));
     for name in [
         "QueryInterface",
         "AddRef",
@@ -68,11 +1459,12 @@ pub(super) fn register_objects(
     ] {
         let state = Arc::clone(state);
         let objects = Arc::clone(&objects);
+        let query_recorder = Arc::clone(&query_recorder);
         registry.register_with_status(
             PRIVATE,
             name,
             ServiceStatus::Partial,
-            move |args, _, memory| match name {
+            move |args, cpu, memory| match name {
                 "QueryInterface" => query(&objects, args, memory),
                 "AddRef" => Ok(add_ref(&objects, args.rcx)),
                 "Release" => release(&objects, &state, memory, args.rcx),
@@ -139,7 +1531,57 @@ pub(super) fn register_objects(
                     }
                     Ok(0)
                 }
-                "ListResetX" => phoenix_v29_reset_x(&state,&objects,args,memory),
+                "ListResetX" => {
+                    let result = phoenix_v29_reset_x(&state, &objects, args, memory);
+                    if result == Ok(0) {
+                        if let Ok(mut recorder) = query_recorder.lock() {
+                            let (retired, dropped) = recorder.on_list_reset(args.rcx);
+                            if retired > 0 || dropped > 0 {
+                                eprintln!(
+                                    "[query-reset] list={:#x} retired={retired} dropped_open={dropped} via=ListResetX",
+                                    args.rcx
+                                );
+                            }
+                        }
+                    }
+                    result
+                }
+                // Query lifecycle hooks (slots 28-30): Close ends still-open
+                // queries as ended-pending (larp query.rs close, 574-589);
+                // Reset retires ended queries from the finished recording
+                // and drops never-ended opens (larp query.rs reset,
+                // 605-614). These arms only wrap the existing delegation.
+                "ListClose" => {
+                    let result = command_method(name, &state, &objects, args, memory);
+                    if result == Ok(0) {
+                        if let Ok(mut recorder) = query_recorder.lock() {
+                            let ended = recorder
+                                .close_list(args.rcx, crate::graphics::monotonic_nanos());
+                            if ended > 0 {
+                                eprintln!(
+                                    "[query-close] list={:#x} open_queries_ended_pending_retire={ended}",
+                                    args.rcx
+                                );
+                            }
+                        }
+                    }
+                    result
+                }
+                "ListReset" => {
+                    let result = command_method(name, &state, &objects, args, memory);
+                    if result == Ok(0) {
+                        if let Ok(mut recorder) = query_recorder.lock() {
+                            let (retired, dropped) = recorder.on_list_reset(args.rcx);
+                            if retired > 0 || dropped > 0 {
+                                eprintln!(
+                                    "[query-reset] list={:#x} retired={retired} dropped_open={dropped} via=ListReset",
+                                    args.rcx
+                                );
+                            }
+                        }
+                    }
+                    result
+                }
                 "QueueGetDesc" => queue_get_desc(&state, &objects, args, memory),
                 "QueueGetTimestampFrequency" => {
                     if !objects
@@ -194,7 +1636,9 @@ pub(super) fn register_objects(
                     // Device slot 78: set_interval(this, output, length_us,
                     // period, flags). A new interval restarts the clock
                     // from now, after the last tick handed out, so ticks
-                    // stay absolute across interval changes.
+                    // stay absolute across interval changes (larp
+                    // frame.rs:88-110). The whole epoch swaps under the
+                    // one clock lock.
                     if !objects
                         .lock()
                         .unwrap()
@@ -204,30 +1648,24 @@ pub(super) fn register_objects(
                     {
                         return Err(FAULT);
                     }
-                    let interval_ns = if args.r8 == 0 {
-                        16_667_000
-                    } else {
-                        (args.r8 as u32 as u64) * 1000
-                    };
-                    FRAME_INTERVAL_NS
-                        .store(interval_ns.max(1), std::sync::atomic::Ordering::Relaxed);
-                    FRAME_CLOCK_START_NS.store(
-                        crate::graphics::monotonic_nanos(),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let first = FRAME_LAST_TICK
-                        .iter()
-                        .map(|t| t.load(std::sync::atomic::Ordering::Relaxed))
-                        .max()
-                        .unwrap_or(0);
-                    FRAME_FIRST_TICK.store(first, std::sync::atomic::Ordering::Relaxed);
-                    FRAME_CLOCK_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let interval_ns = frame_interval_ns_from_length_us(args.r8 as u32);
+                    let now_ns = crate::graphics::monotonic_nanos();
+                    let mut clock = FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    match clock.as_mut() {
+                        Some(clock) => clock.restart(now_ns, interval_ns),
+                        None => {
+                            *clock = Some(FrameIntervalClock::started(now_ns, interval_ns));
+                        }
+                    }
                     Ok(0)
                 }
                 "ScheduleFrameEventX" => {
                     // Device slot 79: schedule(this, kind, offset, list,
                     // flags). Events fire at every tick; the offset is a
-                    // shortcut we ignore, as larp's clock does.
+                    // shortcut we ignore, as larp's clock does
+                    // (frame.rs:9-10, 112-121): tying events to their
+                    // offsets needs presentation-paced events, which
+                    // neither clock has.
                     if !objects
                         .lock()
                         .unwrap()
@@ -243,10 +1681,13 @@ pub(super) fn register_objects(
                     // Device slot 80: wait(this, kind, timeout_ms, list,
                     // flags, token*). Tokens count frames begun, not
                     // waits: only an origin wait (kind 0) hands out the
-                    // new frame's token; other events (vblank, flip)
-                    // keep the token the title passes. Previously every
-                    // wait minted a token, inflating the frame number
-                    // the title later presents to FrameStatisticsX.
+                    // new frame's token, on success or on a time-out
+                    // with TOKEN_ON_TIMEOUT; other events (vblank, flip)
+                    // keep the token the title passes (larp
+                    // frame.rs:158-219). A time-out consumes no tick and
+                    // answers S_FALSE; a blocking wait paces to its tick
+                    // instead of returning at once, which is what holds
+                    // the frame rate to the interval the title set.
                     if !objects
                         .lock()
                         .unwrap()
@@ -257,39 +1698,62 @@ pub(super) fn register_objects(
                         return Err(FAULT);
                     }
                     let token_out = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-                    if !FRAME_CLOCK_STARTED.load(std::sync::atomic::Ordering::Relaxed) {
-                        FRAME_CLOCK_START_NS.store(
-                            crate::graphics::monotonic_nanos(),
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        FRAME_CLOCK_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    // Consume this kind's next tick (an event happens
-                    // once per tick, so a wait never ends on a tick an
-                    // earlier wait for the kind already ended on). The
-                    // timeout is not slept out here: this executor parks
-                    // guest threads through its pending-wait machinery,
-                    // and a host sleep would stall all of them.
+                    let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
                     let kind = args.rdx as u32;
-                    let interval_ns = FRAME_INTERVAL_NS
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        .max(1);
-                    let elapsed = crate::graphics::monotonic_nanos().saturating_sub(
-                        FRAME_CLOCK_START_NS.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                    let first = FRAME_FIRST_TICK.load(std::sync::atomic::Ordering::Relaxed);
-                    let last = &FRAME_LAST_TICK[(kind as usize).min(2)];
-                    let tick = (first + elapsed / interval_ns + 1)
-                        .max(last.load(std::sync::atomic::Ordering::Relaxed) + 1);
-                    last.fetch_max(tick, std::sync::atomic::Ordering::Relaxed);
-                    if kind == 0 && token_out != 0 {
-                        let token =
-                            FRAME_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        memory
-                            .write_u64(token_out, token)
-                            .map_err(ExitReason::MemoryFault)?;
+                    let timeout_ms = args.r8 as u32;
+                    // Evaluate the tick; while it is still ahead but
+                    // inside the time-out, wait for it and evaluate
+                    // again. Attached to the scheduler the wait parks
+                    // this guest thread cooperatively (a host sleep
+                    // would stall every guest thread this executor
+                    // multiplexes); detached it sleeps the host thread,
+                    // as larp's wait does. Parking propagates
+                    // GuestBlocked before anything is consumed or
+                    // minted, so the resumed call re-evaluates cleanly
+                    // (and the missed-tick rule ends it on the tick
+                    // that passed).
+                    let decision = loop {
+                        let now_ns = crate::graphics::monotonic_nanos();
+                        let decision = {
+                            let mut clock =
+                                FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+                            let clock = clock.get_or_insert_with(|| {
+                                FrameIntervalClock::started(now_ns, FRAME_INTERVAL_DEFAULT_NS)
+                            });
+                            clock.decision(kind, now_ns, timeout_ms, flags)
+                        };
+                        if decision.timed_out || decision.wait_ns == 0 {
+                            break decision;
+                        }
+                        if state.hooks.is_attached() {
+                            let millis =
+                                (decision.wait_ns.saturating_add(999_999) / 1_000_000)
+                                    .min(u64::from(u32::MAX)) as u32;
+                            state.sleep_thread(cpu.gs_base, millis)?;
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_nanos(
+                                decision.wait_ns,
+                            ));
+                        }
+                    };
+                    if !decision.timed_out {
+                        let mut clock =
+                            FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(clock) = clock.as_mut() {
+                            clock.consume(kind, decision.tick);
+                        }
                     }
-                    Ok(0)
+                    if decision.mint_token {
+                        let token =
+                            FRAME_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                        if token_out != 0 {
+                            memory
+                                .write_u64(token_out, token)
+                                .map_err(ExitReason::MemoryFault)?;
+                        }
+                    }
+                    Ok(if decision.timed_out { 1 } else { 0 })
                 }
                 "FrameStatisticsX" => {
                     // Device slot 81: statistics(this, token, kinds,
@@ -601,6 +2065,26 @@ pub(super) fn register_objects(
         },
     );
 
+    // Query slots 28-30 handlers, registered here so the newer-console
+    // wiring below can trampoline them (see the query section above
+    // register_objects for the layout evidence and the desktop-table
+    // limitation).
+    for (qname, qslot) in [
+        ("ListBeginQuery", 28usize),
+        ("ListEndQuery", 29),
+        ("ListResolveQueryData", 30),
+    ] {
+        let qrec = Arc::clone(&query_recorder);
+        let qobj = Arc::clone(&objects);
+        registry.register_with_status(PRIVATE, qname, ServiceStatus::Partial, move |a, _, m| {
+            match qslot {
+                28 => list_begin_query(&qrec, &qobj, a),
+                29 => list_end_query(&qrec, &qobj, a),
+                _ => list_resolve_query_data(&qrec, &qobj, a, m),
+            }
+        });
+    }
+
     // CLXXIX: ID3D12CommandSignature derives from Pageable.
     let mut clxxix_vt = vec![unsupported; 8];
 
@@ -862,6 +2346,50 @@ pub(super) fn register_objects(
         list[slot] = trampoline(registry, name);
     }
 
+    // ExecuteIndirect: desktop/older console slot 59 here (larp list.rs:
+    // 2942 METHODS 59; signature ABI list.rs:2458-2466), shifted to slot
+    // 61 in the newer console layout (wired in cxx_vt below, larp
+    // list.rs:2970-2982, 3081-3083). No GraphicsCommand variant records
+    // an indirect execution (handles.rs GraphicsCommand has direct
+    // DrawInstanced/DrawIndexedInstanced but no Dispatch/ExecuteIndirect;
+    // same gap as ListDispatch above), and the argument/count buffers
+    // may be written by earlier GPU work (larp draw.rs:7105-7110), so a
+    // CPU-time snapshot would be wrong. Fail closed with a named
+    // diagnostic instead of the generic unsupported trap or a silent
+    // drop; recording needs an indirect command plus a GPU-side clamp
+    // (larp indirect.rs:1-19, bound_split split dispatch 445-473).
+    {
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(
+            PRIVATE,
+            "ListExecuteIndirect",
+            ServiceStatus::Partial,
+            move |a, _, m| {
+                let signature = {
+                    let o = obs.lock().map_err(|_| FAULT)?;
+                    if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) {
+                        return Err(FAULT);
+                    }
+                    o.0.get(&a.rdx)
+                        .filter(|v| v.kind == Kind::CommandSignature)
+                        .and_then(|v| v.clxxix_signature)
+                };
+                let arg_offset = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+                let count_buffer = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+                let count_offset = a.get(6, m).map_err(ExitReason::MemoryFault)?;
+                eprintln!(
+                    "[execute-indirect-unsupported] slots=59/61 list={:#x} signature={:#x} signature_desc={signature:?} max={} arguments={:#x} offset={arg_offset:#x} count_buffer={count_buffer:#x} count_offset={count_offset:#x} reason=no-indirect-graphics-command",
+                    a.rcx,
+                    a.rdx,
+                    a.r8 as u32,
+                    a.r9,
+                );
+                Err(FAULT)
+            },
+        );
+        list[59] = trampoline(registry, "ListExecuteIndirect");
+    }
+
     if std::env::var_os("XENORA_PHOENIX_V36_8_RESOLVE").is_some_and(|v| v == "1") {
         let st = Arc::clone(state);
         let obs = Arc::clone(&objects);
@@ -1106,6 +2634,13 @@ pub(super) fn register_objects(
     }
     if std::env::var_os("XENORA_PHOENIX_V33B_NEW_LIST").is_some_and(|v| v == "1") {
         phoenix_v33b_console_base(&list, &mut cxx_vt, unsupported);
+        // Query slots 28-30: BeginQuery/EndQuery/ResolveQueryData (larp
+        // list.rs:2957-2959; newer_slot leaves slots <59 unshifted,
+        // list.rs:2980-2982). The remap cleared 28..55 to unsupported;
+        // wire the query handlers registered above.
+        cxx_vt[28] = trampoline(registry, "ListBeginQuery");
+        cxx_vt[29] = trampoline(registry, "ListEndQuery");
+        cxx_vt[30] = trampoline(registry, "ListResolveQueryData");
         for slot in [69usize, 70, 71, 72, 73, 74, 88, 89, 90, 91] {
             cxx_vt[slot] = unsupported;
         }
@@ -1141,6 +2676,11 @@ pub(super) fn register_objects(
             });
             cxx_vt[slot] = trampoline(registry, name);
         }
+        // R4 slot 61 (ExecuteIndirect), newer only: the >=59 shift puts
+        // it at 61 (larp list.rs:2973-2983, 3083); the handler registered
+        // with desktop slot 59 fails closed with a named diagnostic
+        // (no indirect GraphicsCommand exists yet).
+        cxx_vt[61] = trampoline(registry, "ListExecuteIndirect");
         // R4 slot 101 (DriverHintX), newer only: larp returns 0.
         {
             let obs = Arc::clone(&objects);
@@ -1247,7 +2787,10 @@ pub(super) fn register_objects(
                 move |a, _, m| {
                     let enabled = std::env::var_os("XENORA_PHOENIX_V36_2_BARRIER146")
                         .is_some_and(|v| v == "1");
-                    phoenix_v36_2_barrier146(&st, &obs, a, m, enabled)
+                    // Established admission/global recording first, then
+                    // the larp-layout transitions/scoped barriers above
+                    // (see `barrier146_with_larp_groups`).
+                    barrier146_with_larp_groups(&st, &obs, a, m, enabled)
                 },
             );
             cxx_vt[146] = trampoline(registry, "ListBarrier146X");
@@ -1832,4 +3375,292 @@ pub(super) fn register_objects(
         },
     );
     result
+}
+
+#[cfg(test)]
+mod query_slot_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn query_recorder_begin_end_retire_availability() {
+        let mut rec = QueryRecorder::default();
+        // Occlusion heap [type, count, node] = [0, 4, 0].
+        assert_eq!(
+            rec.begin(0x1000, 0x2000, [0, 4, 0], QUERY_KIND_OCCLUSION, 2),
+            QueryBeginOutcome::Admitted
+        );
+        assert_eq!(
+            rec.availability(0x2000, QUERY_KIND_OCCLUSION, 2),
+            QueryAvailability::NotReady
+        );
+        assert_eq!(
+            rec.end(0x1000, 0x2000, [0, 4, 0], QUERY_KIND_OCCLUSION, 2, 5_000_000),
+            QueryEndOutcome::Admitted
+        );
+        assert_eq!(
+            rec.availability(0x2000, QUERY_KIND_OCCLUSION, 2),
+            QueryAvailability::NotReady,
+            "ended but not retired"
+        );
+        assert_eq!(rec.retire_list(0x1000), 1);
+        assert_eq!(
+            rec.availability(0x2000, QUERY_KIND_OCCLUSION, 2),
+            QueryAvailability::Ready(QUERY_UNCOUNTED_OCCLUSION)
+        );
+        // Timestamp heap: value is the end stamp in the 100 MHz domain.
+        assert_eq!(
+            rec.begin(0x1000, 0x3000, [1, 2, 0], QUERY_KIND_TIMESTAMP, 1),
+            QueryBeginOutcome::Admitted
+        );
+        assert_eq!(
+            rec.end(0x1000, 0x3000, [1, 2, 0], QUERY_KIND_TIMESTAMP, 1, 1_000_000),
+            QueryEndOutcome::Admitted
+        );
+        assert_eq!(rec.retire_list(0x9999), 0, "another list does not retire");
+        assert_eq!(rec.retire_list(0x1000), 1);
+        assert_eq!(
+            rec.availability(0x3000, QUERY_KIND_TIMESTAMP, 1),
+            QueryAvailability::Ready(10_000)
+        );
+        // Pipeline-statistics heap: first word 0, 88-byte results.
+        assert_eq!(
+            rec.begin(0x1000, 0x4000, [2, 1, 0], QUERY_KIND_PIPELINE_STATISTICS, 0),
+            QueryBeginOutcome::Admitted
+        );
+        assert_eq!(
+            rec.end(0x1000, 0x4000, [2, 1, 0], QUERY_KIND_PIPELINE_STATISTICS, 0, 123),
+            QueryEndOutcome::Admitted
+        );
+        assert_eq!(rec.retire_list(0x1000), 1);
+        assert_eq!(
+            rec.availability(0x4000, QUERY_KIND_PIPELINE_STATISTICS, 0),
+            QueryAvailability::Ready(0)
+        );
+        assert_eq!(query_result_stride(QUERY_KIND_PIPELINE_STATISTICS), 88);
+        assert_eq!(query_result_stride(QUERY_KIND_TIMESTAMP), 8);
+    }
+
+    #[test]
+    fn query_recorder_reject_and_rebegin_semantics() {
+        let mut rec = QueryRecorder::default();
+        let desc = [0, 2, 0]; // occlusion heap
+        assert_eq!(
+            rec.begin(1, 9, desc, QUERY_KIND_TIMESTAMP, 0),
+            QueryBeginOutcome::IgnoredKindMismatch
+        );
+        assert_eq!(
+            rec.begin(1, 9, desc, QUERY_KIND_OCCLUSION, 7),
+            QueryBeginOutcome::IgnoredBadIndex
+        );
+        assert_eq!(
+            rec.begin(1, 9, desc, QUERY_KIND_OCCLUSION, 0),
+            QueryBeginOutcome::Admitted
+        );
+        assert_eq!(
+            rec.begin(1, 9, desc, QUERY_KIND_OCCLUSION, 0),
+            QueryBeginOutcome::Rebegun
+        );
+        // End without a begin on this list: fallback, pending retire
+        // (larp query.rs:472-477).
+        assert_eq!(
+            rec.end(2, 9, desc, QUERY_KIND_BINARY_OCCLUSION, 1, 10),
+            QueryEndOutcome::EndedWithoutBegin
+        );
+        assert_eq!(
+            rec.availability(9, QUERY_KIND_BINARY_OCCLUSION, 1),
+            QueryAvailability::NotReady
+        );
+        assert_eq!(
+            rec.availability(0xdead, QUERY_KIND_OCCLUSION, 0),
+            QueryAvailability::UnknownHeap
+        );
+        // Slot 0 was re-begun and is still open, not ready.
+        assert_eq!(
+            rec.availability(9, QUERY_KIND_OCCLUSION, 0),
+            QueryAvailability::NotReady
+        );
+    }
+
+    #[test]
+    fn query_recorder_close_then_reset_retires() {
+        let mut rec = QueryRecorder::default();
+        let desc = [0, 2, 0];
+        assert_eq!(
+            rec.begin(5, 9, desc, QUERY_KIND_OCCLUSION, 0),
+            QueryBeginOutcome::Admitted
+        );
+        assert_eq!(
+            rec.begin(5, 9, desc, QUERY_KIND_OCCLUSION, 1),
+            QueryBeginOutcome::Admitted
+        );
+        assert_eq!(
+            rec.end(5, 9, desc, QUERY_KIND_OCCLUSION, 1, 10),
+            QueryEndOutcome::Admitted
+        );
+        // Close with slot 0 still open: ended-pending (larp close).
+        assert_eq!(rec.close_list(5, 10), 1);
+        assert_eq!(
+            rec.availability(9, QUERY_KIND_OCCLUSION, 0),
+            QueryAvailability::NotReady
+        );
+        // A fresh begin of slot 0 on another list supersedes the pending
+        // slot; resetting list 5 retires only slot 1.
+        assert_eq!(
+            rec.begin(6, 9, desc, QUERY_KIND_OCCLUSION, 0),
+            QueryBeginOutcome::Admitted
+        );
+        assert_eq!(rec.on_list_reset(5), (1, 0));
+        assert_eq!(
+            rec.availability(9, QUERY_KIND_OCCLUSION, 1),
+            QueryAvailability::Ready(QUERY_UNCOUNTED_OCCLUSION)
+        );
+        assert_eq!(
+            rec.availability(9, QUERY_KIND_OCCLUSION, 0),
+            QueryAvailability::NotReady
+        );
+        // Resetting list 6 drops its never-ended open.
+        assert_eq!(rec.on_list_reset(6), (0, 1));
+    }
+
+    #[test]
+    fn query_handlers_gate_resolve_until_retire() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            create_xbox_device_object(&state, &objects, &mut m, &DEVICE, 0x10050).unwrap(),
+            0
+        );
+        let dev = m.read_u64(0x10050).unwrap();
+        // Timestamp query heap with 2 slots (CLXXI creation, direct call
+        // as in query_signature.rs tests; the env gate is on the service).
+        m.write_u32(0x10000, 1).unwrap();
+        m.write_u32(0x10004, 2).unwrap();
+        m.write_u32(0x10008, 0).unwrap();
+        m.write_bytes(0x10020, &CLXXI_QUERY_HEAP_IID).unwrap();
+        let vt = [0x1234u64; 8];
+        assert_eq!(
+            clxxi_create_query_heap(
+                &objects,
+                &vt,
+                &Win64Args {
+                    rcx: dev,
+                    rdx: 0x10000,
+                    r8: 0x10020,
+                    r9: 0x10040,
+                    rsp: 0,
+                },
+                &mut m
+            )
+            .unwrap(),
+            0
+        );
+        let heap = m.read_u64(0x10040).unwrap();
+        assert_ne!(heap, 0);
+        // A list object and a CPU-mapped destination resource.
+        let (list, dest_res) = {
+            let mut o = objects.lock().unwrap();
+            let list = allocate(&mut m, &mut o, Kind::List, GraphicsHandle::NULL, Some(dev), &vt)
+                .unwrap()
+                .unwrap();
+            let dest_res =
+                allocate(&mut m, &mut o, Kind::Resource, GraphicsHandle::NULL, Some(dev), &vt)
+                    .unwrap()
+                    .unwrap();
+            o.0.get_mut(&dest_res).unwrap().resource = Some(ResourceInfo {
+                bytes: 4096,
+                upload: Some(0x10400),
+                dimension: ResourceDimension::Buffer,
+                width: 4096,
+                height: 1,
+                mip_levels: 1,
+                format: 0,
+                initial_state: 0,
+                device_ptr: dev,
+                maps: 0,
+            });
+            (list, dest_res)
+        };
+        let recorder = Arc::new(Mutex::new(QueryRecorder::default()));
+        // A non-list BeginQuery faults like the other list handlers here.
+        assert!(
+            list_begin_query(
+                &recorder,
+                &objects,
+                &Win64Args {
+                    rcx: 0x7777,
+                    rdx: heap,
+                    r8: 2,
+                    r9: 1,
+                    rsp: 0,
+                }
+            )
+            .is_err()
+        );
+        // An unknown heap is ignored, not trapped (boot may poll queries).
+        assert_eq!(
+            list_begin_query(
+                &recorder,
+                &objects,
+                &Win64Args {
+                    rcx: list,
+                    rdx: 0x7777,
+                    r8: 2,
+                    r9: 1,
+                    rsp: 0,
+                }
+            )
+            .unwrap(),
+            0
+        );
+        // Begin/End slot 1 as a timestamp query.
+        let qargs = Win64Args {
+            rcx: list,
+            rdx: heap,
+            r8: u64::from(QUERY_KIND_TIMESTAMP),
+            r9: 1,
+            rsp: 0,
+        };
+        assert_eq!(list_begin_query(&recorder, &objects, &qargs).unwrap(), 0);
+        assert_eq!(list_end_query(&recorder, &objects, &qargs).unwrap(), 0);
+        // Resolve slots 0..2 into the mapped destination: slot 1 is ended
+        // but not retired, so its word must stay untouched.
+        m.write_u64(0x10408, 0xdead).unwrap();
+        let rsp = 0x10300u64;
+        m.write_u64(rsp + 40, 2).unwrap(); // count (arg4)
+        m.write_u64(rsp + 48, dest_res).unwrap(); // destination (arg5)
+        m.write_u64(rsp + 56, 0).unwrap(); // aligned offset (arg6)
+        let rargs = Win64Args {
+            rcx: list,
+            rdx: heap,
+            r8: u64::from(QUERY_KIND_TIMESTAMP),
+            r9: 0,
+            rsp,
+        };
+        assert_eq!(
+            list_resolve_query_data(&recorder, &objects, &rargs, &mut m).unwrap(),
+            0
+        );
+        assert_eq!(m.read_u64(0x10408).unwrap(), 0xdead, "not-ready until retire");
+        // Retire via the same transition the ListReset arms run.
+        assert_eq!(recorder.lock().unwrap().on_list_reset(list), (1, 0));
+        let ready = recorder
+            .lock()
+            .unwrap()
+            .availability(heap, QUERY_KIND_TIMESTAMP, 1);
+        let QueryAvailability::Ready(value) = ready else {
+            panic!("expected ready availability, got {ready:?}");
+        };
+        assert_eq!(
+            list_resolve_query_data(&recorder, &objects, &rargs, &mut m).unwrap(),
+            0
+        );
+        assert_eq!(m.read_u64(0x10408).unwrap(), value);
+    }
 }

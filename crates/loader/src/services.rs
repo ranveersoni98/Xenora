@@ -6275,20 +6275,6 @@ pub(crate) mod handlers {
         if attrs != 0 {
             return context.state.fail(teb, ERROR_NOT_SUPPORTED, 0);
         }
-        if name != 0 {
-            return super::file_mapping::create_named_mapping203(
-                context.state,
-                context.memory,
-                teb,
-                file,
-                attrs,
-                protect,
-                size_high,
-                size_low,
-                name,
-                false,
-            );
-        }
         let _ = attrs;
         super::file_mapping::create_file_mapping_typed(
             context.state,

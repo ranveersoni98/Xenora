@@ -1490,11 +1490,6 @@ pub(super) fn register_named_event200(
 }
 
 // Named kernel-object namespace collision check for paging-file mappings.
-pub(super) fn named_waitable_exists203(o: &ObjectState, s: &ServicesState, name: &str) -> bool {
-    find_named_mutex(o, s, name).is_some()
-        || find_semaphore(o, s, name).is_some()
-        || find_named_event200(o, s, name).is_some()
-}
 
 const ERROR_INVALID_NAME: u32 = 123;
 

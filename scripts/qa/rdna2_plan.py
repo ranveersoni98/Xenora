@@ -90,7 +90,7 @@ def load_inventories(root: Path) -> dict[str, Any]:
     identified = sc["load_snapshot"](root)
     # The root registry includes per-family files; merge them as the coverage report does.
     registry = sc["load_registry"](root / sc["REGISTRY"])
-    decoder = sc["parse_decoder"]((root / sc["DECODER"]).read_text(encoding="utf-8"))
+    decoder = sc["parse_decoder"](sc["decoder_source"](root))
     generated = sc["parse_generated"]((root / sc["GENERATED"]).read_text(encoding="utf-8"))
     decoder_forms = set(decoder) | set(generated)
     declared, rules = sc["read_declarations"](registry, identified)

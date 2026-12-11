@@ -22,7 +22,9 @@ jobs:
   native-rust:
     name: ARM64 CPU and build checks
     runs-on: macos-26
-    timeout-minutes: 15
+    # The job builds the whole workspace from a cold target. The limit guards
+    # against a hang, it is not a performance gate: leave room above a full run.
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 3
       PYTHONDONTWRITEBYTECODE: 1

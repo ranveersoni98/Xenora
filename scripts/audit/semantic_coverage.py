@@ -17,6 +17,11 @@ ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT = Path("crates/isa/data/rdna2.jsonl")
 REGISTRY = Path("crates/isa/semantics/rdna2.toml")
 DECODER = Path("crates/decoder/src/lib.rs")
+# The decoder is split: lib.rs includes lib_parts/*.rs, and the
+# HANDWRITTEN_FORMS table lives in lib_parts/vop3.rs since the file-split
+# refactor (a81a6e59c). The parser still requires exactly one declaration
+# and one SEMANTIC_FORMS total across the combined decoder sources.
+DECODER_PARTS = Path("crates/decoder/src/lib_parts")
 GENERATED = Path("crates/isa/src/semantics_gen.rs")
 STATUS = Path("docs/status.toml")
 REPORT = Path("docs/shaders/semantic-coverage.md")
@@ -113,6 +118,15 @@ def parse_decoder(source):
             raise ValueError(f"{DECODER}:{number}: duplicate form {key}")
         forms.add(key)
     raise ValueError(f"{DECODER}: unterminated SEMANTIC_FORMS")
+
+
+def decoder_source(root):
+    """Combined decoder sources: lib.rs plus the lib_parts files it includes."""
+    return "\n".join(
+        [(root / DECODER).read_text(encoding="utf-8")]
+        + [part.read_text(encoding="utf-8")
+           for part in sorted((root / DECODER_PARTS).glob("*.rs"))]
+    )
 
 
 GENERATED_HEADER = re.compile(r"pub const FORM_IDS: \[\(&str, EncodingFamily\); (\d+)\] = \[")
@@ -335,7 +349,7 @@ def main():
     try:
         identified = load_snapshot(ROOT)
         registry = load_registry(ROOT / REGISTRY)
-        decoder = parse_decoder((ROOT / DECODER).read_text(encoding="utf-8")) | parse_generated(
+        decoder = parse_decoder(decoder_source(ROOT)) | parse_generated(
             (ROOT / GENERATED).read_text(encoding="utf-8"))
         status = tomllib.loads((ROOT / STATUS).read_text(encoding="utf-8"))
         report = render_report(*collect_coverage(identified, registry, decoder, status)).encode()

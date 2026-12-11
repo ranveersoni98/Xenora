@@ -34169,6 +34169,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "FenceCompletedCell"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "FenceSetEvent"
     },
     {
@@ -34180,6 +34190,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "FenceSignal"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FrameStatisticsX"
     },
     {
       "data_import": false,
@@ -34259,6 +34279,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ListBeginEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ListClearDsv"
     },
     {
@@ -34309,7 +34339,47 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ListCopyResourceX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ListCopyTextureRegion"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListCopyTextureRegionX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListDepthBounds"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListDispatch"
     },
     {
       "data_import": false,
@@ -34379,6 +34449,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ListEndEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListGetType"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ListReset"
     },
     {
@@ -34430,6 +34520,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ListSetIndexBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListSetMarker"
     },
     {
       "data_import": false,
@@ -34590,6 +34690,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ObjectSetName"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PhoenixV371StencilRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PhoenixV372BlendFactor"
     },
     {
       "data_import": false,
@@ -40935,15 +41055,15 @@
   "summary": {
     "aliases": 1341,
     "api_set_aliases": 1051,
-    "canonical_services": 2632,
+    "canonical_services": 2644,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 447,
     "implicit_status_services": 19,
     "libraries": 123,
-    "manual_services": 1455,
+    "manual_services": 1467,
     "ordinal_aliases": 47,
-    "partial": 2071,
+    "partial": 2083,
     "structural_consistency_findings": 150,
     "stub": 114,
     "typed_registry_entries": 1177,

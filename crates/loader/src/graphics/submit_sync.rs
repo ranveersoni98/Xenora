@@ -551,6 +551,9 @@ impl GraphicsContext {
             GraphicsCommand::PhoenixV372BlendFactor { factor } => {
                 st.blend_factor = *factor;
             }
+            GraphicsCommand::PhoenixV373QuadMask { mask } => {
+                st.quad_mask = *mask;
+            }
             GraphicsCommand::PhoenixV368DepthTarget { depth } => {
                 st.depth_target = *depth;
                 st.pending_clear = false;

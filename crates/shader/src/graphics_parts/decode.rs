@@ -655,6 +655,39 @@ pub fn compile_graphics_with_stage_abi(
     vertex_abi: &GraphicsAbi,
     pixel_abi: &GraphicsAbi,
 ) -> Result<CompiledShader, CompileError> {
+    compile_graphics_with_stage_abi_and_enabled_color_targets(
+        architecture,
+        vertex,
+        pixel,
+        vertex_abi,
+        pixel_abi,
+        None,
+    )
+}
+
+/// Translate a linked pipeline against an optional enabled-color-target
+/// mask (bit N set: guest render target N is enabled, as in a snapshot of
+/// the CB_SHADER_MASK register).
+///
+/// `None` preserves the historical contract byte-for-byte: the pixel stage
+/// must export a contiguous MRT0..MRTn-1 set. `Some(mask)` admits sparse
+/// guest-indexed exports (for example MRT0 and MRT2 under mask `0b101`):
+/// each present export is emitted at its guest target index
+/// (`[[color(N)]]` with N equal to the export index), an export whose
+/// target bit is clear in the mask is refused, and enabled targets with
+/// no export get no output field (direct subset mapping). A zero mask or
+/// bits above MRT3 are refused rather than guessed at. The mask is
+/// caller-supplied; this translator does not read any guest register, so
+/// plumbing an actual CB_SHADER_MASK snapshot into this argument is the
+/// caller's responsibility.
+pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
+    architecture: Architecture,
+    vertex: &[u8],
+    pixel: &[u8],
+    vertex_abi: &GraphicsAbi,
+    pixel_abi: &GraphicsAbi,
+    enabled_color_targets: Option<u8>,
+) -> Result<CompiledShader, CompileError> {
     validate_graphics_abi(vertex_abi)?;
     validate_graphics_abi(pixel_abi)?;
     for cb in &pixel_abi.constant_buffers {
@@ -692,29 +725,51 @@ pub fn compile_graphics_with_stage_abi(
         .fold(0u8, |mask, (index, export)| {
             mask | u8::from(export.is_some()) << index
         });
-    if color_mask & 1 == 0 {
-        return Err(CompileError::GraphicsLink {
-            reason: "pixel stage requires an MRT0 export",
-        });
+    match enabled_color_targets {
+        None => {
+            if color_mask & 1 == 0 {
+                return Err(CompileError::GraphicsLink {
+                    reason: "pixel stage requires an MRT0 export",
+                });
+            }
+            if color_mask & (color_mask + 1) != 0 {
+                return Err(CompileError::GraphicsLink {
+                    reason: "pixel MRT exports must be contiguous from MRT0",
+                });
+            }
+        }
+        Some(mask) => {
+            if mask == 0 {
+                return Err(CompileError::GraphicsLink {
+                    reason: "enabled color target mask is empty; sparse MRT routing is ambiguous",
+                });
+            }
+            if mask & !0x0f != 0 {
+                return Err(CompileError::GraphicsLink {
+                    reason: "enabled color target mask exceeds MRT0-MRT3",
+                });
+            }
+            if color_mask == 0 {
+                return Err(CompileError::GraphicsLink {
+                    reason: "pixel stage requires a color MRT export",
+                });
+            }
+            if color_mask & !mask != 0 {
+                return Err(CompileError::GraphicsLink {
+                    reason: "pixel MRT export targets a render target disabled by CB_SHADER_MASK",
+                });
+            }
+        }
     }
-    if color_mask & (color_mask + 1) != 0 {
-        return Err(CompileError::GraphicsLink {
-            reason: "pixel MRT exports must be contiguous from MRT0",
-        });
-    }
-    let color_count = usize::from(color_mask.count_ones() as u8);
-    let final_export_offset = pixel.colors[..color_count]
+    let final_export_offset = pixel
+        .colors
         .iter()
         .flatten()
         .chain(&pixel.depth)
         .map(|export| export.offset)
         .max()
-        .expect("contiguous color export");
-    for export in pixel.colors[..color_count]
-        .iter()
-        .flatten()
-        .chain(&pixel.depth)
-    {
+        .expect("present color or depth export");
+    for export in pixel.colors.iter().flatten().chain(&pixel.depth) {
         if export.done != (export.offset == final_export_offset) {
             return Err(CompileError::GraphicsLink {
                 reason: "pixel DONE must be set only on the final MRT or MRTZ export",
@@ -922,8 +977,10 @@ pub fn compile_graphics_with_stage_abi(
         }
     }
     msl.push_str("    return output;\n}\n\nstruct PixelOutput {\n");
-    for index in 0..color_count {
-        let _ = writeln!(msl, "    float4 color{index} [[color({index})]];");
+    for (index, export) in pixel.colors.iter().enumerate() {
+        if export.is_some() {
+            let _ = writeln!(msl, "    float4 color{index} [[color({index})]];");
+        }
     }
     if pixel.depth.is_some() {
         msl.push_str("    float depth [[depth(any)]];\n");
@@ -1025,4 +1082,155 @@ pub fn compile_graphics_with_stage_abi(
         compute_output: None,
         used_sampler_slots,
     })
+}
+
+#[cfg(test)]
+mod sparse_mrt_tests {
+    use crate::Architecture;
+
+    use super::{
+        CompileError, GraphicsAbi, compile_graphics_with_stage_abi,
+        compile_graphics_with_stage_abi_and_enabled_color_targets,
+    };
+
+    // Byte encodings follow the x9-constant-vs / x9-constant-ps /
+    // x9-mrt-ps fixtures: the two leading moves initialize v8/v9, each
+    // export is an uncompressed VM-marked word pair (target bits step by
+    // 0x10 per MRT index, DONE adds 0x08), and s_endpgm terminates.
+    const VERTEX: [u32; 3] = [0xf800_08cf, 0x0302_0100, 0xbf81_0000];
+    const PIXEL_PREFIX: [u32; 2] = [0x7e10_02f2, 0x7e12_0280];
+    const MRT0: [u32; 2] = [0xf800_100f, 0x0809_0908];
+    const MRT1: [u32; 2] = [0xf800_101f, 0x0809_0809];
+    const MRT2_DONE: [u32; 2] = [0xf800_182f, 0x0808_0909];
+    const END: u32 = 0xbf81_0000;
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    fn pixel(exports: &[u32]) -> Vec<u8> {
+        let mut words = PIXEL_PREFIX.to_vec();
+        words.extend_from_slice(exports);
+        words.push(END);
+        bytes(&words)
+    }
+
+    fn compile(pixel: &[u8], mask: Option<u8>) -> Result<crate::CompiledShader, CompileError> {
+        let synthetic = GraphicsAbi::synthetic();
+        compile_graphics_with_stage_abi_and_enabled_color_targets(
+            Architecture::Gfx1030,
+            &bytes(&VERTEX),
+            pixel,
+            &synthetic,
+            &synthetic,
+            mask,
+        )
+    }
+
+    #[test]
+    fn sparse_mrt_exports_route_to_guest_color_indices_under_mask() {
+        let mut sparse = MRT0.to_vec();
+        sparse.extend_from_slice(&MRT2_DONE);
+        let compiled =
+            compile(&pixel(&sparse), Some(0b101)).expect("mrt0+mrt2 under mask 0b101 compiles");
+        assert!(
+            compiled.msl.contains("float4 color0 [[color(0)]]"),
+            "{}",
+            compiled.msl
+        );
+        assert!(
+            compiled.msl.contains("float4 color2 [[color(2)]]"),
+            "{}",
+            compiled.msl
+        );
+        assert!(!compiled.msl.contains("[[color(1)]]"), "{}", compiled.msl);
+        assert!(!compiled.msl.contains("[[color(3)]]"), "{}", compiled.msl);
+        assert!(
+            compiled.ir.contains("export.f32x4 mrt0,"),
+            "{}",
+            compiled.ir
+        );
+        assert!(
+            compiled.ir.contains("export.f32x4 mrt2,"),
+            "{}",
+            compiled.ir
+        );
+
+        // Without a mask the historical contiguity refusal is unchanged.
+        let error = compile(&pixel(&sparse), None).unwrap_err();
+        assert!(
+            matches!(error, CompileError::GraphicsLink { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("contiguous"), "{error}");
+        let legacy = compile_graphics_with_stage_abi(
+            Architecture::Gfx1030,
+            &bytes(&VERTEX),
+            &pixel(&sparse),
+            &GraphicsAbi::synthetic(),
+            &GraphicsAbi::synthetic(),
+        )
+        .unwrap_err();
+        assert_eq!(legacy.to_string(), error.to_string());
+
+        // A superset mask still maps the present subset directly.
+        let subset = compile(&pixel(&sparse), Some(0b1111)).expect("subset exports compile");
+        assert!(
+            subset.msl.contains("float4 color2 [[color(2)]]"),
+            "{}",
+            subset.msl
+        );
+        assert!(!subset.msl.contains("[[color(1)]]"), "{}", subset.msl);
+
+        // MRT0 is not required when the mask enables only a later target.
+        let only_mrt2 = compile(&pixel(&MRT2_DONE), Some(0b100)).expect("mrt2-only compiles");
+        assert!(
+            only_mrt2.msl.contains("float4 color2 [[color(2)]]"),
+            "{}",
+            only_mrt2.msl
+        );
+        assert!(!only_mrt2.msl.contains("[[color(0)]]"), "{}", only_mrt2.msl);
+    }
+
+    #[test]
+    fn contiguous_mrt_output_is_identical_with_and_without_mask() {
+        let mut contiguous = MRT0.to_vec();
+        contiguous.extend_from_slice(&MRT1);
+        contiguous.extend_from_slice(&MRT2_DONE);
+        let ps = pixel(&contiguous);
+        let without_mask = compile(&ps, None).expect("contiguous exports compile");
+        let with_mask = compile(&ps, Some(0b111)).expect("contiguous exports compile");
+        assert_eq!(without_mask.msl, with_mask.msl);
+        assert_eq!(without_mask.ir, with_mask.ir);
+        for index in 0..3 {
+            assert!(
+                without_mask
+                    .msl
+                    .contains(&format!("float4 color{index} [[color({index})]]")),
+                "{}",
+                without_mask.msl
+            );
+        }
+    }
+
+    #[test]
+    fn exports_for_disabled_targets_and_bad_masks_are_refused() {
+        let mut sparse = MRT0.to_vec();
+        sparse.extend_from_slice(&MRT2_DONE);
+        let disabled = compile(&pixel(&sparse), Some(0b001)).unwrap_err();
+        assert!(
+            matches!(disabled, CompileError::GraphicsLink { .. }),
+            "{disabled}"
+        );
+        assert!(
+            disabled.to_string().contains("disabled by CB_SHADER_MASK"),
+            "{disabled}"
+        );
+
+        let empty = compile(&pixel(&sparse), Some(0)).unwrap_err();
+        assert!(empty.to_string().contains("mask is empty"), "{empty}");
+
+        let wide = compile(&pixel(&sparse), Some(0b1_0000)).unwrap_err();
+        assert!(wide.to_string().contains("exceeds MRT0-MRT3"), "{wide}");
+    }
 }

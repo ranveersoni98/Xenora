@@ -603,6 +603,22 @@ impl GraphicsContext {
             .push(GraphicsCommand::PhoenixV372BlendFactor { factor });
         Ok(())
     }
+    pub(crate) fn phoenix_v373_record_quad_mask(
+        &mut self,
+        list: GraphicsHandle,
+        mask: u64,
+    ) -> Result<(), GraphicsError> {
+        let c = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !c.is_recording || c.list_type != CommandListType::Direct {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        c.commands
+            .push(GraphicsCommand::PhoenixV373QuadMask { mask });
+        Ok(())
+    }
     pub(crate) fn phoenix_v368_validate_single_attachment(
         &self,
         device: GraphicsHandle,
@@ -1455,6 +1471,7 @@ impl GraphicsContext {
                 stencil_state: plan.stencil_state,
                 stencil_reference: st.stencil_reference,
                 blend_factor: st.blend_factor,
+                quad_mask: st.quad_mask,
             })?;
             if pixels.len() != total {
                 return Err(GraphicsError::InvalidDescriptor);
@@ -1544,6 +1561,7 @@ impl GraphicsContext {
                 stencil_state: plan.stencil_state,
                 stencil_reference: st.stencil_reference,
                 blend_factor: st.blend_factor,
+                quad_mask: st.quad_mask,
             })?;
             if pixels.len() != total {
                 return Err(GraphicsError::BackendError(
@@ -1625,6 +1643,7 @@ impl GraphicsContext {
             stencil_state: plan.stencil_state,
             stencil_reference: st.stencil_reference,
             blend_factor: st.blend_factor,
+            quad_mask: st.quad_mask,
         })?;
         if pixels.len() != total {
             return Err(GraphicsError::BackendError(

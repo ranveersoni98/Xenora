@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Bounded `[ffx-no-provider]` diagnostics in the FidelityFX loader stub (`crates/loader/src/services/ffx_loader_public.rs`): `ffxCreateContext` still reports no provider (4) and `ffxDispatch` still fails (6) with no context fabricated, but the first few failures and powers of two thereafter now say so with a call count. This makes the larp #81 shape — a guest staying on its FidelityFX/FSR path against a context that was never made, dropping every dispatch — distinguishable in logs from unrelated black frames; guest-visible results are unchanged, and Xenora does not rewrite the guest's upscaler pick. Console device slot 88 (`DeserializeComputePipelineStateX` by the #81 taxonomy) remains the generic unsupported thunk in the shared d3d12 registration and is not changed here. Not run in the authoring session (no cargo per task constraint; central compile), and no game-execution claim is made.
+
 - Clarified AURORA documentation: added the repository evidence-class legend and confidence scale, fixed the stale LZ4 evidence row and work-ledger entries, labelled per-experiment power/date conditions, printed XXH32 run-median ranges, and linked the performance, V78 and V79 records. Documentation only; no performance claim changes.
 
 - Streamed linked-block LZ4 frame match copies in bounded chunks from the preceding block's history, with boundary and maximum-offset tests; the full streaming suite passes locally (79 tests) and independent acceptance remains pending.

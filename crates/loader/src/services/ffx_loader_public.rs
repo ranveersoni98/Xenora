@@ -4,6 +4,18 @@
 //! ffxFunctions table for amd_fidelityfx_loader_xbox.dll and the PC loader.
 //! No effect provider is available: creation reports NO_PROVIDER; invalid
 //! context operations fail. No GPU work or fabricated context handles.
+//!
+//! Larp issue #81 taxonomy, applied to Xenora: a title that stays on its
+//! FidelityFX/FSR path (its own mode 7) while creation fails here dispatches
+//! against a context that was never made, so every dispatch is dropped and
+//! the scene the upscaler would write stays unwritten. Whether the guest
+//! falls back to its own upscaler (larp's mode 7 -> 6 TAA2 rewrite is larp's
+//! detour of guest code; Xenora does not rewrite guest picks) is the guest's
+//! decision. The bounded `[ffx-no-provider]` lines below exist so that shape
+//! is distinguishable in a log from unrelated black frames; they change no
+//! guest-visible result.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::GuestMemory;
 
@@ -160,6 +172,33 @@ fn create(a: &Win64Args, m: &mut GuestMemory) -> Option<u64> {
     // No provider, so no allocation callbacks and no context is created.
     Some(NO_PROVIDER)
 }
+/// Bounded failure diagnostics: the first few failures and every power of
+/// two thereafter (`n` is a post-increment call count, so 0 never logs).
+fn log_budget(n: u64) -> bool {
+    (1..=4).contains(&n) || n.is_power_of_two()
+}
+
+static CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn note_create_no_provider() {
+    let n = CREATE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if log_budget(n) {
+        eprintln!(
+            "[ffx-no-provider] ffxCreateContext call={n} hr={NO_PROVIDER} (no provider): Xenora has no FidelityFX provider and leaves the context slot untouched; a guest that keeps its FidelityFX path will dispatch into dropped calls (see module docs, larp #81 shape)"
+        );
+    }
+}
+
+fn note_dispatch_dropped() {
+    let n = DISPATCH_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if log_budget(n) {
+        eprintln!(
+            "[ffx-no-provider] ffxDispatch call={n} dropped hr={PARAM}: no context exists in Xenora, so no upscaling is performed; output depending on this dispatch is not written"
+        );
+    }
+}
+
 pub(super) fn register(registry: &mut ImportRegistry) {
     registry.register_with_status(DLL, "ffxQuery", ServiceStatus::Partial, |a, _, m| {
         Ok(query(a, m).unwrap_or(PARAM))
@@ -168,7 +207,13 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         DLL,
         "ffxCreateContext",
         ServiceStatus::Partial,
-        |a, _, m| Ok(create(a, m).unwrap_or(PARAM)),
+        |a, _, m| {
+            let code = create(a, m).unwrap_or(PARAM);
+            if code == NO_PROVIDER {
+                note_create_no_provider();
+            }
+            Ok(code)
+        },
     );
     // Creation cannot succeed in this bounded environment. Every supplied
     // context is invalid; never report destruction or dispatch success.
@@ -183,6 +228,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
     );
     registry.register_with_status(DLL, "ffxDispatch", ServiceStatus::Partial, |a, _, m| {
         let _ = (read64(m, a.rcx, 0), header(m, a.rdx));
+        note_dispatch_dropped();
         Ok(PARAM)
     });
 }
@@ -211,6 +257,21 @@ mod tests {
         assert_eq!(phase_count(960, 1920), Some(32));
         assert_eq!(phase_count(0, 1920), None);
         assert_eq!(phase_count(1920, 960), None);
+    }
+    #[test]
+    fn no_provider_log_budget_is_bounded() {
+        // Post-increment counts: the first four failures always say, then
+        // only powers of two, so a per-frame dispatch loop cannot flood.
+        assert!(!log_budget(0));
+        for n in 1..=4 {
+            assert!(log_budget(n), "{n}");
+        }
+        for n in [5u64, 6, 7, 9, 15, 17] {
+            assert!(!log_budget(n), "{n}");
+        }
+        for n in [8u64, 16, 1024] {
+            assert!(log_budget(n), "{n}");
+        }
     }
     #[test]
     fn wave24_jitter_sequence() {

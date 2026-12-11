@@ -72,6 +72,14 @@ impl GuestMemory {
     /// a mapped page and runs into an unmapped or forbidden one therefore reports
     /// the first byte of that page, as an x86 page fault reports the linear address
     /// that could not be translated or accessed.
+    ///
+    /// Two guest addresses for one span are not translated here by address
+    /// arithmetic. They are two regions whose backing is the same store
+    /// (`RegionData::PhoenixPhysical` views of one token, or shared
+    /// `RegionData::MappedView` section backing), so resolving either
+    /// address lands on the same bytes. The mapping that creates the
+    /// second region is what makes the alias exist; an address with no
+    /// such region faults instead of being rebased by a window delta.
     fn resolve(
         &self,
         address: u64,
@@ -545,5 +553,246 @@ impl GuestMemory {
             return None;
         };
         Some((bytes.as_ptr(), region.base, region_end))
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::{GuestMemory, MemoryPermissions, SparsePageStorage, Wave50Budget};
+    use std::sync::{Arc, Mutex};
+
+    const PAGE: u64 = 65536;
+    const SCRATCH: u64 = 0x100000;
+
+    /// One physical span under two guest addresses: `gpu_va` is the
+    /// placed mapping installed by `cxxvii_map_physical_pages`; `cpu_va`
+    /// is a second mapping of the same three tokens installed by scatter
+    /// map. The alias identity is the shared token backing, not the
+    /// numeric distance between the bases.
+    fn aliased_memory() -> (GuestMemory, u64, u64) {
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        memory.wave50_limits = Some(Wave50Budget {
+            logical: 64 * 1024 * 1024,
+            resident: 16 * 1024 * 1024,
+        });
+        memory
+            .map_region(SCRATCH, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(SCRATCH, 3).unwrap();
+        assert_eq!(
+            memory.cxiv_allocate_pages(0x280, SCRATCH, SCRATCH + 0x100),
+            Ok(3)
+        );
+        let tokens: Vec<u64> = (0..3u64)
+            .map(|i| memory.read_u64(SCRATCH + 0x100 + i * 8).unwrap())
+            .collect();
+
+        let gpu_va = memory.cxxvi_reserve_placeholder(3 * PAGE).unwrap();
+        memory
+            .cxxvi_replace_placeholder(gpu_va, 3 * PAGE, 0x1004)
+            .unwrap();
+        assert_eq!(
+            memory.cxxvii_map_physical_pages(gpu_va, 3, SCRATCH + 0x100),
+            Ok(gpu_va)
+        );
+
+        let cpu_va = memory.wave48_reserve_gpu_va(0, 3 * PAGE).unwrap();
+        for (i, &token) in tokens.iter().enumerate() {
+            memory
+                .write_u64(
+                    SCRATCH + 0x200 + i as u64 * 8,
+                    cpu_va + i as u64 * PAGE,
+                )
+                .unwrap();
+            memory
+                .write_u64(SCRATCH + 0x300 + i as u64 * 8, token)
+                .unwrap();
+        }
+        assert_ne!(cpu_va, gpu_va);
+        assert_eq!(
+            memory.phoenix_scatter_map(SCRATCH + 0x200, 3, SCRATCH + 0x300),
+            Ok(())
+        );
+        (memory, gpu_va, cpu_va)
+    }
+
+    #[test]
+    fn alias_physical_guest_accesses_cohere_between_windows() {
+        let (mut memory, gpu_va, cpu_va) = aliased_memory();
+
+        // Sized guest accesses through the CPU window, read back at the
+        // GPU VA a guest-backed texture descriptor names.
+        memory.guest_write_u8(cpu_va, 0xa1).unwrap();
+        memory.guest_write_u16(cpu_va + 8, 0xb2c3).unwrap();
+        memory.guest_write_u32(cpu_va + 16, 0xd4e5_f607).unwrap();
+        memory
+            .guest_write_u64(cpu_va + 24, 0x8899_aabb_ccdd_eeff)
+            .unwrap();
+        assert_eq!(memory.guest_read_u8(gpu_va).unwrap(), 0xa1);
+        assert_eq!(memory.guest_read_u16(gpu_va + 8).unwrap(), 0xb2c3);
+        assert_eq!(memory.guest_read_u32(gpu_va + 16).unwrap(), 0xd4e5_f607);
+        assert_eq!(
+            memory.guest_read_u64(gpu_va + 24).unwrap(),
+            0x8899_aabb_ccdd_eeff
+        );
+        let mut at_gpu = [0u8; 32];
+        memory.read_bytes(gpu_va, &mut at_gpu).unwrap();
+        assert_eq!(at_gpu[0], 0xa1);
+        assert_eq!(
+            u16::from_le_bytes(at_gpu[8..10].try_into().unwrap()),
+            0xb2c3
+        );
+
+        // And the other direction: a write at the GPU VA is a CPU read.
+        memory
+            .guest_write_u64(gpu_va + 32, 0x0123_4567_89ab_cdef)
+            .unwrap();
+        assert_eq!(
+            memory.read_u64(cpu_va + 32).unwrap(),
+            0x0123_4567_89ab_cdef
+        );
+
+        // An unaligned span crossing the 64 KiB view seam, through both
+        // the contiguous fast path and the checked resolver.
+        let mut block = [0u8; 32];
+        for (i, byte) in block.iter_mut().enumerate() {
+            *byte = (i + 1) as u8;
+        }
+        memory.write_bytes(cpu_va + PAGE - 16, &block).unwrap();
+        let mut observed = [0u8; 32];
+        memory
+            .read_bytes(gpu_va + PAGE - 16, &mut observed)
+            .unwrap();
+        assert_eq!(observed, block);
+        memory
+            .write_u64_bypass(cpu_va + PAGE - 4, 0xfeed_face_cafe_f00d)
+            .unwrap();
+        assert_eq!(
+            memory.read_u64_bypass(gpu_va + PAGE - 4).unwrap(),
+            0xfeed_face_cafe_f00d
+        );
+
+        // Sparse fill through one window is visible through the other.
+        assert!(memory.is_sparse_fill_span(cpu_va, PAGE));
+        memory
+            .wave51_fill_bytes(cpu_va + 2 * PAGE, PAGE, 0x5a)
+            .unwrap();
+        assert_eq!(memory.read_u8(gpu_va + 2 * PAGE).unwrap(), 0x5a);
+        assert_eq!(memory.read_u8(gpu_va + 3 * PAGE - 1).unwrap(), 0x5a);
+        memory
+            .wave51_fill_bytes(gpu_va + 2 * PAGE, PAGE, 0)
+            .unwrap();
+        assert_eq!(memory.read_u8(cpu_va + 2 * PAGE + 99).unwrap(), 0);
+
+        // Both windows validate as live physical spans. Placed physical
+        // backing is admitted that way, not as sparse committed backing.
+        assert!(memory.can_read(cpu_va, (3 * PAGE) as usize));
+        assert!(memory.can_write(gpu_va, (3 * PAGE) as usize));
+        assert!(memory
+            .validate_access(cpu_va, (3 * PAGE) as usize, "write")
+            .is_ok());
+        assert!(memory.cxxviii_is_physical_span(cpu_va, 3 * PAGE));
+        assert!(memory.cxxviii_is_physical_span(gpu_va, 3 * PAGE));
+        assert_eq!(memory.clxxvii_sparse_backing(cpu_va, PAGE), None);
+        assert_eq!(memory.clxxvii_sparse_backing(gpu_va, PAGE), None);
+    }
+
+    #[test]
+    fn alias_missing_window_and_past_end_do_not_invent_a_mapping() {
+        let (mut memory, gpu_va, cpu_va) = aliased_memory();
+        memory
+            .write_u64(gpu_va, 0x1122_3344_5566_7788)
+            .unwrap();
+
+        // 0x600000000 below the GPU VA is where a decoder window sits
+        // relative to the texture on the console in larp's trace.
+        // Xenora never established a region there, so access faults
+        // there: aliasing comes from a second mapping of the same
+        // backing, not from rebasing by a window delta.
+        let missing = gpu_va - 0x6_0000_0000;
+        assert!(memory.read_u64(missing).is_err());
+        assert!(memory.write_u64(missing, 0xdead).is_err());
+        assert!(memory.guest_write_u64(missing, 0xdead).is_err());
+        assert_eq!(
+            memory.read_u64(gpu_va).unwrap(),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(
+            memory.read_u64(cpu_va).unwrap(),
+            0x1122_3344_5566_7788
+        );
+
+        // A span that runs past a window's end fails whole, leaving
+        // the bytes before the end untouched at both windows.
+        let sentinel = 0xaabb_ccdd_eeff_0011u64;
+        memory.write_u64(cpu_va + 3 * PAGE - 8, sentinel).unwrap();
+        assert!(!memory.can_write(cpu_va + 3 * PAGE - 1, 2));
+        assert!(memory
+            .write_bytes(cpu_va + 3 * PAGE - 4, &[0xff; 8])
+            .is_err());
+        assert_eq!(memory.read_u64(cpu_va + 3 * PAGE - 8).unwrap(), sentinel);
+        assert_eq!(memory.read_u64(gpu_va + 3 * PAGE - 8).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn alias_sparse_committed_span_is_single_va_not_physical() {
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        memory.wave50_limits = Some(Wave50Budget {
+            logical: 64 * 1024 * 1024,
+            resident: 16 * 1024 * 1024,
+        });
+        let base = memory.wave49_commit_gpu_va(PAGE).unwrap();
+        memory
+            .guest_write_u64(base + 8, 0x0123_4567_89ab_cdef)
+            .unwrap();
+        assert_eq!(
+            memory.read_u64(base + 8).unwrap(),
+            0x0123_4567_89ab_cdef
+        );
+        // Committed sparse backing is the disjoint provenance: one VA,
+        // admitted by `clxxvii_sparse_backing`, not a physical span and
+        // not a second window onto shared token backing.
+        assert!(!memory.cxxviii_is_physical_span(base, PAGE));
+        assert_eq!(
+            memory.clxxvii_sparse_backing(base, PAGE),
+            Some((base, PAGE))
+        );
+        assert!(memory.is_sparse_fill_span(base, PAGE));
+    }
+
+    #[test]
+    fn alias_mapped_view_shared_views_cohere_through_guest_access() {
+        let mut backing = SparsePageStorage::default();
+        backing.set_len(8192);
+        let backing = Arc::new(Mutex::new(backing));
+        let mut memory = GuestMemory::new();
+        let view_a = memory
+            .map_view(
+                0x20_0000,
+                8192,
+                0,
+                Arc::clone(&backing),
+                MemoryPermissions::READ_WRITE,
+                4,
+                false,
+            )
+            .unwrap();
+        let view_b = memory
+            .map_view(
+                0x40_0000,
+                8192,
+                0,
+                Arc::clone(&backing),
+                MemoryPermissions::READ_WRITE,
+                4,
+                false,
+            )
+            .unwrap();
+        memory.guest_write_u32(view_a + 16, 0xcafe_babe).unwrap();
+        assert_eq!(memory.guest_read_u32(view_b + 16).unwrap(), 0xcafe_babe);
+        memory.guest_write_u8(view_b + 20, 0x77).unwrap();
+        assert_eq!(memory.read_u8(view_a + 20).unwrap(), 0x77);
     }
 }

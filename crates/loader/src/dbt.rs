@@ -605,7 +605,30 @@ impl DbtEngine {
         let monitor_pressure = self.cache_pressure.is_some();
         let mut next_pressure_poll = 0usize;
 
+        // Env-gated guest watchpoints for the wave-38 descriptor-gate
+        // investigation: dump the 14-byte RAGE descriptor at the guest
+        // constructor (0x15501f4a0) and validator (0x151d78140) entries.
+        let watch_validator = std::env::var_os("XENORA_VALIDATOR_WATCH").is_some();
         while instructions_count < max_instructions {
+            if watch_validator
+                && matches!(cpu.rip, 0x151d_78140 | 0x1550_1f4a0)
+            {
+                let tag = if cpu.rip == 0x151d_78140 {
+                    "VALIDATOR"
+                } else {
+                    "CTOR"
+                };
+                let desc_ptr = cpu.get(crate::cpu::Register::Rcx);
+                let ret = memory
+                    .read_u64(cpu.get(crate::cpu::Register::Rsp))
+                    .unwrap_or(0);
+                let mut bytes = [0u8; 16];
+                let read = memory.read_bytes(desc_ptr, &mut bytes).is_ok();
+                eprintln!(
+                    "[validator-watch] {tag} rip={:#x} rcx={desc_ptr:#x} ret={ret:#x} read={read} bytes={:02x?}",
+                    cpu.rip, &bytes[..]
+                );
+            }
             if monitor_pressure && instructions_count >= next_pressure_poll {
                 self.poll_cache_pressure(&mut missed_slot);
                 next_pressure_poll = instructions_count.saturating_add(PRESSURE_POLL_INSTRUCTIONS);

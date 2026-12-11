@@ -82,6 +82,7 @@
                     }
                     return query(&f, lane, m, a.rdx, slot == 13);
                 }
+                let fence_handlers=f.d3d_fence.clone();
                 let lane=f.storage_batch.queues.get_mut(&a.rcx).ok_or(LIMIT)?;
                 let p=a.rcx;
                 match slot {
@@ -161,8 +162,22 @@
                         st.refs=st.refs.checked_add(1).ok_or(LIMIT)?;*entry=PENDING;
                         f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.commands.push_back(Command::Marker(a.rdx,i));auto(&mut f,m,p,&service)?;Ok(0)
                     }
+                    5=>{
+                        // SignalFence(fence, value): queue slot 5 (rcx=queue,
+                        // rdx=fence object, r8=value). The fence is retained
+                        // now and signaled in order at drain; u64::MAX is the
+                        // graphics layer's reserved value and is refused here
+                        // before any reference is taken.
+                        if lane.commands.len()>=lane.capacity{return Err(LIMIT)}
+                        let fence=a.rdx;let value=a.r8;
+                        if fence==0||value==u64::MAX{eprintln!("[DS-FENCE-REJECT] queue={p:#x} fence={fence:#x} value={value}");return Err(LIMIT)}
+                        let Some(handlers)=fence_handlers.clone() else{eprintln!("[DS-FENCE-REJECT] queue={p:#x} fence={fence:#x} value={value} no d3d12 fence handlers");return Err(LIMIT)};
+                        if !handlers.retain(fence,m){eprintln!("[DS-FENCE-REJECT] queue={p:#x} untracked fence={fence:#x} value={value}");return Err(LIMIT)}
+                        lane.commands.push_back(Command::SignalFence(fence,value));
+                        auto(&mut f,m,p,&service)?;Ok(0)
+                    },
                     6=>{drain(&mut f,m,p,false,&service)?;Ok(0)},
-                    7=>{let mut removed=0;lane.commands.retain(|cmd|match cmd{Command::Copy(r) if r.tag&a.rdx==a.r8=>{removed+=r.cost();false},_=>true});lane.bytes-=removed;Ok(0)},
+                    7=>{let mut removed=0;lane.commands.retain(|cmd|match cmd{Command::Copy(r) if super::ds_tag_matches(r.tag,a.rdx,a.r8)=>{removed+=r.cost();false},_=>true});lane.bytes-=removed;Ok(0)},
                     12 => {
                         if lane.commands.len() >= lane.capacity {
                             return Err(LIMIT);

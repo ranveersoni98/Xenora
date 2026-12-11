@@ -1,3 +1,24 @@
+/// What follows a one-letter drive prefix (`g:` in `g:\name` or
+/// `g:name`). Every drive letter names the one synthetic volume here -
+/// the package drive `G:` a title opens beside its executable spells
+/// the same root as `C:` - so the prefix is recognised for any letter,
+/// not only `c:` (`None` when the path carries no drive prefix).
+fn drive_letter_rest(path: &str) -> Option<&str> {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        .then(|| &path[2..])
+}
+
+/// The rooted form a drive prefix canonicalises to: `g:\name` anchors
+/// at the volume root exactly as `\name` does, while a drive-relative
+/// `g:name` keeps its prefix for the working-directory resolution.
+fn rooted_drive_name(path: &str) -> String {
+    match drive_letter_rest(path) {
+        Some(rest) if rest.starts_with('\\') => rest.to_owned(),
+        _ => path.to_owned(),
+    }
+}
+
 fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>, MemoryError> {
     if address == 0 {
         return Ok(None);
@@ -21,17 +42,13 @@ fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>,
                 return Ok(None);
             }
             let path = path.replace('/', "\\").to_lowercase();
-            // A drive-rooted `c:\foo` is an absolute path: it anchors at
-            // the volume root exactly as a leading separator does, so it
-            // keeps its anchor rather than collapsing into the relative
-            // `foo` - which would resolve against the working directory and
-            // stop resolving the moment the process leaves its start
-            // directory (#1342).
-            let name = match path.strip_prefix("c:\\") {
-                Some(rest) => format!("\\{rest}"),
-                None => path,
-            };
-            return Ok(Some(name));
+            // A drive-rooted `g:\foo` (any drive letter, `G:` included)
+            // is an absolute path: it anchors at the volume root exactly
+            // as a leading separator does, so it keeps its anchor rather
+            // than collapsing into the relative `foo` - which would
+            // resolve against the working directory and stop resolving
+            // the moment the process leaves its start directory (#1342).
+            return Ok(Some(rooted_drive_name(&path)));
         }
         units.push(unit);
     }
@@ -113,10 +130,11 @@ fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
 }
 
 fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
-    // A drive prefix (`c:`) anchors at the volume; what remains resolves
-    // against the working directory, dot segments included.
+    // A drive prefix (`g:` included) anchors at the volume; what
+    // remains resolves against the working directory, dot segments
+    // included.
     let stripped = name.replace('/', "\\");
-    let body = stripped.strip_prefix("c:").unwrap_or(&stripped);
+    let body = drive_letter_rest(&stripped).unwrap_or(&stripped);
     // `resolve_directory` deliberately drops empty segments while resolving
     // dot components against the working directory. Validate the raw shape
     // first so that an empty drive key or a single leading separator stays
@@ -194,17 +212,13 @@ fn read_guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String
                 return Ok(None);
             }
             let path = path.replace('/', "\\").to_lowercase();
-            // A drive-rooted `c:\foo` is an absolute path: it anchors at
-            // the volume root exactly as a leading separator does, so it
-            // keeps its anchor rather than collapsing into the relative
-            // `foo` - which would resolve against the working directory and
-            // stop resolving the moment the process leaves its start
-            // directory (#1342).
-            let name = match path.strip_prefix("c:\\") {
-                Some(rest) => format!("\\{rest}"),
-                None => path,
-            };
-            return Ok(Some(name));
+            // A drive-rooted `g:\foo` (any drive letter, `G:` included)
+            // is an absolute path: it anchors at the volume root exactly
+            // as a leading separator does, so it keeps its anchor rather
+            // than collapsing into the relative `foo` - which would
+            // resolve against the working directory and stop resolving
+            // the moment the process leaves its start directory (#1342).
+            return Ok(Some(rooted_drive_name(&path)));
         }
         bytes.push(byte);
     }
@@ -215,4 +229,90 @@ fn guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String>, Me
     Ok(read_guest_path_a(memory, address)?
         .map(|name| resolve_dots(strip_root_anchor(&name)))
         .filter(|name| valid_key(name)))
+}
+
+#[cfg(test)]
+mod drive_letter_tests {
+    use super::{
+        guest_path, guest_path_a, read_guest_path, read_guest_path_a, resolve_bare_path_from,
+    };
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    fn mapped_memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .expect("map");
+        memory
+    }
+
+    fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
+        memory.write_bytes(address, text.as_bytes()).expect("write");
+        memory
+            .write_u8(address + text.len() as u64, 0)
+            .expect("terminator");
+    }
+
+    fn wide_at(memory: &mut GuestMemory, address: u64, text: &str) {
+        for (index, unit) in text.encode_utf16().enumerate() {
+            memory
+                .write_u16(address + index as u64 * 2, unit)
+                .expect("write");
+        }
+        memory
+            .write_u16(address + text.len() as u64 * 2, 0)
+            .expect("terminator");
+    }
+
+    /// The package drive `G:` names the same synthetic volume as `C:`:
+    /// a rooted `G:\appdata0.rpf` keeps its root anchor through both
+    /// readers and resolves to the root key the stream admission
+    /// provisioned, where the `g:` component alone failed `valid_key`
+    /// and read as an invalid name - the shape a package mount reports
+    /// as missing when only `C:` was recognised.
+    #[test]
+    fn any_drive_letter_anchors_at_the_volume_root_like_c() {
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "G:\\appdata0.rpf");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1000).expect("read"),
+            Some("\\appdata0.rpf".to_owned())
+        );
+        assert_eq!(
+            guest_path_a(&memory, 0x1000).expect("read"),
+            Some("appdata0.rpf".to_owned())
+        );
+        narrow_at(&mut memory, 0x1100, "g:/appdata0.rpf");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1100).expect("read"),
+            Some("\\appdata0.rpf".to_owned())
+        );
+        wide_at(&mut memory, 0x1200, "G:\\appdata0.rpf");
+        assert_eq!(
+            read_guest_path(&memory, 0x1200).expect("read"),
+            Some("\\appdata0.rpf".to_owned())
+        );
+        assert_eq!(
+            guest_path(&memory, 0x1200).expect("read"),
+            Some("appdata0.rpf".to_owned())
+        );
+        // A rooted drive ignores the working directory; a
+        // drive-relative one resolves inside it, like `c:` always did.
+        assert_eq!(
+            resolve_bare_path_from("sub", "g:\\appdata0.rpf"),
+            Some("appdata0.rpf".to_owned())
+        );
+        assert_eq!(
+            resolve_bare_path_from("sub", "g:appdata0.rpf"),
+            Some("sub\\appdata0.rpf".to_owned())
+        );
+        assert_eq!(
+            resolve_bare_path_from("", "g:\\data\\levels.rpf"),
+            Some("data\\levels.rpf".to_owned())
+        );
+        assert_eq!(
+            resolve_bare_path_from("sub", "c:\\appdata0.rpf"),
+            Some("appdata0.rpf".to_owned())
+        );
+    }
 }

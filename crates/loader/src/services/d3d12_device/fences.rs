@@ -183,6 +183,60 @@ fn fence_cell_snapshot(objects: &Objects) -> Vec<(GraphicsHandle, u64)> {
         .collect()
 }
 
+// Scheduler bridge for slot-12 cells. The `Arc<Mutex<Objects>>` is captured
+// only by the d3d12 service closures (`register_objects`); it is not stored
+// in `ServicesState`, so the scheduler — which holds just the state — cannot
+// snapshot the object table itself. Every slot-12 allocation and sync in
+// this file therefore republishes the snapshot here, keyed by the identity
+// of the state's graphics context. Identity is the `Weak` upgrade plus
+// pointer equality, so an entry can never match a later context that
+// reuses a dropped allocation's address, and dead entries are pruned on
+// each publish/read. The cache lock is a leaf: publish takes it last,
+// under the objects (and, in `sync_all_fence_cells`, graphics) locks, and
+// the scheduler accessor drops it before the scheduler takes any other
+// lock. The scheduler revalidates each published cell under the graphics
+// lock before use (fence still exists, cell still mapped), so a release
+// between publish and pump — which destroys the fence handle, never
+// reused within a context — cannot make the pump write a freed cell.
+struct SchedulerFenceCells {
+    graphics: std::sync::Weak<Mutex<crate::graphics::GraphicsContext>>,
+    cells: Vec<(GraphicsHandle, u64)>,
+}
+
+static SCHEDULER_FENCE_CELLS: Mutex<Vec<SchedulerFenceCells>> = Mutex::new(Vec::new());
+
+fn publish_scheduler_fence_cells(state: &ServicesState, objects: &Objects) {
+    let cells = fence_cell_snapshot(objects);
+    let graphics = Arc::downgrade(&state.graphics);
+    let mut cache = SCHEDULER_FENCE_CELLS.lock().unwrap();
+    cache.retain(|entry| entry.graphics.upgrade().is_some());
+    if let Some(entry) = cache
+        .iter_mut()
+        .find(|entry| std::sync::Weak::ptr_eq(&entry.graphics, &graphics))
+    {
+        entry.cells = cells;
+    } else {
+        cache.push(SchedulerFenceCells { graphics, cells });
+    }
+}
+
+impl ServicesState {
+    /// The slot-12 fence cells last published for this state's graphics
+    /// context, or empty if no fence service call has published yet.
+    /// Cheap per turn: one leaf lock, a clone of the live fence cells,
+    /// no allocation while no fence has a cell.
+    pub(crate) fn scheduler_fence_cell_snapshot(&self) -> Vec<(GraphicsHandle, u64)> {
+        let graphics = Arc::downgrade(&self.graphics);
+        let mut cache = SCHEDULER_FENCE_CELLS.lock().unwrap();
+        cache.retain(|entry| entry.graphics.upgrade().is_some());
+        cache
+            .iter()
+            .find(|entry| std::sync::Weak::ptr_eq(&entry.graphics, &graphics))
+            .map(|entry| entry.cells.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// Write every live fence's current completed value into its slot-12
 /// cell, if one has been allocated. Idempotent; values are exactly what
 /// FenceCompleted would return, only published sooner. No allocation.
@@ -204,6 +258,7 @@ pub(super) fn sync_all_fence_cells(
 ) -> Result<(), ExitReason> {
     let o = objects.lock().unwrap();
     let mut g = state.graphics.lock().unwrap();
+    publish_scheduler_fence_cells(state, &o);
     for obj in o.0.values() {
         if obj.kind != Kind::Fence {
             continue;
@@ -274,9 +329,11 @@ fn fence_completed_cell(
     if let Some(existing) = obj.fence_completed_cell {
         m.release_heap_allocation(PROCESS_HEAP, cell);
         sync_fence_completed_cell(Some(existing), m, value)?;
+        publish_scheduler_fence_cells(state, &o);
         return Ok(existing);
     }
     obj.fence_completed_cell = Some(cell);
+    publish_scheduler_fence_cells(state, &o);
     Ok(cell)
 }
 

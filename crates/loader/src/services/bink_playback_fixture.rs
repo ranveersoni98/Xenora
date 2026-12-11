@@ -3,7 +3,7 @@
 use super::ServicesState;
 use super::bink_container::{Cursor, Mode, Movie};
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, PROCESS_HEAP};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -75,6 +75,10 @@ struct Playback {
     buffer: Option<(u64, usize)>,
     volumes: BTreeMap<u32, u32>,
     wave47_buffer: Option<Wave47Buffer>,
+    hbink: Option<u64>,
+    open_flags: u32,
+    last_frame: u32,
+    sound_negotiations: Vec<Wave48SoundNegotiation>,
 }
 impl Playback {
     fn idle(&self) -> R<()> {
@@ -95,6 +99,7 @@ impl Playback {
             .packets(self.cursor.position())
             .map_err(|_| INVALID)?;
         self.packet = Some(self.stamp());
+        self.last_frame = self.cursor.position() as u32 + 1;
         Ok(())
     }
     fn ready(&self) -> R<()> {
@@ -130,32 +135,47 @@ struct State {
     wave47_file: Option<(u64, u64)>,
     wave47_sound: Option<(u64, u64)>,
     wave47_busy: bool,
+    wave48_sound: Option<Wave48SoundRegistration>,
 }
 impl State {
     fn open(&mut self, b: &[u8], now: u64) -> R<u64> {
+        let next = self.next.checked_add(1).ok_or(OOM)?;
+        let handle = 0x4249_0000_0000u64.checked_add(next).ok_or(OOM)?;
+        self.open_at(b, now, handle, 0, false)?;
+        self.next = next;
+        Ok(handle)
+    }
+    fn open_at(&mut self, b: &[u8], now: u64, handle: u64, flags: u32, native: bool) -> R<u64> {
+        if handle == 0 || self.movies.contains_key(&handle) {
+            return Err(INVALID);
+        }
         if self.movies.len() >= MAX_MOVIES
             || self.total.checked_add(b.len()).ok_or(OOM)? > MAX_TOTAL
         {
             return Err(OOM);
         }
         let movie = Movie::parse(b).map_err(|_| INVALID)?;
-        let next = self.next.checked_add(1).ok_or(OOM)?;
-        let handle = 0x4249_0000_0000u64.checked_add(next).ok_or(OOM)?;
+        let sound_negotiations = wave48_sound_negotiations(&movie);
+        let mut cursor = Cursor::new(now);
+        cursor.set_looping(flags & W48_WILL_LOOP != 0);
         self.movies.insert(
             handle,
             Playback {
                 movie,
-                cursor: Cursor::new(now),
+                cursor,
                 bytes: b.len(),
                 packet: None,
                 job: None,
                 buffer: None,
                 volumes: BTreeMap::new(),
                 wave47_buffer: None,
+                hbink: if native { Some(handle) } else { None },
+                open_flags: flags,
+                last_frame: 0,
+                sound_negotiations,
             },
         );
         self.total += b.len();
-        self.next = next;
         Ok(handle)
     }
     fn get(&mut self, h: u64) -> R<&mut Playback> {
@@ -254,6 +274,144 @@ fn ids(m: &GuestMemory, p: u64, count: u64) -> R<Vec<u32>> {
     Ok(values)
 }
 
+// Bink container audio-track flags (FFmpeg libavformat/bink.c
+// BinkAudFlags; MultimediaWiki "Bink Container"): bit 13 set means the
+// track is stereo, bit 12 selects the DCT audio algorithm over FFT.
+const BINK_AUD_STEREO: u16 = 0x2000;
+
+/// Channels of a parsed Bink audio track: stereo only when the
+/// container stereo flag is set, otherwise mono.
+fn bink_audio_channels(flags: u16) -> u64 {
+    if flags & BINK_AUD_STEREO != 0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Buffer/format negotiation for one audio track of an opened movie:
+/// `[track_id, sample_rate_hz, channels, max_decoded_bytes, track_flags]`.
+/// `max_decoded_bytes` is the container-declared ceiling a caller sizes
+/// its decoded-packet buffer to; `track_flags` is returned raw so the
+/// caller can tell the DCT (bit 12) algorithm from FFT. Available before
+/// any frame is inspected, unlike `AudioPacketInfo`, which needs a ready
+/// packet. No samples are decoded here and none reach a host output
+/// through this call.
+fn audio_track_info(p: &Playback, track_id: u64) -> R<[u64; 5]> {
+    let track = p
+        .movie
+        .tracks
+        .iter()
+        .find(|t| u64::from(t.id) == track_id)
+        .ok_or(EMPTY)?;
+    Ok([
+        u64::from(track.id),
+        u64::from(track.sample_rate),
+        bink_audio_channels(track.flags),
+        u64::from(track.max_decoded_bytes),
+        u64::from(track.flags),
+    ])
+}
+
+/// One audio track's negotiated format, recorded when a movie is opened so
+/// a future Bink audio decoder has the exact sink parameters to open with.
+/// Derived identically to `audio_track_info`; no samples are decoded here
+/// and nothing is submitted to a host output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wave48SoundNegotiation {
+    track_id: u32,
+    sample_rate_hz: u64,
+    channels: u64,
+    max_decoded_bytes: u64,
+    flags: u64,
+}
+fn wave48_sound_negotiations(movie: &Movie) -> Vec<Wave48SoundNegotiation> {
+    movie
+        .tracks
+        .iter()
+        .map(|t| Wave48SoundNegotiation {
+            track_id: t.id,
+            sample_rate_hz: u64::from(t.sample_rate),
+            channels: bink_audio_channels(t.flags),
+            max_decoded_bytes: u64::from(t.max_decoded_bytes),
+            flags: u64::from(t.flags),
+        })
+        .collect()
+}
+
+// BinkSetSoundSystem evidence, checked against the sources available here:
+// larp's bink.rs contains no sound-system struct (it leaves sound to the
+// guest DLL and evidences only the HBINK prefix used by wave48), and no
+// Xenora code read a sound-system struct before this slice; the prior
+// handler read one qword at rcx and labelled it a callbacks struct.
+// Public Bink headers typedef
+// `BinkSetSoundSystem(BINKSNDSYSOPEN, param)` returning with
+// `BINKSNDSYSOPEN(param) -> BINKSNDOPEN` and
+// `BINKSNDOPEN(BINKSND*, freq, bits, chans, flags, HBINK)`, but BINKSND
+// field offsets differ between header versions (MixBins/MixBinVols were
+// added), and the Bink2Scarlett layout is not established in the sources
+// checked; a Scarlett disassembly note records the guest passing its own
+// open function with argument 0, consistent with the (fn, param) shape
+// but with no BINKSND offsets. The observed (rcx, rdx) pair is therefore
+// stored and classified only by whether rcx is executable guest code.
+// Guest sound-open is not invoked: calling BINKSNDOPEN needs an evidenced
+// BINKSND buffer, and harvesting Ready/Lock/Unlock plus routing PCM to
+// GuestAudioOutput needs a decoder that does not exist yet. No silence is
+// fabricated in place of decoded audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wave48SoundRegistration {
+    first_arg: u64,
+    second_arg: u64,
+    first_arg_is_code: bool,
+    leading_qwords: [u64; 4],
+    leading_qwords_read: usize,
+}
+fn wave48_parse_sound_registration(
+    m: &GuestMemory,
+    first: u64,
+    second: u64,
+) -> R<Wave48SoundRegistration> {
+    if first == 0 {
+        return Err(INVALID);
+    }
+    let mut leading_qwords = [0u64; 4];
+    let mut leading_qwords_read = 0usize;
+    for (i, slot) in leading_qwords.iter_mut().enumerate() {
+        let Some(addr) = first.checked_add(i as u64 * 8) else {
+            break;
+        };
+        match m.read_u64(addr) {
+            Ok(v) => {
+                *slot = v;
+                leading_qwords_read += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    if leading_qwords_read == 0 {
+        return Err(INVALID);
+    }
+    Ok(Wave48SoundRegistration {
+        first_arg: first,
+        second_arg: second,
+        first_arg_is_code: m.fetch_instruction_byte(first).is_ok(),
+        leading_qwords,
+        leading_qwords_read,
+    })
+}
+fn wave48_log_sound_negotiations(s: &State, handle: u64) {
+    let Some(p) = s.movies.get(&handle) else {
+        return;
+    };
+    let registered = s.wave48_sound.is_some();
+    for n in &p.sound_negotiations {
+        eprintln!(
+            "[bink] BinkOpen audio track_id={} rate={}Hz channels={} max_decoded_bytes={} flags={:#x} sound_system_registered={registered} sound-open not invoked (BINKSND layout unverified for Bink2Scarlett; no Bink audio decoder, no PCM submitted)",
+            n.track_id, n.sample_rate_hz, n.channels, n.max_decoded_bytes, n.flags,
+        );
+    }
+}
+
 // All functions return fixture HRESULTs and use explicit out-pointers.
 // These names/signatures are not aliases of Bink2Scarlett exports.
 fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: u64) -> R<()> {
@@ -264,13 +422,21 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
             let h = s.open(&b, now)?;
             put(m, a.r8, h)
         }
-        "Close" => s.close(a.rcx),
+        "Close" => {
+            let hbink = s.movies.get(&a.rcx).and_then(|p| p.hbink);
+            let result = s.close(a.rcx);
+            if result.is_ok() && let Some(addr) = hbink {
+                m.release_heap_allocation(PROCESS_HEAP, addr);
+            }
+            result
+        }
         "FreeGlobals" => {
             if !s.movies.is_empty() || !s.workers.is_empty() || s.wave47_busy {
                 Err(BUSY)
             } else {
                 s.wave47_file = None;
                 s.wave47_sound = None;
+                s.wave48_sound = None;
                 Ok(())
             }
         }
@@ -344,6 +510,8 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
                 return Err(INVALID);
             };
             p.cursor.set_looping(a.rdx != 0);
+            p.open_flags = (p.open_flags & !W48_WILL_LOOP)
+                | if a.rdx != 0 { W48_WILL_LOOP } else { 0 };
             Ok(())
         }
         "Wait" | "ShouldSkip" => {
@@ -390,6 +558,11 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
             };
             copy(m, dst, cap as u64, packets.video)?;
             put(m, a.rdx, packets.video.len() as u64)
+        }
+        "AudioTrackInfo" => {
+            let p = s.get(a.rcx)?;
+            let info = audio_track_info(p, a.rdx)?;
+            out(m, a.r8, &info)
         }
         "AudioPacketInfo" => {
             let p = s.get(a.rcx)?;
@@ -463,6 +636,7 @@ const OPS: &[&str] = &[
     "CopyVideoPacket",
     "AudioPacketInfo",
     "CopyAudioPacket",
+    "AudioTrackInfo",
     "SetVolume",
     "GetVolume",
     "StartWorker",
@@ -542,6 +716,8 @@ fn wave37_control(
                 return Err(INVALID);
             }
             p.cursor.set_looping(arg != 0);
+            p.open_flags = (p.open_flags & !W48_WILL_LOOP)
+                | if arg != 0 { W48_WILL_LOOP } else { 0 };
             Ok(0)
         }
         "BinkWait" => Ok(u64::from(
@@ -553,8 +729,9 @@ fn wave37_control(
         _ => Err(NOT_IMPL),
     }
 }
-// Native-name experimental subset, restricted to fixture-issued handles.
-// No decoder, audio output or native HBINK memory layout is implied.
+// Native-name experimental subset, restricted to handles this service
+// issued (fixture opens, or wave48 BinkOpen). No decoder or audio output
+// is implied; the only native HBINK layout written is wave48's prefix.
 const WAVE38_OPS: &[&str] = &["BinkGoto", "BinkSetVolume"];
 
 fn wave38_control(
@@ -597,17 +774,25 @@ fn wave38_register(
     for &name in WAVE38_OPS {
         let shared = Arc::clone(shared);
         let runtime = Arc::clone(runtime);
-        registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, _| {
+        registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
             let mut s = shared.lock().expect("Bink fixture state");
-            wave38_control(
+            let result = wave38_control(
                 &mut s,
                 name,
                 a.rcx,
                 a.rdx as u32,
                 a.r8 as u32,
                 runtime.clock.performance_count(),
-            )
-            .map_err(|_| crate::cpu::ExitReason::IllegalInstruction(0xfe))
+            );
+            match result {
+                Ok(v) => {
+                    if wave48_sync_handle(&s, a.rcx, m).is_err() {
+                        return Err(crate::cpu::ExitReason::IllegalInstruction(0xfe));
+                    }
+                    Ok(v)
+                }
+                Err(_) => Err(crate::cpu::ExitReason::IllegalInstruction(0xfe)),
+            }
         });
     }
 }
@@ -620,28 +805,44 @@ fn wave37_register(
     for &name in WAVE37_OPS {
         let shared = Arc::clone(shared);
         let runtime = Arc::clone(runtime);
-        registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, _| {
+        registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
             let mut s = shared.lock().expect("Bink fixture state");
-            wave37_control(
+            let hbink = s.movies.get(&a.rcx).and_then(|p| p.hbink);
+            let result = wave37_control(
                 &mut s,
                 name,
                 a.rcx,
                 a.rdx as u32,
                 a.r8 as u32,
                 runtime.clock.performance_count(),
-            )
-            .map_err(|_| crate::cpu::ExitReason::IllegalInstruction(0xfe))
+            );
+            match result {
+                Ok(v) => {
+                    if name == "BinkClose" {
+                        if let Some(addr) = hbink {
+                            m.release_heap_allocation(PROCESS_HEAP, addr);
+                        }
+                    } else if wave48_sync_handle(&s, a.rcx, m).is_err() {
+                        return Err(crate::cpu::ExitReason::IllegalInstruction(0xfe));
+                    }
+                    Ok(v)
+                }
+                Err(_) => Err(crate::cpu::ExitReason::IllegalInstruction(0xfe)),
+            }
         });
     }
 }
 
-// Wave 46: explicit packet-only fixture contracts. Native HBINK memory,
-// frame buffer layouts, platform selectors and callbacks are not assumed.
+// Wave 46: explicit packet-only fixture contracts. Frame buffer layouts,
+// platform selectors and callbacks are not assumed; the HBINK prefix sync
+// after a successful frame call belongs to wave48 and is a no-op here
+// unless the handle came from wave48 BinkOpen.
 const W46_OPEN_TAG: u32 = 0x5842_3436; // XB46
 const W46_PLATFORM_TAG: u32 = 0x5842_5049; // XBPI
 const W46_OPS: &[&str] = &[
     "BinkOpenWithOptions",
     "BinkDoFrame",
+    "BinkDoFrameAsync",
     "BinkDoFrameAsyncMulti",
     "BinkDoFrameAsyncWait",
     "BinkGetPlatformInfo",
@@ -710,13 +911,28 @@ fn wave46_dispatch(
             )?;
             Ok(1)
         }
-        "BinkDoFrame" => wave46_sync(s.get(a.rcx)?),
+        "BinkDoFrame" => {
+            wave46_sync(s.get(a.rcx)?)?;
+            wave48_sync_handle(s, a.rcx, m)?;
+            Ok(0)
+        }
+        "BinkDoFrameAsync" => {
+            let worker = u32::try_from(a.rdx).map_err(|_| INVALID)?;
+            s.submit(a.rcx, &[worker])?;
+            wave48_sync_handle(s, a.rcx, m)?;
+            Ok(1)
+        }
         "BinkDoFrameAsyncMulti" => {
             let workers = ids(m, a.rdx, a.r8 as u32 as u64)?;
             s.submit(a.rcx, &workers)?;
+            wave48_sync_handle(s, a.rcx, m)?;
             Ok(1)
         }
-        "BinkDoFrameAsyncWait" => wave46_wait(s, a.rcx, a.rdx as u32 as i32),
+        "BinkDoFrameAsyncWait" => {
+            let done = wave46_wait(s, a.rcx, a.rdx as u32 as i32)?;
+            wave48_sync_handle(s, a.rcx, m)?;
+            Ok(done)
+        }
         _ => Err(NOT_IMPL),
     }
 }
@@ -740,6 +956,7 @@ fn wave46_register(
                         name,
                         "BinkOpenWithOptions"
                             | "BinkGetPlatformInfo"
+                            | "BinkDoFrameAsync"
                             | "BinkDoFrameAsyncMulti"
                             | "BinkDoFrameAsyncWait"
                     ) =>
@@ -961,14 +1178,31 @@ fn wave47_register(
         let shared = Arc::clone(shared);
         registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
             if a.rcx != tag {
-                // Real-guest shape: rcx points at the callbacks struct
-                // (function pointers). Accept and ignore: Xenora's own
-                // container demux serves files, and no guest callback is
-                // invoked. Validate the struct is readable guest memory.
-                let first = m.read_u64(a.rcx).map_err(|_| W47_LIMIT)?;
+                // Real-guest shape is not the fixture tag above. For files
+                // the prior behaviour is kept: accept and ignore, since
+                // Xenora's own container demux serves files. For sound,
+                // store the observed (rcx, rdx) registration (see the
+                // evidence note on Wave48SoundRegistration); no guest
+                // sound-open is invoked and no PCM is submitted or faked.
+                if file {
+                    let first = m.read_u64(a.rcx).map_err(|_| W47_LIMIT)?;
+                    eprintln!(
+                        "[bink] {name} real-guest arg={:#x} first_qword={first:#x} accepted (not invoked)",
+                        a.rcx
+                    );
+                    return Ok(0);
+                }
+                let registration =
+                    wave48_parse_sound_registration(m, a.rcx, a.rdx).map_err(|_| W47_LIMIT)?;
+                let mut s = shared.lock().map_err(|_| W47_LIMIT)?;
+                s.wave48_sound = Some(registration);
                 eprintln!(
-                    "[bink] {name} real-guest callbacks struct={:#x} first={first:#x} accepted (not invoked)",
-                    a.rcx
+                    "[bink] BinkSetSoundSystem registered first_arg={:#x} second_arg={:#x} first_arg_is_code={} leading_qwords={:#x?} read={} (BINKSND layout unverified for Bink2Scarlett; sound-open not invoked, no PCM submitted)",
+                    registration.first_arg,
+                    registration.second_arg,
+                    registration.first_arg_is_code,
+                    registration.leading_qwords,
+                    registration.leading_qwords_read,
                 );
                 return Ok(0);
             }
@@ -1071,12 +1305,151 @@ fn wave47_register(
     );
 }
 
+// Wave 48: native-name BinkOpen. The guest-visible HBINK prefix written
+// here is only the head of the movie struct the title itself reads:
+// width, height, frames, frame numbers, rates, read error and open
+// flags (open_flags at 0x20, WILL_LOOP 0x80), the layout recorded in
+// larp's bink skipper. Frame numbers are 1-based; nothing past byte 36
+// is assumed or written, and no frame or audio data is decoded. Per-track
+// audio formats are recorded on the playback for a future decoder, and
+// guest sound-open is not invoked (see Wave48SoundRegistration). The
+// movie bytes come from the synthetic guest drive under the name the
+// guest passed, never from a host path the guest named directly.
+const W48_WILL_LOOP: u32 = 0x80;
+const W48_HBINK_BYTES: usize = 64;
+const W48_HBINK_PREFIX: usize = 36;
+const W48_LIMIT: crate::cpu::ExitReason = crate::cpu::ExitReason::IllegalInstruction(0xfe);
+
+fn wave48_prefix(p: &Playback) -> [u32; 9] {
+    let frames = p.movie.frame_count() as u32;
+    let frame_num = (p.cursor.position() as u32 + 1).min(frames).max(1);
+    [
+        p.movie.width,
+        p.movie.height,
+        frames,
+        frame_num,
+        p.last_frame.min(frames),
+        p.movie.fps_num,
+        p.movie.fps_den,
+        0,
+        p.open_flags,
+    ]
+}
+fn wave48_sync(p: &Playback, m: &mut GuestMemory) -> R<()> {
+    let Some(addr) = p.hbink else {
+        return Ok(());
+    };
+    let mut b = [0u8; W48_HBINK_PREFIX];
+    for (i, v) in wave48_prefix(p).iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    check(m, addr, W48_HBINK_PREFIX, "write")?;
+    m.write_bytes(addr, &b).map_err(|_| INVALID)
+}
+fn wave48_sync_handle(s: &State, handle: u64, m: &mut GuestMemory) -> R<()> {
+    wave48_sync(s.movies.get(&handle).ok_or(INVALID)?, m)
+}
+fn wave48_ansi_name(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().position(|&c| c == 0)?;
+    let text = std::str::from_utf8(&bytes[..end]).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    let path = text.replace('/', "\\").to_ascii_lowercase();
+    let path = path
+        .strip_prefix("c:\\")
+        .unwrap_or_else(|| path.strip_prefix('\\').unwrap_or(&path));
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\\"))
+    }
+}
+fn wave48_read_name(m: &GuestMemory, addr: u64) -> Option<String> {
+    if addr == 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for i in 0..260u64 {
+        let byte = m.read_u8(addr.checked_add(i)?).ok()?;
+        bytes.push(byte);
+        if byte == 0 {
+            break;
+        }
+    }
+    wave48_ansi_name(&bytes)
+}
+fn wave48_rollback(s: &mut State, m: &mut GuestMemory, handle: u64) {
+    let addr = s.movies.get(&handle).and_then(|p| p.hbink);
+    let _ = s.close(handle);
+    if let Some(addr) = addr {
+        m.release_heap_allocation(PROCESS_HEAP, addr);
+    }
+}
+fn wave48_register(
+    registry: &mut ImportRegistry,
+    runtime: &Arc<ServicesState>,
+    shared: &Arc<Mutex<State>>,
+) {
+    let shared = Arc::clone(shared);
+    let runtime = Arc::clone(runtime);
+    registry.register_with_status(WAVE37_DLL, "BinkOpen", ServiceStatus::Partial, move |a, _, m| {
+        let Some(name) = wave48_read_name(m, a.rcx) else {
+            return Ok(0);
+        };
+        let Some(bytes) = runtime.file_contents(&name) else {
+            return Ok(0);
+        };
+        if bytes.is_empty() || bytes.len() > MAX_FILE {
+            return Ok(0);
+        }
+        let Ok(addr) = m.map_heap_allocation(PROCESS_HEAP, W48_HBINK_BYTES) else {
+            return Ok(0);
+        };
+        let mut s = match shared.lock() {
+            Ok(s) => s,
+            Err(_) => {
+                m.release_heap_allocation(PROCESS_HEAP, addr);
+                return Err(W48_LIMIT);
+            }
+        };
+        let flags = a.rdx as u32;
+        match s.open_at(&bytes, runtime.clock.performance_count(), addr, flags, true) {
+            Ok(handle) => match wave48_sync_handle(&s, handle, m) {
+                Ok(()) => {
+                    wave48_log_sound_negotiations(&s, handle);
+                    Ok(handle)
+                }
+                Err(_) => {
+                    wave48_rollback(&mut s, m, handle);
+                    Ok(0)
+                }
+            },
+            Err(_) => {
+                m.release_heap_allocation(PROCESS_HEAP, addr);
+                Ok(0)
+            }
+        }
+    });
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<ServicesState>) {
     let shared = Arc::new(Mutex::new(State::default()));
     wave37_register(registry, runtime, &shared);
     wave38_register(registry, runtime, &shared);
     wave46_register(registry, runtime, &shared);
     wave47_register(registry, runtime, &shared);
+    wave48_register(registry, runtime, &shared);
     for &name in OPS {
         let s = Arc::clone(&shared);
         let clock = Arc::clone(runtime);
@@ -1244,6 +1617,143 @@ mod tests {
             wave38_control(&mut s, "BinkSetVolume", h, 7, 32768, 0),
             Ok(0)
         );
+    }
+
+    #[test]
+    fn audio_track_info_negotiates_format_before_first_frame() {
+        let mut s = State::default();
+        let h = s.open(&wave38_audio_fixture(), 0).unwrap();
+        // Negotiation needs no inspected packet, unlike AudioPacketInfo.
+        assert_eq!(s.get(h).unwrap().ready(), Err(EMPTY));
+        assert_eq!(
+            audio_track_info(s.get(h).unwrap(), 7),
+            Ok([7, 8000, 1, 16, 0])
+        );
+        assert_eq!(audio_track_info(s.get(h).unwrap(), 8), Err(EMPTY));
+        assert_eq!(bink_audio_channels(0x2000), 2);
+        assert_eq!(bink_audio_channels(0), 1);
+        // The DCT bit (0x1000) alone does not make a track stereo.
+        assert_eq!(bink_audio_channels(0x1000), 1);
+        // Stereo + DCT track flags (bytes 50..52 in the fixture header)
+        // are reported raw alongside the derived channel count.
+        let mut bytes = wave38_audio_fixture();
+        bytes[50..52].copy_from_slice(&0x3000u16.to_le_bytes());
+        let h2 = s.open(&bytes, 0).unwrap();
+        assert_eq!(
+            audio_track_info(s.get(h2).unwrap(), 7),
+            Ok([7, 8000, 2, 16, 0x3000])
+        );
+    }
+
+    #[test]
+    fn wave48_sound_negotiations_follow_audio_track_info() {
+        let mut s = State::default();
+        assert_eq!(s.wave48_sound, None);
+        let h = s.open(&wave38_audio_fixture(), 0).unwrap();
+        assert_eq!(
+            s.get(h).unwrap().sound_negotiations,
+            [Wave48SoundNegotiation {
+                track_id: 7,
+                sample_rate_hz: 8000,
+                channels: 1,
+                max_decoded_bytes: 16,
+                flags: 0,
+            }]
+        );
+        // Recorded at open, before any frame is inspected, and identical
+        // to the AudioTrackInfo negotiation for the same track.
+        let info = audio_track_info(s.get(h).unwrap(), 7).unwrap();
+        let n = s.get(h).unwrap().sound_negotiations[0];
+        assert_eq!(
+            info,
+            [
+                u64::from(n.track_id),
+                n.sample_rate_hz,
+                n.channels,
+                n.max_decoded_bytes,
+                n.flags
+            ]
+        );
+        // Stereo + DCT flags (0x3000) negotiate as two channels, flags raw.
+        let mut bytes = wave38_audio_fixture();
+        bytes[50..52].copy_from_slice(&0x3000u16.to_le_bytes());
+        let h2 = s.open(&bytes, 0).unwrap();
+        let n2 = s.get(h2).unwrap().sound_negotiations[0];
+        assert_eq!(n2.channels, 2);
+        assert_eq!(n2.flags, 0x3000);
+        // Every parsed track of any movie is negotiated exactly once.
+        let h3 = s.open(&fixture(), 0).unwrap();
+        let negotiations = s.get(h3).unwrap().sound_negotiations.clone();
+        assert_eq!(negotiations.len(), s.get(h3).unwrap().movie.tracks.len());
+        for n in negotiations {
+            let info = audio_track_info(s.get(h3).unwrap(), u64::from(n.track_id)).unwrap();
+            assert_eq!(
+                info,
+                [
+                    u64::from(n.track_id),
+                    n.sample_rate_hz,
+                    n.channels,
+                    n.max_decoded_bytes,
+                    n.flags
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn wave48_sound_registration_classifies_first_arg() {
+        use crate::memory::MemoryPermissions;
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        // Data-shaped first argument: leading qwords are read verbatim and
+        // the pointer is not executable.
+        for (i, v) in [0x1111u64, 0x2222, 0x3333, 0x4444].into_iter().enumerate() {
+            m.write_u64(0x10000 + i as u64 * 8, v).unwrap();
+        }
+        let reg = wave48_parse_sound_registration(&m, 0x10000, 0).unwrap();
+        assert_eq!(reg.first_arg, 0x10000);
+        assert_eq!(reg.second_arg, 0);
+        assert!(!reg.first_arg_is_code);
+        assert_eq!(reg.leading_qwords, [0x1111, 0x2222, 0x3333, 0x4444]);
+        assert_eq!(reg.leading_qwords_read, 4);
+        // Code-shaped first argument: consistent with the (open fn, param)
+        // registration shape in public Bink headers; second arg verbatim.
+        m.write_u64(0x20000, 0xdead_beef).unwrap();
+        let reg = wave48_parse_sound_registration(&m, 0x20000, 7).unwrap();
+        assert!(reg.first_arg_is_code);
+        assert_eq!(reg.leading_qwords[0], 0xdead_beef);
+        assert_eq!(reg.second_arg, 7);
+        // Null and unmapped first arguments are rejected, as before.
+        assert_eq!(wave48_parse_sound_registration(&m, 0, 0), Err(INVALID));
+        assert_eq!(
+            wave48_parse_sound_registration(&m, 0x90000, 0),
+            Err(INVALID)
+        );
+    }
+
+    #[test]
+    fn wave48_free_globals_clears_sound_registration() {
+        let mut s = State::default();
+        s.wave48_sound = Some(Wave48SoundRegistration {
+            first_arg: 0x10000,
+            second_arg: 0,
+            first_arg_is_code: true,
+            leading_qwords: [0; 4],
+            leading_qwords_read: 1,
+        });
+        let a = Win64Args {
+            rcx: 0,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        let mut m = GuestMemory::new();
+        assert_eq!(dispatch("FreeGlobals", &mut s, &a, &mut m, 0), Ok(()));
+        assert_eq!(s.wave48_sound, None);
     }
 
     #[test]
@@ -1431,5 +1941,112 @@ mod tests {
         s.start(1).unwrap();
         s.get(h).unwrap().cursor.pause(0).unwrap();
         assert_eq!(s.submit(h, &[1]), Err(BUSY));
+    }
+    #[test]
+    fn wave48_prefix_and_sync() {
+        use crate::memory::MemoryPermissions;
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut s = State::default();
+        let flags = W48_WILL_LOOP | 0x2000;
+        let h = 0x10000u64;
+        assert_eq!(s.open_at(&fixture(), 0, h, flags, true), Ok(h));
+        let p = s.get(h).unwrap();
+        assert_eq!(p.hbink, Some(h));
+        assert_eq!(wave48_prefix(p), [16, 16, 3, 1, 0, 25, 1, 0, flags]);
+        wave48_sync_handle(&s, h, &mut m).unwrap();
+        assert_eq!(m.read_u32(0x10000).unwrap(), 16);
+        assert_eq!(m.read_u32(0x10000 + 32).unwrap(), flags);
+        let p = s.get(h).unwrap();
+        p.inspect().unwrap();
+        assert!(p.advance(0).unwrap());
+        p.inspect().unwrap();
+        assert_eq!(p.seek(2, 0), Ok(2));
+        p.inspect().unwrap();
+        // Looping was taken from the open flags: advancing past the
+        // last frame wraps the 1-based frame number back to 1.
+        assert!(p.advance(0).unwrap());
+        wave48_sync_handle(&s, h, &mut m).unwrap();
+        assert_eq!(m.read_u32(0x10000 + 12).unwrap(), 1);
+        assert_eq!(m.read_u32(0x10000 + 16).unwrap(), 3);
+        assert_eq!(
+            wave37_control(&mut s, "BinkSetWillLoop", h, 0, 0, 0),
+            Ok(0)
+        );
+        wave48_sync_handle(&s, h, &mut m).unwrap();
+        assert_eq!(m.read_u32(0x10000 + 32).unwrap(), 0x2000);
+    }
+    #[test]
+    fn wave48_names() {
+        use crate::memory::MemoryPermissions;
+        assert_eq!(
+            wave48_ansi_name(b"Movies\\Intro.BIK\0junk"),
+            Some("movies\\intro.bik".to_owned())
+        );
+        assert_eq!(
+            wave48_ansi_name(b"C:\\Media\\A.BIK\0"),
+            Some("media\\a.bik".to_owned())
+        );
+        assert_eq!(
+            wave48_ansi_name(b"a\\..\\b.bik\0"),
+            Some("b.bik".to_owned())
+        );
+        assert_eq!(wave48_ansi_name(b"\0"), None);
+        assert_eq!(wave48_ansi_name(b"no-nul"), None);
+        assert_eq!(wave48_ansi_name(&[0xff, 0]), None);
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.write_bytes(0x10000, b"Media\\Intro.BIK\0").unwrap();
+        assert_eq!(
+            wave48_read_name(&m, 0x10000),
+            Some("media\\intro.bik".to_owned())
+        );
+        assert_eq!(wave48_read_name(&m, 0), None);
+        m.write_bytes(0x10100, &vec![b'a'; 260]).unwrap();
+        assert_eq!(wave48_read_name(&m, 0x10100), None);
+    }
+    #[test]
+    fn wave48_open_at_rejects() {
+        let mut s = State::default();
+        assert_eq!(s.open_at(&fixture(), 0, 0, 0, true), Err(INVALID));
+        assert_eq!(s.open_at(&[0; 44], 0, 0x10000, 0, true), Err(INVALID));
+        assert_eq!(s.total, 0);
+        assert_eq!(s.open_at(&fixture(), 0, 0x10000, 0, true), Ok(0x10000));
+        assert_eq!(s.open_at(&fixture(), 0, 0x10000, 0, true), Err(INVALID));
+        assert_eq!(s.total, 72);
+    }
+    #[test]
+    fn wave48_async_singular() {
+        let mut s = State::default();
+        let h = s.open(&fixture(), 0).unwrap();
+        s.start(3).unwrap();
+        let mut m = GuestMemory::new();
+        let a = Win64Args {
+            rcx: h,
+            rdx: 3,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        assert_eq!(wave46_dispatch("BinkDoFrameAsync", &mut s, &a, &mut m, 0), Ok(1));
+        assert!(s.get(h).unwrap().job.is_some());
+        assert_eq!(
+            wave46_dispatch("BinkDoFrameAsync", &mut s, &a, &mut m, 0),
+            Err(BUSY)
+        );
+        s.wait_job(h).unwrap();
+        let bad = Win64Args {
+            rcx: h,
+            rdx: u64::MAX,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        assert_eq!(
+            wave46_dispatch("BinkDoFrameAsync", &mut s, &bad, &mut m, 0),
+            Err(INVALID)
+        );
     }
 }

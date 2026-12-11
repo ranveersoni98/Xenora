@@ -169,3 +169,245 @@
         assert_eq!(invoke(&mut m,PRIVATE,"QueueRelease",q,0,0,0),Ok(0));
         assert_eq!(invoke(&mut m,PRIVATE,"StatusRelease",a,0,0,0),Ok(0));
     }
+
+    // Queue slot 5 SignalFence (ScarlettMac check 46 shape): copy, status,
+    // SignalFence(fence, value), Submit — the fence must reach `value`
+    // only after the copy has run, a decreasing value must not poison
+    // the status entry, and the queued signal retains the fence across
+    // a guest release between enqueue and submit.
+    #[test]
+    fn phoenix_storage_batch_signal_fence_after_copy_and_retains_until_drain() {
+        use super::super::d3d12_device::register_objects;
+        use super::super::events::{EVENT_MODIFY_STATE, Waitable};
+        use super::super::{GuestObject, MockClock, ServicesState};
+        // ID3D12Device and ID3D12Fence IIDs (little-endian), as in the
+        // d3d12_device tests.
+        const DEVICE_IID: [u8; 16] = [
+            0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7,
+        ];
+        const FENCE_IID: [u8; 16] = [
+            0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76,
+        ];
+        const D3D_PRIVATE: &str = "xenora_d3d12_com.dll";
+
+        let service = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut reg = ImportRegistry::new();
+        // d3d12 registers first (the production order); dstorage then
+        // captures its FenceSignal/AddRef/Release handlers.
+        let _objects = register_objects(&mut reg, &service);
+        register_impl(&mut reg, true, Arc::clone(&service));
+        let mut m = GuestMemory::new();
+        let p = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let g = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let invoke = |reg: &ImportRegistry,
+                      m: &mut GuestMemory,
+                      dll: &str,
+                      name: &str,
+                      rcx: u64,
+                      rdx: u64,
+                      r8: u64,
+                      r9: u64,
+                      rsp: u64| {
+            let b = reg.binding(dll, name).unwrap();
+            (b.handler)(
+                &Win64Args {
+                    rcx,
+                    rdx,
+                    r8,
+                    r9,
+                    rsp,
+                },
+                &mut CpuState::new(0, 0),
+                m,
+            )
+        };
+        let ds = |reg: &ImportRegistry, m: &mut GuestMemory, name: &str, a: [u64; 4]| {
+            invoke(reg, m, PRIVATE, name, a[0], a[1], a[2], a[3], p + 0x300)
+        };
+
+        // A real tracked fence at completed value 3.
+        m.write_bytes(g, &DEVICE_IID).unwrap();
+        m.write_bytes(g + 0x20, &FENCE_IID).unwrap();
+        assert_eq!(
+            invoke(&reg, &mut m, "d3d12.dll", "D3D12CreateDevice", 0, 0xb000, g, g + 0x100, g + 0x300),
+            Ok(0)
+        );
+        let device = m.read_u64(g + 0x100).unwrap();
+        assert_ne!(device, 0);
+        m.write_u64(g + 0x328, g + 0x120).unwrap();
+        assert_eq!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "CreateFence", device, 3, 0, g + 0x20, g + 0x300),
+            Ok(0)
+        );
+        let fence = m.read_u64(g + 0x120).unwrap();
+        assert_ne!(fence, 0);
+        assert_eq!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "FenceCompleted", fence, 0, 0, 0, g + 0x300),
+            Ok(3)
+        );
+
+        let event = Arc::new(Mutex::new(Waitable::Event {
+            manual_reset: true,
+            signaled: false,
+        }));
+        service.objects.lock().unwrap().handles.insert(
+            0xfffc,
+            GuestObject::Waitable {
+                state: Arc::clone(&event),
+                access: EVENT_MODIFY_STATE,
+            },
+        );
+        let event_signaled = |event: &Mutex<Waitable>| {
+            matches!(
+                &*event.lock().unwrap(),
+                Waitable::Event { signaled: true, .. }
+            )
+        };
+
+        m.write_bytes(p, &UNKNOWN).unwrap();
+        assert_eq!(ds(&reg, &mut m, "DStorageGetFactory", [p, p + 0x40, 0, 0]), Ok(0));
+        let factory = m.read_u64(p + 0x40).unwrap();
+        m.write_u64(p + 0x300 + 40, p + 0x48).unwrap();
+        assert_eq!(ds(&reg, &mut m, "FactorySlot5", [factory, 1, 0, p]), Ok(0));
+        let status = m.read_u64(p + 0x48).unwrap();
+        let mut desc = [0u8; 32];
+        desc[..8].copy_from_slice(&1u64.to_le_bytes());
+        desc[8..10].copy_from_slice(&4u16.to_le_bytes());
+        desc[24..].copy_from_slice(&1u64.to_le_bytes());
+        m.write_bytes(p + 0x80, &desc).unwrap();
+        assert_eq!(ds(&reg, &mut m, "FactorySlot10", [factory, p + 0x80, p, p + 0x50]), Ok(0));
+        let queue = m.read_u64(p + 0x50).unwrap();
+        m.write_bytes(p + 0x200, b"test").unwrap();
+
+        // Batch 1: in-order signal. Before submit the fence must not move.
+        let mut req = [0u8; 72];
+        for (at, v) in [(0, 1u64 << 22), (8, p + 0x210), (32, p + 0x200)] {
+            req[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        req[24..28].copy_from_slice(&4u32.to_le_bytes());
+        req[48..52].copy_from_slice(&4u32.to_le_bytes());
+        m.write_bytes(p + 0x100, &req).unwrap();
+        assert_eq!(ds(&reg, &mut m, "QueueEnqueueRequest", [queue, p + 0x100, 0, 0]), Ok(0));
+        assert_eq!(ds(&reg, &mut m, "QueueEnqueueStatus", [queue, status, 0, 0]), Ok(0));
+        assert_eq!(ds(&reg, &mut m, "StatusIsComplete", [status, 0, 0, 0]), Ok(0));
+        // Rejected signals take no reference and consume no queue slot.
+        assert_eq!(
+            ds(&reg, &mut m, "QueueSignal", [queue, 0, 7, 0]),
+            Err(LIMIT)
+        );
+        assert_eq!(
+            ds(&reg, &mut m, "QueueSignal", [queue, fence, u64::MAX, 0]),
+            Err(LIMIT)
+        );
+        assert_eq!(
+            ds(&reg, &mut m, "QueueSignal", [queue, 0xdead_0000, 7, 0]),
+            Err(LIMIT)
+        );
+        assert_eq!(ds(&reg, &mut m, "QueueSignal", [queue, fence, 7, 0]), Ok(0));
+        assert_eq!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "FenceCompleted", fence, 0, 0, 0, g + 0x300),
+            Ok(3)
+        );
+        assert_eq!(m.read_u32(p + 0x210).unwrap(), 0);
+        assert_eq!(ds(&reg, &mut m, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
+        assert_eq!(m.read_u32(p + 0x210).unwrap(), u32::from_le_bytes(*b"test"));
+        assert_eq!(ds(&reg, &mut m, "StatusIsComplete", [status, 0, 0, 0]), Ok(1));
+        assert_eq!(ds(&reg, &mut m, "StatusGetHResult", [status, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "FenceCompleted", fence, 0, 0, 0, g + 0x300),
+            Ok(7)
+        );
+
+        // Batch 2: a decreasing fence value is rejected by the graphics
+        // layer at drain; the copy still runs and the status stays clean.
+        m.write_u32(p + 0x210, 0).unwrap();
+        assert_eq!(ds(&reg, &mut m, "QueueEnqueueRequest", [queue, p + 0x100, 0, 0]), Ok(0));
+        assert_eq!(ds(&reg, &mut m, "QueueEnqueueStatus", [queue, status, 0, 0]), Ok(0));
+        assert_eq!(ds(&reg, &mut m, "QueueSignal", [queue, fence, 5, 0]), Ok(0));
+        assert_eq!(ds(&reg, &mut m, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
+        assert_eq!(m.read_u32(p + 0x210).unwrap(), u32::from_le_bytes(*b"test"));
+        assert_eq!(ds(&reg, &mut m, "StatusGetHResult", [status, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "FenceCompleted", fence, 0, 0, 0, g + 0x300),
+            Ok(7)
+        );
+
+        // Batch 3: retention. The guest drops its own reference after
+        // enqueueing the signal; the fence stays alive at 7 until the
+        // drain signals 9 (observed via the completion event), then the
+        // retained reference is dropped and the fence is destroyed.
+        assert_eq!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "FenceSetEvent", fence, 9, 0xfffc, 0, g + 0x300),
+            Ok(0)
+        );
+        m.write_u32(p + 0x210, 0).unwrap();
+        assert_eq!(ds(&reg, &mut m, "QueueEnqueueRequest", [queue, p + 0x100, 0, 0]), Ok(0));
+        assert_eq!(ds(&reg, &mut m, "QueueEnqueueStatus", [queue, status, 0, 0]), Ok(0));
+        assert_eq!(ds(&reg, &mut m, "QueueSignal", [queue, fence, 9, 0]), Ok(0));
+        assert_eq!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "Release", fence, 0, 0, 0, g + 0x300),
+            Ok(1)
+        );
+        assert_eq!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "FenceCompleted", fence, 0, 0, 0, g + 0x300),
+            Ok(7)
+        );
+        assert!(!event_signaled(&event));
+        assert_eq!(ds(&reg, &mut m, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
+        assert!(event_signaled(&event));
+        assert_eq!(ds(&reg, &mut m, "StatusGetHResult", [status, 0, 0, 0]), Ok(0));
+        assert!(matches!(
+            invoke(&reg, &mut m, D3D_PRIVATE, "FenceCompleted", fence, 0, 0, 0, g + 0x300),
+            Err(_)
+        ));
+        assert_eq!(ds(&reg, &mut m, "QueueRelease", [queue, 0, 0, 0]), Ok(0));
+        assert_eq!(ds(&reg, &mut m, "StatusRelease", [status, 0, 0, 0]), Ok(0));
+    }
+
+    // CancelRequestsByTag masks the value too: bits below the mask in
+    // the guest's value must not keep a tagged request alive.
+    #[test]
+    fn phoenix_storage_batch_cancel_masks_tag_value() {
+        let mut reg = ImportRegistry::new();
+        register_impl(&mut reg, true, Arc::new(super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0)))));
+        let mut m = GuestMemory::new();
+        let p = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let invoke = |m: &mut GuestMemory, dll: &str, name: &str, rcx: u64, rdx: u64, r8: u64, r9: u64| {
+            let b = reg.binding(dll, name).unwrap();
+            (b.handler)(&Win64Args { rcx, rdx, r8, r9, rsp: p + 0x300 }, &mut CpuState::new(0, 0), m)
+        };
+        m.write_bytes(p, &UNKNOWN).unwrap();
+        assert_eq!(invoke(&mut m, DLL, "DStorageGetFactory", p, p + 0x40, 0, 0), Ok(0));
+        let factory = m.read_u64(p + 0x40).unwrap();
+        m.write_u64(p + 0x300 + 40, p + 0x48).unwrap();
+        assert_eq!(invoke(&mut m, PRIVATE, "FactorySlot5", factory, 1, 0, p), Ok(0));
+        let status = m.read_u64(p + 0x48).unwrap();
+        let mut desc = [0u8; 32];
+        desc[..8].copy_from_slice(&1u64.to_le_bytes());
+        desc[8..10].copy_from_slice(&4u16.to_le_bytes());
+        desc[24..].copy_from_slice(&1u64.to_le_bytes());
+        m.write_bytes(p + 0x80, &desc).unwrap();
+        assert_eq!(invoke(&mut m, PRIVATE, "FactorySlot10", factory, p + 0x80, p, p + 0x50), Ok(0));
+        let queue = m.read_u64(p + 0x50).unwrap();
+        m.write_bytes(p + 0x200, b"test").unwrap();
+        let mut req = [0u8; 72];
+        for (at, v) in [(0, 1u64 << 22), (8, p + 0x210), (32, p + 0x200), (56, 0xCAFE_0001)] {
+            req[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        req[24..28].copy_from_slice(&4u32.to_le_bytes());
+        req[48..52].copy_from_slice(&4u32.to_le_bytes());
+        m.write_bytes(p + 0x100, &req).unwrap();
+        assert_eq!(invoke(&mut m, PRIVATE, "QueueEnqueueRequest", queue, p + 0x100, 0, 0), Ok(0));
+        // Value bits below the mask are set on purpose: masked, it still
+        // matches tag 0xCAFE_0001 under mask 0xFFFF_0000.
+        assert_eq!(
+            invoke(&mut m, PRIVATE, "QueueCancel", queue, 0xFFFF_0000, 0xCAFE_FFFF, 0),
+            Ok(0)
+        );
+        assert_eq!(invoke(&mut m, PRIVATE, "QueueEnqueueStatus", queue, status, 0, 0), Ok(0));
+        assert_eq!(invoke(&mut m, PRIVATE, "QueueSubmit", queue, 0, 0, 0), Ok(0));
+        assert_eq!(m.read_u32(p + 0x210).unwrap(), 0);
+        assert_eq!(invoke(&mut m, PRIVATE, "StatusGetHResult", status, 0, 0, 0), Ok(0));
+        assert_eq!(invoke(&mut m, PRIVATE, "QueueRelease", queue, 0, 0, 0), Ok(0));
+        assert_eq!(invoke(&mut m, PRIVATE, "StatusRelease", status, 0, 0, 0), Ok(0));
+    }

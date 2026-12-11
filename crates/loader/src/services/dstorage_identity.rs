@@ -4,7 +4,7 @@
 //! The console-specific factory, file and queue interface IDs and method ordering
 //! must be independently established before exposing those interfaces.
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::{ImportRegistry, ServiceHandler, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +57,98 @@ fn civ_staging(f: &mut Factory, size: u32) -> u64 {
     0
 }
 
+/// Cancellation-tag match: `(tag & mask) == (value & mask)`. Bits of
+/// `value` outside `mask` are ignored, as in the independent queue core
+/// (`queue_core::Queue::cancel`); the batch path previously compared
+/// against the unmasked value, so a caller passing stray bits kept
+/// requests it meant to cancel (the XCL check-46 shape passes
+/// mask `0xFFFF_0000`, value `0xCAFE_0000`).
+fn ds_tag_matches(tag: u64, mask: u64, value: u64) -> bool {
+    tag & mask == value & mask
+}
+
+// Queue slot 5 is the console's SignalFence(fence, value): the fence is
+// signaled after every request enqueued before it on the queue completes
+// (the ScarlettMac check-46 shape: copy, status, SignalFence, Submit,
+// then the guest waits on the fence event). Larp leaves this slot
+// unimplemented because its title never calls it; Xenora titles do, and
+// a trap there stalls streaming. The queued signal retains a reference
+// on the fence from enqueue until drain, so a guest release in between
+// cannot free the object first. Signaling itself goes through the
+// d3d12 module's own FenceSignal handler (captured below) so its
+// Objects/GraphicsContext invariants, completed-cell sync and fence
+// event polling stay in exactly one place. Production registration
+// order (services_parts/registration.rs) registers d3d12 before
+// dstorage, so the handlers are present; a dstorage-only registration
+// captures none and slot 5 keeps the previous LIMIT rejection.
+const D3D12_PRIVATE: &str = "xenora_d3d12_com.dll";
+
+#[derive(Clone)]
+struct D3dFenceHandlers {
+    signal: ServiceHandler,
+    add_ref: ServiceHandler,
+    release: ServiceHandler,
+}
+
+impl D3dFenceHandlers {
+    fn capture(registry: &ImportRegistry) -> Option<Self> {
+        let get = |name: &str| {
+            registry
+                .binding(D3D12_PRIVATE, name)
+                .map(|d| d.handler.clone())
+        };
+        Some(Self {
+            signal: get("FenceSignal")?,
+            add_ref: get("AddRef")?,
+            release: get("Release")?,
+        })
+    }
+
+    /// Retain the fence for a queued signal. The d3d12 AddRef handler
+    /// returns 0 for an object it does not track, which is the
+    /// untracked-fence rejection; a tracked fence returns its new
+    /// reference count.
+    fn retain(&self, fence: u64, memory: &mut GuestMemory) -> bool {
+        let mut cpu = crate::cpu::CpuState::new(0, 0);
+        let args = Win64Args {
+            rcx: fence,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        matches!((self.add_ref)(&args, &mut cpu, memory), Ok(refs) if refs != 0)
+    }
+
+    /// Signal via the fence's own Signal entry point (rcx=fence,
+    /// rdx=value). `Ok(0)` means completed; a nonzero HRESULT is the
+    /// graphics layer's rejection (e.g. a decreasing value).
+    fn signal(&self, fence: u64, value: u64, memory: &mut GuestMemory) -> Result<u64, ExitReason> {
+        let mut cpu = crate::cpu::CpuState::new(0, 0);
+        let args = Win64Args {
+            rcx: fence,
+            rdx: value,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        (self.signal)(&args, &mut cpu, memory)
+    }
+
+    /// Drop one retained reference (the queued signal's hold).
+    fn release_ref(&self, fence: u64, memory: &mut GuestMemory) -> Result<u64, ExitReason> {
+        let mut cpu = crate::cpu::CpuState::new(0, 0);
+        let args = Win64Args {
+            rcx: fence,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        };
+        (self.release)(&args, &mut cpu, memory)
+    }
+}
+
 include!("dstorage_identity_parts/cvii_file.rs");
 
 #[derive(Default)]
@@ -67,6 +159,7 @@ struct Factory {
     staging: Vec<u8>,
     files: std::collections::BTreeMap<u64, CviiFile>,
     storage_batch: phoenix_storage_batch::State,
+    d3d_fence: Option<D3dFenceHandlers>,
 }
 fn iid(memory: &GuestMemory, p: u64) -> Result<[u8; 16], ExitReason> {
     let mut value = [0; 16];
@@ -122,6 +215,7 @@ fn register_configured(
 ) {
     let factory = Arc::new(Mutex::new(Factory {
         storage_batch: phoenix_storage_batch::State::new(file_workers),
+        d3d_fence: D3dFenceHandlers::capture(registry),
         ..Factory::default()
     }));
     let shared = Arc::clone(&factory);
@@ -501,4 +595,74 @@ mod phoenix_storage_batch_tests {
     include!("dstorage_identity_parts/storage_batch_tests_stream.rs");
 
     include!("dstorage_identity_parts/storage_batch_tests_events.rs");
+}
+
+#[cfg(test)]
+mod dstorage_fence_unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn ds_tag_match_masks_both_operands() {
+        // The check-46 cancel shape: stray bits below the mask in the
+        // value must not defeat the match.
+        assert!(ds_tag_matches(0xCAFE_0001, 0xFFFF_0000, 0xCAFE_0000));
+        assert!(ds_tag_matches(0xCAFE_0001, 0xFFFF_0000, 0xCAFE_FFFF));
+        assert!(!ds_tag_matches(0xCAFE_0001, 0xFFFF_0000, 0xCAFF_0000));
+        assert!(!ds_tag_matches(0x0000_0001, 0xFFFF_0000, 0xCAFE_0000));
+        // Mask zero cancels everything, as the queue core documents.
+        assert!(ds_tag_matches(0xDEAD_BEEF, 0, 0x1234_5678));
+        // Full mask is an exact-tag match.
+        assert!(ds_tag_matches(7, u64::MAX, 7));
+        assert!(!ds_tag_matches(7, u64::MAX, 8));
+    }
+
+    #[test]
+    fn ds_fence_capture_is_none_without_d3d12_handlers() {
+        let registry = ImportRegistry::new();
+        assert!(D3dFenceHandlers::capture(&registry).is_none());
+    }
+
+    #[test]
+    fn ds_fence_retain_signal_release_round_trip() {
+        let retained = Arc::new(AtomicUsize::new(0));
+        let signaled = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut registry = ImportRegistry::new();
+        {
+            let retained = Arc::clone(&retained);
+            registry.register(D3D12_PRIVATE, "AddRef", move |args, _, _| {
+                retained.fetch_add(1, Ordering::SeqCst);
+                Ok(if args.rcx == 0x1234 { 2 } else { 0 })
+            });
+        }
+        {
+            let signaled = Arc::clone(&signaled);
+            registry.register(D3D12_PRIVATE, "FenceSignal", move |args, _, _| {
+                signaled.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(args.rcx, 0x1234);
+                assert_eq!(args.rdx, 7);
+                Ok(0)
+            });
+        }
+        {
+            let released = Arc::clone(&released);
+            registry.register(D3D12_PRIVATE, "Release", move |args, _, _| {
+                released.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(args.rcx, 0x1234);
+                Ok(1)
+            });
+        }
+        let handlers = D3dFenceHandlers::capture(&registry).expect("handlers captured");
+        let mut memory = GuestMemory::new();
+        // Tracked fence: AddRef reports a nonzero count and retains.
+        assert!(handlers.retain(0x1234, &mut memory));
+        // Untracked object: AddRef reports 0 and nothing is retained.
+        assert!(!handlers.retain(0x9999, &mut memory));
+        assert_eq!(handlers.signal(0x1234, 7, &mut memory), Ok(0));
+        assert_eq!(handlers.release_ref(0x1234, &mut memory), Ok(1));
+        assert_eq!(retained.load(Ordering::SeqCst), 2);
+        assert_eq!(signaled.load(Ordering::SeqCst), 1);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
 }

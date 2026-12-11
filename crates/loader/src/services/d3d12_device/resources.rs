@@ -193,6 +193,35 @@ fn phoenix_v79_placed_linear_0x100_gate() {
     assert!(!phoenix_v79_placed_linear_0x100_shape(&bad, 6));
 }
 
+#[cfg(test)]
+#[test]
+fn phoenix_v79_placed_linear_0x100_wave38_witness() {
+    // pe-wave38.log rejects of this class (lines 625408, 625430, 1150802)
+    // returned rax=0x887a0004 via the buffer fallthrough below. Pin that
+    // code's meaning: DXGI_ERROR_UNSUPPORTED is a FAILED(hr) result (severity
+    // bit set), not S_FALSE success, and `out` is zeroed before it is returned.
+    assert_eq!(UNSUPPORTED, 0x887a_0004);
+    assert_ne!(UNSUPPORTED & 0x8000_0000, 0);
+    // Third witness, not covered by the fmt65 gate test above: fmt41
+    // 128x72 with a seven-mip chain, layout word 0x100, flags 0x300000, r9=6.
+    let mut r = [0u8; 64];
+    for (o, v) in [
+        (0, 3u32),
+        (24, 72),
+        (28, 0x0007_0001),
+        (32, 41),
+        (36, 1),
+        (44, 0x100),
+        (48, 0x300000),
+    ] {
+        r[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    r[16..24].copy_from_slice(&128u64.to_le_bytes());
+    assert!(phoenix_v79_placed_linear_0x100_shape(&r, 6));
+    let base: &[u8; 56] = r[..56].try_into().unwrap();
+    assert_eq!(phoenix_v11_shape(base), Some((65536, 65536)));
+}
+
 fn cxxviii_create_placed_resource_x(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -714,6 +743,13 @@ fn cxxviii_create_placed_resource_x(
         }
     }
 
+    // PHOENIX_V79_PLACED_HR: reaching this buffer-only chain means no texture
+    // branch above admitted the shape (gate, env var, sizing or native
+    // creation), so `reason` names the first failed buffer check below, not
+    // the root cause for a texture descriptor. Ok(UNSUPPORTED) below is the
+    // guest-visible DXGI_ERROR_UNSUPPORTED (0x887A0004, FAILED(hr), not
+    // S_FALSE) with `out` already zeroed above: an honest failed placement
+    // the guest may handle and retry around, not a success with a null out.
     let rejection = if clear != 0 {
         Some("clear-value")
     } else if a.r9 as u32 != u32::MAX {
@@ -754,7 +790,13 @@ fn cxxviii_create_placed_resource_x(
         None
     };
     if let Some(reason) = rejection {
-        eprintln!("[phoenix-cxxix] placed rejected reason={reason}");
+        eprintln!(
+            "[phoenix-cxxix] placed rejected reason={reason} hr=DXGI_ERROR_UNSUPPORTED(0x887a0004) dim={} fmt={} layout_word={:#x} initial_layout={:#x} out=null",
+            read32(&raw, 0),
+            read32(&raw, 32),
+            read32(&raw, 44),
+            a.r9
+        );
         return Ok(UNSUPPORTED);
     }
     // Preserve the descriptor's meaningful fields but canonicalize public ABI

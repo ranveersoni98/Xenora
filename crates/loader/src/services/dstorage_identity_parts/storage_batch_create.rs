@@ -48,6 +48,11 @@
     enum Command {
         Copy(Transfer),
         Marker(u64, usize),
+        // SignalFence(fence object, value): enqueued in queue order, so
+        // drain signals only after every earlier copy on this queue has
+        // run. Holds one d3d12 reference on the fence from enqueue
+        // until drain (see D3dFenceHandlers in the parent module).
+        SignalFence(u64, u64),
         SetEvent(Arc<Mutex<Waitable>>),
     }
 

@@ -1,3 +1,19 @@
+/// Bit 63 of `BlockContext::fast_host_base`: the inline store's writable
+/// mark. [`BlockContext`] has no spare word for a second proof and this
+/// slice may not change `runtime.rs`, so the mark rides in a bit no host
+/// pointer ever carries (userspace pointers are below 2^63). It is set only
+/// by emitted code, only after the ordinary store helper has succeeded on a
+/// span wholly inside the cached region in the current epoch (see
+/// `Emitter::emit_store_writable_mark`), and it is cleared whenever
+/// `fast_load_probe` refills the cache, because the refill overwrites the
+/// whole word. The inline load clears the bit before forming its address,
+/// and the inline store requires it before writing. Guest code cannot set
+/// it: no guest store targets the block context.
+const FAST_WRITABLE_BIT: u64 = 1 << 63;
+
+const BLOCK_CTX_CODE_START_OFFSET: u32 = std::mem::offset_of!(BlockContext, code_start) as u32;
+const BLOCK_CTX_CODE_END_OFFSET: u32 = std::mem::offset_of!(BlockContext, code_end) as u32;
+
 /// Emits one block. X19 holds the CPU state and X20 the block context; X21 is
 /// the only guest value kept across helper calls.
 struct Emitter<'a> {

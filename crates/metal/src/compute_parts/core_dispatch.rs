@@ -750,14 +750,31 @@ impl NativeCompute {
                         // No archives attached: do not hold the archive lock
                         // across creation.
                         drop(archive_guard);
-                        self.device
+                        // Binary-archive trace (XENORA_BINARY_ARCHIVE_TRACE=1):
+                        // archive=- / attached=0 marks this creation as
+                        // touching no archive, so even an overlap with a
+                        // serialize interval on another thread is benign.
+                        let mut archive_trace = crate::archive::BinaryArchiveTraceGuard::begin(
+                            "compute_create",
+                            "-",
+                            "attached=0",
+                        );
+                        let created = self
+                            .device
                             .newComputePipelineStateWithFunction_error(&function)
                             .map_err(|error| {
                                 MetalError::new(
                                     "newComputePipelineStateWithFunction",
                                     error.localizedDescription().to_string(),
                                 )
-                            })?
+                            });
+                        if created.is_err() {
+                            archive_trace.set_outcome("err");
+                        }
+                        let created = created?;
+                        archive_trace.set_outcome("ok");
+                        drop(archive_trace);
+                        created
                     } else {
                         if archive_guard
                             .iter()
@@ -774,13 +791,32 @@ impl NativeCompute {
                             crate::archive::fnv1a_64(&[source.as_bytes(), entry.as_bytes()]),
                             archive_guard.len(),
                         );
+                        // Binary-archive trace (XENORA_BINARY_ARCHIVE_TRACE=1):
+                        // starts just before the archive-searching creation
+                        // and is dropped after harvest/autosave, spanning
+                        // exactly the archive-guard-held section. Nested
+                        // add_compute/serialize_to_url intervals on this
+                        // thread are expected; any such interval from
+                        // another thread overlapping this one (for the same
+                        // archive pointer) would mean the guard was not held.
+                        let mut archive_trace = crate::archive::BinaryArchiveTraceGuard::begin(
+                            "compute_create",
+                            crate::archive::archive_trace_identities(&archive_guard[..]),
+                            format!("attached={} harvest_shard={shard}", archive_guard.len()),
+                        );
                         let built = crate::archive::PipelineBinaryArchive::compile_compute_pipeline_with_archives(
                             &self.device,
                             &function,
                             &mut archive_guard[..],
-                        )?;
+                        );
+                        if built.is_err() {
+                            archive_trace.set_outcome("err");
+                        }
+                        let built = built?;
                         archive_guard[shard].add_compute_function(&function)?;
                         self.maybe_autosave_shard(&mut archive_guard[..], shard);
+                        archive_trace.set_outcome("ok");
+                        drop(archive_trace);
                         built
                     }
                 };

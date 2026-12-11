@@ -1,3 +1,101 @@
+// === BEGIN PHOENIX-COMPUTE-SPLIT REGION ===
+// Owned region for the `CS_TemporalResolve2_Opaque_FrameStatistics`
+// (hash `71883e40620a567a`) investigation: compute-dispatch *argument*
+// handling in this file only. Nothing outside the marked regions in
+// `crates/loader/src/graphics/recording.rs` is owned or changed here.
+//
+// Why this exists: the reference implementation (larp, not vendored)
+// runs that shader's indirect dispatch in parts because D3D12 caps a
+// dispatch dimension at 65,535 groups while the title asks for 129,600
+// groups in x at 2160p (`larp-gpu/src/indirect.rs`: `OVER` entry
+// `71883e40620a567a`, `SPLIT = 4`, `PART = 65_535`, the clamp shader's
+// split branch, and `bound_split`). Each part after the first carries
+// `group_base_x = part * 65_535`, which the translated shader adds to
+// its group id (`USER_GROUP_BASE` in larp-shader's lowering).
+//
+// Xenora has no compute execution to split *for* yet: there is no
+// executor arm for `GraphicsCommand::Dispatch` (the variant and
+// `cmd_dispatch` recording now exist), compute PSO creation returns
+// `E_NOTIMPL`, and `ExecuteIndirect` is unsupported (see the
+// investigation report). Metal itself does not impose the 65,535 cap,
+// so the split below is *not* a claim that Metal needs it: it
+// preserves the exact argument arithmetic a future executor must
+// apply if it honours the D3D12/console 65,535-per-dispatch limit.
+// `cmd_dispatch` records the guest's counts verbatim, unsplit; the
+// split is applied by whoever executes the recorded dispatch. It does
+// not fix the shader-side idle-LDS-read handling, which lives in the
+// shader compiler (`crates/shader`), outside this region.
+
+/// Most groups in x one dispatch part may ask for (larp `PART`).
+pub const COMPUTE_DISPATCH_PART_MAX_GROUPS_X: u32 = 65_535;
+
+/// Most parts one split dispatch is written as (larp `SPLIT`).
+pub const COMPUTE_DISPATCH_MAX_PARTS: usize = 4;
+
+/// Per-dispatch group budget of the larp clamp (`GROUPS`, 2^20):
+/// a clamped record whose `x * y` exceeds `GROUPS / z` runs empty.
+const COMPUTE_DISPATCH_MAX_GROUPS: u32 = 1 << 20;
+
+/// One part of a split compute dispatch: the group counts to dispatch
+/// and the group-id-x base a `USER_GROUP_BASE`-style shader adds to
+/// the part-local group id to recover the unsplit dispatch's id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeDispatchPart {
+    pub groups: [u32; 3],
+    pub group_base_x: u32,
+}
+
+/// Split a compute dispatch of `x` x `y` x `z` groups into at most
+/// [`COMPUTE_DISPATCH_MAX_PARTS`] parts of at most
+/// [`COMPUTE_DISPATCH_PART_MAX_GROUPS_X`] groups in x, mirroring the
+/// larp clamp's dispatch branch:
+///
+/// * dimensions are first clamped to 65,535 each;
+/// * only a one-dimensional dispatch (`y` and `z` at most 1 after
+///   clamping) whose requested `x` fits the parts
+///   (`x <= 4 * 65_535`) is split whole, part `i` covering the x
+///   range starting at `i * 65_535` (`group_base_x`) with `y`/`z`
+///   repeated, empty parts keeping `y`/`z` and `x = 0`;
+/// * any other dispatch runs only its first clamped part in x
+///   (the rest have `x = 0`), so an over-large or garbage record
+///   (e.g. an unwritten all-ones slot) cannot expand without bound;
+/// * a clamped record over the per-dispatch group budget runs
+///   nothing: every part is `(0, 0, 0)` at base 0.
+pub fn split_compute_dispatch(
+    x: u32,
+    y: u32,
+    z: u32,
+) -> [ComputeDispatchPart; COMPUTE_DISPATCH_MAX_PARTS] {
+    let part_max = COMPUTE_DISPATCH_PART_MAX_GROUPS_X;
+    let clamped = [x.min(part_max), y.min(part_max), z.min(part_max)];
+    let over_budget = clamped[2] != 0
+        && u64::from(clamped[0]) * u64::from(clamped[1])
+            > u64::from(COMPUTE_DISPATCH_MAX_GROUPS) / u64::from(clamped[2]);
+    if over_budget {
+        return [ComputeDispatchPart {
+            groups: [0, 0, 0],
+            group_base_x: 0,
+        }; COMPUTE_DISPATCH_MAX_PARTS];
+    }
+    let split_eligible = clamped[1] <= 1
+        && clamped[2] <= 1
+        && x <= part_max * COMPUTE_DISPATCH_MAX_PARTS as u32;
+    let total_x = if split_eligible { x } else { clamped[0] };
+    std::array::from_fn(|part| {
+        let before = part as u32 * part_max;
+        let part_x = if total_x > before {
+            (total_x - before).min(part_max)
+        } else {
+            0
+        };
+        ComputeDispatchPart {
+            groups: [part_x, clamped[1], clamped[2]],
+            group_base_x: before,
+        }
+    })
+}
+// === END PHOENIX-COMPUTE-SPLIT REGION (arguments) ===
+
 impl GraphicsContext {
     /// Record resource barrier in command list.
     pub fn cmd_resource_barrier(
@@ -501,6 +599,15 @@ impl GraphicsContext {
         Ok(())
     }
 
+    // === PHOENIX-COMPUTE-SPLIT REGION (recording method) ===
+    // Superseded: the fail-closed `cmd_dispatch(list, x, y, z)` stub that
+    // stood here was replaced by the real recording `cmd_dispatch` after
+    // `cmd_draw_indexed_instanced` below, once `GraphicsCommand::Dispatch`
+    // landed in `handles.rs` (as the stub's own doc anticipated). It
+    // records the guest counts verbatim; [`split_compute_dispatch`] above
+    // remains the split arithmetic for the future executor.
+    // === END PHOENIX-COMPUTE-SPLIT REGION (recording method) ===
+
     /// Record an index-buffer binding backed by a buffer resource.
     /// `format` is a DXGI format code; only
     /// `R16_UINT` (57) and `R32_UINT` (42) are index formats.
@@ -592,6 +699,57 @@ impl GraphicsContext {
                 base_vertex_location,
                 start_instance_location,
             });
+        Ok(())
+    }
+
+    /// Record a compute dispatch: `pipeline`'s compute program over
+    /// `group_count_x` × `group_count_y` × `group_count_z` thread groups.
+    ///
+    /// The pipeline must exist and belong to the list's device; nothing is
+    /// recorded otherwise. Whether the named pipeline is a compute pipeline
+    /// is not decidable at record time today (`Rdna2PipelineEntry` carries
+    /// no stage or kind), so this admits the handle and leaves stage
+    /// classification to execution. Group counts are recorded verbatim
+    /// (unsplit, however large), including zero, mirroring
+    /// `cmd_draw_instanced`'s unchecked counts; there is no list-type
+    /// restriction, also mirroring the draws. Splitting an over-cap
+    /// dispatch into parts with a group base is the executor's step;
+    /// [`split_compute_dispatch`] preserves that arithmetic.
+    ///
+    /// Recording only for now: no execution arm consumes `Dispatch` yet, so
+    /// a submitted list containing one fails at execution with
+    /// `GraphicsError::Unsupported` rather than dropping the work. Root
+    /// state is not captured: like `DrawInstanced`, the preceding `Set*`
+    /// commands' bound state is read at execution.
+    pub fn cmd_dispatch(
+        &mut self,
+        list: GraphicsHandle,
+        pipeline: GraphicsHandle,
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    ) -> Result<(), GraphicsError> {
+        let entry = self
+            .rdna2_pipelines
+            .get(&pipeline)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let pipeline_device = entry.device;
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
+        if pipeline_device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "pipeline belongs to another device",
+            ));
+        }
+        self.recording_list(list)?.commands.push(GraphicsCommand::Dispatch {
+            pipeline,
+            group_count_x,
+            group_count_y,
+            group_count_z,
+        });
         Ok(())
     }
 
@@ -2647,3 +2805,232 @@ mod barrier_coalescing_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod dispatch_recording_tests {
+    use super::*;
+
+    fn insert_pipeline(g: &mut GraphicsContext, device: GraphicsHandle) -> GraphicsHandle {
+        let handle = g.allocate_handle();
+        g.rdna2_pipelines.insert(
+            handle,
+            Rdna2PipelineEntry {
+                phoenix_v44: None,
+                phoenix_v36_graphics: None,
+                phoenix_v27_roots: None,
+                device,
+                compiled: None,
+                abi: None,
+            },
+        );
+        g.bump_rdna2_pipelines_version();
+        handle
+    }
+
+    fn setup(g: &mut GraphicsContext) -> (GraphicsHandle, GraphicsHandle, GraphicsHandle, GraphicsHandle) {
+        let device = g.create_device().unwrap();
+        let other_device = g.create_device().unwrap();
+        let pipeline = insert_pipeline(g, device);
+        let foreign_pipeline = insert_pipeline(g, other_device);
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        (list, pipeline, foreign_pipeline, device)
+    }
+
+    #[test]
+    fn dispatch_records_pipeline_and_group_counts_verbatim() {
+        let mut g = GraphicsContext::new();
+        let (list, pipeline, _, _) = setup(&mut g);
+        g.cmd_dispatch(list, pipeline, 2, 3, 4).unwrap();
+        assert_eq!(g.command_lists[&list].commands.len(), 1);
+        assert!(matches!(
+            g.command_lists[&list].commands.last(),
+            Some(GraphicsCommand::Dispatch {
+                pipeline: named,
+                group_count_x: 2,
+                group_count_y: 3,
+                group_count_z: 4,
+            }) if *named == pipeline
+        ));
+
+        // Zero counts are recorded verbatim, like the draws' unchecked
+        // counts; the (future) execution arm defines the empty dispatch.
+        g.cmd_dispatch(list, pipeline, 0, 1, 1).unwrap();
+        assert_eq!(g.command_lists[&list].commands.len(), 2);
+        assert!(matches!(
+            g.command_lists[&list].commands.last(),
+            Some(GraphicsCommand::Dispatch {
+                group_count_x: 0,
+                group_count_y: 1,
+                group_count_z: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn dispatch_rejects_unknown_pipeline_and_foreign_device() {
+        let mut g = GraphicsContext::new();
+        let (list, _, foreign_pipeline, _) = setup(&mut g);
+        let unknown = GraphicsHandle {
+            id: 1 << 30,
+            generation: 7,
+        };
+        assert_eq!(
+            g.cmd_dispatch(list, unknown, 1, 1, 1),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            g.cmd_dispatch(list, foreign_pipeline, 1, 1, 1),
+            Err(GraphicsError::Unsupported(
+                "pipeline belongs to another device"
+            ))
+        );
+        assert!(g.command_lists[&list].commands.is_empty());
+    }
+
+    #[test]
+    fn dispatch_rejects_unknown_and_closed_lists() {
+        let mut g = GraphicsContext::new();
+        let (list, pipeline, _, _) = setup(&mut g);
+        let unknown_list = GraphicsHandle {
+            id: 1 << 30,
+            generation: 9,
+        };
+        assert_eq!(
+            g.cmd_dispatch(unknown_list, pipeline, 1, 1, 1),
+            Err(GraphicsError::InvalidCommandListHandle)
+        );
+        assert_eq!(g.command_lists[&list].commands.len(), 0);
+
+        g.close_command_list(list).unwrap();
+        assert_eq!(
+            g.cmd_dispatch(list, pipeline, 1, 1, 1),
+            Err(GraphicsError::CommandListNotRecording)
+        );
+        assert!(g.command_lists[&list].commands.is_empty());
+    }
+}
+
+// === PHOENIX-COMPUTE-SPLIT REGION (tests) ===
+#[cfg(test)]
+mod compute_dispatch_split_tests {
+    use super::*;
+
+    fn xs(parts: &[ComputeDispatchPart; COMPUTE_DISPATCH_MAX_PARTS]) -> [u32; 4] {
+        std::array::from_fn(|i| parts[i].groups[0])
+    }
+
+    #[test]
+    fn frame_statistics_2160p_dispatch_splits_129600() {
+        // CS_TemporalResolve2_Opaque_FrameStatistics (71883e40620a567a):
+        // 129,600 groups in x at 2160p, one in y and z.
+        let parts = split_compute_dispatch(129_600, 1, 1);
+        assert_eq!(xs(&parts), [65_535, 64_065, 0, 0]);
+        assert_eq!(
+            std::array::from_fn::<u32, 4, _>(|i| parts[i].group_base_x),
+            [0, 65_535, 131_070, 196_605]
+        );
+        assert!(parts
+            .iter()
+            .all(|part| part.groups[1] == 1 && part.groups[2] == 1));
+        assert_eq!(xs(&parts).iter().sum::<u32>(), 129_600);
+    }
+
+    #[test]
+    fn split_boundaries_and_garbage_guard() {
+        let part = COMPUTE_DISPATCH_PART_MAX_GROUPS_X;
+        // Around the first part boundary and the most the parts hold
+        // (4 * 65,535 = 262,140): every group runs exactly once.
+        for given in [0, 1, part, part + 1, 131_070, 262_140] {
+            let parts = split_compute_dispatch(given, 1, 1);
+            assert_eq!(xs(&parts).iter().sum::<u32>(), given, "given={given}");
+            assert!(xs(&parts).iter().all(|&x| x <= part), "given={given}");
+        }
+        // Past what the parts hold, or a garbage all-ones record: only
+        // the first clamped part runs (the larp clamp's behaviour),
+        // never an unbounded expansion.
+        for given in [262_141, u32::MAX] {
+            let parts = split_compute_dispatch(given, 1, 1);
+            assert_eq!(xs(&parts), [part, 0, 0, 0], "given={given}");
+        }
+    }
+
+    #[test]
+    fn non_one_dimensional_and_over_budget_dispatches_do_not_split() {
+        // y or z above 1: not split-eligible, first clamped part only.
+        let parts = split_compute_dispatch(129_600, 2, 1);
+        assert_eq!(parts[0].groups, [65_535, 2, 1]);
+        assert!(xs(&parts)[1..].iter().all(|&x| x == 0));
+
+        let parts = split_compute_dispatch(129_600, 1, 2);
+        assert_eq!(parts[0].groups, [65_535, 1, 2]);
+        assert!(xs(&parts)[1..].iter().all(|&x| x == 0));
+
+        // Clamped x*y over the 2^20 group budget: runs nothing.
+        let parts = split_compute_dispatch(65_535, 65_535, 1);
+        assert!(parts
+            .iter()
+            .all(|part| part.groups == [0, 0, 0] && part.group_base_x == 0));
+    }
+
+    #[test]
+    fn cmd_dispatch_records_unsplit_counts() {
+        // Supersedes `cmd_dispatch_fails_closed_and_records_nothing`, which
+        // predated the `GraphicsCommand::Dispatch` variant: recording now
+        // stores the guest counts verbatim (the 129,600-group x at 2160p
+        // included, unsplit). Splitting stays the future executor's job,
+        // via `split_compute_dispatch` (covered by the tests above).
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let pipeline = g.allocate_handle();
+        g.rdna2_pipelines.insert(
+            pipeline,
+            Rdna2PipelineEntry {
+                phoenix_v44: None,
+                phoenix_v36_graphics: None,
+                phoenix_v27_roots: None,
+                device,
+                compiled: None,
+                abi: None,
+            },
+        );
+        g.bump_rdna2_pipelines_version();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+
+        // Unknown list: the usual validation error.
+        assert_eq!(
+            g.cmd_dispatch(GraphicsHandle::NULL, pipeline, 129_600, 1, 1),
+            Err(GraphicsError::InvalidCommandListHandle)
+        );
+
+        g.cmd_dispatch(list, pipeline, 129_600, 1, 1).unwrap();
+        assert!(matches!(
+            g.command_lists[&list].commands.last(),
+            Some(GraphicsCommand::Dispatch {
+                pipeline: named,
+                group_count_x: 129_600,
+                group_count_y: 1,
+                group_count_z: 1,
+            }) if *named == pipeline
+        ));
+
+        // Closed list: the usual not-recording error, nothing more recorded.
+        g.close_command_list(list).unwrap();
+        assert_eq!(
+            g.cmd_dispatch(list, pipeline, 129_600, 1, 1),
+            Err(GraphicsError::CommandListNotRecording)
+        );
+        assert_eq!(g.command_lists[&list].commands.len(), 1);
+    }
+}
+// === END PHOENIX-COMPUTE-SPLIT REGION (tests) ===

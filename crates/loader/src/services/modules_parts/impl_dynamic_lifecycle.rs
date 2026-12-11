@@ -60,6 +60,15 @@ impl Modules {
     /// Snapshot callbacks in completed initialization order. For attach,
     /// consider only modules ready when the worker was created; a clean
     /// detach considers every module still ready when the thread exits.
+    ///
+    /// TLS callbacks and the `DllMain` thread notice are separate loader
+    /// notifications that happen to share reason codes 2 (attach) and 3
+    /// (detach): `DisableThreadLibraryCalls` suppresses only the `DllMain`
+    /// call (Microsoft Learn, `DisableThreadLibraryCalls`), while the
+    /// loader still runs every TLS-directory callback for every module
+    /// with a TLS directory. A worker's `thread_local` guard storage is
+    /// initialized by its TLS callback, so skipping the callbacks for a
+    /// quieted module faults such a guard on the new thread.
     pub(crate) fn begin_thread_notification(
         &self,
         attach_cutoff: Option<u64>,
@@ -85,15 +94,26 @@ impl Modules {
         let reason = if attach_cutoff.is_some() { 2 } else { 3 };
         let mut calls = VecDeque::new();
         for module in modules {
-            if module.thread_notifications_disabled {
-                continue;
-            }
             if let Some(init) = &module.detach {
-                calls.extend(crate::module_runtime::notification_calls(
-                    module.base,
-                    reason,
-                    init,
-                ));
+                // TLS callbacks first, whether or not the module quieted
+                // its `DllMain` thread notices; only the `DllMain` call
+                // honors `thread_notifications_disabled`. This mirrors
+                // `notification_calls` for the unguarded case (same entry
+                // order, arguments, and `dll_main` flags).
+                for &entry in &init.tls_callbacks {
+                    calls.push_back(crate::module_runtime::InitializerCall {
+                        entry,
+                        args: [module.base, reason, 0, 0],
+                        dll_main: false,
+                    });
+                }
+                if !module.thread_notifications_disabled && init.dll_main != 0 {
+                    calls.push_back(crate::module_runtime::InitializerCall {
+                        entry: init.dll_main,
+                        args: [module.base, reason, 0, 0],
+                        dll_main: true,
+                    });
+                }
             }
         }
         dynamic.notifying = !calls.is_empty();
@@ -270,5 +290,75 @@ impl Modules {
             dynamic.by_name.insert(name, index);
         }
         Some(removed.name)
+    }
+}
+
+#[cfg(test)]
+mod thread_notification_tests {
+    use super::{DetachInit, DynamicModuleRegistration, Modules};
+
+    fn shape(
+        calls: &std::collections::VecDeque<crate::module_runtime::InitializerCall>,
+    ) -> Vec<(u64, bool, u64)> {
+        calls
+            .iter()
+            .map(|call| (call.entry, call.dll_main, call.args[1]))
+            .collect()
+    }
+
+    /// `DisableThreadLibraryCalls` quiets only the `DllMain` thread notice:
+    /// the TLS callbacks still run on attach (reason 2) and on detach
+    /// (reason 3), in declaration order ahead of any `DllMain` call.
+    #[test]
+    fn thread_notification_keeps_tls_callbacks_when_dllmain_notifications_disabled() {
+        const BASE: u64 = 0x1_8000_0000;
+        let modules = Modules::default();
+        modules
+            .register_dynamic(DynamicModuleRegistration {
+                name: "quiet.dll".into(),
+                base: BASE,
+                size: 0x1000,
+                exports: None,
+                detach: Some(DetachInit {
+                    tls_callbacks: vec![BASE + 0x10, BASE + 0x20],
+                    dll_main: BASE + 0x100,
+                }),
+                batch_members: Vec::new(),
+            })
+            .unwrap();
+
+        // Enabled control: TLS callbacks, then `DllMain`, reason 2.
+        let calls = modules.begin_thread_notification(Some(u64::MAX)).unwrap();
+        assert_eq!(
+            shape(&calls),
+            vec![
+                (BASE + 0x10, false, 2),
+                (BASE + 0x20, false, 2),
+                (BASE + 0x100, true, 2),
+            ]
+        );
+        modules.end_thread_notification();
+
+        {
+            let mut dynamic = modules.dynamic.lock().expect("dynamic module catalog");
+            let index = dynamic.by_base[&BASE];
+            dynamic.modules[index].thread_notifications_disabled = true;
+        }
+
+        // Quieted: callbacks remain on attach; only `DllMain` is gone.
+        let calls = modules.begin_thread_notification(Some(u64::MAX)).unwrap();
+        assert_eq!(
+            shape(&calls),
+            vec![(BASE + 0x10, false, 2), (BASE + 0x20, false, 2)]
+        );
+        modules.end_thread_notification();
+
+        // Quieted detach (reason 3) keeps the same split.
+        let calls = modules.begin_thread_notification(None).unwrap();
+        assert_eq!(
+            shape(&calls),
+            vec![(BASE + 0x10, false, 3), (BASE + 0x20, false, 3)]
+        );
+        modules.end_thread_notification();
     }
 }

@@ -46,6 +46,138 @@ pub const ARCHIVE_AUTOSAVE_EVERY_ADDS: u64 = 32;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Sequence source for binary-archive trace lines. One sequence number is
+/// allocated per traced interval (only when tracing is enabled) and shared
+/// by its BEGIN/END pair, so pairs can be matched even when lines from
+/// concurrent threads interleave in the output.
+static ARCHIVE_TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Whether env-gated binary-archive tracing is enabled
+/// (`XENORA_BINARY_ARCHIVE_TRACE=1`, read once per process on first use,
+/// mirroring [`current_shader_validation`]'s latching). When disabled,
+/// [`BinaryArchiveTraceGuard::begin`] allocates no sequence number and
+/// prints nothing.
+pub(crate) fn binary_archive_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XENORA_BINARY_ARCHIVE_TRACE").as_deref() == Ok("1"))
+}
+
+/// One traced binary-archive interval. Creation emits the BEGIN line,
+/// drop emits the matching END line with the same sequence number, so a
+/// pair is printed on every exit path (`?`, early return, unwind), not
+/// only on success. Callers set the outcome explicitly: the default is
+/// `incomplete` (the interval was left by a `?`/return/panic before the
+/// success point), `err` means the underlying Metal call returned an
+/// error, and `ok` is set only at the intended end of the interval,
+/// after which callers `drop` the guard at that exact point.
+///
+/// Line shape:
+/// `[binarch-trace] seq=N BEGIN label=<label> thread=<ThreadId> archive=<0x…|-> detail=<detail>`
+/// `[binarch-trace] seq=N END label=<label> thread=<ThreadId> archive=<0x…|-> outcome=<outcome> detail=<detail>`
+///
+/// `archive` is the underlying `MTLBinaryArchive` object address (or a
+/// comma-separated list for multi-shard intervals, `-` when no archive
+/// is involved). Intervals are inclusive: `add_*` and `serialize_to_url`
+/// events nested inside a `*_create`/`finish_save` interval on the same
+/// thread are expected (autosave runs inside creation); events for the
+/// same archive from different threads, or a `serialize_to_url` interval
+/// overlapping any `*_create` interval, would mean the
+/// `binary_archives` guard was not held across the operation.
+pub(crate) struct BinaryArchiveTraceGuard {
+    label: &'static str,
+    seq: u64,
+    thread: std::thread::ThreadId,
+    archive: String,
+    detail: String,
+    outcome: String,
+}
+
+impl BinaryArchiveTraceGuard {
+    pub(crate) fn begin(
+        label: &'static str,
+        archive: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        let thread = std::thread::current().id();
+        if !binary_archive_trace_enabled() {
+            return Self {
+                label,
+                seq: 0,
+                thread,
+                archive: String::new(),
+                detail: String::new(),
+                outcome: String::from("incomplete"),
+            };
+        }
+        let seq = ARCHIVE_TRACE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let archive = archive.into();
+        let detail = detail.into();
+        eprintln!(
+            "[binarch-trace] seq={seq} BEGIN label={label} thread={thread:?} \
+             archive={archive} detail={detail}"
+        );
+        Self {
+            label,
+            seq,
+            thread,
+            archive,
+            detail,
+            outcome: String::from("incomplete"),
+        }
+    }
+
+    pub(crate) fn set_outcome(&mut self, outcome: &str) {
+        self.outcome = outcome.to_string();
+    }
+}
+
+impl Drop for BinaryArchiveTraceGuard {
+    fn drop(&mut self) {
+        if self.seq == 0 {
+            return;
+        }
+        eprintln!(
+            "[binarch-trace] seq={} END label={} thread={:?} archive={} \
+             outcome={} detail={}",
+            self.seq, self.label, self.thread, self.archive, self.outcome, self.detail
+        );
+    }
+}
+
+/// Comma-separated underlying-object identities for `archives`, or `-`
+/// for an empty slice. For trace details only.
+pub(crate) fn archive_trace_identities(archives: &[PipelineBinaryArchive]) -> String {
+    if archives.is_empty() {
+        return String::from("-");
+    }
+    archives
+        .iter()
+        .map(|archive| archive.trace_identity())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Serialized-once gate for [`PipelineBinaryArchive::save_to_path`]: an
+/// archive object whose `serializeToURL` was already attempted (the flag
+/// is set immediately before the Metal call, so a successful serialize
+/// followed by a failed validation/sync/rename also counts) must never
+/// be serialized again. The attached-archive paths replace the object
+/// with a reopened copy after every successful save
+/// (`NativeCompute::replace_archive_after_save` in `compute.rs`), so a
+/// rejection here means a failed save left the already-serialized object
+/// attached, or replacement itself failed; the recovery is to detach and
+/// reopen/reattach a fresh archive object.
+fn ensure_not_serialized(serialized: bool) -> Result<(), MetalError> {
+    if serialized {
+        return Err(MetalError::new(
+            "serializeToURL",
+            "binary archive object was already serialized; \
+             reopen or reattach a fresh archive object instead of serializing it twice",
+        ));
+    }
+    Ok(())
+}
+
 /// Telemetry recorded for a [`PipelineBinaryArchive`] instance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BinaryArchiveStats {
@@ -66,6 +198,16 @@ pub struct PipelineBinaryArchive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
     shader_validation: bool,
     stats: BinaryArchiveStats,
+    /// Serialized-once latch: set immediately before the (single)
+    /// `serializeToURL` Metal call in [`Self::save_to_path`] and never
+    /// cleared for this object. Callers that save attached archives
+    /// replace the whole object with a reopened copy after a successful
+    /// save (see `replace_archive_after_save` in `compute.rs`), so the
+    /// replacement starts un-latched; a latched object still attached
+    /// means its save failed partway or replacement failed, and a second
+    /// serialize attempt is rejected with an error instead of calling
+    /// Metal again on an already-serialized archive.
+    serialized: bool,
 }
 
 // SAFETY: `MTLBinaryArchive` calls are synchronized by callers owning
@@ -74,7 +216,9 @@ pub struct PipelineBinaryArchive {
 // MTLBinaryArchive.h documents no thread-safety of its own, so this
 // caller-side serialization is the contract (also the reason each shard
 // is replaced after serialization: an archive object is never serialized
-// twice).
+// twice -- now also enforced structurally by `serialized` in
+// `save_to_path`, which rejects a second serialize attempt with an error
+// instead of calling Metal on an already-serialized object).
 unsafe impl Send for PipelineBinaryArchive {}
 
 impl PipelineBinaryArchive {
@@ -146,6 +290,7 @@ impl PipelineBinaryArchive {
                     recorded_functions: 0,
                     save_count: 0,
                 },
+                serialized: false,
             })
         })
     }
@@ -160,25 +305,45 @@ impl PipelineBinaryArchive {
         self.stats
     }
 
+    /// Underlying `MTLBinaryArchive` object address, stable for this
+    /// object across Rust moves of the wrapper (unlike the wrapper's own
+    /// address inside a `Vec`). For binary-archive trace lines only.
+    pub(crate) fn trace_identity(&self) -> String {
+        format!(
+            "{:p}",
+            Retained::as_ptr(&self.archive).cast::<std::ffi::c_void>()
+        )
+    }
+
     /// Records the compiled machine code for `function` into this archive.
     pub fn add_compute_function(
         &mut self,
         function: &ProtocolObject<dyn MTLFunction>,
     ) -> Result<(), MetalError> {
-        autoreleasepool(|_| {
+        let mut trace = BinaryArchiveTraceGuard::begin(
+            "add_compute",
+            self.trace_identity(),
+            format!("recorded_before={}", self.stats.recorded_functions),
+        );
+        let result = autoreleasepool(|_| {
             let descriptor = MTLComputePipelineDescriptor::new();
             descriptor.setComputeFunction(Some(function));
-            self.archive
+            let added = self
+                .archive
                 .addComputePipelineFunctionsWithDescriptor_error(&descriptor)
                 .map_err(|error| {
                     MetalError::new(
                         "addComputePipelineFunctionsWithDescriptor",
                         error.localizedDescription().to_string(),
                     )
-                })?;
+                });
+            trace.set_outcome(if added.is_ok() { "ok" } else { "err" });
+            added?;
             self.stats.recorded_functions = self.stats.recorded_functions.saturating_add(1);
             Ok(())
-        })
+        });
+        drop(trace);
+        result
     }
 
     /// Records the compiled machine code for the render pipeline described by
@@ -194,18 +359,28 @@ impl PipelineBinaryArchive {
         &mut self,
         descriptor: &MTLRenderPipelineDescriptor,
     ) -> Result<(), MetalError> {
-        autoreleasepool(|_| {
-            self.archive
+        let mut trace = BinaryArchiveTraceGuard::begin(
+            "add_render",
+            self.trace_identity(),
+            format!("recorded_before={}", self.stats.recorded_functions),
+        );
+        let result = autoreleasepool(|_| {
+            let added = self
+                .archive
                 .addRenderPipelineFunctionsWithDescriptor_error(descriptor)
                 .map_err(|error| {
                     MetalError::new(
                         "addRenderPipelineFunctionsWithDescriptor",
                         error.localizedDescription().to_string(),
                     )
-                })?;
+                });
+            trace.set_outcome(if added.is_ok() { "ok" } else { "err" });
+            added?;
             self.stats.recorded_functions = self.stats.recorded_functions.saturating_add(1);
             Ok(())
-        })
+        });
+        drop(trace);
+        result
     }
 
     /// Records that a render pipeline build searched this archive.
@@ -307,6 +482,18 @@ impl PipelineBinaryArchive {
     /// `path`, so a crash cannot expose a renamed-but-unsynced or partially
     /// written archive. Zero-length serialized output is rejected as an
     /// error rather than installed at `path`.
+    ///
+    /// Serialized-once: each archive object may be serialized at most
+    /// once. `serialized` is latched immediately before the
+    /// `serializeToURL` call (after all pre-serialize checks, so a call
+    /// rejected on path grounds does not consume the one serialize), and
+    /// any later `save_to_path` on the same object returns an error
+    /// without calling Metal. Attached-archive callers replace the
+    /// object with a reopened copy after every successful save, so this
+    /// only fires when a save failed partway (including after a
+    /// successful serialize) or replacement failed and the
+    /// already-serialized object stayed attached; reopen/reattach a
+    /// fresh archive object to save again.
     pub fn save_to_path(&mut self, path: &Path) -> Result<u64, MetalError> {
         let _ = inspect_leaf_path(path, "save_binary_archive")?;
         let parent = path
@@ -349,11 +536,35 @@ impl PipelineBinaryArchive {
         }
 
         let url = path_to_file_url(&temp_path, "save_binary_archive")?;
+        let mut trace = BinaryArchiveTraceGuard::begin(
+            "serialize_to_url",
+            self.trace_identity(),
+            format!(
+                "path={} already_serialized={}",
+                path.display(),
+                self.serialized
+            ),
+        );
+        if let Err(error) = ensure_not_serialized(self.serialized) {
+            trace.set_outcome("rejected_already_serialized");
+            drop(trace);
+            return Err(error);
+        }
+        // Latch before the Metal call: from here on this object must
+        // never be serialized again, even if serialization succeeds but
+        // a later validation/sync/rename step fails.
+        self.serialized = true;
         let serialize_result = autoreleasepool(|_| {
             self.archive.serializeToURL_error(&url).map_err(|error| {
                 MetalError::new("serializeToURL", error.localizedDescription().to_string())
             })
         });
+        trace.set_outcome(if serialize_result.is_ok() {
+            "ok"
+        } else {
+            "err"
+        });
+        drop(trace);
         if let Err(err) = serialize_result {
             let _ = fs::remove_file(&temp_path);
             return Err(err);
@@ -612,8 +823,9 @@ fn path_to_file_url(path: &Path, op: &'static str) -> Result<Retained<NSURL>, Me
 mod tests {
     use super::{
         BinaryArchiveStats, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
-        binary_archive_identity_dir, fnv1a_64, sanitize_device_slug, shard_file_names, shard_index,
-        validate_attached_archive_count, validate_serialized_archive_len,
+        binary_archive_identity_dir, ensure_not_serialized, fnv1a_64, sanitize_device_slug,
+        shard_file_names, shard_index, validate_attached_archive_count,
+        validate_serialized_archive_len,
     };
 
     #[test]
@@ -649,6 +861,19 @@ mod tests {
         assert!(validate_serialized_archive_len(1).is_ok());
         assert!(validate_serialized_archive_len(MAX_ARCHIVE_BYTES).is_ok());
         assert!(validate_serialized_archive_len(MAX_ARCHIVE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn serialized_once_gate_rejects_second_serialize() {
+        // A never-serialized object (freshly opened, or the reopened
+        // replacement installed after a successful save) may serialize.
+        assert!(ensure_not_serialized(false).is_ok());
+        // An already-serialized object must be rejected before any
+        // second Metal serialize call, with the serialize operation
+        // named so callers/logs can tell it from a path failure.
+        let error = ensure_not_serialized(true).expect_err("second serialize must be rejected");
+        assert_eq!(error.operation, "serializeToURL");
+        assert!(error.detail.contains("already serialized"), "{error}");
     }
 
     #[test]

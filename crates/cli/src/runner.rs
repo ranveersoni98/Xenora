@@ -1803,8 +1803,16 @@ fn run_program_inner(
             Some(Arc::clone(&presentation_stats)),
         )
         .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
-        graphics::install_phoenix_fixture_dxil(&state, &bytes)
-            .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
+        // Finish the archive session before propagating: a bare `?` here
+        // would skip the stats/summary line (the Drop backstop still
+        // saves the archives, but prints neither).
+        if let Err(error) = graphics::install_phoenix_fixture_dxil(&state, &bytes) {
+            reporter.failed(FailurePhase::Startup, &error);
+            if let Some(binary_archive_session) = &binary_archive_session {
+                binary_archive_session.finish();
+            }
+            return Err(error);
+        }
     }
 
     let phoenix_window_capture = phoenix_window_capture::Capture::start(&state);

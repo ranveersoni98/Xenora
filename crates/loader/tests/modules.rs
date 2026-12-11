@@ -140,6 +140,7 @@ fn error(guest: &mut Guest) -> u64 {
 #[test]
 fn without_a_program_image_a_null_name_is_not_found() {
     let mut guest = guest(b"kernel32\0");
+    guest.memory.clear_main_image();
     for symbol in ["GetModuleHandleA", "GetModuleHandleW"] {
         assert_eq!(guest.call(symbol, &[0]), 0);
         assert_eq!(error(&mut guest), 126);

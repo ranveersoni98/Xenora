@@ -2228,6 +2228,11 @@ impl GuestMemory {
         });
     }
 
+    /// No program started: the null module name has nothing to name.
+    pub fn clear_main_image(&mut self) {
+        self.main_image = None;
+    }
+
     /// Every live heap handle: the process heap first, then the private
     /// heaps in creation order.
     pub(crate) fn heap_handles(&self) -> Vec<u64> {

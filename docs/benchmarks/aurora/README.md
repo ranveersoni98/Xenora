@@ -103,7 +103,8 @@ mixed frame `79cd909c5c563c33535840427d04478e3f3de2345f405d1f904b73c9c10b912e`.
 reconstructs the baseline streaming source and identical file probe in a new
 directory. Its minimal standalone manifest disables optional Metal features;
 the source is from the given commit, but its packaging differs from the
-workspace. Build that probe with `CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=artifacts/aurora/fresh-baseline-target cargo build --offline --release --manifest-path artifacts/aurora/fresh-baseline/probe/Cargo.toml`.
+workspace. The initial timing build generated its lockfile offline; the same
+lockfile was subsequently reproduced and a locked offline build succeeded. Build that probe with `CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=artifacts/aurora/fresh-baseline-target cargo build --locked --offline --release --manifest-path artifacts/aurora/fresh-baseline/probe/Cargo.toml`.
 Build the candidate with `CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=artifacts/aurora/fresh-candidate-target cargo build --locked --offline --release --manifest-path benchmarks/aurora/Cargo.toml --bin files`.
 Run each resulting `release/files` with the same frame and raw payload paths,
 alternating order and retaining every printed sample. Baseline and candidate

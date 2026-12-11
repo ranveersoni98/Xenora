@@ -6243,7 +6243,19 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             }
             return Ok((Insn::VUnary(opcode - 384, dst, CmpSrc::Vgpr(src0 as u8)), 8));
         }
-        if first & 0xf800 != 0
+        // RDNA 2 ISA §12.7.1 re-encodes VOP2 as VOP3. These forms have two
+        // operands, so the unused SRC2 may carry the zero selector or the
+        // assembler's inline-zero selector (the decoder's VGPR2 and compare
+        // arms admit both) in this reviewed subset.
+        let unused_src2 = (second >> 18) & 0x1ff;
+        // FP arithmetic ops tolerate CLAMP (first-word bit 15), a no-op
+        // there per guide §6.5; compares/integer ops stay strict.
+        let modifier_mask = if matches!(opcode, 259..=261 | 264 | 271..=272) {
+            0x7800
+        } else {
+            0xf800
+        };
+        if first & modifier_mask != 0
             || second & 0x1800_0000 != 0
             || (second >> 18) & 0x1ff != 128
             || src0 < 256

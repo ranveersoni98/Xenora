@@ -757,6 +757,10 @@ impl GraphicsContext {
             .phoenix_v16_msaa
             .get(&h)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let physical = memory.cxxviii_is_physical_span(r.desc.base, r.desc.bytes);
+        let sparse = memory
+            .clxxvii_sparse_backing(r.desc.base, r.desc.bytes)
+            .is_some();
         if format != 20
             || !r.desc.depth
             || r.desc.samples != 1
@@ -765,11 +769,19 @@ impl GraphicsContext {
             || !matches!(r.state.0, 0x10 | 0x20)
             || (state[1] != 0 && r.state.0 != 0x10)
             || r.phoenix_v368_clear_mask & 3 != 3
-            || (!memory.cxxviii_is_physical_span(r.desc.base, r.desc.bytes)
-                && memory
-                    .clxxvii_sparse_backing(r.desc.base, r.desc.bytes)
-                    .is_none())
+            || (!physical && !sparse)
         {
+            eprintln!(
+                "[PHOENIX-V36.8-DSV-REJECT] h={h:?} fmt={format} depth={} samples={} device_ok={} dims={}x{} extent={extent:?} state={:#x} write={} clear_mask={:#x} physical={physical} sparse={sparse}",
+                r.desc.depth,
+                r.desc.samples,
+                r.device == device,
+                r.desc.width,
+                r.desc.height,
+                r.state.0,
+                state[1],
+                r.phoenix_v368_clear_mask
+            );
             return Err(GraphicsError::Unsupported(
                 "V36.8 DSV identity/state/extent/initialization",
             ));

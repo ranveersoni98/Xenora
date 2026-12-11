@@ -947,6 +947,7 @@ mod fast_load_probe_tests {
     #[test]
     fn helper_store_to_data_keeps_epoch_but_store_to_code_stops_it() {
         for code_page in [false, true] {
+            let code_page_runs = [(0x2, 0x3)];
             let mut memory = GuestMemory::new();
             memory
                 .map_region_with_data(
@@ -960,9 +961,8 @@ mod fast_load_probe_tests {
             if code_page {
                 ctx.code_start = 0x2000;
                 ctx.code_end = 0x2008;
-                ctx.code_pages = CodePages {
-                    runs: vec![(0x2, 0x3)],
-                };
+                ctx.code_pages = code_page_runs.as_ptr();
+                ctx.code_page_runs = code_page_runs.len();
             }
             let mut cpu = cpu_with(Register::Rax, 0x2000);
             let insn = decode_one(&[0x48, 0xC1, 0x20, 0x02]); // shl qword [rax], 2

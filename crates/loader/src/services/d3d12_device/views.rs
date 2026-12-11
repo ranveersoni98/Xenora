@@ -679,7 +679,25 @@ fn cxliii_create_raw_srv_x(
         let (base, offset, count) = if typed {
             clxxv_parse_r16_srv(&view_desc).ok_or("unsupported R16_UINT SRV layout")?
         } else {
-            cxliii_parse_raw_srv(&view_desc).ok_or("unsupported extended raw SRV layout")?
+            match cxliii_parse_raw_srv(&view_desc) {
+                Some(parsed) => parsed,
+                None => {
+                    eprintln!(
+                        "[CXLIII-RAW-REJECT] fmt={} dim={} mapping={} first={:#x} count={} stride={} flags={} ext={:#x} base={:#x} res_words={:?}",
+                        read32(&view_desc, 0),
+                        read32(&view_desc, 4),
+                        read32(&view_desc, 8),
+                        read64(&view_desc, 16),
+                        read32(&view_desc, 24),
+                        read32(&view_desc, 28),
+                        read32(&view_desc, 32),
+                        read32(&view_desc, 36),
+                        read64(&view_desc, 40),
+                        (0..12).map(|i| read32(&resource_desc, i * 4)).collect::<Vec<_>>()
+                    );
+                    return Err("unsupported extended raw SRV layout");
+                }
+            }
         };
 
         let element_bytes = if typed { 2 } else { 4 };

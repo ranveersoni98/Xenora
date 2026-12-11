@@ -42,3 +42,13 @@ XXH32 reference vectors passed locally. Original DBT fixtures were profiled on
 battery, but no second production change was selected. The maintainer's shared
 GPU lock remained occupied. The [benchmark note](../benchmarks/aurora/README.md)
 records the sample ranges, raw paths and limitations.
+
+A second provisional optimization expands raw LZ4 block matches using bounded
+bulk copies in synthetic archives and DirectStorage-style requests. The
+original streaming suite passed 77 tests before one additional DirectStorage
+negative test; that focused test passed separately. Two independent reviewers
+inspected the raw copy path, and one independently ran four archive and two
+DirectStorage focused tests. Paired battery-powered periodic and literal-only
+measurements, memory observations, commands and raw paths are in the
+[benchmark record](../benchmarks/aurora/README.md). AC-and-idle timing, broader
+workspace checks and GPU validation remain pending; the PR remains draft.

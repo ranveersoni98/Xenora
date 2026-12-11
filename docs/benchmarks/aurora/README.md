@@ -167,3 +167,56 @@ loop. Five alternating battery-powered process pairs again showed no useful
 separation: median run medians were 1.187 ms before and 1.186 ms after for
 mixed data, and 1.590 ms before and 1.591 ms after for noise. The rewrite was
 removed. Raw samples are `artifacts/aurora/compare/{mixed,noise}-chunks-{before,after}-{1..5}.csv`.
+
+## Raw LZ4 block experiment
+
+An original synthetic archive with eight independent 1 MiB raw LZ4 blocks
+exercises `decode_archive` and the same block decoder used by
+DirectStorage-style requests. A release-with-debug-symbols sampling run of
+1,000 iterations recorded 2,093 stacks containing the block decoder; raw
+output is `artifacts/aurora/raw-before-sample.txt`. A candidate replaces the
+bytewise match copy with bounded copies of already-produced periods. Two
+reviewers independently checked the public block-format semantics and bounds;
+this is not independent acceptance.
+
+Five alternating process pairs per fixture, two warmups and ten samples per
+run, on an Apple M5 at approximately 58–60% battery and load around 5, gave:
+
+| 8 MiB decoded archive | Baseline median of run medians | Candidate median of run medians | Run-median range baseline / candidate |
+| --- | ---: | ---: | --- |
+| periodic match, offset 1 | 2.276 ms | 0.196 ms | 2.048–3.038 / 0.175–0.337 ms |
+| literal-only data | 0.182 ms | 0.179 ms | 0.168–0.184 / 0.173–0.185 ms |
+
+Every timed output was compared byte-for-byte with independently constructed
+expected bytes. The literal-only result is inconclusive within spread. These
+are exploratory battery-powered observations, not protocol-compliant
+acceptance or game-performance claims. A single fresh-process peak RSS
+measurement was 19,742,720 bytes for both periodic builds and 30,212,096 bytes
+for both literal builds; this includes archive, expected output and runtime,
+not just decoder scratch. Raw samples are
+`artifacts/aurora/raw-{periodic,literal}-{before,after}-{1..5}.csv` and RSS
+records are `artifacts/aurora/raw-{periodic,literal}-{baseline,candidate}-rss.txt`.
+
+The independently reconstructed SHA-256 values are:
+
+| Fixture | Archive | Expected output |
+| --- | --- | --- |
+| periodic | `da72579e43e20cc43c3b94d7a7f386aa3c83616f17c857078ab1aabfdb27f792` | `aafc9978bfb3b9ca2118b85097ee832ad38e2d78635539a42bbfce144987d594` |
+| literal | `d653410fcdee5c745a7239309264754c8ea6a647bf8f4e428674deacafcd21d5` | `adca7ac48c3d8b67001dc9f76aeeecd39603a57194c6e06b5eb08dcec70a6bc5` |
+
+The baseline source was reconstructed from `a9db4a53f7731ce243202fcbea8ec4a83df9170b`
+using the standalone manifest described above; the candidate source differed in
+`crates/streaming/src/decode.rs`. Both executables used the same probe, Rust
+toolchain, optimized profile and debug-symbol setting. `file` and `lipo`
+identified both as arm64; `otool -L` for the candidate listed libz and
+libSystem. The baseline's standalone packaging differs from the workspace.
+
+To reproduce, use `prepare-baseline.sh` with the above base in a new directory,
+then build its probe with `--bin archive`, `CARGO_PROFILE_RELEASE_DEBUG=1`,
+`--locked --offline --release`, and an isolated target directory. Build the
+candidate `benchmarks/aurora/Cargo.toml --bin archive` with the same options
+and another target directory. Run each binary with `AURORA_CASE=periodic` and
+`AURORA_CASE=literal`, alternating order; default is ten samples after two
+warmups. `AURORA_SAMPLES` changes the count for profiling. Recheck power,
+thermal state and competing work; final acceptance requires the project timing
+protocol and broader inputs.

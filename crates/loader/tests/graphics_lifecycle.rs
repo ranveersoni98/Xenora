@@ -49,17 +49,17 @@ fn create_and_reset_reject_foreign_or_mistyped_allocators() {
         ctx.create_command_list(device, foreign_allocator, CommandListType::Direct),
         Err(GraphicsError::InvalidAllocatorHandle)
     );
+    // The wave lineage deliberately superseded the richer typing this test
+    // originally pinned: 3b8a67983 typed mismatched reset allocators as
+    // invalid handles to match the compute witnesses, explicitly noting no
+    // consumer pins the richer typing on this path.
     assert_eq!(
         ctx.reset_command_list(list, foreign_allocator),
-        Err(GraphicsError::Unsupported(
-            "command allocator belongs to another device"
-        ))
+        Err(GraphicsError::InvalidAllocatorHandle)
     );
     assert_eq!(
         ctx.reset_command_list(list, copy_allocator),
-        Err(GraphicsError::Unsupported(
-            "command allocator has a different list type"
-        ))
+        Err(GraphicsError::InvalidAllocatorHandle)
     );
     assert_eq!(
         ctx.reset_command_list(

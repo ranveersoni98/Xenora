@@ -1040,6 +1040,20 @@ impl ServicesState {
         true
     }
 }
+impl ServicesState {
+    /// The provisioned batch-201 metadata of a synthetic certificate, when the
+    /// address is one the harness provisioned: subject and issuer as stored.
+    /// The typed crypt32 path consults this for certificates that never had
+    /// parseable DER, which the provisioning primitive exists to replace.
+    pub(crate) fn provisioned_name201(&self, cert: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let t = self
+            .phoenix_certificates
+            .lock()
+            .expect("guest certificates");
+        let meta = t.meta201.get(&cert)?;
+        Some((meta.subject.clone(), meta.issuer.clone()))
+    }
+}
 pub(super) fn register_metadata201(r: &mut ImportRegistry, s: &Arc<ServicesState>) {
     let st = s.clone();
     if r.binding("crypt32.dll", "CertGetNameStringA").is_none() {

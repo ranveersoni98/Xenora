@@ -826,15 +826,14 @@ fn get_name(
     if para != 0 || flags & !1 != 0 || !matches!(kind, 4 | 6) {
         return context.state.fail(context.teb, ERROR_INVALID_PARAMETER, 0);
     }
-    let name = {
+    let parsed = {
         let crypt = context.state.crypt32.lock().expect("crypt32 state");
-        let Some(cert) = crypt
+        crypt
             .contexts
             .get(&address)
             .and_then(|c| Certificate::parse(&c.der).ok())
-        else {
-            return context.state.fail(context.teb, ERROR_INVALID_PARAMETER, 0);
-        };
+    };
+    let name = if let Some(cert) = parsed {
         if flags & 1 != 0 {
             x509::name_common_name(&cert.issuer).ok().flatten()
         } else if kind == 6 {
@@ -842,8 +841,16 @@ fn get_name(
         } else {
             cert.common_name
         }
-    }
-    .unwrap_or_default();
+        .unwrap_or_default()
+    } else if let Some((subject, issuer)) = context.state.provisioned_name201(address) {
+        // A harness-provisioned synthetic certificate has no parseable DER;
+        // its explicitly provisioned metadata answers in its place. The
+        // provisioning validated ASCII, so the conversion cannot fail.
+        let bytes = if flags & 1 != 0 { issuer } else { subject };
+        String::from_utf8(bytes).unwrap_or_default()
+    } else {
+        return context.state.fail(context.teb, ERROR_INVALID_PARAMETER, 0);
+    };
     let mut bytes = if wide {
         name.encode_utf16()
             .flat_map(u16::to_le_bytes)

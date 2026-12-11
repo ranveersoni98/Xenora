@@ -110,6 +110,33 @@ fn mixed_archive() -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn raw_lz4_match_periods_preserve_exact_output_and_errors() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"\x14A\x01\x00\x50BCDEF", b"AAAAAAAAABCDEF"),
+        (b"\x24AB\x02\x00\x50CDEFG", b"ABABABABABCDEFG"),
+        (b"\x84abcdefgh\x08\x00\x50IJKLM", b"abcdefghabcdefghIJKLM"),
+        (
+            b"\xf4\x01abcdefghijklmnop\x10\x00\x50QRSTU",
+            b"abcdefghijklmnopabcdefghQRSTU",
+        ),
+    ];
+    for &(encoded, expected) in cases {
+        assert_eq!(
+            decode_archive(&single(3, expected.len(), encoded)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_archive(&single(3, expected.len() - 1, encoded)),
+            Err(xenora_streaming::DecodeError::InvalidChunkData { chunk: 0 })
+        );
+    }
+    assert_eq!(
+        decode_archive(&single(3, 14, b"\x14A\x00\x00\x50BCDEF")),
+        Err(xenora_streaming::DecodeError::InvalidChunkData { chunk: 0 })
+    );
+}
+
+#[test]
 fn decodes_mixed_binary_chunks_at_the_per_chunk_limit() {
     let (archive, expected) = mixed_archive();
     assert_eq!(expected.len(), 4 * MIB);

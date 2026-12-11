@@ -1,0 +1,7 @@
+[package]
+name = "aurora-lz4-probe"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+xenora-streaming = { path = "../../crates/streaming" }
+[workspace]

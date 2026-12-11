@@ -256,15 +256,25 @@ fn lz4_block_bounded(mut input: &[u8], output: &mut [u8], prefix: &[u8]) -> Opti
                 copied += count;
             }
         } else {
-            // A linked-block match can begin in the prior block's history.
-            for index in written..written + length {
-                let logical_source = prefix.len() + index - distance;
-                let byte = if logical_source < prefix.len() {
-                    prefix[logical_source]
-                } else {
-                    output[logical_source - prefix.len()]
-                };
-                output[index] = byte;
+            // Copy the part sourced from the preceding block first. If the
+            // match continues, its source then starts at this block's byte 0.
+            let prefix_available = distance - written;
+            let prefix_start = prefix.len() - prefix_available;
+            let mut copied = prefix_available.min(length);
+            output[written..written + copied]
+                .copy_from_slice(&prefix[prefix_start..prefix_start + copied]);
+            if copied < length {
+                // Finish the first period using bytes that preceded this
+                // match in the current block; doubling starts only once a
+                // whole period is available.
+                let count = written.min(length - copied);
+                output.copy_within(0..count, written + copied);
+                copied += count;
+                while copied < length {
+                    let count = copied.min(length - copied);
+                    output.copy_within(written..written + count, written + copied);
+                    copied += count;
+                }
             }
         }
         written += length;
@@ -478,7 +488,13 @@ mod tests {
             (b"\x14A\x01\x00\x50BCDEF", b"", b"AAAAAAAAABCDEF"),
             (b"\x24AB\x02\x00\x50CDEFG", b"", b"ABABABABABCDEFG"),
             (b"\x04\x03\x00\x5012345", b"abc", b"abcabcab12345"),
+            (b"\x04\x08\x00\x5012345", b"abcdefgh", b"abcdefgh12345"),
             (b"\x14d\x04\x00\x5012345", b"abc", b"dabcdabcd12345"),
+            (
+                b"\x1fd\x04\x00\x00\x5012345",
+                b"abc",
+                b"dabcdabcdabcdabcdabc12345",
+            ),
             (
                 b"\x84abcdefgh\x08\x00\x50IJKLM",
                 b"",
@@ -516,6 +532,22 @@ mod tests {
         );
         assert_eq!(lz4_block_bounded(b"\x10A\x01", &mut [0; 20], b""), None);
         assert_eq!(lz4_block_bounded(b"\x1fA\x01\x00", &mut [0; 30], b""), None);
+    }
+
+    #[test]
+    fn linked_block_reads_maximum_offset_from_history() {
+        let history: Vec<u8> = (0..65_535).map(|i| (i % 251) as u8).collect();
+        let mut output = [0u8; 13];
+        assert_eq!(
+            lz4_block_bounded(b"\x04\xff\xff\x5012345", &mut output, &history),
+            Some(13)
+        );
+        assert_eq!(&output[..8], &history[..8]);
+        assert_eq!(&output[8..], b"12345");
+        assert_eq!(
+            lz4_block_bounded(b"\x04\xff\xff\x5012345", &mut output, &history[1..]),
+            None
+        );
     }
 
     #[test]

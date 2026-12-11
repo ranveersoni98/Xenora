@@ -1240,6 +1240,15 @@ enum Descriptor {
         _address: u64,
         _element_count: u32,
     },
+    /// Non-owning sparse texture view over a live guest span whose owning
+    /// Xenora resource could not be resolved; admission only, shader
+    /// execution is unsupported and faults by name downstream.
+    SparseTextureSrv {
+        _address: u64,
+        _bytes: u64,
+        _format: u32,
+        _dimension: u32,
+    },
     Cbv {
         resource: GraphicsHandle,
         offset: u64,

@@ -128,7 +128,14 @@ impl GraphicsContext {
             return Err(GraphicsError::CommandListNotRecording);
         }
         if cmd.commands.is_empty() {
-            return Err(GraphicsError::EmptyCommandList);
+            // A closed list the title opened but recorded nothing into is a
+            // no-op submission, not an error (upstream titles submit empty
+            // lists routinely). The recording-state check above still
+            // rejects lists that are not closed.
+            eprintln!(
+                "[PHOENIX-EMPTY-LIST] list={:#x} closed empty list submitted as no-op",
+                list.to_u64()
+            );
         }
         if self
             .queues

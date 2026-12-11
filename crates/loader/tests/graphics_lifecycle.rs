@@ -155,8 +155,9 @@ fn list_lifecycle_rejects_double_close_and_destroy_while_recording() {
         .create_command_queue(device, CommandListType::Direct)
         .unwrap();
     assert_eq!(
-        ctx.execute_command_list(queue, list, &xenora_loader::memory::GuestMemory::new()),
-        Err(GraphicsError::EmptyCommandList)
+        ctx.execute_command_list(queue, list, &xenora_loader::memory::GuestMemory::new())
+            .map(|outcome| outcome.draw_count),
+        Ok(0)
     );
     ctx.destroy_command_list(list).unwrap();
     ctx.destroy_command_allocator(allocator).unwrap();

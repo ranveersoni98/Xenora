@@ -268,15 +268,54 @@ impl NativeCompute {
         &self,
         source: &str,
         options: &MTLCompileOptions,
-    ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, MetalError> {
-        self.device
-            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
-            .map_err(|error| {
-                MetalError::new(
-                    "newLibraryWithSource",
-                    error.localizedDescription().to_string(),
+    ) -> Result<CachedLibrary, MetalError> {
+        // Memoize by full source plus the compile-option state read back from
+        // `options` (see `LibraryCacheKey`). The lock is held only to look up
+        // or insert; compilation runs outside it, so concurrent misses may
+        // compile the same source twice and keep the stored library. A
+        // poisoned lock compiles uncached rather than trusting the map.
+        let key = LibraryCacheKey {
+            source: source.into(),
+            math_mode: options.mathMode(),
+            math_floating_point_functions: options.mathFloatingPointFunctions(),
+        };
+        let compile = |uncached_source: &str| {
+            self.device
+                .newLibraryWithSource_options_error(
+                    &NSString::from_str(uncached_source),
+                    Some(options),
                 )
-            })
+                .map_err(|error| {
+                    MetalError::new(
+                        "newLibraryWithSource",
+                        error.localizedDescription().to_string(),
+                    )
+                })
+        };
+        match self.libraries.lock() {
+            Ok(cache) => {
+                if let Some(hit) = cache.get(&key) {
+                    return Ok(Retained::clone(hit));
+                }
+            }
+            Err(_) => return compile(source),
+        }
+        let library = compile(source)?;
+        match self.libraries.lock() {
+            Ok(mut cache) => {
+                let room = cache.len() < MAX_CACHED_LIBRARIES;
+                Ok(match cache.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        Retained::clone(entry.into_mut())
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) if room => {
+                        Retained::clone(entry.insert(library))
+                    }
+                    std::collections::hash_map::Entry::Vacant(_) => library,
+                })
+            }
+            Err(_) => Ok(library),
+        }
     }
 
     fn prepare_compute_pipeline(
@@ -284,7 +323,7 @@ impl NativeCompute {
         source: &str,
         entry: &str,
     ) -> Result<(ComputePipeline, f64, f64), MetalError> {
-        let shader_validation = std::env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1");
+        let shader_validation = crate::archive::current_shader_validation();
         // Device identity is fixed by this context. All misses use the same
         // compile options (safe math, precise functions, default language,
         // no macros) and unspecialized functions. Any configurable options
@@ -314,18 +353,32 @@ impl NativeCompute {
         let pipeline_start = Instant::now();
         let pipeline = {
             let mut archive_guard = self
-                .binary_archive
+                .binary_archives
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(archive) = archive_guard.as_mut() {
-                if archive.shader_validation() != shader_validation {
+            if !archive_guard.is_empty() {
+                if archive_guard
+                    .iter()
+                    .any(|archive| archive.shader_validation() != shader_validation)
+                {
                     return Err(MetalError::new(
                         "prepare_compute_pipeline",
                         "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
                     ));
                 }
-                let built = archive.compile_compute_pipeline(&self.device, &function)?;
-                archive.add_compute_function(&function)?;
+                // Search every attached shard; harvest into the
+                // FNV-selected shard for this (source, entry) key.
+                let shard = crate::archive::shard_index(
+                    crate::archive::fnv1a_64(&[source.as_bytes(), entry.as_bytes()]),
+                    archive_guard.len(),
+                );
+                let built =
+                    crate::archive::PipelineBinaryArchive::compile_compute_pipeline_with_archives(
+                        &self.device,
+                        &function,
+                        &mut archive_guard[..],
+                    )?;
+                archive_guard[shard].add_compute_function(&function)?;
                 built
             } else {
                 self.device

@@ -814,18 +814,19 @@ fn install_metal_backend(
     let scaled_headless = config.explicit_output_resolution && frame_observer.is_none();
     graphics.set_native_presenter(move |pixels, width, height, sequence| {
         // A window observer is already the real presentation path
-        // (present_window.rs encodes scaled to the CAMetalLayer).
-        // Only sampled frames pay for the redundant headless
-        // upload + finish_and_wait + full-frame readback below;
-        // all other frames go straight to the observer. Mirrors
-        // the sampled-verification pattern at the scaled branch.
-        let verify_sampled = sequence == 1 || sequence % 120 == 0;
-        if frame_observer.is_some() && !verify_sampled {
+        // (present_window.rs encodes scaled to the CAMetalLayer), so
+        // every frame -- including the seq 1 / every-120th sampled ones
+        // -- goes straight to the observer when one is installed. The
+        // redundant headless upload + finish_and_wait + full-frame
+        // readback below is kept only for the headless/no-observer path
+        // (gate: observer present), where it is the sole verification.
+        if frame_observer.is_some() {
             if let Some(observer) = &frame_observer {
                 observer(pixels, width, height, sequence);
             }
             return Ok(());
         }
+        let verify_sampled = sequence == 1 || sequence % 120 == 0;
         let mut guard = presenter_slot
             .lock()
             .map_err(|_| backend_error("presenter lock poisoned"))?;

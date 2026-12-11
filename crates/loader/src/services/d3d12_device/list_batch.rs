@@ -191,7 +191,17 @@ fn list_batch3_method(
         }
         "ListSetIndexBuffer" => {
             if a.rdx == 0 {
-                return Err(FAULT);
+                // Measured guest shape (2026-12-10 run): the bind-state
+                // sequence sets pipeline and root signature, then calls
+                // this slot with a null view (rdx=0). Treat a null view as
+                // clearing the index binding: answer success without
+                // recording a binding. A later indexed draw that needs an
+                // index buffer rebinds a real view through the path below.
+                eprintln!(
+                    "[PHOENIX-V36.9-IBNULL] list={:#x} null index view treated as clear",
+                    a.rcx
+                );
+                return Ok(0);
             }
             let mut raw = [0u8; 16];
             m.read_bytes(a.rdx, &mut raw)

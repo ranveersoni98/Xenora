@@ -315,15 +315,26 @@ pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
 /// bounded texture computer already implements, and then accepts that layout
 /// when the guest passes it back. This is a host layout policy, not a claim
 /// about console tiling or flag semantics (evidence class U).
+/// Wave-34 measured the same shape at dimension 3 (TEXTURE2D:
+/// 2048x2048 fmt65, 1024x1024 fmt65, 128x72 fmt41 mips=7, all layout
+/// 0x100/flags 0x300000/alignment 0): the guest dereferenced the null
+/// computer output after E_NOTIMPL, so dimension 3 is admitted under the
+/// same bounds the parser itself enforces.
 fn phoenix_v36_linear_2d_mode(d: &[u8; 56]) -> Option<u32> {
     let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
     let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
-    if w(0) != 2
+    let dim = w(0);
+    let height = w(24);
+    if !matches!(dim, 2 | 3)
         || q(16) == 0
         || q(16) > 16384
-        || w(24) != 1
+        || height == 0
+        || (dim == 2 && height != 1)
+        || (dim == 3 && height > 16384)
         || h(28) == 0
+        || h(28) > 2048
+        || (dim == 3 && (h(28) != 1 || w(44) != 0x100))
         || h(30) == 0
         || w(32) == 0
         || w(36) != 1
@@ -860,6 +871,29 @@ mod tests {
         d[44..48].copy_from_slice(&0x100u32.to_le_bytes());
         d
     }
+    #[test]
+    fn phoenix_v36_linear_admits_wave34_2d_shapes() {
+        // Measured wave-34 rejects: dim=3, layout 0x100, flags 0x300000,
+        // alignment 0. Host policy admits them as linear (evidence U);
+        // the strict (non-experimental) parser still refuses the flags.
+        for (w16, h24, fmt, mips) in [(2048u64, 2048u32, 65u32, 1u16), (1024, 1024, 65, 1), (128, 72, 41, 7)] {
+            let mut d = [0u8; 56];
+            d[..4].copy_from_slice(&3u32.to_le_bytes());
+            d[16..24].copy_from_slice(&w16.to_le_bytes());
+            d[24..28].copy_from_slice(&h24.to_le_bytes());
+            d[28..30].copy_from_slice(&1u16.to_le_bytes());
+            d[30..32].copy_from_slice(&mips.to_le_bytes());
+            d[32..36].copy_from_slice(&fmt.to_le_bytes());
+            d[36..40].copy_from_slice(&1u32.to_le_bytes());
+            d[44..48].copy_from_slice(&0x100u32.to_le_bytes());
+            d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+            let (layout, canonical) = parse_with_policy(&d, true).expect("dim3 linear admitted");
+            assert_eq!(canonical, 0x100);
+            assert_eq!(layout.swizzle, xenora_texture::SwizzleMode::Linear);
+            assert!(parse(&d).is_err(), "strict parser still refuses 0x300000 flags");
+        }
+    }
+
     #[test]
     fn measured_amd_standard_surface_computer() {
         use xenora_texture::SwizzleMode::*;
@@ -1562,8 +1596,12 @@ fn phoenix_v36_console_2d_linear_suggestion() {
     // The suggested layout is accepted when the guest passes it back.
     d[44..48].copy_from_slice(&0x100u32.to_le_bytes());
     assert!(parse_with_policy(&d, true).is_ok());
-    // A volume descriptor never reaches the 2D policy.
+    // Dimension 3 (TEXTURE2D) is admitted under the same policy since
+    // wave-34 measured guest 2D shapes; a volume (dimension 4) never
+    // reaches this 2D policy.
     d[0..4].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(phoenix_v36_linear_2d_mode(&d), Some(0x100));
+    d[0..4].copy_from_slice(&4u32.to_le_bytes());
     assert!(phoenix_v36_linear_2d_mode(&d).is_none());
     // A nonzero sample count or unknown flags on another dimension stay out.
     d[0..4].copy_from_slice(&2u32.to_le_bytes());

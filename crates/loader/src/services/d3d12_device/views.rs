@@ -596,6 +596,12 @@ fn cxliii_create_raw_srv_x(
             || read32(&resource_desc, 40) != 0
             || read32(&resource_desc, 44) != 1
         {
+            eprintln!(
+                "[CXLIII-RES-REJECT] words32={:?} h16_28={} h16_30={}",
+                (0..13).map(|i| read32(&resource_desc, i * 4)).collect::<Vec<_>>(),
+                read16(&resource_desc, 28),
+                read16(&resource_desc, 30)
+            );
             return Err("unsupported buffer resource description");
         }
 

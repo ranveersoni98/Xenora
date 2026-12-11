@@ -157,7 +157,10 @@ impl Modules {
                 dynamic
                     .by_base
                     .get(base)
-                    .is_some_and(|&index| dynamic.modules[index].phase != ModulePhase::Unloading)
+                    .is_some_and(|&index| {
+                        let module = &dynamic.modules[index];
+                        !module.package_owned && module.phase != ModulePhase::Unloading
+                    })
             })
             .collect()
     }
@@ -177,7 +180,33 @@ impl Modules {
     /// or unloading when the process exits.
     pub(crate) fn runtime_bases(&self) -> Vec<u64> {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
-        dynamic.modules.iter().map(|module| module.base).collect()
+        dynamic
+            .modules
+            .iter()
+            .filter(|module| !module.package_owned)
+            .map(|module| module.base)
+            .collect()
+    }
+
+    /// Retire catalog metadata for an image whose package has finished.
+    /// Only package-owned entries may be removed by the package runner.
+    pub(crate) fn retire_package_image(&self, base: u64) {
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        let Some(&index) = dynamic.by_base.get(&base) else { return };
+        if !dynamic.modules[index].package_owned { return; }
+        let mut references = self.references.lock().expect("module references");
+        references.counts.remove(&base);
+        references.pinned.remove(&base);
+        dynamic.modules.remove(index);
+        dynamic.initialization_order.retain(|&item| item != base);
+        dynamic.cycle_batch_members.remove(&base);
+        let entries: Vec<_> = dynamic.modules.iter().map(|item| (item.base, item.name.to_ascii_lowercase())).collect();
+        dynamic.by_base.clear();
+        dynamic.by_name.clear();
+        for (index, (item_base, name)) in entries.into_iter().enumerate() {
+            dynamic.by_base.insert(item_base, index);
+            dynamic.by_name.insert(name, index);
+        }
     }
 
     fn restrict_cycle_batch_members(&self, bases: &[u64], root: u64) {
@@ -304,6 +333,47 @@ mod thread_notification_tests {
             .iter()
             .map(|call| (call.entry, call.dll_main, call.args[1]))
             .collect()
+    }
+
+    #[test]
+    fn package_images_keep_thread_notifications_but_not_runtime_exit_ownership() {
+        const PACKAGE: u64 = 0x1_8000_0000;
+        const RUNTIME: u64 = 0x1_8001_0000;
+        let modules = Modules::default();
+        let registration = |name: &str, base| DynamicModuleRegistration {
+            name: name.into(),
+            base,
+            size: 0x1000,
+            exports: None,
+            detach: Some(DetachInit {
+                tls_callbacks: vec![base + 0x10],
+                dll_main: base + 0x100,
+            }),
+            batch_members: Vec::new(),
+        };
+        modules
+            .register_with_owner(registration("package.dll", PACKAGE), true)
+            .unwrap();
+        modules
+            .register_dynamic(registration("runtime.dll", RUNTIME))
+            .unwrap();
+
+        assert_eq!(modules.runtime_bases(), vec![RUNTIME]);
+        assert_eq!(modules.process_detach_order(), vec![RUNTIME]);
+        let calls = modules.begin_thread_notification(Some(u64::MAX)).unwrap();
+        assert_eq!(
+            shape(&calls),
+            vec![
+                (PACKAGE + 0x10, false, 2),
+                (PACKAGE + 0x100, true, 2),
+                (RUNTIME + 0x10, false, 2),
+                (RUNTIME + 0x100, true, 2),
+            ]
+        );
+        modules.end_thread_notification();
+        let references = modules.references.lock().unwrap();
+        assert!(references.pinned.contains(&PACKAGE));
+        assert!(!references.pinned.contains(&RUNTIME));
     }
 
     /// `DisableThreadLibraryCalls` quiets only the `DllMain` thread notice:

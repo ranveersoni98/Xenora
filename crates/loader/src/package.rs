@@ -706,8 +706,27 @@ pub fn run_package_startup_with_entry_observer(
 
     let tls = prepare_module_tls(&images, &reservations, &mut memory, layout.thread_tls_base)
         .map_err(PackageStartupError::Tls)?;
+    let mut package_cleanup = PackageCatalogCleanup {
+        catalog: imports.module_catalog.clone(),
+        state: scheduler.as_ref().map(|(state, _)| Arc::clone(state)),
+        tls_bases: Vec::new(),
+        registered_bases: Vec::new(),
+        lease_owned: false,
+    };
     if let Some((state, _)) = &scheduler {
-        state.set_static_tls_templates(crate::module_tls::static_tls_templates(&tls));
+        let owners: Vec<u64> = tls
+            .iter()
+            .map(|report| reservations[report.image_index].base)
+            .collect();
+        if !state.try_set_package_tls_templates(
+            crate::module_tls::static_tls_templates_with_owners(&tls, &owners),
+        ) {
+            return Err(PackageStartupError::Entry(
+                "package TLS state is already in use".into(),
+            ));
+        }
+        package_cleanup.lease_owned = true;
+        package_cleanup.tls_bases = owners;
     }
     diagnostics.modules = module_diagnostics(
         &graph,
@@ -790,8 +809,28 @@ pub fn run_package_startup_with_entry_observer(
         let ModuleInitializationEntry::DllMain { address } = metadata.entry else {
             // The entry image has a process entry, not a DllMain. Its attach
             // phase is the process entry itself and it never detaches.
-            register_initial_image(&engine, metadata, &reservations);
             attached.push(order_index);
+            if let Err(detail) = register_initial_image(&engine, metadata, &reservations) {
+                let rollback = run_detach(
+                    &mut engine,
+                    &mut memory,
+                    &order,
+                    &attached,
+                    &reservations,
+                    layout.stack_top,
+                    teb_base,
+                    &mut diagnostics.shutdown,
+                );
+                let detail = match rollback {
+                    Ok(()) => detail,
+                    Err(error) => format!("{detail}; package rollback failed: {error}"),
+                };
+                return Err(PackageStartupError::Initialization {
+                    detail,
+                    diagnostics: Box::new(diagnostics),
+                });
+            }
+            package_cleanup.registered_bases.push(base);
             continue;
         };
         let call = call_guest_callback(
@@ -827,8 +866,28 @@ pub fn run_package_startup_with_entry_observer(
                         diagnostics: Box::new(diagnostics),
                     });
                 }
-                register_initial_image(&engine, metadata, &reservations);
                 attached.push(order_index);
+                if let Err(detail) = register_initial_image(&engine, metadata, &reservations) {
+                    let rollback = run_detach(
+                        &mut engine,
+                        &mut memory,
+                        &order,
+                        &attached,
+                        &reservations,
+                        layout.stack_top,
+                        teb_base,
+                        &mut diagnostics.shutdown,
+                    );
+                    let detail = match rollback {
+                        Ok(()) => detail,
+                        Err(error) => format!("{detail}; package rollback failed: {error}"),
+                    };
+                    return Err(PackageStartupError::Initialization {
+                        detail,
+                        diagnostics: Box::new(diagnostics),
+                    });
+                }
+                package_cleanup.registered_bases.push(base);
             }
             Ok(CallbackResult {
                 steps,
@@ -1261,20 +1320,42 @@ fn metadata_base(
     reservations[metadata.image_index].base
 }
 
-/// Register an attached initial package image in the dynamic module
-/// catalog so guest worker threads receive THREAD_ATTACH notifications
-/// (TLS callbacks then DllMain) from the scheduler, exactly like
-/// runtime-loaded modules. Without this, initial images keep only their
-/// template TLS bytes on new threads: CRT per-thread init never runs and
-/// thread_local guards fault (wave-35 int3 at the exe TLS guard).
-/// Registration failure is logged and non-fatal to startup.
+/// Retire this run's published package state on success or failure.
+struct PackageCatalogCleanup {
+    catalog: crate::services::modules::ModuleCatalog,
+    state: Option<Arc<ServicesState>>,
+    tls_bases: Vec<u64>,
+    registered_bases: Vec<u64>,
+    lease_owned: bool,
+}
+
+impl Drop for PackageCatalogCleanup {
+    fn drop(&mut self) {
+        if let Some(modules) = self.catalog.get() {
+            for &base in &self.registered_bases {
+                modules.retire_package_image(base);
+            }
+        }
+        if let Some(state) = &self.state {
+            for &base in &self.tls_bases {
+                state.remove_static_tls_templates_for(base);
+            }
+            if self.lease_owned {
+                state.release_package_session();
+            }
+        }
+    }
+}
+
+/// Register an attached package image for worker thread notifications.
+/// Registration failure is propagated and attached images are detached.
 fn register_initial_image(
     engine: &DbtEngine,
     metadata: &ModuleInitializationMetadata,
     reservations: &[ModuleReservation],
-) {
+) -> Result<(), String> {
     let Some(registry) = engine.import_registry.as_ref() else {
-        return;
+        return Err("package image registration has no import registry".into());
     };
     let reservation = &reservations[metadata.image_index];
     let size = u32::try_from(reservation.end - reservation.base).unwrap_or(u32::MAX);
@@ -1294,7 +1375,7 @@ fn register_initial_image(
         }),
         batch_members: Vec::new(),
     };
-    match crate::services::modules::register_dynamic_module(registry, registration) {
+    match crate::services::modules::register_package_module(registry, registration) {
         Ok(_) => {
             if std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some() {
                 eprintln!(
@@ -1305,13 +1386,12 @@ fn register_initial_image(
                     dll_main
                 );
             }
+            Ok(())
         }
-        Err(e) => {
-            eprintln!(
-                "[tls-attach] initial image {} registration failed: {e:?} (worker THREAD_ATTACH notifications unavailable for it)",
-                metadata.file_name
-            );
-        }
+        Err(e) => Err(format!(
+            "initial image {} registration failed: {e:?}",
+            metadata.file_name
+        )),
     }
 }
 
@@ -1488,4 +1568,209 @@ fn run_detach(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod package_catalog_cleanup_tests {
+    use super::*;
+    use crate::services::modules::{
+        DynamicModuleRegistration, register_dynamic_module, register_package_module,
+    };
+    use crate::services::{MockClock, register_standard_services};
+
+    #[test]
+    fn cleanup_retires_only_owned_images_and_tls_on_all_return_paths() {
+        for fail in [false, true] {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            let mut registry = ImportRegistry::new();
+            register_standard_services(&mut registry, Arc::clone(&state));
+            let catalog = registry.module_catalog.clone();
+            let registration = |name: &str, base| DynamicModuleRegistration {
+                name: name.into(),
+                base,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            };
+            const PACKAGE: u64 = 0x1800_0000;
+            const RUNTIME: u64 = 0x1801_0000;
+            register_package_module(&registry, registration("package.dll", PACKAGE)).unwrap();
+            register_dynamic_module(&registry, registration("runtime.dll", RUNTIME)).unwrap();
+            let template = |owner_base| crate::module_tls::StaticTlsTemplate {
+                tls_index: 0,
+                template_start: owner_base,
+                template_len: 1,
+                total_size: 1,
+                owner_base,
+            };
+            state.set_static_tls_templates(vec![template(PACKAGE), template(RUNTIME)]);
+            let outcome: Result<(), ()> = (|| {
+                let _cleanup = PackageCatalogCleanup {
+                    catalog: catalog.clone(),
+                    state: Some(Arc::clone(&state)),
+                    tls_bases: vec![PACKAGE],
+                    registered_bases: vec![PACKAGE],
+                    lease_owned: false,
+                };
+                if fail {
+                    return Err(());
+                }
+                Ok(())
+            })();
+            assert_eq!(outcome.is_err(), fail);
+            let modules = catalog.get().unwrap();
+            assert!(!modules.is_dynamic_module(PACKAGE));
+            assert!(modules.is_dynamic_module(RUNTIME));
+            assert_eq!(state.static_tls_templates(), vec![template(RUNTIME)]);
+            // Name and address must be reusable after the package scope ends.
+            register_package_module(&registry, registration("package.dll", PACKAGE)).unwrap();
+        }
+    }
+
+    #[test]
+    fn scheduler_package_keeps_foreign_tls_and_cleans_published_state() {
+        let package = [
+            PackageModule {
+                file_name: "multidll-consumer.exe",
+                bytes: include_bytes!("../../../fixtures/pe/multidll/multidll-consumer.exe"),
+            },
+            PackageModule {
+                file_name: "xenora_chain.dll",
+                bytes: include_bytes!("../../../fixtures/pe/multidll/xenora_chain.dll"),
+            },
+            PackageModule {
+                file_name: "xenora_math.dll",
+                bytes: include_bytes!("../../../fixtures/pe/multidll/xenora_math.dll"),
+            },
+        ];
+        let layout = PackageStartupLayout {
+            arena: crate::module_layout::ModuleLayoutArena {
+                base: 0x1_0000_0000,
+                size: 0x1000_0000,
+            },
+            stack_top: 0x2_0001_0000,
+            thread_tls_base: 0x3_0000_0000,
+        };
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let foreign = crate::module_tls::StaticTlsTemplate {
+            tls_index: 7,
+            template_start: 0x1234,
+            template_len: 1,
+            total_size: 1,
+            owner_base: 0x7777_0000,
+        };
+        state.set_static_tls_templates(vec![foreign]);
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let catalog = registry.module_catalog.clone();
+        assert!(!state.try_set_package_tls_templates(Vec::new()));
+        let rejected = run_package_startup(
+            &package,
+            layout,
+            0,
+            registry,
+            2_000_000,
+            Some((Arc::clone(&state), 1000)),
+        );
+        assert!(matches!(rejected, Err(PackageStartupError::Entry(_))));
+        assert_eq!(state.static_tls_templates(), vec![foreign]);
+        state.set_static_tls_templates(Vec::new());
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let active_catalog = registry.module_catalog.clone();
+        let result = run_package_startup(
+            &package,
+            layout,
+            0,
+            registry,
+            2_000_000,
+            Some((Arc::clone(&state), 1000)),
+        )
+        .unwrap();
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(70));
+        assert!(state.static_tls_templates().is_empty());
+        for reservation in &result.reservations {
+            assert!(
+                !active_catalog
+                    .get()
+                    .unwrap()
+                    .is_dynamic_module(reservation.base)
+            );
+            assert!(!catalog.get().unwrap().is_dynamic_module(reservation.base));
+        }
+    }
+
+    #[test]
+    fn initial_image_registration_collision_detaches_attached_image_and_releases_lease() {
+        let package = [
+            PackageModule {
+                file_name: "multidll-consumer.exe",
+                bytes: include_bytes!("../../../fixtures/pe/multidll/multidll-consumer.exe"),
+            },
+            PackageModule {
+                file_name: "xenora_chain.dll",
+                bytes: include_bytes!("../../../fixtures/pe/multidll/xenora_chain.dll"),
+            },
+            PackageModule {
+                file_name: "xenora_math.dll",
+                bytes: include_bytes!("../../../fixtures/pe/multidll/xenora_math.dll"),
+            },
+        ];
+        let layout = PackageStartupLayout {
+            arena: crate::module_layout::ModuleLayoutArena {
+                base: 0x1_0000_0000,
+                size: 0x1000_0000,
+            },
+            stack_top: 0x2_0001_0000,
+            thread_tls_base: 0x3_0000_0000,
+        };
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let catalog = registry.module_catalog.clone();
+        register_dynamic_module(
+            &registry,
+            DynamicModuleRegistration {
+                name: "xenora_math.dll".into(),
+                base: 0x7_0000_0000,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            },
+        )
+        .unwrap();
+        let result = run_package_startup(
+            &package,
+            layout,
+            0,
+            registry,
+            2_000_000,
+            Some((Arc::clone(&state), 1000)),
+        );
+        let Err(PackageStartupError::Initialization {
+            detail,
+            diagnostics,
+        }) = result
+        else {
+            panic!("expected registration failure");
+        };
+        assert!(detail.contains("registration failed"));
+        assert!(
+            diagnostics
+                .shutdown
+                .iter()
+                .any(|record| record.file_name == "xenora_math.dll"
+                    && record.phase == InitializationPhase::DllDetach
+                    && record.outcome == InitializationOutcome::Returned(1))
+        );
+        assert!(catalog.get().unwrap().is_dynamic_module(0x7_0000_0000));
+        assert!(state.static_tls_templates().is_empty());
+        assert!(state.try_set_package_tls_templates(Vec::new()));
+        assert!(!state.try_set_package_tls_templates(Vec::new()));
+        state.release_package_session();
+        assert!(state.try_set_package_tls_templates(Vec::new()));
+        state.release_package_session();
+    }
 }

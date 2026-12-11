@@ -198,6 +198,7 @@ pub struct ServicesState {
     /// worker replicates them into independent per-thread storage; empty in
     /// synthetic startup and module-free runs.
     static_tls_templates: std::sync::Arc<Mutex<Vec<crate::module_tls::StaticTlsTemplate>>>,
+    package_session_active: std::sync::atomic::AtomicBool,
 }
 
 /// The console state: the mode bits round-tripping per handle and the
@@ -266,6 +267,28 @@ impl ServicesState {
             .static_tls_templates
             .lock()
             .expect("static TLS template state") = templates;
+    }
+
+    /// Install an initial package only into an otherwise empty TLS state.
+    pub(crate) fn try_set_package_tls_templates(
+        &self,
+        templates: Vec<crate::module_tls::StaticTlsTemplate>,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.package_session_active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        let mut current = self.static_tls_templates.lock().expect("static TLS templates");
+        if !current.is_empty() {
+            self.package_session_active.store(false, Ordering::Release);
+            return false;
+        }
+        *current = templates;
+        true
+    }
+
+    pub(crate) fn release_package_session(&self) {
+        self.package_session_active.store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The templates every created worker replicates, in package order.
@@ -432,6 +455,7 @@ impl ServicesState {
             wasapi: Mutex::default(),
             xaudio2: Mutex::default(),
             static_tls_templates: std::sync::Arc::new(Mutex::default()),
+            package_session_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

@@ -403,13 +403,23 @@ pub struct NativeCompute {
     binary_archive_save_paths: Mutex<Vec<std::path::PathBuf>>,
     // Per shard, the `recorded_functions` count at its last successful save
     // (0 for a fresh attach); autosave triggers once a shard gains
-    // `ARCHIVE_AUTOSAVE_EVERY_ADDS` functions beyond this baseline.
+    // `ARCHIVE_AUTOSAVE_EVERY_ADDS` functions beyond this baseline. After a
+    // successful save the attached shard is replaced by a reopened copy
+    // (see `replace_archive_after_save`), whose counter restarts at 0, so
+    // the baseline resets to 0 at that point.
     binary_archive_saved_counts: Mutex<Vec<u64>>,
     // Per shard, whether its last autosave failed; a failed shard stops
     // retrying until the next attach (serialize failures are expensive
     // and usually deterministic, e.g. a shard holding a pipeline kind the
     // archiver rejects). Finish-time saves still attempt every shard.
     binary_archive_save_failed: Mutex<Vec<bool>>,
+    // Per shard, cumulative telemetry of archive objects already replaced
+    // after a save (see `replace_archive_after_save`). The replacement's
+    // own counters restart at 0; `binary_archive_stats` and
+    // `binary_archives_stats` add these bases back so totals stay
+    // monotonic across replacements (the CLI session's save-if-dirty
+    // check compares `recorded_functions` against its last-saved value).
+    binary_archive_stats_base: Mutex<Vec<crate::archive::BinaryArchiveStats>>,
     // Optional drawn-pipeline manifest: hashes of prepared pipelines that
     // passed validation and were drawn from, appended to a host file (see
     // `enable_drawn_pipeline_manifest`). `None` until enabled; recording is
@@ -722,6 +732,7 @@ impl NativeCompute {
                 binary_archive_save_paths: Mutex::default(),
                 binary_archive_saved_counts: Mutex::default(),
                 binary_archive_save_failed: Mutex::default(),
+                binary_archive_stats_base: Mutex::default(),
                 drawn_manifest: Mutex::default(),
                 fail_on_binary_archive_miss: std::sync::atomic::AtomicBool::new(false),
                 batch_barriers: AtomicUsize::new(0),
@@ -1022,6 +1033,10 @@ impl NativeCompute {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.binary_archive_stats_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Creates or opens one binary archive per path and attaches them all
@@ -1060,7 +1075,89 @@ impl NativeCompute {
             .binary_archive_save_failed
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = vec![false; paths.len()];
+        *self
+            .binary_archive_stats_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            vec![crate::archive::BinaryArchiveStats::default(); paths.len()];
         Ok(())
+    }
+
+    /// Replaces an archive that was just serialized to `path` with a fresh
+    /// archive object holding the same contents, loaded back from `path`.
+    ///
+    /// Serialize-once invariant: an attached `MTLBinaryArchive` object is
+    /// serialized at most once during its tenure. Re-serializing the same
+    /// archive object after further functions have been added is the
+    /// pattern behind a documented in-Metal crash in
+    /// `-[_MTLBinaryArchive airntSerializeToURL:options:error:]`
+    /// (EXC_BAD_ACCESS, no error returned; the first save of a session
+    /// succeeded and a later periodic save crashed, on a serial queue).
+    /// Reopening the just-written file yields a never-serialized archive
+    /// object with identical contents, so the next save is again a first
+    /// serialize. If reopening fails, a fresh empty archive is attached
+    /// instead and the previously harvested functions remain only in the
+    /// file at `path`; later builds simply miss and recompile. The
+    /// replacement's own telemetry restarts (`opened_existing` set,
+    /// counters at 0); shard `shard`'s outgoing counters are first folded
+    /// into `binary_archive_stats_base` so the totals reported by
+    /// `binary_archive_stats`/`binary_archives_stats` stay monotonic.
+    /// Callers must still reset parallel autosave baselines, which track
+    /// per-object counters.
+    fn replace_archive_after_save(
+        &self,
+        archive: &mut crate::archive::PipelineBinaryArchive,
+        path: &std::path::Path,
+        shard: usize,
+    ) {
+        let replacement = match crate::archive::PipelineBinaryArchive::open(&self.device, path) {
+            Ok(fresh) => Some(fresh),
+            Err(error) => {
+                eprintln!(
+                    "xenora-metal: reopening just-saved binary archive at {} failed: \
+                     {error}; attaching a fresh empty archive instead",
+                    path.display()
+                );
+                match crate::archive::PipelineBinaryArchive::create_empty(&self.device) {
+                    Ok(fresh) => Some(fresh),
+                    Err(error) => {
+                        eprintln!(
+                            "xenora-metal: creating a fresh binary archive failed too: \
+                             {error}; keeping the already-serialized archive attached"
+                        );
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(fresh) = replacement {
+            // Replacement succeeded: bank the outgoing object's counters so
+            // reported totals stay monotonic (skipped when the serialized
+            // object is kept, where its counters remain live).
+            let outgoing = archive.stats();
+            {
+                let mut bases = self
+                    .binary_archive_stats_base
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if bases.len() <= shard {
+                    bases.resize(shard + 1, crate::archive::BinaryArchiveStats::default());
+                }
+                if let Some(base) = bases.get_mut(shard) {
+                    base.archive_lookups = base
+                        .archive_lookups
+                        .saturating_add(outgoing.archive_lookups);
+                    base.render_lookups = base
+                        .render_lookups
+                        .saturating_add(outgoing.render_lookups);
+                    base.recorded_functions = base
+                        .recorded_functions
+                        .saturating_add(outgoing.recorded_functions);
+                    base.save_count = base.save_count.saturating_add(outgoing.save_count);
+                }
+            }
+            *archive = fresh;
+        }
     }
 
     /// Saves shard `shard` of `archives` to its remembered path when it has
@@ -1078,7 +1175,11 @@ impl NativeCompute {
     /// otherwise ignored: autosave never fails a pipeline build, and the
     /// next attempt happens only after at least another interval of adds.
     /// No-op when no save path is remembered for the shard (plain
-    /// `attach_binary_archives` attaches).
+    /// `attach_binary_archives` attaches). After a successful save the
+    /// shard is replaced by a reopened copy (see
+    /// `replace_archive_after_save`) and its baseline resets to 0, so the
+    /// next autosave is a first serialize of a fresh archive object after
+    /// another full interval of adds.
     fn maybe_autosave_shard(
         &self,
         archives: &mut [crate::archive::PipelineBinaryArchive],
@@ -1131,13 +1232,15 @@ impl NativeCompute {
         };
         match archive.save_to_path(&path) {
             Ok(_) => {
-                let recorded = archive.stats().recorded_functions;
+                // Serialize-once: swap in a reopened copy of the file just
+                // written, then restart the baseline at its zero counter.
+                self.replace_archive_after_save(archive, &path, shard);
                 let mut counts = self
                     .binary_archive_saved_counts
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(count) = counts.get_mut(shard) {
-                    *count = recorded;
+                    *count = 0;
                 }
             }
             Err(error) => {
@@ -1213,6 +1316,12 @@ impl NativeCompute {
     /// without any signal. With zero or one attached archive the result is
     /// `Ok(None)` / `Ok(Some(bytes_saved))`, matching the previous
     /// single-archive behavior.
+    ///
+    /// After a successful save the attached archive is replaced by a
+    /// reopened copy of the file just written (see
+    /// `replace_archive_after_save`), so no archive object is ever
+    /// serialized twice; reported telemetry stays monotonic across the
+    /// replacement via the per-shard stats bases.
     pub fn save_binary_archive(&self, path: &std::path::Path) -> Result<Option<u64>, MetalError> {
         let mut guard = self
             .binary_archives
@@ -1227,17 +1336,25 @@ impl NativeCompute {
                 ),
             ));
         }
-        guard
-            .first_mut()
-            .map(|archive| archive.save_to_path(path))
-            .transpose()
+        let Some(archive) = guard.first_mut() else {
+            return Ok(None);
+        };
+        let saved = archive.save_to_path(path)?;
+        self.replace_archive_after_save(archive, path, 0);
+        Ok(Some(saved))
     }
 
     /// Atomically saves each attached archive to the corresponding entry in
     /// `paths` (attach order), returning the serialized byte count per
     /// archive. Fails before saving anything when the counts differ. Saves
     /// are sequential and each is atomic; on error, archives saved earlier
-    /// in the sequence remain saved and the error is returned.
+    /// in the sequence remain saved (and already replaced, below) and the
+    /// error is returned.
+    ///
+    /// After each successful save that shard is replaced by a reopened
+    /// copy of the file just written (see `replace_archive_after_save`),
+    /// so no archive object is ever serialized twice; per-shard autosave
+    /// baselines reset to 0 to match the replacements' restarted counters.
     pub fn save_binary_archives(
         &self,
         paths: &[std::path::PathBuf],
@@ -1257,43 +1374,82 @@ impl NativeCompute {
             ));
         }
         let mut saved = Vec::with_capacity(guard.len());
-        for (archive, path) in guard.iter_mut().zip(paths.iter()) {
-            saved.push(archive.save_to_path(path)?);
+        for shard in 0..guard.len() {
+            let bytes = guard[shard].save_to_path(&paths[shard])?;
+            saved.push(bytes);
+            self.replace_archive_after_save(&mut guard[shard], &paths[shard], shard);
+        }
+        {
+            let mut counts = self
+                .binary_archive_saved_counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for slot in counts.iter_mut().take(saved.len()) {
+                *slot = 0;
+            }
         }
         Ok(saved)
     }
 
+    /// Adds shard `index`'s cumulative stats base (telemetry of archive
+    /// objects replaced after saves) back onto its current stats, so
+    /// reported totals stay monotonic across serialize-once replacements.
+    fn stats_with_base(
+        &self,
+        index: usize,
+        mut stats: crate::archive::BinaryArchiveStats,
+    ) -> crate::archive::BinaryArchiveStats {
+        let bases = self
+            .binary_archive_stats_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(base) = bases.get(index) {
+            stats.opened_existing |= base.opened_existing;
+            stats.archive_lookups = stats.archive_lookups.saturating_add(base.archive_lookups);
+            stats.render_lookups = stats.render_lookups.saturating_add(base.render_lookups);
+            stats.recorded_functions = stats
+                .recorded_functions
+                .saturating_add(base.recorded_functions);
+            stats.save_count = stats.save_count.saturating_add(base.save_count);
+        }
+        stats
+    }
+
     /// Returns aggregated telemetry across all attached archives, or `None`
-    /// if none is attached. Counters are summed (saturating);
+    /// if none is attached. Counters are summed (saturating) and include
+    /// replacements made after saves (see `binary_archive_stats_base`);
     /// `opened_existing` is true when any attached archive was opened from
-    /// disk. With a single attached archive this is exactly that archive's
-    /// stats, preserving the previous single-archive behavior.
+    /// disk. With a single attached archive and no replacement yet this is
+    /// exactly that archive's stats.
     pub fn binary_archive_stats(&self) -> Option<crate::archive::BinaryArchiveStats> {
         let guard = self
             .binary_archives
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let first = guard.first()?;
-        let mut aggregate = first.stats();
-        for archive in guard.iter().skip(1) {
-            let stats = archive.stats();
-            aggregate.opened_existing |= stats.opened_existing;
-            aggregate.archive_lookups = aggregate
-                .archive_lookups
-                .saturating_add(stats.archive_lookups);
-            aggregate.render_lookups = aggregate
-                .render_lookups
-                .saturating_add(stats.render_lookups);
-            aggregate.recorded_functions = aggregate
-                .recorded_functions
-                .saturating_add(stats.recorded_functions);
-            aggregate.save_count = aggregate.save_count.saturating_add(stats.save_count);
+        let mut aggregate: Option<crate::archive::BinaryArchiveStats> = None;
+        for (index, archive) in guard.iter().enumerate() {
+            let stats = self.stats_with_base(index, archive.stats());
+            match &mut aggregate {
+                None => aggregate = Some(stats),
+                Some(total) => {
+                    total.opened_existing |= stats.opened_existing;
+                    total.archive_lookups =
+                        total.archive_lookups.saturating_add(stats.archive_lookups);
+                    total.render_lookups =
+                        total.render_lookups.saturating_add(stats.render_lookups);
+                    total.recorded_functions = total
+                        .recorded_functions
+                        .saturating_add(stats.recorded_functions);
+                    total.save_count = total.save_count.saturating_add(stats.save_count);
+                }
+            }
         }
-        Some(aggregate)
+        aggregate
     }
 
     /// Returns per-archive telemetry for every attached archive, in attach
-    /// order. Empty when no archive is attached.
+    /// order, including cumulative bases from serialize-once replacements.
+    /// Empty when no archive is attached.
     pub fn binary_archives_stats(&self) -> Vec<crate::archive::BinaryArchiveStats> {
         let guard = self
             .binary_archives
@@ -1301,7 +1457,8 @@ impl NativeCompute {
             .unwrap_or_else(PoisonError::into_inner);
         guard
             .iter()
-            .map(crate::archive::PipelineBinaryArchive::stats)
+            .enumerate()
+            .map(|(index, archive)| self.stats_with_base(index, archive.stats()))
             .collect()
     }
 

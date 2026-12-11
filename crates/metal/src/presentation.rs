@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -15,7 +16,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin,
     MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource, MTLResourceOptions,
@@ -282,6 +283,14 @@ pub struct PresentationStats {
     pub resizes: u64,
     pub source_texture_allocations: u64,
     pub source_texture_reuses: u64,
+    /// Shared staging buffers allocated for `encode_upload_rgba8` (one
+    /// reusable buffer per frames-in-flight slot; a slot reallocates only
+    /// when the needed upload grows past its cached capacity). The scaled
+    /// bytes path and the texture path use no staging buffer, so this
+    /// stays zero for presenters that never call `encode_upload_rgba8`.
+    /// Counted in the staging ring itself (`encode_upload_rgba8` takes
+    /// `&self`, so it cannot increment the plain stats field) and folded
+    /// into this snapshot by [`MetalPresenter::stats`].
     pub staging_buffer_allocations: u64,
     pub total_encode_ns: u64,
     pub max_encode_ns: u64,
@@ -482,6 +491,15 @@ pub struct MetalPresenter {
     retired_sequence: u64,
     submitted: VecDeque<SubmittedFrame>,
     source_ring: [Option<CachedSourceTexture>; MAX_PRESENT_FRAMES_IN_FLIGHT],
+    /// Reusable staging buffers for `encode_upload_rgba8`, one per
+    /// frames-in-flight slot. Interior mutability because that encode
+    /// takes `&self` (its long-standing signature; immutable-binding
+    /// callers in the test suites rely on it), so it cannot mutate the
+    /// plain presenter fields the way the `&mut self` encodes do. The
+    /// borrow is held only inside a single encode call, which never
+    /// re-enters this presenter, and slot reuse follows the same
+    /// retirement rule as `source_ring` (see `StagingBufferRing`).
+    staging_buffers: RefCell<StagingBufferRing>,
     pipelines: Option<PresentPipelines>,
     post_processor: Option<Box<dyn PresentationPostProcessor>>,
     last_frame_instant: Option<Instant>,
@@ -511,6 +529,52 @@ pub struct MetalPresenter {
     /// `Temporal`/`Interpolation` stay refused-logged in `metalfx.rs`.
     metalfx_mode: MetalFxMode,
     spatial_stage: MetalFxSpatialStage,
+}
+
+/// Reusable shared staging buffers for `encode_upload_rgba8`, one per
+/// frames-in-flight slot, mirroring the scaled path's `source_ring`
+/// discipline: slot `(sequence - 1) % MAX_PRESENT_FRAMES_IN_FLIGHT` is
+/// reused only for a sequence whose acquire retired the frame that last
+/// used the slot (`acquire_frame` / `acquire_frame_with_drawable` wait
+/// for sequence `n - MAX_PRESENT_FRAMES_IN_FLIGHT` before vending `n`),
+/// so the GPU is finished reading the buffer before the CPU overwrites
+/// it. A frame dropped without `finish` never commits its blit, so
+/// overwriting its slot on the reused sequence is likewise safe. A slot
+/// reallocates only when an upload outgrows its cached capacity, and
+/// the old buffer is released before its replacement is allocated.
+/// `allocations` counts those allocations for
+/// [`PresentationStats::staging_buffer_allocations`]; it lives here
+/// because `encode_upload_rgba8` takes `&self` and cannot increment the
+/// plain stats field.
+struct StagingBufferRing {
+    slots: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; MAX_PRESENT_FRAMES_IN_FLIGHT],
+    allocations: u64,
+}
+
+impl StagingBufferRing {
+    fn new() -> Self {
+        Self {
+            slots: [None, None, None],
+            allocations: 0,
+        }
+    }
+}
+
+/// Staging slot for a frame sequence (frames are numbered from one):
+/// `(sequence - 1) % MAX_PRESENT_FRAMES_IN_FLIGHT`, the same rotation
+/// `acquire_reusable_source_texture` uses for the source ring.
+fn staging_slot_for_sequence(sequence: u64) -> usize {
+    let slot = (sequence.saturating_sub(1)) % (MAX_PRESENT_FRAMES_IN_FLIGHT as u64);
+    // The modulo bounds the value by MAX_PRESENT_FRAMES_IN_FLIGHT (3),
+    // which fits every supported `usize`.
+    usize::try_from(slot).expect("staging slot index fits usize")
+}
+
+/// Whether the cached staging buffer in a slot must be (re)allocated for
+/// an upload of `needed` bytes: when the slot is empty or its capacity
+/// is smaller than the upload.
+fn staging_needs_allocation(cached_len: Option<usize>, needed: usize) -> bool {
+    cached_len.is_none_or(|len| len < needed)
 }
 
 struct CachedSourceTexture {
@@ -673,6 +737,7 @@ impl NativeCompute {
             retired_sequence: 0,
             submitted: VecDeque::with_capacity(MAX_PRESENT_FRAMES_IN_FLIGHT),
             source_ring: [None, None, None],
+            staging_buffers: RefCell::new(StagingBufferRing::new()),
             pipelines: None,
             post_processor: None,
             last_frame_instant: None,
@@ -708,6 +773,14 @@ impl MetalPresenter {
     /// updated from Metal's presented-handler queue, outside `&mut self`.
     pub fn stats(&self) -> PresentationStats {
         let mut snapshot = self.stats.clone();
+        // Staging allocations are counted in the staging ring, not the
+        // plain stats field: `encode_upload_rgba8` takes `&self`, so it
+        // cannot increment `self.stats`. Fold the ring count in here so
+        // the reported value is the real number of allocations (before
+        // this ring it stayed 0 while every upload allocated afresh).
+        snapshot.staging_buffer_allocations = snapshot
+            .staging_buffer_allocations
+            .saturating_add(self.staging_buffers.borrow().allocations);
         self.presented_timing.snapshot_into(&mut snapshot);
         snapshot
     }
@@ -1299,6 +1372,16 @@ impl PresentFrame<'_> {
     /// Headless only: a layer drawable texture is framebuffer-only and
     /// cannot be a blit destination, so layer frames use
     /// [`Self::encode_present_rgba8_scaled`] or [`Self::encode_clear`].
+    ///
+    /// The texels are copied into one of the presenter's reusable
+    /// staging buffers (`StagingBufferRing`, one per frames-in-flight
+    /// slot) instead of a fresh `newBufferWithBytes` allocation per
+    /// frame; the slot's previous frame is retired before this frame's
+    /// sequence was vended, so the GPU is done reading it. Encoding a
+    /// second upload into the same frame overwrites the staging buffer
+    /// before the command buffer commits, so both encoded blits read
+    /// the second upload's bytes — the same final pixels the previous
+    /// allocate-per-call behaviour produced for a full-frame upload.
     pub fn encode_upload_rgba8(&self, rgba8: &[u8]) -> Result<(), MetalError> {
         if self.drawable.is_some() {
             return Err(MetalError::new(
@@ -1331,20 +1414,48 @@ impl PresentFrame<'_> {
             rgba8
         };
         autoreleasepool(|_| {
-            let ptr = NonNull::new(source_bytes.as_ptr().cast_mut().cast::<c_void>())
-                .ok_or_else(|| MetalError::new("encode_upload_rgba8", "null source slice"))?;
-            // SAFETY: `ptr` references `source_bytes.len()` initialized bytes and Metal
-            // copies them during buffer creation.
-            let staging = unsafe {
-                self.presenter.device.newBufferWithBytes_length_options(
-                    ptr,
-                    source_bytes.len(),
-                    MTLResourceOptions::StorageModeShared,
-                )
-            }
-            .ok_or_else(|| {
-                MetalError::new("newBufferWithBytes", "staging buffer creation failed")
-            })?;
+            // Acquire this sequence's staging slot (allocating only when
+            // it is empty or too small) and copy the texels into it. The
+            // ring borrow ends before the blit is encoded; the retained
+            // clone below keeps the buffer alive for the command buffer.
+            let staging = {
+                let slot = staging_slot_for_sequence(self.sequence);
+                let mut ring = self.presenter.staging_buffers.borrow_mut();
+                let cached_len = ring.slots[slot].as_ref().map(|buffer| buffer.length());
+                if staging_needs_allocation(cached_len, source_bytes.len()) {
+                    // Release the undersized buffer before allocating its
+                    // replacement, so growth never holds both.
+                    ring.slots[slot] = None;
+                    let buffer = self
+                        .presenter
+                        .device
+                        .newBufferWithLength_options(
+                            source_bytes.len(),
+                            MTLResourceOptions::StorageModeShared,
+                        )
+                        .ok_or_else(|| {
+                            MetalError::new("newBufferWithLength", "staging buffer creation failed")
+                        })?;
+                    ring.allocations = ring.allocations.saturating_add(1);
+                    ring.slots[slot] = Some(buffer);
+                }
+                let staging = ring.slots[slot]
+                    .clone()
+                    .expect("staging buffer present after allocation check");
+                // SAFETY: the buffer's length is at least `source_bytes.len()`
+                // (fresh allocations are exact-length; cached buffers passed
+                // `staging_needs_allocation` above), it uses shared storage,
+                // and `source_bytes` holds exactly that many initialized
+                // bytes. Writes to this slot are GPU-complete by the
+                // acquisition retirement rule (see `StagingBufferRing`).
+                unsafe {
+                    source_bytes.as_ptr().copy_to_nonoverlapping(
+                        staging.contents().cast::<u8>().as_ptr(),
+                        source_bytes.len(),
+                    );
+                }
+                staging
+            };
             let blit = self.command.blitCommandEncoder().ok_or_else(|| {
                 MetalError::new(
                     "blitCommandEncoder",
@@ -2190,6 +2301,58 @@ mod tests {
         // (10 + 30 + 60) ms / 3, integer-divided.
         assert_eq!(stats.mean_present_delta_ns, 33_333_333);
         assert_eq!(stats.present_delta_buckets, [1, 0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn staging_slot_rotates_with_frames_in_flight_and_needs_allocation_only_when_short() {
+        // Frames are numbered from one; the slot rotation matches the
+        // source-texture ring so a slot is only reused after its frame
+        // retired at acquisition.
+        assert_eq!(staging_slot_for_sequence(1), 0);
+        assert_eq!(staging_slot_for_sequence(2), 1);
+        assert_eq!(staging_slot_for_sequence(3), 2);
+        assert_eq!(staging_slot_for_sequence(4), 0);
+        assert_eq!(staging_slot_for_sequence(5), 1);
+        assert_eq!(staging_slot_for_sequence(10), 0);
+        // Sequence 0 is never vended (frames start at one); saturation
+        // keeps the helper total instead of wrapping to a huge index.
+        assert_eq!(staging_slot_for_sequence(0), 0);
+
+        // An empty slot always allocates; a cached buffer allocates
+        // again only when the upload outgrows its capacity.
+        assert!(staging_needs_allocation(None, 0));
+        assert!(staging_needs_allocation(None, 64));
+        assert!(!staging_needs_allocation(Some(64), 64));
+        assert!(!staging_needs_allocation(Some(128), 64));
+        assert!(staging_needs_allocation(Some(64), 65));
+    }
+
+    #[test]
+    fn encode_upload_rgba8_reuses_staging_buffers_across_frames() {
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
+        // Four same-size uploads: one staging allocation per
+        // frames-in-flight slot (sequences 1-3), then sequence 4 reuses
+        // slot 0 instead of allocating a fourth buffer. Every frame's
+        // pixels must still land intact, which also proves the reused
+        // slot was not overwritten while the GPU was reading it.
+        for seq in 1..=4u8 {
+            let pixels = [seq * 40, 90, 160, 255].repeat(16);
+            let frame = presenter.acquire_frame().unwrap();
+            frame.encode_upload_rgba8(&pixels).unwrap();
+            let presented = frame.finish_and_wait().unwrap();
+            assert_eq!(presented.sequence, u64::from(seq));
+            let read =
+                unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, 4, 4) }.unwrap();
+            assert_eq!(read, pixels);
+        }
+        let stats = presenter.stats();
+        assert_eq!(stats.staging_buffer_allocations, 3);
+        // The scaled/texture paths allocate no staging buffers; the
+        // count above is the ring's, folded into this snapshot.
+        assert_eq!(stats.source_texture_allocations, 0);
     }
 
     #[test]

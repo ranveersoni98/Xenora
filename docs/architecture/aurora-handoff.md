@@ -5,7 +5,7 @@ isolated branch started from `db2e368f20c1e4404aac36be3f2a5edcfbb2faf6`.
 A provisional LZ4 match-copy optimization is under review; independent acceptance has not been completed.
 Commercial game execution remains unsupported and no Xbox hardware was used.
 
-The [repository audit](../research/aurora-repository-audit.md) lists coverage
+The [Apple Metal research](../research/aurora-apple-performance.md) records current native paths and unmeasured experiments. The [repository audit](../research/aurora-repository-audit.md) lists coverage
 and gaps; the [evidence matrix](../research/aurora-evidence.csv) identifies
 unmeasured hypotheses. The [plan](aurora-performance-plan.md) and
 [work ledger](aurora-work-items.csv) identify ownership and required gates.
@@ -29,3 +29,8 @@ run workspace, GPU, mutation or sustained-render gates. No other worktree was mo
 The initial integration base was `db2e368f20c1e4404aac36be3f2a5edcfbb2faf6`; integration commit `d36b9a180d0cd924c495623f9276710b3580814f` was subsequently merged. It changed loader graphics files outside this experiment. Recheck integration and affected tests before marking the draft ready.
 
 Further original mixed and noise fixture timings, one-process peak RSS, fixture hashes, and reproduction steps are recorded in the [benchmark note](../benchmarks/aurora/README.md). The noise comparison is inconclusive; no AC-and-idle acceptance or sustained result is claimed.
+
+Integration through `f8d84524c` was merged after the initial experiment. The
+new changes include Metal archive serialization and presentation staging work;
+their correctness has not been independently checked in AURORA. Their files do
+not overlap the LZ4 change. The merge retained both sets of changelog entries.

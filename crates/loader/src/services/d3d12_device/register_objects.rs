@@ -3582,6 +3582,7 @@ mod query_slot_tests {
                 mip_levels: 1,
                 format: 0,
                 initial_state: 0,
+                flags: 0,
                 device_ptr: dev,
                 maps: 0,
             });

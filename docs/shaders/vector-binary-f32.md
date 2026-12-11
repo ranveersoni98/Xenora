@@ -129,7 +129,10 @@ and checks them against both CPU interpreters and, through the translator, on
 native Metal. The [LLVM-assembled fixture](../../fixtures/rdna2/vector-f32.s)
 exercises all six forms, including the reversed subtraction, a literal
 multiplier, a minimum against a scalar register and a maximum against `-0`
-under a partial EXEC mask.
+under a partial EXEC mask. The acceptance suite
+`tests/acceptance/tests/v9_vop2_fixtures.rs` replays that fixture and
+`vop2-legacy-mul` with hand-derived words, and passes on the CPU reference and
+on native Metal with API and shader validation.
 
 The [#975 oracle](../../tests/validation/tests/vop3_med3_mullegacy.rs)
 independently covers VOP2/VOP3 legacy multiply and MED3: zero against quiet

@@ -76,10 +76,17 @@ timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test dbt
 cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures -- \
     --ignored --nocapture --test-threads=1
+<<<<<<< HEAD
 # Checked-in VOP1 fixtures against the hand-derived unary, rounding, conversion
 # and fract/frexp folds (#526).
 cargo test --locked -p xenora-acceptance --test v9_vop1_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop1_fixtures -- \
+=======
+# Checked-in VOP2 fixtures against the hand-derived binary32, integer, VCC,
+# binary16 and legacy-multiply folds (#526).
+cargo test --locked -p xenora-acceptance --test v9_vop2_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop2_fixtures -- \
+>>>>>>> 388bdeeae (acceptance: verify 29 VOP2 forms on CPU and Metal)
     --ignored --nocapture --test-threads=1
 # Checked-in SOPC fixtures against hand-derived compare results (#2514).
 cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures --no-run

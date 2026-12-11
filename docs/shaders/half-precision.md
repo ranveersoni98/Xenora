@@ -97,7 +97,10 @@ over 4,096-lane sweeps; NaN patterns are replaced by infinity) so the same exact
 oracle covers the packed and per-lane forms. The fixture `vop2-f16` joins the
 LLVM three-way comparison, which now covers 1,937 instruction comparisons
 across 267 forms with LLVM 23.1.6. Local Metal readback matched all 104
-f16-suite cases in 104 programs on an Apple M1 Max.
+f16-suite cases in 104 programs on an Apple M1 Max. The acceptance suite
+`tests/acceptance/tests/v9_vop2_fixtures.rs` replays `vop2-f16` and
+`vop2-pkrtz` with hand-derived low-half words, and passes on the CPU reference
+and on native Metal with API and shader validation.
 
 The translated graphics stages accept the VOP2 binary16 arithmetic forms and the
 VOP3 `_e64` add/subtract/reversed-subtract/multiply/minimum/maximum/

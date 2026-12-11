@@ -41,4 +41,8 @@ input lanes to form carry and borrow masks. The original `vector-vcc.s` fixture 
 `vop3-carry.s` chains the four explicit-mask encodings. LLVM checks encoding, and the guide-derived
 oracle checks both CPU interpreters. `vop2_vcc_matches_guide_on_native_metal` and
 `vop3_carry_matches_the_guide_on_native_metal` pass on a local Apple M5
-under API and shader validation; independent acceptance is pending. The expectations are derived from the public AMD specification (class B).
+under API and shader validation; independent acceptance is pending. The
+acceptance suite `tests/acceptance/tests/v9_vop2_fixtures.rs` replays
+`vector-vcc.s` with the wave zero mask derived from the listing and passes on
+the CPU reference and on native Metal. The expectations are derived from the
+public AMD specification (class B).

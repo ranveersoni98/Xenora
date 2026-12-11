@@ -75,7 +75,7 @@ int main(void) {
     version.dwOSVersionInfoSize = sizeof version;
     CHECK("version", GetVersionExA(&version) != 0);
     CHECK("version numbers",
-          version.dwMajorVersion == 10 && version.dwBuildNumber == 19041);
+          version.dwMajorVersion == 10 && version.dwBuildNumber == 19045);
 
     // 9. The directories of the simulated installation.
     wrote = GetWindowsDirectoryA(buffer, 64);

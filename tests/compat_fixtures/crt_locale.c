@@ -57,20 +57,19 @@ int main(void) {
     wrote = GetLocaleInfoA(0x0409, LOCALE_SSHORTDATE, narrow, 64);
     CHECK("short date", strcmp(narrow, "M/d/yyyy") == 0);
 
-    // 4. The ex form: null is the user default, en-US any case works,
-    // another name fails.
+    // 4. The ex form: null is the user default, while en-US and the
+    // catalogued French culture resolve case-insensitively.
     wrote = GetLocaleInfoEx(NULL, LOCALE_SNAME, wide, 64);
     CHECK("ex null name", wrote == 6 && wide[0] == L'e');
     wrote = GetLocaleInfoEx(L"en-us", LOCALE_SNAME, wide, 64);
     CHECK("ex lowercase", wrote == 6);
     SetLastError(0);
     wrote = GetLocaleInfoEx(L"fr-FR", LOCALE_SNAME, wide, 64);
-    CHECK("ex french fails", wrote == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK("ex french", wrote == 6 && wide[0] == L'f' && wide[3] == L'F' && wide[5] == 0);
 
-    // 5. The failures: another locale, an unknown type, a small buffer.
-    SetLastError(0);
+    // 5. The French LCID is catalogued; an unknown type and a small buffer fail.
     wrote = GetLocaleInfoW(0x040C, LOCALE_SENGLANGUAGE, wide, 64);
-    CHECK("french lcid fails", wrote == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK("french lcid", wrote == 7 && wide[0] == L'F' && wide[6] == 0);
     SetLastError(0);
     wrote = GetLocaleInfoW(0x0409, 0x7777, wide, 64);
     CHECK("unknown type fails", wrote == 0 && GetLastError() == ERROR_INVALID_PARAMETER);

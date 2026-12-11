@@ -307,39 +307,18 @@ pub(crate) fn sort_key(units: &[u16], flags: u32) -> Vec<u8> {
     key
 }
 
-/// `CT_CTYPE1` classification, extended to the Latin-1 letters the catalogue
-/// emits.
+/// `CT_CTYPE1` classification for one BMP code unit. Supplementary-plane
+/// input is represented as surrogate units here and remains outside this
+/// bounded per-unit table.
 pub(crate) fn ctype1(unit: u16) -> u16 {
-    const UPPER: u16 = 0x0001;
-    const LOWER: u16 = 0x0002;
-    const DIGIT: u16 = 0x0004;
-    const SPACE: u16 = 0x0008;
-    const PUNCT: u16 = 0x0010;
-    const CNTRL: u16 = 0x0020;
-    const BLANK: u16 = 0x0040;
-    const XDIGIT: u16 = 0x0080;
-    const ALPHA: u16 = 0x0100;
-    match unit {
-        0x0030..=0x0039 => DIGIT | XDIGIT,
-        0x0041..=0x0046 => UPPER | ALPHA | XDIGIT,
-        0x0047..=0x005A => UPPER | ALPHA,
-        0x0061..=0x0066 => LOWER | ALPHA | XDIGIT,
-        0x0067..=0x007A => LOWER | ALPHA,
-        0x0020 => SPACE | BLANK,
-        0x0009..=0x000D => SPACE | CNTRL,
-        0x0000..=0x001F | 0x007F => CNTRL,
-        0x0085 => SPACE | CNTRL,
-        0x0080..=0x009F => CNTRL,
-        0x00A0 => SPACE,
-        0x00C0..=0x00D6 | 0x00D8..=0x00DE => UPPER | ALPHA,
-        0x00DF..=0x00F6 | 0x00F8..=0x00FF => LOWER | ALPHA,
-        0x00A1..=0x00BF => PUNCT,
-        _ => {
-            // ASCII letters already returned; the remaining ASCII printable
-            // characters are punctuation.
-            if unit < 0x0080 { PUNCT } else { 0 }
-        }
-    }
+    let Some(unit) = char::from_u32(u32::from(unit)) else {
+        return 0;
+    };
+    let mut encoded = [0; 4];
+    xenora_nls::classification::classify(unit.encode_utf8(&mut encoded), 1)
+        .ok()
+        .and_then(|classes| classes.first().copied())
+        .unwrap_or(0)
 }
 
 /// A bounded `CT_CTYPE3`: diacritics, vowels and the ASCII letter classes.

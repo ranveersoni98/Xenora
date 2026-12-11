@@ -1119,6 +1119,97 @@ pub(super) fn register(
         ServiceStatus::Partial,
         move |a, _, m, _| create_factory_impl(&st, &o, &vts, 0, a.rcx, a.rdx, m, false),
     );
+
+    // D3D11 object-model layer: assemble and install the synthetic COM
+    // vtables. The ported method implementations below are dormant without
+    // this wiring; object creation validates against empty vtables otherwise.
+    let common = [
+        expose(registry, "QueryInterface", state, query_interface),
+        expose(registry, "AddRef", state, add_ref),
+        expose(registry, "Release", state, release),
+        expose(registry, "SetPrivateData", state, self::unsupported),
+        expose(
+            registry,
+            "SetPrivateDataInterface",
+            state,
+            self::unsupported,
+        ),
+        expose(registry, "GetPrivateData", state, self::unsupported),
+        expose(registry, "GetParent", state, get_parent),
+    ];
+    let mut factory = common.to_vec();
+    // IDXGIFactory, IDXGIFactory1, IDXGIFactory2, IDXGIFactory3, IDXGIFactory4.
+    for (name, method) in [
+        ("EnumAdapters", d11_enum_adapters as Method),
+        ("MakeWindowAssociation", make_window_association),
+        ("GetWindowAssociation", get_window_association),
+        ("CreateSwapChain", swapchain::create_swapchain),
+        ("CreateSoftwareAdapter", self::unsupported),
+        ("EnumAdapters1", d11_enum_adapters),
+        ("IsCurrent", is_current),
+        ("IsWindowedStereoEnabled", stereo_disabled),
+    ] {
+        factory.push(expose(registry, name, state, method));
+    }
+    factory.push(swapchain::expose_create_swapchain_for_hwnd(registry, state));
+    for (name, method) in [
+        ("CreateSwapChainForCoreWindow", self::unsupported as Method),
+        ("GetSharedResourceAdapterLuid", self::unsupported),
+        ("RegisterStereoStatusWindow", self::unsupported),
+        ("RegisterStereoStatusEvent", self::unsupported),
+        ("UnregisterStereoStatus", self::unsupported),
+        ("RegisterOcclusionStatusWindow", self::unsupported),
+        ("RegisterOcclusionStatusEvent", self::unsupported),
+        ("UnregisterOcclusionStatus", self::unsupported),
+        ("CreateSwapChainForComposition", self::unsupported),
+        ("GetCreationFlags", creation_flags),
+        ("EnumAdapterByLuid", d11_enum_adapter_by_luid),
+        ("EnumWarpAdapter", self::unsupported),
+    ] {
+        factory.push(expose(registry, name, state, method));
+    }
+    let mut adapter = common.to_vec();
+    for (name, method) in [
+        ("EnumOutputs", enum_outputs as Method),
+        ("AdapterGetDesc", get_adapter_desc),
+        ("CheckInterfaceSupport", self::unsupported),
+        ("GetDesc1", get_adapter_desc1),
+        ("GetDesc2", get_adapter_desc2),
+    ] {
+        adapter.push(expose(registry, name, state, method));
+    }
+    let mut output = common.to_vec();
+    output.extend([
+        expose(registry, "OutputGetDesc", state, output_desc),
+        expose(registry, "GetDisplayModeList", state, display_modes),
+        expose(
+            registry,
+            "FindClosestMatchingMode",
+            state,
+            self::unsupported,
+        ),
+        expose_wait_for_vblank(registry, state),
+    ]);
+    for (name, method) in [
+        ("TakeOwnership", self::unsupported as Method),
+        ("ReleaseOwnership", self::unsupported),
+        ("GetGammaControlCapabilities", self::unsupported),
+        ("SetGammaControl", self::unsupported),
+        ("GetGammaControl", self::unsupported),
+        ("SetDisplaySurface", self::unsupported),
+        ("GetDisplaySurfaceData", self::unsupported),
+        ("GetFrameStatistics", self::unsupported),
+    ] {
+        output.push(expose(registry, name, state, method));
+    }
+    let (swapchain, surface) = swapchain::register(registry, state, common);
+    state.dxgi.lock().expect("DXGI state").vtables = D11Vtables {
+        factory,
+        adapter,
+        output,
+        swapchain,
+        surface,
+    };
 }
 
 #[cfg(test)]

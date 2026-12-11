@@ -1735,7 +1735,18 @@ impl GraphicsContext {
         desc: &ConstantBufferViewDesc,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
-        self.create_constant_buffer_view_with_contract(resource, desc, dest, false)
+        self.create_constant_buffer_view_with_contract(resource, desc, dest, false, false)
+    }
+
+    /// Console CBV contract measured on the PE run: 16-byte-aligned
+    /// address/size (stride-16 descriptor layout), actual struct size.
+    pub(crate) fn create_console_constant_buffer_view_16(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ConstantBufferViewDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        self.create_constant_buffer_view_with_contract(resource, desc, dest, false, true)
     }
 
     /// Experimental authored console contract. The logical view remains 128
@@ -1746,7 +1757,7 @@ impl GraphicsContext {
         desc: &ConstantBufferViewDesc,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
-        self.create_constant_buffer_view_with_contract(resource, desc, dest, true)
+        self.create_constant_buffer_view_with_contract(resource, desc, dest, true, false)
     }
 
     fn create_constant_buffer_view_with_contract(
@@ -1755,6 +1766,7 @@ impl GraphicsContext {
         desc: &ConstantBufferViewDesc,
         dest: CpuDescriptorHandle,
         console_128: bool,
+        console_16: bool,
     ) -> Result<(), GraphicsError> {
         let res = self
             .resources
@@ -1763,7 +1775,12 @@ impl GraphicsContext {
         if res.desc.dimension != ResourceDimension::Buffer {
             return Err(GraphicsError::Unsupported("CBV of non-buffer resource"));
         }
-        let valid_shape = if console_128 {
+        let valid_shape = if console_16 {
+            desc.size_bytes != 0
+                && desc.size_bytes.is_multiple_of(16)
+                && desc.size_bytes <= 65536
+                && desc.offset_bytes.is_multiple_of(16)
+        } else if console_128 {
             desc.size_bytes == 128 && desc.offset_bytes.is_multiple_of(128)
         } else {
             desc.size_bytes != 0 && desc.size_bytes.is_multiple_of(256)

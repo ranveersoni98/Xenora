@@ -142,7 +142,14 @@ fn rtv_method(
                 let console_128 = size == 128
                     && std::env::var_os("XENORA_EXPERIMENTAL_CONSOLE_CBV128")
                         .is_some_and(|value| value == "1");
-                let valid_shape = if console_128 {
+                let console_16 = std::env::var_os("XENORA_PHOENIX_V60_CBV_STRIDE16")
+                    .is_some_and(|value| value == "1");
+                let valid_shape = if console_16 {
+                    va.is_multiple_of(16)
+                        && size != 0
+                        && size.is_multiple_of(16)
+                        && size <= 65536
+                } else if console_128 {
                     va.is_multiple_of(128)
                 } else {
                     va.is_multiple_of(256) && size != 0 && size.is_multiple_of(256) && size <= 65536
@@ -208,7 +215,13 @@ fn rtv_method(
                     offset_bytes: offset as u64,
                     size_bytes: size,
                 };
-                let result = if console_128 {
+                let result = if console_16 {
+                    graphics.create_console_constant_buffer_view_16(
+                        resource,
+                        &desc,
+                        CpuDescriptorHandle(a.r8),
+                    )
+                } else if console_128 {
                     graphics.create_console_constant_buffer_view_128(
                         resource,
                         &desc,

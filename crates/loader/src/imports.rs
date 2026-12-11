@@ -461,7 +461,9 @@ const TASK_SCRATCH: u64 = 80;
 
 /// Resolve the first Win64 callback stack argument from the service scratch address.
 pub(crate) fn callback_first_stack_argument(scratch: u64) -> Result<u64, MemoryError> {
-    scratch.checked_sub(TASK_SCRATCH - 40).ok_or(MemoryError::Overflow)
+    scratch
+        .checked_sub(TASK_SCRATCH - 40)
+        .ok_or(MemoryError::Overflow)
 }
 
 #[derive(Clone)]
@@ -766,16 +768,34 @@ impl ImportRegistry {
 
     // PHOENIX XCVIII: replace only an exact plain synthetic stub, never a
     // working service, alias, data export, callback or selected image provider.
-    pub(crate) fn xcviii_register_or_replace_stub<F>(&mut self, module: &str, symbol: &str, handler: F) -> bool
-    where F: Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason> + Send + Sync + 'static {
+    pub(crate) fn xcviii_register_or_replace_stub<F>(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        handler: F,
+    ) -> bool
+    where
+        F: Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason>
+            + Send
+            + Sync
+            + 'static,
+    {
         let name = ImportName::Name(symbol.to_owned());
-        if self.check_provider(module, &name).is_err() { return false; }
+        if self.check_provider(module, &name).is_err() {
+            return false;
+        }
         if let Some(index) = self.service_index(module, symbol) {
             let d = &self.handlers[index];
-            if d.module != module.to_ascii_lowercase() || d.symbol != symbol || d.status != ServiceStatus::Stub
-                || !d.status_explicit || d.data_import || d.context_service
-                || self.method_services.contains_key(&index) || self.context_services.contains(&index)
-                || self.callback_tasks.contains_key(&index) {
+            if d.module != module.to_ascii_lowercase()
+                || d.symbol != symbol
+                || d.status != ServiceStatus::Stub
+                || !d.status_explicit
+                || d.data_import
+                || d.context_service
+                || self.method_services.contains_key(&index)
+                || self.context_services.contains(&index)
+                || self.callback_tasks.contains_key(&index)
+            {
                 return false;
             }
             let d = &mut self.handlers[index];
@@ -784,7 +804,8 @@ impl ImportRegistry {
             d.status_explicit = true;
             true
         } else {
-            self.try_register(module, name, ServiceStatus::Partial, Arc::new(handler)).is_ok()
+            self.try_register(module, name, ServiceStatus::Partial, Arc::new(handler))
+                .is_ok()
         }
     }
 }

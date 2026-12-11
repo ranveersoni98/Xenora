@@ -3,8 +3,8 @@
 
 use super::ServicesState;
 use super::d3d12_device::{
-    FAULT, INVALID, Kind, NO_INTERFACE, OUT_OF_MEMORY, Objects, PRIVATE as D3D_PRIV,
-    RESOURCE, ResourceInfo, UNKNOWN, allocate, read_iid, read32,
+    FAULT, INVALID, Kind, NO_INTERFACE, OUT_OF_MEMORY, Objects, PRIVATE as D3D_PRIV, RESOURCE,
+    ResourceInfo, UNKNOWN, allocate, read_iid, read32,
 };
 use crate::cpu::ExitReason;
 use crate::graphics::{GraphicsError, GraphicsHandle, ResourceDimension, SwapChainDesc};
@@ -640,14 +640,7 @@ fn swapchain_resize_impl(
 
     let (old_handles, new_handles, new_desc) = {
         let mut g = state.graphics.lock().unwrap();
-        match g.resize_swapchain_resources(
-            sc_id,
-            buffer_count,
-            req_w,
-            req_h,
-            new_format,
-            flags,
-        ) {
+        match g.resize_swapchain_resources(sc_id, buffer_count, req_w, req_h, new_format, flags) {
             Ok((old_h, new_h)) => (old_h, new_h, g.swapchain_desc(sc_id).map_err(|_| FAULT)?),
             Err(GraphicsError::ResourceLifetimeViolation) => return Ok(DXGI_ERROR_INVALID_CALL),
             Err(_) => return Ok(DXGI_ERROR_UNSUPPORTED),

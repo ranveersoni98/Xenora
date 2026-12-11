@@ -48,7 +48,9 @@ use xenora_shader::{
 /// without racing the authored-path tests in the same binary.
 static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    GPU_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
 }
 
 const VERTEX_CODE: &[u8] = include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin");
@@ -260,7 +262,10 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
     g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
 
     // 1. Create device, queue, allocator, command list, RTV heap, fence.
-    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]),
+        0
+    );
     let device = g.u64_at(out);
     assert_ne!(device, 0);
 
@@ -351,7 +356,11 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
     g.memory.write_u32(vb_desc + 36, 1).unwrap();
     g.memory.write_u32(vb_desc + 44, 1).unwrap();
     assert_eq!(
-        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        vcall(
+            &mut g,
+            27,
+            &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]
+        ),
         0
     );
     let vb = g.u64_at(out);
@@ -436,7 +445,9 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
         .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build();
     g.memory.write_bytes(stream_addr, &stream).unwrap();
-    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory
+        .write_u64(pso_desc_addr, stream.len() as u64)
+        .unwrap();
     g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
 
     assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
@@ -510,12 +521,9 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
     assert_eq!(vcall(&mut g, 14, &[queue, fence, 1]), 0);
     {
         let expected = 1;
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         let mut completed = vcall(&mut g, 8, &[fence]);
-        while completed < expected
-            && std::time::Instant::now() < deadline
-        {
+        while completed < expected && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(1));
             completed = vcall(&mut g, 8, &[fence]);
         }
@@ -539,7 +547,11 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
     };
     // Bottom-left pixel (0, 3) is inside the red triangle; top-right (3, 0) is inside the green triangle.
     assert_eq!(pixel(0, 3), [255, 0, 0, 255], "Draw #1 red triangle");
-    assert_eq!(pixel(3, 0), [0, 255, 0, 255], "Draw #2 green indexed triangle");
+    assert_eq!(
+        pixel(3, 0),
+        [0, 255, 0, 255],
+        "Draw #2 green indexed triangle"
+    );
     // Top-left pixel (0, 0) is uncovered and preserves the clear colour.
     assert_eq!(pixel(0, 0), CLEAR, "uncovered pixel keeps clear color");
 
@@ -600,7 +612,10 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
     g.memory.write_bytes(iid_f, &IID_FENCE).unwrap();
     g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
 
-    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]),
+        0
+    );
     let device = g.u64_at(out);
     let qdesc = base + 0xb0;
     g.memory.write_bytes(qdesc, &[0; 16]).unwrap();
@@ -642,7 +657,10 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
     g.memory.write_u64(wnd_cls + 8, wnd_proc).unwrap();
     g.memory.write_u64(wnd_cls + 64, wnd_name).unwrap();
     let atom = g.call("RegisterClassExA", &[wnd_cls]);
-    let hwnd = g.call("CreateWindowExA", &[0, atom, 0, 0, 0, 0, 16, 16, 0, 0, 0, 0]);
+    let hwnd = g.call(
+        "CreateWindowExA",
+        &[0, atom, 0, 0, 0, 0, 16, 16, 0, 0, 0, 0],
+    );
     assert_ne!(hwnd, 0);
 
     let iid_fac = base + 0xd0;
@@ -669,7 +687,11 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         assert_eq!(vcall(&mut g, 9, &[swapchain, idx as u64, iid_r, out]), 0);
         *t = g.u64_at(out);
         assert_eq!(
-            vcall(&mut g, 20, &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]),
+            vcall(
+                &mut g,
+                20,
+                &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]
+            ),
             0
         );
     }
@@ -688,7 +710,11 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
     g.memory.write_u32(vb_desc + 36, 1).unwrap();
     g.memory.write_u32(vb_desc + 44, 1).unwrap();
     assert_eq!(
-        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        vcall(
+            &mut g,
+            27,
+            &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]
+        ),
         0
     );
     let vb = g.u64_at(out);
@@ -763,7 +789,9 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build();
     g.memory.write_bytes(stream_addr, &stream).unwrap();
-    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory
+        .write_u64(pso_desc_addr, stream.len() as u64)
+        .unwrap();
     g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
     assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
     let pipeline = g.u64_at(out);
@@ -812,7 +840,9 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         assert_eq!(vcall(&mut g, 46, &[list, 1, rtv_ptr, 1, 0]), 0);
         assert_eq!(vcall(&mut g, 48, &[list, rtv_cpu, clear_addr, 0, 0]), 0);
 
-        g.memory.write_u64(vbv_addr, vb_gpu + frame_idx * 96).unwrap();
+        g.memory
+            .write_u64(vbv_addr, vb_gpu + frame_idx * 96)
+            .unwrap();
         g.memory.write_u32(vbv_addr + 8, 96).unwrap();
         g.memory.write_u32(vbv_addr + 12, 32).unwrap();
         assert_eq!(vcall(&mut g, 44, &[list, 0, 1, vbv_addr]), 0);
@@ -829,12 +859,9 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         assert_eq!(vcall(&mut g, 14, &[queue, fence, frame_idx + 1]), 0);
         {
             let expected = frame_idx + 1;
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
             let mut completed = vcall(&mut g, 8, &[fence]);
-            while completed < expected
-                && std::time::Instant::now() < deadline
-            {
+            while completed < expected && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 completed = vcall(&mut g, 8, &[fence]);
             }
@@ -854,11 +881,7 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         assert_eq!(presented.sequence, frame_idx + 1);
     }
 
-    let expected_colors: [[u8; 4]; 3] = [
-        [255, 0, 0, 255],
-        [0, 255, 0, 255],
-        [0, 0, 255, 255],
-    ];
+    let expected_colors: [[u8; 4]; 3] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
     let gfx = g.state.graphics.lock().unwrap();
     let frames = gfx.presented_frames_snapshot();
     assert_eq!(frames.len(), 3);
@@ -915,7 +938,10 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
     g.memory.write_bytes(iid_f, &IID_FENCE).unwrap();
     g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
 
-    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]),
+        0
+    );
     let device = g.u64_at(out);
     let qdesc = base + 0xb0;
     g.memory.write_bytes(qdesc, &[0; 16]).unwrap();
@@ -984,7 +1010,11 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
         assert_eq!(vcall(&mut g, 9, &[swapchain, idx as u64, iid_r, out]), 0);
         *t = g.u64_at(out);
         assert_eq!(
-            vcall(&mut g, 20, &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]),
+            vcall(
+                &mut g,
+                20,
+                &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]
+            ),
             0
         );
     }
@@ -1021,7 +1051,10 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
             ],
         )
         .unwrap();
-    assert_eq!(vcall(&mut g, 16, &[device, 0, rs_ptr, rs_len, iid_rs, out]), 0);
+    assert_eq!(
+        vcall(&mut g, 16, &[device, 0, rs_ptr, rs_len, iid_rs, out]),
+        0
+    );
     let root_sig = g.u64_at(out);
 
     // Create UPLOAD buffer holding vertices + a 128-byte CBV at offset 128.
@@ -1038,7 +1071,11 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
     g.memory.write_u32(vb_desc + 36, 1).unwrap();
     g.memory.write_u32(vb_desc + 44, 1).unwrap();
     assert_eq!(
-        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        vcall(
+            &mut g,
+            27,
+            &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]
+        ),
         0
     );
     let buf = g.u64_at(out);
@@ -1083,7 +1120,10 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
     .collect();
     g.memory.write_bytes(elem_addr, &raw_elems).unwrap();
     let stream = PipelineStreamBuilder::new()
-        .subobject(SubobjectKind::RootSignature, &root_signature_payload(root_sig))
+        .subobject(
+            SubobjectKind::RootSignature,
+            &root_signature_payload(root_sig),
+        )
         .subobject(
             SubobjectKind::VertexShader,
             &shader_payload(vs_addr, vs_container.len() as u64),
@@ -1111,7 +1151,9 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
         .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build();
     g.memory.write_bytes(stream_addr, &stream).unwrap();
-    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory
+        .write_u64(pso_desc_addr, stream.len() as u64)
+        .unwrap();
     g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
     assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
     let pipeline = g.u64_at(out);
@@ -1177,12 +1219,9 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
         assert_eq!(vcall(&mut g, 14, &[queue, fence, frame_idx as u64 + 1]), 0);
         {
             let expected = frame_idx as u64 + 1;
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
             let mut completed = vcall(&mut g, 8, &[fence]);
-            while completed < expected
-                && std::time::Instant::now() < deadline
-            {
+            while completed < expected && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 completed = vcall(&mut g, 8, &[fence]);
             }
@@ -1216,7 +1255,14 @@ fn numeric_wave64_fssm(vs_code: &[u8], ps_code: &[u8]) -> Vec<u8> {
     put64(&mut p, 0, 6);
     put64(&mut p, 40, VS_RECORD as u64);
     put64(&mut p, 48, PS_RECORD as u64);
-    let record = |p: &mut [u8], at: usize, code: usize, size: usize, roots: usize, used: usize, rc: u32, uc: u32| {
+    let record = |p: &mut [u8],
+                  at: usize,
+                  code: usize,
+                  size: usize,
+                  roots: usize,
+                  used: usize,
+                  rc: u32,
+                  uc: u32| {
         put64(p, at, code as u64);
         put64(p, at + 8, size as u64);
         put64(p, at + 0x28, roots as u64);
@@ -1225,7 +1271,16 @@ fn numeric_wave64_fssm(vs_code: &[u8], ps_code: &[u8]) -> Vec<u8> {
         put32(p, at + 0x3c, uc);
         put32(p, at + 0x50, 8);
     };
-    record(&mut p, VS_RECORD, VS_CODE, vs_code.len(), VS_ROOTS, VS_USED, 1, 1);
+    record(
+        &mut p,
+        VS_RECORD,
+        VS_CODE,
+        vs_code.len(),
+        VS_ROOTS,
+        VS_USED,
+        1,
+        1,
+    );
     record(&mut p, PS_RECORD, PS_CODE, ps_code.len(), 0, 0, 0, 0);
     p[VS_CODE..VS_CODE + vs_code.len()].copy_from_slice(vs_code);
     p[PS_CODE..PS_CODE + ps_code.len()].copy_from_slice(ps_code);
@@ -1253,12 +1308,58 @@ fn numeric_wave64_fssm(vs_code: &[u8], ps_code: &[u8]) -> Vec<u8> {
     fssm
 }
 
-fn native_v44_blend(b:[u8;8])->Result<xenora_metal::PreparedBlendAttachment,GraphicsError>{
-    use xenora_metal::{BlendFactor as F,BlendOperation as O,BlendState,ColorWriteMask,PreparedBlendAttachment};
-    let factor=|n|Ok(match n{1=>F::Zero,2=>F::One,3=>F::SourceColor,4=>F::OneMinusSourceColor,5=>F::SourceAlpha,6=>F::OneMinusSourceAlpha,7=>F::DestinationAlpha,8=>F::OneMinusDestinationAlpha,9=>F::DestinationColor,10=>F::OneMinusDestinationColor,_=>return Err(GraphicsError::InvalidDescriptor)});
-    let operation=|n|Ok(match n{1=>O::Add,2=>O::Subtract,3=>O::ReverseSubtract,4=>O::Min,5=>O::Max,_=>return Err(GraphicsError::InvalidDescriptor)});
-    if b[0]>1||b[1]&!15!=0{return Err(GraphicsError::InvalidDescriptor);}
-    Ok(PreparedBlendAttachment{blend:if b[0]==0{None}else{Some(BlendState{source_rgb:factor(b[2])?,destination_rgb:factor(b[3])?,rgb_operation:operation(b[4])?,source_alpha:factor(b[5])?,destination_alpha:factor(b[6])?,alpha_operation:operation(b[7])?})},write_mask:ColorWriteMask{red:b[1]&1!=0,green:b[1]&2!=0,blue:b[1]&4!=0,alpha:b[1]&8!=0}})
+fn native_v44_blend(b: [u8; 8]) -> Result<xenora_metal::PreparedBlendAttachment, GraphicsError> {
+    use xenora_metal::{
+        BlendFactor as F, BlendOperation as O, BlendState, ColorWriteMask, PreparedBlendAttachment,
+    };
+    let factor = |n| {
+        Ok(match n {
+            1 => F::Zero,
+            2 => F::One,
+            3 => F::SourceColor,
+            4 => F::OneMinusSourceColor,
+            5 => F::SourceAlpha,
+            6 => F::OneMinusSourceAlpha,
+            7 => F::DestinationAlpha,
+            8 => F::OneMinusDestinationAlpha,
+            9 => F::DestinationColor,
+            10 => F::OneMinusDestinationColor,
+            _ => return Err(GraphicsError::InvalidDescriptor),
+        })
+    };
+    let operation = |n| {
+        Ok(match n {
+            1 => O::Add,
+            2 => O::Subtract,
+            3 => O::ReverseSubtract,
+            4 => O::Min,
+            5 => O::Max,
+            _ => return Err(GraphicsError::InvalidDescriptor),
+        })
+    };
+    if b[0] > 1 || b[1] & !15 != 0 {
+        return Err(GraphicsError::InvalidDescriptor);
+    }
+    Ok(PreparedBlendAttachment {
+        blend: if b[0] == 0 {
+            None
+        } else {
+            Some(BlendState {
+                source_rgb: factor(b[2])?,
+                destination_rgb: factor(b[3])?,
+                rgb_operation: operation(b[4])?,
+                source_alpha: factor(b[5])?,
+                destination_alpha: factor(b[6])?,
+                alpha_operation: operation(b[7])?,
+            })
+        },
+        write_mask: ColorWriteMask {
+            red: b[1] & 1 != 0,
+            green: b[1] & 2 != 0,
+            blue: b[1] & 4 != 0,
+            alpha: b[1] & 8 != 0,
+        },
+    })
 }
 
 fn install_v44_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
@@ -1297,9 +1398,9 @@ fn install_v44_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
             desc.depth_format = xenora_metal::PreparedDepthFormat::from_dxgi(depth)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
             desc.attachments[0] = native_v44_blend(blend)?;
-            let prepared = compile_gpu.prepare_render_pipeline(&desc).map_err(|e| {
-                GraphicsError::BackendError(format!("V44 prepare: {e}"))
-            })?;
+            let prepared = compile_gpu
+                .prepare_render_pipeline(&desc)
+                .map_err(|e| GraphicsError::BackendError(format!("V44 prepare: {e}")))?;
             Ok(CompiledRdna2Pipeline {
                 uses_textures: compiled.msl.contains("texture2d<float>"),
                 msl: compiled.msl,
@@ -1314,12 +1415,18 @@ fn install_v44_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
             let vertex: Vec<MetalBufferStream<'_>> = draw
                 .vertex_buffers
                 .iter()
-                .map(|b| MetalBufferStream { slot: b.slot, bytes: &b.bytes })
+                .map(|b| MetalBufferStream {
+                    slot: b.slot,
+                    bytes: &b.bytes,
+                })
                 .collect();
             let constants: Vec<MetalBufferStream<'_>> = draw
                 .constant_buffers
                 .iter()
-                .map(|b| MetalBufferStream { slot: b.slot, bytes: &b.bytes })
+                .map(|b| MetalBufferStream {
+                    slot: b.slot,
+                    bytes: &b.bytes,
+                })
                 .collect();
             draw_gpu
                 .render_with_resource_bindings(
@@ -1359,12 +1466,31 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
         fn drop(&mut self) {
             for (name, old) in &self.0 {
                 // SAFETY: this test binary serializes its guest tests.
-                unsafe { match old { Some(value) => std::env::set_var(name,value), None => std::env::remove_var(name) } }
+                unsafe {
+                    match old {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
             }
         }
     }
-    let _env=EnvGuard(["XENORA_PHOENIX_V36_GRAPHICS","XENORA_PHOENIX_V44_EXPLICIT","XENORA_GRAPHICS_TRACE","XENORA_SLOT86_TRACE"].into_iter().map(|name| (name,std::env::var_os(name))).collect());
-    for (name, _) in &_env.0 { unsafe { std::env::set_var(name,"1"); } }
+    let _env = EnvGuard(
+        [
+            "XENORA_PHOENIX_V36_GRAPHICS",
+            "XENORA_PHOENIX_V44_EXPLICIT",
+            "XENORA_GRAPHICS_TRACE",
+            "XENORA_SLOT86_TRACE",
+        ]
+        .into_iter()
+        .map(|name| (name, std::env::var_os(name)))
+        .collect(),
+    );
+    for (name, _) in &_env.0 {
+        unsafe {
+            std::env::set_var(name, "1");
+        }
+    }
 
     let routines: Vec<Vec<u8>> = (0..90).map(vcall_code).collect();
     let mut g = Guest::new(
@@ -1401,7 +1527,10 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     g.memory.write_bytes(iid_f, &IID_FENCE).unwrap();
     g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
 
-    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]),
+        0
+    );
     let device = g.u64_at(out);
     let qdesc = base + 0xb0;
     g.memory.write_bytes(qdesc, &[0; 16]).unwrap();
@@ -1470,7 +1599,11 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
         assert_eq!(vcall(&mut g, 9, &[swapchain, idx as u64, iid_r, out]), 0);
         *t = g.u64_at(out);
         assert_eq!(
-            vcall(&mut g, 20, &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]),
+            vcall(
+                &mut g,
+                20,
+                &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]
+            ),
             0
         );
     }
@@ -1496,7 +1629,10 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     let blob_out = blob_base + 0x40c0;
     let err_out = blob_base + 0x40c8;
     assert_eq!(
-        g.call("D3D12SerializeVersionedRootSignature", &[rs_desc, blob_out, err_out]),
+        g.call(
+            "D3D12SerializeVersionedRootSignature",
+            &[rs_desc, blob_out, err_out]
+        ),
         0
     );
     let rs_blob = g.u64_at(blob_out);
@@ -1513,7 +1649,10 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
             ],
         )
         .unwrap();
-    assert_eq!(vcall(&mut g, 16, &[device, 0, rs_ptr, rs_len, iid_rs, out]), 0);
+    assert_eq!(
+        vcall(&mut g, 16, &[device, 0, rs_ptr, rs_len, iid_rs, out]),
+        0
+    );
     let root_sig = g.u64_at(out);
 
     // A shader-visible CBV/SRV/UAV heap with one descriptor.
@@ -1543,7 +1682,11 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     g.memory.write_u32(vb_desc + 36, 1).unwrap();
     g.memory.write_u32(vb_desc + 44, 1).unwrap();
     assert_eq!(
-        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        vcall(
+            &mut g,
+            27,
+            &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]
+        ),
         0
     );
     let buf = g.u64_at(out);
@@ -1562,7 +1705,10 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     let buf_gpu = vcall(&mut g, 11, &[buf]);
     // Keep the CBV disjoint from all 96 vertex bytes, including an aligned VB.
     let cbv_gpu = (buf_gpu + 512 + 255) & !255u64;
-    assert!(cbv_gpu + 256 <= buf_gpu + 2048, "CBV window inside upload buffer");
+    assert!(
+        cbv_gpu + 256 <= buf_gpu + 2048,
+        "CBV window inside upload buffer"
+    );
     let cbv_offset = cbv_gpu - buf_gpu;
     assert!(cbv_offset >= 96);
 
@@ -1574,7 +1720,15 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     // Wave64 VS: s_buffer_load_dwordx4 s[0:3], s[0:3], 0; wait; move to
     // v4..v7; then export pos0 from v0..v3 and param0 from v4..v7.
     let mut vs_code = Vec::new();
-    for word in [0xf428_0000u32, 0xfa00_0000, 0xbf8c_c07f, 0x7e08_0200, 0x7e0a_0201, 0x7e0c_0202, 0x7e0e_0203] {
+    for word in [
+        0xf428_0000u32,
+        0xfa00_0000,
+        0xbf8c_c07f,
+        0x7e08_0200,
+        0x7e0a_0201,
+        0x7e0c_0202,
+        0x7e0e_0203,
+    ] {
         vs_code.extend_from_slice(&word.to_le_bytes());
     }
     vs_code.extend_from_slice(VERTEX_CODE);
@@ -1605,20 +1759,40 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     .collect();
     g.memory.write_bytes(elem_addr, &raw_elems).unwrap();
     let stream = PipelineStreamBuilder::new()
-        .subobject(SubobjectKind::RootSignature, &root_signature_payload(root_sig))
-        .subobject(SubobjectKind::VertexShader, &shader_payload(vs_addr, vs_container.len() as u64))
-        .subobject(SubobjectKind::PixelShader, &shader_payload(ps_addr, ps_container.len() as u64))
-        .subobject(SubobjectKind::Blend, &blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]))
+        .subobject(
+            SubobjectKind::RootSignature,
+            &root_signature_payload(root_sig),
+        )
+        .subobject(
+            SubobjectKind::VertexShader,
+            &shader_payload(vs_addr, vs_container.len() as u64),
+        )
+        .subobject(
+            SubobjectKind::PixelShader,
+            &shader_payload(ps_addr, ps_container.len() as u64),
+        )
+        .subobject(
+            SubobjectKind::Blend,
+            &blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
+        )
         .subobject(SubobjectKind::SampleMask, &u32::MAX.to_le_bytes())
         .subobject(SubobjectKind::Rasterizer, &rasterizer_payload(3, 1, true))
         .subobject(SubobjectKind::SampleDesc, &sample_desc_payload(1, 0))
-        .subobject(SubobjectKind::InputLayout, &input_layout_payload(elem_addr, 2))
+        .subobject(
+            SubobjectKind::InputLayout,
+            &input_layout_payload(elem_addr, 2),
+        )
         .subobject(SubobjectKind::PrimitiveTopology, &3u32.to_le_bytes())
-        .subobject(SubobjectKind::RenderTargetFormats, &render_target_formats_payload(&[28]))
+        .subobject(
+            SubobjectKind::RenderTargetFormats,
+            &render_target_formats_payload(&[28]),
+        )
         .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build();
     g.memory.write_bytes(stream_addr, &stream).unwrap();
-    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory
+        .write_u64(pso_desc_addr, stream.len() as u64)
+        .unwrap();
     g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
     assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
     let pipeline = g.u64_at(out);
@@ -1643,10 +1817,7 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
     g.memory.write_u64(lists_arr, list).unwrap();
     g.memory.write_u64(heaps_arr, view_heap).unwrap();
 
-    let expected = [
-        [1.0f32, 0.0, 0.0, 1.0],
-        [0.0f32, 0.0, 1.0, 1.0],
-    ];
+    let expected = [[1.0f32, 0.0, 0.0, 1.0], [0.0f32, 0.0, 1.0, 1.0]];
     for (frame_idx, color) in expected.iter().enumerate() {
         let mut cbv = [0u8; 256];
         for (i, f) in color.iter().enumerate() {
@@ -1657,7 +1828,9 @@ fn numeric_wave64_descriptor_table_cbv_changes_rendered_pixels() {
         let frame_offset = cbv_offset + (frame_idx as u64) * 256;
         assert!(frame_offset + 256 <= 2048);
         g.memory.write_bytes(buf_ptr + frame_offset, &cbv).unwrap();
-        g.memory.write_u64(cbv_desc, buf_gpu + frame_offset).unwrap();
+        g.memory
+            .write_u64(cbv_desc, buf_gpu + frame_offset)
+            .unwrap();
         assert_eq!(vcall(&mut g, 17, &[device, cbv_desc, view_cpu]), 0);
         if frame_idx > 0 {
             assert_eq!(vcall(&mut g, 10, &[list, alloc, 0]), 0);

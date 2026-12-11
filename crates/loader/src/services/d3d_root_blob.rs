@@ -375,7 +375,8 @@ mod tests {
     #[test]
     fn wave20_container_structure() {
         let root = RootSignature {
-            static_samplers: vec![], version: 1,
+            static_samplers: vec![],
+            version: 1,
             flags: 0,
             parameters: vec![],
         };

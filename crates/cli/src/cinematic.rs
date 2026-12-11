@@ -10,28 +10,26 @@
 
 #![cfg(all(target_arch = "aarch64", target_os = "macos"))]
 
-use std::ffi::{c_void, CString};
+use std::ffi::{CString, c_void};
 use std::path::Path;
 
 use objc2::__framework_prelude::*;
+use objc2::msg_send;
 use objc2::rc::Retained as ObjRetained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::msg_send;
 use objc2_av_foundation::{
-    AVAsset, AVAssetReader, AVAssetReaderOutput, AVAssetTrack, AVAssetWriter,
-    AVAssetWriterInput, AVMediaTypeVideo, AVFileTypeMPEG4, AVVideoCodecTypeH264,
-    AVVideoCodecKey, AVVideoHeightKey, AVVideoWidthKey,
+    AVAsset, AVAssetReader, AVAssetReaderOutput, AVAssetTrack, AVAssetWriter, AVAssetWriterInput,
+    AVFileTypeMPEG4, AVMediaTypeVideo, AVVideoCodecKey, AVVideoCodecTypeH264, AVVideoHeightKey,
+    AVVideoWidthKey,
 };
 use objc2_core_foundation::{CFAllocator, CFDictionary};
-use objc2_core_media::{
-    CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime,
-};
+use objc2_core_media::{CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime};
 use objc2_core_video::{
     CVImageBuffer, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
     CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferUnlockBaseAddress, CVReturn, CVPixelBufferLockFlags,
-    kCVPixelFormatType_32BGRA, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelBufferWidthKey,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, CVReturn,
+    kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
+    kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSString, NSURL};
 
@@ -148,8 +146,8 @@ impl CinematicPlayer {
             if num == 0 {
                 continue;
             }
-            let image_buffer = unsafe { sample.image_buffer() }
-                .ok_or("sample buffer has no image buffer")?;
+            let image_buffer =
+                unsafe { sample.image_buffer() }.ok_or("sample buffer has no image buffer")?;
             let frame = pixel_buffer_to_frame(&image_buffer, &sample)?;
             return Ok(Some(frame));
         }
@@ -163,7 +161,8 @@ fn pixel_buffer_to_frame(
     // SAFETY: the buffer is owned by the sample we just pulled; lock/unlock
     // bracket the byte copies and all accesses stay inside plane 0 bounds.
     unsafe {
-        let status: CVReturn = CVPixelBufferLockBaseAddress(image_buffer, CVPixelBufferLockFlags(0));
+        let status: CVReturn =
+            CVPixelBufferLockBaseAddress(image_buffer, CVPixelBufferLockFlags(0));
         if status != 0 {
             return Err(format!("CVPixelBufferLockBaseAddress failed: {status}"));
         }
@@ -173,7 +172,10 @@ fn pixel_buffer_to_frame(
         let base = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0);
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height as usize {
-            let row = std::slice::from_raw_parts((base as *const u8).add(y * row_bytes as usize), width as usize * 4);
+            let row = std::slice::from_raw_parts(
+                (base as *const u8).add(y * row_bytes as usize),
+                width as usize * 4,
+            );
             // Reader output is BGRA; swap R/B into RGBA order.
             for px in row.as_chunks::<4>().0 {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
@@ -225,16 +227,20 @@ pub fn write_test_movie(
     let _ = std::fs::remove_file(path);
     let path_str = path.to_str().ok_or("movie path is not valid UTF-8")?;
     let path_ns = NSString::from_str(path_str);
-        let url = NSURL::fileURLWithPath(&path_ns);
-    let file_type = unsafe { AVFileTypeMPEG4 }.ok_or("AVFileTypeMPEG4 unavailable")?.clone();
-    let writer = match unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, &file_type) } {
+    let url = NSURL::fileURLWithPath(&path_ns);
+    let file_type = unsafe { AVFileTypeMPEG4 }
+        .ok_or("AVFileTypeMPEG4 unavailable")?
+        .clone();
+    let writer = match unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, &file_type) }
+    {
         Ok(writer) => writer,
         Err(error) => return Err(format!("AVAssetWriter creation failed: {error}")),
     };
     let codec_key: &NSString = unsafe { AVVideoCodecKey }.ok_or("AVVideoCodecKey unavailable")?;
     let codec_value = unsafe { AVVideoCodecTypeH264 }.ok_or("AVVideoCodecTypeH264 unavailable")?;
     let width_key: &NSString = unsafe { AVVideoWidthKey }.ok_or("AVVideoWidthKey unavailable")?;
-    let height_key: &NSString = unsafe { AVVideoHeightKey }.ok_or("AVVideoHeightKey unavailable")?;
+    let height_key: &NSString =
+        unsafe { AVVideoHeightKey }.ok_or("AVVideoHeightKey unavailable")?;
     let width_num = NSNumber::new_u32(width);
     let height_num = NSNumber::new_u32(height);
     let settings = NSDictionary::<NSString, AnyObject>::from_slices(
@@ -256,10 +262,9 @@ pub fn write_test_movie(
     // SAFETY: input is a freshly constructed writer input.
     unsafe { writer.addInput(&input) };
     if !unsafe { writer.startWriting() } {
-        return Err(format!(
-            "AVAssetWriter failed to start: {:?}",
-            unsafe { writer.error() }
-        ));
+        return Err(format!("AVAssetWriter failed to start: {:?}", unsafe {
+            writer.error()
+        }));
     }
     // SAFETY: startSessionAtSourceTime with a zero CMTime begins at time zero.
     unsafe { writer.startSessionAtSourceTime(objc2_core_media::CMTimeMake(0, 1)) };
@@ -283,7 +288,9 @@ pub fn write_test_movie(
     // SAFETY: markAsFinished after the last append is the documented sequence.
     unsafe { input.markAsFinished() };
     #[allow(deprecated)]
-    unsafe { writer.finishWriting() };
+    unsafe {
+        writer.finishWriting()
+    };
     // Poll for completion (bounded); finishWriting is asynchronous.
     for _ in 0..10_000 {
         let status = unsafe { writer.status() };
@@ -291,17 +298,20 @@ pub fn write_test_movie(
             return Ok(());
         }
         if status == objc2_av_foundation::AVAssetWriterStatus::Failed {
-            return Err(format!(
-                "AVAssetWriter failed: {:?}",
-                unsafe { writer.error() }
-            ));
+            return Err(format!("AVAssetWriter failed: {:?}", unsafe {
+                writer.error()
+            }));
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     Err("AVAssetWriter did not finish in time".into())
 }
 
-fn make_bgra_pixel_buffer(width: u32, height: u32, rgba: &[u8]) -> Result<ObjRetained<CVPixelBuffer>, String> {
+fn make_bgra_pixel_buffer(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<ObjRetained<CVPixelBuffer>, String> {
     let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
     let attrs: Option<&CFDictionary> = None;
     // SAFETY: arguments follow CVPixelBufferCreate's documented contract;
@@ -354,21 +364,25 @@ fn make_sample_buffer(
     index: i64,
     fps: i32,
 ) -> Result<ObjRetained<CMSampleBuffer>, String> {
-    use objc2_core_media::{CMVideoFormatDescription, CMSampleBuffer as SB};
+    use objc2_core_media::{CMSampleBuffer as SB, CMVideoFormatDescription};
     let mut format_description: *const CMVideoFormatDescription = std::ptr::null();
     // SAFETY: documented creation from a live image buffer.
     let status = unsafe {
         objc2_core_media::CMVideoFormatDescriptionCreateForImageBuffer(
             None,
             pixel_buffer,
-            std::ptr::NonNull::new(&mut format_description).ok_or("format description out pointer")?,
+            std::ptr::NonNull::new(&mut format_description)
+                .ok_or("format description out pointer")?,
         )
     };
     if status != 0 || format_description.is_null() {
-        return Err(format!("CMVideoFormatDescriptionCreateFromImageBuffer failed: {status}"));
+        return Err(format!(
+            "CMVideoFormatDescriptionCreateFromImageBuffer failed: {status}"
+        ));
     }
     let format_description = unsafe {
-        ObjRetained::from_raw(format_description as *mut CMVideoFormatDescription).ok_or("null format description")?
+        ObjRetained::from_raw(format_description as *mut CMVideoFormatDescription)
+            .ok_or("null format description")?
     };
     let timing = CMSampleTimingInfo {
         duration: unsafe { objc2_core_media::CMTimeMake(1, fps) },
@@ -388,7 +402,9 @@ fn make_sample_buffer(
         )
     };
     if status != 0 || out.is_null() {
-        return Err(format!("CMSampleBufferCreateReadyWithImageBuffer failed: {status}"));
+        return Err(format!(
+            "CMSampleBufferCreateReadyWithImageBuffer failed: {status}"
+        ));
     }
     unsafe { ObjRetained::from_raw(out).ok_or_else(|| "null sample buffer".to_string()) }
         .map_err(|e| e.to_string())
@@ -409,7 +425,8 @@ mod tests {
     #[test]
     #[ignore = "AVAssetReaderVideoOutput is unavailable in this runtime (verified via AnyClass probe); decode needs VTDecompressionSession over AVAssetReaderTrackOutput"]
     fn cinematic_round_trip_solid_colors() {
-        let dir = std::env::temp_dir().join(format!("xenora-cinematic-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("xenora-cinematic-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("solid.mp4");
         let (w, h, fps) = (64u32, 64u32, 30u32);
@@ -425,7 +442,12 @@ mod tests {
             let px = &frame.rgba[center..center + 4];
             for c in 0..3 {
                 let diff = (i32::from(px[c]) - i32::from(expected[c])).abs();
-                assert!(diff <= 16, "channel {c}: got {}, want {}", px[c], expected[c]);
+                assert!(
+                    diff <= 16,
+                    "channel {c}: got {}, want {}",
+                    px[c],
+                    expected[c]
+                );
             }
         }
         assert!(frames[0].pts_100ns <= frames[1].pts_100ns);

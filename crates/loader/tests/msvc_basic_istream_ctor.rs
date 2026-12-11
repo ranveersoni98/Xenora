@@ -210,7 +210,9 @@ fn basic_istream_services_keep_windows_x64_register_and_memory_invariants() {
 fn phoenix_c_inherited_istream_uses_caller_vbtable() {
     const IOS_DTOR: &str = "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ";
     const EXTRA: &[(&str, &str)] = &[
-        (MSVCP, CTOR), (MSVCP, IOS_DTOR), (KERNEL32, "GetProcessHeap"),
+        (MSVCP, CTOR),
+        (MSVCP, IOS_DTOR),
+        (KERNEL32, "GetProcessHeap"),
         (KERNEL32, "HeapSize"),
     ];
     let mut guest = Guest::new(EXTRA, &[]);
@@ -220,7 +222,10 @@ fn phoenix_c_inherited_istream_uses_caller_vbtable() {
     let heap = guest.call("GetProcessHeap", &[]);
     for displacement in [0x88u64, 0xb0] {
         for offset in (0..0x200u64).step_by(8) {
-            guest.memory.write_u64(object + offset, 0xA5A5_0000_0000_0000 | offset).unwrap();
+            guest
+                .memory
+                .write_u64(object + offset, 0xA5A5_0000_0000_0000 | offset)
+                .unwrap();
         }
         guest.memory.write_u64(table, displacement << 32).unwrap();
         guest.memory.write_u64(object, table).unwrap();

@@ -21,7 +21,10 @@
 //!   Xenora's conservative 1/16 RAM (1 GiB cap) policy while backing pages
 //!   sparsely on first write.
 
-use super::{ERROR_ACCESS_DENIED, ERROR_NOT_SUPPORTED, GuestObject, MappingViewEntry, ObjectState, ServicesState};
+use super::{
+    ERROR_ACCESS_DENIED, ERROR_NOT_SUPPORTED, GuestObject, MappingViewEntry, ObjectState,
+    ServicesState,
+};
 use crate::cpu::ExitReason;
 use crate::memory::{
     ALLOCATION_GRANULARITY, GuestMemory, MemoryError, MemoryPermissions, SparsePageStorage,
@@ -245,7 +248,14 @@ pub(super) fn map_view_of_file_typed(
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
     // Preserve the existing named-mapping access subset during backing migration.
-    if objects.named_mappings203.values().any(|(_,w,_)|w.upgrade().is_some_and(|v|Arc::ptr_eq(&v,&backing))) && !matches!(access,1|2|0x000f001f){return state.fail(teb,ERROR_NOT_SUPPORTED,0);}
+    if objects
+        .named_mappings203
+        .values()
+        .any(|(_, w, _)| w.upgrade().is_some_and(|v| Arc::ptr_eq(&v, &backing)))
+        && !matches!(access, 1 | 2 | 0x000f001f)
+    {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
     let (permissions, allocation_protect, copy_on_write) = match access {
         FILE_MAP_COPY => (MemoryPermissions::READ_WRITE, PAGE_WRITECOPY, true),
         FILE_MAP_READ => (MemoryPermissions::READ_ONLY, PAGE_READONLY, false),
@@ -516,56 +526,132 @@ mod tests {
     }
 }
 
-
 // PHOENIX 203: named paging-file mappings share the existing backing/budget.
 // Local process namespace only; no host objects, custom security, or read-only
 // handles (the current mapping engine cannot enforce read-only guest pages).
-pub(super) fn named_mapping203(o:&ObjectState,s:&ServicesState,name:&str)->Option<(u64,Backing,u32)>{
-    let (size,weak,protection)=o.named_mappings203.get(&(s.process_id,name.to_owned()))?;
-    Some((*size,weak.upgrade()?,*protection))
+pub(super) fn named_mapping203(
+    o: &ObjectState,
+    s: &ServicesState,
+    name: &str,
+) -> Option<(u64, Backing, u32)> {
+    let (size, weak, protection) = o.named_mappings203.get(&(s.process_id, name.to_owned()))?;
+    Some((*size, weak.upgrade()?, *protection))
 }
-fn mapping_name203(m:&GuestMemory,p:u64,wide:bool)->Result<String,u32>{
-    if p==0{return Err(123);}
-    super::events::read_waitable_name(m,p,wide,true)
+fn mapping_name203(m: &GuestMemory, p: u64, wide: bool) -> Result<String, u32> {
+    if p == 0 {
+        return Err(123);
+    }
+    super::events::read_waitable_name(m, p, wide, true)
 }
-fn insert_mapping203(o:&mut ObjectState,s:&ServicesState,teb:u64,size:u64,backing:Backing,protection:u32)->Result<u64,ExitReason>{
-    let Some(h)=o.next_handle()else{return s.fail(teb,ERROR_NOT_ENOUGH_MEMORY,0);};
-    o.insert_handle(h,GuestObject::FileMapping{size,backing,protection,charged_capacity:size});Ok(h)
+fn insert_mapping203(
+    o: &mut ObjectState,
+    s: &ServicesState,
+    teb: u64,
+    size: u64,
+    backing: Backing,
+    protection: u32,
+) -> Result<u64, ExitReason> {
+    let Some(h) = o.next_handle() else {
+        return s.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    o.insert_handle(
+        h,
+        GuestObject::FileMapping {
+            size,
+            backing,
+            protection,
+            charged_capacity: size,
+        },
+    );
+    Ok(h)
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn create_named_mapping203(s:&ServicesState,m:&GuestMemory,teb:u64,file:u64,attrs:u64,protect:u64,hi:u64,lo:u64,p:u64,wide:bool)->Result<u64,ExitReason>{
-    if attrs!=0||file!=INVALID_HANDLE_VALUE_FILE||protect as u32!=4{return s.fail(teb,ERROR_NOT_SUPPORTED,0);}
-    let name=match mapping_name203(m,p,wide){Ok(v)=>v,Err(e)=>return s.fail(teb,e,0)};
-    let size=(u64::from(hi as u32)<<32)|u64::from(lo as u32);
-    let limit=mapping_backing_budget(super::sysinfo::HostCapabilities::detect().physical_memory);
-    let mut o=s.objects.lock().expect("guest object state");
-    if super::events::named_waitable_exists203(&o,s,&name){return s.fail(teb,ERROR_INVALID_HANDLE,0);}
-    if let Some((size,backing,protection))=named_mapping203(&o,s,&name){
-        let h=insert_mapping203(&mut o,s,teb,size,backing,protection)?;
-        if h!=0{s.set_last_error(teb,183);}return Ok(h);
+pub(super) fn create_named_mapping203(
+    s: &ServicesState,
+    m: &GuestMemory,
+    teb: u64,
+    file: u64,
+    attrs: u64,
+    protect: u64,
+    hi: u64,
+    lo: u64,
+    p: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    if attrs != 0 || file != INVALID_HANDLE_VALUE_FILE || protect as u32 != 4 {
+        return s.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
-    if size==0{return s.fail(teb,ERROR_FILE_INVALID,0);}
-    if size>MAX_BACKING_SIZE{return s.fail(teb,ERROR_NOT_ENOUGH_MEMORY,0);}
-    o.named_mappings203.retain(|_,(_,w,_)|w.strong_count()!=0);
-    if o.named_mappings203.len()>=128{return s.fail(teb,ERROR_NOT_ENOUGH_MEMORY,0);}
-    let Some(backing)=reserve_backing(&o,size,limit)else{return s.fail(teb,ERROR_NOT_ENOUGH_MEMORY,0);};
-    let weak=Arc::downgrade(&backing);
-    let h=insert_mapping203(&mut o,s,teb,size,backing,4)?;
-    if h!=0{o.named_mappings203.insert((s.process_id,name),(size,weak,4));s.set_last_error(teb,0);}Ok(h)
+    let name = match mapping_name203(m, p, wide) {
+        Ok(v) => v,
+        Err(e) => return s.fail(teb, e, 0),
+    };
+    let size = (u64::from(hi as u32) << 32) | u64::from(lo as u32);
+    let limit = mapping_backing_budget(super::sysinfo::HostCapabilities::detect().physical_memory);
+    let mut o = s.objects.lock().expect("guest object state");
+    if super::events::named_waitable_exists203(&o, s, &name) {
+        return s.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if let Some((size, backing, protection)) = named_mapping203(&o, s, &name) {
+        let h = insert_mapping203(&mut o, s, teb, size, backing, protection)?;
+        if h != 0 {
+            s.set_last_error(teb, 183);
+        }
+        return Ok(h);
+    }
+    if size == 0 {
+        return s.fail(teb, ERROR_FILE_INVALID, 0);
+    }
+    if size > MAX_BACKING_SIZE {
+        return s.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    o.named_mappings203
+        .retain(|_, (_, w, _)| w.strong_count() != 0);
+    if o.named_mappings203.len() >= 128 {
+        return s.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    let Some(backing) = reserve_backing(&o, size, limit) else {
+        return s.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    let weak = Arc::downgrade(&backing);
+    let h = insert_mapping203(&mut o, s, teb, size, backing, 4)?;
+    if h != 0 {
+        o.named_mappings203
+            .insert((s.process_id, name), (size, weak, 4));
+        s.set_last_error(teb, 0);
+    }
+    Ok(h)
 }
-pub(super) fn register_named_mapping203(r:&mut crate::imports::ImportRegistry,s:&Arc<ServicesState>){
-    const API:&str="api-ms-win-core-memory-l1-1-0.dll";
-    if r.binding("kernel32.dll","OpenFileMappingW").is_none(){
-        let st=Arc::clone(s);
-        r.register_with_status("kernel32.dll","OpenFileMappingW",crate::imports::ServiceStatus::Partial,move |a,c,m|{
-            // FILE_MAP_WRITE and FILE_MAP_ALL_ACCESS permit read/write. The
-            // model cannot enforce weaker rights, so do not issue such handles.
-            if a.rdx!=0||!matches!(a.rcx as u32,2|0x000f001f){return st.fail(c.gs_base,ERROR_NOT_SUPPORTED,0);}
-            let name=match mapping_name203(m,a.r8,true){Ok(v)=>v,Err(e)=>return st.fail(c.gs_base,e,0)};
-            let mut o=st.objects.lock().expect("guest object state");
-            let Some((size,backing,protection))=named_mapping203(&o,&st,&name)else{return st.fail(c.gs_base,2,0);};
-            insert_mapping203(&mut o,&st,c.gs_base,size,backing,protection)
-        });
+pub(super) fn register_named_mapping203(
+    r: &mut crate::imports::ImportRegistry,
+    s: &Arc<ServicesState>,
+) {
+    const API: &str = "api-ms-win-core-memory-l1-1-0.dll";
+    if r.binding("kernel32.dll", "OpenFileMappingW").is_none() {
+        let st = Arc::clone(s);
+        r.register_with_status(
+            "kernel32.dll",
+            "OpenFileMappingW",
+            crate::imports::ServiceStatus::Partial,
+            move |a, c, m| {
+                // FILE_MAP_WRITE and FILE_MAP_ALL_ACCESS permit read/write. The
+                // model cannot enforce weaker rights, so do not issue such handles.
+                if a.rdx != 0 || !matches!(a.rcx as u32, 2 | 0x000f001f) {
+                    return st.fail(c.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                let name = match mapping_name203(m, a.r8, true) {
+                    Ok(v) => v,
+                    Err(e) => return st.fail(c.gs_base, e, 0),
+                };
+                let mut o = st.objects.lock().expect("guest object state");
+                let Some((size, backing, protection)) = named_mapping203(&o, &st, &name) else {
+                    return st.fail(c.gs_base, 2, 0);
+                };
+                insert_mapping203(&mut o, &st, c.gs_base, size, backing, protection)
+            },
+        );
     }
-    if r.binding(API,"OpenFileMappingW").is_none(){r.try_alias(API,"kernel32.dll","OpenFileMappingW").expect("named mapping alias");}
+    if r.binding(API, "OpenFileMappingW").is_none() {
+        r.try_alias(API, "kernel32.dll", "OpenFileMappingW")
+            .expect("named mapping alias");
+    }
 }

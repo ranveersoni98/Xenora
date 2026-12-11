@@ -63,11 +63,15 @@ include!("lib_parts/operands.rs");
 pub enum Instruction {
     // PHOENIX_NATIVE_BATCH_V9: preserve instruction boundaries for no-ops.
     /// Scalar delay/no-op. No architectural register or memory writes.
-    ScalarNop { cycles: u16 },
+    ScalarNop {
+        cycles: u16,
+    },
     /// Vector no-op, including VOP3 encodings carrying an unused literal.
     VectorNop,
     // PHOENIX_NATIVE_BATCH_V10: instruction-cache hint, not a register write.
-    InstructionPrefetch { hint: u16 },
+    InstructionPrefetch {
+        hint: u16,
+    },
     /// Indexed buffer read into a VGPR, zero- or sign-extended for sub-dword widths.
     BufferLoad {
         data: u8,
@@ -115,49 +119,129 @@ pub enum Instruction {
         returning: bool,
     },
     /// Flat 32-bit read through the per-lane 64-bit address pair `addr`.
-    FlatLoadDword { data: u8, addr: u8 },
+    FlatLoadDword {
+        data: u8,
+        addr: u8,
+    },
     /// Flat 128-bit read of four consecutive dwords into consecutive VGPRs.
-    FlatLoadDwordx4 { data: u8, addr: u8 },
+    FlatLoadDwordx4 {
+        data: u8,
+        addr: u8,
+    },
     /// Flat 32-bit write through the per-lane 64-bit address pair `addr`.
-    FlatStoreDword { data: u8, addr: u8 },
+    FlatStoreDword {
+        data: u8,
+        addr: u8,
+    },
     /// Flat 128-bit write of four consecutive dwords from consecutive VGPRs.
-    FlatStoreDwordx4 { data: u8, addr: u8 },
+    FlatStoreDwordx4 {
+        data: u8,
+        addr: u8,
+    },
     /// Scratch unsigned 8-bit read, zero-extended into `data`.
-    ScratchLoadUbyte { data: u8, addr: u8, imm: i16 },
+    ScratchLoadUbyte {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch signed 8-bit read, sign-extended into `data`.
-    ScratchLoadSbyte { data: u8, addr: u8, imm: i16 },
+    ScratchLoadSbyte {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch unsigned 16-bit read, zero-extended into `data`.
-    ScratchLoadUshort { data: u8, addr: u8, imm: i16 },
+    ScratchLoadUshort {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch signed 16-bit read, sign-extended into `data`.
-    ScratchLoadSshort { data: u8, addr: u8, imm: i16 },
+    ScratchLoadSshort {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 32-bit read at the per-lane 32-bit private-memory offset `addr`.
-    ScratchLoadDword { data: u8, addr: u8, imm: i16 },
+    ScratchLoadDword {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 64-bit read of two consecutive dwords into consecutive VGPRs.
-    ScratchLoadDwordx2 { data: u8, addr: u8, imm: i16 },
+    ScratchLoadDwordx2 {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 96-bit read of three consecutive dwords into consecutive VGPRs.
-    ScratchLoadDwordx3 { data: u8, addr: u8, imm: i16 },
+    ScratchLoadDwordx3 {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 128-bit read of four consecutive dwords into consecutive VGPRs.
-    ScratchLoadDwordx4 { data: u8, addr: u8, imm: i16 },
+    ScratchLoadDwordx4 {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 8-bit write of the low byte of `data`.
-    ScratchStoreByte { data: u8, addr: u8, imm: i16 },
+    ScratchStoreByte {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 16-bit write of the low halfword of `data`.
-    ScratchStoreShort { data: u8, addr: u8, imm: i16 },
+    ScratchStoreShort {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 32-bit write at the per-lane 32-bit private-memory offset `addr`.
-    ScratchStoreDword { data: u8, addr: u8, imm: i16 },
+    ScratchStoreDword {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 64-bit write of two consecutive dwords from consecutive VGPRs.
-    ScratchStoreDwordx2 { data: u8, addr: u8, imm: i16 },
+    ScratchStoreDwordx2 {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 96-bit write of three consecutive dwords from consecutive VGPRs.
-    ScratchStoreDwordx3 { data: u8, addr: u8, imm: i16 },
+    ScratchStoreDwordx3 {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Scratch 128-bit write of four consecutive dwords from consecutive VGPRs.
-    ScratchStoreDwordx4 { data: u8, addr: u8, imm: i16 },
+    ScratchStoreDwordx4 {
+        data: u8,
+        addr: u8,
+        imm: i16,
+    },
     /// Global 32-bit read through the per-lane 64-bit address pair `addr`.
-    GlobalLoadDword { data: u8, addr: u8 },
+    GlobalLoadDword {
+        data: u8,
+        addr: u8,
+    },
     /// Global 128-bit read of four consecutive dwords into consecutive VGPRs.
-    GlobalLoadDwordx4 { data: u8, addr: u8 },
+    GlobalLoadDwordx4 {
+        data: u8,
+        addr: u8,
+    },
     /// Global 32-bit write through the per-lane 64-bit address pair `addr`.
-    GlobalStoreDword { data: u8, addr: u8 },
+    GlobalStoreDword {
+        data: u8,
+        addr: u8,
+    },
     /// Global 128-bit write of four consecutive dwords from consecutive VGPRs.
-    GlobalStoreDwordx4 { data: u8, addr: u8 },
+    GlobalStoreDwordx4 {
+        data: u8,
+        addr: u8,
+    },
     /// `s_waitcnt vmcnt(0)`.
     WaitLoad,
     /// SMEM `s_buffer_load_dword`, `_x2` and `_x4`: `dwords` consecutive words
@@ -176,7 +260,10 @@ pub enum Instruction {
     /// `s_waitcnt_vscnt null, 0`.
     WaitStore,
     /// VOP1 unmodified 32-bit vector move.
-    MoveB32 { dst: u8, src: VectorSource },
+    MoveB32 {
+        dst: u8,
+        src: VectorSource,
+    },
     /// VOP1 unary integer operation with a single VGPR result.
     VectorUnary {
         op: VectorUnaryOp,
@@ -184,7 +271,11 @@ pub enum Instruction {
         src: VectorSource,
     },
     /// VOP1 register swap. Both operands are inputs and outputs.
-    VectorSwap { op: VectorSwapOp, dst: u8, src: u8 },
+    VectorSwap {
+        op: VectorSwapOp,
+        dst: u8,
+        src: u8,
+    },
     /// VOP3 encoding of a registry VOP1 unary operation (operand rule
     /// `vop3_unary_vgpr`): one VGPR source, unused SRC1/SRC2 inline zero and
     /// no input or output modifiers.
@@ -221,63 +312,223 @@ pub enum Instruction {
     /// VOP3 standalone two-VGPR integer binary operation (operand rule
     /// `vop3_int2_vgpr`): two VGPR sources, unused SRC2 zero and no modifiers.
     // PHOENIX_FIRST_LIGHT_V12: typed operands, raw SMEM pointer and VINTRP selector.
-    VectorBinaryMixedVop3 { op: VectorBinaryVop3Op, dst: u8, src0: VectorSource, src1: VectorSource },
-    ScalarPointerLoad { dst: u8, base: u8, offset: u32, dwords: u8 },
-    InterpolateMove { dst: u8, parameter: u8, attribute: u8, component: u8 },
+    VectorBinaryMixedVop3 {
+        op: VectorBinaryVop3Op,
+        dst: u8,
+        src0: VectorSource,
+        src1: VectorSource,
+    },
+    ScalarPointerLoad {
+        dst: u8,
+        base: u8,
+        offset: u32,
+        dwords: u8,
+    },
+    InterpolateMove {
+        dst: u8,
+        parameter: u8,
+        attribute: u8,
+        component: u8,
+    },
     // PHOENIX_FIRST_LIGHT_V14: preserve native operands instead of collapsing
     // them into incompatible fixture instructions.
     // PHOENIX_FIRST_LIGHT_V15: distinguish offset, NSA and arithmetic semantics.
-    NativeScalarAddF32 { dst: u8, src0: u8, src1: u8 },
-    NativeCndmaskImmediate { dst: u8, src0: u32, src1: u32 },
-    NativeReadLane { dst: u8, src: u8, lane: u8 },
-    NativeCmpxEqU32 { src: u8 },
+    NativeScalarAddF32 {
+        dst: u8,
+        src0: u8,
+        src1: u8,
+    },
+    NativeCndmaskImmediate {
+        dst: u8,
+        src0: u32,
+        src1: u32,
+    },
+    NativeReadLane {
+        dst: u8,
+        src: u8,
+        lane: u8,
+    },
+    NativeCmpxEqU32 {
+        src: u8,
+    },
     // PHOENIX_V55_OPERANDS: preserve the second operand, NSA coordinates and scalar offset.
-    NativeCmpxEqU32Mixed { src0: VectorSource, src1: u8 },
+    NativeCmpxEqU32Mixed {
+        src0: VectorSource,
+        src1: u8,
+    },
     // V77-D: VOP1 v_cmpx_*_f32 (opcodes 16-30 in bits 25-17): float
     // compare writing EXEC, src1 a raw VGPR number.
-    NativeCmpxF32 { op: VectorCompareOp, src0: VectorSource, src1: u8 },
-    NativeImageSample2d { dst: u8, coords: [u8;2], resource: u8, sampler: u8, dmask: u8 },
+    NativeCmpxF32 {
+        op: VectorCompareOp,
+        src0: VectorSource,
+        src1: u8,
+    },
+    NativeImageSample2d {
+        dst: u8,
+        coords: [u8; 2],
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
     /// MIMG implicit-LOD sample, DIM_2D_ARRAY with NSA2 addressing:
     /// three VGPR coordinates (u, v, array slice).
-    NativeImageSample2dArray { dst: u8, coords: [u8;3], resource: u8, sampler: u8, dmask: u8 },
-    NativeScalarPointerLoadReg { dst: u8, base: u8, offset: u32, soffset: u8, dwords: u8 },
+    NativeImageSample2dArray {
+        dst: u8,
+        coords: [u8; 3],
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
+    NativeScalarPointerLoadReg {
+        dst: u8,
+        base: u8,
+        offset: u32,
+        soffset: u8,
+        dwords: u8,
+    },
     NativeNullMove,
-    NativeFmacF32 { dst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8, omod: u8, clamp: bool },
+    NativeFmacF32 {
+        dst: u8,
+        src0: VectorSource,
+        src1: VectorSource,
+        abs: u8,
+        neg: u8,
+        omod: u8,
+        clamp: bool,
+    },
     // PHOENIX_V50_SHADER_RESOURCE_RECOVERY: VOP3 FP32 FMA, distinct addend.
-    NativeFmaF32 { dst: u8, sources: [VectorSource;3], abs: u8, neg: u8, omod: u8, clamp: bool },
+    NativeFmaF32 {
+        dst: u8,
+        sources: [VectorSource; 3],
+        abs: u8,
+        neg: u8,
+        omod: u8,
+        clamp: bool,
+    },
     // PHOENIX_V62_MIXED_F32
-    NativeBinaryF32Vop3 { op: VectorAluVop3Op, dst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8, omod: u8, clamp: bool },
+    NativeBinaryF32Vop3 {
+        op: VectorAluVop3Op,
+        dst: u8,
+        src0: VectorSource,
+        src1: VectorSource,
+        abs: u8,
+        neg: u8,
+        omod: u8,
+        clamp: bool,
+    },
     // PHOENIX_V51_MASK_RESOURCE
-    NativeMaskPair { dst: u8, src: u8, wqm: bool },
+    NativeMaskPair {
+        dst: u8,
+        src: u8,
+        wqm: bool,
+    },
     // PHOENIX_V53_EXEC_RESTORE
-    NativeMaskLogic { dst:u8, src0:u8, src1:u8, op:u8 },
-    NativeFloatTripleMixed { dst: u8, sources: [VectorSource;3], mode: u8, abs: u8, neg: u8 },
-    NativeFloatTriple { dst: u8, sources: [u8;3], mode: u8 },
-    NativeExpF32 { dst: u8, src: VectorSource },
-    NativeBufferLoad4Offset { dst: u8, address: u8, resource: u8 },
-    NativeImageStore { data: u8, coords: [u8;3], array: bool, resource: u8, dmask: u8 },
-    NativeWaitCounts { vm: u8, exp: u8, lgkm: u8 },
-    NativeSampleArrayL { dst: u8, coord: u8, resource: u8, sampler: u8, dmask: u8 },
-    NativeGather4Lz { dst: u8, coord: u8, resource: u8, sampler: u8, dmask: u8 },
-    NativeBufferLoad3 { dst: u8, address: u8, resource: u8 },
-    NativeCompressedExport { target: u8, sources: [u8;2], done: bool, valid_mask: bool },
-    NativeLogF32 { dst: u8, src: VectorSource },
-    NativeRcpF32 { dst: u8, src: VectorSource }, // PHOENIX_V59_RCP
+    NativeMaskLogic {
+        dst: u8,
+        src0: u8,
+        src1: u8,
+        op: u8,
+    },
+    NativeFloatTripleMixed {
+        dst: u8,
+        sources: [VectorSource; 3],
+        mode: u8,
+        abs: u8,
+        neg: u8,
+    },
+    NativeFloatTriple {
+        dst: u8,
+        sources: [u8; 3],
+        mode: u8,
+    },
+    NativeExpF32 {
+        dst: u8,
+        src: VectorSource,
+    },
+    NativeBufferLoad4Offset {
+        dst: u8,
+        address: u8,
+        resource: u8,
+    },
+    NativeImageStore {
+        data: u8,
+        coords: [u8; 3],
+        array: bool,
+        resource: u8,
+        dmask: u8,
+    },
+    NativeWaitCounts {
+        vm: u8,
+        exp: u8,
+        lgkm: u8,
+    },
+    NativeSampleArrayL {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
+    NativeGather4Lz {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
+    NativeBufferLoad3 {
+        dst: u8,
+        address: u8,
+        resource: u8,
+    },
+    NativeCompressedExport {
+        target: u8,
+        sources: [u8; 2],
+        done: bool,
+        valid_mask: bool,
+    },
+    NativeLogF32 {
+        dst: u8,
+        src: VectorSource,
+    },
+    NativeRcpF32 {
+        dst: u8,
+        src: VectorSource,
+    }, // PHOENIX_V59_RCP
     // PHOENIX_V70_SQRT: GFX10 VOP1 opcode 51 (bits 9-16), v_sqrt_f32
     // (LLVM V_SQRT_F32 = 0x33). Mirrors the NativeRcpF32 contract.
-    NativeSqrtF32 { dst: u8, src: VectorSource },
+    NativeSqrtF32 {
+        dst: u8,
+        src: VectorSource,
+    },
     // V77-D: GFX10 VOP1 v_cos_f32 (opcode 54) / v_sin_f32 (opcode 53).
     // Mirrors the NativeRcpF32 contract (argument in radians).
-    NativeCosF32 { dst: u8, src: VectorSource },
-    NativeSinF32 { dst: u8, src: VectorSource },
+    NativeCosF32 {
+        dst: u8,
+        src: VectorSource,
+    },
+    NativeSinF32 {
+        dst: u8,
+        src: VectorSource,
+    },
     // PHOENIX_V70_READFIRSTLANE: VOP1 opcode 2, v_readfirstlane_b32.
     // Destination SGPR receives the source value of lane 0 of the wave.
-    NativeReadFirstLane { dst: u8, src: VectorSource },
+    NativeReadFirstLane {
+        dst: u8,
+        src: VectorSource,
+    },
     // PHOENIX_V70_CMP_MIXED: VOP3A compare with scalar/vector mixed sources
     // writing a mask pair to sdst (the guest cmp_e64 form the VGPR-only
     // VectorCompareVop3 path rejects). abs/neg are the packed per-source
     // modifier bits (bit0 = SRC0, bit1 = SRC1).
-    NativeCmpVop3Mixed { op: VectorCompareVop3Op, sdst: u8, src0: VectorSource, src1: VectorSource, abs: u8, neg: u8 },
+    NativeCmpVop3Mixed {
+        op: VectorCompareVop3Op,
+        sdst: u8,
+        src0: VectorSource,
+        src1: VectorSource,
+        abs: u8,
+        neg: u8,
+    },
     VectorBinaryVop3 {
         op: VectorBinaryVop3Op,
         dst: u8,
@@ -517,9 +768,17 @@ pub enum Instruction {
         src1: u8,
     },
     /// DS indexed dword write. `offset` is the combined 16-bit byte offset.
-    DataShareWrite { addr: u8, data0: u8, offset: u16 },
+    DataShareWrite {
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
     /// Gather a word within the wave using a 16-bit swizzle control.
-    DataShareSwizzle { dst: u8, data: u8, pattern: u16 },
+    DataShareSwizzle {
+        dst: u8,
+        data: u8,
+        pattern: u16,
+    },
     /// DS scatter or gather within the Wave32 wave, with a byte selector.
     DataSharePermute {
         dst: u8,
@@ -529,9 +788,15 @@ pub enum Instruction {
         scatter: bool,
     },
     /// DS dword write addressed by the lane ID and low 16 bits of M0.
-    DataShareWriteAddTid { data0: u8, offset: u16 },
+    DataShareWriteAddTid {
+        data0: u8,
+        offset: u16,
+    },
     /// DS dword read addressed by the lane ID and low 16 bits of M0.
-    DataShareReadAddTid { dst: u8, offset: u16 },
+    DataShareReadAddTid {
+        dst: u8,
+        offset: u16,
+    },
     /// DS indexed narrow write. `offset` is the combined 16-bit byte offset.
     DataShareWriteNarrow {
         addr: u8,
@@ -572,7 +837,11 @@ pub enum Instruction {
         stride: DataSharePairStride,
     },
     /// DS indexed dword read. `offset` is the combined 16-bit byte offset.
-    DataShareRead { dst: u8, addr: u8, offset: u16 },
+    DataShareRead {
+        dst: u8,
+        addr: u8,
+        offset: u16,
+    },
     /// DS indexed narrow read. `offset` is the combined 16-bit byte offset.
     /// The loaded value is zero- or sign-extended to 32 bits per `width`.
     DataShareReadNarrow {
@@ -613,7 +882,11 @@ pub enum Instruction {
         stride: DataSharePairStride,
     },
     /// DS indexed wrapping unsigned dword add without a return value.
-    DataShareAtomicAdd { addr: u8, data0: u8, offset: u16 },
+    DataShareAtomicAdd {
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
     /// DS indexed wrapping unsigned dword add returning the previous memory value.
     DataShareAtomicAddReturn {
         dst: u8,
@@ -674,18 +947,32 @@ pub enum Instruction {
     /// Synchronize the waves of the synthetic threadgroup.
     Barrier,
     /// SOPP jump to a stream byte offset when SCC is clear.
-    BranchSccZero { target: usize },
-    BranchSccNonzero { target: usize },
+    BranchSccZero {
+        target: usize,
+    },
+    BranchSccNonzero {
+        target: usize,
+    },
     /// SOPP jump when the Wave32 execution mask is empty.
-    BranchExecZero { target: usize },
+    BranchExecZero {
+        target: usize,
+    },
     /// SOPP jump when the Wave32 execution mask is nonempty.
-    BranchExecNonzero { target: usize },
+    BranchExecNonzero {
+        target: usize,
+    },
     /// SOPP jump when the Wave32 vector condition mask is empty.
-    BranchVccZero { target: usize },
+    BranchVccZero {
+        target: usize,
+    },
     /// PHOENIX_V70_CMP_MIXED: `s_cbranch_vccnz` (SOPP opcode 7).
-    BranchVccNonzero { target: usize },
+    BranchVccNonzero {
+        target: usize,
+    },
     /// SOPP unconditional jump to a stream byte offset.
-    Branch { target: usize },
+    Branch {
+        target: usize,
+    },
     /// Full, uncompressed four-component graphics export.
     Export {
         target: ExportTarget,

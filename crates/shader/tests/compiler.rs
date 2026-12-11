@@ -3027,7 +3027,6 @@ fn scratch_private_immediate_fixture_compiles_to_thread_private_memory() {
     assert!(compiled.msl.contains("long(-4)"), "{}", compiled.msl);
 }
 
-
 #[test]
 fn phoenix_v10_prefetch_does_not_change_compute_output_contract() {
     // PHOENIX_NATIVE_BATCH_V10: compile an existing executable fixture with

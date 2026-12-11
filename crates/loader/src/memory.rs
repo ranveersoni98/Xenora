@@ -265,9 +265,7 @@ const MAX_DYNAMIC_BYTES: usize = 64 * 1024 * 1024;
 
 // CLXVIII: bounded experimental virtual/XMem arena budget.
 // Heap and module-data budgets remain unchanged.
-fn clxviii_dynamic_budget(
-    allocation: AllocationKind,
-) -> usize {
+fn clxviii_dynamic_budget(allocation: AllocationKind) -> usize {
     if matches!(allocation, AllocationKind::HostCom) {
         // Host COM object vtables (one page-committed guest-heap region
         // per object) grow with live guest-held pipelines: a maintainer
@@ -278,11 +276,8 @@ fn clxviii_dynamic_budget(
         // at one 4 KiB commit per object; guest HeapAlloc accounting
         // and its 64 MiB per-kind budget are unchanged.
         1024 * 1024 * 1024
-    } else if matches!(
-        allocation,
-        AllocationKind::Virtual | AllocationKind::Xmem
-    ) && std::env::var_os("XENORA_CLXVIII_XMEM_BUDGET")
-        .is_some_and(|v| v == "1")
+    } else if matches!(allocation, AllocationKind::Virtual | AllocationKind::Xmem)
+        && std::env::var_os("XENORA_CLXVIII_XMEM_BUDGET").is_some_and(|v| v == "1")
     {
         128 * 1024 * 1024
     } else {
@@ -394,9 +389,7 @@ struct PhoenixPhysicalSlice {
 
 const PHOENIX_PHYSICAL_PAGE: usize = 65536;
 
-fn phoenix_physical_write(
-    view: &PhoenixPhysicalSlice, offset: usize, src: &[u8],
-) {
+fn phoenix_physical_write(view: &PhoenixPhysicalSlice, offset: usize, src: &[u8]) {
     debug_assert!(offset + src.len() <= PHOENIX_PHYSICAL_PAGE);
     let mut backing = view.store.lock().expect("physical backing");
     let mut done = 0;
@@ -416,7 +409,9 @@ fn phoenix_physical_write(
                 }
             }
         } else {
-            let page = backing.pages.entry(key)
+            let page = backing
+                .pages
+                .entry(key)
                 .or_insert_with(|| Box::new([0; W49_PAGE]));
             page[within..within + take].copy_from_slice(input);
         }
@@ -486,10 +481,13 @@ impl RegionData {
                     let within = pos % PHOENIX_PHYSICAL_PAGE;
                     let take = (PHOENIX_PHYSICAL_PAGE - within).min(dst.len() - done);
                     let view = &views[pos / PHOENIX_PHYSICAL_PAGE];
-                    let n = view.store.lock().expect("physical backing")
-                        .read_at(view.offset + within as u64, &mut dst[done..done+take]);
+                    let n = view
+                        .store
+                        .lock()
+                        .expect("physical backing")
+                        .read_at(view.offset + within as u64, &mut dst[done..done + take]);
                     debug_assert_eq!(n, take);
-                    dst[done+n..done+take].fill(0);
+                    dst[done + n..done + take].fill(0);
                     done += take;
                 }
             }
@@ -563,8 +561,11 @@ impl RegionData {
                     let pos = offset + done;
                     let within = pos % PHOENIX_PHYSICAL_PAGE;
                     let take = (PHOENIX_PHYSICAL_PAGE - within).min(src.len() - done);
-                    phoenix_physical_write(&views[pos / PHOENIX_PHYSICAL_PAGE],
-                        within, &src[done..done+take]);
+                    phoenix_physical_write(
+                        &views[pos / PHOENIX_PHYSICAL_PAGE],
+                        within,
+                        &src[done..done + take],
+                    );
                     done += take;
                 }
             }
@@ -624,9 +625,12 @@ impl RegionData {
                 let within = pos % PHOENIX_PHYSICAL_PAGE;
                 let take = (PHOENIX_PHYSICAL_PAGE - within).min(src.len() - done);
                 let view = &views[pos / PHOENIX_PHYSICAL_PAGE];
-                needed += view.store.lock().expect("physical backing")
-                    .new_pages_for_write(view.offset + within as u64,
-                        &src[done..done+take]) as u64;
+                needed += view
+                    .store
+                    .lock()
+                    .expect("physical backing")
+                    .new_pages_for_write(view.offset + within as u64, &src[done..done + take])
+                    as u64;
                 done += take;
             }
             // Repeated aliases can overestimate this preflight, never undercount.
@@ -668,8 +672,13 @@ impl RegionData {
                     let start = view.offset + within as u64;
                     let first = start / W49_PAGE as u64;
                     let last = (start + take as u64 - 1) / W49_PAGE as u64;
-                    let present = view.store.lock().expect("physical backing")
-                        .pages.range(first..=last).count() as u64;
+                    let present = view
+                        .store
+                        .lock()
+                        .expect("physical backing")
+                        .pages
+                        .range(first..=last)
+                        .count() as u64;
                     needed += last - first + 1 - present;
                     done += take;
                 }
@@ -699,8 +708,11 @@ impl RegionData {
                     let pos = offset + done;
                     let within = pos % PHOENIX_PHYSICAL_PAGE;
                     let take = (W49_PAGE - within % W49_PAGE).min(len - done);
-                    phoenix_physical_write(&views[pos / PHOENIX_PHYSICAL_PAGE],
-                        within, &chunk[..take]);
+                    phoenix_physical_write(
+                        &views[pos / PHOENIX_PHYSICAL_PAGE],
+                        within,
+                        &chunk[..take],
+                    );
                     done += take;
                 }
             }
@@ -743,8 +755,7 @@ impl RegionData {
     fn dense_mut(&mut self) -> &mut Vec<u8> {
         match self {
             Self::Dense(bytes) => bytes,
-            Self::Wave49 { .. } | Self::MappedView { .. }
-            | Self::PhoenixPhysical { .. } => {
+            Self::Wave49 { .. } | Self::MappedView { .. } | Self::PhoenixPhysical { .. } => {
                 unreachable!("only ordinary heap allocations can resize")
             }
         }
@@ -948,7 +959,6 @@ impl GuestMemory {
         self.time_stamp_counter = value.wrapping_add(1);
         value
     }
-
 }
 
 include!("memory_parts/regions.rs");
@@ -1004,14 +1014,9 @@ impl GuestMemory {
         array: u64,
     ) -> Result<u64, u32> {
         const MAX_PAGES: usize = 16 * 1024 * 1024 * 1024usize / 65536;
-        let extended = std::env::var_os(
-            "XENORA_CLXXXIV_PHYSICAL_FLAGS"
-        ).is_some_and(|v| v == "1");
+        let extended = std::env::var_os("XENORA_CLXXXIV_PHYSICAL_FLAGS").is_some_and(|v| v == "1");
 
-        if !clxxxiv_physical_flags_supported(
-            flags,
-            extended,
-        ) {
+        if !clxxxiv_physical_flags_supported(flags, extended) {
             return Err(50);
         }
         if count_ptr == 0 || array == 0 || count_ptr % 8 != 0 || array % 8 != 0 {
@@ -1119,7 +1124,6 @@ mod phoenix_cxiv_tests {
     }
 }
 
-
 #[cfg(test)]
 mod phoenix_clxviii_tests {
     use super::*;
@@ -1128,21 +1132,13 @@ mod phoenix_clxviii_tests {
     fn phoenix_clxviii_arena_budget() {
         let mut m = GuestMemory::new();
 
-        let existing = m.map_virtual_allocation(
-            0,
-            12288,
-            MemoryPermissions::READ_WRITE,
-        ).unwrap();
+        let existing = m
+            .map_virtual_allocation(0, 12288, MemoryPermissions::READ_WRITE)
+            .unwrap();
 
-        let result = m.map_xmem_allocation(
-            0,
-            64 * 1024 * 1024,
-            MemoryPermissions::READ_WRITE,
-        );
+        let result = m.map_xmem_allocation(0, 64 * 1024 * 1024, MemoryPermissions::READ_WRITE);
 
-        let enabled =
-            std::env::var_os("XENORA_CLXVIII_XMEM_BUDGET")
-                .is_some_and(|v| v == "1");
+        let enabled = std::env::var_os("XENORA_CLXVIII_XMEM_BUDGET").is_some_and(|v| v == "1");
 
         if enabled {
             let arena = result.expect("64 MiB arena");
@@ -1154,11 +1150,10 @@ mod phoenix_clxviii_tests {
             assert_eq!(m.read_u8(arena), Ok(0x5a));
             assert_eq!(m.read_u8(arena + 0x3ffffff), Ok(0xa5));
 
-            assert!(m.map_xmem_allocation(
-                0,
-                64 * 1024 * 1024,
-                MemoryPermissions::READ_WRITE,
-            ).is_err());
+            assert!(
+                m.map_xmem_allocation(0, 64 * 1024 * 1024, MemoryPermissions::READ_WRITE,)
+                    .is_err()
+            );
 
             assert!(m.release_xmem_allocation(arena));
         } else {
@@ -1168,7 +1163,6 @@ mod phoenix_clxviii_tests {
         assert!(m.release_virtual_allocation(existing));
     }
 }
-
 
 #[cfg(test)]
 mod phoenix_clxxvii_tests {
@@ -1197,10 +1191,7 @@ mod phoenix_clxxvii_tests {
             Some((base, W49_ALIGN))
         );
 
-        assert_eq!(
-            m.clxxvii_sparse_backing(base + W49_ALIGN - 2, 4),
-            None
-        );
+        assert_eq!(m.clxxvii_sparse_backing(base + W49_ALIGN - 2, 4), None);
 
         assert_eq!(m.clxxvii_sparse_backing(base, 0), None);
         assert_eq!(m.clxxvii_sparse_backing(u64::MAX, 2), None);
@@ -1208,38 +1199,25 @@ mod phoenix_clxxvii_tests {
         // Provenance disappears on release.
         assert!(m.wave49_release_gpu_va(base));
 
-        assert_eq!(
-            m.clxxvii_sparse_backing(base, 6144),
-            None
-        );
+        assert_eq!(m.clxxvii_sparse_backing(base, 6144), None);
     }
 
     #[test]
     fn phoenix_clxxvii_reject_ordinary_memory() {
         let mut m = GuestMemory::new();
 
-        m.map_region(
-            0x10000,
-            4096,
-            MemoryPermissions::READ_WRITE,
-        ).unwrap();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
 
-        assert_eq!(
-            m.clxxvii_sparse_backing(0x10000, 64),
-            None
-        );
+        assert_eq!(m.clxxvii_sparse_backing(0x10000, 64), None);
     }
 }
-
 
 // CLXXXIV: bounded experimental physical allocation attributes.
 //
 // Flags remain distinct metadata. Native cache policy and GPU
 // coherency semantics have not yet been established.
-fn clxxxiv_physical_flags_supported(
-    flags: u64,
-    extended: bool,
-) -> bool {
+fn clxxxiv_physical_flags_supported(flags: u64, extended: bool) -> bool {
     flags == 0x280 || (extended && flags == 0x380)
 }
 
@@ -1249,26 +1227,16 @@ mod phoenix_clxxxiv_tests {
 
     #[test]
     fn phoenix_clxxxiv_flag_validation() {
-        assert!(clxxxiv_physical_flags_supported(
-            0x280, false
-        ));
+        assert!(clxxxiv_physical_flags_supported(0x280, false));
 
-        assert!(clxxxiv_physical_flags_supported(
-            0x280, true
-        ));
+        assert!(clxxxiv_physical_flags_supported(0x280, true));
 
-        assert!(clxxxiv_physical_flags_supported(
-            0x380, true
-        ));
+        assert!(clxxxiv_physical_flags_supported(0x380, true));
 
-        assert!(!clxxxiv_physical_flags_supported(
-            0x380, false
-        ));
+        assert!(!clxxxiv_physical_flags_supported(0x380, false));
 
         for flags in [0, 0x180, 0x381, 0x480, u64::MAX] {
-            assert!(!clxxxiv_physical_flags_supported(
-                flags, true
-            ));
+            assert!(!clxxxiv_physical_flags_supported(flags, true));
         }
     }
 
@@ -1276,44 +1244,26 @@ mod phoenix_clxxxiv_tests {
     fn phoenix_clxxxiv_metadata_lifetime() {
         let mut m = GuestMemory::new();
 
-        m.map_region(
-            0x100000,
-            4096,
-            MemoryPermissions::READ_WRITE,
-        ).unwrap();
+        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
 
         let count = 0x100000;
         let array = 0x100100;
 
         m.write_u64(count, 2).unwrap();
 
-        assert_eq!(
-            m.cxiv_allocate_pages(0x280, count, array),
-            Ok(2)
-        );
+        assert_eq!(m.cxiv_allocate_pages(0x280, count, array), Ok(2));
 
         let first = m.read_u64(array).unwrap();
         let second = m.read_u64(array + 8).unwrap();
 
-        assert_eq!(
-            m.clxxxiv_physical_flags.get(&first),
-            Some(&0x280)
-        );
+        assert_eq!(m.clxxxiv_physical_flags.get(&first), Some(&0x280));
 
-        assert_eq!(
-            m.clxxxiv_physical_flags.get(&second),
-            Some(&0x280)
-        );
+        assert_eq!(m.clxxxiv_physical_flags.get(&second), Some(&0x280));
 
-        assert_eq!(
-            m.cxiv_physical_pages[&first].allocated_bytes(),
-            0
-        );
+        assert_eq!(m.cxiv_physical_pages[&first].allocated_bytes(), 0);
 
-        assert_eq!(
-            m.cxiv_free_pages(2, array),
-            Ok(())
-        );
+        assert_eq!(m.cxiv_free_pages(2, array), Ok(()));
 
         assert!(m.clxxxiv_physical_flags.is_empty());
         assert!(m.cxiv_physical_pages.is_empty());
@@ -1321,26 +1271,19 @@ mod phoenix_clxxxiv_tests {
 
     #[test]
     fn phoenix_clxxxiv_extended_allocation() {
-        let enabled = std::env::var_os(
-            "XENORA_CLXXXIV_PHYSICAL_FLAGS"
-        ).is_some_and(|v| v == "1");
+        let enabled = std::env::var_os("XENORA_CLXXXIV_PHYSICAL_FLAGS").is_some_and(|v| v == "1");
 
         let mut m = GuestMemory::new();
 
-        m.map_region(
-            0x100000,
-            4096,
-            MemoryPermissions::READ_WRITE,
-        ).unwrap();
+        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
 
         let count = 0x100000;
         let array = 0x100100;
 
         m.write_u64(count, 4).unwrap();
 
-        let result = m.cxiv_allocate_pages(
-            0x380, count, array
-        );
+        let result = m.cxiv_allocate_pages(0x380, count, array);
 
         if !enabled {
             assert_eq!(result, Err(50));
@@ -1351,36 +1294,20 @@ mod phoenix_clxxxiv_tests {
         assert_eq!(result, Ok(4));
 
         for i in 0..4 {
-            let token = m.read_u64(
-                array + i * 8
-            ).unwrap();
+            let token = m.read_u64(array + i * 8).unwrap();
 
-            assert_eq!(
-                m.clxxxiv_physical_flags.get(&token),
-                Some(&0x380)
-            );
+            assert_eq!(m.clxxxiv_physical_flags.get(&token), Some(&0x380));
 
-            assert_eq!(
-                m.cxiv_physical_pages[&token].len(),
-                65536
-            );
+            assert_eq!(m.cxiv_physical_pages[&token].len(), 65536);
 
-            assert_eq!(
-                m.cxiv_physical_pages[&token]
-                    .allocated_bytes(),
-                0
-            );
+            assert_eq!(m.cxiv_physical_pages[&token].allocated_bytes(), 0);
         }
 
-        assert_eq!(
-            m.cxiv_free_pages(4, array),
-            Ok(())
-        );
+        assert_eq!(m.cxiv_free_pages(4, array), Ok(()));
 
         assert!(m.clxxxiv_physical_flags.is_empty());
     }
 }
-
 
 #[cfg(test)]
 mod phoenix_scatter_tests {
@@ -1397,35 +1324,23 @@ mod phoenix_scatter_tests {
         let mut m = GuestMemory::new();
         m.wave48_configure_gpu_va(4).unwrap();
 
-        m.map_region(
-            ADDRESSES, 0x20000,
-            MemoryPermissions::READ_WRITE,
-        ).unwrap();
+        m.map_region(ADDRESSES, 0x20000, MemoryPermissions::READ_WRITE)
+            .unwrap();
 
         m.write_u64(COUNT, N).unwrap();
 
-        assert_eq!(
-            m.cxiv_allocate_pages(0x280, COUNT, TOKENS),
-            Ok(N)
-        );
+        assert_eq!(m.cxiv_allocate_pages(0x280, COUNT, TOKENS), Ok(N));
 
-        let base = m.wave48_reserve_gpu_va(
-            0, (N + 2) * PAGE
-        ).unwrap();
+        let base = m.wave48_reserve_gpu_va(0, (N + 2) * PAGE).unwrap();
 
         for i in 0..N {
-            m.write_u64(
-                ADDRESSES + i * 8,
-                base + (i + 1) * PAGE,
-            ).unwrap();
+            m.write_u64(ADDRESSES + i * 8, base + (i + 1) * PAGE)
+                .unwrap();
         }
 
         let before = m.wave50_xmem_usage();
 
-        assert_eq!(
-            m.phoenix_scatter_map(ADDRESSES, N, TOKENS),
-            Ok(())
-        );
+        assert_eq!(m.phoenix_scatter_map(ADDRESSES, N, TOKENS), Ok(()));
 
         assert_eq!(m.scatter_regions.len(), 1);
         assert_eq!(m.wave50_xmem_usage().0, before.0 + N * PAGE);
@@ -1450,15 +1365,11 @@ mod phoenix_scatter_tests {
 
         let mut m = GuestMemory::new();
         m.wave48_configure_gpu_va(4).unwrap();
-        m.map_region(
-            0x100000, 4096,
-            MemoryPermissions::READ_WRITE,
-        ).unwrap();
+        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
 
         m.write_u64(0x100000, 2).unwrap();
-        m.cxiv_allocate_pages(
-            0x280, 0x100000, 0x100100
-        ).unwrap();
+        m.cxiv_allocate_pages(0x280, 0x100000, 0x100100).unwrap();
 
         let base = m.wave48_reserve_gpu_va(0, 3 * PAGE).unwrap();
 
@@ -1470,9 +1381,7 @@ mod phoenix_scatter_tests {
 
         let before = m.wave48_sparse.clone();
 
-        assert!(m.phoenix_scatter_map(
-            0x100200, 2, 0x100100
-        ).is_err());
+        assert!(m.phoenix_scatter_map(0x100200, 2, 0x100100).is_err());
 
         assert_eq!(m.wave48_sparse, before);
         assert!(m.scatter_regions.is_empty());
@@ -1480,10 +1389,7 @@ mod phoenix_scatter_tests {
 
         m.write_u64(0x100108, valid).unwrap();
 
-        assert_eq!(
-            m.phoenix_scatter_map(0x100200, 2, 0x100100),
-            Ok(())
-        );
+        assert_eq!(m.phoenix_scatter_map(0x100200, 2, 0x100100), Ok(()));
 
         assert_eq!(m.scatter_regions.len(), 2);
         assert_eq!(m.read_u64(base).unwrap(), 0);
@@ -1491,7 +1397,6 @@ mod phoenix_scatter_tests {
         assert_eq!(m.read_u64(base + 2 * PAGE).unwrap(), 0);
     }
 }
-
 
 #[cfg(test)]
 mod phoenix_shared_physical_tests {
@@ -1506,7 +1411,8 @@ mod phoenix_shared_physical_tests {
             logical: 64 * 1024 * 1024,
             resident: 16 * 1024 * 1024,
         });
-        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         m.write_u64(0x100000, 2).unwrap();
         m.cxiv_allocate_pages(0x280, 0x100000, 0x100100).unwrap();
         let a = m.read_u64(0x100100).unwrap();
@@ -1518,7 +1424,8 @@ mod phoenix_shared_physical_tests {
         let before = m.wave50_xmem_usage();
         let alias = m.wave48_reserve_gpu_va(0, 4 * PAGE).unwrap();
         for (i, token) in [a, b, a].into_iter().enumerate() {
-            m.write_u64(0x100200 + i as u64 * 8, alias + i as u64 * PAGE).unwrap();
+            m.write_u64(0x100200 + i as u64 * 8, alias + i as u64 * PAGE)
+                .unwrap();
             m.write_u64(0x100300 + i as u64 * 8, token).unwrap();
         }
         assert_eq!(m.phoenix_scatter_map(0x100200, 3, 0x100300), Ok(()));
@@ -1540,12 +1447,14 @@ mod phoenix_shared_physical_tests {
         // PHOENIX_STREAM_BATCH_V1: unaligned bulk writes crossing a 64 KiB
         // physical-page boundary are visible through every live alias.
         let mut block = [0u8; 32];
-        for (i, byte) in block.iter_mut().enumerate() { *byte = (i+1) as u8; }
+        for (i, byte) in block.iter_mut().enumerate() {
+            *byte = (i + 1) as u8;
+        }
         m.write_bytes(alias + PAGE - 16, &block).unwrap();
-        let mut observed = [0u8;32];
+        let mut observed = [0u8; 32];
         m.read_bytes(base + PAGE - 16, &mut observed).unwrap();
         assert_eq!(observed, block);
-        let mut tail = [0u8;16];
+        let mut tail = [0u8; 16];
         m.read_bytes(alias + 3 * PAGE - 16, &mut tail).unwrap();
         assert_eq!(&tail[..], &block[..16]);
     }
@@ -1555,7 +1464,8 @@ mod phoenix_shared_physical_tests {
         const PAGE: u64 = 65536;
         let mut m = GuestMemory::new();
         m.wave48_configure_gpu_va(4).unwrap();
-        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         m.write_u64(0x100000, 1).unwrap();
         m.cxiv_allocate_pages(0x280, 0x100000, 0x100100).unwrap();
         let token = m.read_u64(0x100100).unwrap();
@@ -1580,9 +1490,11 @@ impl GuestMemory {
     #[doc(hidden)]
     pub fn phoenix_v40_fixture_memory() -> Result<(Self, u64), String> {
         let mut memory = Self::new();
-        memory.wave48_configure_gpu_va(4)
+        memory
+            .wave48_configure_gpu_va(4)
             .map_err(|error| format!("fixture GPU VA setup: {error:?}"))?;
-        let addr = memory.wave49_commit_gpu_va(0x200000)
+        let addr = memory
+            .wave49_commit_gpu_va(0x200000)
             .map_err(|error| format!("fixture GPU VA commit: {error:?}"))?;
         Ok((memory, addr))
     }

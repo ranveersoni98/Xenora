@@ -388,11 +388,7 @@ fn null_srv_of_integer_format_is_rejected_at_execution() {
     // R32_UINT is a valid null descriptor, but an integer view is not
     // interchangeable with the float sample contract the shader executes.
     rig.ctx
-        .create_null_shader_resource_view(
-            SrvDimension::Texture2D,
-            42,
-            start.offset(1).unwrap(),
-        )
+        .create_null_shader_resource_view(SrvDimension::Texture2D, 42, start.offset(1).unwrap())
         .unwrap();
     rig.ctx
         .copy_descriptors_simple(rig.srv_heap, 0, 1, 1)

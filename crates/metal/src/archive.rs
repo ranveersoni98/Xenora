@@ -545,7 +545,9 @@ pub fn binary_archive_identity_dir(
 /// File names for `count` archive shards (`shard-00.metallib`, …). Shard
 /// indexes at or above 100 keep their full decimal width.
 pub fn shard_file_names(count: usize) -> Vec<String> {
-    (0..count).map(|index| format!("shard-{index:02}.metallib")).collect()
+    (0..count)
+        .map(|index| format!("shard-{index:02}.metallib"))
+        .collect()
 }
 
 pub(crate) fn current_shader_validation() -> bool {
@@ -697,10 +699,7 @@ mod tests {
         );
         // The hash component is the low 32 bits of the existing FNV-1a helper.
         let fnv8 = fnv1a_64(&[b"Apple M4"]) as u32;
-        assert_eq!(
-            first,
-            format!("apple-m4-{fnv8:08x}-f9-macos26.3.1-val1")
-        );
+        assert_eq!(first, format!("apple-m4-{fnv8:08x}-f9-macos26.3.1-val1"));
         // Distinct devices differ even when their slugs would collide.
         assert_ne!(
             first,
@@ -727,7 +726,11 @@ mod tests {
         assert_eq!(shard_file_names(1), ["shard-00.metallib"]);
         assert_eq!(
             shard_file_names(3),
-            ["shard-00.metallib", "shard-01.metallib", "shard-02.metallib"]
+            [
+                "shard-00.metallib",
+                "shard-01.metallib",
+                "shard-02.metallib"
+            ]
         );
         let many = shard_file_names(101);
         assert_eq!(many.len(), 101);

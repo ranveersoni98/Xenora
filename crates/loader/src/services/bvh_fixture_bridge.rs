@@ -23,14 +23,16 @@ const ITEM_BYTES: usize = 28;
 const COOKIE: u64 = 0x5842_5648_4649_5801;
 type R<T> = Result<T, u64>;
 
-use super::{ServicesState, d3d12_device::{self, Kind, Objects}};
+use super::{
+    ServicesState,
+    d3d12_device::{self, Kind, Objects},
+};
 
 // Opaque sidecar only: never write a guessed private C++ object layout.
 struct ClxixDeviceBuilder {
     device: u64,
     builder: Builder,
 }
-
 
 fn check(m: &GuestMemory, p: u64, n: usize, mode: &'static str) -> R<()> {
     if p == 0 || n == 0 || p.checked_add(n as u64).is_none() {
@@ -71,28 +73,59 @@ struct State {
     clxix_devices: BTreeMap<u64, ClxixDeviceBuilder>,
 }
 impl State {
-    fn clxix_construct(&mut self, m: &GuestMemory, devices: &Mutex<Objects>,
-                       p: u64, device: u64, flag: u64) -> Result<u64, ExitReason> {
-        if flag != 0 || p & 7 != 0 || device == 0 || p == device
-            || self.objects.contains_key(&p) || self.clxix_devices.contains_key(&p)
+    fn clxix_construct(
+        &mut self,
+        m: &GuestMemory,
+        devices: &Mutex<Objects>,
+        p: u64,
+        device: u64,
+        flag: u64,
+    ) -> Result<u64, ExitReason> {
+        if flag != 0
+            || p & 7 != 0
+            || device == 0
+            || p == device
+            || self.objects.contains_key(&p)
+            || self.clxix_devices.contains_key(&p)
             || self.objects.len() + self.clxix_devices.len() >= MAX_OBJECTS
-        { return Err(FAULT); }
+        {
+            return Err(FAULT);
+        }
         check(m, p, 8, "write").map_err(|_| FAULT)?;
         let mut d = devices.lock().map_err(|_| FAULT)?;
         // Reject aliases into any live COM object's known guest allocation.
         for &base in d.0.keys() {
             let size = m.heap_allocation_size(PROCESS_HEAP, base).ok_or(FAULT)?;
-            if !disjoint(p, 8, base, size) { return Err(FAULT); }
+            if !disjoint(p, 8, base, size) {
+                return Err(FAULT);
+            }
         }
-        let obj = d.0.get_mut(&device).filter(|o| o.kind == Kind::Device).ok_or(FAULT)?;
+        let obj =
+            d.0.get_mut(&device)
+                .filter(|o| o.kind == Kind::Device)
+                .ok_or(FAULT)?;
         obj.references = obj.references.checked_add(1).ok_or(FAULT)?;
-        self.clxix_devices.insert(p, ClxixDeviceBuilder { device, builder: Builder::new() });
-        eprintln!("[CLXIX] BVH opaque constructor this={p:#x} device={device:#x} flag={flag} refs={}", obj.references);
+        self.clxix_devices.insert(
+            p,
+            ClxixDeviceBuilder {
+                device,
+                builder: Builder::new(),
+            },
+        );
+        eprintln!(
+            "[CLXIX] BVH opaque constructor this={p:#x} device={device:#x} flag={flag} refs={}",
+            obj.references
+        );
         Ok(p)
     }
 
-    fn clxix_destroy(&mut self, m: &mut GuestMemory, devices: &Mutex<Objects>,
-                     state: &ServicesState, p: u64) -> Result<u64, ExitReason> {
+    fn clxix_destroy(
+        &mut self,
+        m: &mut GuestMemory,
+        devices: &Mutex<Objects>,
+        state: &ServicesState,
+        p: u64,
+    ) -> Result<u64, ExitReason> {
         check(m, p, 8, "write").map_err(|_| FAULT)?;
         let device = self.clxix_devices.get(&p).ok_or(FAULT)?.device;
         // Do not release caller-owned C++ storage. Only drop our device reference.
@@ -394,13 +427,18 @@ pub(super) fn register(registry: &mut ImportRegistry) {
     register_inner(registry, None);
 }
 
-pub(super) fn register_with_device_context(registry: &mut ImportRegistry,
-    state: &Arc<ServicesState>, devices: &Arc<Mutex<Objects>>) {
+pub(super) fn register_with_device_context(
+    registry: &mut ImportRegistry,
+    state: &Arc<ServicesState>,
+    devices: &Arc<Mutex<Objects>>,
+) {
     register_inner(registry, Some((Arc::clone(state), Arc::clone(devices))));
 }
 
-fn register_inner(registry: &mut ImportRegistry,
-    context: Option<(Arc<ServicesState>, Arc<Mutex<Objects>>)>) {
+fn register_inner(
+    registry: &mut ImportRegistry,
+    context: Option<(Arc<ServicesState>, Arc<Mutex<Objects>>)>,
+) {
     let shared = Arc::new(Mutex::new(State::default()));
     wave45_register(registry, &shared);
     for (op, name) in [(0, CTOR), (1, DTOR), (2, SET)] {
@@ -414,14 +452,24 @@ fn register_inner(registry: &mut ImportRegistry,
                         return s.clxix_construct(m, devices, a.rcx, a.rdx, a.r8 & 0xff);
                     }
                     if s.clxix_devices.contains_key(&a.rcx) {
-                        if op == 1 { return s.clxix_destroy(m, devices, state, a.rcx); }
+                        if op == 1 {
+                            return s.clxix_destroy(m, devices, state, a.rcx);
+                        }
                         if op == 2 {
                             check(m, a.rcx, 8, "write").map_err(|_| FAULT)?;
                             let flag = a.rdx & 0xff;
-                            if flag > 1 { return Err(FAULT); }
-                            s.clxix_devices.get_mut(&a.rcx).ok_or(FAULT)?.builder
+                            if flag > 1 {
+                                return Err(FAULT);
+                            }
+                            s.clxix_devices
+                                .get_mut(&a.rcx)
+                                .ok_or(FAULT)?
+                                .builder
                                 .set_64_bit_morton_codes(flag != 0);
-                            eprintln!("[CLXIX] BVH Set64BitMortonCodes this={:#x} wide={flag}", a.rcx);
+                            eprintln!(
+                                "[CLXIX] BVH Set64BitMortonCodes this={:#x} wide={flag}",
+                                a.rcx
+                            );
                             return Ok(0);
                         }
                         return Err(FAULT);
@@ -465,13 +513,25 @@ mod tests {
     #[test]
     fn phoenix_clxix_device_builder_lifecycle() {
         use crate::memory::MemoryPermissions;
-        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
         let mut registry = ImportRegistry::new();
         let devices = d3d12_device::register_objects(&mut registry, &state);
         let mut m = GuestMemory::new();
-        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
-        assert_eq!(d3d12_device::create_xbox_device_object(&state, &devices, &mut m,
-                   &d3d12_device::DEVICE, 0x10000).unwrap(), 0);
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            d3d12_device::create_xbox_device_object(
+                &state,
+                &devices,
+                &mut m,
+                &d3d12_device::DEVICE,
+                0x10000
+            )
+            .unwrap(),
+            0
+        );
         let dev = m.read_u64(0x10000).unwrap();
         let p = 0x10100;
         m.write_u64(p, 0x12345678).unwrap();
@@ -487,9 +547,11 @@ mod tests {
         assert_eq!(devices.lock().unwrap().0[&dev].references, 1);
         assert_eq!(m.read_u64(p).unwrap(), 0x12345678);
         assert!(s.clxix_destroy(&mut m, &devices, &state, p).is_err());
-        assert_eq!(d3d12_device::release(&devices, &state, &mut m, dev).unwrap(), 0);
+        assert_eq!(
+            d3d12_device::release(&devices, &state, &mut m, dev).unwrap(),
+            0
+        );
     }
-
 
     #[test]
     fn wave45_record_and_blob_bounds() {

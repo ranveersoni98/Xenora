@@ -181,7 +181,8 @@ pub(super) fn crt_memset(
 
     if count != 0 {
         if count > SCAN_BUDGET || memory.is_sparse_fill_span(dest, count) {
-            memory.wave51_fill_bytes(dest, count, value as u8)
+            memory
+                .wave51_fill_bytes(dest, count, value as u8)
                 .map_err(ExitReason::MemoryFault)?;
         } else {
             let buffer = transfer_buffer(count, value as u8)?;
@@ -344,9 +345,7 @@ fn parse_integer(
     signed: bool,
     wide_result: bool,
     unit: StringUnit,
-    errno_sink: fn(
-        &mut GuestMemory, u64, u32
-    ) -> Result<(), ExitReason>,
+    errno_sink: fn(&mut GuestMemory, u64, u32) -> Result<(), ExitReason>,
 ) -> Result<u64, ExitReason> {
     if address == 0 || (radix != 0 && !(2..=36).contains(&radix)) {
         if end != 0 {
@@ -990,6 +989,5 @@ fn spawn_round_trip_consumes_the_caller_quote_layer() {
     let line = flatten_command_line(&plain);
     assert_eq!(super::process::parse_command_line(&line), plain);
 }
-
 
 include!("crt_parts/private_integer.rs");

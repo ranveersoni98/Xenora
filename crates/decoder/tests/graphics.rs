@@ -90,9 +90,7 @@ fn rejects_truncated_export_and_each_invalid_operand_field() {
 #[test]
 fn phoenix_v36_compressed_export_regression() {
     let words = [0xf8001c0fu32, 0x00000100];
-    let bytes: Vec<u8> = words.iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
 
     assert_eq!(
         decode(Architecture::Gfx1030, &bytes).unwrap(),

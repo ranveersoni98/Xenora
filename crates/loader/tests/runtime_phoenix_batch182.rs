@@ -3,7 +3,10 @@ mod support;
 use support::{Guest, SCRATCH};
 const I: &[(&str, &str)] = &[
     ("gameconfighelper.dll", "GetCurrentPackageGameConfig"),
-    ("api-ms-win-appmodel-runtime-l1-1-0.dll", "GetCurrentPackageId"),
+    (
+        "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "GetCurrentPackageId",
+    ),
 ];
 #[test]
 fn no_package_hresult_preserves_configuration_object() {

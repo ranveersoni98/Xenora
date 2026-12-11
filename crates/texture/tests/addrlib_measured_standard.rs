@@ -8,9 +8,14 @@ fn measured_standard_tiles() {
     let mut key = (0, 0, 0, 0);
     let mut count = 0;
     for line in include_str!("data/addrlib_measured_standard.txt").lines() {
-        if line.starts_with('#') || line.is_empty() { continue; }
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
         let (kind, rest) = line.split_once(' ').unwrap();
-        let a: Vec<usize> = rest.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let a: Vec<usize> = rest
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
         let current = (a[0], a[1], a[2], a[3]);
         if layout.is_none() || key != current {
             key = current;
@@ -20,11 +25,16 @@ fn measured_standard_tiles() {
                 9 => SwizzleMode::Block64KBS,
                 _ => panic!("unexpected mode"),
             };
-            layout = Some(TiledSurfaceLayout::new(TiledSurfaceDesc {
-                width: a[0], height: a[1], swizzle,
-                element: ElementLayout::from_bytes(a[3] / 8).unwrap(),
-                pipe_bank_xor: 0,
-            }).unwrap());
+            layout = Some(
+                TiledSurfaceLayout::new(TiledSurfaceDesc {
+                    width: a[0],
+                    height: a[1],
+                    swizzle,
+                    element: ElementLayout::from_bytes(a[3] / 8).unwrap(),
+                    pipe_bank_xor: 0,
+                })
+                .unwrap(),
+            );
         }
         let l = layout.as_ref().unwrap();
         match kind {

@@ -288,7 +288,9 @@ pub(super) fn initialize_section(
 
 /// Preflight the observable fields before changing host ownership or recursion.
 fn preflight_section_mirror(memory: &GuestMemory, address: u64) -> Result<(), ExitReason> {
-    let start = address.checked_add(CS_LOCK_COUNT).ok_or_else(|| fault(MemoryError::Overflow))?;
+    let start = address
+        .checked_add(CS_LOCK_COUNT)
+        .ok_or_else(|| fault(MemoryError::Overflow))?;
     memory.check_write(start, 16).map_err(fault)
 }
 
@@ -671,7 +673,9 @@ pub(super) fn set_critical_section_spin_count(
     address: u64,
     spin: u32,
 ) -> Result<u32, ExitReason> {
-    let spin_address = address.checked_add(CS_SPIN).ok_or_else(|| fault(MemoryError::Overflow))?;
+    let spin_address = address
+        .checked_add(CS_SPIN)
+        .ok_or_else(|| fault(MemoryError::Overflow))?;
     memory.check_write(spin_address, 8).map_err(fault)?;
     let (previous, spin) = {
         let mut synch = state.synch.lock().expect("guest synchronization state");
@@ -1346,13 +1350,17 @@ pub(super) fn fls_free(
 }
 
 pub(super) fn phoenix_destroy_private_type_names(
-    state: &ServicesState, memory: &mut GuestMemory, header: u64,
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    header: u64,
 ) -> Result<u64, ExitReason> {
     let _serial = state.synch.lock().expect("guest synchronization state");
     let (depth, sequence, first) = read_slist(memory, header)?;
     memory.validate_access(header, 16, "write").map_err(fault)?;
     if depth == 0 {
-        if first != 0 { return unsupported(); }
+        if first != 0 {
+            return unsupported();
+        }
         return Ok(0);
     }
     let Some(heap) = memory.phoenix_private_heap(false) else {
@@ -1362,20 +1370,32 @@ pub(super) fn phoenix_destroy_private_type_names(
     let mut seen = std::collections::BTreeSet::new();
     let mut current = first;
     for _ in 0..depth {
-        if current == 0 || !current.is_multiple_of(16) || !seen.insert(current)
-            || memory.heap_allocation_size(heap, current).is_none_or(|size|size < 8)
-        { return unsupported(); }
-        let size = memory.heap_allocation_size(heap,current).expect("validated allocation") as u64;
+        if current == 0
+            || !current.is_multiple_of(16)
+            || !seen.insert(current)
+            || memory
+                .heap_allocation_size(heap, current)
+                .is_none_or(|size| size < 8)
+        {
+            return unsupported();
+        }
+        let size = memory
+            .heap_allocation_size(heap, current)
+            .expect("validated allocation") as u64;
         if header < current.saturating_add(size) && current < header.saturating_add(16) {
             return unsupported();
         }
         nodes.push(current);
         current = memory.read_u64(current).map_err(fault)?;
     }
-    if current != 0 { return unsupported(); }
+    if current != 0 {
+        return unsupported();
+    }
     write_slist(memory, header, 0, sequence, 0)?;
     for node in nodes {
-        if !memory.release_heap_allocation(heap, node) { return unsupported(); }
+        if !memory.release_heap_allocation(heap, node) {
+            return unsupported();
+        }
     }
     Ok(0)
 }
@@ -1390,7 +1410,9 @@ mod phoenix_xvii_batch02_synch_tests {
     fn phoenix_xvii_batch02_section_fault_preserves_ownership() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         assert!(initialize_section(&state, &mut memory, 0x10000, 0).unwrap());
         // A separate guest memory is deliberately missing the mirrored cell.
         // The service must not change its ownership record on the failed write.
@@ -1407,19 +1429,49 @@ mod phoenix_xvii_batch02_synch_tests {
     fn phoenix_xvii_batch02_init_once_preflight_does_not_publish_pending() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
-        memory.map_region_with_data(0x20000, 1, MemoryPermissions::READ_EXECUTE, &[0xc3]).unwrap();
-        assert!(init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x20000, 0, 0x30000).is_err());
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x20000, 1, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        assert!(
+            init_once_execute_once(
+                &state,
+                &mut memory,
+                1,
+                0x10008,
+                0x10000,
+                0x20000,
+                0,
+                0x30000
+            )
+            .is_err()
+        );
         assert_eq!(memory.read_u64(0x10000), Ok(0));
         assert!(state.synch.lock().unwrap().init_once_pending.is_empty());
-        assert!(init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x30000, 0, 0).is_err());
+        assert!(
+            init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x30000, 0, 0)
+                .is_err()
+        );
         assert_eq!(memory.read_u64(0x10000), Ok(0));
         assert!(state.synch.lock().unwrap().init_once_pending.is_empty());
-        assert!(matches!(init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x20000, 0, 0x10010), Ok(CallbackStart::Call { .. })));
+        assert!(matches!(
+            init_once_execute_once(
+                &state,
+                &mut memory,
+                1,
+                0x10008,
+                0x10000,
+                0x20000,
+                0,
+                0x10010
+            ),
+            Ok(CallbackStart::Call { .. })
+        ));
         assert_eq!(memory.read_u64(0x10000), Ok(INIT_ONCE_PENDING));
     }
 }
-
 
 #[cfg(test)]
 mod phoenix_xvii_batch04_sync_tests {
@@ -1431,11 +1483,16 @@ mod phoenix_xvii_batch04_sync_tests {
     fn phoenix_xvii_batch04_spin_fault_keeps_prior_value() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         assert!(initialize_section(&state, &mut memory, 0x10000, 7).unwrap());
         let mut missing = GuestMemory::new();
         assert!(set_critical_section_spin_count(&state, &mut missing, 0x10000, 19).is_err());
-        assert_eq!(set_critical_section_spin_count(&state, &mut memory, 0x10000, 23), Ok(7));
+        assert_eq!(
+            set_critical_section_spin_count(&state, &mut memory, 0x10000, 23),
+            Ok(7)
+        );
         assert_eq!(memory.read_u64(0x10000 + CS_SPIN), Ok(23));
     }
 }

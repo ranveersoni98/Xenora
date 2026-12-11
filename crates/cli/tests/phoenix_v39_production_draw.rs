@@ -27,10 +27,10 @@ mod support;
 use std::sync::Arc;
 
 use support::{Guest, SCRATCH, STACK_TOP, routine};
+use xenora::hosted_graphics::{install_metal, native_draw_completed, native_frame_presented};
 use xenora_loader::cci::{self, ShaderStage};
 use xenora_loader::cpu::{ExitReason, Register};
 use xenora_loader::graphics::GraphicsBackendId;
-use xenora::hosted_graphics::{install_metal, native_draw_completed, native_frame_presented};
 use xenora_loader::pipeline_stream::{
     PipelineStreamBuilder, SubobjectKind, blend_disabled_payload, input_layout_payload,
     rasterizer_payload, render_target_formats_payload, root_signature_payload, sample_desc_payload,
@@ -168,7 +168,10 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
     g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
 
     // 1. Create device, queue, allocator, command list, RTV heap, fence.
-    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]),
+        0
+    );
     let device = g.u64_at(out);
     assert_ne!(device, 0);
 
@@ -259,7 +262,11 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
     g.memory.write_u32(vb_desc + 36, 1).unwrap();
     g.memory.write_u32(vb_desc + 44, 1).unwrap();
     assert_eq!(
-        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        vcall(
+            &mut g,
+            27,
+            &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]
+        ),
         0
     );
     let vb = g.u64_at(out);
@@ -344,7 +351,9 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
         .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build();
     g.memory.write_bytes(stream_addr, &stream).unwrap();
-    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory
+        .write_u64(pso_desc_addr, stream.len() as u64)
+        .unwrap();
     g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
 
     assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
@@ -420,8 +429,14 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
 
     // 6. Present through IDXGISwapChain3::Present and verify literal pixel readback + MetalPresenter.
     assert_eq!(vcall(&mut g, 8, &[swapchain, 0, 0]), 0);
-        assert!(native_draw_completed(&g.state), "production runner must report completed draw");
-        assert!(native_frame_presented(&g.state), "production runner must report presented draw");
+    assert!(
+        native_draw_completed(&g.state),
+        "production runner must report completed draw"
+    );
+    assert!(
+        native_frame_presented(&g.state),
+        "production runner must report presented draw"
+    );
     let pixels = {
         let gfx = g.state.graphics.lock().unwrap();
         let frames = gfx.presented_frames_snapshot();
@@ -438,7 +453,11 @@ fn ordinary_guest_slot86_draw_reaches_native_metal_and_presents() {
     };
     // Bottom-left pixel (0, 3) is inside the red triangle; top-right (3, 0) is inside the green triangle.
     assert_eq!(pixel(0, 3), [255, 0, 0, 255], "Draw #1 red triangle");
-    assert_eq!(pixel(3, 0), [0, 255, 0, 255], "Draw #2 green indexed triangle");
+    assert_eq!(
+        pixel(3, 0),
+        [0, 255, 0, 255],
+        "Draw #2 green indexed triangle"
+    );
     // Top-left pixel (0, 0) is uncovered and preserves the clear colour.
     assert_eq!(pixel(0, 0), CLEAR, "uncovered pixel keeps clear color");
 
@@ -495,7 +514,10 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
     g.memory.write_bytes(iid_f, &IID_FENCE).unwrap();
     g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
 
-    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]),
+        0
+    );
     let device = g.u64_at(out);
     let qdesc = base + 0xb0;
     g.memory.write_bytes(qdesc, &[0; 16]).unwrap();
@@ -537,7 +559,10 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
     g.memory.write_u64(wnd_cls + 8, wnd_proc).unwrap();
     g.memory.write_u64(wnd_cls + 64, wnd_name).unwrap();
     let atom = g.call("RegisterClassExA", &[wnd_cls]);
-    let hwnd = g.call("CreateWindowExA", &[0, atom, 0, 0, 0, 0, 16, 16, 0, 0, 0, 0]);
+    let hwnd = g.call(
+        "CreateWindowExA",
+        &[0, atom, 0, 0, 0, 0, 16, 16, 0, 0, 0, 0],
+    );
     assert_ne!(hwnd, 0);
 
     let iid_fac = base + 0xd0;
@@ -564,7 +589,11 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         assert_eq!(vcall(&mut g, 9, &[swapchain, idx as u64, iid_r, out]), 0);
         *t = g.u64_at(out);
         assert_eq!(
-            vcall(&mut g, 20, &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]),
+            vcall(
+                &mut g,
+                20,
+                &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]
+            ),
             0
         );
     }
@@ -583,7 +612,11 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
     g.memory.write_u32(vb_desc + 36, 1).unwrap();
     g.memory.write_u32(vb_desc + 44, 1).unwrap();
     assert_eq!(
-        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        vcall(
+            &mut g,
+            27,
+            &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]
+        ),
         0
     );
     let vb = g.u64_at(out);
@@ -658,7 +691,9 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build();
     g.memory.write_bytes(stream_addr, &stream).unwrap();
-    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory
+        .write_u64(pso_desc_addr, stream.len() as u64)
+        .unwrap();
     g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
     assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
     let pipeline = g.u64_at(out);
@@ -707,7 +742,9 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         assert_eq!(vcall(&mut g, 46, &[list, 1, rtv_ptr, 1, 0]), 0);
         assert_eq!(vcall(&mut g, 48, &[list, rtv_cpu, clear_addr, 0, 0]), 0);
 
-        g.memory.write_u64(vbv_addr, vb_gpu + frame_idx * 96).unwrap();
+        g.memory
+            .write_u64(vbv_addr, vb_gpu + frame_idx * 96)
+            .unwrap();
         g.memory.write_u32(vbv_addr + 8, 96).unwrap();
         g.memory.write_u32(vbv_addr + 12, 32).unwrap();
         assert_eq!(vcall(&mut g, 44, &[list, 0, 1, vbv_addr]), 0);
@@ -724,8 +761,14 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         assert_eq!(vcall(&mut g, 14, &[queue, fence, frame_idx + 1]), 0);
         assert_eq!(vcall(&mut g, 8, &[fence]), frame_idx + 1);
         assert_eq!(vcall(&mut g, 8, &[swapchain, 0, 0]), 0);
-        assert!(native_draw_completed(&g.state), "production runner must report completed draw");
-        assert!(native_frame_presented(&g.state), "production runner must report presented draw");
+        assert!(
+            native_draw_completed(&g.state),
+            "production runner must report completed draw"
+        );
+        assert!(
+            native_frame_presented(&g.state),
+            "production runner must report presented draw"
+        );
 
         let frame_pixels = {
             let gfx = g.state.graphics.lock().unwrap();
@@ -739,11 +782,7 @@ fn ordinary_guest_root_sig_instanced_multiframe_present() {
         assert_eq!(presented.sequence, frame_idx + 1);
     }
 
-    let expected_colors: [[u8; 4]; 3] = [
-        [255, 0, 0, 255],
-        [0, 255, 0, 255],
-        [0, 0, 255, 255],
-    ];
+    let expected_colors: [[u8; 4]; 3] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
     let gfx = g.state.graphics.lock().unwrap();
     let frames = gfx.presented_frames_snapshot();
     assert_eq!(frames.len(), 3);
@@ -797,7 +836,10 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
     g.memory.write_bytes(iid_f, &IID_FENCE).unwrap();
     g.memory.write_bytes(iid_p, &IID_PIPELINE).unwrap();
 
-    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]), 0);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid_dev, out]),
+        0
+    );
     let device = g.u64_at(out);
     let qdesc = base + 0xb0;
     g.memory.write_bytes(qdesc, &[0; 16]).unwrap();
@@ -866,7 +908,11 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
         assert_eq!(vcall(&mut g, 9, &[swapchain, idx as u64, iid_r, out]), 0);
         *t = g.u64_at(out);
         assert_eq!(
-            vcall(&mut g, 20, &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]),
+            vcall(
+                &mut g,
+                20,
+                &[device, *t, 0, rtv_base + idx as u64 * rtv_inc]
+            ),
             0
         );
     }
@@ -903,7 +949,10 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
             ],
         )
         .unwrap();
-    assert_eq!(vcall(&mut g, 16, &[device, 0, rs_ptr, rs_len, iid_rs, out]), 0);
+    assert_eq!(
+        vcall(&mut g, 16, &[device, 0, rs_ptr, rs_len, iid_rs, out]),
+        0
+    );
     let root_sig = g.u64_at(out);
 
     // Create UPLOAD buffer holding vertices + a 128-byte CBV at offset 128.
@@ -920,7 +969,11 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
     g.memory.write_u32(vb_desc + 36, 1).unwrap();
     g.memory.write_u32(vb_desc + 44, 1).unwrap();
     assert_eq!(
-        vcall(&mut g, 27, &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]),
+        vcall(
+            &mut g,
+            27,
+            &[device, heap_upload, 0, vb_desc, 0xac3, 0, iid_r, out]
+        ),
         0
     );
     let buf = g.u64_at(out);
@@ -965,7 +1018,10 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
     .collect();
     g.memory.write_bytes(elem_addr, &raw_elems).unwrap();
     let stream = PipelineStreamBuilder::new()
-        .subobject(SubobjectKind::RootSignature, &root_signature_payload(root_sig))
+        .subobject(
+            SubobjectKind::RootSignature,
+            &root_signature_payload(root_sig),
+        )
         .subobject(
             SubobjectKind::VertexShader,
             &shader_payload(vs_addr, vs_container.len() as u64),
@@ -993,7 +1049,9 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
         .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build();
     g.memory.write_bytes(stream_addr, &stream).unwrap();
-    g.memory.write_u64(pso_desc_addr, stream.len() as u64).unwrap();
+    g.memory
+        .write_u64(pso_desc_addr, stream.len() as u64)
+        .unwrap();
     g.memory.write_u64(pso_desc_addr + 8, stream_addr).unwrap();
     assert_eq!(vcall(&mut g, 86, &[device, pso_desc_addr, iid_p, out]), 0);
     let pipeline = g.u64_at(out);
@@ -1059,14 +1117,24 @@ fn ordinary_guest_root_cbv128_changes_rendered_pixels() {
         assert_eq!(vcall(&mut g, 14, &[queue, fence, frame_idx as u64 + 1]), 0);
         assert_eq!(vcall(&mut g, 8, &[fence]), frame_idx as u64 + 1);
         assert_eq!(vcall(&mut g, 8, &[swapchain, 0, 0]), 0);
-        assert!(native_draw_completed(&g.state), "production runner must report completed draw");
-        assert!(native_frame_presented(&g.state), "production runner must report presented draw");
+        assert!(
+            native_draw_completed(&g.state),
+            "production runner must report completed draw"
+        );
+        assert!(
+            native_frame_presented(&g.state),
+            "production runner must report presented draw"
+        );
     }
 
     let gfx = g.state.graphics.lock().unwrap();
     let frames = gfx.presented_frames_snapshot();
     assert_eq!(frames.len(), 2);
-    assert!(frames.iter().all(|f| f.backend == GraphicsBackendId::MetalNative && f.draw_count == 1));
+    assert!(
+        frames
+            .iter()
+            .all(|f| f.backend == GraphicsBackendId::MetalNative && f.draw_count == 1)
+    );
     assert_eq!(frames[0].pixels, [255, 0, 0, 255].repeat(8 * 8));
     assert_eq!(frames[1].pixels, [0, 0, 255, 255].repeat(8 * 8));
 }

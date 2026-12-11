@@ -11,9 +11,9 @@ pub mod frame_profile;
 #[path = "runner_graphics.rs"]
 pub mod hosted_graphics;
 
-pub mod host_output;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod cinematic;
+pub mod host_output;
 pub mod persistent_session;
 pub mod startup_environment;
 

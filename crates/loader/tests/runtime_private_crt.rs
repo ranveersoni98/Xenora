@@ -24,23 +24,19 @@ fn private_crt_c_locale() {
     g.memory.write_bytes(SCRATCH, b"Xenora\0").unwrap();
     g.memory.write_bytes(SCRATCH + 32, b"xENORA\0").unwrap();
 
-    assert_eq!(
-        g.call("_o__stricmp", &[SCRATCH, SCRATCH + 32]),
-        0
-    );
+    assert_eq!(g.call("_o__stricmp", &[SCRATCH, SCRATCH + 32]), 0);
 
     for (i, word) in [65u16, 66, 0].into_iter().enumerate() {
-        g.memory.write_u16(SCRATCH + 2*i as u64, word).unwrap();
+        g.memory.write_u16(SCRATCH + 2 * i as u64, word).unwrap();
     }
 
     for (i, word) in [97u16, 98, 0].into_iter().enumerate() {
-        g.memory.write_u16(SCRATCH + 32 + 2*i as u64, word).unwrap();
+        g.memory
+            .write_u16(SCRATCH + 32 + 2 * i as u64, word)
+            .unwrap();
     }
 
-    assert_eq!(
-        g.call("_o__wcsnicmp", &[SCRATCH, SCRATCH + 32, 2]),
-        0
-    );
+    assert_eq!(g.call("_o__wcsnicmp", &[SCRATCH, SCRATCH + 32, 2]), 0);
 }
 
 #[test]

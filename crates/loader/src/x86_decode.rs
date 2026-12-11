@@ -8,8 +8,8 @@
 //! forms agree across them.
 
 use crate::x86_table::{
-    FIXED_RM_ALTERNATES, FORMS, GROUPS, ONE_BYTE, Op, THREE_BYTE_3A_66, THREE_BYTE_38_66, THREE_BYTE_38_F2,
-    THREE_BYTE_38_NP, TWO_BYTE, TWO_BYTE_66, TWO_BYTE_F2, TWO_BYTE_F3, VEX_FORMS,
+    FIXED_RM_ALTERNATES, FORMS, GROUPS, ONE_BYTE, Op, THREE_BYTE_3A_66, THREE_BYTE_38_66,
+    THREE_BYTE_38_F2, THREE_BYTE_38_NP, TWO_BYTE, TWO_BYTE_66, TWO_BYTE_F2, TWO_BYTE_F3, VEX_FORMS,
 };
 
 /// Architectural x86-64 instruction length limit, in bytes.
@@ -659,7 +659,8 @@ pub fn decode<E>(
     // state or CPUID MPX feature, so use ordinary control-transfer semantics.
     // Keep the prefix in cursor.len for relative targets and return addresses.
     let bnd_indirect = repne && !two_byte && opcode == 0xFF;
-    let bnd_direct = repne && three_byte.is_none()
+    let bnd_direct = repne
+        && three_byte.is_none()
         && ((!two_byte && matches!(opcode, 0x70..=0x7F | 0xC2 | 0xC3 | 0xE8 | 0xE9))
             || (two_byte && matches!(opcode, 0x80..=0x8F)));
     if bnd_direct || bnd_indirect {
@@ -707,7 +708,8 @@ pub fn decode<E>(
             modrm = cursor.u8()?;
             let primary = GROUPS[usize::from(index)][usize::from((modrm >> 3) & 7)];
             if modrm >> 6 == 3 {
-                FIXED_RM_ALTERNATES.iter()
+                FIXED_RM_ALTERNATES
+                    .iter()
                     .find(|&&(base, mask, _)| base == primary && mask & (1u8 << (modrm & 7)) != 0)
                     .map_or(primary, |&(_, _, alternate)| alternate)
             } else {
@@ -743,7 +745,12 @@ pub fn decode<E>(
 
     // PHOENIX_V25_CLZERO: bounded unprefixed and 67H address-size forms.
     if form.op == Op::Clzero
-        && (any_rex || segment.is_some() || lock || rep || repne || operand_size
+        && (any_rex
+            || segment.is_some()
+            || lock
+            || rep
+            || repne
+            || operand_size
             || cursor.len as usize != (if address_size { 4 } else { 3 }))
     {
         return Err(DecodeError::Unsupported(opcode));

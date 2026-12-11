@@ -44,7 +44,7 @@ pub use xenora_decoder::{
 };
 
 use crate::native_wave64::{
-    binary, phoenix_v32_compare, phoenix_v32_helpers, phoenix_v29_swizzle_lane, ternary,
+    binary, phoenix_v29_swizzle_lane, phoenix_v32_compare, phoenix_v32_helpers, ternary,
 };
 
 /// Entry point of the Wave64 prepass kernel.
@@ -227,18 +227,24 @@ pub fn compile(code: &[u8], abi: &Abi) -> Result<String, String> {
     if code.is_empty() || code.len() > MAX_CODE || code.len() % 4 != 0 {
         return Err("invalid native code extent".into());
     }
-    let nodes =
-        xenora_decoder::decode(Architecture::Gfx1030, code).map_err(|e| format!("native decode: {e:?}"))?;
+    let nodes = xenora_decoder::decode(Architecture::Gfx1030, code)
+        .map_err(|e| format!("native decode: {e:?}"))?;
     compile_decoded(&nodes, abi)
 }
 
 pub fn compile_decoded(nodes: &[DecodedInstruction], abi: &Abi) -> Result<String, String> {
-    compile_decoded_impl(nodes,abi,None,None)
+    compile_decoded_impl(nodes, abi, None, None)
 }
-fn compile_decoded_impl(nodes: &[DecodedInstruction], abi: &Abi, runtime:Option<&RuntimeWaveAbi>, fragment:Option<&FragmentWaveAbi>) -> Result<String, String> {
+fn compile_decoded_impl(
+    nodes: &[DecodedInstruction],
+    abi: &Abi,
+    runtime: Option<&RuntimeWaveAbi>,
+    fragment: Option<&FragmentWaveAbi>,
+) -> Result<String, String> {
     abi.validate()?;
     check_nodes(nodes)?;
-    if fragment.is_none() && abi.output != Output::Register(0)
+    if fragment.is_none()
+        && abi.output != Output::Register(0)
         && matches!(abi.output, Output::Position | Output::Vertex { .. })
         && !nodes.iter().any(|d| {
             matches!(
@@ -262,20 +268,23 @@ fn compile_decoded_impl(nodes: &[DecodedInstruction], abi: &Abi, runtime:Option<
     out.push_str(crate::DOT_HELPERS);
     out.push_str(&helpers);
     if runtime.is_none() {
-    for (i, r) in abi.regions.iter().enumerate() {
-        write!(out, "constant uint region{i}[{}]={{", r.words.len()).unwrap();
-        for (j, word) in r.words.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
+        for (i, r) in abi.regions.iter().enumerate() {
+            write!(out, "constant uint region{i}[{}]={{", r.words.len()).unwrap();
+            for (j, word) in r.words.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                write!(out, "0x{word:08x}u").unwrap();
             }
-            write!(out, "0x{word:08x}u").unwrap();
+            out.push_str("};\n");
         }
-        out.push_str("};\n");
-    }
     }
     let parameter_declaration = match abi.output {
         Output::Vertex { parameters } => {
-            format!("uint parameter[{}]={{0u}};", (usize::from(parameters) * 4).max(1))
+            format!(
+                "uint parameter[{}]={{0u}};",
+                (usize::from(parameters) * 4).max(1)
+            )
         }
         _ => String::new(),
     };
@@ -316,15 +325,30 @@ fn compile_decoded_impl(nodes: &[DecodedInstruction], abi: &Abi, runtime:Option<
     )
     .unwrap();
     out.push_str("s[126]=initial_lo;s[127]=initial_hi;svalid[126]=true;svalid[127]=true;\n");
-    if let Some(layout)=runtime{
-        for (j,&r) in layout.vgprs.iter().enumerate(){
-            writeln!(out,"v[{r}]=input[gid*{}u+{j}u];vvalid[{r}]=true;",layout.vgprs.len()).unwrap();
+    if let Some(layout) = runtime {
+        for (j, &r) in layout.vgprs.iter().enumerate() {
+            writeln!(
+                out,
+                "v[{r}]=input[gid*{}u+{j}u];vvalid[{r}]=true;",
+                layout.vgprs.len()
+            )
+            .unwrap();
         }
-        for i in 0..abi.regions.len(){
-            writeln!(out,"device const uint* region{i}=input+{}u;",layout.region_offset(i)).unwrap();
+        for i in 0..abi.regions.len() {
+            writeln!(
+                out,
+                "device const uint* region{i}=input+{}u;",
+                layout.region_offset(i)
+            )
+            .unwrap();
         }
-    }else{
-    writeln!(out, "v[{}]=input[gid];vvalid[{}]=true;", abi.input, abi.input).unwrap();
+    } else {
+        writeln!(
+            out,
+            "v[{}]=input[gid];vvalid[{}]=true;",
+            abi.input, abi.input
+        )
+        .unwrap();
     }
     if let Some(r) = abi.lane {
         writeln!(out, "v[{r}]=lane;vvalid[{r}]=true;").unwrap();
@@ -332,14 +356,19 @@ fn compile_decoded_impl(nodes: &[DecodedInstruction], abi: &Abi, runtime:Option<
     if let Some(r) = abi.vertex_id {
         writeln!(out, "v[{r}]=gid;vvalid[{r}]=true;").unwrap();
     }
-    if let Some(layout)=runtime{
-        for (i,&(r,_)) in abi.scalar_words.iter().enumerate(){
-            writeln!(out,"s[{r}]=input[{}u];svalid[{r}]=true;",layout.scalar_offset()+i).unwrap();
+    if let Some(layout) = runtime {
+        for (i, &(r, _)) in abi.scalar_words.iter().enumerate() {
+            writeln!(
+                out,
+                "s[{r}]=input[{}u];svalid[{r}]=true;",
+                layout.scalar_offset() + i
+            )
+            .unwrap();
         }
-    }else{
-    for &(r, x) in &abi.scalar_words {
-        writeln!(out, "s[{r}]=0x{x:08x}u;svalid[{r}]=true;").unwrap();
-    }
+    } else {
+        for &(r, x) in &abi.scalar_words {
+            writeln!(out, "s[{r}]=0x{x:08x}u;svalid[{r}]=true;").unwrap();
+        }
     }
     writeln!(
         out,
@@ -357,8 +386,12 @@ fn compile_decoded_impl(nodes: &[DecodedInstruction], abi: &Abi, runtime:Option<
     );
     match abi.output {
         Output::Register(r) => {
-            writeln!(out, "if(gid<{}u && !vvalid[{r}]) fault=true;", abi.invocations)
-                .unwrap();
+            writeln!(
+                out,
+                "if(gid<{}u && !vvalid[{r}]) fault=true;",
+                abi.invocations
+            )
+            .unwrap();
         }
         Output::Position => {
             writeln!(
@@ -418,9 +451,7 @@ fn compile_decoded_impl(nodes: &[DecodedInstruction], abi: &Abi, runtime:Option<
 // ---------------------------------------------------------------------------
 
 pub fn read_register_output(words: &[u32], abi: &Abi) -> Result<Vec<u32>, String> {
-    if !matches!(abi.output, Output::Register(_))
-        || words.len() != abi.padded_invocations()? * 4
-    {
+    if !matches!(abi.output, Output::Register(_)) || words.len() != abi.padded_invocations()? * 4 {
         return Err("wrong output shape".into());
     }
     if words.chunks_exact(4).any(|x| x[1] != 0) {
@@ -442,10 +473,7 @@ pub fn read_positions(words: &[u32], abi: &Abi) -> Result<Vec<[f32; 4]>, String>
         return Err("wrong position output shape".into());
     }
     let mut positions = Vec::with_capacity(abi.invocations as usize);
-    for x in words
-        .chunks_exact(stride)
-        .take(abi.invocations as usize)
-    {
+    for x in words.chunks_exact(stride).take(abi.invocations as usize) {
         let p = std::array::from_fn(|i| f32::from_bits(x[i]));
         if !p.iter().all(|value| value.is_finite()) {
             return Err("invalid vertex export or execution fault".into());
@@ -464,10 +492,7 @@ pub fn read_parameters(words: &[u32], abi: &Abi) -> Result<Vec<Vec<[f32; 4]>>, S
         return Err("wrong parameter output shape".into());
     }
     let mut result = Vec::with_capacity(abi.invocations as usize);
-    for x in words
-        .chunks_exact(stride)
-        .take(abi.invocations as usize)
-    {
+    for x in words.chunks_exact(stride).take(abi.invocations as usize) {
         if !x[..4].iter().all(|word| f32::from_bits(*word).is_finite()) {
             return Err("invalid vertex export or execution fault".into());
         }
@@ -500,17 +525,29 @@ mod tests {
         abi.lane = Some(4);
         let nodes = [
             d(0, Instruction::NativeCmpxEqU32 { src: 4 }),
-            d(4, Instruction::ScalarUnary {
-                op: ScalarUnaryOp::AndSaveExecB32,
-                dst: 0,
-                src: S(126),
-            }),
-            d(8, Instruction::MoveB32 { dst: 8, src: Immediate(19) }),
-            d(12, Instruction::ScalarUnary {
-                op: ScalarUnaryOp::MovB32,
-                dst: 126,
-                src: S(0),
-            }),
+            d(
+                4,
+                Instruction::ScalarUnary {
+                    op: ScalarUnaryOp::AndSaveExecB32,
+                    dst: 0,
+                    src: S(126),
+                },
+            ),
+            d(
+                8,
+                Instruction::MoveB32 {
+                    dst: 8,
+                    src: Immediate(19),
+                },
+            ),
+            d(
+                12,
+                Instruction::ScalarUnary {
+                    op: ScalarUnaryOp::MovB32,
+                    dst: 126,
+                    src: S(0),
+                },
+            ),
             d(16, Instruction::EndProgram),
         ];
         let msl = compile_decoded(&nodes, &abi).unwrap();
@@ -534,15 +571,38 @@ mod tests {
             },
         };
         let nodes = [
-            d(0, Instruction::MoveB32 { dst: 8, src: VectorSource::Immediate(0x11223344) }),
-            d(4, Instruction::VectorAlu {
-                op: VectorAluOp::AddNcU32,
-                dst: 9,
-                src0: VectorSource::Dpp(dpp),
-                src1: 8,
-            }),
-            d(8, Instruction::DataShareWrite { addr: 8, data0: 9, offset: 0 }),
-            d(12, Instruction::DataShareRead { dst: 10, addr: 8, offset: 0 }),
+            d(
+                0,
+                Instruction::MoveB32 {
+                    dst: 8,
+                    src: VectorSource::Immediate(0x11223344),
+                },
+            ),
+            d(
+                4,
+                Instruction::VectorAlu {
+                    op: VectorAluOp::AddNcU32,
+                    dst: 9,
+                    src0: VectorSource::Dpp(dpp),
+                    src1: 8,
+                },
+            ),
+            d(
+                8,
+                Instruction::DataShareWrite {
+                    addr: 8,
+                    data0: 9,
+                    offset: 0,
+                },
+            ),
+            d(
+                12,
+                Instruction::DataShareRead {
+                    dst: 10,
+                    addr: 8,
+                    offset: 0,
+                },
+            ),
             d(16, Instruction::EndProgram),
         ];
         for lane in 0..64 {
@@ -609,14 +669,14 @@ mod tests {
         let (value, scc) = scalar_unary_value(ScalarUnaryOp::Ff1I32B32, "x");
         assert!(value.contains("ctz"));
         assert!(scc.is_none());
-        assert!(scalar_compare(ScalarCompareOp::CmpLtI32, "a", "b")
-            .unwrap()
-            .contains("as_type<int>"));
+        assert!(
+            scalar_compare(ScalarCompareOp::CmpLtI32, "a", "b")
+                .unwrap()
+                .contains("as_type<int>")
+        );
     }
 }
 
-
 include!("phoenix_v36_wave_parts/part05_runtime.rs");
-
 
 include!("phoenix_v36_wave_parts/part06_fragment.rs");

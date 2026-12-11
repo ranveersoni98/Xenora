@@ -66,14 +66,27 @@ impl Kind {
             Self::BadFunction => return Ok(b"bad function call".to_vec()),
             Self::Regex(code) => {
                 const MESSAGES: [&str; 15] = [
-                    "Invalid collating element", "Invalid character class", "Invalid escape",
-                    "Invalid back reference", "Unmatched brackets", "Unmatched parentheses",
-                    "Unmatched braces", "Invalid repetition range", "Invalid character range",
-                    "Insufficient regex storage", "Invalid repetition", "Regex complexity limit",
-                    "Regex stack limit", "Regex parse error", "Regex syntax error",
+                    "Invalid collating element",
+                    "Invalid character class",
+                    "Invalid escape",
+                    "Invalid back reference",
+                    "Unmatched brackets",
+                    "Unmatched parentheses",
+                    "Unmatched braces",
+                    "Invalid repetition range",
+                    "Invalid character range",
+                    "Insufficient regex storage",
+                    "Invalid repetition",
+                    "Regex complexity limit",
+                    "Regex stack limit",
+                    "Regex parse error",
+                    "Regex syntax error",
                 ];
-                return MESSAGES.get(code as usize).map(|s|s.as_bytes().to_vec()).ok_or(BAD);
-            },
+                return MESSAGES
+                    .get(code as usize)
+                    .map(|s| s.as_bytes().to_vec())
+                    .ok_or(BAD);
+            }
             _ => {}
         }
         if ptr == 0 {
@@ -132,7 +145,9 @@ fn arena(
     put64(&mut bytes, 0, at(object, VTABLE)?);
     put64(&mut bytes, 8, message);
     bytes[16] = 1; // __std_exception_data: owned message
-    if let Kind::Regex(code) = kind { put32(&mut bytes, 24, code); }
+    if let Kind::Regex(code) = kind {
+        put32(&mut bytes, 24, code);
+    }
     put64(&mut bytes, VTABLE as usize, vtable[0]);
     put64(&mut bytes, VTABLE as usize + 8, vtable[1]);
     put32(&mut bytes, INFO as usize + 12, ARRAY as u32);

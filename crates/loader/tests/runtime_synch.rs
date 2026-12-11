@@ -1071,7 +1071,6 @@ fn onexit_tables_run_registered_functions_in_reverse_order() {
     assert_eq!(guest.u64_at(LOG), 21);
 }
 
-
 #[test]
 fn phoenix_named_mutex_shares_owner_and_recreates_after_last_handle() {
     let mut guest = new_guest();
@@ -1079,19 +1078,30 @@ fn phoenix_named_mutex_shares_owner_and_recreates_after_last_handle() {
     let plain = SCRATCH + 0x200;
     for (address, name) in [(local, "Local\\FixtureMutex"), (plain, "FixtureMutex")] {
         for (i, unit) in name.encode_utf16().chain([0]).enumerate() {
-            guest.memory.write_u16(address + (i as u64) * 2, unit).unwrap();
+            guest
+                .memory
+                .write_u16(address + (i as u64) * 2, unit)
+                .unwrap();
         }
     }
-    let first = guest.on(THREAD_A).call("CreateMutexExW", &[0, local, 1, 0x001f_0001]);
+    let first = guest
+        .on(THREAD_A)
+        .call("CreateMutexExW", &[0, local, 1, 0x001f_0001]);
     assert_ne!(first, 0);
     assert_eq!(guest.error(), 0);
     let second = guest.on(THREAD_B).call("CreateMutexW", &[0, 1, plain]);
     assert_ne!(second, 0);
     assert_ne!(first, second);
     assert_eq!(guest.error(), 183);
-    assert_eq!(guest.on(THREAD_B).call("WaitForSingleObject", &[second, 0]), WAIT_TIMEOUT);
+    assert_eq!(
+        guest.on(THREAD_B).call("WaitForSingleObject", &[second, 0]),
+        WAIT_TIMEOUT
+    );
     assert_eq!(guest.on(THREAD_A).call("ReleaseMutex", &[first]), 1);
-    assert_eq!(guest.on(THREAD_B).call("WaitForSingleObject", &[second, 0]), 0);
+    assert_eq!(
+        guest.on(THREAD_B).call("WaitForSingleObject", &[second, 0]),
+        0
+    );
     assert_eq!(guest.call("ReleaseMutex", &[second]), 1);
     assert_eq!(guest.call("CloseHandle", &[first]), 1);
     assert_eq!(guest.call("CloseHandle", &[second]), 1);
@@ -1104,9 +1114,15 @@ fn phoenix_named_mutex_shares_owner_and_recreates_after_last_handle() {
 fn phoenix_named_mutex_keeps_unsupported_requests_bounded() {
     let mut guest = new_guest();
     for (i, unit) in "Global\\FixtureMutex".encode_utf16().chain([0]).enumerate() {
-        guest.memory.write_u16(SCRATCH + (i as u64) * 2, unit).unwrap();
+        guest
+            .memory
+            .write_u16(SCRATCH + (i as u64) * 2, unit)
+            .unwrap();
     }
-    assert_eq!(guest.call("CreateMutexExW", &[0, SCRATCH, 0, 0x001f_0001]), 0);
+    assert_eq!(
+        guest.call("CreateMutexExW", &[0, SCRATCH, 0, 0x001f_0001]),
+        0
+    );
     assert_eq!(guest.error(), ERROR_NOT_SUPPORTED);
     assert_eq!(guest.call("CreateMutexExW", &[1, 0, 0, 0x001f_0001]), 0);
     assert_eq!(guest.error(), ERROR_NOT_SUPPORTED);

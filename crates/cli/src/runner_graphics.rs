@@ -303,16 +303,21 @@ impl BinaryArchiveSession {
                         return None;
                     }
                 };
-                cache.join("metal-binary-archives").join(binary_archive_identity_dir(
-                    &gpu.device_name(),
-                    xenora_metal::macos_version(),
-                    gpu.device_memory_snapshot().highest_known_apple_family,
-                    shader_validation,
-                ))
+                cache
+                    .join("metal-binary-archives")
+                    .join(binary_archive_identity_dir(
+                        &gpu.device_name(),
+                        xenora_metal::macos_version(),
+                        gpu.device_memory_snapshot().highest_known_apple_family,
+                        shader_validation,
+                    ))
             }
         };
         if let Err(error) = std::fs::create_dir_all(&dir) {
-            eprintln!("[binary-archive] disabled: cannot create {}: {error}", dir.display());
+            eprintln!(
+                "[binary-archive] disabled: cannot create {}: {error}",
+                dir.display()
+            );
             return None;
         }
         #[cfg(unix)]
@@ -432,8 +437,11 @@ impl BinaryArchiveSession {
     /// and returns `false` on error. Returns whether it was written.
     fn write_drawn_summary(&self) -> bool {
         let drawn = self.gpu.drawn_pipeline_key_hashes();
-        let prepared_unique: std::collections::BTreeSet<u64> =
-            self.gpu.prepared_pipeline_key_hashes().into_iter().collect();
+        let prepared_unique: std::collections::BTreeSet<u64> = self
+            .gpu
+            .prepared_pipeline_key_hashes()
+            .into_iter()
+            .collect();
         let undrawn: Vec<u64> = prepared_unique.difference(&drawn).copied().collect();
         let aggregate = self.gpu.binary_archive_stats();
         let opened_existing = self
@@ -587,13 +595,8 @@ pub fn install_metal_with_config(
     // The session is dropped here: the archives stay attached to the device
     // (and keep autosaving inside xenora-metal), but no finish stats are
     // printed and Drop finds nothing recorded yet to save.
-    let _archive_session = install_metal_with_archive_session(
-        state,
-        profile,
-        frame_observer,
-        config,
-        stats_out,
-    )?;
+    let _archive_session =
+        install_metal_with_archive_session(state, profile, frame_observer, config, stats_out)?;
     Ok(())
 }
 

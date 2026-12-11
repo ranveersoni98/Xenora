@@ -31,18 +31,16 @@ fn suggest(b: &[u8; DESC_BYTES], flags: u32) -> Result<u32, u64> {
     suggest_with_policy(b, flags, false)
 }
 
-fn suggest_with_policy(
-    b: &[u8; DESC_BYTES],
-    flags: u32,
-    automatic: bool,
-) -> Result<u32, u64> {
+fn suggest_with_policy(b: &[u8; DESC_BYTES], flags: u32, automatic: bool) -> Result<u32, u64> {
     if flags != 0 {
         return Err(UNSUPPORTED);
     }
     let dim = u32_at(b, 0);
     let layout = u32_at(b, 44);
     // Experimental host layout policy, not an Xbox hardware contract.
-    if automatic && dim == 3 && layout == 0
+    if automatic
+        && dim == 3
+        && layout == 0
         && u32_at(b, 48) == 0
         && u64_at(b, 8) == 0
         && u16_at(b, 28) == 1
@@ -52,11 +50,7 @@ fn suggest_with_policy(
         && matches!(u32_at(b, 32), 28 | 61)
     {
         let mut best = None;
-        for mode in [
-            SWIZZLE_64KB_S,
-            SWIZZLE_4KB_S,
-            SWIZZLE_256B_S,
-        ] {
+        for mode in [SWIZZLE_64KB_S, SWIZZLE_4KB_S, SWIZZLE_256B_S] {
             let mut candidate = *b;
             candidate[44..48].copy_from_slice(&mode.to_le_bytes());
             if super::xg_linear_computer::validate_descriptor(&candidate).is_err() {
@@ -99,26 +93,24 @@ fn call(m: &mut GuestMemory, desc: u64, flags: u32, out: u64) -> u64 {
     // A caller may use its own descriptor Layout member as the output. Read
     // all input first and never modify output on failure.
     let trace = std::env::var_os("XENORA_XG_TRACE").is_some();
-    let result = if flags == 0
-        && super::xg_linear_computer::experimental_xg_enabled()
-    {
+    let result = if flags == 0 && super::xg_linear_computer::experimental_xg_enabled() {
         // PHOENIX_GRAPHICS_BATCH_V4
         match super::xg_linear_computer::phoenix_v4_surface_mode(&bytes) {
             Some(mode) => Ok(mode),
             None => suggest_with_policy(
-        &bytes,
-        flags,
-        std::env::var_os("XENORA_EXPERIMENTAL_STANDARD_TILED_TEXTURES")
-            .is_some_and(|v| v == "1"),
-    ),
+                &bytes,
+                flags,
+                std::env::var_os("XENORA_EXPERIMENTAL_STANDARD_TILED_TEXTURES")
+                    .is_some_and(|v| v == "1"),
+            ),
         }
     } else {
         suggest_with_policy(
-        &bytes,
-        flags,
-        std::env::var_os("XENORA_EXPERIMENTAL_STANDARD_TILED_TEXTURES")
-            .is_some_and(|v| v == "1"),
-    )
+            &bytes,
+            flags,
+            std::env::var_os("XENORA_EXPERIMENTAL_STANDARD_TILED_TEXTURES")
+                .is_some_and(|v| v == "1"),
+        )
     };
     if trace {
         eprintln!(
@@ -207,11 +199,9 @@ mod tests {
 
                     let allocation = suggestion.ok().and_then(|mode| {
                         let mut explicit = d;
-                        explicit[44..48]
-                            .copy_from_slice(&mode.to_le_bytes());
+                        explicit[44..48].copy_from_slice(&mode.to_le_bytes());
 
-                        super::super::xg_linear_computer::
-                            compute_surface_allocation(&explicit)
+                        super::super::xg_linear_computer::compute_surface_allocation(&explicit)
                     });
 
                     println!(

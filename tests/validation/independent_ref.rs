@@ -6373,9 +6373,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     ] {
         if first & mask == value {
             if first & 0x100 == 0 {
-                let (src0, len) = vector_src0(
-                    code, offset, first, "VOP2"
-                )?;
+                let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
                 return Ok((
                     Insn::VInt(
                         (first >> 25) & 0x3f,

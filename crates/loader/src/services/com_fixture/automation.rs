@@ -566,11 +566,7 @@ pub(super) fn register_arrays(registry: &mut ImportRegistry) {
     register_subset(registry, "oleaut32.dll", true);
 }
 
-fn register_subset(
-    registry: &mut ImportRegistry,
-    module: &'static str,
-    arrays_only: bool,
-) {
+fn register_subset(registry: &mut ImportRegistry, module: &'static str, arrays_only: bool) {
     let state = Arc::new(Mutex::new(Automation::default()));
     let handlers: &[(&str, Handler, bool)] = &[
         (
@@ -796,9 +792,7 @@ fn register_subset(
     ];
     for &(name, handler, pointer_result) in handlers {
         if !arrays_only || name.starts_with("SafeArray") {
-            register_handler(
-                registry, module, &state, name, handler, pointer_result
-            );
+            register_handler(registry, module, &state, name, handler, pointer_result);
         }
     }
 }

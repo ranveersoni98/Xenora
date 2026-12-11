@@ -448,38 +448,62 @@ fn strtod_bits(
     Ok(bits)
 }
 
-fn private_wcstod_bits(memory: &mut GuestMemory, teb: u64, source: u64, end: u64) -> Result<u64, ExitReason> {
+fn private_wcstod_bits(
+    memory: &mut GuestMemory,
+    teb: u64,
+    source: u64,
+    end: u64,
+) -> Result<u64, ExitReason> {
     if source == 0 {
-        if end != 0 { memory.write_u64(end,0).map_err(ExitReason::MemoryFault)?; }
-        super::phoenix_private_crt::set_errno(memory,teb,EINVAL)?;
+        if end != 0 {
+            memory.write_u64(end, 0).map_err(ExitReason::MemoryFault)?;
+        }
+        super::phoenix_private_crt::set_errno(memory, teb, EINVAL)?;
         return Ok(0);
     }
     let mut bytes = Vec::new();
     let mut complete = false;
     for i in 0..MAX_INPUT {
-        let at = source.checked_add(i*2).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let at = source
+            .checked_add(i * 2)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
         let value = memory.read_u16(at).map_err(ExitReason::MemoryFault)?;
-        if value == 0 || value > 127 { complete = true; break; }
+        if value == 0 || value > 127 {
+            complete = true;
+            break;
+        }
         bytes.push(value as u8);
     }
-    if !complete { return Err(ExitReason::IllegalInstruction(0xfe)); }
+    if !complete {
+        return Err(ExitReason::IllegalInstruction(0xfe));
+    }
     let parsed = scan(&bytes);
     if end != 0 {
         let consumed = parsed.as_ref().map_or(0, |p| p.end) as u64;
-        let stop = source.checked_add(consumed*2).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-        memory.write_u64(end,stop).map_err(ExitReason::MemoryFault)?;
+        let stop = source
+            .checked_add(consumed * 2)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        memory
+            .write_u64(end, stop)
+            .map_err(ExitReason::MemoryFault)?;
     }
-    let Some(parsed) = parsed else { return Ok(0); };
-    let (bits,range) = convert(&parsed);
-    if range { super::phoenix_private_crt::set_errno(memory,teb,ERANGE)?; }
+    let Some(parsed) = parsed else {
+        return Ok(0);
+    };
+    let (bits, range) = convert(&parsed);
+    if range {
+        super::phoenix_private_crt::set_errno(memory, teb, ERANGE)?;
+    }
     Ok(bits)
 }
 
 pub(super) fn register(registry: &mut ImportRegistry) {
     registry.register_with_status(
-        "api-ms-win-crt-private-l1-1-0.dll", "_o_wcstod", ServiceStatus::Partial,
-        |args,cpu,memory| {
-            let bits = private_wcstod_bits(memory,cpu.gs_base,args.rcx,args.rdx)?;
+        "api-ms-win-crt-private-l1-1-0.dll",
+        "_o_wcstod",
+        ServiceStatus::Partial,
+        |args, cpu, memory| {
+            let bits = private_wcstod_bits(memory, cpu.gs_base, args.rcx, args.rdx)?;
             Ok(Float64(bits).place(cpu))
         },
     );

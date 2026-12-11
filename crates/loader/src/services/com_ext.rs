@@ -62,7 +62,10 @@ const IID_UNKNOWN: [u8; 16] = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_STREAM: [u8; 16] = guid(0x0c, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 // Public ISequentialStream IID (objidl.h); IStream inherits its vtable prefix.
 const IID_SEQUENTIAL_STREAM: [u8; 16] = guid(
-    0x0c733a30, 0x2a1c, 0x11ce, [0xad, 0xe5, 0, 0xaa, 0, 0x44, 0x77, 0x3d],
+    0x0c733a30,
+    0x2a1c,
+    0x11ce,
+    [0xad, 0xe5, 0, 0xaa, 0, 0x44, 0x77, 0x3d],
 );
 const IID_AGILE_OBJECT: [u8; 16] = guid(
     0x94ea2b94,
@@ -219,24 +222,31 @@ mod phoenix_com_v2_tests {
     fn invalid_wait_output_does_not_consume_auto_reset_event() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         let teb = 0x300010000;
         // CREATE_EVENT_INITIAL_SET, without CREATE_EVENT_MANUAL_RESET.
-        let handle = super::super::events::create_event_ex_typed(
-            &state, teb, 0, 0, 2, 0x001f0003,
-        ).unwrap();
+        let handle =
+            super::super::events::create_event_ex_typed(&state, teb, 0, 0, 2, 0x001f0003).unwrap();
         assert_ne!(handle, 0);
         memory.write_u64(0x10000, handle).unwrap();
-        let mut context = ServiceContext { state: &state, teb, memory: &mut memory };
+        let mut context = ServiceContext {
+            state: &state,
+            teb,
+            memory: &mut memory,
+        };
         let result = co_wait_for_multiple_handles(&mut context, 0, 0, 1, 0x10000, 0x20000);
         assert!(matches!(result, Err(ExitReason::MemoryFault(_))));
-        assert!(matches!(co_wait_for_multiple_handles(
-            &mut context, 0, 0, 1, 0x10000, 0x10008,
-        ), Ok(S_OK)));
+        assert!(matches!(
+            co_wait_for_multiple_handles(&mut context, 0, 0, 1, 0x10000, 0x10008,),
+            Ok(S_OK)
+        ));
         assert_eq!(context.memory.read_u32(0x10008).unwrap(), 0);
-        assert!(matches!(co_wait_for_multiple_handles(
-            &mut context, 0, 0, 1, 0x10000, 0x10008,
-        ), Ok(RPC_S_CALLPENDING)));
+        assert!(matches!(
+            co_wait_for_multiple_handles(&mut context, 0, 0, 1, 0x10000, 0x10008,),
+            Ok(RPC_S_CALLPENDING)
+        ));
     }
 }
 
@@ -253,32 +263,66 @@ mod phoenix_xvii_batch03_tests {
         let mut registry = ImportRegistry::new();
         super::super::register_standard_services(&mut registry, state.clone());
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
-        assert_eq!(create_stream_on_hglobal(&mut ctx, 0, true, 0x10000), Ok(S_OK));
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
+        assert_eq!(
+            create_stream_on_hglobal(&mut ctx, 0, true, 0x10000),
+            Ok(S_OK)
+        );
         let stream = memory.read_u64(0x10000).unwrap();
         (state, registry, memory, stream)
     }
 
-    fn call(registry: &ImportRegistry, memory: &mut GuestMemory, name: &str,
-            stream: u64, arg: u64, origin: u64, out: u64) -> Result<u64, ExitReason> {
+    fn call(
+        registry: &ImportRegistry,
+        memory: &mut GuestMemory,
+        name: &str,
+        stream: u64,
+        arg: u64,
+        origin: u64,
+        out: u64,
+    ) -> Result<u64, ExitReason> {
         let mut cpu = CpuState::default();
         cpu.set(Register::Rcx, stream);
         cpu.set(Register::Rdx, arg);
         cpu.set(Register::R8, origin);
         cpu.set(Register::R9, out);
-        let service = registry.resolve(MODULE, &ImportName::Name(name.to_owned())).unwrap();
+        let service = registry
+            .resolve(MODULE, &ImportName::Name(name.to_owned()))
+            .unwrap();
         (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory)
     }
 
     #[test]
     fn phoenix_xvii_batch03_size_preserves_position() {
         let (state, registry, mut memory, stream) = setup();
-        assert_eq!(call(&registry, &mut memory, "StreamSeek", stream, 9, 0, 0), Ok(0));
-        assert_eq!(call(&registry, &mut memory, "StreamSetSize", stream, 2, 0, 0), Ok(0));
+        assert_eq!(
+            call(&registry, &mut memory, "StreamSeek", stream, 9, 0, 0),
+            Ok(0)
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "StreamSetSize", stream, 2, 0, 0),
+            Ok(0)
+        );
         assert_eq!(stream_position(&state, stream), Some(9));
-        assert_eq!(call(&registry, &mut memory, "StreamSetSize", stream, u64::MAX, 0, 0),
-            Ok(E_OUTOFMEMORY as u32 as u64));
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "StreamSetSize",
+                stream,
+                u64::MAX,
+                0,
+                0
+            ),
+            Ok(E_OUTOFMEMORY as u32 as u64)
+        );
         assert_eq!(stream_position(&state, stream), Some(9));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
     }
@@ -286,7 +330,10 @@ mod phoenix_xvii_batch03_tests {
     #[test]
     fn phoenix_xvii_batch03_seek_fault_preserves_position() {
         let (state, registry, mut memory, stream) = setup();
-        assert_eq!(call(&registry, &mut memory, "StreamSeek", stream, 5, 0, 0), Ok(0));
+        assert_eq!(
+            call(&registry, &mut memory, "StreamSeek", stream, 5, 0, 0),
+            Ok(0)
+        );
         assert!(call(&registry, &mut memory, "StreamSeek", stream, 9, 0, 0x20000).is_err());
         assert_eq!(stream_position(&state, stream), Some(5));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
@@ -295,7 +342,11 @@ mod phoenix_xvii_batch03_tests {
     #[test]
     fn phoenix_xvii_batch03_unmarshal_fault_releases_stream() {
         let (state, _, mut memory, stream) = setup();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
         assert!(co_get_interface_and_release_stream(&mut ctx, stream, 0x10010, 0x20000).is_err());
         assert!(object_data(&state, stream).is_none());
     }
@@ -304,9 +355,14 @@ mod phoenix_xvii_batch03_tests {
     fn phoenix_xvii_batch03_stream_write_growth_does_not_overflow() {
         let (state, registry, mut memory, stream) = setup();
         stream_set_position(&state, stream, i64::MAX as u64);
-        assert_eq!(stream_write_bytes(&state, &mut memory, stream, &[1, 2]), E_OUTOFMEMORY);
-        assert_eq!(call(&registry, &mut memory, "StreamWrite", stream, 0x10020, 2, 0),
-            Ok(E_OUTOFMEMORY as u32 as u64));
+        assert_eq!(
+            stream_write_bytes(&state, &mut memory, stream, &[1, 2]),
+            E_OUTOFMEMORY
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "StreamWrite", stream, 0x10020, 2, 0),
+            Ok(E_OUTOFMEMORY as u32 as u64)
+        );
         assert_eq!(stream_position(&state, stream), Some(i64::MAX as u64));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
     }
@@ -315,7 +371,10 @@ mod phoenix_xvii_batch03_tests {
     fn phoenix_xvii_batch04_empty_write_keeps_stream_size() {
         let (state, registry, mut memory, stream) = setup();
         stream_set_position(&state, stream, 4096);
-        assert_eq!(call(&registry, &mut memory, "StreamWrite", stream, 0, 0, 0x10020), Ok(0));
+        assert_eq!(
+            call(&registry, &mut memory, "StreamWrite", stream, 0, 0, 0x10020),
+            Ok(0)
+        );
         assert_eq!(memory.read_u32(0x10020), Ok(0));
         assert_eq!(stream_position(&state, stream), Some(4096));
         let (_, data) = object_data(&state, stream).unwrap();
@@ -327,12 +386,25 @@ mod phoenix_xvii_batch03_tests {
     fn phoenix_xvii_batch04_stream_transfer_fault_is_nonmutating() {
         let (state, registry, mut memory, stream) = setup();
         memory.write_bytes(0x10020, b"abc").unwrap();
-        assert!(call(&registry, &mut memory, "StreamWrite", stream, 0x10020, 3, 0x20000).is_err());
+        assert!(
+            call(
+                &registry,
+                &mut memory,
+                "StreamWrite",
+                stream,
+                0x10020,
+                3,
+                0x20000
+            )
+            .is_err()
+        );
         assert_eq!(stream_position(&state, stream), Some(0));
         let (_, data) = object_data(&state, stream).unwrap();
         assert!(matches!(data, Data::Stream { size: 0, .. }));
-        assert_eq!(call(&registry, &mut memory, "StreamWrite", stream, 0x20000, 3, 0),
-            Ok(STG_E_INVALIDPOINTER as u32 as u64));
+        assert_eq!(
+            call(&registry, &mut memory, "StreamWrite", stream, 0x20000, 3, 0),
+            Ok(STG_E_INVALIDPOINTER as u32 as u64)
+        );
         assert_eq!(stream_position(&state, stream), Some(0));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
     }
@@ -341,7 +413,18 @@ mod phoenix_xvii_batch03_tests {
     fn phoenix_xvii_batch04_read_past_end_does_not_access_backing() {
         let (state, registry, mut memory, stream) = setup();
         stream_set_position(&state, stream, 4096);
-        assert_eq!(call(&registry, &mut memory, "StreamRead", stream, 0x10020, 3, 0x10030), Ok(0));
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "StreamRead",
+                stream,
+                0x10020,
+                3,
+                0x10030
+            ),
+            Ok(0)
+        );
         assert_eq!(memory.read_u32(0x10030), Ok(0));
         assert_eq!(stream_position(&state, stream), Some(4096));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
@@ -351,7 +434,18 @@ mod phoenix_xvii_batch03_tests {
     fn phoenix_xvii_batch05_sequential_stream_identity() {
         let (state, registry, mut memory, stream) = setup();
         memory.write_bytes(0x10020, &IID_SEQUENTIAL_STREAM).unwrap();
-        assert_eq!(call(&registry, &mut memory, "QueryInterface", stream, 0x10020, 0x10040, 0), Ok(0));
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "QueryInterface",
+                stream,
+                0x10020,
+                0x10040,
+                0
+            ),
+            Ok(0)
+        );
         assert_eq!(memory.read_u64(0x10040), Ok(stream));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(1));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
@@ -360,11 +454,24 @@ mod phoenix_xvii_batch03_tests {
     #[test]
     fn phoenix_xvii_batch05_copy_to_exact_bytes() {
         let (state, registry, mut memory, source) = setup();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
-        assert_eq!(create_stream_on_hglobal(&mut ctx, 0, true, 0x10008), Ok(S_OK));
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
+        assert_eq!(
+            create_stream_on_hglobal(&mut ctx, 0, true, 0x10008),
+            Ok(S_OK)
+        );
         let destination = memory.read_u64(0x10008).unwrap();
-        assert_eq!(stream_write_bytes(&state, &mut memory, source, b"abcdef"), S_OK);
-        assert_eq!(stream_write_bytes(&state, &mut memory, destination, b"xy"), S_OK);
+        assert_eq!(
+            stream_write_bytes(&state, &mut memory, source, b"abcdef"),
+            S_OK
+        );
+        assert_eq!(
+            stream_write_bytes(&state, &mut memory, destination, b"xy"),
+            S_OK
+        );
         stream_set_position(&state, source, 2);
         // Exercise the real hidden Win64 vtable method, including fifth argument.
         let mut cpu = CpuState::default();
@@ -374,13 +481,21 @@ mod phoenix_xvii_batch03_tests {
         cpu.set(Register::R9, 0x10040);
         cpu.set(Register::Rsp, 0x10800);
         memory.write_u64(0x10828, 0x10048).unwrap();
-        let service = registry.resolve(MODULE, &ImportName::Name("StreamCopyTo".to_owned())).unwrap();
-        assert_eq!((service.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory), Ok(0));
+        let service = registry
+            .resolve(MODULE, &ImportName::Name("StreamCopyTo".to_owned()))
+            .unwrap();
+        assert_eq!(
+            (service.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory),
+            Ok(0)
+        );
         assert_eq!(memory.read_u64(0x10040), Ok(4));
         assert_eq!(memory.read_u64(0x10048), Ok(4));
         assert_eq!(stream_position(&state, source), Some(6));
         assert_eq!(stream_position(&state, destination), Some(6));
-        assert_eq!(stream_read_bytes(&state, &mut memory, destination, 0, 6).unwrap(), b"xycdef".to_vec());
+        assert_eq!(
+            stream_read_bytes(&state, &mut memory, destination, 0, 6).unwrap(),
+            b"xycdef".to_vec()
+        );
         assert_eq!(release_object(&state, &mut memory, source), Ok(0));
         assert_eq!(release_object(&state, &mut memory, destination), Ok(0));
     }
@@ -388,16 +503,40 @@ mod phoenix_xvii_batch03_tests {
     #[test]
     fn phoenix_xvii_batch05_copy_refuses_bad_output_and_shared_backing() {
         let (state, _, mut memory, source) = setup();
-        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
-        assert_eq!(create_stream_on_hglobal(&mut ctx, 0, true, 0x10008), Ok(S_OK));
+        let mut ctx = ServiceContext {
+            state: &state,
+            teb: 1,
+            memory: &mut memory,
+        };
+        assert_eq!(
+            create_stream_on_hglobal(&mut ctx, 0, true, 0x10008),
+            Ok(S_OK)
+        );
         let destination = memory.read_u64(0x10008).unwrap();
-        assert_eq!(stream_write_bytes(&state, &mut memory, source, b"abc"), S_OK);
+        assert_eq!(
+            stream_write_bytes(&state, &mut memory, source, b"abc"),
+            S_OK
+        );
         stream_set_position(&state, source, 0);
         assert!(copy_stream_to(&state, &mut memory, source, destination, 3, 0x20000, 0).is_err());
-        assert_eq!(copy_stream_to(&state, &mut memory, source, source, 3, 0, 0), Ok(STG_E_INVALIDFUNCTION));
+        assert_eq!(
+            copy_stream_to(&state, &mut memory, source, source, 3, 0, 0),
+            Ok(STG_E_INVALIDFUNCTION)
+        );
         assert_eq!(stream_position(&state, source), Some(0));
         assert_eq!(stream_position(&state, destination), Some(0));
-        assert_eq!(copy_stream_to(&state, &mut memory, source, destination, 0, 0x10040, 0x10048), Ok(S_OK));
+        assert_eq!(
+            copy_stream_to(
+                &state,
+                &mut memory,
+                source,
+                destination,
+                0,
+                0x10040,
+                0x10048
+            ),
+            Ok(S_OK)
+        );
         assert_eq!(memory.read_u64(0x10040), Ok(0));
         assert_eq!(memory.read_u64(0x10048), Ok(0));
         assert_eq!(release_object(&state, &mut memory, source), Ok(0));

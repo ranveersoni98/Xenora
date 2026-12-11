@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use xenora_loader::imports::{ImportRegistry, ServiceStatus};
 use xenora_loader::import_table::ImportName;
+use xenora_loader::imports::{ImportRegistry, ServiceStatus};
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 
 const IMPORTS: &[(&str, &str)] = &[
@@ -57,10 +57,22 @@ const IMPORTS: &[(&str, &str)] = &[
     ("api-ms-win-crt-convert-l1-1-0.dll", "wcstombs"),
     ("api-ms-win-crt-convert-l1-1-0.dll", "mbstowcs_s"),
     ("api-ms-win-crt-convert-l1-1-0.dll", "strtol"),
-    ("api-ms-win-crt-runtime-l1-1-0.dll", "_register_onexit_function"),
-    ("api-ms-win-crt-runtime-l1-1-0.dll", "_initialize_onexit_table"),
-    ("api-ms-win-crt-runtime-l1-1-0.dll", "_initialize_narrow_environment"),
-    ("api-ms-win-crt-runtime-l1-1-0.dll", "_configure_narrow_argv"),
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_register_onexit_function",
+    ),
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_initialize_onexit_table",
+    ),
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_initialize_narrow_environment",
+    ),
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_configure_narrow_argv",
+    ),
     ("api-ms-win-crt-runtime-l1-1-0.dll", "_seh_filter_dll"),
     ("api-ms-win-crt-runtime-l1-1-0.dll", "terminate"),
     ("api-ms-win-crt-runtime-l1-1-0.dll", "_crt_atexit"),
@@ -70,49 +82,130 @@ const IMPORTS: &[(&str, &str)] = &[
     ("api-ms-win-crt-runtime-l1-1-0.dll", "_set_errno"),
     ("api-ms-win-crt-runtime-l1-1-0.dll", "abort"),
     ("api-ms-win-crt-runtime-l1-1-0.dll", "_execute_onexit_table"),
-    ("api-ms-win-crt-runtime-l1-1-0.dll", "_invalid_parameter_noinfo_noreturn"),
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_invalid_parameter_noinfo_noreturn",
+    ),
     ("api-ms-win-crt-runtime-l1-1-0.dll", "_errno"),
     ("api-ms-win-crt-runtime-l1-1-0.dll", "exit"),
-    ("api-ms-win-crt-runtime-l1-1-0.dll", "_invalid_parameter_noinfo"),
-    ("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsnprintf_s"),
-    ("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsnwprintf_s"),
+    (
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_invalid_parameter_noinfo",
+    ),
+    (
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "__stdio_common_vsnprintf_s",
+    ),
+    (
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "__stdio_common_vsnwprintf_s",
+    ),
     ("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf"),
-    ("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf_s"),
-    ("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf"),
-    ("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s"),
+    (
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "__stdio_common_vsprintf_s",
+    ),
+    (
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "__stdio_common_vswprintf",
+    ),
+    (
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "__stdio_common_vswprintf_s",
+    ),
     ("api-ms-win-core-libraryloader-l1-2-0.dll", "LoadLibraryExA"),
-    ("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleFileNameA"),
-    ("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleHandleW"),
+    (
+        "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "GetModuleFileNameA",
+    ),
+    (
+        "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "GetModuleHandleW",
+    ),
     ("api-ms-win-core-libraryloader-l1-2-0.dll", "GetProcAddress"),
-    ("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleHandleExW"),
-    ("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleFileNameW"),
+    (
+        "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "GetModuleHandleExW",
+    ),
+    (
+        "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "GetModuleFileNameW",
+    ),
     ("api-ms-win-core-libraryloader-l1-2-0.dll", "LoadResource"),
     ("api-ms-win-core-libraryloader-l1-2-0.dll", "FreeLibrary"),
     ("api-ms-win-core-libraryloader-l1-2-0.dll", "LoadLibraryExW"),
     ("api-ms-win-core-libraryloader-l1-2-0.dll", "SizeofResource"),
     ("api-ms-win-core-libraryloader-l1-2-0.dll", "LockResource"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "CallbackMayRunLong"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "DisassociateCurrentThreadFromCallback"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "CreateThreadpoolWork"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "SetThreadpoolTimer"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "CloseThreadpoolTimer"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "WaitForThreadpoolWaitCallbacks"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "CreateThreadpoolTimer"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "WaitForThreadpoolTimerCallbacks"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "CloseThreadpoolWait"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "SubmitThreadpoolWork"),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "CallbackMayRunLong",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "DisassociateCurrentThreadFromCallback",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "CreateThreadpoolWork",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "SetThreadpoolTimer",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "CloseThreadpoolTimer",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "WaitForThreadpoolWaitCallbacks",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "CreateThreadpoolTimer",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "WaitForThreadpoolTimerCallbacks",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "CloseThreadpoolWait",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "SubmitThreadpoolWork",
+    ),
     ("api-ms-win-core-threadpool-l1-2-0.dll", "SetThreadpoolWait"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "WaitForThreadpoolWorkCallbacks"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "CreateThreadpoolWait"),
-    ("api-ms-win-core-threadpool-l1-2-0.dll", "CloseThreadpoolWork"),
-    ("api-ms-win-core-synch-l1-2-0.dll", "SleepConditionVariableSRW"),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "WaitForThreadpoolWorkCallbacks",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "CreateThreadpoolWait",
+    ),
+    (
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "CloseThreadpoolWork",
+    ),
+    (
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "SleepConditionVariableSRW",
+    ),
     ("api-ms-win-core-synch-l1-2-0.dll", "InitOnceComplete"),
-    ("api-ms-win-core-synch-l1-2-0.dll", "InitOnceBeginInitialize"),
+    (
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "InitOnceBeginInitialize",
+    ),
     ("api-ms-win-core-synch-l1-2-0.dll", "InitOnceExecuteOnce"),
     ("api-ms-win-core-synch-l1-2-0.dll", "InitOnceInitialize"),
     ("api-ms-win-core-synch-l1-2-0.dll", "WaitOnAddress"),
     ("api-ms-win-core-synch-l1-2-0.dll", "WakeByAddressAll"),
-    ("api-ms-win-core-synch-l1-2-0.dll", "WakeAllConditionVariable"),
+    (
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "WakeAllConditionVariable",
+    ),
     ("api-ms-win-core-synch-l1-2-0.dll", "Sleep"),
     ("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW"),
     ("api-ms-win-core-registry-l1-1-0.dll", "RegGetValueW"),
@@ -124,23 +217,41 @@ const IMPORTS: &[(&str, &str)] = &[
     ("api-ms-win-core-registry-l1-1-0.dll", "RegOpenCurrentUser"),
     ("api-ms-win-core-synch-l1-1-0.dll", "WaitForSingleObject"),
     ("api-ms-win-core-synch-l1-1-0.dll", "CreateEventExW"),
-    ("api-ms-win-core-synch-l1-1-0.dll", "InitializeCriticalSectionEx"),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "InitializeCriticalSectionEx",
+    ),
     ("api-ms-win-core-synch-l1-1-0.dll", "ReleaseMutex"),
     ("api-ms-win-core-synch-l1-1-0.dll", "OpenEventW"),
     ("api-ms-win-core-synch-l1-1-0.dll", "CreateMutexExW"),
-    ("api-ms-win-core-synch-l1-1-0.dll", "WaitForMultipleObjectsEx"),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "WaitForMultipleObjectsEx",
+    ),
     ("api-ms-win-core-synch-l1-1-0.dll", "OpenSemaphoreW"),
     ("api-ms-win-core-synch-l1-1-0.dll", "WaitForSingleObjectEx"),
-    ("api-ms-win-core-synch-l1-1-0.dll", "TryAcquireSRWLockExclusive"),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "TryAcquireSRWLockExclusive",
+    ),
     ("api-ms-win-core-synch-l1-1-0.dll", "SetEvent"),
     ("api-ms-win-core-synch-l1-1-0.dll", "CreateMutexW"),
     ("api-ms-win-core-synch-l1-1-0.dll", "OpenMutexW"),
-    ("api-ms-win-core-synch-l1-1-0.dll", "AcquireSRWLockExclusive"),
-    ("api-ms-win-core-synch-l1-1-0.dll", "ReleaseSRWLockExclusive"),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "AcquireSRWLockExclusive",
+    ),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "ReleaseSRWLockExclusive",
+    ),
     ("api-ms-win-core-synch-l1-1-0.dll", "ResetEvent"),
     ("api-ms-win-core-synch-l1-1-0.dll", "LeaveCriticalSection"),
     ("api-ms-win-core-synch-l1-1-0.dll", "EnterCriticalSection"),
-    ("api-ms-win-core-synch-l1-1-0.dll", "TryEnterCriticalSection"),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "TryEnterCriticalSection",
+    ),
     ("api-ms-win-core-synch-l1-1-0.dll", "ReleaseSRWLockShared"),
     ("api-ms-win-core-synch-l1-1-0.dll", "AcquireSRWLockShared"),
     ("api-ms-win-core-synch-l1-1-0.dll", "SleepEx"),
@@ -148,7 +259,10 @@ const IMPORTS: &[(&str, &str)] = &[
     ("api-ms-win-core-synch-l1-1-0.dll", "CreateSemaphoreExW"),
     ("api-ms-win-core-synch-l1-1-0.dll", "CreateEventA"),
     ("api-ms-win-core-synch-l1-1-0.dll", "ReleaseSemaphore"),
-    ("api-ms-win-core-synch-l1-1-0.dll", "InitializeCriticalSection"),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "InitializeCriticalSection",
+    ),
     ("api-ms-win-core-synch-l1-1-0.dll", "CreateEventW"),
     ("api-ms-win-core-synch-l1-1-0.dll", "InitializeSRWLock"),
     ("api-ms-win-core-heap-l1-1-0.dll", "HeapFree"),
@@ -157,47 +271,149 @@ const IMPORTS: &[(&str, &str)] = &[
     ("api-ms-win-core-errorhandling-l1-1-0.dll", "SetLastError"),
     ("api-ms-win-core-errorhandling-l1-1-0.dll", "GetLastError"),
     ("api-ms-win-core-errorhandling-l1-1-0.dll", "RaiseException"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsSubstring"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsTrimStringStart"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsTrimStringEnd"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsCompareStringOrdinal"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsCreateString"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsConcatString"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsDeleteString"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsGetStringRawBuffer"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsPromoteStringBuffer"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsStringHasEmbeddedNull"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsDuplicateString"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsIsStringEmpty"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsGetStringLen"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsCreateStringReference"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsSubstringWithSpecifiedLength"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsPreallocateStringBuffer"),
-    ("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsDeleteStringBuffer"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "GetExitCodeProcess"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcess"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "ProcessIdToSessionId"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "SwitchToThread"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentThreadId"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcessId"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "TerminateProcess"),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsSubstring",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsTrimStringStart",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsTrimStringEnd",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsCompareStringOrdinal",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsCreateString",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsConcatString",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsDeleteString",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsGetStringRawBuffer",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsPromoteStringBuffer",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsStringHasEmbeddedNull",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsDuplicateString",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsIsStringEmpty",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsGetStringLen",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsCreateStringReference",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsSubstringWithSpecifiedLength",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsPreallocateStringBuffer",
+    ),
+    (
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+        "WindowsDeleteStringBuffer",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "GetExitCodeProcess",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "GetCurrentProcess",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "ProcessIdToSessionId",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "SwitchToThread",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "GetCurrentThreadId",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "GetCurrentProcessId",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "TerminateProcess",
+    ),
     ("api-ms-win-core-processthreads-l1-1-0.dll", "QueueUserAPC"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "CreateProcessW"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentThread"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "OpenProcessToken"),
-    ("api-ms-win-core-processthreads-l1-1-0.dll", "OpenThreadToken"),
-    ("api-ms-win-core-processenvironment-l1-1-0.dll", "SearchPathW"),
-    ("api-ms-win-core-processenvironment-l1-1-0.dll", "GetCurrentDirectoryW"),
-    ("api-ms-win-core-processenvironment-l1-1-0.dll", "GetCommandLineW"),
-    ("api-ms-win-core-processenvironment-l1-1-0.dll", "ExpandEnvironmentStringsW"),
-    ("api-ms-win-core-processenvironment-l1-1-0.dll", "SetCurrentDirectoryW"),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "CreateProcessW",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "GetCurrentThread",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "OpenProcessToken",
+    ),
+    (
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "OpenThreadToken",
+    ),
+    (
+        "api-ms-win-core-processenvironment-l1-1-0.dll",
+        "SearchPathW",
+    ),
+    (
+        "api-ms-win-core-processenvironment-l1-1-0.dll",
+        "GetCurrentDirectoryW",
+    ),
+    (
+        "api-ms-win-core-processenvironment-l1-1-0.dll",
+        "GetCommandLineW",
+    ),
+    (
+        "api-ms-win-core-processenvironment-l1-1-0.dll",
+        "ExpandEnvironmentStringsW",
+    ),
+    (
+        "api-ms-win-core-processenvironment-l1-1-0.dll",
+        "SetCurrentDirectoryW",
+    ),
     ("api-ms-win-core-com-l1-1-0.dll", "PropVariantClear"),
     ("api-ms-win-core-com-l1-1-0.dll", "CLSIDFromString"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoTaskMemFree"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoGetMalloc"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoRevertToSelf"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoCreateInstanceEx"),
-    ("api-ms-win-core-com-l1-1-0.dll", "CoCreateFreeThreadedMarshaler"),
+    (
+        "api-ms-win-core-com-l1-1-0.dll",
+        "CoCreateFreeThreadedMarshaler",
+    ),
     ("api-ms-win-core-com-l1-1-0.dll", "CoGetApartmentType"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoEnableCallCancellation"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoCancelCall"),
@@ -213,45 +429,99 @@ const IMPORTS: &[(&str, &str)] = &[
     ("api-ms-win-core-com-l1-1-0.dll", "CoUninitialize"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoSetProxyBlanket"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoCreateGuid"),
-    ("api-ms-win-core-com-l1-1-0.dll", "CoDisableCallCancellation"),
+    (
+        "api-ms-win-core-com-l1-1-0.dll",
+        "CoDisableCallCancellation",
+    ),
     ("api-ms-win-core-com-l1-1-0.dll", "CoImpersonateClient"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoGetCallContext"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoIncrementMTAUsage"),
     ("api-ms-win-core-com-l1-1-0.dll", "IIDFromString"),
     ("api-ms-win-core-com-l1-1-0.dll", "CoWaitForMultipleHandles"),
-    ("api-ms-win-core-winrt-error-l1-1-0.dll", "GetRestrictedErrorInfo"),
+    (
+        "api-ms-win-core-winrt-error-l1-1-0.dll",
+        "GetRestrictedErrorInfo",
+    ),
     ("api-ms-win-core-winrt-error-l1-1-0.dll", "RoTransformError"),
-    ("api-ms-win-core-winrt-error-l1-1-0.dll", "SetRestrictedErrorInfo"),
-    ("api-ms-win-core-winrt-error-l1-1-0.dll", "RoOriginateErrorW"),
+    (
+        "api-ms-win-core-winrt-error-l1-1-0.dll",
+        "SetRestrictedErrorInfo",
+    ),
+    (
+        "api-ms-win-core-winrt-error-l1-1-0.dll",
+        "RoOriginateErrorW",
+    ),
     ("api-ms-win-core-winrt-error-l1-1-0.dll", "RoOriginateError"),
-    ("api-ms-win-eventing-provider-l1-1-0.dll", "EventSetInformation"),
-    ("api-ms-win-eventing-provider-l1-1-0.dll", "EventWriteTransfer"),
+    (
+        "api-ms-win-eventing-provider-l1-1-0.dll",
+        "EventSetInformation",
+    ),
+    (
+        "api-ms-win-eventing-provider-l1-1-0.dll",
+        "EventWriteTransfer",
+    ),
     ("api-ms-win-eventing-provider-l1-1-0.dll", "EventWriteEx"),
     ("api-ms-win-eventing-provider-l1-1-0.dll", "EventUnregister"),
     ("api-ms-win-eventing-provider-l1-1-0.dll", "EventRegister"),
-    ("api-ms-win-eventing-provider-l1-1-0.dll", "EventActivityIdControl"),
-    ("api-ms-win-eventing-classicprovider-l1-1-0.dll", "UnregisterTraceGuids"),
-    ("api-ms-win-eventing-classicprovider-l1-1-0.dll", "GetTraceLoggerHandle"),
-    ("api-ms-win-eventing-classicprovider-l1-1-0.dll", "GetTraceEnableFlags"),
-    ("api-ms-win-eventing-classicprovider-l1-1-0.dll", "TraceMessage"),
-    ("api-ms-win-eventing-classicprovider-l1-1-0.dll", "RegisterTraceGuidsW"),
-    ("api-ms-win-eventing-classicprovider-l1-1-0.dll", "GetTraceEnableLevel"),
+    (
+        "api-ms-win-eventing-provider-l1-1-0.dll",
+        "EventActivityIdControl",
+    ),
+    (
+        "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "UnregisterTraceGuids",
+    ),
+    (
+        "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "GetTraceLoggerHandle",
+    ),
+    (
+        "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "GetTraceEnableFlags",
+    ),
+    (
+        "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "TraceMessage",
+    ),
+    (
+        "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "RegisterTraceGuidsW",
+    ),
+    (
+        "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "GetTraceEnableLevel",
+    ),
     ("api-ms-win-core-winrt-l1-1-0.dll", "RoActivateInstance"),
     ("api-ms-win-core-winrt-l1-1-0.dll", "RoGetActivationFactory"),
     ("api-ms-win-core-winrt-l1-1-0.dll", "RoInitialize"),
     ("api-ms-win-core-winrt-l1-1-0.dll", "RoUninitialize"),
-    ("api-ms-win-appmodel-runtime-l1-1-3.dll", "GetCurrentPackagePath2"),
+    (
+        "api-ms-win-appmodel-runtime-l1-1-3.dll",
+        "GetCurrentPackagePath2",
+    ),
     ("dxgi.dll", "CreateDXGIFactory2"),
     ("api-ms-win-core-processthreads-l1-1-1.dll", "OpenProcess"),
     ("api-ms-win-core-localization-l1-2-0.dll", "GetUserGeoID"),
     ("api-ms-win-core-localization-l1-2-0.dll", "FormatMessageW"),
-    ("api-ms-win-core-localization-l1-2-0.dll", "GetUserDefaultLocaleName"),
+    (
+        "api-ms-win-core-localization-l1-2-0.dll",
+        "GetUserDefaultLocaleName",
+    ),
     ("api-ms-win-core-localization-l1-2-0.dll", "GetCPInfo"),
     ("api-ms-win-core-localization-l1-2-0.dll", "GetGeoInfoW"),
     ("api-ms-win-core-localization-l1-2-0.dll", "LCMapStringEx"),
-    ("api-ms-win-core-winrt-error-l1-1-1.dll", "RoReportFailedDelegate"),
-    ("api-ms-win-core-winrt-error-l1-1-1.dll", "RoGetMatchingRestrictedErrorInfo"),
-    ("api-ms-win-core-winrt-error-l1-1-1.dll", "IsErrorPropagationEnabled"),
+    (
+        "api-ms-win-core-winrt-error-l1-1-1.dll",
+        "RoReportFailedDelegate",
+    ),
+    (
+        "api-ms-win-core-winrt-error-l1-1-1.dll",
+        "RoGetMatchingRestrictedErrorInfo",
+    ),
+    (
+        "api-ms-win-core-winrt-error-l1-1-1.dll",
+        "IsErrorPropagationEnabled",
+    ),
     ("api-ms-win-core-debug-l1-1-0.dll", "DebugBreak"),
     ("api-ms-win-core-debug-l1-1-0.dll", "OutputDebugStringA"),
     ("api-ms-win-core-debug-l1-1-0.dll", "IsDebuggerPresent"),
@@ -261,30 +531,69 @@ const IMPORTS: &[(&str, &str)] = &[
     ("api-ms-win-core-handle-l1-1-0.dll", "CloseHandle"),
     ("api-ms-win-core-util-l1-1-0.dll", "EncodePointer"),
     ("api-ms-win-core-util-l1-1-0.dll", "DecodePointer"),
-    ("api-ms-win-appmodel-runtime-l1-1-0.dll", "GetCurrentPackageFamilyName"),
-    ("api-ms-win-appmodel-runtime-l1-1-0.dll", "GetCurrentPackageFullName"),
-    ("api-ms-win-appmodel-runtime-l1-1-0.dll", "PackageNameAndPublisherIdFromFamilyName"),
-    ("api-ms-win-appmodel-runtime-l1-1-0.dll", "GetCurrentPackagePath"),
-    ("api-ms-win-appmodel-runtime-l1-1-0.dll", "GetCurrentPackageId"),
-    ("api-ms-win-appmodel-runtime-l1-1-0.dll", "PackageFamilyNameFromFullName"),
+    (
+        "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "GetCurrentPackageFamilyName",
+    ),
+    (
+        "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "GetCurrentPackageFullName",
+    ),
+    (
+        "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "PackageNameAndPublisherIdFromFamilyName",
+    ),
+    (
+        "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "GetCurrentPackagePath",
+    ),
+    (
+        "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "GetCurrentPackageId",
+    ),
+    (
+        "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "PackageFamilyNameFromFullName",
+    ),
     ("api-ms-win-core-string-l1-1-0.dll", "CompareStringEx"),
     ("api-ms-win-core-string-l1-1-0.dll", "CompareStringW"),
     ("api-ms-win-core-string-l1-1-0.dll", "CompareStringOrdinal"),
     ("api-ms-win-core-string-l1-1-0.dll", "WideCharToMultiByte"),
     ("api-ms-win-core-string-l1-1-0.dll", "MultiByteToWideChar"),
-    ("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceFrequency"),
-    ("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceCounter"),
+    (
+        "api-ms-win-core-profile-l1-1-0.dll",
+        "QueryPerformanceFrequency",
+    ),
+    (
+        "api-ms-win-core-profile-l1-1-0.dll",
+        "QueryPerformanceCounter",
+    ),
     ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetTickCount64"),
     ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetTickCount"),
     ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTime"),
-    ("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTimeAsFileTime"),
-    ("api-ms-win-core-interlocked-l1-1-0.dll", "InterlockedFlushSList"),
-    ("api-ms-win-core-interlocked-l1-1-0.dll", "InterlockedPushEntrySList"),
-    ("api-ms-win-core-interlocked-l1-1-0.dll", "InitializeSListHead"),
+    (
+        "api-ms-win-core-sysinfo-l1-1-0.dll",
+        "GetSystemTimeAsFileTime",
+    ),
+    (
+        "api-ms-win-core-interlocked-l1-1-0.dll",
+        "InterlockedFlushSList",
+    ),
+    (
+        "api-ms-win-core-interlocked-l1-1-0.dll",
+        "InterlockedPushEntrySList",
+    ),
+    (
+        "api-ms-win-core-interlocked-l1-1-0.dll",
+        "InitializeSListHead",
+    ),
     ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlUnwindEx"),
     ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlUnwind"),
     ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlPcToFileHeader"),
-    ("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlLookupFunctionEntry"),
+    (
+        "api-ms-win-core-rtlsupport-l1-1-0.dll",
+        "RtlLookupFunctionEntry",
+    ),
     ("api-ms-win-core-fibers-l1-1-0.dll", "FlsGetValue"),
     ("api-ms-win-core-fibers-l1-1-0.dll", "FlsSetValue"),
     ("api-ms-win-core-fibers-l1-1-0.dll", "FlsAlloc"),
@@ -382,9 +691,15 @@ const IMPORTS: &[(&str, &str)] = &[
     ("oleaut32.dll", "SysFreeString"),
     ("oleaut32.dll", "SafeArrayGetElement"),
     ("oleaut32.dll", "SysAllocString"),
-    ("api-ms-win-core-psapi-l1-1-0.dll", "K32GetProcessImageFileNameW"),
+    (
+        "api-ms-win-core-psapi-l1-1-0.dll",
+        "K32GetProcessImageFileNameW",
+    ),
     ("api-ms-win-core-psapi-l1-1-0.dll", "K32EnumProcesses"),
-    ("api-ms-win-core-sysinfo-l1-2-0.dll", "GetSystemTimePreciseAsFileTime"),
+    (
+        "api-ms-win-core-sysinfo-l1-2-0.dll",
+        "GetSystemTimePreciseAsFileTime",
+    ),
     ("api-ms-win-core-memory-l1-1-0.dll", "UnmapViewOfFile"),
     ("api-ms-win-core-memory-l1-1-0.dll", "OpenFileMappingW"),
     ("api-ms-win-core-memory-l1-1-0.dll", "MapViewOfFile"),
@@ -392,8 +707,14 @@ const IMPORTS: &[(&str, &str)] = &[
     ("api-ms-win-core-heap-l2-1-0.dll", "LocalAlloc"),
     ("api-ms-win-core-heap-l2-1-0.dll", "GlobalFree"),
     ("api-ms-win-core-heap-l2-1-0.dll", "LocalFree"),
-    ("api-ms-win-security-sddl-l1-1-0.dll", "ConvertStringSecurityDescriptorToSecurityDescriptorW"),
-    ("api-ms-win-security-sddl-l1-1-0.dll", "ConvertSidToStringSidW"),
+    (
+        "api-ms-win-security-sddl-l1-1-0.dll",
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+    ),
+    (
+        "api-ms-win-security-sddl-l1-1-0.dll",
+        "ConvertSidToStringSidW",
+    ),
     ("crypt32.dll", "CertCloseStore"),
     ("crypt32.dll", "CryptMsgGetParam"),
     ("crypt32.dll", "CertFindCertificateInStore"),
@@ -410,12 +731,27 @@ const IMPORTS: &[(&str, &str)] = &[
     ("crypt32.dll", "CryptMsgClose"),
     ("crypt32.dll", "CryptQueryObject"),
     ("wintrust.dll", "WinVerifyTrust"),
-    ("api-ms-win-core-timezone-l1-1-0.dll", "SystemTimeToFileTime"),
-    ("api-ms-win-core-timezone-l1-1-0.dll", "FileTimeToSystemTime"),
+    (
+        "api-ms-win-core-timezone-l1-1-0.dll",
+        "SystemTimeToFileTime",
+    ),
+    (
+        "api-ms-win-core-timezone-l1-1-0.dll",
+        "FileTimeToSystemTime",
+    ),
     ("api-ms-win-core-synch-l1-2-1.dll", "WaitForMultipleObjects"),
-    ("api-ms-win-core-realtime-l1-1-1.dll", "QueryInterruptTimePrecise"),
-    ("api-ms-win-core-windowserrorreporting-l1-1-0.dll", "WerRegisterMemoryBlock"),
-    ("api-ms-win-core-windowserrorreporting-l1-1-0.dll", "WerUnregisterMemoryBlock"),
+    (
+        "api-ms-win-core-realtime-l1-1-1.dll",
+        "QueryInterruptTimePrecise",
+    ),
+    (
+        "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+        "WerRegisterMemoryBlock",
+    ),
+    (
+        "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+        "WerUnregisterMemoryBlock",
+    ),
     ("api-ms-win-core-com-l1-1-1.dll", "RoGetAgileReference"),
     ("bcrypt.dll", "BCryptOpenAlgorithmProvider"),
     ("bcrypt.dll", "BCryptCloseAlgorithmProvider"),
@@ -432,12 +768,24 @@ const IMPORTS: &[(&str, &str)] = &[
     ("bcrypt.dll", "BCryptGetProperty"),
     ("bcrypt.dll", "BCryptFinishHash"),
     ("api-ms-win-core-url-l1-1-0.dll", "UrlEscapeW"),
-    ("api-ms-win-core-threadpool-legacy-l1-1-0.dll", "CreateTimerQueueTimer"),
-    ("api-ms-win-core-threadpool-legacy-l1-1-0.dll", "QueueUserWorkItem"),
-    ("api-ms-win-core-threadpool-legacy-l1-1-0.dll", "DeleteTimerQueueTimer"),
+    (
+        "api-ms-win-core-threadpool-legacy-l1-1-0.dll",
+        "CreateTimerQueueTimer",
+    ),
+    (
+        "api-ms-win-core-threadpool-legacy-l1-1-0.dll",
+        "QueueUserWorkItem",
+    ),
+    (
+        "api-ms-win-core-threadpool-legacy-l1-1-0.dll",
+        "DeleteTimerQueueTimer",
+    ),
     ("api-ms-win-security-base-l1-1-0.dll", "GetTokenInformation"),
     ("api-ms-win-security-base-l1-1-0.dll", "DuplicateTokenEx"),
-    ("api-ms-win-security-base-l1-1-0.dll", "ImpersonateLoggedOnUser"),
+    (
+        "api-ms-win-security-base-l1-1-0.dll",
+        "ImpersonateLoggedOnUser",
+    ),
     ("api-ms-win-security-base-l1-1-0.dll", "RevertToSelf"),
     ("api-ms-win-security-base-l1-1-0.dll", "CreateWellKnownSid"),
     ("rpcrt4.dll", "UuidCreate"),
@@ -474,18 +822,45 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetAdaptersAddresses"),
     ("iphlpapi.dll", "ConvertInterfaceLuidToGuid"),
     ("iphlpapi.dll", "ConvertInterfaceIndexToLuid"),
-    ("api-ms-win-core-kernel32-legacy-l1-1-0.dll", "GetComputerNameW"),
-    ("api-ms-win-security-lsalookup-l2-1-0.dll", "LookupAccountNameW"),
-    ("api-ms-win-core-kernel32-legacy-l1-1-1.dll", "PowerSetRequest"),
-    ("api-ms-win-core-kernel32-legacy-l1-1-1.dll", "PowerClearRequest"),
-    ("api-ms-win-core-kernel32-legacy-l1-1-1.dll", "PowerCreateRequest"),
+    (
+        "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
+        "GetComputerNameW",
+    ),
+    (
+        "api-ms-win-security-lsalookup-l2-1-0.dll",
+        "LookupAccountNameW",
+    ),
+    (
+        "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+        "PowerSetRequest",
+    ),
+    (
+        "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+        "PowerClearRequest",
+    ),
+    (
+        "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+        "PowerCreateRequest",
+    ),
     ("userenv.dll", "GetUserProfileDirectoryW"),
     ("api-ms-win-core-registry-l2-1-0.dll", "RegDeleteKeyW"),
-    ("api-ms-win-core-registry-l1-1-2.dll", "RegQueryMultipleValuesW"),
-    ("api-ms-win-core-winrt-robuffer-l1-1-0.dll", "RoGetBufferMarshaler"),
+    (
+        "api-ms-win-core-registry-l1-1-2.dll",
+        "RegQueryMultipleValuesW",
+    ),
+    (
+        "api-ms-win-core-winrt-robuffer-l1-1-0.dll",
+        "RoGetBufferMarshaler",
+    ),
     ("api-ms-win-core-registry-l1-1-1.dll", "RegSetKeyValueW"),
-    ("api-ms-win-core-delayload-l1-1-1.dll", "ResolveDelayLoadedAPI"),
-    ("api-ms-win-core-delayload-l1-1-0.dll", "DelayLoadFailureHook"),
+    (
+        "api-ms-win-core-delayload-l1-1-1.dll",
+        "ResolveDelayLoadedAPI",
+    ),
+    (
+        "api-ms-win-core-delayload-l1-1-0.dll",
+        "DelayLoadFailureHook",
+    ),
     ("gdiplus.dll", "GdipGetImageHeight"),
     ("gdiplus.dll", "GdipGetImageWidth"),
     ("gdiplus.dll", "GdipCloneImage"),
@@ -495,8 +870,14 @@ const IMPORTS: &[(&str, &str)] = &[
     ("gdiplus.dll", "GdipFree"),
     ("gdiplus.dll", "GdipAlloc"),
     ("api-ms-win-core-shlwapi-legacy-l1-1-0.dll", "PathIsUNCW"),
-    ("api-ms-win-shcore-stream-l1-1-0.dll", "SHCreateStreamOnFileW"),
-    ("api-ms-win-security-credentials-l1-1-0.dll", "CredEnumerateW"),
+    (
+        "api-ms-win-shcore-stream-l1-1-0.dll",
+        "SHCreateStreamOnFileW",
+    ),
+    (
+        "api-ms-win-security-credentials-l1-1-0.dll",
+        "CredEnumerateW",
+    ),
     ("api-ms-win-security-credentials-l1-1-0.dll", "CredDeleteW"),
     ("api-ms-win-security-credentials-l1-1-0.dll", "CredWriteW"),
     ("api-ms-win-security-credentials-l1-1-0.dll", "CredFree"),
@@ -528,7 +909,8 @@ fn inventory_runtime26100() {
             None => {
                 missing += 1;
                 *by_module.entry(module).or_default() += 1;
-                let mut candidates: Vec<_> = registry.iter_resolution_keys()
+                let mut candidates: Vec<_> = registry
+                    .iter_resolution_keys()
                     .filter(|(_, key, d)| *key == &name && d.status != ServiceStatus::Stub)
                     .map(|(m, _, _)| m)
                     .collect();
@@ -543,7 +925,8 @@ fn inventory_runtime26100() {
     }
     println!(
         "[inventory] total={} implemented={implemented} partial={partial} data={data} stub={stub} missing={missing} unresolved={}",
-        IMPORTS.len(), stub + missing
+        IMPORTS.len(),
+        stub + missing
     );
     assert_eq!(IMPORTS.len(), 490);
     assert_eq!(implemented + partial + stub + missing + data, IMPORTS.len());

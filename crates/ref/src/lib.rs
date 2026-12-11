@@ -47,8 +47,15 @@ mod tests {
         // bits 17-24 are an SGPR index); v_mov_b32 v2, s9;
         // buffer_store_dword v0, v2, s[0:3], 0; s_endpgm.
         let code = [
-            0xe030_2000, 0x8000_0100, 0xbf8c_3f70, 0x7e12_0501, 0x7e04_0209, 0xe070_2000, 0x8001_0200,
-            0xbbfd_0000, 0xbf81_0000,
+            0xe030_2000,
+            0x8000_0100,
+            0xbf8c_3f70,
+            0x7e12_0501,
+            0x7e04_0209,
+            0xe070_2000,
+            0x8001_0200,
+            0xbbfd_0000,
+            0xbf81_0000,
         ]
         .into_iter()
         .flat_map(u32::to_le_bytes)

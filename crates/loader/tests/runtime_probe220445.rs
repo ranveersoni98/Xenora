@@ -169,7 +169,11 @@ fn xmem_default_allocation_round_trips_and_frees_once() {
     assert!(title_used >= 8192, "xmem allocation counted: {title_used}");
     assert!(title_used < 14_495_514_624);
     assert_eq!(guest.u64_at(BUFFER + 0x10), 0, "tools_limit unmodelled");
-    assert_eq!(guest.u64_at(BUFFER + 0x28), 10_737_418_240, "gpu_optimal_limit");
+    assert_eq!(
+        guest.u64_at(BUFFER + 0x28),
+        10_737_418_240,
+        "gpu_optimal_limit"
+    );
     assert_eq!(guest.call("XMemGetWorkingSetStatistics", &[0, 0]), 0);
 
     assert_eq!(guest.call("XMemFreeDefault", &[base, 0]), 0);
@@ -190,7 +194,10 @@ fn unhandled_exception_filter_selects_execute_handler_and_faults_on_null() {
     // designated test is runtime_errors::
     // the_error_reporting_tail_answers_its_constant_zero.
     guest.memory.write_u64(SCRATCH, SCRATCH + 0x100).unwrap();
-    guest.memory.write_u64(SCRATCH + 8, SCRATCH + 0x400).unwrap();
+    guest
+        .memory
+        .write_u64(SCRATCH + 8, SCRATCH + 0x400)
+        .unwrap();
     assert_eq!(guest.call("UnhandledExceptionFilter", &[SCRATCH]), 1);
     assert!(matches!(
         guest.fails("UnhandledExceptionFilter", &[0]),

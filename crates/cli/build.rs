@@ -31,5 +31,8 @@ fn main() {
         "cargo:rustc-env=XENORA_BUILD_DIRTY={}",
         if dirty { "true" } else { "false" }
     );
-    println!("cargo:rerun-if-changed={}", root.join(".git/HEAD").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join(".git/HEAD").display()
+    );
 }

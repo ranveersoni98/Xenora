@@ -86,22 +86,8 @@ fn committed(
 fn check39_placed_alias_second_map_in_one_reservation_is_named_rejection() {
     let mut ctx = GraphicsContext::new();
     let device = ctx.create_device().unwrap();
-    let buf_a = committed(
-        &mut ctx,
-        device,
-        0x4_0000,
-        ResourceStates::COMMON,
-        None,
-    )
-    .unwrap();
-    let buf_b = committed(
-        &mut ctx,
-        device,
-        0x1000,
-        ResourceStates::COMMON,
-        None,
-    )
-    .unwrap();
+    let buf_a = committed(&mut ctx, device, 0x4_0000, ResourceStates::COMMON, None).unwrap();
+    let buf_b = committed(&mut ctx, device, 0x1000, ResourceStates::COMMON, None).unwrap();
 
     let base = 0x3_0000_0000u64;
     ctx.reserve_gpu_address(device, base, 0x4_0000).unwrap();
@@ -223,9 +209,7 @@ fn check40_custom_write_back_unrepresentable_readback_control_coherent() {
         .unwrap();
     assert_eq!(
         ctx.frame_map(default),
-        Err(FrameError::Invalid(
-            "only upload and readback buffers map"
-        ))
+        Err(FrameError::Invalid("only upload and readback buffers map"))
     );
 }
 
@@ -247,14 +231,7 @@ fn check40_guest_backed_copy_dest_recorded_copy_is_named_rejection() {
     let list = ctx
         .create_command_list(device, allocator, CommandListType::Direct)
         .unwrap();
-    let src = committed(
-        &mut ctx,
-        device,
-        0x1000,
-        ResourceStates::COPY_SOURCE,
-        None,
-    )
-    .unwrap();
+    let src = committed(&mut ctx, device, 0x1000, ResourceStates::COPY_SOURCE, None).unwrap();
     let dst = committed(
         &mut ctx,
         device,

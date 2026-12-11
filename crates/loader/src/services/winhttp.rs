@@ -107,39 +107,68 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     // PHOENIX 207: query the configured constant PAC subset, or report the
     // documented discovery/download failure without inventing a proxy result.
-    let pac=Arc::clone(state);
-    registry.register_with_status(MODULE,"WinHttpGetProxyForUrl",ServiceStatus::Partial,move |a,c,m|{
-        let teb=c.gs_base;
-        {
-            let t=pac.winhttp.lock().expect("WinHTTP handle table");
-            match t.kind(a.rcx) {
-                None=>return pac.fail(teb,ERROR_INVALID_HANDLE,0),
-                Some(HandleKind::Session{..})=>{},
-                _=>return pac.fail(teb,ERROR_WINHTTP_INCORRECT_HANDLE_TYPE,0),
+    let pac = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "WinHttpGetProxyForUrl",
+        ServiceStatus::Partial,
+        move |a, c, m| {
+            let teb = c.gs_base;
+            {
+                let t = pac.winhttp.lock().expect("WinHTTP handle table");
+                match t.kind(a.rcx) {
+                    None => return pac.fail(teb, ERROR_INVALID_HANDLE, 0),
+                    Some(HandleKind::Session { .. }) => {}
+                    _ => return pac.fail(teb, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, 0),
+                }
             }
-        }
-        let target=match read_wide_string(m,a.rdx,2049) {Ok(s) if pac_url207(&s)=>s,_=>return pac.fail(teb,ERROR_WINHTTP_INVALID_URL,0)};
-        let _=target;
-        if a.r8==0 || a.r9==0 || !m.can_read(a.r8,32) || !m.can_write(a.r9,24) {return pac.fail(teb,ERROR_INVALID_PARAMETER,0);}
-        let mut opt=[0u8;32];m.read_bytes(a.r8,&mut opt).map_err(ExitReason::MemoryFault)?;
-        let flags=u32::from_le_bytes(opt[0..4].try_into().unwrap());
-        let detect=u32::from_le_bytes(opt[4..8].try_into().unwrap());
-        let config=u64::from_le_bytes(opt[8..16].try_into().unwrap());
-        if opt[16..28].iter().any(|&v|v!=0) || flags==0 || flags & !3 !=0
-            || (flags&1!=0 && (detect==0 || detect&!3!=0)) || (flags&1==0 && detect!=0)
-            || (flags&2!=0 && config==0) || (flags&2==0 && config!=0) {
-            return pac.fail(teb,ERROR_INVALID_PARAMETER,0);
-        }
-        if flags&2==0 {return pac.fail(teb,12180,0);}
-        let url=match read_wide_string(m,config,2049) {Ok(s) if pac_url207(&s)=>s,_=>return pac.fail(teb,ERROR_WINHTTP_INVALID_URL,0)};
-        // Explicitly supplied PAC may be used after failed auto-discovery.
-        if !pac.winhttp.lock().expect("WinHTTP handle table").pac207.contains_key(&url) {return pac.fail(teb,12167,0);}
-        let mut out=[0u8;24];out[..4].copy_from_slice(&WINHTTP_ACCESS_TYPE_NO_PROXY.to_le_bytes());
-        m.write_bytes(a.r9,&out).map_err(ExitReason::MemoryFault)?;
-        Ok(1)
-    });
-
-
+            let target = match read_wide_string(m, a.rdx, 2049) {
+                Ok(s) if pac_url207(&s) => s,
+                _ => return pac.fail(teb, ERROR_WINHTTP_INVALID_URL, 0),
+            };
+            let _ = target;
+            if a.r8 == 0 || a.r9 == 0 || !m.can_read(a.r8, 32) || !m.can_write(a.r9, 24) {
+                return pac.fail(teb, ERROR_INVALID_PARAMETER, 0);
+            }
+            let mut opt = [0u8; 32];
+            m.read_bytes(a.r8, &mut opt)
+                .map_err(ExitReason::MemoryFault)?;
+            let flags = u32::from_le_bytes(opt[0..4].try_into().unwrap());
+            let detect = u32::from_le_bytes(opt[4..8].try_into().unwrap());
+            let config = u64::from_le_bytes(opt[8..16].try_into().unwrap());
+            if opt[16..28].iter().any(|&v| v != 0)
+                || flags == 0
+                || flags & !3 != 0
+                || (flags & 1 != 0 && (detect == 0 || detect & !3 != 0))
+                || (flags & 1 == 0 && detect != 0)
+                || (flags & 2 != 0 && config == 0)
+                || (flags & 2 == 0 && config != 0)
+            {
+                return pac.fail(teb, ERROR_INVALID_PARAMETER, 0);
+            }
+            if flags & 2 == 0 {
+                return pac.fail(teb, 12180, 0);
+            }
+            let url = match read_wide_string(m, config, 2049) {
+                Ok(s) if pac_url207(&s) => s,
+                _ => return pac.fail(teb, ERROR_WINHTTP_INVALID_URL, 0),
+            };
+            // Explicitly supplied PAC may be used after failed auto-discovery.
+            if !pac
+                .winhttp
+                .lock()
+                .expect("WinHTTP handle table")
+                .pac207
+                .contains_key(&url)
+            {
+                return pac.fail(teb, 12167, 0);
+            }
+            let mut out = [0u8; 24];
+            out[..4].copy_from_slice(&WINHTTP_ACCESS_TYPE_NO_PROXY.to_le_bytes());
+            m.write_bytes(a.r9, &out).map_err(ExitReason::MemoryFault)?;
+            Ok(1)
+        },
+    );
 
     let open = Arc::clone(state);
     registry.register_with_status(

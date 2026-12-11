@@ -19,7 +19,10 @@ const IMPORTS: &[(&str, &str)] = &[
 #[ignore = "pending correction of XMemGetWorkingSetStatistics in the claimed service registry"]
 fn working_set_flags_are_not_treated_as_an_output_pointer() {
     let mut guest = Guest::new(IMPORTS, &[]);
-    guest.memory.write_u64(SCRATCH, 0xfeed_face_cafe_beef).unwrap();
+    guest
+        .memory
+        .write_u64(SCRATCH, 0xfeed_face_cafe_beef)
+        .unwrap();
     // Oracle reports RCX as flags and RDX as output. The primary page is
     // inaccessible, so this remains a proposed, ignored regression witness.
     assert_eq!(guest.call("XMemGetWorkingSetStatistics", &[1, SCRATCH]), 0);

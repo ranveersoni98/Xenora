@@ -106,10 +106,7 @@ fn pipeline_stream(layout_pointer: u64) -> Vec<u8> {
             SubobjectKind::RenderTargetFormats,
             &render_target_formats_payload(&[28]),
         )
-        .subobject(
-            SubobjectKind::DepthStencilFormat,
-            &0u32.to_le_bytes(),
-        )
+        .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
         .build()
 }
 
@@ -123,16 +120,10 @@ fn native_code(stage: ShaderStage, code: &[u8]) -> Vec<u8> {
         Some(code),
         "the ingested native program must be the authored one"
     );
-    shader
-        .code(stage)
-        .expect("a native program")
-        .to_vec()
+    shader.code(stage).expect("a native program").to_vec()
 }
 
-fn backend(
-    graphics: &mut GraphicsContext,
-    gpu: Arc<NativeCompute>,
-) {
+fn backend(graphics: &mut GraphicsContext, gpu: Arc<NativeCompute>) {
     let compile_gpu = Arc::clone(&gpu);
     graphics.set_rdna2_abi_pipeline_backend(
         move |vs, ps, abi| {
@@ -278,9 +269,7 @@ fn authored_container_reaches_a_native_metal_frame() {
             3,
         )
         .expect("record the explicit-ABI draw");
-    graphics
-        .close_command_list(list)
-        .expect("close the list");
+    graphics.close_command_list(list).expect("close the list");
     let memory = xenora_loader::memory::GuestMemory::new();
     graphics
         .execute_command_list(queue, list, &memory)
@@ -294,7 +283,11 @@ fn authored_container_reaches_a_native_metal_frame() {
         let at = (y * 4 + x) * 4;
         pixels[at..at + 4].try_into().unwrap()
     };
-    assert_eq!(pixel(0, 0), CLEAR, "an uncovered pixel keeps the clear colour");
+    assert_eq!(
+        pixel(0, 0),
+        CLEAR,
+        "an uncovered pixel keeps the clear colour"
+    );
     assert_eq!(
         pixel(2, 2),
         EXPECTED_PIXEL,

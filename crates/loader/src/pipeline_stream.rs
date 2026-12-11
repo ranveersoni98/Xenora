@@ -179,7 +179,9 @@ impl fmt::Display for PipelineError {
 impl std::error::Error for PipelineError {}
 
 fn word(bytes: &[u8], at: usize) -> Result<u32, PipelineError> {
-    let end = at.checked_add(4).ok_or(PipelineError::OutOfRange("field"))?;
+    let end = at
+        .checked_add(4)
+        .ok_or(PipelineError::OutOfRange("field"))?;
     let raw: [u8; 4] = bytes
         .get(at..end)
         .ok_or(PipelineError::Truncated("field"))?
@@ -189,7 +191,9 @@ fn word(bytes: &[u8], at: usize) -> Result<u32, PipelineError> {
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> Result<u64, PipelineError> {
-    let end = at.checked_add(8).ok_or(PipelineError::OutOfRange("field"))?;
+    let end = at
+        .checked_add(8)
+        .ok_or(PipelineError::OutOfRange("field"))?;
     let raw: [u8; 8] = bytes
         .get(at..end)
         .ok_or(PipelineError::Truncated("field"))?
@@ -221,8 +225,7 @@ impl<'a> PipelineStream<'a> {
                 return Err(PipelineError::NotAligned);
             }
             let raw = word(bytes, offset)?;
-            let kind = SubobjectKind::from_raw(raw)
-                .ok_or(PipelineError::UnknownSubobject(raw))?;
+            let kind = SubobjectKind::from_raw(raw).ok_or(PipelineError::UnknownSubobject(raw))?;
             if subobjects
                 .iter()
                 .any(|existing: &Subobject<'_>| existing.kind == kind)
@@ -336,30 +339,26 @@ impl<'a> PipelineStream<'a> {
             .ok_or(PipelineError::Truncated("render target formats"))?;
         let standard_count = word(payload, 0)?;
         let console_count = word(payload, 32)?;
-        let standard = (1..=8)
-            .contains(&standard_count)
-            .then(|| {
-                let mut formats = [0u32; 8];
-                for (index, format) in formats.iter_mut().enumerate() {
-                    *format = word(payload, 4 + index * 4).unwrap_or(u32::MAX);
-                }
-                RenderTargetFormats {
-                    count: standard_count as u8,
-                    formats,
-                }
-            });
-        let console = (1..=8)
-            .contains(&console_count)
-            .then(|| {
-                let mut formats = [0u32; 8];
-                for (index, format) in formats.iter_mut().enumerate() {
-                    *format = word(payload, index * 4).unwrap_or(u32::MAX);
-                }
-                RenderTargetFormats {
-                    count: console_count as u8,
-                    formats,
-                }
-            });
+        let standard = (1..=8).contains(&standard_count).then(|| {
+            let mut formats = [0u32; 8];
+            for (index, format) in formats.iter_mut().enumerate() {
+                *format = word(payload, 4 + index * 4).unwrap_or(u32::MAX);
+            }
+            RenderTargetFormats {
+                count: standard_count as u8,
+                formats,
+            }
+        });
+        let console = (1..=8).contains(&console_count).then(|| {
+            let mut formats = [0u32; 8];
+            for (index, format) in formats.iter_mut().enumerate() {
+                *format = word(payload, index * 4).unwrap_or(u32::MAX);
+            }
+            RenderTargetFormats {
+                count: console_count as u8,
+                formats,
+            }
+        });
         match (standard, console) {
             (Some(standard), Some(console)) => {
                 if standard == console {
@@ -399,7 +398,9 @@ impl<'a> PipelineStream<'a> {
             let blend_enable = word(payload, at)?;
             let logic_op_enable = word(payload, at + 4)?;
             if blend_enable > 1 || logic_op_enable > 1 {
-                return Err(PipelineError::Unsupported("render target blend boolean field"));
+                return Err(PipelineError::Unsupported(
+                    "render target blend boolean field",
+                ));
             }
             let fields = [
                 word(payload, at + 8)?,
@@ -665,8 +666,7 @@ impl PipelineStreamBuilder {
     pub fn subobject(mut self, kind: SubobjectKind, payload: &[u8]) -> Self {
         assert_eq!(payload.len(), kind.payload_size(), "{}", kind_name(kind));
         assert_eq!(self.bytes.len() % 8, 0, "{}", kind_name(kind));
-        self.bytes
-            .extend_from_slice(&(kind as u32).to_le_bytes());
+        self.bytes.extend_from_slice(&(kind as u32).to_le_bytes());
         let alignment = kind.alignment();
         while self.bytes.len() % alignment != 0 {
             self.bytes.push(0);
@@ -747,28 +747,92 @@ mod tests {
 
     /// The 688-byte stream Xenora observed at the console device slot 86.
     const OBSERVED: [u64; 86] = [
-        0x0000000000000000, 0x0000000308730000, 0x0000000000000001, 0x000000015688e13c,
-        0x00000000000003e0, 0x0000000000000002, 0x000000015688fc6f, 0x00000000000003c4,
-        0x0000000000000003, 0x0000000000000000, 0x0000000000000000, 0x0000000000000004,
-        0x0000000000000000, 0x0000000000000000, 0x0000000000000005, 0x0000000000000000,
-        0x0000000000000000, 0x0000000000000008, 0x0000000000000000, 0x0000000200000000,
-        0x0000000100000001, 0x0000000100000002, 0x0000000400000001, 0x000000000000000f,
-        0x0000000200000000, 0x0000000100000001, 0x0000000100000002, 0x0000000400000001,
-        0x0000000000000000, 0x0000000200000000, 0x0000000100000001, 0x0000000100000002,
-        0x0000000400000001, 0x0000000000000000, 0x0000000200000000, 0x0000000100000001,
-        0x0000000100000002, 0x0000000400000001, 0x0000000000000000, 0x0000000200000000,
-        0x0000000100000001, 0x0000000100000002, 0x0000000400000001, 0x0000000000000000,
-        0x0000000200000000, 0x0000000100000001, 0x0000000100000002, 0x0000000400000001,
-        0x0000000000000000, 0x0000000200000000, 0x0000000100000001, 0x0000000100000002,
-        0x0000000400000001, 0x0000000000000000, 0x0000000200000000, 0x0000000100000001,
-        0x0000000100000002, 0x0000000400000001, 0x0000000000000000, 0xffffffff00000009,
-        0x000000030000000a, 0x0000000100000001, 0x0000000000000000, 0x0000000000000000,
-        0x0000000000000000, 0x0000000000000000, 0x0000000000000015, 0x0000000800000000,
-        0x000000ff00000000, 0x0000000100000001, 0x0000000800000001, 0x0000000100000001,
-        0x0000000800000001, 0x0000000000000000, 0x0000000100000011, 0x0000000000000000,
-        0x000000000000000c, 0x0000000000000000, 0x0000000000000000, 0x000000030000000e,
-        0x0000001c0000000f, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
-        0x0000000100000000, 0x0000000000000010,
+        0x0000000000000000,
+        0x0000000308730000,
+        0x0000000000000001,
+        0x000000015688e13c,
+        0x00000000000003e0,
+        0x0000000000000002,
+        0x000000015688fc6f,
+        0x00000000000003c4,
+        0x0000000000000003,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000004,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000005,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000008,
+        0x0000000000000000,
+        0x0000000200000000,
+        0x0000000100000001,
+        0x0000000100000002,
+        0x0000000400000001,
+        0x000000000000000f,
+        0x0000000200000000,
+        0x0000000100000001,
+        0x0000000100000002,
+        0x0000000400000001,
+        0x0000000000000000,
+        0x0000000200000000,
+        0x0000000100000001,
+        0x0000000100000002,
+        0x0000000400000001,
+        0x0000000000000000,
+        0x0000000200000000,
+        0x0000000100000001,
+        0x0000000100000002,
+        0x0000000400000001,
+        0x0000000000000000,
+        0x0000000200000000,
+        0x0000000100000001,
+        0x0000000100000002,
+        0x0000000400000001,
+        0x0000000000000000,
+        0x0000000200000000,
+        0x0000000100000001,
+        0x0000000100000002,
+        0x0000000400000001,
+        0x0000000000000000,
+        0x0000000200000000,
+        0x0000000100000001,
+        0x0000000100000002,
+        0x0000000400000001,
+        0x0000000000000000,
+        0x0000000200000000,
+        0x0000000100000001,
+        0x0000000100000002,
+        0x0000000400000001,
+        0x0000000000000000,
+        0xffffffff00000009,
+        0x000000030000000a,
+        0x0000000100000001,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000015,
+        0x0000000800000000,
+        0x000000ff00000000,
+        0x0000000100000001,
+        0x0000000800000001,
+        0x0000000100000001,
+        0x0000000800000001,
+        0x0000000000000000,
+        0x0000000100000011,
+        0x0000000000000000,
+        0x000000000000000c,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x000000030000000e,
+        0x0000001c0000000f,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000100000000,
+        0x0000000000000010,
     ];
 
     fn observed() -> Vec<u8> {
@@ -845,7 +909,10 @@ mod tests {
         assert!(!blend.alpha_to_coverage && !blend.independent_blend);
         let target = blend.targets[0];
         assert!(!target.blend_enable);
-        assert_eq!((target.src_blend, target.dest_blend, target.blend_op), (2, 1, 1));
+        assert_eq!(
+            (target.src_blend, target.dest_blend, target.blend_op),
+            (2, 1, 1)
+        );
         assert_eq!(target.write_mask, 0xf);
         let rasterizer = stream.rasterizer().unwrap();
         assert_eq!(rasterizer.fill_mode, 3);

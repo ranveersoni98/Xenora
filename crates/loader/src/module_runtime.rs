@@ -167,7 +167,10 @@ pub(crate) enum RuntimeLoadError {
         module: String,
         symbol: String,
     },
-    BindingFailures { failures: Vec<String>, code: u32 },
+    BindingFailures {
+        failures: Vec<String>,
+        code: u32,
+    },
     UnwrittenSlots {
         written: usize,
         total: usize,
@@ -223,7 +226,12 @@ impl fmt::Display for RuntimeLoadError {
                 write!(f, "provisioned image {module:?} does not export {symbol}")
             }
             Self::BindingFailures { failures, .. } => {
-                write!(f, "{} import binding failures:\n{}", failures.len(), failures.join("\n"))
+                write!(
+                    f,
+                    "{} import binding failures:\n{}",
+                    failures.len(),
+                    failures.join("\n")
+                )
             }
             Self::UnwrittenSlots { written, total } => {
                 write!(f, "{written} of {total} import slots were written")
@@ -304,15 +312,15 @@ mod phoenix_runtime_data_rollback {
     use crate::memory::GuestMemory;
     #[test]
     fn snapshot_rollback_restores_locale_cell_allocation_state() {
-        let mut memory=GuestMemory::new();
-        let before=memory.clone();
-        let first=memory.phoenix_locale_id_cell(0).unwrap();
-        memory.write_u64(first,99).unwrap();
-        memory=before;
+        let mut memory = GuestMemory::new();
+        let before = memory.clone();
+        let first = memory.phoenix_locale_id_cell(0).unwrap();
+        memory.write_u64(first, 99).unwrap();
+        memory = before;
         assert!(memory.read_u64(first).is_err());
-        let new=memory.phoenix_locale_id_cell(0).unwrap();
-        assert_eq!(memory.read_u64(new).unwrap(),0);
-        assert_eq!(memory.phoenix_locale_id_cell(0).unwrap(),new);
-        assert_ne!(memory.phoenix_locale_id_cell(1).unwrap(),new);
+        let new = memory.phoenix_locale_id_cell(0).unwrap();
+        assert_eq!(memory.read_u64(new).unwrap(), 0);
+        assert_eq!(memory.phoenix_locale_id_cell(0).unwrap(), new);
+        assert_ne!(memory.phoenix_locale_id_cell(1).unwrap(), new);
     }
 }

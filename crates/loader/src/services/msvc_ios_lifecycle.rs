@@ -257,10 +257,16 @@ fn construct_basic_istream(
         field(object, displacement as u64)?
     };
     let gcount = field(object, ISTREAM_GCOUNT)?;
-    memory.validate_access(gcount, 8, "write").map_err(ExitReason::MemoryFault)?;
-    memory.validate_access(ios, 96, "write").map_err(ExitReason::MemoryFault)?;
+    memory
+        .validate_access(gcount, 8, "write")
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .validate_access(ios, 96, "write")
+        .map_err(ExitReason::MemoryFault)?;
     initialize(memory, ios, buffer, false, false, locale_state)?;
-    memory.write_u64(gcount, 0).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(gcount, 0)
+        .map_err(ExitReason::MemoryFault)?;
     if !most_derived && std::env::var_os("XENORA_FAULT_TRACE").is_some() {
         eprintln!("[phoenix-c-istream] object={object:#x} ios={ios:#x} buffer={buffer:#x}");
     }
@@ -594,19 +600,23 @@ pub(super) fn basic_iostream_ctor_typed(
 // PHOENIX XCIV: resolve the caller-owned wide iostream virtual base.
 // The hidden MS x64 constructor argument is a 32-bit integer. A zero
 // identifies a base-subobject construction, whose vbtables the caller owns.
-fn wide_iostream_base(
-    memory: &GuestMemory,
-    object: u64,
-) -> Result<u64, ExitReason> {
+fn wide_iostream_base(memory: &GuestMemory, object: u64) -> Result<u64, ExitReason> {
     let first = memory.read_u64(object).map_err(ExitReason::MemoryFault)?;
     let second_base = field(object, 16)?;
-    let second = memory.read_u64(second_base).map_err(ExitReason::MemoryFault)?;
-    let first_disp = memory.read_u32(field(first, 4)?).map_err(ExitReason::MemoryFault)? as i32;
-    let second_disp = memory.read_u32(field(second, 4)?).map_err(ExitReason::MemoryFault)? as i32;
+    let second = memory
+        .read_u64(second_base)
+        .map_err(ExitReason::MemoryFault)?;
+    let first_disp = memory
+        .read_u32(field(first, 4)?)
+        .map_err(ExitReason::MemoryFault)? as i32;
+    let second_disp = memory
+        .read_u32(field(second, 4)?)
+        .map_err(ExitReason::MemoryFault)? as i32;
     // This bounded model supports the normal forward, aligned virtual-base
     // layout, with both the istream and ostream vbtable agreeing. Never
     // turn an invalid table into a standalone layout or guess a displacement.
-    if first_disp < IOSTREAM_IOS as i32 || first_disp % 8 != 0
+    if first_disp < IOSTREAM_IOS as i32
+        || first_disp % 8 != 0
         || i64::from(first_disp) != 16 + i64::from(second_disp)
     {
         return Err(LIMIT);
@@ -629,9 +639,13 @@ pub(super) fn wide_basic_iostream_ctor_typed(
     }
     let ios = wide_iostream_base(memory, object)?;
     // Validate the gcount location before allocating/initializing the base.
-    memory.read_u64(field(object, IOSTREAM_GCOUNT)?).map_err(ExitReason::MemoryFault)?;
+    memory
+        .read_u64(field(object, IOSTREAM_GCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
     initialize(memory, ios, buffer, false, true, &state.msvc_locale_shared)?;
-    memory.write_u64(field(object, IOSTREAM_GCOUNT)?, 0).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(field(object, IOSTREAM_GCOUNT)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
     Ok(object)
 }
 
@@ -650,17 +664,18 @@ pub(super) fn basic_iostream_dtor_typed(
 // offset (32). The caller owns destruction of the shared virtual basic_ios.
 // The public iostream/istream/ostream destructor bodies own no other data.
 // Keep the historical complete-object synthetic fixture contract by default.
-fn wide_iostream_base_dtor(
-    memory: &GuestMemory,
-    adjusted: u64,
-) -> Result<u64, ExitReason> {
+fn wide_iostream_base_dtor(memory: &GuestMemory, adjusted: u64) -> Result<u64, ExitReason> {
     let object = adjusted.checked_sub(IOSTREAM_IOS).ok_or(LIMIT)?;
     let ios = wide_iostream_base(memory, object)?;
     // Refuse unrelated/unreadable objects instead of falling back to cleanup
     // at an invented offset. The separate basic_ios dtor owns the locale.
-    memory.read_u64(field(ios, 64)?).map_err(ExitReason::MemoryFault)?;
+    memory
+        .read_u64(field(ios, 64)?)
+        .map_err(ExitReason::MemoryFault)?;
     if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
-        eprintln!("[xcix-iostream-dtor] adjusted={adjusted:#x} object={object:#x} ios={ios:#x} mode=base-only");
+        eprintln!(
+            "[xcix-iostream-dtor] adjusted={adjusted:#x} object={object:#x} ios={ios:#x} mode=base-only"
+        );
     }
     Ok(0)
 }

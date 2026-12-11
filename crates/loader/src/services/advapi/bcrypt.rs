@@ -8,9 +8,9 @@
 
 use super::{ServicesState, fill_random};
 mod asym209;
-pub(crate) use asym209::register as register_asym209;
 use crate::cpu::ExitReason;
 use crate::memory::{DYNAMIC_BUDGET, GuestMemory};
+pub(crate) use asym209::register as register_asym209;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -101,7 +101,9 @@ impl DigestState {
     fn new(algorithm: CngAlgorithm, hmac_enabled: bool, key: &[u8]) -> Option<Self> {
         use digest::Digest;
         use hmac::Mac;
-        if algorithm.digest_length()==0{return None;}
+        if algorithm.digest_length() == 0 {
+            return None;
+        }
         if hmac_enabled {
             return Some(match algorithm {
                 CngAlgorithm::Md5 => {
@@ -245,8 +247,13 @@ fn object_property(algorithm: CngAlgorithm, property: &str) -> Option<Vec<u8>> {
         "HashDigestLength" if algorithm.digest_length() != 0 => dword(algorithm.digest_length()),
         "HashBlockLength" if algorithm.block_length() != 0 => dword(algorithm.block_length()),
         "ObjectLength" if algorithm.digest_length() != 0 => dword(OBJECT_LENGTH),
-        "KeyLength" if algorithm==CngAlgorithm::EcdsaP256 => dword(256),
-        "KeyLengths" if algorithm==CngAlgorithm::EcdsaP256 => Some([256u32,256,0].into_iter().flat_map(u32::to_le_bytes).collect()),
+        "KeyLength" if algorithm == CngAlgorithm::EcdsaP256 => dword(256),
+        "KeyLengths" if algorithm == CngAlgorithm::EcdsaP256 => Some(
+            [256u32, 256, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+        ),
         "AlgorithmName" => Some(
             algorithm
                 .name()
@@ -303,7 +310,7 @@ pub(crate) fn bcrypt_open_algorithm_provider_typed(
         ) {
             return Err(STATUS_NOT_FOUND);
         }
-        if matches!(algorithm,CngAlgorithm::Rng|CngAlgorithm::EcdsaP256) && flags != 0 {
+        if matches!(algorithm, CngAlgorithm::Rng | CngAlgorithm::EcdsaP256) && flags != 0 {
             return Err(STATUS_NOT_SUPPORTED);
         }
         if cng.providers.len() >= MAX_PROVIDERS {

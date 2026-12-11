@@ -42,9 +42,7 @@ use xenora_decoder::{
     ScalarSource, ScalarUnaryOp, VectorAluOp, VectorBinaryVop3Op, VectorSource,
 };
 
-use crate::phoenix_v36_wave::{
-    scalar_alu_value, scalar_compare, scalar_unary_value,
-};
+use crate::phoenix_v36_wave::{scalar_alu_value, scalar_compare, scalar_unary_value};
 
 /// Entry point of the translated vertex stage. Shared with the explicit-ABI
 /// graphics compiler so the existing Metal pipeline preparation is reused.
@@ -164,7 +162,6 @@ impl Prov {
             Self::Unknown => Self::Unknown,
         }
     }
-
 }
 
 fn scalar_source(source: ScalarSource) -> String {
@@ -176,7 +173,9 @@ fn scalar_source(source: ScalarSource) -> String {
 
 fn vector_source(source: VectorSource) -> Result<String, String> {
     match source {
-        VectorSource::Register(register) => Ok(format!("phoenix_vread(v,vvalid,{register}u,fault)")),
+        VectorSource::Register(register) => {
+            Ok(format!("phoenix_vread(v,vvalid,{register}u,fault)"))
+        }
         VectorSource::Scalar(register) => Ok(format!("phoenix_sread(s,svalid,{register}u,fault)")),
         VectorSource::Immediate(value) => Ok(format!("0x{value:08x}u")),
         VectorSource::Dpp(_) => Err("graphics does not admit DPP sources".into()),
@@ -187,7 +186,7 @@ fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, String> {
     if code.is_empty() || code.len() > MAX_CODE || !code.len().is_multiple_of(4) {
         return Err("invalid native code extent".into());
     }
-    let code=crate::phoenix_v47_graphics_extent(code).map_err(str::to_owned)?;
+    let code = crate::phoenix_v47_graphics_extent(code).map_err(str::to_owned)?;
     if code.is_empty() {
         return Err("padding-only program".into());
     }
@@ -233,7 +232,10 @@ struct VertexAnalysis {
     stage: Stage,
 }
 
-fn analyse_vertex(nodes: &[DecodedInstruction], root_hint: Option<u8>) -> Result<VertexAnalysis, String> {
+fn analyse_vertex(
+    nodes: &[DecodedInstruction],
+    root_hint: Option<u8>,
+) -> Result<VertexAnalysis, String> {
     let mut prov = [Prov::Unknown; 256];
     let mut written_sgpr = [false; 256];
     let mut affine = [Affine::Other; 256];
@@ -287,11 +289,7 @@ fn analyse_vertex(nodes: &[DecodedInstruction], root_hint: Option<u8>) -> Result
             | Instruction::WaitScalarLoad
             | Instruction::WaitLoad
             | Instruction::EndProgram => {}
-            Instruction::ScalarUnary {
-                op,
-                dst,
-                src,
-            } => {
+            Instruction::ScalarUnary { op, dst, src } => {
                 let source = read_value(&prov, &written_sgpr, src);
                 let (value, _) = scalar_unary_value(op, &scalar_source(src));
                 let _ = value;
@@ -388,11 +386,12 @@ fn analyse_vertex(nodes: &[DecodedInstruction], root_hint: Option<u8>) -> Result
                         VectorSource::Register(register),
                         Some(vertex),
                     ) if register == vertex => Affine::Vertex { base: 0, stride },
-                    (VectorBinaryVop3Op::MulLoU32, VectorSource::Register(register), VectorSource::Scalar(stride), Some(vertex))
-                        if register == vertex =>
-                    {
-                        Affine::Vertex { base: 0, stride }
-                    }
+                    (
+                        VectorBinaryVop3Op::MulLoU32,
+                        VectorSource::Register(register),
+                        VectorSource::Scalar(stride),
+                        Some(vertex),
+                    ) if register == vertex => Affine::Vertex { base: 0, stride },
                     _ => Affine::Other,
                 };
                 written_vgpr[usize::from(dst)] = true;
@@ -427,8 +426,10 @@ fn analyse_vertex(nodes: &[DecodedInstruction], root_hint: Option<u8>) -> Result
             } => {
                 record_load(&mut dynamic, &affine, &written_vgpr, d.offset, address, 12)?;
                 record_quad(&mut quad, resource)?;
-                if dst > 253 { return Err("buffer load VGPR span".into()); }
-                for register in usize::from(dst)..usize::from(dst)+3 {
+                if dst > 253 {
+                    return Err("buffer load VGPR span".into());
+                }
+                for register in usize::from(dst)..usize::from(dst) + 3 {
                     affine[usize::from(register)] = Affine::Other;
                     written_vgpr[usize::from(register)] = true;
                 }
@@ -440,8 +441,10 @@ fn analyse_vertex(nodes: &[DecodedInstruction], root_hint: Option<u8>) -> Result
             } => {
                 record_load(&mut dynamic, &affine, &written_vgpr, d.offset, address, 16)?;
                 record_quad(&mut quad, resource)?;
-                if dst > 252 { return Err("buffer load VGPR span".into()); }
-                for register in usize::from(dst)..usize::from(dst)+4 {
+                if dst > 252 {
+                    return Err("buffer load VGPR span".into());
+                }
+                for register in usize::from(dst)..usize::from(dst) + 4 {
                     affine[usize::from(register)] = Affine::Other;
                     written_vgpr[usize::from(register)] = true;
                 }
@@ -507,7 +510,8 @@ fn analyse_vertex(nodes: &[DecodedInstruction], root_hint: Option<u8>) -> Result
                         mask,
                     },
                 ) if high_sgpr == low_sgpr.wrapping_add(1) && mask & 0xffff == 0 => {
-                    if !matches!(opaque_low, Prov::Const(_)) || !matches!(opaque_high, Prov::Const(_))
+                    if !matches!(opaque_low, Prov::Const(_))
+                        || !matches!(opaque_high, Prov::Const(_))
                     {
                         return Err::<Descriptor, String>(
                             "descriptor non-address words are not constant in this program".into(),
@@ -653,7 +657,10 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
     let Some(attributes) = exported else {
         return Err("pixel stage has no compressed MRT0 export".into());
     };
-    if attributes == 0 || attributes & (attributes + 1) != 0 || !components.iter().any(|written| *written) {
+    if attributes == 0
+        || attributes & (attributes + 1) != 0
+        || !components.iter().any(|written| *written)
+    {
         return Err("pixel stage does not interpolate a parameter component".into());
     }
     Ok(Stage {
@@ -725,22 +732,49 @@ fn next_offset(nodes: &[DecodedInstruction], index: usize) -> u32 {
 
 fn emit_scalar(body: &mut String, instruction: Instruction) -> Result<(), String> {
     match instruction {
-        Instruction::ScalarUnary { op: ScalarUnaryOp::MovB32, dst, src } => {
-            if dst > 105 { return Err("unsupported vertex scalar destination".into()); }
+        Instruction::ScalarUnary {
+            op: ScalarUnaryOp::MovB32,
+            dst,
+            src,
+        } => {
+            if dst > 105 {
+                return Err("unsupported vertex scalar destination".into());
+            }
             let _ = writeln!(body, "s[{dst}]={}; svalid[{dst}]=true;", scalar_source(src));
         }
-        Instruction::ScalarAlu { op, dst, src0, src1 } => {
-            if dst > 105 { return Err("unsupported vertex scalar destination".into()); }
+        Instruction::ScalarAlu {
+            op,
+            dst,
+            src0,
+            src1,
+        } => {
+            if dst > 105 {
+                return Err("unsupported vertex scalar destination".into());
+            }
             scalar_alu_u32(op, 0, 0)?;
             let (value, set) = scalar_alu_value(op, "a", "b");
-            let _ = writeln!(body, "{{ uint a={}; uint b={}; uint result={value};", scalar_source(src0), scalar_source(src1));
-            if let Some(set) = set { let _ = writeln!(body, "scc=({set}); scc_valid=true;"); }
+            let _ = writeln!(
+                body,
+                "{{ uint a={}; uint b={}; uint result={value};",
+                scalar_source(src0),
+                scalar_source(src1)
+            );
+            if let Some(set) = set {
+                let _ = writeln!(body, "scc=({set}); scc_valid=true;");
+            }
             let _ = writeln!(body, "s[{dst}]=result; svalid[{dst}]=true; }}");
         }
         Instruction::ScalarCompare { op, src0, src1 } => {
-            if !scalar_compare_supported(op) { return Err("unsupported scalar comparison".into()); }
+            if !scalar_compare_supported(op) {
+                return Err("unsupported scalar comparison".into());
+            }
             let expression = scalar_compare(op, "a", "b")?;
-            let _ = writeln!(body, "{{ uint a={}; uint b={}; scc={expression}; scc_valid=true; }}", scalar_source(src0), scalar_source(src1));
+            let _ = writeln!(
+                body,
+                "{{ uint a={}; uint b={}; scc={expression}; scc_valid=true; }}",
+                scalar_source(src0),
+                scalar_source(src1)
+            );
         }
         _ => return Err("unsupported scalar instruction".into()),
     }
@@ -761,14 +795,23 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
             Instruction::ScalarUnary { .. }
             | Instruction::ScalarAlu { .. }
             | Instruction::ScalarCompare { .. } => emit_scalar(&mut body, d.instruction)?,
-            Instruction::ScalarBufferLoad { dst, offset, resource, .. } => {
+            Instruction::ScalarBufferLoad {
+                dst,
+                offset,
+                resource,
+                ..
+            } => {
                 let _ = writeln!(
                     body,
                     "phoenix_descriptor(root,s,svalid,{resource}u,fault); s[{dst}]=phoenix_v36_root_word(root, {offset}u, fault); svalid[{dst}]=true;"
                 );
             }
             Instruction::MoveB32 { dst, src } => {
-                let _ = writeln!(body, "v[{dst}]={}; vvalid[{dst}]=true;", vector_source(src)?);
+                let _ = writeln!(
+                    body,
+                    "v[{dst}]={}; vvalid[{dst}]=true;",
+                    vector_source(src)?
+                );
             }
             Instruction::VectorBinaryMixedVop3 {
                 op: VectorBinaryVop3Op::MulLoU32,
@@ -803,7 +846,8 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 let _ = writeln!(
                     body,
                     "{{ phoenix_descriptor(root,s,svalid,{resource}u,fault); uint4 t=phoenix_v36_root_dwords(root, phoenix_vread(v,vvalid,{address}u,fault), 3u, fault); v[{dst}]=t.x; vvalid[{dst}]=true; v[{d1}]=t.y; vvalid[{d1}]=true; v[{d2}]=t.z; vvalid[{d2}]=true; }}",
-                    d1=usize::from(dst)+1, d2=usize::from(dst)+2
+                    d1 = usize::from(dst) + 1,
+                    d2 = usize::from(dst) + 2
                 );
             }
             Instruction::NativeBufferLoad4Offset {
@@ -814,15 +858,23 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 let _ = writeln!(
                     body,
                     "{{ phoenix_descriptor(root,s,svalid,{resource}u,fault); uint4 t=phoenix_v36_root_dwords(root, phoenix_vread(v,vvalid,{address}u,fault), 4u, fault); v[{dst}]=t.x; vvalid[{dst}]=true; v[{d1}]=t.y; vvalid[{d1}]=true; v[{d2}]=t.z; vvalid[{d2}]=true; v[{d3}]=t.w; vvalid[{d3}]=true; }}",
-                    d1=usize::from(dst)+1, d2=usize::from(dst)+2, d3=usize::from(dst)+3
+                    d1 = usize::from(dst) + 1,
+                    d2 = usize::from(dst) + 2,
+                    d3 = usize::from(dst) + 3
                 );
             }
             Instruction::BranchSccNonzero { target } => {
-                let _ = writeln!(body, "if(!scc_valid) fault=true; pc=scc?{target}u:{next}u; break;");
+                let _ = writeln!(
+                    body,
+                    "if(!scc_valid) fault=true; pc=scc?{target}u:{next}u; break;"
+                );
                 continue;
             }
             Instruction::BranchSccZero { target } => {
-                let _ = writeln!(body, "if(!scc_valid) fault=true; pc=scc?{next}u:{target}u; break;");
+                let _ = writeln!(
+                    body,
+                    "if(!scc_valid) fault=true; pc=scc?{next}u:{target}u; break;"
+                );
                 continue;
             }
             Instruction::Branch { target } => {
@@ -830,14 +882,21 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 continue;
             }
             Instruction::Export { target, sources } => {
-                let [x, y, z, w] =
-                    sources.map(|register| format!("as_type<float>(phoenix_vread(v,vvalid,{register}u,fault))"));
+                let [x, y, z, w] = sources.map(|register| {
+                    format!("as_type<float>(phoenix_vread(v,vvalid,{register}u,fault))")
+                });
                 match target {
                     ExportTarget::Position0 => {
-                        let _ = writeln!(body, "out.position=float4({x},{y},{z},{w}); position_written=true;");
+                        let _ = writeln!(
+                            body,
+                            "out.position=float4({x},{y},{z},{w}); position_written=true;"
+                        );
                     }
                     ExportTarget::Parameter(slot) => {
-                        let _ = writeln!(body, "out.param{slot}=float4({x},{y},{z},{w}); param_mask|=(1u<<{slot}u);");
+                        let _ = writeln!(
+                            body,
+                            "out.param{slot}=float4({x},{y},{z},{w}); param_mask|=(1u<<{slot}u);"
+                        );
                     }
                     _ => return Err("vertex export target is not admitted".into()),
                 }
@@ -931,13 +990,27 @@ pub fn compile(vertex: &[u8], pixel: &[u8], abi: &Abi) -> Result<Compiled, Strin
 }
 
 /// Compile an already decoded instruction stream (also used by authored tests).
-pub fn compile_decoded(vertex_nodes: &[DecodedInstruction], pixel_nodes: &[DecodedInstruction], abi: &Abi) -> Result<Compiled, String> {
-    if abi.root_slot >= FAULT_SLOT { return Err("root slot collides with graphics fault ABI".into()); }
+pub fn compile_decoded(
+    vertex_nodes: &[DecodedInstruction],
+    pixel_nodes: &[DecodedInstruction],
+    abi: &Abi,
+) -> Result<Compiled, String> {
+    if abi.root_slot >= FAULT_SLOT {
+        return Err("root slot collides with graphics fault ABI".into());
+    }
     for nodes in [vertex_nodes, pixel_nodes] {
-        if nodes.is_empty() || nodes.len() > 4096 || nodes[0].offset != 0 ||
-            !matches!(nodes.last().map(|d|d.instruction),Some(Instruction::EndProgram)) ||
-            nodes.iter().any(|n|n.byte_len==0) ||
-            nodes.windows(2).any(|p|p[0].offset.checked_add(usize::from(p[0].byte_len))!=Some(p[1].offset)) {
+        if nodes.is_empty()
+            || nodes.len() > 4096
+            || nodes[0].offset != 0
+            || !matches!(
+                nodes.last().map(|d| d.instruction),
+                Some(Instruction::EndProgram)
+            )
+            || nodes.iter().any(|n| n.byte_len == 0)
+            || nodes
+                .windows(2)
+                .any(|p| p[0].offset.checked_add(usize::from(p[0].byte_len)) != Some(p[1].offset))
+        {
             return Err("invalid decoded graphics instruction stream".into());
         }
     }
@@ -950,13 +1023,22 @@ pub fn compile_decoded(vertex_nodes: &[DecodedInstruction], pixel_nodes: &[Decod
     }
     let mut vertex_body = emit_vertex(vertex_nodes)?;
     let pixel_body = emit_pixel(pixel_nodes)?;
-    let helpers = crate::native_wave64::phoenix_v32_helpers(&format!("{vertex_body}\n{pixel_body}"));
+    let helpers =
+        crate::native_wave64::phoenix_v32_helpers(&format!("{vertex_body}\n{pixel_body}"));
     let mut msl = header(abi, vertex_analysis.stage.parameters);
     msl.push_str(&helpers);
     let initial_sgprs = if let Some(desc) = &vertex_analysis.stage.descriptor {
-        if desc.high > 105 { return Err("descriptor user SGPR pair outside ABI".into()); }
-        format!("s[{lo}]=root[2]; svalid[{lo}]=true; s[{hi}]=root[3]; svalid[{hi}]=true;",lo=desc.low,hi=desc.high)
-    } else { String::new() };
+        if desc.high > 105 {
+            return Err("descriptor user SGPR pair outside ABI".into());
+        }
+        format!(
+            "s[{lo}]=root[2]; svalid[{lo}]=true; s[{hi}]=root[3]; svalid[{hi}]=true;",
+            lo = desc.low,
+            hi = desc.high
+        )
+    } else {
+        String::new()
+    };
     let expected_params = (1u32 << vertex_analysis.stage.parameters) - 1;
     let _ = writeln!(
         msl,
@@ -968,7 +1050,10 @@ pub fn compile_decoded(vertex_nodes: &[DecodedInstruction], pixel_nodes: &[Decod
     .unwrap();
     vertex_body.push_str("        default: fault=true;finished=true;break;\n        }\n    }\n");
     msl.push_str(&vertex_body);
-    let _ = writeln!(msl, "    if(!finished||fault||!position_written||param_mask!={expected_params}u||!all(isfinite(out.position))) {{ atomic_fetch_or_explicit(status,1u,memory_order_relaxed); out.position=float4(0.0,0.0,0.0,1.0); }}\n    return out;\n}}\n");
+    let _ = writeln!(
+        msl,
+        "    if(!finished||fault||!position_written||param_mask!={expected_params}u||!all(isfinite(out.position))) {{ atomic_fetch_or_explicit(status,1u,memory_order_relaxed); out.position=float4(0.0,0.0,0.0,1.0); }}\n    return out;\n}}\n"
+    );
     let _ = writeln!(
         msl,
         "fragment PhoenixV36Color {PIXEL_ENTRY}(PhoenixV36Varying in [[stage_in]], device atomic_uint* status [[buffer({FAULT_SLOT})]]) {{\n    uint v[256]={{0u}}; bool vvalid[256]={{false}};\n    uint s[128]={{0u}}; bool svalid[128]={{false}};\n    bool finished=false,fault=false,color_written=false;\n    PhoenixV36Color out={{}};\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n"
@@ -1002,8 +1087,17 @@ pub fn validate_extents(
     validate_extents_with_address(vertex, stage, root, vertex_count, base_vertex, None)
 }
 
-pub fn validate_extents_with_address(vertex: &[u8], stage: &Stage, root: &[u8], vertex_count: u32, base_vertex: u32, address: Option<u64>) -> Result<(), String> {
-    if stage.dynamic.is_empty() { return Err("no vertex-pulling accesses".into()); }
+pub fn validate_extents_with_address(
+    vertex: &[u8],
+    stage: &Stage,
+    root: &[u8],
+    vertex_count: u32,
+    base_vertex: u32,
+    address: Option<u64>,
+) -> Result<(), String> {
+    if stage.dynamic.is_empty() {
+        return Err("no vertex-pulling accesses".into());
+    }
     if vertex_count == 0 || root.len() < 4 {
         return Err("invalid draw or root extent".into());
     }
@@ -1022,9 +1116,14 @@ pub fn validate_extents_with_address(vertex: &[u8], stage: &Stage, root: &[u8], 
     let last = u64::from(base_vertex)
         .checked_add(u64::from(vertex_count) - 1)
         .ok_or("vertex index overflow")?;
-    if last > u64::from(u32::MAX) { return Err("vertex ID overflow".into()); }
+    if last > u64::from(u32::MAX) {
+        return Err("vertex ID overflow".into());
+    }
     for (offset, values) in &snapshots {
-        let load = stage.dynamic.iter().find(|load|load.offset==*offset)
+        let load = stage
+            .dynamic
+            .iter()
+            .find(|load| load.offset == *offset)
             .ok_or("executed dynamic load has no provenance")?;
         let base = values
             .get(usize::from(load.base_sgpr))
@@ -1057,19 +1156,24 @@ pub fn validate_extents_with_address(vertex: &[u8], stage: &Stage, root: &[u8], 
 fn scalar_snapshots(
     vertex: &[u8],
     root: &[u8],
-    initial: Option<(&Descriptor,u64)>,
+    initial: Option<(&Descriptor, u64)>,
 ) -> Result<Vec<(usize, Vec<Option<u32>>)>, String> {
     let nodes = decode(vertex)?;
     // `None` means the value is not derivable from the bound root resource.
     // That is expected for the descriptor address words, which the host
     // resolves from the root binding instead of from shader arithmetic.
     let mut s: Vec<Option<u32>> = vec![None; 256];
-    if let Some((d, address))=initial { s[usize::from(d.low)]=Some(address as u32); s[usize::from(d.high)]=Some((address>>32) as u32); }
+    if let Some((d, address)) = initial {
+        s[usize::from(d.low)] = Some(address as u32);
+        s[usize::from(d.high)] = Some((address >> 32) as u32);
+    }
     let mut scc: Option<bool> = None;
     let mut pc = 0usize;
     let mut snapshots = Vec::new();
     for _ in 0..MAX_STEPS {
-        let node = nodes.get(pc).ok_or("scalar program counter is out of range")?;
+        let node = nodes
+            .get(pc)
+            .ok_or("scalar program counter is out of range")?;
         let value = |s: &Vec<Option<u32>>, source: ScalarSource| -> Option<u32> {
             match source {
                 ScalarSource::Immediate(value) => Some(value),
@@ -1101,7 +1205,7 @@ fn scalar_snapshots(
                         };
                         (Some(result), Some(flag))
                     }
-                    _ => (None,None),
+                    _ => (None, None),
                 };
                 s[usize::from(dst)] = result;
                 scc = flag;
@@ -1123,8 +1227,9 @@ fn scalar_snapshots(
                 let bytes = root
                     .get(at..at.checked_add(4).ok_or("scalar offset")?)
                     .ok_or("scalar read exceeds the bound root resource")?;
-                s[usize::from(dst)] =
-                    Some(u32::from_le_bytes(bytes.try_into().map_err(|_| "scalar read")?));
+                s[usize::from(dst)] = Some(u32::from_le_bytes(
+                    bytes.try_into().map_err(|_| "scalar read")?,
+                ));
             }
             Instruction::Branch { target } => {
                 pc = index_of(&nodes, target)?;
@@ -1161,8 +1266,7 @@ fn scalar_snapshots(
             | Instruction::VectorBinaryMixedVop3 { .. }
             | Instruction::VectorAlu { .. }
             | Instruction::Export { .. } => {}
-            Instruction::NativeBufferLoad3 { .. }
-            | Instruction::NativeBufferLoad4Offset { .. } => {
+            Instruction::NativeBufferLoad3 { .. } | Instruction::NativeBufferLoad4Offset { .. } => {
                 snapshots.push((node.offset, s.clone()));
             }
             _ => return Err("scalar interpreter met an unadmitted instruction".into()),
@@ -1257,8 +1361,7 @@ mod tests {
     fn observed_pipeline_compiles() {
         let vertex = bytes(OBSERVED_VERTEX_WORDS);
         let pixel = bytes(OBSERVED_PIXEL_WORDS);
-        let compiled =
-            compile(&vertex, &pixel, &Abi::new(0)).expect("captured pipeline compiles");
+        let compiled = compile(&vertex, &pixel, &Abi::new(0)).expect("captured pipeline compiles");
         let descriptor = compiled.vertex.descriptor.as_ref().expect("descriptor");
         assert_eq!((descriptor.low, descriptor.high), (8, 9));
         assert_eq!(descriptor.smem, vec![0, 12]);
@@ -1299,16 +1402,27 @@ mod tests {
     }
 }
 
-
 /// ABI packet for a live root SRV. Padding is transport-only; the actual
 /// mapped extent is visible to the generated bounds checks.
 pub fn root_packet(bytes: &[u8], base_vertex: u32, guest_address: u64) -> Result<Vec<u8>, String> {
-    let extent = u32::try_from(bytes.len()).map_err(|_|"root exceeds the 32-bit byte extent ABI")?;
+    let extent =
+        u32::try_from(bytes.len()).map_err(|_| "root exceeds the 32-bit byte extent ABI")?;
     if extent == 0 || guest_address >> 48 != 0 || guest_address & 3 != 0 {
         return Err("invalid root resource address or extent".into());
     }
-    let capacity=bytes.len().checked_add(19).ok_or("root packet overflow")? & !3;
-    let mut out=Vec::new(); out.try_reserve_exact(capacity).map_err(|_|"root packet allocation")?;
-    for word in [extent,base_vertex,guest_address as u32,(guest_address>>32) as u32] { out.extend_from_slice(&word.to_le_bytes()); }
-    out.extend_from_slice(bytes); out.resize(capacity,0); Ok(out)
+    let capacity = bytes.len().checked_add(19).ok_or("root packet overflow")? & !3;
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|_| "root packet allocation")?;
+    for word in [
+        extent,
+        base_vertex,
+        guest_address as u32,
+        (guest_address >> 32) as u32,
+    ] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(bytes);
+    out.resize(capacity, 0);
+    Ok(out)
 }

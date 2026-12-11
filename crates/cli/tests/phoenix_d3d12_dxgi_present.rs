@@ -118,8 +118,7 @@ fn metal_phoenix_d3d12_dxgi_present_verifies_cli_session_and_validation_layers()
         (3, 8, 8, [64, 128, 255, 255].repeat(64)),
     ];
     let mut hashes: Vec<String> = Vec::new();
-    for (line, (sequence, width, height, expected_pixels)) in
-        frame_lines.into_iter().zip(expected)
+    for (line, (sequence, width, height, expected_pixels)) in frame_lines.into_iter().zip(expected)
     {
         let rest = line.strip_prefix("frame ").expect("frame line prefix");
         let (sequence_text, rest) = rest.split_once(' ').expect("frame sequence field");
@@ -149,8 +148,7 @@ fn metal_phoenix_d3d12_dxgi_present_verifies_cli_session_and_validation_layers()
         let rgba: Vec<u8> = (0..hex.len())
             .step_by(2)
             .map(|index| {
-                u8::from_str_radix(&hex[index..index + 2], 16)
-                    .expect("frame rgba is lowercase hex")
+                u8::from_str_radix(&hex[index..index + 2], 16).expect("frame rgba is lowercase hex")
             })
             .collect();
         assert_eq!(rgba, expected_pixels, "{line}");

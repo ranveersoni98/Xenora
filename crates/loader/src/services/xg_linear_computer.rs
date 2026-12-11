@@ -876,7 +876,11 @@ mod tests {
         // Measured wave-34 rejects: dim=3, layout 0x100, flags 0x300000,
         // alignment 0. Host policy admits them as linear (evidence U);
         // the strict (non-experimental) parser still refuses the flags.
-        for (w16, h24, fmt, mips) in [(2048u64, 2048u32, 65u32, 1u16), (1024, 1024, 65, 1), (128, 72, 41, 7)] {
+        for (w16, h24, fmt, mips) in [
+            (2048u64, 2048u32, 65u32, 1u16),
+            (1024, 1024, 65, 1),
+            (128, 72, 41, 7),
+        ] {
             let mut d = [0u8; 56];
             d[..4].copy_from_slice(&3u32.to_le_bytes());
             d[16..24].copy_from_slice(&w16.to_le_bytes());
@@ -890,7 +894,10 @@ mod tests {
             let (layout, canonical) = parse_with_policy(&d, true).expect("dim3 linear admitted");
             assert_eq!(canonical, 0x100);
             assert_eq!(layout.swizzle, xenora_texture::SwizzleMode::Linear);
-            assert!(parse(&d).is_err(), "strict parser still refuses 0x300000 flags");
+            assert!(
+                parse(&d).is_err(),
+                "strict parser still refuses 0x300000 flags"
+            );
         }
     }
 

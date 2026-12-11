@@ -369,6 +369,20 @@ fn validation_is_explicit_atomic_and_close_discards_pending_work() {
 }
 
 #[test]
+fn malformed_lz4_block_preserves_storage_failure() {
+    let zero_offset = b"\x14A\x00\x00\x50BCDEF";
+    assert_eq!(
+        process_single_memory_request(memory(zero_offset), Compression::Lz4Block, 14),
+        Err(StorageFailure::Lz4Block)
+    );
+    let valid = b"\x14A\x01\x00\x50BCDEF";
+    assert_eq!(
+        process_single_memory_request(memory(valid), Compression::Lz4Block, 13),
+        Err(StorageFailure::Lz4Block)
+    );
+}
+
+#[test]
 fn zlib_lz4_block_and_lz4_frame_requests_decode_exact_bytes() {
     let mut factory = StorageFactory::new();
     let queue = factory

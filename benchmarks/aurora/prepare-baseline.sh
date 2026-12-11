@@ -23,6 +23,7 @@ gpu-tests = []
 MANIFEST
 mkdir -p "$destination/probe/src/bin"
 cp benchmarks/aurora/src/bin/files.rs "$destination/probe/src/bin/files.rs"
+cp benchmarks/aurora/src/bin/archive.rs "$destination/probe/src/bin/archive.rs"
 cat > "$destination/probe/Cargo.toml" <<'MANIFEST'
 [package]
 name = "aurora-baseline-probe"

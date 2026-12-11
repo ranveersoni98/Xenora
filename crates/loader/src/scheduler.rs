@@ -862,6 +862,19 @@ impl Scheduler {
                 rip: report.main.rip,
             });
         }
+        if !notifying
+            && let Err(reason) = crate::services::gdk_queue::pump_serialized_callback(
+                &self.state,
+                report.main.gs_base,
+                memory,
+            )
+        {
+            return Turn::Stop(Outcome::Fault {
+                thread: main_id,
+                reason,
+                rip: report.main.rip,
+            });
+        }
         if !notifying && let Some(outcome) = self.wake(engine, memory, main_id, budget, report) {
             return Turn::Stop(outcome);
         }
@@ -1020,6 +1033,7 @@ impl Scheduler {
                         .expect("threadpool state")
                         .next_deadline(),
                 )
+                .chain(crate::services::gdk_queue::serialized_deadline(&self.state))
                 .min(),
         )
     }

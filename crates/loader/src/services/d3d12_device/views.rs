@@ -584,6 +584,84 @@ fn cxliii_create_raw_srv_x(
             return Ok(());
         }
 
+        // Console raw SRV over a TEXTURE2D description (measured wave-29:
+        // dim=2, fmt65, 128x1): resolve the placed texture by backing span
+        // and admit the same raw/typed view parse as buffers.
+        if read32(&resource_desc, 0) == 2 {
+            let tex_width = read64(&resource_desc, 16);
+            let tex_height = read32(&resource_desc, 24);
+            let tex_format = read32(&resource_desc, 32);
+            let parsed = cxliii_parse_raw_srv(&view_desc)
+                .map(|(b, o, c)| (b, o, c, 4u64))
+                .or_else(|| {
+                    clxxv_parse_typed_srv(&view_desc, 57, 2).map(|(b, o, c)| (b, o, c, 2u64))
+                })
+                .or_else(|| {
+                    clxxv_parse_typed_srv(&view_desc, 62, 1).map(|(b, o, c)| (b, o, c, 1u64))
+                });
+            let Some((base, offset, count, elem)) = parsed else {
+                eprintln!(
+                    "[CXLIII-TEXRAW-REJECT] tex {tex_width}x{tex_height} fmt={tex_format} res={:?} view_fmt={} view_dim={} view_flags={} view_ext={:#x} view_count={} view_base={:#x}",
+                    (0..13).map(|i| read32(&resource_desc, i * 4)).collect::<Vec<_>>(),
+                    read32(&view_desc, 0),
+                    read32(&view_desc, 4),
+                    read32(&view_desc, 32),
+                    read32(&view_desc, 36),
+                    read32(&view_desc, 24),
+                    read64(&view_desc, 40)
+                );
+                return Err("texture raw SRV view layout unsupported");
+            };
+            if tex_width == 0 || tex_height == 0 {
+                return Err("texture raw SRV empty description");
+            }
+            let bytes = u64::from(count)
+                .checked_mul(elem)
+                .ok_or("texture raw SRV size overflow")?;
+            let end = offset
+                .checked_add(bytes)
+                .ok_or("texture raw SRV range overflow")?;
+            let o = objects.lock().unwrap();
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                return Err("texture raw SRV invalid device");
+            }
+            let slot =
+                decode_view_heap_slot(&o, state, a.rcx, a.r9).ok_or("texture raw SRV destination")?;
+            let found = o.0.values().find_map(|obj| {
+                let info = obj.resource.as_ref()?;
+                let lo = info.upload?;
+                if info.device_ptr != a.rcx
+                    || info.dimension != ResourceDimension::Texture2D
+                {
+                    return None;
+                }
+                let rel = base.checked_sub(lo)?;
+                let rel_end = rel.checked_add(end)?;
+                (rel_end <= info.bytes as u64).then_some((obj.handle, rel))
+            });
+            let Some((handle, relative)) = found else {
+                eprintln!(
+                    "[CXLIII-TEXRAW-REJECT] no placed texture contains base={base:#x} end=+{end:#x} tex={tex_width}x{tex_height} fmt={tex_format}"
+                );
+                return Err("texture raw SRV backing not found");
+            };
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .create_texture_raw_buffer_view(
+                    handle,
+                    relative,
+                    count,
+                    CpuDescriptorHandle(a.r9),
+                )
+                .map_err(|_| "texture raw SRV installation rejected")?;
+            eprintln!(
+                "[CXLIII-TEXRAW] tex={tex_width}x{tex_height} fmt={tex_format} base={base:#x} elem={elem} count={count} slot={slot:?} execution=unsupported"
+            );
+            return Ok(());
+        }
+
         let width = read64(&resource_desc, 16);
 
         if read32(&resource_desc, 0) != 1

@@ -614,10 +614,18 @@ fn register_configured(
         }
     }
     if registry.binding(DLL, "DStorageGetFactory").is_none() {
+        // When the console surface is not enabled the registration is a
+        // bounded stand-in — the console-specific interface is refused — so
+        // it keeps the stub classification the desktop witness pins; the
+        // enabled surface is a genuine partial implementation.
         registry.register_with_status(
             DLL,
             "DStorageGetFactory",
-            ServiceStatus::Partial,
+            if enabled {
+                ServiceStatus::Partial
+            } else {
+                ServiceStatus::Stub
+            },
             move |a, _, m| {
                 if a.rdx == 0 {
                     return Ok(E_POINTER);

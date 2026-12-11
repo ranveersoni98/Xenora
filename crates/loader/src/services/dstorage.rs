@@ -2535,16 +2535,19 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     );
     registry.alias(CORE, PUBLIC, "DStorageGetFactory");
     registry.alias(CORE, PUBLIC, "DStorageSetConfiguration");
-    // The Xbox console import stays an explicit refusal: its real interface
-    // identifiers and method order are not independently established here.
-    registry.register_with_status(
-        XCRDAPI,
-        "DStorageGetFactory",
-        ServiceStatus::Stub,
-        |_args: &Win64Args, _cpu: &mut crate::cpu::CpuState, _memory: &mut GuestMemory| {
-            Ok::<u64, ExitReason>(E_NOTIMPL)
-        },
-    );
+    // The Xbox console import is an explicit refusal unless the bounded
+    // console-factory surface installed it first: dstorage_identity registers
+    // the real implementation when XENORA_DSTORAGE_FACTORY_X=1 selects it.
+    if registry.binding(XCRDAPI, "DStorageGetFactory").is_none() {
+        registry.register_with_status(
+            XCRDAPI,
+            "DStorageGetFactory",
+            ServiceStatus::Stub,
+            |_args: &Win64Args, _cpu: &mut crate::cpu::CpuState, _memory: &mut GuestMemory| {
+                Ok::<u64, ExitReason>(E_NOTIMPL)
+            },
+        );
+    }
 
     let mut trampolines = ComTrampolines::default();
     trampolines.factory[0] = expose(registry, "FactoryQueryInterface", state, factory_qi);

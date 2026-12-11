@@ -2272,8 +2272,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     graphics_frame::register(registry, &state);
     graphics_raytracing::register(registry, &state);
     ffx_loader_public::register(registry);
-    dstorage::register(registry, &state);
     dstorage_identity::register(registry, &state);
+    dstorage::register(registry, &state);
     xg_linear::register(registry);
     texture_layout_fixture::register(registry);
     msvc_stl::register_vcruntime_memory(registry);

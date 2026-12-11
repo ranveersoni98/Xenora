@@ -1070,6 +1070,7 @@ impl GraphicsContext {
                 phoenix_v44: Some(plan),
             },
         );
+        self.bump_rdna2_pipelines_version();
         eprintln!(
             "[PHOENIX-V44-PSO] prepared native explicit pipeline handle={} color={color}",
             handle.to_u64()

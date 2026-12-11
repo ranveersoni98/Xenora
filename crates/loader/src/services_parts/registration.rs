@@ -9,6 +9,51 @@ fn cell_memory(result: Result<u64, ExitReason>) -> Result<u64, MemoryError> {
     })
 }
 
+/// `XMemAlloc` allocation attributes: the requested alignment is log2 in
+/// bits 24-28 (Victory `crates/victory-hle/src/modules/xmem.rs`, corroborated
+/// by XSEmu `xalloc.rs`). Codes below 4 mean the allocator default of
+/// 16 bytes. Bit 33 requests a 32-bit-address block.
+fn xmem_alignment(attributes: u64) -> u64 {
+    1u64 << ((attributes >> 24) & 0x1f).max(4)
+}
+
+/// Shared placement for the `XMemAlloc`/`XMemAllocDefault` handlers.
+/// 32-bit-address blocks are searched below 4 GiB (the bump and dynamic
+/// arenas both sit above it; the first page stays unmapped). Alignment
+/// above one page goes through the aligned dynamic-arena search. Anything
+/// else keeps the existing placement: the sequential bump arena, or the
+/// dynamic arena when `arena` is set. Bump addresses are page multiples
+/// from a page-aligned start, so they honour every alignment up to a page.
+fn xmem_allocate(
+    mem: &mut GuestMemory,
+    next_alloc_addr: &std::sync::atomic::AtomicU64,
+    aligned_size: usize,
+    attributes: u64,
+    arena: bool,
+) -> Result<u64, MemoryError> {
+    if attributes & (1 << 33) != 0 {
+        let base = mem.find_free_span(
+            aligned_size as u64,
+            0x1_0000,
+            0x1_0000_0000,
+            xmem_alignment(attributes),
+        )?;
+        return mem.map_xmem_allocation(base, aligned_size, MemoryPermissions::READ_WRITE);
+    }
+    if xmem_alignment(attributes) > 4096 {
+        return mem.map_xmem_allocation_aligned(
+            aligned_size,
+            MemoryPermissions::READ_WRITE,
+            xmem_alignment(attributes),
+        );
+    }
+    if arena {
+        return mem.map_xmem_allocation(0, aligned_size, MemoryPermissions::READ_WRITE);
+    }
+    let alloc_addr = next_alloc_addr.fetch_add(aligned_size as u64, Ordering::SeqCst);
+    mem.map_xmem_allocation(alloc_addr, aligned_size, MemoryPermissions::READ_WRITE)
+}
+
 /// Register the services generated from `runtime/services.txt` and the
 /// hand-written fixture services.
 pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
@@ -279,7 +324,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                         mem: &mut GuestMemory|
           -> Result<u64, ExitReason> {
         let size = args.get(0, mem).map_err(ExitReason::MemoryFault)? as usize;
-        let _attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
+        let attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
 
         if size == 0 {
             return Ok(0);
@@ -296,13 +341,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         else {
             return Ok(0);
         };
-        let alloc_addr = s
-            .next_alloc_addr
-            .fetch_add(aligned_size as u64, Ordering::SeqCst);
-
-        Ok(mem
-            .map_xmem_allocation(alloc_addr, aligned_size, MemoryPermissions::READ_WRITE)
-            .unwrap_or(0))
+        // Attribute alignment (bits 24-28) and the 32-bit-address bit (33)
+        // are honoured by the shared placement helper; memory-type and
+        // page-size bits remain unmodelled (dense host-backed pages).
+        Ok(xmem_allocate(mem, &s.next_alloc_addr, aligned_size, attr, false).unwrap_or(0))
     };
     registry.register("xmem.dll", "XMemAlloc", handler);
     registry.set_status("xmem.dll", "XMemAlloc", ServiceStatus::Partial);
@@ -311,8 +353,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     // The public contract has no error return. Xenora therefore releases only
     // the exact base of an allocation its XMemAlloc service created; any other
     // ownership claim is a runtime-limit violation rather than a silent no-op
-    // that could hide use-after-free corruption. Attribute bits are not yet
-    // interpreted because allocation attributes themselves remain unsupported.
+    // that could hide use-after-free corruption. Release is by exact base,
+    // so the attribute word is not needed to find the owning allocation.
     let handler = move |args: &crate::imports::Win64Args,
                         _cpu: &mut crate::cpu::CpuState,
                         mem: &mut GuestMemory|
@@ -351,10 +393,12 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             if std::env::var_os("XENORA_CLXVI_RESOURCE_ARENA").is_some_and(|v| v == "1") {
                 let usage = mem.usage();
 
-                let result = mem.map_xmem_allocation(
-                    0,
+                let result = xmem_allocate(
+                    mem,
+                    &xmem_s.next_alloc_addr,
                     aligned_size,
-                    MemoryPermissions::READ_WRITE,
+                    attr,
+                    true,
                 );
 
                 return Ok(match result {
@@ -373,10 +417,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 });
             }
 
-            let alloc_addr = xmem_s.next_alloc_addr
-                .fetch_add(aligned_size as u64, Ordering::SeqCst);
-            Ok(mem
-                .map_xmem_allocation(alloc_addr, aligned_size, MemoryPermissions::READ_WRITE)
+            Ok(xmem_allocate(mem, &xmem_s.next_alloc_addr, aligned_size, attr, false)
                 .unwrap_or(0))
         },
     );
@@ -403,28 +444,75 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         ServiceStatus::Partial,
         |_args, _cpu, _mem| Ok(0),
     );
+    // Series X title-memory model (Victory `console::title_memory`):
+    // 10 GiB GPU-optimal plus 3.5 GiB standard. Series S has one 7,776 MiB
+    // range counted as standard, selected by `XENORA_CONSOLE=series-s`.
+    // These are modelled guest-visible budgets, not host commitments: the
+    // dense XMem arena stays bounded by the dynamic budget in budgets.rs.
+    let (xmem_gpu_optimal, xmem_standard): (u64, u64) =
+        if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
+            (0, 7_776 << 20)
+        } else {
+            (10 * (1 << 30), 7 * (1 << 30) / 2)
+        };
+    // Cumulative title-to-system transfer, shared only by the working-set
+    // and transfer handlers of this registration. Per-registration (not
+    // process-static) so independent registries in one host process do not
+    // spend each other's budget.
+    let xmem_transferred = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let xmem_transferred_stats = Arc::clone(&xmem_transferred);
     registry.register_with_status(
         "xmem.dll",
         "XMemGetWorkingSetStatistics",
         ServiceStatus::Partial,
         move |args, _cpu, mem| {
-            let ptr = args.rcx;
-            let size = args.rdx as usize;
-            if ptr == 0 || size < 8 {
+            // Xbox ABI: RCX = WorkingSetFlags, RDX = output pointer to the
+            // 80-byte XMEM_WORKING_SET_STATISTICS. All fields are filled
+            // whatever the flags ask for (Victory's shortcut). No tools
+            // partition is modelled, GPU-optimal use is not split by
+            // bandwidth class, and stack/physical-page/kernel-pool fields
+            // have no Xenora counter, so those read zero.
+            let out = args.rdx;
+            if out == 0 {
                 return Ok(0);
             }
-            // Zero struct as bounded/unknown. The caller supplies the byte
-            // count, so validate the complete span before entering the loop:
-            // an enormous count or a pointer near the top of the address
-            // space must fault instead of wrapping host pointer arithmetic.
-            mem.validate_access(ptr, size, "write")
+            // Validate the complete span before writing any field: a
+            // pointer near the top of the address space must fault instead
+            // of wrapping host pointer arithmetic.
+            mem.validate_access(out, 0x50, "write")
                 .map_err(ExitReason::MemoryFault)?;
-            for i in 0..size {
-                let address = ptr.checked_add(i as u64).ok_or(ExitReason::MemoryFault(
-                    crate::memory::MemoryError::Overflow,
-                ))?;
-                mem.write_u8(address, 0).map_err(ExitReason::MemoryFault)?;
-            }
+            let (private, xmem) = mem.xmem_working_set_bytes();
+            let transferred = xmem_transferred_stats.load(Ordering::SeqCst);
+            let title_limit = (xmem_gpu_optimal + xmem_standard).saturating_sub(transferred);
+            let title_used = private.saturating_add(xmem);
+            let field = |offset: u64| -> Result<u64, ExitReason> {
+                out.checked_add(offset)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
+            };
+            mem.write_u64(field(0x00)?, title_limit)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u64(field(0x08)?, title_used)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u64(field(0x10)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u64(field(0x18)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u32(field(0x20)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u32(field(0x24)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u64(field(0x28)?, xmem_gpu_optimal)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u64(field(0x30)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u64(field(0x38)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u64(field(0x40)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u32(field(0x48)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            mem.write_u32(field(0x4c)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
             Ok(1)
         },
     );
@@ -537,12 +625,47 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         );
     }
 
-    for sym in ["XMemTransferMemory"] {
+    {
+        // BOOL XMemTransferMemory(kind, size). Victory accepts kind 0
+        // (title -> system); ScarlettVI's dumpbin-verified title caller
+        // uses kind 1 for the same direction, so both move memory here.
+        // Other kinds name tools/other partitions, which a retail-style
+        // guest has none of. Success is BOOL TRUE (1): title callers test
+        // the result as a BOOL, so an S_OK-shaped 0 would read as failure.
+        // Invalid shapes return FALSE with a named last error instead of
+        // faulting the guest.
+        let xmem_transferred_move = Arc::clone(&xmem_transferred);
+        let s = state.clone();
         registry.register_with_status(
             "xmem.dll",
-            sym,
+            "XMemTransferMemory",
             ServiceStatus::Partial,
-            |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)),
+            move |args, cpu, _mem| {
+                let kind = args.rcx as u32;
+                let size = args.rdx;
+                if size == 0 {
+                    return Ok(1);
+                }
+                // Sizes round up to 2 MiB pages. The cumulative transfer
+                // is capped at the standard budget and is applied whole
+                // or not at all, under one atomic update.
+                let Some(rounded) = size.checked_next_multiple_of(2 * 1024 * 1024) else {
+                    return s.fail(cpu.gs_base, 87, 0); // ERROR_INVALID_PARAMETER
+                };
+                if kind != 0 && kind != 1 {
+                    return s.fail(cpu.gs_base, 87, 0); // ERROR_INVALID_PARAMETER
+                }
+                let moved = xmem_transferred_move
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| {
+                        t.checked_add(rounded).filter(|&t| t <= xmem_standard)
+                    })
+                    .is_ok();
+                if moved {
+                    Ok(1)
+                } else {
+                    s.fail(cpu.gs_base, 8, 0) // ERROR_NOT_ENOUGH_MEMORY
+                }
+            },
         );
     }
 
@@ -1244,5 +1367,45 @@ fn register_msvcp_win_aliases(registry: &mut ImportRegistry) {
     ];
     for symbol in symbols {
         registry.alias("msvcp_win.dll", "msvcp140.dll", symbol);
+    }
+}
+
+#[cfg(test)]
+mod xmem_tests {
+    use super::*;
+    use crate::memory::GuestMemory;
+
+    #[test]
+    fn xmem_alignment_decodes_log2_bits_24_to_28_with_16_byte_floor() {
+        assert_eq!(xmem_alignment(0), 16);
+        assert_eq!(xmem_alignment(4 << 24), 16);
+        assert_eq!(xmem_alignment(12 << 24), 4096);
+        assert_eq!(xmem_alignment(16 << 24), 65_536);
+        assert_eq!(xmem_alignment(21 << 24), 2 * 1024 * 1024);
+        // Object-type, memory-type and 32-bit fields do not leak into
+        // the alignment field.
+        assert_eq!(xmem_alignment(0x123 | (7 << 29) | (1 << 33)), 16);
+    }
+
+    #[test]
+    fn xmem_allocate_honours_alignment_and_32bit_constraints() {
+        let mut mem = GuestMemory::new();
+        let bump = std::sync::atomic::AtomicU64::new(0x2_0000_0000);
+        // Default alignment keeps the sequential bump placement.
+        let first = xmem_allocate(&mut mem, &bump, 0x1000, 0, false).unwrap();
+        assert_eq!(first, 0x2_0000_0000);
+        // Alignment above a page goes through the aligned arena search
+        // and is not satisfied by the next bump address.
+        let aligned = xmem_allocate(&mut mem, &bump, 0x1000, 16 << 24, false).unwrap();
+        assert_eq!(aligned % 65_536, 0);
+        assert_ne!(aligned, 0x2_0000_1000);
+        // The 32-bit attribute keeps the block below 4 GiB.
+        let low = xmem_allocate(&mut mem, &bump, 0x1000, 1 << 33, false).unwrap();
+        assert!(low >= 0x1_0000 && low < 0x1_0000_0000, "{low:#x}");
+        assert_eq!(
+            mem.xmem_working_set_bytes(),
+            (0, 0x3000),
+            "all three placements are XMem-owned exactly once"
+        );
     }
 }

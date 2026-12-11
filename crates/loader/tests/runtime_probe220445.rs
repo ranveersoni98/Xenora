@@ -158,14 +158,19 @@ fn xmem_default_allocation_round_trips_and_frees_once() {
     guest.memory.write_u8(base + 4999, 0x5A).unwrap();
     assert_eq!(guest.memory.read_u8(base + 4999).unwrap(), 0x5A);
 
-    for offset in 0..16 {
+    // Real ABI is (flags, out): a 0x50-byte modelled Series X working set
+    // (10 GiB GPU-optimal + 3.5 GiB standard, nothing transferred yet).
+    for offset in 0..0x50 {
         guest.memory.write_u8(BUFFER + offset, 0xAA).unwrap();
     }
-    assert_eq!(guest.call("XMemGetWorkingSetStatistics", &[BUFFER, 16]), 1);
-    for offset in 0..16 {
-        assert_eq!(guest.memory.read_u8(BUFFER + offset).unwrap(), 0);
-    }
-    assert_eq!(guest.call("XMemGetWorkingSetStatistics", &[0, 16]), 0);
+    assert_eq!(guest.call("XMemGetWorkingSetStatistics", &[0, BUFFER]), 1);
+    assert_eq!(guest.u64_at(BUFFER), 14_495_514_624);
+    let title_used = guest.u64_at(BUFFER + 8);
+    assert!(title_used >= 8192, "xmem allocation counted: {title_used}");
+    assert!(title_used < 14_495_514_624);
+    assert_eq!(guest.u64_at(BUFFER + 0x10), 0, "tools_limit unmodelled");
+    assert_eq!(guest.u64_at(BUFFER + 0x28), 10_737_418_240, "gpu_optimal_limit");
+    assert_eq!(guest.call("XMemGetWorkingSetStatistics", &[0, 0]), 0);
 
     assert_eq!(guest.call("XMemFreeDefault", &[base, 0]), 0);
     // A second release of the same base is refused explicitly.

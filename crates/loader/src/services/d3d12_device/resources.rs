@@ -413,6 +413,14 @@ fn cxxviii_create_placed_resource_x(
                 || (!m.cxxviii_is_physical_span(a.rdx, size)
                     && m.clxxvii_sparse_backing(a.rdx, size).is_none())
             {
+                eprintln!(
+                    "[sparse-contract] placed-256b-reject base={:#x} bytes={size:#x} aligned64k={} overlaps_out={} physical={} sparse_backing={}",
+                    a.rdx,
+                    a.rdx % 65536 == 0,
+                    overlaps(a.rdx, size),
+                    m.cxxviii_is_physical_span(a.rdx, size),
+                    m.clxxvii_sparse_backing(a.rdx, size).is_some()
+                );
                 return Ok(INVALID);
             }
             let Some(dev) =
@@ -514,6 +522,14 @@ fn cxxviii_create_placed_resource_x(
                 || (!m.cxxviii_is_physical_span(a.rdx, size)
                     && m.clxxvii_sparse_backing(a.rdx, size).is_none())
             {
+                eprintln!(
+                    "[sparse-contract] placed-linear0x100-reject base={:#x} bytes={size:#x} aligned64k={} overlaps_out={} physical={} sparse_backing={}",
+                    a.rdx,
+                    a.rdx % 65536 == 0,
+                    overlaps(a.rdx, size),
+                    m.cxxviii_is_physical_span(a.rdx, size),
+                    m.clxxvii_sparse_backing(a.rdx, size).is_some()
+                );
                 return Ok(INVALID);
             }
             let Some(dev) =
@@ -616,6 +632,14 @@ fn cxxviii_create_placed_resource_x(
             || (!m.cxxviii_is_physical_span(a.rdx, size)
                 && m.clxxvii_sparse_backing(a.rdx, size).is_none())
         {
+            eprintln!(
+                "[sparse-contract] placed-attachment-reject base={:#x} bytes={size:#x} aligned64k={} overlaps_out={} physical={} sparse_backing={}",
+                a.rdx,
+                a.rdx % 65536 == 0,
+                overlaps(a.rdx, size),
+                m.cxxviii_is_physical_span(a.rdx, size),
+                m.clxxvii_sparse_backing(a.rdx, size).is_some()
+            );
             return Ok(INVALID);
         }
         let Some(dev) =
@@ -746,6 +770,12 @@ fn cxxviii_create_placed_resource_x(
     // accept the same backing classes as the texture placement branches.
     if !m.cxxviii_is_physical_span(a.rdx, width) && m.clxxvii_sparse_backing(a.rdx, width).is_none()
     {
+        eprintln!(
+            "[sparse-contract] placed-buffer-backing-reject base={:#x} bytes={width:#x} physical={} sparse_backing={}",
+            a.rdx,
+            m.cxxviii_is_physical_span(a.rdx, width),
+            m.clxxvii_sparse_backing(a.rdx, width).is_some()
+        );
         return Ok(INVALID);
     }
     let Some(device) = o.0.get(&a.rcx) else {
@@ -780,6 +810,10 @@ fn cxxviii_create_placed_resource_x(
     {
         if let Some(p) = r.upload {
             if a.rdx < p.checked_add(r.bytes as u64).ok_or(FAULT)? && p < stop {
+                eprintln!(
+                    "[sparse-contract] placed-buffer-alias-reject base={:#x} bytes={width:#x} existing_upload={p:#x} existing_bytes={:#x}",
+                    a.rdx, r.bytes
+                );
                 return Ok(INVALID);
             }
         }

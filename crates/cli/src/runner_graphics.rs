@@ -339,6 +339,11 @@ impl BinaryArchiveSession {
     /// Save every shard when functions were recorded since the last save.
     /// Logs the outcome; never propagates an error to the guest.
     fn save_if_dirty(&self) {
+        // Same kill-switch as metal autosave: XENORA_BINARY_ARCHIVE_AUTOSAVE=0
+        // skips finish-time serialization too (Metal archiver crash bisect).
+        if std::env::var("XENORA_BINARY_ARCHIVE_AUTOSAVE").as_deref() == Ok("0") {
+            return;
+        }
         let recorded = self
             .gpu
             .binary_archive_stats()

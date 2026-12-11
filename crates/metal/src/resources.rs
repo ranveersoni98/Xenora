@@ -1632,7 +1632,7 @@ impl NativeCompute {
         if Arc::strong_count(&r.heap) != 1
             || !matches!(
                 src.pixelFormat(),
-                MTLPixelFormat::R8Unorm | MTLPixelFormat::BGRA8Unorm
+                MTLPixelFormat::R8Unorm | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::RGBA8Unorm
             )
             || src.sampleCount() != 1
             || w == 0
@@ -1642,11 +1642,12 @@ impl NativeCompute {
         {
             return Err(MetalError::new("V36.9 A8", "incompatible native resource"));
         }
-        let tight = w * if src.pixelFormat() == MTLPixelFormat::BGRA8Unorm {
-            4
-        } else {
-            1
-        };
+        let tight = w
+            * if src.pixelFormat() == MTLPixelFormat::R8Unorm {
+                1
+            } else {
+                4
+            };
         let row = tight
             .checked_add(255)
             .ok_or_else(|| MetalError::new("V36.9 A8", "row overflow"))?
@@ -1689,8 +1690,9 @@ impl NativeCompute {
 }
 
 impl NativeCompute {
-    /// Write exact BGRA8 native bytes to a retained texture. No channel
+    /// Write exact native bytes to a retained texture. No channel
     /// reinterpretation, padding leakage, or CPU-visible guest layout claim.
+    /// Accepts BGRA8Unorm and RGBA8Unorm targets (byte-exact either way).
     pub fn phoenix_v370_write_bgra(
         &self,
         r: &PhoenixV16Msaa,
@@ -1700,7 +1702,10 @@ impl NativeCompute {
         let w = dst.width();
         let h = dst.height();
         if Arc::strong_count(&r.heap) != 1
-            || dst.pixelFormat() != MTLPixelFormat::BGRA8Unorm
+            || !matches!(
+                dst.pixelFormat(),
+                MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::RGBA8Unorm
+            )
             || dst.sampleCount() != 1
             || w == 0
             || h == 0

@@ -470,6 +470,37 @@ fn new_dxil_pipeline(
     m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
     Ok(0)
 }
+/// Re-verify an RTV/DSV slot's source resource at `OMSetRenderTargets`
+/// time (larp F16/#4810: staged views outliving their textures caused GPU
+/// faults). The slot records the source resource's COM pointer and
+/// graphics handle (monotonic id + generation) at view creation; the COM
+/// object must still exist, still carry the recorded handle, and still
+/// record a resource owned by this device. A null view (ptr 0) is handled
+/// by the caller and never reaches this check.
+fn rtv_slot_resource_lifetime(
+    o: &Objects,
+    heap_ptr: u64,
+    slot: usize,
+    ptr: u64,
+    handle: GraphicsHandle,
+    device: u64,
+) -> Result<(), ExitReason> {
+    let live = o.0.get(&ptr).is_some_and(|res| {
+        res.handle == handle
+            && res
+                .resource
+                .as_ref()
+                .is_some_and(|info| info.device_ptr == device)
+    });
+    if !live {
+        eprintln!(
+            "[descriptor-lifetime] stale view heap={heap_ptr:#x} slot={slot} resource={ptr:#x} handle={handle:?}"
+        );
+        return Err(FAULT);
+    }
+    Ok(())
+}
+
 fn dxil_method(
     name: &str,
     state: &ServicesState,
@@ -575,11 +606,7 @@ fn dxil_method(
                     .ok_or(FAULT)?;
                 let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
                 if ptr != 0 {
-                    let res = o.0.get(&ptr).ok_or(FAULT)?;
-                    let info = res.resource.as_ref().ok_or(FAULT)?;
-                    if res.handle != handle || info.device_ptr != device {
-                        return Err(FAULT);
-                    }
+                    rtv_slot_resource_lifetime(&o, hp, i, ptr, handle, device)?;
                     target_handle = Some(handle);
                 }
             }
@@ -595,11 +622,7 @@ fn dxil_method(
                     .ok_or(FAULT)?;
                 let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
                 if ptr != 0 {
-                    let res = o.0.get(&ptr).ok_or(FAULT)?;
-                    let info = res.resource.as_ref().ok_or(FAULT)?;
-                    if res.handle != handle || info.device_ptr != device {
-                        return Err(FAULT);
-                    }
+                    rtv_slot_resource_lifetime(&o, hp, i, ptr, handle, device)?;
                     depth_handle = Some(handle);
                 }
             }

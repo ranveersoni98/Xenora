@@ -1495,6 +1495,8 @@ fn asynchronous_results_appear_when_the_fence_is_waited_on() {
     assert!(matches!(
         rig.wait_fence(fence, 6, Duration::from_millis(5)),
         Err(FrameError::Graphics(GraphicsError::FenceTimeout {
+            fence,
+            queue: GraphicsHandle::NULL,
             requested: 6,
             completed: 5
         }))

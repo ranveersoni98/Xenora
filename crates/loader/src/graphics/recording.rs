@@ -16,6 +16,8 @@ impl GraphicsContext {
         }
         if let Some(r)=self.phoenix_v16_msaa.get(&resource){
             if r.device!=cmd_list.device||before==after||(!matches!(after.0,0|4|0x10|0x20|0x40|0x80|0xc0)&&!(after.0==0x2000&&!r.desc.depth&&r.desc.samples>1&&std::env::var_os("XENORA_PHOENIX_V36_8_RESOLVE").is_some_and(|v|v=="1")))||(r.desc.depth&&after.0==4)||(!r.desc.depth&&matches!(after.0,0x10|0x20)){return Err(GraphicsError::InvalidDescriptor);}
+            // Coalesce a consecutive exact duplicate (all fields); see generic path.
+            if matches!(cmd_list.commands.last(),Some(GraphicsCommand::ResourceBarrier{resource:named,before:last_before,after:last_after}) if *named==resource&&*last_before==before&&*last_after==after){return Ok(());}
             cmd_list.commands.push(GraphicsCommand::ResourceBarrier{resource,before,after});return Ok(());
         }
         let res = self
@@ -26,6 +28,23 @@ impl GraphicsContext {
             return Err(GraphicsError::Unsupported(
                 "barrier resource belongs to another device",
             ));
+        }
+        // Coalesce a consecutive exact duplicate at record time. Equality is
+        // field-wise over the whole record (resource, before, after; this
+        // representation has no flags/subresources), after the validation
+        // above. Only the last command is compared: with no intervening
+        // command there is nothing that could observe the second copy
+        // separately from the first in Xenora's bookkeeping model, where
+        // execution applies this transition in command order.
+        if matches!(
+            cmd_list.commands.last(),
+            Some(GraphicsCommand::ResourceBarrier {
+                resource: named,
+                before: last_before,
+                after: last_after,
+            }) if *named == resource && *last_before == before && *last_after == after
+        ) {
+            return Ok(());
         }
         cmd_list.commands.push(GraphicsCommand::ResourceBarrier {
             resource,
@@ -58,6 +77,18 @@ impl GraphicsContext {
                     "barrier resource belongs to another device",
                 ));
             }
+        }
+        // Coalesce a consecutive exact duplicate at record time, comparing
+        // the whole `Option<GraphicsHandle>` (global `None` only equals
+        // `None`). No global-to-scoped subsumption: a scoped barrier after
+        // a global one (and vice versa) is a distinct record and is kept.
+        if matches!(
+            cmd_list.commands.last(),
+            Some(GraphicsCommand::UavBarrier {
+                resource: last_resource,
+            }) if *last_resource == resource
+        ) {
+            return Ok(());
         }
         cmd_list
             .commands
@@ -2336,4 +2367,94 @@ impl GraphicsContext {
         Ok(())
     }
 
+}
+
+#[cfg(test)]
+mod barrier_coalescing_tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_duplicate_barrier_collapse() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let res = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 256,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        let recorded = |g: &GraphicsContext| g.command_lists[&list].commands.len();
+
+        // Exact consecutive duplicate: one record.
+        g.cmd_resource_barrier(
+            list,
+            res,
+            ResourceStates::COMMON,
+            ResourceStates::COPY_DEST,
+        )
+        .unwrap();
+        g.cmd_resource_barrier(
+            list,
+            res,
+            ResourceStates::COMMON,
+            ResourceStates::COPY_DEST,
+        )
+        .unwrap();
+        assert_eq!(recorded(&g), 1);
+
+        // Different after-state: kept.
+        g.cmd_resource_barrier(
+            list,
+            res,
+            ResourceStates::COMMON,
+            ResourceStates::RENDER_TARGET,
+        )
+        .unwrap();
+        assert_eq!(recorded(&g), 2);
+
+        // Non-consecutive duplicate (draw intervenes): kept both times.
+        g.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        g.cmd_resource_barrier(
+            list,
+            res,
+            ResourceStates::COMMON,
+            ResourceStates::RENDER_TARGET,
+        )
+        .unwrap();
+        assert_eq!(recorded(&g), 4);
+
+        // UAV barrier: exact consecutive duplicates collapse, scoped and
+        // global (`None`) alike.
+        g.cmd_uav_barrier(list, Some(res)).unwrap();
+        g.cmd_uav_barrier(list, Some(res)).unwrap();
+        assert_eq!(recorded(&g), 5);
+        g.cmd_uav_barrier(list, None).unwrap();
+        g.cmd_uav_barrier(list, None).unwrap();
+        assert_eq!(recorded(&g), 6);
+
+        // No global-to-scoped subsumption: scoped after global is kept.
+        g.cmd_uav_barrier(list, Some(res)).unwrap();
+        assert_eq!(recorded(&g), 7);
+        assert!(matches!(
+            g.command_lists[&list].commands.last(),
+            Some(GraphicsCommand::UavBarrier {
+                resource: Some(named),
+            }) if *named == res
+        ));
+    }
 }

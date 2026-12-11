@@ -353,6 +353,82 @@ mod tests {
         graphics.destroy_resource(resource).unwrap();
     }
 
+    /// larp F16/#4810: a root table naming a filled descriptor whose source
+    /// resource no longer exists is rejected at bind time, while a null
+    /// descriptor in the same slot passes.
+    #[test]
+    fn descriptor_lifetime_stale_table_slot_rejected() {
+        let mut graphics = GraphicsContext::new();
+        let device = graphics.create_device().unwrap();
+
+        let resource = graphics.create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width: 128,
+                height: 128,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: true,
+            },
+            ResourceStates::COMMON,
+            None,
+        ).unwrap();
+
+        let heap = graphics
+            .create_com_descriptor_heap(device, 0, 4, true)
+            .unwrap();
+
+        let dest = graphics
+            .cpu_descriptor_handle_for_heap_start(heap)
+            .unwrap();
+
+        let desc = ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        };
+
+        graphics.create_shader_resource_view_impl(
+            resource, &desc, dest, true
+        ).unwrap();
+
+        let ranges = [Rts0Range {
+            kind: 0,
+            count: 1,
+            register: 0,
+            space: 0,
+            flags: 0,
+            offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
+        }];
+
+        assert!(graphics
+            .check_table_descriptors_live(&graphics.descriptor_heaps[&heap.id], &ranges, 0)
+            .is_ok());
+
+        // Simulate the source being destroyed behind the descriptor's back:
+        // the view variants not counted by `destroy_resource` reach this
+        // state through the ordinary destroy path today.
+        assert!(graphics.resources.remove(&resource).is_some());
+        assert!(matches!(
+            graphics.check_table_descriptors_live(
+                &graphics.descriptor_heaps[&heap.id],
+                &ranges,
+                0
+            ),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        ));
+
+        // A null descriptor owns no resource and passes the same bind.
+        graphics
+            .create_null_shader_resource_view(SrvDimension::Texture2D, 28, dest)
+            .unwrap();
+        assert!(graphics
+            .check_table_descriptors_live(&graphics.descriptor_heaps[&heap.id], &ranges, 0)
+            .is_ok());
+    }
+
     #[test]
     fn phoenix_cxxxii_null_views_copy_and_large_sparse_destination() {
         let mut graphics = GraphicsContext::new();

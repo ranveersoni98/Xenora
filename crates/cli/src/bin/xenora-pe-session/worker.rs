@@ -10,7 +10,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use xenora::frame_profile::{FrameProfiler, MetalRenderProfile, session_profile_line};
 use xenora::guest_file_export::{GuestExport, from_inherited, stage_copy};
-use xenora::hosted_graphics::{Backend, install_metal, install_metal_profiled};
+use xenora::hosted_graphics::{Backend, PresentationConfig, install_metal_with_archive_session};
 use xenora::persistent_session::{
     MAX_FRAMES, MODULE, REPLAY_TICKS_PER_INPUT, SessionHost, SessionProtocol,
     SessionProtocolConfig, SessionRequest, check_open_handles, new_replay_clock,
@@ -133,11 +133,15 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     options.startup_files.install(&services)?;
     let metal_profile = (options.frame_profile && matches!(options.backend, Backend::Metal))
         .then(|| Arc::new(MetalRenderProfile::default()));
+    let mut binary_archive_session = None;
     if matches!(options.backend, Backend::Metal) {
-        match &metal_profile {
-            Some(profile) => install_metal_profiled(&services, Arc::clone(profile)),
-            None => install_metal(&services),
-        }
+        binary_archive_session = install_metal_with_archive_session(
+            &services,
+            metal_profile.clone(),
+            None,
+            PresentationConfig::default(),
+            None,
+        )
         .map_err(|error| format!("could not start Metal: {error}"))?;
     }
     let presentation = services
@@ -253,6 +257,9 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         check_package_shutdown(&diagnostics)?;
     }
     check_open_handles(&services)?;
+    if let Some(binary_archive_session) = &binary_archive_session {
+        binary_archive_session.finish();
+    }
     protocol.check_frame_index()?;
     if let Some((guest_path, file)) = guest_export {
         stage_copy(file, &services, guest_path)

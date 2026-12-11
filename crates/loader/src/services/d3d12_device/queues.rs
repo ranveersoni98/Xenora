@@ -21,8 +21,32 @@ fn phoenix_v36_1_queue_slot35_layout() {
 // Slot 146 is a console ordering operation. The observed 1/1 record is
 // not a desktop barrier. Admit only its observed shape under explicit opt-in;
 // the full address-specific cache semantics are not established.
+//
+// Enhanced-barrier layout (larp R4 scout; no Windows SDK headers on this
+// host): an array of 16-byte group headers {NumBarriers u32, Type u32,
+// pBarriers u64}, each pointing at NumBarriers 40-byte barrier structs.
+// TEXTURE_BARRIER has six u32 sync/access/layout fields, then Subresources
+// u32 and padding, so pResource is at offset 32. BUFFER_BARRIER has four
+// u32 sync/access fields before pResource (offset 16), then Offset/Size.
+// Type: 0=BUFFER, 1=TEXTURE, 2=GLOBAL.
+const PHOENIX_V36_2_GROUP_HEADER_LEN: usize = 16;
+const PHOENIX_V36_2_BARRIER_LEN: usize = 40;
+const PHOENIX_V36_2_MAX_GROUPS: usize = 64;
+const PHOENIX_V36_2_MAX_PER_GROUP: u32 = 1024;
+const PHOENIX_V36_2_TYPE_BUFFER: u32 = 0;
+const PHOENIX_V36_2_TYPE_TEXTURE: u32 = 1;
+const PHOENIX_V36_2_TYPE_GLOBAL: u32 = 2;
+
+// Pre-enhanced single record: word0 == 2 and every following byte zero.
+// Read as a group header this is NumBarriers=2, Type=BUFFER, pBarriers=0,
+// which would fault as a null buffer array, so it is special-cased before
+// group parsing. Admitted as a global barrier regardless of opt-in.
+fn phoenix_v36_2_is_legacy_record(raw: &[u8; 32]) -> bool {
+    read32(raw, 0) == 2 && raw[4..].iter().all(|b| *b == 0)
+}
+
 fn phoenix_v36_2_barrier_address(raw: &[u8; 32], enabled: bool) -> Result<Option<u64>, ExitReason> {
-    if read32(raw, 0) == 2 && raw[4..].iter().all(|b| *b == 0) {
+    if phoenix_v36_2_is_legacy_record(raw) {
         return Ok(None);
     }
     // Enhanced-barrier group header shape: [NumBarriers][Type][pointer].
@@ -41,6 +65,87 @@ fn phoenix_v36_2_barrier_address(raw: &[u8; 32], enabled: bool) -> Result<Option
     }
     Err(FAULT)
 }
+
+struct PhoenixV362BarrierGroup {
+    num_barriers: u32,
+    barrier_type: u32,
+    ptr: u64,
+}
+
+// Parse `count` 16-byte group headers. GLOBAL ignores its pointer word and
+// carries no per-resource array; BUFFER/TEXTURE must name a non-null,
+// 8-aligned array. Unknown types fail closed before anything is recorded.
+fn phoenix_v36_2_parse_group_headers(
+    bytes: &[u8],
+    count: usize,
+) -> Result<Vec<PhoenixV362BarrierGroup>, ExitReason> {
+    let need = count
+        .checked_mul(PHOENIX_V36_2_GROUP_HEADER_LEN)
+        .ok_or(FAULT)?;
+    if count == 0 || count > PHOENIX_V36_2_MAX_GROUPS || bytes.len() < need {
+        return Err(FAULT);
+    }
+    let mut groups = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = i * PHOENIX_V36_2_GROUP_HEADER_LEN;
+        let num_barriers = read32(bytes, at);
+        let barrier_type = read32(bytes, at + 4);
+        let ptr = read64(bytes, at + 8);
+        match barrier_type {
+            PHOENIX_V36_2_TYPE_GLOBAL => {
+                if num_barriers > PHOENIX_V36_2_MAX_PER_GROUP {
+                    return Err(FAULT);
+                }
+            }
+            PHOENIX_V36_2_TYPE_BUFFER | PHOENIX_V36_2_TYPE_TEXTURE => {
+                if num_barriers == 0
+                    || num_barriers > PHOENIX_V36_2_MAX_PER_GROUP
+                    || ptr == 0
+                    || ptr & 7 != 0
+                {
+                    return Err(FAULT);
+                }
+            }
+            _ => return Err(FAULT),
+        }
+        groups.push(PhoenixV362BarrierGroup {
+            num_barriers,
+            barrier_type,
+            ptr,
+        });
+    }
+    Ok(groups)
+}
+
+// Extract pResource from each 40-byte barrier struct: offset 32 for
+// TEXTURE, offset 16 for BUFFER (see layout note above).
+fn phoenix_v36_2_parse_barrier_array(
+    bytes: &[u8],
+    barrier_type: u32,
+    num_barriers: u32,
+) -> Result<Vec<u64>, ExitReason> {
+    let offset = match barrier_type {
+        PHOENIX_V36_2_TYPE_TEXTURE => 32,
+        PHOENIX_V36_2_TYPE_BUFFER => 16,
+        _ => return Err(FAULT),
+    };
+    let need = (num_barriers as usize)
+        .checked_mul(PHOENIX_V36_2_BARRIER_LEN)
+        .ok_or(FAULT)?;
+    if num_barriers == 0 || bytes.len() < need {
+        return Err(FAULT);
+    }
+    let mut resources = Vec::with_capacity(num_barriers as usize);
+    for j in 0..num_barriers as usize {
+        let p = read64(bytes, j * PHOENIX_V36_2_BARRIER_LEN + offset);
+        if p == 0 || p & 7 != 0 {
+            return Err(FAULT);
+        }
+        resources.push(p);
+    }
+    Ok(resources)
+}
+
 fn phoenix_v36_2_barrier146(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -49,19 +154,92 @@ fn phoenix_v36_2_barrier146(
     enabled: bool,
 ) -> Result<u64, ExitReason> {
     let count = a.rdx as u32 as usize;
-    if count == 0 || count > 64 || a.r8 == 0 || !m.can_read(a.r8, count * 32) {
+    if count == 0
+        || count > PHOENIX_V36_2_MAX_GROUPS
+        || a.r8 == 0
+        || !m.can_read(a.r8, count * PHOENIX_V36_2_GROUP_HEADER_LEN)
+    {
         return Err(FAULT);
     }
-    for i in 0..count {
-        let at = a.r8.checked_add((i * 32) as u64).ok_or(FAULT)?;
+    // Legacy and single TEXTURE shapes keep their exact 32-byte admission,
+    // checked before group parsing (see phoenix_v36_2_is_legacy_record).
+    // The scoped candidate is only ever set here: count == 1, NumBarriers
+    // == 1, Type == TEXTURE, trailing words zero, pointer readable.
+    let mut legacy_global = false;
+    let mut scoped_candidate: Option<u64> = None;
+    if count == 1 && m.can_read(a.r8, 32) {
         let mut raw = [0u8; 32];
-        m.read_bytes(at, &mut raw)
+        m.read_bytes(a.r8, &mut raw)
             .map_err(ExitReason::MemoryFault)?;
-        eprintln!("[PHOENIX-V36.2-BARRIER146] record={i} bytes={raw:02x?}");
-        if let Some(p) = phoenix_v36_2_barrier_address(&raw, enabled)? {
-            if !m.can_read(p, 8) {
-                eprintln!("[PHOENIX-V36.2-BARRIER146] unmapped address={p:#x}");
-                return Err(FAULT);
+        eprintln!("[PHOENIX-V36.2-BARRIER146] record=0 bytes={raw:02x?}");
+        if phoenix_v36_2_is_legacy_record(&raw) {
+            legacy_global = true;
+        } else if enabled {
+            if let Ok(Some(p)) = phoenix_v36_2_barrier_address(&raw, true) {
+                if !m.can_read(p, 8) {
+                    eprintln!("[PHOENIX-V36.2-BARRIER146] unmapped address={p:#x}");
+                    return Err(FAULT);
+                }
+                scoped_candidate = Some(p);
+            }
+        }
+    }
+    if !legacy_global && scoped_candidate.is_none() {
+        // Proper enhanced-barrier groups at 16-byte stride. Type 2 GLOBAL
+        // already admitted via the 32-byte shape also lands here and is
+        // admitted with no array read. Everything is validated before the
+        // command list is touched; recording below stays global UAV
+        // ordering only (scoped=None), as before for buffer/global.
+        if !enabled {
+            return Err(FAULT);
+        }
+        let mut headers = vec![0u8; count * PHOENIX_V36_2_GROUP_HEADER_LEN];
+        m.read_bytes(a.r8, &mut headers)
+            .map_err(ExitReason::MemoryFault)?;
+        let groups = phoenix_v36_2_parse_group_headers(&headers, count)?;
+        for (i, group) in groups.iter().enumerate() {
+            eprintln!(
+                "[PHOENIX-V36.2-BARRIER146] group={i} barriers={} type={} ptr={:#x}",
+                group.num_barriers, group.barrier_type, group.ptr
+            );
+            match group.barrier_type {
+                PHOENIX_V36_2_TYPE_GLOBAL => {}
+                PHOENIX_V36_2_TYPE_BUFFER | PHOENIX_V36_2_TYPE_TEXTURE => {
+                    let len = group.num_barriers as usize * PHOENIX_V36_2_BARRIER_LEN;
+                    if !m.can_read(group.ptr, len) {
+                        eprintln!(
+                            "[PHOENIX-V36.2-BARRIER146] truncated barrier array group={i} ptr={:#x} len={len}",
+                            group.ptr
+                        );
+                        return Err(FAULT);
+                    }
+                    let mut raw_barriers = vec![0u8; len];
+                    m.read_bytes(group.ptr, &mut raw_barriers)
+                        .map_err(ExitReason::MemoryFault)?;
+                    let resources = phoenix_v36_2_parse_barrier_array(
+                        &raw_barriers,
+                        group.barrier_type,
+                        group.num_barriers,
+                    )?;
+                    for (j, p) in resources.iter().enumerate() {
+                        if !m.can_read(*p, 8) {
+                            eprintln!(
+                                "[PHOENIX-V36.2-BARRIER146] unmapped resource group={i} barrier={j} pResource={p:#x}"
+                            );
+                            return Err(FAULT);
+                        }
+                        eprintln!(
+                            "[PHOENIX-V36.2-BARRIER146] group={i} barrier={j} pResource={p:#x}"
+                        );
+                    }
+                    if group.barrier_type == PHOENIX_V36_2_TYPE_TEXTURE && group.num_barriers > 1 {
+                        eprintln!(
+                            "[BARRIER146] texture group barriers={} recorded global (scoped association unsupported for multi)",
+                            group.num_barriers
+                        );
+                    }
+                }
+                _ => return Err(FAULT),
             }
         }
     }
@@ -73,30 +251,25 @@ fn phoenix_v36_2_barrier146(
             .filter(|v| v.kind == Kind::List)
             .ok_or(FAULT)?;
     let scoped = if enabled
-        && count == 1
+        && scoped_candidate.is_some()
         && std::env::var_os("XENORA_PHOENIX_V36_4_DISPLAY_CLEAR").is_some_and(|v| v == "1")
     {
-        let mut raw = [0u8; 32];
-        m.read_bytes(a.r8, &mut raw)
-            .map_err(ExitReason::MemoryFault)?;
+        // Existing display association heuristic, preserved exactly: it
+        // applies only to the single TEXTURE shape above, keyed by r9.
         let device = list_device(&o, a.rcx).ok_or(FAULT)?;
-        if phoenix_v36_2_barrier_address(&raw, true)?.is_some() {
-            o.0.get(&a.r9)
-                .filter(|r| {
-                    r.kind == Kind::Resource
-                        && r.clxvi_backing.is_some()
-                        && r.resource.as_ref().is_some_and(|i| {
-                            i.device_ptr == device
-                                && i.flags == 0x00300005
-                                && i.dimension == ResourceDimension::Texture2D
-                                && i.format == 28
-                                && i.mip_levels == 1
-                        })
-                })
-                .map(|r| r.handle)
-        } else {
-            None
-        }
+        o.0.get(&a.r9)
+            .filter(|r| {
+                r.kind == Kind::Resource
+                    && r.clxvi_backing.is_some()
+                    && r.resource.as_ref().is_some_and(|i| {
+                        i.device_ptr == device
+                            && i.flags == 0x00300005
+                            && i.dimension == ResourceDimension::Texture2D
+                            && i.format == 28
+                            && i.mip_levels == 1
+                    })
+            })
+            .map(|r| r.handle)
     } else {
         None
     };
@@ -149,6 +322,85 @@ fn phoenix_v36_2_barrier_shapes() {
     assert_eq!(phoenix_v36_2_barrier_address(&b, true).unwrap(), None);
     b[16] = 1;
     assert!(phoenix_v36_2_barrier_address(&b, true).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v36_2_barrier_group_headers_two_groups() {
+    // 16-byte stride: the second header occupies bytes 16..32, which the
+    // old 32-byte record shape required to be zero.
+    let mut headers = [0u8; 32];
+    headers[0..4].copy_from_slice(&1u32.to_le_bytes());
+    headers[4..8].copy_from_slice(&2u32.to_le_bytes()); // GLOBAL
+    headers[8..16].copy_from_slice(&0x123u64.to_le_bytes()); // ignored
+    headers[16..20].copy_from_slice(&2u32.to_le_bytes());
+    headers[20..24].copy_from_slice(&0u32.to_le_bytes()); // BUFFER
+    headers[24..32].copy_from_slice(&0x20000u64.to_le_bytes());
+    let groups = phoenix_v36_2_parse_group_headers(&headers, 2).unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        (
+            groups[0].num_barriers,
+            groups[0].barrier_type,
+            groups[0].ptr
+        ),
+        (1, 2, 0x123)
+    );
+    assert_eq!(
+        (
+            groups[1].num_barriers,
+            groups[1].barrier_type,
+            groups[1].ptr
+        ),
+        (2, 0, 0x20000)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v36_2_barrier_texture_array_num2_reads_ptrs() {
+    // TEXTURE_BARRIER: pResource at offset 32 within each 40-byte struct.
+    let mut barriers = [0u8; 80];
+    barriers[32..40].copy_from_slice(&0x30000u64.to_le_bytes());
+    barriers[72..80].copy_from_slice(&0x40008u64.to_le_bytes());
+    assert_eq!(
+        phoenix_v36_2_parse_barrier_array(&barriers, PHOENIX_V36_2_TYPE_TEXTURE, 2).unwrap(),
+        vec![0x30000, 0x40008]
+    );
+    // BUFFER_BARRIER: pResource after the four sync/access words (offset 16).
+    let mut buffers = [0u8; 80];
+    buffers[16..24].copy_from_slice(&0x50000u64.to_le_bytes());
+    buffers[56..64].copy_from_slice(&0x60000u64.to_le_bytes());
+    assert_eq!(
+        phoenix_v36_2_parse_barrier_array(&buffers, PHOENIX_V36_2_TYPE_BUFFER, 2).unwrap(),
+        vec![0x50000, 0x60000]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v36_2_barrier_group_rejects() {
+    // Unknown type > 2.
+    let mut headers = [0u8; 16];
+    headers[0..4].copy_from_slice(&1u32.to_le_bytes());
+    headers[4..8].copy_from_slice(&3u32.to_le_bytes());
+    headers[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+    assert!(phoenix_v36_2_parse_group_headers(&headers, 1).is_err());
+    headers[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(phoenix_v36_2_parse_group_headers(&headers, 1).is_err());
+    // Truncated group-header array: one header present, two claimed.
+    headers[4..8].copy_from_slice(&0u32.to_le_bytes());
+    assert!(phoenix_v36_2_parse_group_headers(&headers, 2).is_err());
+    // Truncated barrier array: one struct present, two claimed.
+    let one = [0u8; 40];
+    assert!(phoenix_v36_2_parse_barrier_array(&one, PHOENIX_V36_2_TYPE_TEXTURE, 2).is_err());
+    assert!(phoenix_v36_2_parse_barrier_array(&one[..39], PHOENIX_V36_2_TYPE_TEXTURE, 1).is_err());
+    // Legacy predicate: word0 == 2 with all following bytes zero, only.
+    let mut legacy = [0u8; 32];
+    legacy[0] = 2;
+    assert!(phoenix_v36_2_is_legacy_record(&legacy));
+    legacy[4] = 1;
+    assert!(!phoenix_v36_2_is_legacy_record(&legacy));
 }
 
 // V36.3: observed frame-associated submission, one list, nonzero token.

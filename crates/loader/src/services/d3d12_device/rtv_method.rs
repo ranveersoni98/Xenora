@@ -1643,39 +1643,153 @@ fn rtv_method(
             Ok(info.upload.unwrap_or(0))
         }
         "ListVertexBuffers" => {
-            if a.rdx as u32 != 0 || a.r8 as u32 != 1 {
+            // IASetVertexBuffers(StartSlot, NumViews, pViews): StartSlot
+            // 0..=15 and NumViews 0..=16 with StartSlot + NumViews <= 16
+            // are all legal D3D12 shapes, and a view with
+            // BufferLocation == 0 unbinds (clears) its slot. Admission
+            // below accepts that whole window for validation, but the
+            // recording/execution model holds exactly one slot-0 vertex
+            // buffer (`GraphicsCommand::SetVertexBuffer` carries no slot
+            // and there is no clear variant), so only a slot-0 bind can be
+            // recorded. Null views and views for slots above 0 fail
+            // closed with a diagnostic instead of being dropped silently.
+            let start = a.rdx as u32;
+            let count = a.r8 as u32;
+            if start > 15 || count > 16 || start + count > 16 {
+                eprintln!(
+                    "[vertexbuf] reject start_slot={start} count={count} reason=start+count exceeds the 16 input slots"
+                );
                 return Err(FAULT);
             }
-            let mut v = [0u8; 16];
-            m.read_bytes(a.r9, &mut v)
-                .map_err(ExitReason::MemoryFault)?;
-            let addr = read64(&v, 0);
-            let size = read32(&v, 8) as usize;
-            let stride = read32(&v, 12) as usize;
-            if size == 0 || stride < 16 || stride > size {
+            if count == 0 {
+                return Ok(0);
+            }
+            if a.r9 == 0 {
+                eprintln!(
+                    "[vertexbuf] reject start_slot={start} count={count} reason=null pViews with nonzero count"
+                );
                 return Err(FAULT);
             }
-            let device = list_device(&o, a.rcx).ok_or(FAULT)?;
-            let list = o.0.get(&a.rcx).ok_or(FAULT)?;
-            let (res, offset) =
-                o.0.values()
-                    .find_map(|res| {
-                        let info = res.resource.as_ref()?;
-                        let base = info.upload?;
-                        let off = usize::try_from(addr.checked_sub(base)?).ok()?;
-                        // Existing GraphicsContext bounds reads against the entire
-                        // resource; admit only a view covering its remaining bytes.
-                        (info.device_ptr == device
-                            && off.checked_add(size).is_some_and(|end| end <= info.bytes))
-                        .then_some((res, off))
-                    })
-                    .ok_or(FAULT)?;
-            state
+            let Some(device) = list_device(&o, a.rcx) else {
+                eprintln!(
+                    "[vertexbuf] reject start_slot={start} count={count} list={:#x} reason=list has no device",
+                    a.rcx
+                );
+                return Err(FAULT);
+            };
+            let Some(list) = o.0.get(&a.rcx) else {
+                eprintln!(
+                    "[vertexbuf] reject start_slot={start} count={count} list={:#x} reason=unknown list object",
+                    a.rcx
+                );
+                return Err(FAULT);
+            };
+            let list_handle = list.handle;
+            // Validate every view before recording any of them, so a batch
+            // that will fault does not leave a partially recorded slot-0
+            // bind behind except where the multi-slot log below records
+            // slot 0 deliberately before failing closed.
+            // Entries: (slot, resource, offset, stride, addr, size, backing).
+            let mut resolved: Vec<(u32, GraphicsHandle, usize, usize, u64, usize, &'static str)> =
+                Vec::new();
+            for index in 0..count {
+                let slot = start + index;
+                let Some(view_addr) = a.r9.checked_add(u64::from(index) * 16) else {
+                    eprintln!(
+                        "[vertexbuf] reject slot={slot} index={index} views={:#x} reason=view address overflow",
+                        a.r9
+                    );
+                    return Err(FAULT);
+                };
+                let mut v = [0u8; 16];
+                if let Err(error) = m.read_bytes(view_addr, &mut v) {
+                    eprintln!(
+                        "[vertexbuf] reject slot={slot} index={index} views={:#x} view_addr={view_addr:#x} reason=unreadable vertex buffer view",
+                        a.r9
+                    );
+                    return Err(ExitReason::MemoryFault(error));
+                }
+                let addr = read64(&v, 0);
+                let size = read32(&v, 8) as usize;
+                let stride = read32(&v, 12) as usize;
+                if addr == 0 {
+                    eprintln!(
+                        "[vertexbuf-clear-unsupported] slot={slot} index={index} addr=0 size={size} stride={stride} reason=null view clears the slot but no clear recording variant exists"
+                    );
+                    return Err(FAULT);
+                }
+                if size == 0 {
+                    eprintln!(
+                        "[vertexbuf] reject slot={slot} index={index} addr={addr:#x} size=0 stride={stride} reason=zero-size view"
+                    );
+                    return Err(FAULT);
+                }
+                // Stride 0 is recorded as-is (the recording call accepts
+                // offset + 0); any other stride must lie in [16, size],
+                // as before. Strides 1..16 and strides past the view are
+                // rejected here rather than recorded for a later draw to
+                // refuse opaquely.
+                if stride != 0 && !(16..=size).contains(&stride) {
+                    eprintln!(
+                        "[vertexbuf] reject slot={slot} index={index} addr={addr:#x} size={size} stride={stride} reason=stride outside [16, size] and not 0"
+                    );
+                    return Err(FAULT);
+                }
+                match resolve_vertex_buffer_view(&o, device, addr, size) {
+                    Ok((handle, offset, backing)) => {
+                        resolved.push((slot, handle, offset, stride, addr, size, backing));
+                    }
+                    Err(reason) => {
+                        eprintln!(
+                            "[vertexbuf] reject slot={slot} index={index} addr={addr:#x} size={size} stride={stride} reason=resolve failed: {reason:?}"
+                        );
+                        return Err(FAULT);
+                    }
+                }
+            }
+            let slot0 = resolved.iter().find(|entry| entry.0 == 0);
+            if let Some(multislot) = resolved.iter().find(|entry| entry.0 > 0) {
+                let mut slot0_recorded = false;
+                if let Some(entry) = slot0 {
+                    match state
+                        .graphics
+                        .lock()
+                        .unwrap()
+                        .cmd_set_vertex_buffer(list_handle, entry.1, entry.2, entry.3)
+                    {
+                        Ok(()) => slot0_recorded = true,
+                        Err(error) => {
+                            eprintln!(
+                                "[vertexbuf] slot=0 addr={:#x} size={} stride={} backing={} reason=recording rejected: {error:?}",
+                                entry.4, entry.5, entry.3, entry.6
+                            );
+                        }
+                    }
+                }
+                eprintln!(
+                    "[vertexbuf-multislot] slot={} addr={:#x} size={} stride={} backing={} recorded=unsupported start_slot={start} count={count} slot0_recorded={slot0_recorded}",
+                    multislot.0, multislot.4, multislot.5, multislot.3, multislot.6
+                );
+                return Err(FAULT);
+            }
+            let Some(entry) = slot0 else {
+                eprintln!(
+                    "[vertexbuf] reject start_slot={start} count={count} reason=no slot-0 view in a validated batch"
+                );
+                return Err(FAULT);
+            };
+            if let Err(error) = state
                 .graphics
                 .lock()
                 .unwrap()
-                .cmd_set_vertex_buffer(list.handle, res.handle, offset, stride)
-                .map_err(|_| FAULT)?;
+                .cmd_set_vertex_buffer(list_handle, entry.1, entry.2, entry.3)
+            {
+                eprintln!(
+                    "[vertexbuf] reject slot=0 addr={:#x} size={} stride={} backing={} reason=recording rejected: {error:?}",
+                    entry.4, entry.5, entry.3, entry.6
+                );
+                return Err(FAULT);
+            }
             Ok(0)
         }
         "ListViewport" => {

@@ -99,6 +99,10 @@ pub enum GraphicsError {
     InvalidFenceHandle,
     FenceLimitExceeded,
     FenceTimeout {
+        fence: GraphicsHandle,
+        /// Queue whose wait timed out, or `GraphicsHandle::NULL` for a
+        /// host-side `wait_for_fence` that waited on no queue.
+        queue: GraphicsHandle,
         requested: u64,
         completed: u64,
     },
@@ -150,12 +154,16 @@ impl std::fmt::Display for GraphicsError {
             Self::InvalidFenceHandle => write!(f, "invalid or stale graphics fence handle"),
             Self::FenceLimitExceeded => write!(f, "graphics fence or queue wait limit exceeded"),
             Self::FenceTimeout {
+                fence,
+                queue,
                 requested,
                 completed,
             } => {
                 write!(
                     f,
-                    "graphics fence timed out waiting for {requested}; completed {completed}"
+                    "graphics fence timed out waiting for {requested}; completed {completed} (fence={:#x} queue={:#x})",
+                    fence.to_u64(),
+                    queue.to_u64()
                 )
             }
             Self::InvalidAllocatorHandle => write!(f, "invalid or stale command allocator handle"),

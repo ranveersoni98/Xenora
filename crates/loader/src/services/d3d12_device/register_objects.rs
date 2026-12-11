@@ -653,6 +653,96 @@ pub(super) fn register_objects(
     list[46] = trampoline(registry, "ListDxilTarget");
     list[47] = trampoline(registry, "ListClearDsv");
 
+    // R4 slot 8 (GetType): common to desktop and newer console layouts
+    // (the v33b remap leaves slots 0..27 intact). The recorded type is
+    // cxx_list_desc word 0 for CreateCommandListX lists (creation admits
+    // only 0=Direct / 2=Compute there). Desktop-created lists record no
+    // type in Object and graphics exposes no list-type accessor, so fail
+    // closed instead of guessing Direct.
+    {
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(
+            PRIVATE,
+            "ListGetType",
+            ServiceStatus::Partial,
+            move |a, _, _| {
+                let o = obs.lock().map_err(|_| FAULT)?;
+                let l = o
+                    .0
+                    .get(&a.rcx)
+                    .filter(|x| x.kind == Kind::List)
+                    .ok_or(FAULT)?;
+                let Some(desc) = l.cxx_list_desc.as_ref() else {
+                    eprintln!(
+                        "[get-type-unknown] list={:#x} type not recorded (desktop-created list)",
+                        a.rcx
+                    );
+                    return Err(FAULT);
+                };
+                match read32(desc, 0) {
+                    ty @ 0..=3 => Ok(u64::from(ty)),
+                    ty => {
+                        eprintln!("[get-type-unknown] list={:#x} recorded type={ty}", a.rcx);
+                        Err(FAULT)
+                    }
+                }
+            },
+        );
+        list[8] = trampoline(registry, "ListGetType");
+        // R4 slot 14 (Dispatch): no compute-dispatch recording exists in
+        // graphics (GraphicsCommand has no Dispatch variant and there is
+        // no cmd_dispatch), so log the counts and fail closed rather than
+        // silently dropping the work. Handles.rs is outside this change.
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(
+            PRIVATE,
+            "ListDispatch",
+            ServiceStatus::Partial,
+            move |a, _, _| {
+                let ty = {
+                    let o = obs.lock().map_err(|_| FAULT)?;
+                    let l = o
+                        .0
+                        .get(&a.rcx)
+                        .filter(|x| x.kind == Kind::List)
+                        .ok_or(FAULT)?;
+                    l.cxx_list_desc.as_ref().map(|d| read32(d, 0))
+                };
+                eprintln!(
+                    "[dispatch-unrecorded] list={:#x} x={} y={} z={} desc_type={ty:?}",
+                    a.rcx,
+                    a.rdx as u32,
+                    a.r8 as u32,
+                    a.r9 as u32
+                );
+                Err(FAULT)
+            },
+        );
+        list[14] = trampoline(registry, "ListDispatch");
+    }
+    // R4 slots 56-58 (SetMarker/BeginEvent/EndEvent): same numbers in
+    // desktop and newer console layouts (the v33b shift starts at 59);
+    // void, argument pointers are never dereferenced here.
+    for (slot, name) in [
+        (56usize, "ListSetMarker"),
+        (57, "ListBeginEvent"),
+        (58, "ListEndEvent"),
+    ] {
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, _| {
+            let o = obs.lock().map_err(|_| FAULT)?;
+            if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) {
+                return Err(FAULT);
+            }
+            eprintln!(
+                "[marker] slot={slot} list={:#x} rdx={:#x} r8={:#x} r9={:#x}",
+                a.rcx, a.rdx, a.r8, a.r9
+            );
+            Ok(0)
+        });
+        list[slot] = trampoline(registry, name);
+    }
+
     if std::env::var_os("XENORA_PHOENIX_V36_8_RESOLVE").is_some_and(|v| v == "1") {
         let st = Arc::clone(state);
         let obs = Arc::clone(&objects);
@@ -810,6 +900,25 @@ pub(super) fn register_objects(
     let mut cxx_vt = list.clone();
     cxx_vt.resize(160, unsupported);
     cxx_vt[139] = trampoline(registry, "ListResetX");
+    // Console CopyTextureRegionX/CopyResourceX: newer slots 85/86,
+    // older layout 83/84 (both pairs currently unsupported/free in
+    // this table; the V33B remap below does not touch 83..=86).
+    // X = base copy arguments plus trailing flags word(s), delegated
+    // to the base handlers in list_batch3_method, which ignore the
+    // trailing stack words. Desktop slots 16/17 are unchanged.
+    for (slot_new, slot_old, name) in [
+        (85usize, 83usize, "ListCopyTextureRegionX"),
+        (86, 84, "ListCopyResourceX"),
+    ] {
+        let st = Arc::clone(state);
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
+            list_batch3_method(name, &st, &obs, a, m)
+        });
+        let tramp = trampoline(registry, name);
+        cxx_vt[slot_new] = tramp;
+        cxx_vt[slot_old] = tramp;
+    }
     for (slot, name) in [
         (69usize, "ListWrite32BottomX"),
         (70, "ListWrite64BottomX"),
@@ -857,6 +966,123 @@ pub(super) fn register_objects(
             (91, "ListWrite64TopX"),
         ] {
             cxx_vt[slot] = trampoline(registry, name);
+        }
+        // R4 slots 59/60 (InsertGpuMarker/InsertTimingMarker), newer
+        // console layout only: registered in cxx_vt here, never in the
+        // 60-slot desktop list[]. Void; argument pointers not dereferenced.
+        for (slot, name) in [
+            (59usize, "ListInsertGpuMarker"),
+            (60, "ListInsertTimingMarker"),
+        ] {
+            let obs = Arc::clone(&objects);
+            registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, _| {
+                let o = obs.lock().map_err(|_| FAULT)?;
+                if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) {
+                    return Err(FAULT);
+                }
+                eprintln!(
+                    "[marker] slot={slot} list={:#x} rdx={:#x} r8={:#x} r9={:#x}",
+                    a.rcx, a.rdx, a.r8, a.r9
+                );
+                Ok(0)
+            });
+            cxx_vt[slot] = trampoline(registry, name);
+        }
+        // R4 slot 101 (DriverHintX), newer only: larp returns 0.
+        {
+            let obs = Arc::clone(&objects);
+            registry.register_with_status(
+                PRIVATE,
+                "ListDriverHintX101",
+                ServiceStatus::Partial,
+                move |a, _, _| {
+                    let o = obs.lock().map_err(|_| FAULT)?;
+                    if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) {
+                        return Err(FAULT);
+                    }
+                    eprintln!(
+                        "[driver-hint-x] slot=101 list={:#x} rdx={:#x} r8={:#x} r9={:#x}",
+                        a.rcx, a.rdx, a.r8, a.r9
+                    );
+                    Ok(0)
+                },
+            );
+            cxx_vt[101] = trampoline(registry, "ListDriverHintX101");
+        }
+        // R4 slot 148 (AllocateUpload(size, align) -> guest ptr), newer
+        // only. Allocations are made inside GuestMemory via the heap
+        // allocation API, so the result is a real guest VA (never a host
+        // pointer): each call gets its own aligned guest allocation whose
+        // pointer stays stable. Per-(list, graphics handle) totals are
+        // kept in this closure map with a 64MiB cap. Limitation: no
+        // Reset/Release hook exists in this file, so allocations are not
+        // rewound or freed on list reset/release; they live for the
+        // process duration (bounded by the per-list cap).
+        {
+            let obs = Arc::clone(&objects);
+            let totals = Arc::new(Mutex::new(BTreeMap::<(u64, u64), u64>::new()));
+            registry.register_with_status(
+                PRIVATE,
+                "ListAllocateUpload148",
+                ServiceStatus::Partial,
+                move |a, _, m| {
+                    let size = a.rdx as u32;
+                    let align = a.r8 as u32;
+                    let handle = {
+                        let o = obs.lock().map_err(|_| FAULT)?;
+                        o.0.get(&a.rcx)
+                            .filter(|x| x.kind == Kind::List)
+                            .ok_or(FAULT)?
+                            .handle
+                    };
+                    if size == 0 || align == 0 || !align.is_power_of_two() || align > 4096 {
+                        eprintln!(
+                            "[allocate-upload-reject] list={:#x} size={size} align={align} invalid size/alignment",
+                            a.rcx
+                        );
+                        return Err(FAULT);
+                    }
+                    let key = (a.rcx, handle.to_u64());
+                    {
+                        let totals = totals.lock().map_err(|_| FAULT)?;
+                        let used = totals.get(&key).copied().unwrap_or(0);
+                        let exceeds = match used.checked_add(u64::from(size)) {
+                            Some(total) => total > 64 * 1024 * 1024,
+                            None => true,
+                        };
+                        if exceeds {
+                            eprintln!(
+                                "[allocate-upload-reject] list={:#x} size={size} used={used} exceeds 64MiB per-list cap",
+                                a.rcx
+                            );
+                            return Err(FAULT);
+                        }
+                    }
+                    let at = m
+                        .map_heap_allocation_aligned(
+                            PROCESS_HEAP,
+                            size as usize,
+                            u64::from(align),
+                        )
+                        .map_err(|e| {
+                            eprintln!(
+                                "[allocate-upload-reject] list={:#x} guest allocation failed: {e:?}",
+                                a.rcx
+                            );
+                            FAULT
+                        })?;
+                    {
+                        let mut totals = totals.lock().map_err(|_| FAULT)?;
+                        *totals.entry(key).or_insert(0) += u64::from(size);
+                    }
+                    eprintln!(
+                        "[allocate-upload] list={:#x} size={size} align={align} ptr={at:#x}",
+                        a.rcx
+                    );
+                    Ok(at)
+                },
+            );
+            cxx_vt[148] = trampoline(registry, "ListAllocateUpload148");
         }
         if std::env::var_os("XENORA_PHOENIX_V36_1_QUEUE_X").is_some_and(|v| v == "1") {
             let st = Arc::clone(state);

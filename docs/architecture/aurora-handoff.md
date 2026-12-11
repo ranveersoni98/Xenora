@@ -34,3 +34,11 @@ Integration through `f8d84524c` was merged after the initial experiment. The
 new changes include Metal archive serialization and presentation staging work;
 their correctness has not been independently checked in AURORA. Their files do
 not overlap the LZ4 change. The merge retained both sets of changelog entries.
+
+At the next checkpoint, integration commit `3a80dbadb` was merged without
+overlap with streaming. Two checksum loop experiments were rejected after
+battery-powered paired measurements showed no useful separation; independent
+XXH32 reference vectors passed locally. Original DBT fixtures were profiled on
+battery, but no second production change was selected. The maintainer's shared
+GPU lock remained occupied. The [benchmark note](../benchmarks/aurora/README.md)
+records the sample ranges, raw paths and limitations.

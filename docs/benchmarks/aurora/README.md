@@ -111,3 +111,59 @@ alternating order and retaining every printed sample. Baseline and candidate
 executables were both reported as arm64 by `file` and `lipo`; `otool -L` for
 the candidate listed libz and libSystem. Recheck architecture and host
 conditions for any new measurement.
+
+## Rejected checksum-loop experiment
+
+A separate three-second `sample` run of the current mixed-frame probe, built
+with release optimizations and debug symbols, recorded 1,551 stack samples
+containing `xxh32`. The sample includes verification work and identifies a
+fixture-specific hotspot, not a universal bottleneck. Raw profiling output is
+`artifacts/aurora/mixed-sample.txt`.
+
+A candidate that explicitly expanded the four checksum accumulator updates
+was compared with the existing implementation in five alternating process
+pairs per fixture (ten samples per run). Median run medians were 1.101 ms
+before and 1.085 ms after for the mixed input, and 1.392 ms before and
+1.383 ms after for the noise input. The ranges overlapped substantially;
+these battery-powered results are inconclusive. The production rewrite was
+removed. Raw samples are `artifacts/aurora/compare/{mixed,noise}-xxh-{before,after}-{1..5}.csv`.
+Independent XXH32 reference vectors were retained as regression tests.
+
+## Exploratory DBT profile
+
+At source head `09da4a70032edc2a432b6e56c5ea063898be5b5d`, the original
+`xenora-loader` DBT benchmark ran on battery (62%, load about 4.65), with two
+warmups and seven samples. The release build included debug symbols, used one
+Cargo job and targeted `aarch64-apple-darwin`; `file` and `lipo` reported
+arm64. The build exited 0 with 15 loader warnings. Both workload runs exited
+0 and verified their expected final registers. Results are exploratory, not a
+paired performance comparison or an AC-and-idle acceptance result.
+
+| Fixture | Work per sample | Cold DBT median (min–max) | Warm DBT median (min–max) | Native code bytes |
+| --- | --- | --- | --- | ---: |
+| checked memory | 8,003 guest instructions | 1,275.750 µs (929.167–1,469.708) | 109.333 µs (67.625–134.291) | 744,108 |
+| indirect calls | 15,004 guest instructions | 209.958 µs (208.583–214.458) | 203.583 µs (202.458–203.958) | 980 |
+
+In the separate instrumented warm passes, checked memory recorded 501 native
+dispatches, 500 link fallbacks and 2,500 guest-memory helper calls; indirect
+calls recorded 6,003 dispatches, 2,998 native links followed and 6,000 memory
+helper calls. Instrumentation timings are not additive to uninstrumented
+samples. A subsequent OS sampling pass was contended by a short Cargo job and
+is qualitative only; no CPU-share claim is made. Raw logs and JSON are
+`artifacts/aurora/dbt-checked-memory.{log,json}` and
+`artifacts/aurora/dbt-indirect-call.{log,json}`.
+
+For reproduction, build the existing benchmark with the same toolchain and
+release debug symbols, then run it with `XENORA_DBT_BENCH_SAMPLES=7`,
+`XENORA_DBT_BENCH_WARMUP=2`, `XENORA_DBT_BENCH_PROFILE=1`, and
+`XENORA_DBT_BENCH_WORKLOAD` set to `checked-memory` or `indirect-call-loop`.
+See `crates/loader/benches/dbt_bench.rs` for supported controls. Measure cold
+and warm paths separately. Existing historical front-cache trials were
+inconclusive; no DBT change is justified without a new paired experiment and
+coordination with active memory and CPU owners.
+
+A second candidate used exact 16-byte chunk iteration for the checksum stripe
+loop. Five alternating battery-powered process pairs again showed no useful
+separation: median run medians were 1.187 ms before and 1.186 ms after for
+mixed data, and 1.590 ms before and 1.591 ms after for noise. The rewrite was
+removed. Raw samples are `artifacts/aurora/compare/{mixed,noise}-chunks-{before,after}-{1..5}.csv`.

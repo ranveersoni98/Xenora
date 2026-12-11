@@ -69,8 +69,12 @@ pub struct PipelineBinaryArchive {
 }
 
 // SAFETY: `MTLBinaryArchive` calls are synchronized by callers owning
-// `PipelineBinaryArchive` (or `NativeCompute`'s mutex), and Metal documents
-// pipeline archive serialization/lookup objects as safe for serialized host use.
+// `PipelineBinaryArchive` (or `NativeCompute`'s mutex): every add, lookup
+// snapshot, creation search, and serialize happens under that one guard.
+// MTLBinaryArchive.h documents no thread-safety of its own, so this
+// caller-side serialization is the contract (also the reason each shard
+// is replaced after serialization: an archive object is never serialized
+// twice).
 unsafe impl Send for PipelineBinaryArchive {}
 
 impl PipelineBinaryArchive {

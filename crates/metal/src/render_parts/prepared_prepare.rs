@@ -109,70 +109,66 @@ impl NativeCompute {
                             }
                         }
 
-                        // Binary-archive harvesting/lookup on this same
-                        // descriptor, before pipeline creation. The archive
-                        // guard is held only for the harvest, lookup
-                        // recording, and `NSArray` snapshot below; it is
-                        // dropped before pipeline creation, so archive-free
-                        // builds (brief empty check only) and snapshot builds
-                        // alike no longer serialize on creation. The snapshot
-                        // array stays alive in `kept_archives` until creation
-                        // completes, mirroring `compile_compute_pipeline_with_archives`
-                        // keeping `ns_archives` in scope; the descriptor's
-                        // `binaryArchives` property is a `copy` property
-                        // (MTLRenderPipeline.h), so it retains its own copy too.
+                        // Binary-archive discipline (mirrors the compute
+                        // path): MTLBinaryArchive documents no thread
+                        // safety for concurrent add/serialize/lookup, so
+                        // the archive guard is held across lookup snapshot
+                        // AND pipeline creation, and harvesting happens
+                        // only after creation succeeds (a failed creation
+                        // must not poison the shard). Archive-free builds
+                        // drop the guard immediately after the empty check
+                        // and stay parallel. The snapshot array also stays
+                        // alive in `kept_archives` until creation completes;
+                        // the descriptor's `binaryArchives` property is a
+                        // `copy` property (MTLRenderPipeline.h), so it
+                        // retains its own copy too.
                         let archive_shard_hash = prepared_key_hash(&key);
                         let mut pipeline_options = MTLPipelineOption::BindingInfo;
                         let mut kept_archives = None;
-                        {
-                            let mut archive_guard = self
+                        let mut archive_guard = {
+                            let guard = self
                                 .binary_archives
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if !archive_guard.is_empty() {
-                                let shader_validation =
-                                    crate::archive::current_shader_validation();
-                                if archive_guard
-                                    .iter()
-                                    .any(|archive| archive.shader_validation() != shader_validation)
-                                {
-                                    return Err(MetalError::new(
-                                        "prepare_render_pipeline",
-                                        "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
-                                    ));
-                                }
-                                // Add-before-create: harvest this descriptor's functions
-                                // into the FNV-selected shard, record the lookup on every
-                                // attached archive, then let creation below search every
-                                // attached archive via this same descriptor. In strict
-                                // fail-on-miss mode harvesting is skipped for this build:
-                                // adding first would make the creation search hit what was
-                                // just added, masking a missing persisted archive entry
-                                // (the exact condition FailOnBinaryArchiveMiss exists to
-                                // detect).
-                                let fail_on_miss = self.fail_on_binary_archive_miss();
-                                if !fail_on_miss {
-                                    let shard = crate::archive::shard_index(
-                                        archive_shard_hash,
-                                        archive_guard.len(),
-                                    );
-                                    archive_guard[shard]
-                                        .add_render_pipeline_functions(&descriptor)?;
-                                    self.maybe_autosave_shard(&mut archive_guard[..], shard);
-                                }
-                                for archive in archive_guard.iter_mut() {
-                                    archive.record_render_lookup();
-                                }
-                                let archives =
-                                    crate::archive::PipelineBinaryArchive::archives_array(
-                                        &archive_guard[..],
-                                    );
-                                descriptor.setBinaryArchives(Some(&archives));
-                                kept_archives = Some(archives);
-                                if fail_on_miss {
-                                    pipeline_options |=
-                                        MTLPipelineOption::FailOnBinaryArchiveMiss;
-                                }
+                            if guard.is_empty() {
+                                None
+                            } else {
+                                Some(guard)
+                            }
+                        };
+                        let mut harvest_shard: Option<usize> = None;
+                        if let Some(guard) = archive_guard.as_mut() {
+                            let shader_validation = crate::archive::current_shader_validation();
+                            if guard
+                                .iter()
+                                .any(|archive| archive.shader_validation() != shader_validation)
+                            {
+                                return Err(MetalError::new(
+                                    "prepare_render_pipeline",
+                                    "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
+                                ));
+                            }
+                            // In strict fail-on-miss mode harvesting is
+                            // skipped entirely: adding functions before
+                            // creation would make the creation search hit
+                            // what was just added, masking a missing
+                            // persisted archive entry (the exact condition
+                            // FailOnBinaryArchiveMiss exists to detect).
+                            let fail_on_miss = self.fail_on_binary_archive_miss();
+                            if !fail_on_miss {
+                                harvest_shard =
+                                    Some(crate::archive::shard_index(archive_shard_hash, guard.len()));
+                            }
+                            for archive in guard.iter_mut() {
+                                archive.record_render_lookup();
+                            }
+                            let archives = crate::archive::PipelineBinaryArchive::archives_array(
+                                &guard[..],
+                            );
+                            descriptor.setBinaryArchives(Some(&archives));
+                            kept_archives = Some(archives);
+                            if fail_on_miss {
+                                pipeline_options |= MTLPipelineOption::FailOnBinaryArchiveMiss;
                             }
                         }
 
@@ -192,9 +188,19 @@ impl NativeCompute {
                                     error.localizedDescription().to_string(),
                                 )
                             })?;
-                        // Creation is complete; the descriptor has copied the
-                        // archive array and the snapshot may be released.
+                        // Creation succeeded: harvest this descriptor's
+                        // functions into the FNV-selected shard (still
+                        // under the archive guard, so no concurrent
+                        // serialize/add can touch the shard), then release
+                        // the snapshot and the guard.
+                        if let (Some(guard), Some(shard)) =
+                            (archive_guard.as_mut(), harvest_shard)
+                        {
+                            guard[shard].add_render_pipeline_functions(&descriptor)?;
+                            self.maybe_autosave_shard(&mut guard[..], shard);
+                        }
                         drop(kept_archives);
+                        drop(archive_guard);
                         let reflection = reflection.ok_or_else(|| {
                             MetalError::new(
                                 "newRenderPipelineStateWithDescriptor",

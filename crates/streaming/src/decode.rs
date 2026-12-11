@@ -163,9 +163,14 @@ pub(crate) fn lz4(mut input: &[u8], output: &mut [u8]) -> bool {
         };
         let length = 4 + extra;
         last_match = Some(written);
-        // A match may refer to bytes generated earlier in this same match.
-        for index in written..written + length {
-            output[index] = output[index - distance];
+        // The first period comes from existing history. Subsequent copies
+        // use only bytes already written, preserving forward overlap semantics.
+        let mut copied = distance.min(length);
+        output.copy_within(written - distance..written - distance + copied, written);
+        while copied < length {
+            let count = copied.min(length - copied);
+            output.copy_within(written..written + count, written + copied);
+            copied += count;
         }
         written += length;
     }

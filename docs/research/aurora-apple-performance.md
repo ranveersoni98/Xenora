@@ -1,0 +1,29 @@
+# Aurora: Apple Metal performance research
+
+Checked 2026-12-11 against Aurora checkout `5e69f166c5f789dbc43f85dd7de396c9c8026649`. This is research and code inspection, not a performance result or independent GPU acceptance. No GPU work was run in this review. The Metal owner must coordinate changes to these shared paths and the maintainer's shared GPU lock before native tests.
+
+## Sources and availability
+
+- Apple's [Metal binary archive guidance](https://developer.apple.com/documentation/metal/metal-binary-archives) describes GPU-specific precompiled binaries and the size/runtime-compilation tradeoff. Its [device-built archive workflow](https://developer.apple.com/documentation/metal/creating-binary-archives-from-device-built-pipeline-state-objects) describes recording pipeline configurations. These documents do not establish a cache hit or speedup in Xenora.
+- [Explore Metal 4 games](https://developer.apple.com/videos/play/wwdc2025/254/) discusses specialization, parallel compilation and archive lookup. An archive lookup can miss because of a descriptor, OS or GPU mismatch; the application must handle a miss. The session's performance examples are not Xenora results.
+- Apple's [residency-set guidance](https://developer.apple.com/documentation/metal/simplifying-gpu-resource-management-with-residency-sets) describes reducing repeated resource declaration overhead and requesting residency earlier. Residency does not prove correct resource lifetime or synchronization.
+- Apple's archived [command-buffer guidance](https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/CommandBuffers.html) recommends balancing fewer submissions against GPU starvation. Use current Metal System Trace and uninstrumented timings to assess that tradeoff on the target host.
+- [Analyzing Metal performance](https://developer.apple.com/documentation/xcode/analyzing-the-performance-of-your-metal-app) describes Apple's profiling workflow. Instrumented runs and final timing runs should be separate.
+
+The installed macOS SDK reports version 27.2. Its headers declare `MTL4Compiler` and `MTL4Archive` available on macOS 26 and later, and `MTLResidencySet` on macOS 15 and later. Header availability is not evidence that a particular runtime device supports a feature. The existing `device_memory.rs` queries the Metal 4 GPU family; `compute.rs` has an unused compiler helper that checks OS version and selector availability and returns no compiler on failure. These observations do not establish that the Metal 4 compiler is used by the production pipeline. Preserve the existing native Metal path when optional features are unavailable.
+
+## Existing paths and measured questions
+
+1. **Pipeline compilation and archives.** `crates/metal/src/frame.rs` caches render pipelines by `PipelineDesc` and counts hits and misses. `crates/metal/src/archive.rs` implements bounded legacy binary archives with file checks and atomic persistence. `crates/metal/src/compute.rs` replaces an archive object after a successful save so the same object is not serialized twice. Archive lookup counts are not proof of archive hits. The integrated change and its performance are not independently validated here. Measure original compute and render pipelines with cold no-archive, persisted archive and warm in-process cases; record compilation and serialization latency, bytes and retained memory. Change one descriptor input at a time and compare independent output; cover concurrent requests, invalid archives, save/reopen failure and bounded eviction. Archive identity, observable failures and device/OS/compiler compatibility are high-risk boundaries.
+2. **Presentation staging.** `crates/metal/src/presentation.rs` now maintains a frames-in-flight staging ring for headless RGBA uploads and counts allocations. It also has a native texture presentation path. The staging path relies on retiring the previous frame before slot reuse; it documents its behavior for multiple full-frame uploads in one frame. Existing tests include staging rotation and reuse with pixel readback. Their existence is not a test result. Measure original animated frames with allocation counts, CPU upload time, bytes copied, retained capacity and exact pixel hashes; test multiple uploads, resize, format transitions, failed completion and several frames in flight. Preserve drawable ownership and non-activating startup.
+3. **Submission and resources.** `crates/metal/src/frame.rs` already groups each frame submission into a command buffer. Profile encoder count, CPU encode/submit time, GPU duration and waits before considering batching or residency sets. Test read-after-write, write-after-write, aliasing, completion callbacks and resource release across in-flight frames. Explicit Metal 4 synchronization and residency have different contracts; a broad migration is not justified by installed headers alone.
+
+Related records: the [AURORA plan](../architecture/aurora-performance-plan.md),
+[handoff](../architecture/aurora-handoff.md) and
+[evidence matrix](aurora-evidence.csv), the
+[overdrive notes](../performance/overdrive.md) and
+[Apple guidance matrix](../performance/apple-guidance-matrix.md), the
+[V78 Apple report](phoenix-v78-apple-performance.md) and the
+[V79 first-light handoff](../architecture/phoenix-v79-first-light-handoff.md).
+
+All hypotheses are unmeasured. Compare matching optimized ARM64 builds and authored fixtures, with cold and warm runs separated, repeated paired samples, recorded power and thermal conditions, and unchanged output and error behavior. Presentation reporting must distinguish completed work from actual presentation events; draw counts are not frames. Metal validation and exact compute/pixel checks are required for GPU changes and must not be represented as passed when skipped.

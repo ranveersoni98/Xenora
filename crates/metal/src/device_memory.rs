@@ -189,14 +189,8 @@ mod tests {
 
     #[test]
     fn headroom_saturates_rather_than_wrapping() {
-        assert_eq!(
-            snapshot(0, u64::MAX).working_set_headroom(),
-            Some(i64::MAX)
-        );
-        assert_eq!(
-            snapshot(u64::MAX, 1).working_set_headroom(),
-            Some(i64::MIN)
-        );
+        assert_eq!(snapshot(0, u64::MAX).working_set_headroom(), Some(i64::MAX));
+        assert_eq!(snapshot(u64::MAX, 1).working_set_headroom(), Some(i64::MIN));
     }
 
     #[test]
@@ -211,13 +205,17 @@ mod tests {
                 }
                 ResidencyAdvice::WithinBudget => {
                     assert!(
-                        reading.working_set_headroom().is_some_and(|headroom| headroom >= 0)
+                        reading
+                            .working_set_headroom()
+                            .is_some_and(|headroom| headroom >= 0)
                     );
                     assert!(!reading.over_working_set());
                 }
                 ResidencyAdvice::OverBudget => {
                     assert!(
-                        reading.working_set_headroom().is_some_and(|headroom| headroom < 0)
+                        reading
+                            .working_set_headroom()
+                            .is_some_and(|headroom| headroom < 0)
                     );
                     assert!(reading.over_working_set());
                 }

@@ -38,12 +38,32 @@ struct BlockContext {
     /// code fills it before a store helper writes it. One helper call checks
     /// and transfers the whole operand, so a fault leaves no half written.
     vector_scratch: [u128; 2],
+    /// Single-entry inline-load cache: the one dense region
+    /// `[fast_guest_base, fast_guest_end)` last proven readable by
+    /// [`fast_load_probe`], its host base pointer, and the block epoch the
+    /// proof was made in. Translated loads compare against these words and
+    /// load directly on a hit; see [`fast_load_probe`] for why the host
+    /// pointer stays valid for the rest of the epoch. Zero-initialised, which
+    /// can never match: a real epoch is never 0 or [`STOPPED_EPOCH`], and the
+    /// empty range rejects every address.
+    fast_guest_base: u64,
+    fast_guest_end: u64,
+    fast_host_base: u64,
+    fast_epoch: u64,
 }
 
 const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
     std::mem::offset_of!(BlockContext, vector_scratch) as u32;
 // LDR/STR (SIMD, unsigned offset) scale a Q register's offset by 16.
 const _: () = assert!(BLOCK_CTX_VECTOR_SCRATCH_OFFSET.is_multiple_of(16));
+
+const BLOCK_CTX_FAST_GUEST_BASE_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, fast_guest_base) as u32;
+const BLOCK_CTX_FAST_GUEST_END_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, fast_guest_end) as u32;
+const BLOCK_CTX_FAST_HOST_BASE_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, fast_host_base) as u32;
+const BLOCK_CTX_FAST_EPOCH_OFFSET: u32 = std::mem::offset_of!(BlockContext, fast_epoch) as u32;
 
 const BLOCK_CTX_FAULTED_OFFSET: u32 = 8;
 const _: () = assert!(std::mem::offset_of!(BlockContext, faulted) == 8);
@@ -400,11 +420,211 @@ extern "C" fn read_u16_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
     }
 }
 
+/// Probe and load for an eligible inline scalar load (see
+/// `Emitter::emit_inline_load`): the emitted code has already computed the
+/// effective address in X1 and missed the cached-region check, so this helper
+/// performs the access exactly as the `read_u*_helper` for `size` would —
+/// same helper-call accounting, same already-recorded-exit shortcut, same
+/// canonical-address fault, and on any failure the same
+/// `ExitReason::MemoryFault` naming the same first bad byte — and fills the
+/// cached-region words when the whole span lies in one readable, non-guard
+/// dense region. The next load from that region in this epoch then needs no
+/// call at all.
+///
+/// The cached host pointer stays valid until the epoch changes. Within one
+/// epoch no helper can move a dense region's bytes: store helpers write dense
+/// bytes in place, read helpers only split a region while consuming a guard
+/// page on a fault that ends the block before any further inline load, and
+/// the only shared-semantics path that preserves the epoch is the
+/// register-only packed arithmetic that cannot touch guest memory. Every
+/// other memory-touching path sets `epoch` to [`STOPPED_EPOCH`] before it can
+/// mutate anything, which the emitted check treats as a miss.
+///
+/// `size` arrives in X2 and is 1, 2, 4 or 8; the value is returned zero
+/// extended in X0, as the ordinary load helpers return it.
+extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -> u64 {
+    debug_assert!(matches!(size, 1 | 2 | 4 | 8));
+    unsafe {
+        note_guest_memory_call(ctx);
+        if (*ctx).exit_reason.is_some() {
+            return 0;
+        }
+        if !check_guest_address(ctx, address, size as u8) {
+            return 0;
+        }
+        let mem = &mut *(*ctx).memory_ptr;
+        if (*ctx).epoch != STOPPED_EPOCH
+            && let Some((host_base, guest_base, guest_end)) =
+                mem.dense_read_span(address, size)
+        {
+            (*ctx).fast_guest_base = guest_base;
+            (*ctx).fast_guest_end = guest_end;
+            (*ctx).fast_host_base = host_base as u64;
+            (*ctx).fast_epoch = (*ctx).epoch;
+            // The span lies inside the dense allocation, so the unaligned
+            // read is in bounds; guest and host are both little-endian.
+            let ptr = host_base.add((address - guest_base) as usize);
+            return match size {
+                1 => u64::from(ptr.read_unaligned()),
+                2 => u64::from((ptr as *const u16).read_unaligned()),
+                4 => u64::from((ptr as *const u32).read_unaligned()),
+                _ => (ptr as *const u64).read_unaligned(),
+            };
+        }
+        // Not one dense readable span (unmapped, forbidden, guard, or
+        // straddling regions): the checked guest read reproduces the
+        // ordinary load helper's fault exactly.
+        let result = match size {
+            1 => mem.guest_read_u8(address).map(u64::from),
+            2 => mem.guest_read_u16(address).map(u64::from),
+            4 => mem.guest_read_u32(address).map(u64::from),
+            _ => mem.guest_read_u64(address),
+        };
+        match result {
+            Ok(value) => value,
+            Err(e) => {
+                fault(ctx, ExitReason::MemoryFault(e));
+                0
+            }
+        }
+    }
+}
+
 extern "C" fn set_exit_reason_helper(ctx: *mut BlockContext, code: u64) {
     unsafe {
         if code == 1 && (*ctx).exit_reason.is_none() {
             record_exit(ctx, ExitReason::Halt);
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_load_probe_tests {
+    use super::*;
+
+    fn ctx_for(memory: &mut GuestMemory) -> BlockContext {
+        BlockContext {
+            memory_ptr: memory as *mut GuestMemory,
+            faulted: 0,
+            epoch: 7,
+            headroom: 0,
+            links_followed: 0,
+            missed_slot: 0,
+            code_start: u64::MAX,
+            code_end: 0,
+            code_pages: std::ptr::null(),
+            code_page_runs: 0,
+            exit_reason: None,
+            helper_instructions: 0,
+            guest_memory_calls: 0,
+            profile_helpers: true,
+            vector_scratch: [0; 2],
+            fast_guest_base: 0,
+            fast_guest_end: 0,
+            fast_host_base: 0,
+            fast_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn probe_fills_the_cache_and_returns_the_value() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions::READ_WRITE,
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            )
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        // Unaligned 32-bit load at base + 2.
+        assert_eq!(fast_load_probe(&mut ctx, 0x2002, 4), 0x0605_0403);
+        assert_eq!(ctx.fast_guest_base, 0x2000);
+        assert_eq!(ctx.fast_guest_end, 0x2010);
+        assert_eq!(ctx.fast_epoch, 7);
+        assert_ne!(ctx.fast_host_base, 0);
+        assert_eq!(ctx.faulted, 0);
+        assert_eq!(ctx.guest_memory_calls, 1);
+        // An 8-bit load inside the same span returns the byte itself.
+        assert_eq!(fast_load_probe(&mut ctx, 0x2001, 1), 2);
+    }
+
+    #[test]
+    fn probe_faults_exactly_like_the_load_helpers() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions {
+                    read: false,
+                    write: false,
+                    execute: true,
+                },
+                &[0u8; 16],
+            )
+            .unwrap();
+        memory
+            .map_region(0x3000, 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+
+        // Unmapped: the fault names the access address.
+        assert_eq!(fast_load_probe(&mut ctx, 0x9000, 8), 0);
+        assert_eq!(ctx.faulted, 1);
+        assert_eq!(
+            ctx.exit_reason,
+            Some(ExitReason::MemoryFault(
+                MemoryError::UnmappedAddress(0x9000)
+            ))
+        );
+        assert_eq!(ctx.fast_epoch, 0);
+
+        // Readable span straddling the end of the 4-byte region at 0x3000:
+        // the fault names the first byte past the region, as the resolver
+        // reports it.
+        ctx.exit_reason = None;
+        ctx.faulted = 0;
+        assert_eq!(fast_load_probe(&mut ctx, 0x3002, 4), 0);
+        assert_eq!(
+            ctx.exit_reason,
+            Some(ExitReason::MemoryFault(
+                MemoryError::UnmappedAddress(0x3004)
+            ))
+        );
+
+        // Execute-only region: a permission fault naming "read".
+        ctx.exit_reason = None;
+        ctx.faulted = 0;
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0);
+        assert_eq!(
+            ctx.exit_reason,
+            Some(ExitReason::MemoryFault(
+                MemoryError::PermissionViolation {
+                    address: 0x2000,
+                    required: "read",
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn probe_never_caches_in_a_stopped_epoch() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions::READ_WRITE,
+                &[9u8; 16],
+            )
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.epoch = STOPPED_EPOCH;
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 1), 9);
+        assert_eq!(ctx.fast_epoch, 0);
+        assert_eq!(ctx.exit_reason, None);
     }
 }
 

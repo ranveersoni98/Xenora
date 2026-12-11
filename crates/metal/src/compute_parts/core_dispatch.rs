@@ -523,7 +523,67 @@ impl NativeCompute {
             math_floating_point_functions: options.mathFloatingPointFunctions(),
         };
         let key = make_key();
-        let compile = |uncached_source: &str| {
+        // Optional async library compilation, gated by
+        // `XENORA_METAL_ASYNC_COMPILE=1` (read once per process; the default
+        // keeps the synchronous call below unchanged). When enabled, the
+        // singleflight leader starts
+        // `newLibraryWithSource:options:completionHandler:` and blocks on a
+        // condvar exactly as it would block inside the synchronous call, so
+        // followers still share one compile and no lock is held meanwhile.
+        //
+        // The wait is bounded at 120 s, unlike the synchronous call: a
+        // handler that has not fired by then is presumed lost (there is no
+        // cancellation API), so the leader logs and falls back to the
+        // synchronous compile on this thread rather than hanging forever.
+        // The handler holds only a `Weak` to the slot, so a late completion
+        // after a fallback is a no-op and cannot overwrite the result.
+        struct AsyncLibrarySlot {
+            result: Mutex<Option<Result<CachedLibrary, String>>>,
+            ready: Condvar,
+        }
+
+        impl AsyncLibrarySlot {
+            fn publish(&self, result: Result<CachedLibrary, String>) {
+                {
+                    let mut state = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.is_none() {
+                        *state = Some(result);
+                    }
+                }
+                self.ready.notify_all();
+            }
+
+            fn wait(
+                &self,
+                timeout: std::time::Duration,
+            ) -> Option<Result<CachedLibrary, String>> {
+                let mut state = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+                let deadline = Instant::now() + timeout;
+                loop {
+                    if state.is_some() {
+                        return state.take();
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    state = self
+                        .ready
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+        }
+
+        fn async_library_compile_enabled() -> bool {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| {
+                std::env::var_os("XENORA_METAL_ASYNC_COMPILE").is_some_and(|value| value == "1")
+            })
+        }
+
+        let compile_sync = |uncached_source: &str| {
             self.device
                 .newLibraryWithSource_options_error(
                     &NSString::from_str(uncached_source),
@@ -535,6 +595,68 @@ impl NativeCompute {
                         error.localizedDescription().to_string(),
                     )
                 })
+        };
+        let compile = |uncached_source: &str| {
+            if !async_library_compile_enabled() {
+                return compile_sync(uncached_source);
+            }
+            use block2::RcBlock;
+            use objc2_foundation::NSError;
+
+            let slot = Arc::new(AsyncLibrarySlot {
+                result: Mutex::new(None),
+                ready: Condvar::new(),
+            });
+            let handler_slot = Arc::downgrade(&slot);
+            let handler = RcBlock::new(
+                move |library: *mut ProtocolObject<dyn MTLLibrary>, error: *mut NSError| {
+                    let Some(slot) = handler_slot.upgrade() else {
+                        return;
+                    };
+                    // SAFETY: Metal invokes the handler once, with a valid
+                    // library pointer xor a valid error pointer (handler
+                    // parameters are borrowed/autoreleased under ARC
+                    // convention). `Retained::retain` adds our own reference
+                    // either way; the error text is copied to a Rust `String`
+                    // before the pointer's validity window ends.
+                    let outcome = if !error.is_null() {
+                        Err(unsafe { &*error }.localizedDescription().to_string())
+                    } else if library.is_null() {
+                        Err("completion handler returned no library and no error".to_string())
+                    } else {
+                        match unsafe { Retained::retain(library) } {
+                            Some(library) => Ok(library),
+                            None => Err("completion handler returned a null library".to_string()),
+                        }
+                    };
+                    slot.publish(outcome);
+                },
+            );
+            // SAFETY: `handler` matches `MTLNewLibraryCompletionHandler`
+            // exactly and captures only a `Weak<AsyncLibrarySlot>`. Metal
+            // copies and retains the block until it invokes it (the same
+            // pattern as `addPresentedHandler` in presentation.rs). The
+            // source and options are borrowed only for this call; the
+            // synchronous path passes the same values.
+            unsafe {
+                self.device.newLibraryWithSource_options_completionHandler(
+                    &NSString::from_str(uncached_source),
+                    Some(options),
+                    RcBlock::as_ptr(&handler),
+                )
+            };
+            match slot.wait(std::time::Duration::from_secs(120)) {
+                Some(Ok(library)) => Ok(library),
+                Some(Err(detail)) => Err(MetalError::new("newLibraryWithSource", detail)),
+                None => {
+                    eprintln!(
+                        "xenora-metal: XENORA_METAL_ASYNC_COMPILE async library compilation \
+                         did not complete within 120s; falling back to synchronous \
+                         newLibraryWithSource"
+                    );
+                    compile_sync(uncached_source)
+                }
+            }
         };
         match self.libraries.lock() {
             Ok(cache) => {

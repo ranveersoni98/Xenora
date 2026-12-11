@@ -134,12 +134,109 @@ impl Emitter<'_> {
             Some(RmOperand::Reg(reg)) => self.load_reg(xd, reg),
             Some(RmOperand::Mem(operand)) => {
                 self.effective_address(&operand, true);
-                self.call_helper(load_helper(insn.rm_size));
-                self.guard(insn, completed);
-                self.asm.mov_reg_64(xd, X0);
+                match inline_load_size(insn) {
+                    // The effective address is already in X1, segment base
+                    // included, so the inline guard compares the address the
+                    // helper would have received.
+                    Some(size) => self.emit_inline_load(xd, insn, completed, size),
+                    None => {
+                        self.call_helper(load_helper(insn.rm_size));
+                        self.guard(insn, completed);
+                        self.asm.mov_reg_64(xd, X0);
+                    }
+                }
             }
             None => {}
         }
+    }
+
+    /// Inline load of `size` bytes from the effective address in X1 into
+    /// `xd`, zero-extended. On a cache hit — the address lies wholly inside
+    /// the dense region cached in the block context for the current epoch —
+    /// a single ARM64 load reads the host bytes directly; unaligned accesses
+    /// are ordinary LDRs to normal memory. Every miss (different epoch,
+    /// stopped chain, address below the region, or a span straddling its
+    /// end, overflow included) falls through to [`fast_load_probe`], which
+    /// performs the access with the ordinary helpers' fault semantics and
+    /// refreshes the cache. The checks never write X1, so the probe receives
+    /// the same address the helper path would have.
+    fn emit_inline_load(&mut self, xd: u8, insn: &Insn, completed: usize, size: u8) {
+        // (branch word, condition) pairs to patch onto the probe block.
+        let mut misses: [(usize, Condition); 5] = [(0, Condition::Al); 5];
+        let mut miss_count = 0usize;
+        let done_branch;
+        let miss_label;
+        {
+            let asm = &mut *self.asm;
+            // Epoch unchanged and not stopped. `fast_epoch` is only ever
+            // stamped with a live epoch, so equality with MAX cannot arise
+            // from a stale zero; the explicit test keeps it from arising if
+            // that ever changes.
+            asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_EPOCH_OFFSET);
+            asm.ldr_uoff_64(X14, X20, BLOCK_CTX_EPOCH_OFFSET);
+            asm.cmp_reg_64(X13, X14);
+            misses[miss_count] = (asm.current_offset(), Condition::Ne);
+            miss_count += 1;
+            asm.b_cond(Condition::Ne, 0);
+            asm.load_imm_64(X14, u64::MAX);
+            asm.cmp_reg_64(X13, X14);
+            misses[miss_count] = (asm.current_offset(), Condition::Eq);
+            miss_count += 1;
+            asm.b_cond(Condition::Eq, 0);
+            // guest_base <= address, unsigned.
+            asm.ldr_uoff_64(X9, X20, BLOCK_CTX_FAST_GUEST_BASE_OFFSET);
+            asm.cmp_reg_64(X1, X9);
+            misses[miss_count] = (asm.current_offset(), Condition::Cc);
+            miss_count += 1;
+            asm.b_cond(Condition::Cc, 0);
+            // address <= guest_end, unsigned; then the remaining span must
+            // cover the whole access, which rejects addresses at or past
+            // the end and spans straddling it without ever forming
+            // address + size.
+            asm.ldr_uoff_64(X10, X20, BLOCK_CTX_FAST_GUEST_END_OFFSET);
+            asm.cmp_reg_64(X1, X10);
+            misses[miss_count] = (asm.current_offset(), Condition::Hi);
+            miss_count += 1;
+            asm.b_cond(Condition::Hi, 0);
+            asm.sub_reg_64(X11, X10, X1);
+            asm.movz_64(X12, u16::from(size), 0);
+            asm.cmp_reg_64(X11, X12);
+            misses[miss_count] = (asm.current_offset(), Condition::Cc);
+            miss_count += 1;
+            asm.b_cond(Condition::Cc, 0);
+            // Host address = host_base + (address - guest_base).
+            asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_HOST_BASE_OFFSET);
+            asm.sub_reg_64(X14, X1, X9);
+            asm.add_reg_64(X14, X13, X14);
+            // LDRH (unsigned offset) at offset 0; the assembler has no
+            // 16-bit form. The 8/32/64-bit forms zero-extend into `xd`
+            // exactly as the load helpers do.
+            match size {
+                1 => asm.ldrb_uoff(xd, X14, 0),
+                2 => {
+                    asm.emit(0x7940_0000 | ((u32::from(X14) & 0x1f) << 5) | (u32::from(xd) & 0x1f))
+                }
+                4 => asm.ldr_uoff_32(xd, X14, 0),
+                _ => asm.ldr_uoff_64(xd, X14, 0),
+            }
+            done_branch = asm.current_offset();
+            asm.b(0);
+            miss_label = asm.current_offset();
+        }
+        // Probe miss: X1 still holds the effective address; X2 carries the
+        // operand width. The probe faults exactly as the load helper would,
+        // and the shared fault guard then exits the block identically.
+        self.asm.movz_64(X2, u16::from(size), 0);
+        self.call_helper(fast_load_probe as *const () as u64);
+        self.guard(insn, completed);
+        self.asm.mov_reg_64(xd, X0);
+        let done = self.asm.current_offset();
+        for &(index, condition) in &misses[..miss_count] {
+            self.asm
+                .patch_b_cond(index, condition, miss_label as i32 - index as i32);
+        }
+        self.asm
+            .patch_b(done_branch, done as i32 - done_branch as i32);
     }
 
     /// Store `xs` to the ModRM operand. A memory store leaves no other effect
@@ -1551,6 +1648,35 @@ impl Emitter<'_> {
     }
 }
 
+/// Whether a memory load may use the inline fast path, and its operand width
+/// in bytes. Only plain `[base + disp]` forms qualify: a guest register base,
+/// no index, no 67H truncation, displacement in the decoded disp32 range.
+/// Segment overrides do not disqualify: the caller has already folded any
+/// FS/GS base into the effective address in X1, and the guard compares that
+/// final address, exactly as the helper path receives it. Locked and VEX
+/// forms never reach `load_rm` from `lower` (they are not native), but are
+/// refused here as well so the fast path has one definition.
+fn inline_load_size(insn: &Insn) -> Option<u8> {
+    if insn.lock || insn.vex.is_some() {
+        return None;
+    }
+    if !matches!(insn.rm_size, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let RmOperand::Mem(operand) = insn.rm? else {
+        return None;
+    };
+    if operand.base.is_none()
+        || operand.index.is_some()
+        || operand.addr32
+        || operand.vsib
+        || !(-0x8000_0000..=0x7fff_ffff).contains(&operand.disp)
+    {
+        return None;
+    }
+    Some(insn.rm_size)
+}
+
 /// Emit the post-helper fault check for a translated memory access.
 ///
 /// The helper records a fault in the block context instead of unwinding through
@@ -1574,5 +1700,79 @@ fn emit_fault_guard(
     asm.b(0);
     let resume = asm.current_offset();
     asm.patch_cbz_64(skip, X5, resume as i32 - skip as i32);
+}
+
+#[cfg(test)]
+mod inline_load_tests {
+    use super::*;
+
+    fn decode_one(code: &[u8]) -> Insn {
+        const RIP: u64 = 0x1000;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, code)
+            .unwrap();
+        match decode(RIP, |address| memory.fetch_instruction_byte(address)) {
+            Ok(insn) => insn,
+            Err(_) => panic!("test bytes must decode: {code:02x?}"),
+        }
+    }
+
+    #[test]
+    fn inline_load_size_accepts_plain_base_plus_displacement_loads() {
+        // mov rcx, [rax+8]
+        assert_eq!(inline_load_size(&decode_one(&[0x48, 0x8B, 0x48, 0x08])), Some(8));
+        // mov eax, [rax]
+        assert_eq!(inline_load_size(&decode_one(&[0x8B, 0x00])), Some(4));
+        // mov ax, [rax]
+        assert_eq!(inline_load_size(&decode_one(&[0x66, 0x8B, 0x00])), Some(2));
+        // mov al, [rax]
+        assert_eq!(inline_load_size(&decode_one(&[0x8A, 0x00])), Some(1));
+        // mov eax, fs:[rax] — the segment base is folded into the effective
+        // address before the guard, so it stays eligible.
+        assert_eq!(inline_load_size(&decode_one(&[0x64, 0x8B, 0x00])), Some(4));
+    }
+
+    #[test]
+    fn inline_load_size_rejects_other_addressing_forms() {
+        // mov eax, [rax+rcx*4] — indexed.
+        assert_eq!(inline_load_size(&decode_one(&[0x8B, 0x04, 0x88])), None);
+        // mov eax, [rip+0] — no base register.
+        assert_eq!(
+            inline_load_size(&decode_one(&[0x8B, 0x05, 0x00, 0x00, 0x00, 0x00])),
+            None
+        );
+        // mov eax, [eax] with a 67H address-size override.
+        assert_eq!(inline_load_size(&decode_one(&[0x67, 0x8B, 0x00])), None);
+        // mov rax, rcx — a register operand has no memory address.
+        assert_eq!(inline_load_size(&decode_one(&[0x48, 0x8B, 0xC1])), None);
+    }
+
+    #[test]
+    fn inline_load_emission_reads_the_cache_and_keeps_a_probe_call() {
+        // mov rcx, [rax+8]
+        let insn = decode_one(&[0x48, 0x8B, 0x48, 0x08]);
+        let mut asm = Arm64Assembler::new();
+        let mut guards = Vec::new();
+        let emitted = emit_translation_words(
+            &mut asm,
+            &mut guards,
+            std::slice::from_ref(&insn),
+            insn.next_rip(),
+            1,
+            None,
+        );
+        let words = asm.instructions();
+        // The probe call embeds a host address, so the block is not portable.
+        assert!(!emitted.portable);
+        // LDR X13, [X20, #offset_of(fast_epoch)]: the first cache check.
+        let epoch_load = 0xf940_0000
+            | (((std::mem::offset_of!(BlockContext, fast_epoch) as u32) / 8) << 10)
+            | ((u32::from(X20) & 0x1f) << 5)
+            | (u32::from(X13) & 0x1f);
+        assert!(words.contains(&epoch_load), "{words:08x?}");
+        // Somewhere below, the miss path calls the probe through BLR.
+        assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
 }
 

@@ -919,6 +919,39 @@ pub(super) fn register_objects(
         cxx_vt[slot_new] = tramp;
         cxx_vt[slot_old] = tramp;
     }
+    // OMSetDepthBounds(float min, float max): legacy slot 68, newer slot
+    // 70 (+2 shift at >=59). Float args arrive in XMM1/XMM2 (Win64 arg
+    // positions 1/2); integer registers hold stale values on this call.
+    {
+        let st = Arc::clone(state);
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(
+            PRIVATE,
+            "ListDepthBounds",
+            ServiceStatus::Partial,
+            move |a, cpu, _| {
+                let min = f32::from_bits(cpu.xmm[1] as u32);
+                let max = f32::from_bits(cpu.xmm[2] as u32);
+                let o = obs.lock().map_err(|_| FAULT)?;
+                let l = o
+                    .0
+                    .get(&a.rcx)
+                    .filter(|x| x.kind == Kind::List)
+                    .ok_or(FAULT)?;
+                eprintln!(
+                    "[PHOENIX-V374-DEPTHBOUNDS] list={:#x} min={min:?} max={max:?}",
+                    a.rcx
+                );
+                st.graphics
+                    .lock()
+                    .unwrap()
+                    .phoenix_v374_record_depth_bounds(l.handle, min, max)
+                    .map_err(|_| FAULT)?;
+                Ok(0)
+            },
+        );
+        cxx_vt[68] = trampoline(registry, "ListDepthBounds");
+    }
     for (slot, name) in [
         (69usize, "ListWrite32BottomX"),
         (70, "ListWrite64BottomX"),
@@ -967,6 +1000,7 @@ pub(super) fn register_objects(
         ] {
             cxx_vt[slot] = trampoline(registry, name);
         }
+        cxx_vt[70] = trampoline(registry, "ListDepthBounds");
         // R4 slots 59/60 (InsertGpuMarker/InsertTimingMarker), newer
         // console layout only: registered in cxx_vt here, never in the
         // 60-slot desktop list[]. Void; argument pointers not dereferenced.

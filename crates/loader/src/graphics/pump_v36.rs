@@ -121,12 +121,14 @@ impl GraphicsContext {
                 let mut st=state.unwrap_or_else(PhoenixV36ExecState::new);
                 // Run-to-boundary: build the borrowed execution context once
                 // for this step (nothing between steps holds a borrow of guest
-                // memory) and apply commands until a boundary below. The
-                // command clone per command is unavoidable: the command is
-                // borrowed from `self.command_lists` while
-                // `phoenix_v36_apply_command` takes `&mut self`, so referencing
-                // it in place would not compile (the synchronous executor
-                // clones for the same reason).
+                // memory) and apply commands until a boundary below.
+                // `phoenix_v36_apply_command_at` (submit_sync.rs) extracts
+                // owned `Copy` payloads for the state-bind/barrier variants
+                // under a shared borrow of `self.command_lists`, drops that
+                // borrow, and applies them without cloning the command;
+                // the remaining variants keep the clone that the
+                // `&mut self` apply entry requires (the synchronous
+                // executor takes the same entry).
                 let textured_backend=self.textured_backend.clone();
                 let closure=self.backend.clone();
                 let backend_renderer: Option<&BackendRenderer<'_>>=match &closure {
@@ -149,8 +151,7 @@ impl GraphicsContext {
                 let mut applied_count=0usize;
                 loop {
                     debug_assert!(cursor<len);
-                    let cmd=self.command_lists.get(&list).unwrap().commands[cursor].clone();
-                    match self.phoenix_v36_apply_command(&mut ctx,&mut st,&cmd,cursor) {
+                    match self.phoenix_v36_apply_command_at(&mut ctx,&mut st,list,cursor) {
                         Ok(true)=>{
                             cursor+=1;
                             applied_count+=1;
@@ -197,7 +198,7 @@ impl GraphicsContext {
                         }
                         Err(e)=>{
                             drop(ctx);
-                            let detail=format!("{cmd:?}");
+                            let detail=format!("{:?}",self.command_lists.get(&list).unwrap().commands[cursor]);
                             let brief:String=detail.chars().take(320).collect();
                             eprintln!("[PHOENIX-V36.4-COMMAND-FAULT] queue={queue:?} list={list:?} cursor={cursor}/{len} command={brief} error={e:?}");
                             self.queues.get_mut(&queue).unwrap().phoenix_v36_failed=true;

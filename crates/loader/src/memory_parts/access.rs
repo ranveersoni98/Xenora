@@ -526,4 +526,24 @@ impl GuestMemory {
         self.regions.splice(index..index, pieces);
         true
     }
+
+    /// Host base pointer and guest span of the single dense region that
+    /// wholly contains `[address, address + size)`, when that region is
+    /// readable and not a guard region; `None` otherwise (including spans
+    /// straddling into a following region). The pointer borrows the region's
+    /// storage: callers must not mutate this `GuestMemory` in a way that
+    /// moves dense bytes while using it. The DBT probe upholds that by
+    /// caching the span only for the current block epoch.
+    pub(crate) fn dense_read_span(&self, address: u64, size: u64) -> Option<(*const u8, u64, u64)> {
+        let end = address.checked_add(size)?;
+        let (_, region) = self.first_ending_after(address)?;
+        let region_end = region.base + region.data.len() as u64;
+        if region.guard || !region.permissions.read || address < region.base || end > region_end {
+            return None;
+        }
+        let RegionData::Dense(bytes) = &region.data else {
+            return None;
+        };
+        Some((bytes.as_ptr(), region.base, region_end))
+    }
 }

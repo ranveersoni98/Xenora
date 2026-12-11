@@ -15,12 +15,13 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLGPUFamily, MTLLibrary,
-    MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin, MTLPixelFormat, MTLRegion,
-    MTLResidencySet, MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent,
-    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTL4Compiler, MTL4CompilerDescriptor, MTLBarrierScope, MTLBuffer, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLFunction, MTLGPUFamily, MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin,
+    MTLPixelFormat, MTLRegion, MTLResidencySet, MTLResourceOptions, MTLSamplerState,
+    MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLTextureUsage,
 };
 use xenora_texture::{
     AddressMode, Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload,
@@ -719,6 +720,28 @@ impl NativeCompute {
                 fail_on_binary_archive_miss: std::sync::atomic::AtomicBool::new(false),
                 batch_barriers: AtomicUsize::new(0),
             })
+        })
+    }
+
+    /// Creates an `MTL4Compiler` for this device when the runtime supports it.
+    ///
+    /// Returns `None` below macOS 26, when the device does not respond to
+    /// `newCompilerWithDescriptor:error:`, or when creation fails.
+    // used by MTL4 spike step
+    #[allow(dead_code)]
+    pub(crate) fn new_metal4_compiler(
+        &self,
+    ) -> Option<Retained<ProtocolObject<dyn MTL4Compiler>>> {
+        let (major_version, ..) = crate::metalfx::macos_version();
+        if major_version < 26 {
+            return None;
+        }
+        if !self.device.respondsToSelector(sel!(newCompilerWithDescriptor:error:)) {
+            return None;
+        }
+        autoreleasepool(|_| {
+            let descriptor = MTL4CompilerDescriptor::new();
+            self.device.newCompilerWithDescriptor_error(&descriptor).ok()
         })
     }
 

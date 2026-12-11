@@ -43,7 +43,7 @@ impl GraphicsContext {
 
     // A single cooperative step per queue per pass; the cursor only advances
     // after a successful operation. A blocked wait never replays its prefix.
-    fn phoenix_v33_step(&mut self, queue:GraphicsHandle, memory:&mut GuestMemory) -> Result<bool,GraphicsError> {
+    fn phoenix_v33_step(&mut self, queue:GraphicsHandle, memory:&mut GuestMemory, fence_cells:&[(GraphicsHandle,u64)]) -> Result<bool,GraphicsError> {
         let q=self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
         if q.phoenix_v33_failed { return Err(GraphicsError::SubmissionFailed); }
         let Some(job)=q.phoenix_v33_jobs.front().copied() else {return Ok(false);};
@@ -86,6 +86,9 @@ impl GraphicsContext {
                 if self.frame.pending_on(queue) {return Err(GraphicsError::ResourceLifetimeViolation);}
                 self.fence_signal(fence,value)?;
                 self.queues.get_mut(&queue).unwrap().phoenix_v33_jobs.pop_front();
+                // Publish mid-pass: a later step in this same pass may wait
+                // (WaitValue/Wait job) on this fence's cell or value.
+                self.phoenix_sync_fence_cell(memory,fence_cells,fence)?;
             }
         }
         Ok(true)
@@ -94,18 +97,50 @@ impl GraphicsContext {
     /// Poll at service boundaries; no spin, worker thread, or fake completion.
     /// A bounded budget prevents a large queue monopolizing the guest thread.
     pub(crate) fn phoenix_v33_pump(&mut self, memory:&mut GuestMemory) -> Result<(),GraphicsError> {
+        self.phoenix_v33_pump_with_cells(memory,&[])
+    }
+
+    /// As `phoenix_v33_pump`, plus slot-12 cell sync: on every exit (no
+    /// jobs, no progress, budget exhausted, step error) each snapshotted
+    /// fence's current completed value is written into its cell, so a
+    /// guest polling the cell in memory sees completions produced here,
+    /// by Signal jobs, or by an asynchronous native fence without making
+    /// a further fence service call. Values written are exactly
+    /// `fence_completed_value`, so the cell never disagrees with
+    /// FenceCompleted; it only becomes current sooner. An empty snapshot
+    /// is a no-op. On a step error the sync is best-effort and the step
+    /// error is returned unchanged.
+    pub(crate) fn phoenix_v33_pump_with_cells(&mut self, memory:&mut GuestMemory, fence_cells:&[(GraphicsHandle,u64)]) -> Result<(),GraphicsError> {
         let mut queues:Vec<_>=self.queues.iter().filter(|(_,q)|!q.phoenix_v33_jobs.is_empty()).map(|(&h,_)|h).collect();
         queues.sort_by_key(|h|h.to_u64());
-        if queues.is_empty(){return Ok(());}
+        if queues.is_empty(){return self.phoenix_sync_fence_cells(memory,fence_cells);}
         for _ in 0..4096 {
             let mut progress=false;
             for &queue in &queues {
-                match self.phoenix_v33_step(queue,memory) {
+                match self.phoenix_v33_step(queue,memory,fence_cells) {
                     Ok(v)=>progress|=v,
-                    Err(e)=>{self.queues.get_mut(&queue).unwrap().phoenix_v33_failed=true;return Err(e);}
+                    Err(e)=>{self.queues.get_mut(&queue).unwrap().phoenix_v33_failed=true;let _=self.phoenix_sync_fence_cells(memory,fence_cells);return Err(e);}
                 }
             }
-            if !progress {return Ok(());}
+            if !progress {return self.phoenix_sync_fence_cells(memory,fence_cells);}
+        }
+        self.phoenix_sync_fence_cells(memory,fence_cells)
+    }
+
+    /// Write every snapshotted fence's completed value into its cell.
+    /// No allocation; the snapshot is bounded by the live fence count.
+    fn phoenix_sync_fence_cells(&self, memory:&mut GuestMemory, fence_cells:&[(GraphicsHandle,u64)]) -> Result<(),GraphicsError> {
+        for &(fence,cell) in fence_cells {
+            let value=self.fence_completed_value(fence)?;
+            memory.write_u64(cell,value)?;
+        }
+        Ok(())
+    }
+
+    fn phoenix_sync_fence_cell(&self, memory:&mut GuestMemory, fence_cells:&[(GraphicsHandle,u64)], fence:GraphicsHandle) -> Result<(),GraphicsError> {
+        if let Some(&(_,cell))=fence_cells.iter().find(|&&(f,_)|f==fence) {
+            let value=self.fence_completed_value(fence)?;
+            memory.write_u64(cell,value)?;
         }
         Ok(())
     }

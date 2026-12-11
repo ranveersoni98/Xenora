@@ -512,6 +512,20 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Record clearing the index-buffer binding (null index view). A later
+    /// indexed draw without a rebind fails closed at execution.
+    pub fn cmd_clear_index_buffer(&mut self, list: GraphicsHandle) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        cmd_list.commands.push(GraphicsCommand::ClearIndexBuffer);
+        Ok(())
+    }
+
     /// Record draw indexed instanced. Each draw renders a triangle list once:
     /// every complete group of three indices from the start index is one
     /// triangle, drawn in order, and a trailing partial triangle is

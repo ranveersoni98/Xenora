@@ -334,6 +334,44 @@ PE frontier runs (maintainer script, 3600s wall, no step cap unless noted):
 | pe-rtvfix1 | +Standard16 caller | AV at Barrier146 packet write | 5,073,211,491 | list object fields aliased vtable |
 | pe-alloc2fix1 | +Alloc2 layout 0x100 (same binary as fence1 for barrier) | AV at Barrier146 | 5,076,933,183 | V44=34,956 (format widening) |
 | pe-barrierfix1 | +COM header separation | FAULT unknown list slot 126 | 5,072,962,304 | slot 126 recorder fallback next |
+| pe-wave4 (bd5f3ddcb) | slot 126 + slot 75 recorder fallbacks | FAULT `ListSetIndexBuffer` IllegalInstruction(254) | 5,066,096,295 | frames=1 last_draws=0, V44=35,100 plateau, SLOT75 hit once; the bind-state sequence (caller 0x1500328be) calls the console index-buffer slot (desktop 43 → console 47) with a null view (`rdx=0`) after setting pipeline/root from real objects. Wave-5 treats a null view as clearing the index binding. |
+| pe-wave5 (4108d2d14) | +null-IB clear, empty-list tolerance, presenter mailbox, sharded binary archives | FAULT unknown list slot 23 | 5,064,770,195 | frames=1 last_draws=0, V44=35,100, IBNULL hit once and passed; next call is console slot 23 (OMSetBlendFactor, `rdx=float[4]*`, caller 0x150032a0c). |
+| pe-wave6 | +slot 23 OMSetBlendFactor end-to-end, recorded IB clear, QoS threads, fence-cell sync-all, archive hardening, blend-factor completeness | pending launch | — | Watch for `BLENDFACTOR`, next unknown slot, or first `V36-RETIRE … draws=>0`. |
+
+Wave-5 batch (`4108d2d14`, verified locally before launch: workspace
+check, loader-lib 1365 passed/10 ignored, metal-lib 27 + binary-archive
+2 passed/2 ignored, graphics_d3d12 + graphics_lifecycle + resolution-CLI
+pass; ignored GPU variants not counted):
+
+- Null index-buffer view = clear (logged `[PHOENIX-V36.9-IBNULL]`).
+- Closed empty command lists are no-op successes: preflight no longer
+  refuses them and the V36 cooperative pump retires zero-command jobs
+  with `draws=0` instead of poisoning the queue. The synthetic
+  frame-executor layer still refuses empties (separate path, unchanged).
+- Window presenter: latest-wins mailbox, deadline-anchored wait,
+  occlusion skip, close-path frame accounting; headless sampled
+  readback skipped when a window observer is installed.
+- Metal binary archives: plural shard attach/save/stats APIs with
+  singular wrappers, render add-before-create harvesting, strict
+  fail-on-miss skipping harvest in the same build, latched any-non-zero
+  `MTL_SHADER_VALIDATION` parsing.
+
+Apple scout round (2026-12-11, read-only, docs fetched; no benchmarks
+claimed): CAMetalDisplayLink is the constant-30 recipe (CAFrameRateRange
+30/30/30, latency 2.0 to start, plain `presentDrawable:` only — timed
+presents assert under a link; prep work landed as follow-up agents);
+MetalFX spatial wants a coherent sRGB/perceptual pairing and no
+extra full-screen quad when the target qualifies as the private output;
+binary-archive strict mode must not self-harvest (fixed above) and
+shard count/device identity remain unbounded (open); shader-compile
+parallelism is blocked by three Xenora-side locks plus missing
+singleflight dedup (instrument first, then unblock, then pool sized by
+`maximumConcurrentCompilationTaskCount`); thermals want QoS-classed host
+threads (guest worker = userInitiated, utility workers = utility) and a
+reactive thermal tier — logging only today. Implementation agents for
+QoS, legacy-mul elision, flat interpolation, fence-stall watchdog, and
+display-link prep were launched from these findings; results pending
+central verification.
 
 ## Limits
 

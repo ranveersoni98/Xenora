@@ -2,6 +2,7 @@
 //! Bink worker lifecycle, independent of compressed-packet playback.
 //! Native-name experimental subset; no decoder or custom affinity contract.
 use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::tasks::{QOS_CLASS_BACKGROUND, apply_host_qos};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -45,6 +46,9 @@ impl Pool {
         let Ok(thread) = thread::Builder::new()
             .name(format!("xenora-bink-{id}"))
             .spawn(move || {
+                // Parked lifecycle thread: it only waits for a stop request,
+                // so BACKGROUND keeps idle workers off performance cores.
+                apply_host_qos(QOS_CLASS_BACKGROUND);
                 let _ = rx.recv();
             })
         else {

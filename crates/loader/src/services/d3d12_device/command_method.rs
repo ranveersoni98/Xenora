@@ -95,8 +95,16 @@ fn command_method(
                     }
                     return Err(FAULT);
                 }
-                if let Ok(mut ready) = g.poll_ready_fence_events() {
-                    ready_events.append(&mut ready);
+                let poll_key = format!(
+                    "QueueExecute queue={:#x} lists={lists:?}",
+                    obj.handle.to_u64()
+                );
+                match g.poll_ready_fence_events() {
+                    Ok(mut ready) => {
+                        super::events::note_fence_poll_outcome(&poll_key, !ready.is_empty());
+                        ready_events.append(&mut ready);
+                    }
+                    Err(error) => super::events::note_fence_poll_error(&poll_key, &error),
                 }
                 if trace {
                     eprintln!(
@@ -129,18 +137,32 @@ fn command_method(
                 let fence_cell = f.fence_completed_cell;
                 match g.queue_signal(obj.handle, fence_handle, a.r8) {
                     Ok(()) => {
-                        g.phoenix_v33_pump(m).map_err(|e| {
+                        let cells = fence_cell_snapshot(&o);
+                        g.phoenix_v33_pump_with_cells(m, &cells).map_err(|e| {
                             eprintln!("[PHOENIX-V33-PUMP] {e:?}");
                             FAULT
                         })?;
-                        g.phoenix_v36_pump(m).map_err(|e| {
+                        g.phoenix_v36_pump_with_cells(m, &cells).map_err(|e| {
                             eprintln!("[PHOENIX-V36-PUMP] {e:?}");
                             FAULT
                         })?;
                         let value = g.fence_completed_value(fence_handle).map_err(|_| FAULT)?;
                         sync_fence_completed_cell(fence_cell, m, value)?;
-                        if let Ok(mut ready) = g.poll_ready_fence_events() {
-                            ready_events.append(&mut ready);
+                        let poll_key = format!(
+                            "QueueSignal queue={:#x} fence={:#x} value={:#x}",
+                            obj.handle.to_u64(),
+                            fence_handle.to_u64(),
+                            a.r8
+                        );
+                        match g.poll_ready_fence_events() {
+                            Ok(mut ready) => {
+                                super::events::note_fence_poll_outcome(
+                                    &poll_key,
+                                    !ready.is_empty(),
+                                );
+                                ready_events.append(&mut ready);
+                            }
+                            Err(error) => super::events::note_fence_poll_error(&poll_key, &error),
                         }
                         Ok(0)
                     }
@@ -148,35 +170,51 @@ fn command_method(
                 }
             }
             ("FenceCompleted", Kind::Fence) => {
-                g.phoenix_v33_pump(m).map_err(|e| {
+                let cells = fence_cell_snapshot(&o);
+                g.phoenix_v33_pump_with_cells(m, &cells).map_err(|e| {
                     eprintln!("[PHOENIX-V33-PUMP] {e:?}");
                     FAULT
                 })?;
-                g.phoenix_v36_pump(m).map_err(|e| {
+                g.phoenix_v36_pump_with_cells(m, &cells).map_err(|e| {
                     eprintln!("[PHOENIX-V36-PUMP] {e:?}");
                     FAULT
                 })?;
                 let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                 sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
-                if let Ok(mut ready) = g.poll_ready_fence_events() {
-                    ready_events.append(&mut ready);
+                let poll_key = format!("FenceCompleted fence={:#x}", obj.handle.to_u64());
+                match g.poll_ready_fence_events() {
+                    Ok(mut ready) => {
+                        super::events::note_fence_poll_outcome(&poll_key, !ready.is_empty());
+                        ready_events.append(&mut ready);
+                    }
+                    Err(error) => super::events::note_fence_poll_error(&poll_key, &error),
                 }
                 Ok(value)
             }
             ("FenceSignal", Kind::Fence) => match g.fence_signal(obj.handle, a.rdx) {
                 Ok(()) => {
-                    g.phoenix_v33_pump(m).map_err(|e| {
+                    let cells = fence_cell_snapshot(&o);
+                    g.phoenix_v33_pump_with_cells(m, &cells).map_err(|e| {
                         eprintln!("[PHOENIX-V33-PUMP] {e:?}");
                         FAULT
                     })?;
-                    g.phoenix_v36_pump(m).map_err(|e| {
+                    g.phoenix_v36_pump_with_cells(m, &cells).map_err(|e| {
                         eprintln!("[PHOENIX-V36-PUMP] {e:?}");
                         FAULT
                     })?;
                     let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                     sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
-                    if let Ok(mut ready) = g.poll_ready_fence_events() {
-                        ready_events.append(&mut ready);
+                    let poll_key = format!(
+                        "FenceSignal fence={:#x} value={:#x}",
+                        obj.handle.to_u64(),
+                        a.rdx
+                    );
+                    match g.poll_ready_fence_events() {
+                        Ok(mut ready) => {
+                            super::events::note_fence_poll_outcome(&poll_key, !ready.is_empty());
+                            ready_events.append(&mut ready);
+                        }
+                        Err(error) => super::events::note_fence_poll_error(&poll_key, &error),
                     }
                     Ok(0)
                 }
@@ -200,4 +238,3 @@ pub(super) fn read64(data: &[u8], offset: usize) -> u64 {
 pub(super) fn read16(data: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
 }
-

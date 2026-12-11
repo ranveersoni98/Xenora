@@ -11,6 +11,10 @@ pub enum BlendFactor {
     OneMinusDestinationColor,
     DestinationAlpha,
     OneMinusDestinationAlpha,
+    BlendColor,
+    OneMinusBlendColor,
+    BlendAlpha,
+    OneMinusBlendAlpha,
 }
 
 impl BlendFactor {
@@ -26,6 +30,10 @@ impl BlendFactor {
             Self::OneMinusDestinationColor => MTLBlendFactor::OneMinusDestinationColor,
             Self::DestinationAlpha => MTLBlendFactor::DestinationAlpha,
             Self::OneMinusDestinationAlpha => MTLBlendFactor::OneMinusDestinationAlpha,
+            Self::BlendColor => MTLBlendFactor::BlendColor,
+            Self::OneMinusBlendColor => MTLBlendFactor::OneMinusBlendColor,
+            Self::BlendAlpha => MTLBlendFactor::BlendAlpha,
+            Self::OneMinusBlendAlpha => MTLBlendFactor::OneMinusBlendAlpha,
         }
     }
 }

@@ -899,10 +899,17 @@ impl NativeCompute {
     /// attach order). Every archive's validation mode must match the active
     /// `MTL_SHADER_VALIDATION` configuration; on mismatch nothing is
     /// attached. An empty vector detaches all archives.
+    ///
+    /// At most `MAX_ATTACHED_BINARY_ARCHIVES` (64) archives may be attached
+    /// at once; that bound is local Xenora policy, not an Apple-published
+    /// limit (Apple documents no numeric maximum). Exceeding it is an error
+    /// and nothing is attached, leaving any previously attached archives in
+    /// place.
     pub fn attach_binary_archives(
         &self,
         archives: Vec<crate::archive::PipelineBinaryArchive>,
     ) -> Result<(), MetalError> {
+        crate::archive::validate_attached_archive_count(archives.len())?;
         let validation = crate::archive::current_shader_validation();
         if archives
             .iter()
@@ -921,19 +928,35 @@ impl NativeCompute {
         Ok(())
     }
 
-    /// Detaches and returns the first attached binary archive, if any,
-    /// leaving any remaining attached archives in place. Compatibility
-    /// wrapper for the single-archive API; use
+    /// Detaches and returns the attached binary archive, if any.
+    /// Compatibility wrapper for the single-archive API; use
     /// [`Self::detach_binary_archives`] to detach every shard.
-    pub fn detach_binary_archive(&self) -> Option<crate::archive::PipelineBinaryArchive> {
+    ///
+    /// When more than one archive is attached this is an error and nothing
+    /// is detached: silently dropping the first archive (and shifting the
+    /// remaining shards) would hide the shard mismatch. With zero or one
+    /// attached archive the result is `Ok(None)` / `Ok(Some(archive))`,
+    /// matching the previous single-archive behavior.
+    pub fn detach_binary_archive(
+        &self,
+    ) -> Result<Option<crate::archive::PipelineBinaryArchive>, MetalError> {
         let mut guard = self
             .binary_archives
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() > 1 {
+            return Err(MetalError::new(
+                "detach_binary_archive",
+                format!(
+                    "{} binary archives are attached; use detach_binary_archives to detach every shard",
+                    guard.len()
+                ),
+            ));
+        }
         if guard.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(guard.remove(0))
+            Ok(Some(guard.remove(0)))
         }
     }
 
@@ -946,14 +969,29 @@ impl NativeCompute {
         std::mem::take(&mut *guard)
     }
 
-    /// Atomically saves the first attached binary archive to `path`,
-    /// returning `Ok(None)` if no archive is attached. Compatibility wrapper;
-    /// prefer [`Self::save_binary_archives`] when multiple shards are attached.
+    /// Atomically saves the attached binary archive to `path`, returning
+    /// `Ok(None)` if no archive is attached. Compatibility wrapper; prefer
+    /// [`Self::save_binary_archives`] when multiple shards are attached.
+    ///
+    /// When more than one archive is attached this is an error and nothing
+    /// is saved: silently saving only the first shard would drop the rest
+    /// without any signal. With zero or one attached archive the result is
+    /// `Ok(None)` / `Ok(Some(bytes_saved))`, matching the previous
+    /// single-archive behavior.
     pub fn save_binary_archive(&self, path: &std::path::Path) -> Result<Option<u64>, MetalError> {
         let mut guard = self
             .binary_archives
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() > 1 {
+            return Err(MetalError::new(
+                "save_binary_archive",
+                format!(
+                    "{} binary archives are attached; use save_binary_archives to save every shard",
+                    guard.len()
+                ),
+            ));
+        }
         guard
             .first_mut()
             .map(|archive| archive.save_to_path(path))

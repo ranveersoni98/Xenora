@@ -32,6 +32,7 @@ impl NativeCompute {
             false,
             None,
             None,
+            [0.0; 4],
         )
     }
 
@@ -49,6 +50,7 @@ impl NativeCompute {
         clear: [u8; 4],
         initial_pixels: Option<&[u8]>,
         fault_slot: u8,
+        blend_color: [f32; 4],
     ) -> Result<Vec<u8>, MetalError> {
         if root.bytes.len() < 16 || root.bytes.len() % 4 != 0 {
             return Err(MetalError::new("V36 root ABI", "short or unaligned packet"));
@@ -77,6 +79,7 @@ impl NativeCompute {
             false,
             None,
             None,
+            blend_color,
         )
     }
 
@@ -94,6 +97,7 @@ impl NativeCompute {
         clear: [u8; 4],
         initial_pixels: Option<&[u8]>,
         fault_slot: u8,
+        blend_color: [f32; 4],
     ) -> Result<Vec<u8>, MetalError> {
         if root.bytes.len() < 16 || root.bytes.len() % 4 != 0 {
             return Err(MetalError::new("V36.6 root ABI", "invalid packet"));
@@ -117,6 +121,7 @@ impl NativeCompute {
             true,
             None,
             None,
+            blend_color,
         )
     }
 
@@ -156,6 +161,7 @@ impl NativeCompute {
             true,
             Some((depth, state)),
             None,
+            [0.0; 4],
         )
     }
 
@@ -175,6 +181,7 @@ impl NativeCompute {
         state: DepthState,
         stencil: [u32; 7],
         reference: u32,
+        blend_color: [f32; 4],
     ) -> Result<Vec<u8>, MetalError> {
         if root.bytes.len() < 16 || root.bytes.len() % 4 != 0 {
             return Err(MetalError::new("V37.1 root", "bad packet"));
@@ -198,6 +205,7 @@ impl NativeCompute {
             true,
             Some((depth, state)),
             Some((stencil, reference)),
+            blend_color,
         )
     }
     fn phoenix_v371_depth_state(
@@ -291,7 +299,7 @@ impl NativeCompute {
             true,
             depth,
             stencil,
+            [0.0; 4],
         )
     }
-
 }

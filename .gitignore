@@ -44,3 +44,4 @@ __pycache__/
 /app/.build/
 
 *.bak
+PROMPT.md

@@ -1643,13 +1643,20 @@ fn create_queue(
         // The device field is typed as `ID3D12Device *` by the public header.
         // Accept exactly a live COM device; arbitrary foreign pointers remain
         // invalid rather than being treated as a feature selection hint.
-        let valid = d3d12_knows_object(state, device)
+        let typed_live = d3d12_knows_object(state, device)
             && state
                 .d3d12
                 .lock()
                 .map(|d3d12| d3d12.is_live_device(device))
                 .unwrap_or(false);
-        if !valid {
+        // Devices created through the legacy Xbox-flavored `d3d12.dll`
+        // implementation live in its own COM registry rather than the typed
+        // object model; both implementations create valid queue devices.
+        let legacy_live = state
+            .d3d12_com
+            .get()
+            .is_some_and(|objects| super::d3d12_device::knows_live_device(objects, device));
+        if !typed_live && !legacy_live {
             return E_INVALIDARG;
         }
     }

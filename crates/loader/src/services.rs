@@ -762,6 +762,10 @@ pub struct ServicesState {
     pub(crate) d2d1: Mutex<d2d1::D2D1>,
     pub(crate) d3d11: Mutex<d3d11::D3d11>,
     pub(crate) d3d12: Mutex<d3d12::D3d12>,
+    /// The Xbox-flavored COM object registry backing the legacy `d3d12.dll`
+    /// device implementation. Registration publishes it once so sibling
+    /// services can validate object liveness across the two implementations.
+    pub(crate) d3d12_com: OnceLock<Arc<Mutex<d3d12_device::Objects>>>,
     pub(crate) d3d9: Mutex<d3d9::D3d9>,
     pub(crate) gdi32: Mutex<gdi32::GdiState>,
     pub(crate) dwrite: Mutex<dwrite::DWrite>,
@@ -1215,6 +1219,7 @@ impl ServicesState {
             d2d1: Mutex::default(),
             d3d11: Mutex::default(),
             d3d12: Mutex::default(),
+            d3d12_com: OnceLock::new(),
             d3d9: Mutex::default(),
             gdi32: Mutex::default(),
             dwrite: Mutex::default(),
@@ -2066,6 +2071,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     d3d_root_blob::register(registry);
     d3dcompiler::register(registry, &state);
     let d3d_objects = d3d12_device::register_objects(registry, &state);
+    let _ = state.d3d12_com.set(Arc::clone(&d3d_objects));
     d3d12_xs_fixture::register_with_objects(registry, &state, &d3d_objects);
     dxgi::register(registry, &state, &d3d_objects);
     xg_linear_computer::register(registry);

@@ -2979,6 +2979,44 @@ pub(crate) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
 use crate::runtime::ServiceContext;
 
+/// Raw-args variant of the device creation logic, shared with the legacy
+/// `d3d12.dll` implementation which delegates standard-interface requests
+/// here. Validates and creates exactly as the typed handler does.
+pub(crate) fn create_device_raw(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    minimum_feature_level: u32,
+    riid: u64,
+    device: u64,
+) -> u64 {
+    (|| -> Result<u64, u64> {
+        if device == 0 {
+            return Err(E_POINTER);
+        }
+        put64(memory, device, 0)?;
+        if !matches!(minimum_feature_level, 0xb000..=0xc100) {
+            return Err(E_INVALIDARG);
+        }
+        let id = read_guid(memory, riid)?;
+        const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+        if id != IID_DEVICE && id != IID_IUNKNOWN {
+            return Err(DXGI_ERROR_NOT_FOUND);
+        }
+        let mut d = state.d3d12.lock().expect("D3D12 state");
+        let created = d.create(
+            memory,
+            Iface::Device,
+            Kind::Device(Device {
+                debug: false,
+                next_gpuva: 0x1_0000_0000,
+            }),
+        )?;
+        put64(memory, device, created)?;
+        Ok(S_OK)
+    })()
+    .unwrap_or_else(|error| error)
+}
+
 /// Typed `services.txt` handler for `d3d12.dll!D3D12CreateDevice`.
 pub(crate) fn d3d12_create_device(
     context: &mut ServiceContext<'_>,

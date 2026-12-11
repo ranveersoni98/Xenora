@@ -333,6 +333,20 @@ fn query(
         .map_err(ExitReason::MemoryFault)?;
     Ok(0)
 }
+/// Whether `at` is a live device object in this COM registry. Presence with a
+/// positive reference count is liveness; final release removes the entry.
+pub(super) fn knows_live_device(objects: &Mutex<Objects>, at: u64) -> bool {
+    objects
+        .lock()
+        .map(|objects| {
+            objects
+                .0
+                .get(&at)
+                .is_some_and(|object| object.kind == Kind::Device && object.references > 0)
+        })
+        .unwrap_or(false)
+}
+
 pub(super) fn add_ref(objects: &Mutex<Objects>, at: u64) -> u64 {
     let mut objects = objects.lock().unwrap();
     let Some(object) = objects.0.get_mut(&at) else {
@@ -455,6 +469,18 @@ fn create_device(
     let Some(iid) = read_iid(memory, args.r8)? else {
         return Ok(INVALID);
     };
+    // The standard public Windows device interface is served by the typed
+    // object model; the Xbox-flavored interfaces below keep the legacy
+    // implementation. Interface identity selects the implementation.
+    if iid == super::d3d12::IID_DEVICE {
+        return Ok(super::d3d12::create_device_raw(
+            state,
+            memory,
+            args.rdx as u32,
+            args.r8,
+            args.r9,
+        ));
+    }
     if args.r9 != 0 {
         memory
             .check_write(args.r9, 8)

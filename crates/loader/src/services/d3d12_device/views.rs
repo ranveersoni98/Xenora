@@ -598,6 +598,29 @@ fn cxliii_create_raw_srv_x(
                 })
                 .or_else(|| {
                     clxxv_parse_typed_srv(&view_desc, 62, 1).map(|(b, o, c)| (b, o, c, 1u64))
+                })
+                .or_else(|| {
+                    // Measured wave-30: TEXTURE2D view (dim=2) matching the
+                    // resource format (fmt65 R8_UNORM_SRGB), flags/ext 0,
+                    // base at offset 40, whole-texture extent. No
+                    // R8UnormSrgb TextureFormat variant exists yet, so
+                    // admission is the raw-buffer descriptor record.
+                    let base = read64(&view_desc, 40);
+                    if read32(&view_desc, 0) == tex_format
+                        && read32(&view_desc, 4) == 2
+                        && read32(&view_desc, 32) == 0
+                        && read32(&view_desc, 36) == 0
+                        && base != 0
+                        && base % 16 == 0
+                        && tex_width > 0
+                        && tex_height > 0
+                    {
+                        let texels = tex_width.checked_mul(u64::from(tex_height))?;
+                        let count = u32::try_from(texels).ok()?;
+                        Some((base, 0, count, 1u64))
+                    } else {
+                        None
+                    }
                 });
             let Some((base, offset, count, elem)) = parsed else {
                 eprintln!(
@@ -609,6 +632,11 @@ fn cxliii_create_raw_srv_x(
                     read32(&view_desc, 36),
                     read32(&view_desc, 24),
                     read64(&view_desc, 40)
+                );
+                eprintln!(
+                    "[CXLIII-TEXRAW-REJECT] view_words32={:?} view_first={:#x}",
+                    (0..12).map(|i| read32(&view_desc, i * 4)).collect::<Vec<_>>(),
+                    read64(&view_desc, 16)
                 );
                 return Err("texture raw SRV view layout unsupported");
             };

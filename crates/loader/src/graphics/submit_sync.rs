@@ -416,6 +416,15 @@ impl GraphicsContext {
         list: GraphicsHandle,
         command_index: usize,
     ) -> Result<bool, GraphicsError> {
+        if std::env::var_os("XENORA_CMD_CENSUS").is_some_and(|v| v == "1") {
+            if let Some(cmd0) = self
+                .command_lists
+                .get(&list)
+                .and_then(|l| l.commands.get(command_index))
+            {
+                eprintln!("[CMD-CENSUS] list={list:?} idx={command_index} cmd={cmd0:?}");
+            }
+        }
         enum CopyPayload {
             SetProvisionedDxilPipeline {
                 id: u32,

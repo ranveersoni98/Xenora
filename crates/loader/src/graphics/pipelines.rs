@@ -1698,7 +1698,7 @@ impl GraphicsContext {
             st.draw_count += 1;
             st.phoenix_v18_attachment_work = true;
             eprintln!(
-                "[PHOENIX-V36.6-RGBA-DRAW] vertices={count} bytes={total} native=true in_place=true"
+                "[PHOENIX-V36.6-RGBA-DRAW] vertices={count} bytes={total} native=true in_place=true target={target_handle:?} base={base:#x}"
             );
             return Ok(());
         }

@@ -286,8 +286,18 @@ impl GraphicsContext {
         list: GraphicsHandle,
         topology: u32,
     ) -> Result<(), GraphicsError> {
-        if topology != 4 {
-            return Err(GraphicsError::Unsupported("primitive topology"));
+        // Console topologies 6 (triangle fan), 17 (rectangles), 18 (line
+        // loop), 19 (quads) and 20 (quad strip) execute as triangle lists
+        // in Xenora's model (every draw path is triangle-list), matching
+        // larp's host lowering; other values stay rejected.
+        match topology {
+            4 => {}
+            6 | 17 | 18 | 19 | 20 => {
+                eprintln!(
+                    "[topology] console topology {topology} lowered to triangle list"
+                );
+            }
+            _ => return Err(GraphicsError::Unsupported("primitive topology")),
         }
         let cl = self.recording_list(list)?;
         if cl.list_type != CommandListType::Direct {

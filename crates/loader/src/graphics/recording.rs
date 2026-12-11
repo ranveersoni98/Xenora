@@ -1475,6 +1475,25 @@ impl GraphicsContext {
         )
     }
 
+    /// Find the retained MSAA-registry texture whose guest span contains
+    /// `base..base+bytes` (placed textures carry no upload base in the
+    /// service-layer ResourceInfo; the registry desc.base is the span).
+    pub(crate) fn phoenix_v16_msaa_containing(
+        &self,
+        device: GraphicsHandle,
+        base: u64,
+        bytes: u64,
+    ) -> Option<(GraphicsHandle, u64)> {
+        self.phoenix_v16_msaa.iter().find_map(|(h, e)| {
+            if e.device != device || e.desc.depth {
+                return None;
+            }
+            let rel = base.checked_sub(e.desc.base)?;
+            let end = rel.checked_add(bytes)?;
+            (end <= e.desc.bytes).then_some((*h, rel))
+        })
+    }
+
     /// Raw buffer view over a texture resource's backing (console
     /// CreateRawSrvX with a TEXTURE2D description): the resource may live
     /// in the MSAA registry instead of the generic resource store.

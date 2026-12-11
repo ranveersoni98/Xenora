@@ -961,7 +961,16 @@ fn wave47_register(
         let shared = Arc::clone(shared);
         registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
             if a.rcx != tag {
-                return Err(W47_LIMIT);
+                // Real-guest shape: rcx points at the callbacks struct
+                // (function pointers). Accept and ignore: Xenora's own
+                // container demux serves files, and no guest callback is
+                // invoked. Validate the struct is readable guest memory.
+                let first = m.read_u64(a.rcx).map_err(|_| W47_LIMIT)?;
+                eprintln!(
+                    "[bink] {name} real-guest callbacks struct={:#x} first={first:#x} accepted (not invoked)",
+                    a.rcx
+                );
+                return Ok(0);
             }
             let mut s = shared.lock().map_err(|_| W47_LIMIT)?;
             wave47_configure(&mut s, m, file, a.rdx, a.r8).map_err(|_| W47_LIMIT)

@@ -1585,6 +1585,9 @@ pub struct PhoenixV36GraphicsDraw<'a> {
     /// draw here; applying it via a killed-pixel pipeline variant is
     /// future work and is not yet done by any renderer.
     pub quad_mask: u64,
+    /// Retained target token to render into directly (no initial upload,
+    /// no readback); `None` keeps the bytes-in/bytes-out renderer path.
+    pub retained_target: Option<&'a PhoenixV16MsaaToken>,
     /// Depth bounds recorded by console list slot 70/68. Carried to the
     /// draw here; Metal applies depth bounds at pipeline-descriptor
     /// level, so no renderer applies this dynamic state yet.

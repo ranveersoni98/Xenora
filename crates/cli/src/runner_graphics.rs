@@ -979,6 +979,55 @@ fn install_metal_backend(
                 .prepared
                 .downcast_ref::<PreparedRenderPipeline>()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
+            if let Some(target_token) = draw.retained_target {
+                // In-place render into the retained token texture: no
+                // initial upload, no readback; returns empty bytes.
+                let native = target_token
+                    .downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>()
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let depth_arg = if let Some(token) = draw.depth {
+                    use xenora_metal::{DepthCompare as C, DepthState};
+                    let compare = match draw.depth_state[0] {
+                        1 => C::Never,
+                        2 => C::Less,
+                        3 => C::Equal,
+                        4 => C::LessEqual,
+                        5 => C::Greater,
+                        6 => C::NotEqual,
+                        7 => C::GreaterEqual,
+                        8 => C::Always,
+                        _ => return Err(GraphicsError::InvalidDescriptor),
+                    };
+                    Some((
+                        token
+                            .downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>()
+                            .ok_or(GraphicsError::InvalidDescriptor)?,
+                        DepthState {
+                            compare,
+                            write: draw.depth_state[1] != 0,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                return v36_render_gpu
+                    .render_prepared_pipeline_into_texture_checked(
+                        prepared,
+                        MetalBufferStream {
+                            slot: 0,
+                            bytes: draw.root_packet,
+                        },
+                        draw.indices.map(|i| (i, draw.vertex_count)),
+                        draw.vertex_count,
+                        [draw.viewport.0, draw.viewport.1],
+                        xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
+                        draw.blend_factor,
+                        depth_arg,
+                        native.texture(),
+                    )
+                    .map(|_| Vec::new())
+                    .map_err(backend_error);
+            }
             if let Some(token) = draw.depth {
                 use xenora_metal::{DepthCompare as C, DepthState};
                 let compare = match draw.depth_state[0] {

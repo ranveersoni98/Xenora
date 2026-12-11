@@ -300,6 +300,58 @@ impl NativeCompute {
             depth,
             stencil,
             [0.0; 4],
+            None,
         )
+    }
+
+    /// Checked draw rendered directly into a retained target texture
+    /// (load action, no initial upload, no readback). The caller owns
+    /// ordering: the token texture must not be read until this returns
+    /// (the call waits for completion internally).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_prepared_pipeline_into_texture_checked(
+        &self,
+        prepared: &PreparedRenderPipeline,
+        root: MetalBufferStream<'_>,
+        index_buffer: Option<(&[u32], u32)>,
+        vertex_count: u32,
+        extent: [usize; 2],
+        fault_slot: u8,
+        blend_color: [f32; 4],
+        depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
+        target: &Retained<ProtocolObject<dyn MTLTexture>>,
+    ) -> Result<(), MetalError> {
+        if root.bytes.len() < 16 || root.bytes.len() % 4 != 0 {
+            return Err(MetalError::new("V36 into-texture root ABI", "short or unaligned packet"));
+        }
+        let declared =
+            u32::from_le_bytes(root.bytes[..4].try_into().expect("checked header")) as usize;
+        let expected = declared.checked_add(19).map(|n| n & !3);
+        if declared == 0 || expected != Some(root.bytes.len()) {
+            return Err(MetalError::new(
+                "V36 into-texture root ABI",
+                "declared extent disagrees with actual Metal buffer",
+            ));
+        }
+        self.render_prepared_bindings_impl(
+            prepared,
+            &[root],
+            &[],
+            index_buffer,
+            vertex_count,
+            1,
+            extent,
+            [0, 0, 0, 255],
+            None,
+            &[],
+            &[],
+            Some(fault_slot),
+            false,
+            depth,
+            None,
+            blend_color,
+            Some(target),
+        )?;
+        Ok(())
     }
 }

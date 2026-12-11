@@ -1505,12 +1505,6 @@ impl GraphicsContext {
         if self.translate_gpu_address(device, address, extent as u64)? != (handle, offset) {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(extent)
-            .map_err(|_| GraphicsError::InvalidDescriptor)?;
-        bytes.resize(extent, 0);
-        Self::read_resource(source, memory, offset, &mut bytes)?;
         let (validation_count, validation_base) = if let Some(indices) = indices {
             if indices.len() != count as usize || base_vertex != 0 {
                 return Err(GraphicsError::InvalidDescriptor);
@@ -1520,6 +1514,33 @@ impl GraphicsContext {
         } else {
             (count, base_vertex)
         };
+        // Read only a capped prefix first: most roots touch a small prefix
+        // (scalar offsets + dynamic loads near the base), and copying a
+        // multi-megabyte remainder per draw dominated the frame loop. If
+        // validation fails on the prefix, fall back to the full extent.
+        const ROOT_PREFIX_CAP: usize = 256 * 1024;
+        let read_extent = |n: usize| -> Result<Vec<u8>, GraphicsError> {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(n)
+                .map_err(|_| GraphicsError::InvalidDescriptor)?;
+            buf.resize(n, 0);
+            Self::read_resource(source, memory, offset, &mut buf)?;
+            Ok(buf)
+        };
+        let mut bytes = read_extent(extent.min(ROOT_PREFIX_CAP))?;
+        if v36::validate_extents_with_address(
+            &plan.code,
+            &plan.stage,
+            &bytes,
+            validation_count,
+            validation_base,
+            Some(address),
+        )
+        .is_err()
+            && bytes.len() < extent
+        {
+            bytes = read_extent(extent)?;
+        }
         v36::validate_extents_with_address(
             &plan.code,
             &plan.stage,

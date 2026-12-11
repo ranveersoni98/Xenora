@@ -790,6 +790,7 @@ pub fn run_package_startup_with_entry_observer(
         let ModuleInitializationEntry::DllMain { address } = metadata.entry else {
             // The entry image has a process entry, not a DllMain. Its attach
             // phase is the process entry itself and it never detaches.
+            register_initial_image(&engine, metadata, &reservations);
             attached.push(order_index);
             continue;
         };
@@ -826,6 +827,7 @@ pub fn run_package_startup_with_entry_observer(
                         diagnostics: Box::new(diagnostics),
                     });
                 }
+                register_initial_image(&engine, metadata, &reservations);
                 attached.push(order_index);
             }
             Ok(CallbackResult {
@@ -1257,6 +1259,46 @@ fn metadata_base(
     reservations: &[ModuleReservation],
 ) -> u64 {
     reservations[metadata.image_index].base
+}
+
+/// Register an attached initial package image in the dynamic module
+/// catalog so guest worker threads receive THREAD_ATTACH notifications
+/// (TLS callbacks then DllMain) from the scheduler, exactly like
+/// runtime-loaded modules. Without this, initial images keep only their
+/// template TLS bytes on new threads: CRT per-thread init never runs and
+/// thread_local guards fault (wave-35 int3 at the exe TLS guard).
+/// Registration failure is logged and non-fatal to startup.
+fn register_initial_image(
+    engine: &DbtEngine,
+    metadata: &ModuleInitializationMetadata,
+    reservations: &[ModuleReservation],
+) {
+    let Some(registry) = engine.import_registry.as_ref() else {
+        return;
+    };
+    let reservation = &reservations[metadata.image_index];
+    let size = u32::try_from(reservation.end - reservation.base).unwrap_or(u32::MAX);
+    let dll_main = match metadata.entry {
+        ModuleInitializationEntry::DllMain { address } => address,
+        ModuleInitializationEntry::ProcessEntry { .. } | ModuleInitializationEntry::NoEntryPoint => 0,
+    };
+    let registration = crate::services::modules::DynamicModuleRegistration {
+        name: metadata.file_name.clone(),
+        base: reservation.base,
+        size,
+        exports: None,
+        detach: Some(crate::services::modules::DetachInit {
+            tls_callbacks: metadata.tls_callbacks.clone(),
+            dll_main,
+        }),
+        batch_members: Vec::new(),
+    };
+    if let Err(e) = crate::services::modules::register_dynamic_module(registry, registration) {
+        eprintln!(
+            "[tls-attach] initial image {} registration failed: {e:?} (worker THREAD_ATTACH notifications unavailable for it)",
+            metadata.file_name
+        );
+    }
 }
 
 struct CallbackResult {

@@ -71,6 +71,7 @@ struct Task {
     scratch: u64,
     op: Operation,
     stage: Stage,
+    method_stack: Option<[u64; 5]>,
 }
 impl Task {
     fn release(
@@ -90,6 +91,9 @@ impl Task {
     }
 }
 impl CallbackTask for Task {
+    fn stack_arguments(&self) -> &[u64] {
+        self.method_stack.as_ref().map_or(&[], |v| v.as_slice())
+    }
     fn resume(
         &mut self,
         result: u64,
@@ -129,18 +133,9 @@ impl CallbackTask for Task {
                         stack,
                     } => {
                         let entry = method(m, object, 4);
-                        if entry.is_some() {
-                            // The extended task frame reserves five Win64 stack
-                            // argument slots directly before the private scratch.
-                            let start = self
-                                .scratch
-                                .checked_sub(40)
-                                .ok_or(ExitReason::ServiceAbiViolation)?;
-                            m.check_write(start, 40).map_err(fault)?;
-                            for (i, v) in stack.into_iter().enumerate() {
-                                m.write_u64(start + 8 * i as u64, v).map_err(fault)?;
-                            }
-                        }
+                        // The merged callback machinery places the extended
+                        // arguments itself through the trait mechanism.
+                        self.method_stack = entry.is_some().then_some(stack);
                         (entry, [object, proxy, authn, authz])
                     }
                     Operation::GetContext { .. } => unreachable!(),
@@ -176,6 +171,7 @@ fn begin(
             scratch,
             op,
             stage: Stage::Query,
+            method_stack: None,
         }),
         entry,
         args: [object, iid, out, 0],

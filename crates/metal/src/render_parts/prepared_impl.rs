@@ -20,6 +20,7 @@ impl NativeCompute {
         raw_format: bool,
         depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
         stencil: Option<([u32; 7], u32)>,
+        blend_color: [f32; 4],
     ) -> Result<Vec<u8>, MetalError> {
         let mut textures = Vec::new();
         let mut samplers = Vec::new();
@@ -57,6 +58,7 @@ impl NativeCompute {
             raw_format,
             depth,
             stencil,
+            blend_color,
         )
     }
 
@@ -78,6 +80,7 @@ impl NativeCompute {
         raw_format: bool,
         depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
         stencil_state: Option<([u32; 7], u32)>,
+        blend_color: [f32; 4],
     ) -> Result<Vec<u8>, MetalError> {
         validate_geometry_streams(vertex_buffers, constant_buffers)?;
         if let Some(slot) = fault_slot {
@@ -280,6 +283,12 @@ impl NativeCompute {
                     )
                 })?;
             encoder.setRenderPipelineState(&prepared.pipeline);
+            encoder.setBlendColorRed_green_blue_alpha(
+                blend_color[0],
+                blend_color[1],
+                blend_color[2],
+                blend_color[3],
+            );
             if let Some(z) = zstate.as_ref() {
                 encoder.setDepthStencilState(Some(z));
                 if let Some((_, reference)) = stencil_state {

@@ -168,6 +168,55 @@ fn sync_fence_completed_cell(
     Ok(())
 }
 
+/// Snapshot `(graphics fence handle, slot-12 cell)` for every live fence
+/// object that has allocated a cell. The caller must already hold the
+/// objects lock; taking it inside would deadlock callers that do (the
+/// command-method paths hold it across pump calls). No allocation when
+/// no fence has a cell yet (an empty `Vec` from `collect` does not
+/// allocate).
+fn fence_cell_snapshot(objects: &Objects) -> Vec<(GraphicsHandle, u64)> {
+    objects
+        .0
+        .values()
+        .filter(|o| o.kind == Kind::Fence)
+        .filter_map(|o| o.fence_completed_cell.map(|cell| (o.handle, cell)))
+        .collect()
+}
+
+/// Write every live fence's current completed value into its slot-12
+/// cell, if one has been allocated. Idempotent; values are exactly what
+/// FenceCompleted would return, only published sooner. No allocation.
+///
+/// Locking: takes the objects lock, then the graphics lock inside it —
+/// the same objects-before-graphics order as `command_method` and
+/// `release`, never the reverse. Callers must therefore hold neither
+/// lock (callers already inside both, e.g. the command-method pump
+/// sites, should instead snapshot with `fence_cell_snapshot` while
+/// holding the objects lock and pass the slice to the pumps'
+/// `*_pump_with_cells` variants). Holding the objects lock across the
+/// writes also prevents a concurrent release from freeing a cell
+/// between snapshot and write; a fence whose completed value can no
+/// longer be read is skipped rather than failing the whole sync.
+pub(super) fn sync_all_fence_cells(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    m: &mut GuestMemory,
+) -> Result<(), ExitReason> {
+    let o = objects.lock().unwrap();
+    let mut g = state.graphics.lock().unwrap();
+    for obj in o.0.values() {
+        if obj.kind != Kind::Fence {
+            continue;
+        }
+        if let Some(cell) = obj.fence_completed_cell {
+            if let Ok(value) = g.fence_completed_value(obj.handle) {
+                sync_fence_completed_cell(Some(cell), m, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Console fence slot 12: return the address of the per-fence 64-bit cell
 /// holding the completed value, which the guest polls in memory. The cell
 /// is allocated lazily on the first slot-12 call for a fence.
@@ -177,20 +226,24 @@ fn fence_completed_cell(
     a: &Win64Args,
     m: &mut GuestMemory,
 ) -> Result<u64, ExitReason> {
-    let (handle, existing) = {
+    let (handle, existing, cells) = {
         let o = objects.lock().unwrap();
         let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
             return Err(FAULT);
         };
-        (obj.handle, obj.fence_completed_cell)
+        (
+            obj.handle,
+            obj.fence_completed_cell,
+            fence_cell_snapshot(&o),
+        )
     };
     let (value, ready_events) = {
         let mut g = state.graphics.lock().unwrap();
-        g.phoenix_v33_pump(m).map_err(|e| {
+        g.phoenix_v33_pump_with_cells(m, &cells).map_err(|e| {
             eprintln!("[PHOENIX-V33-PUMP] {e:?}");
             FAULT
         })?;
-        g.phoenix_v36_pump(m).map_err(|e| {
+        g.phoenix_v36_pump_with_cells(m, &cells).map_err(|e| {
             eprintln!("[PHOENIX-V36-PUMP] {e:?}");
             FAULT
         })?;
@@ -202,7 +255,10 @@ fn fence_completed_cell(
         super::events::signal_event_handle(state, ev);
     }
     if let Some(cell) = existing {
-        sync_fence_completed_cell(Some(cell), m, value)?;
+        // Publish every fence's cell at this service boundary, not only
+        // this one (superset of the single-cell sync; same values, and
+        // the pump passes above already synced the entry snapshot).
+        sync_all_fence_cells(state, objects, m)?;
         return Ok(cell);
     }
     let cell = m.map_com_object_allocation(8).map_err(|_| FAULT)?;

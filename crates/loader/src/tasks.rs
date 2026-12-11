@@ -10,6 +10,49 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// Apple `QOS_CLASS_BACKGROUND` raw value (`<sys/qos.h>`), passed to
+/// `pthread_set_qos_class_self_np` as a `u32` so no libc QoS binding is needed.
+pub(crate) const QOS_CLASS_BACKGROUND: u32 = 0x09;
+/// Apple `QOS_CLASS_UTILITY` raw value (`<sys/qos.h>`); see [`QOS_CLASS_BACKGROUND`].
+pub(crate) const QOS_CLASS_UTILITY: u32 = 0x11;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    // Available since macOS 10.10; `qos_class_t` is an unsigned int.
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: libc::c_int)
+    -> libc::c_int;
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static HOST_QOS_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn host_qos_disabled() -> bool {
+    *HOST_QOS_DISABLED
+        .get_or_init(|| std::env::var("XENORA_HOST_QOS").is_ok_and(|value| value == "0"))
+}
+
+/// Lower the calling host thread's QoS as the first statement of a spawned
+/// thread closure. On macOS ARM64 this calls `pthread_set_qos_class_self_np`
+/// so the scheduler can place the thread on efficiency cores; it never pins
+/// the thread. `XENORA_HOST_QOS=0` (read once) opts out, and the call is a
+/// no-op on every other platform.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn apply_host_qos(qos: u32) {
+    if host_qos_disabled() {
+        return;
+    }
+    // SAFETY: the symbol is in libSystem on macOS 10.10+ and takes the
+    // calling thread's QoS class plus a relative priority of 0.
+    let _ = unsafe { pthread_set_qos_class_self_np(qos, 0) };
+}
+
+/// No-op counterpart of the macOS ARM64 host-QoS helper.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn apply_host_qos(qos: u32) {
+    let _ = qos;
+}
+
 /// Identifier issued by a task queue and never reused within that queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskId(u64);
@@ -305,7 +348,10 @@ impl<T: Send + 'static, E: Send + 'static> TaskQueue<T, E> {
         // Start the thread before removing the task so spawn failure leaves it queued.
         let thread = std::thread::Builder::new()
             .name("xenora-task".into())
-            .spawn(move || receive.recv().expect("worker receives one operation")())?;
+            .spawn(move || {
+                apply_host_qos(QOS_CLASS_UTILITY);
+                receive.recv().expect("worker receives one operation")()
+            })?;
         let task = self.pending.pop_front().expect("pending task");
         assert!(send.send(task.work).is_ok());
         self.worker = Some(Worker {
@@ -686,4 +732,11 @@ fn manual_ports_deliver_errors_cancellation_and_deadlines_once() {
         receiver.try_recv().unwrap(),
         (next, TaskResult::Finished(Ok(1)))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn host_qos_class_constants_match_apple_sys_qos_h() {
+    assert_eq!(QOS_CLASS_BACKGROUND, 0x09);
+    assert_eq!(QOS_CLASS_UTILITY, 0x11);
 }

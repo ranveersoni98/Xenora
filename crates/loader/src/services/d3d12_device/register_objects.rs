@@ -718,6 +718,51 @@ pub(super) fn register_objects(
             },
         );
         list[24] = trampoline(registry, "PhoenixV371StencilRef");
+        // Console and desktop slot 23: OMSetBlendFactor(const float[4]).
+        // Measured guest shape: rdx points at four blend-factor floats.
+        let st = Arc::clone(state);
+        let obs = Arc::clone(&objects);
+        registry.register_with_status(
+            PRIVATE,
+            "PhoenixV372BlendFactor",
+            ServiceStatus::Partial,
+            move |a, _, m| {
+                // larp/D3D12 OMSetBlendFactor accepts a null pointer: the
+                // factor falls back to the D3D12 default (1, 1, 1, 1).
+                let factor = if a.rdx == 0 {
+                    eprintln!(
+                        "[PHOENIX-V372-BLENDFACTOR] list={:#x} NULL-as-default factor=[1.0; 4]",
+                        a.rcx
+                    );
+                    [1.0; 4]
+                } else {
+                    let mut raw = [0u8; 16];
+                    m.read_bytes(a.rdx, &mut raw)
+                        .map_err(ExitReason::MemoryFault)?;
+                    let mut factor = [0f32; 4];
+                    for (i, slot) in factor.iter_mut().enumerate() {
+                        *slot = f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+                    }
+                    factor
+                };
+                let o = obs.lock().map_err(|_| FAULT)?;
+                let l =
+                    o.0.get(&a.rcx)
+                        .filter(|x| x.kind == Kind::List)
+                        .ok_or(FAULT)?;
+                eprintln!(
+                    "[PHOENIX-V36.9-BLENDFACTOR] list={:#x} factor={factor:?}",
+                    a.rcx
+                );
+                st.graphics
+                    .lock()
+                    .unwrap()
+                    .phoenix_v372_record_blend_factor(l.handle, factor)
+                    .map_err(|_| FAULT)?;
+                Ok(0)
+            },
+        );
+        list[23] = trampoline(registry, "PhoenixV372BlendFactor");
     }
 
     // Console fence slot 12 returns the address of the per-fence cell
@@ -1371,4 +1416,3 @@ pub(super) fn register_objects(
     );
     result
 }
-

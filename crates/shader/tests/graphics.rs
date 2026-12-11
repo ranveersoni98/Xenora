@@ -185,7 +185,12 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     // legal; compilation now fails at the export (offset 32), which reads
     // the displaced v12. A write while v0 is still live is refused below.
     let error = compile_graphics(Gfx1030, VARYING_VS, &reserved_dst).unwrap_err();
-    assert_stage_error(&error, "pixel", 32, "source VGPR is uninitialized or reserved");
+    assert_stage_error(
+        &error,
+        "pixel",
+        32,
+        "source VGPR is uninitialized or reserved",
+    );
 
     // The same write scheduled before the interpolation reads: the
     // interpolation coordinate sources do not consume VGPR0's value
@@ -196,7 +201,12 @@ fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     early.extend_from_slice(&fixture[..16]);
     early.extend_from_slice(&fixture[24..]);
     let error = compile_graphics(Gfx1030, VARYING_VS, &early).unwrap_err();
-    assert_stage_error(&error, "pixel", 0, "source VGPR is uninitialized or reserved");
+    assert_stage_error(
+        &error,
+        "pixel",
+        0,
+        "source VGPR is uninitialized or reserved",
+    );
 
     // PHOENIX_V70_BARYCENTRIC: reading v0 as a source is now legal: the
     // lifter seeds VGPR0 with the hardware barycentric I input.
@@ -338,8 +348,16 @@ fn compiles_nonadjacent_interpolation_phases_and_reused_pixel_vgpr() {
     ps.extend_from_slice(END);
     let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
         .expect("nonadjacent interpolation phases and dead v0 reuse compile");
-    assert!(compiled.ir.contains("interpolate.center_perspective.f32 attr0[0]"));
-    assert!(compiled.ir.contains("interpolate.center_perspective.f32 attr0[1]"));
+    assert!(
+        compiled
+            .ir
+            .contains("interpolate.center_perspective.f32 attr0[0]")
+    );
+    assert!(
+        compiled
+            .ir
+            .contains("interpolate.center_perspective.f32 attr0[1]")
+    );
 
     // Interpolation into v0 itself is legal once v0's barycentric read is
     // the interpolation's own coordinate read (the 081-PS pattern).
@@ -361,6 +379,84 @@ fn compiles_nonadjacent_interpolation_phases_and_reused_pixel_vgpr() {
 }
 
 #[test]
+fn compiles_flat_p0_parameter_reads_and_refuses_delta_and_mixed_reads() {
+    // Flat single-phase reads: v_interp_mov_f32 with the P0 selector (2)
+    // loads the first-vertex parameter directly, with no p1/p2 pairing.
+    // Encodings derived like the decoder's phoenix_v12 form
+    // (0xc80a0002 = v_interp_mov_f32 v2, p0, attr0.x).
+    let flat_words: [u32; 5] = [
+        0xc80a0002, // v_interp_mov_f32 v2, p0, attr0.x
+        0xc80e0102, // v_interp_mov_f32 v3, p0, attr0.y
+        0xf800180f, // exp mrt0, v2, v3, v2, v3 done vm (word 0)
+        0x03020302, // exp sources v2, v3, v2, v3
+        0xbf810000,
+    ];
+    let ps: Vec<u8> = flat_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
+        .expect("single-phase P0 parameter reads compile as flat interpolation");
+    assert!(
+        compiled
+            .msl
+            .contains("float4 parameter0 [[user(locn0), flat]]"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        !compiled
+            .msl
+            .contains("parameter0 [[user(locn0), center_perspective]]"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        compiled.msl.contains("input.parameter0[0]"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        compiled.msl.contains("input.parameter0[1]"),
+        "{}",
+        compiled.msl
+    );
+
+    // The P10/P20 delta selectors (0/1) are terms of a computed
+    // barycentric interpolation, not flat values: refusal preserved.
+    for selector_word in [0xc80a0000u32, 0xc80a0001] {
+        let mut delta = flat_words;
+        delta[0] = selector_word;
+        let bytes: Vec<u8> = delta.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let error = compile_graphics(Gfx1030, VARYING_VS, &bytes).unwrap_err();
+        assert_stage_error(
+            &error,
+            "pixel",
+            0,
+            "primitive parameter coefficients are not yet bound",
+        );
+    }
+
+    // The same attribute read both flat (P0 mov) and perspective
+    // (p1/p2 pair) cannot carry one Metal qualifier: link refusal.
+    let mixed_words: [u32; 6] = [
+        0xc80a0002, // v_interp_mov_f32 v2, p0, attr0.x (flat)
+        0xc80c0100, // v_interp_p1_f32 v3, v0, attr0.y (perspective)
+        0xc80d0101, // v_interp_p2_f32 v3, v1, attr0.y
+        0xf800180f, // exp mrt0, v2, v3, v2, v3 done vm (word 0)
+        0x03020302, // exp sources v2, v3, v2, v3
+        0xbf810000,
+    ];
+    let mixed: Vec<u8> = mixed_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let error = compile_graphics(Gfx1030, VARYING_VS, &mixed).unwrap_err();
+    assert!(
+        matches!(error, CompileError::GraphicsLink { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("both flat and perspective"),
+        "{error}"
+    );
+}
+
+#[test]
 fn compiles_readfirstlane_of_uniform_source_and_refuses_varying_source() {
     // PHOENIX_V70_READFIRSTLANE: the destination is an SGPR. The guest
     // pattern converts a uniform scalar to a VGPR (v_cvt_i32_f32 v5, s0)
@@ -370,15 +466,17 @@ fn compiles_readfirstlane_of_uniform_source_and_refuses_varying_source() {
     // per-lane copy is exact; a varying source must be refused, not copied.
     // Encoding check: 0x7e0c0505 has dst field 6 and source selector 261,
     // i.e. s6, v5 -- not v6, v5.
-    use xenora_shader::{
-        ConstantBuffer, GraphicsAbi, ScalarConstant, compile_graphics_with_abi,
-    };
+    use xenora_shader::{ConstantBuffer, GraphicsAbi, ScalarConstant, compile_graphics_with_abi};
     let abi = GraphicsAbi {
         indexed_cbvs: Vec::new(),
         vertex_buffers: Vec::new(),
         vertex_attributes: Vec::new(),
         constant_buffers: vec![ConstantBuffer { slot: 4, size: 64 }],
-        scalar_constants: vec![ScalarConstant { sgpr: 0, slot: 4, word: 0 }],
+        scalar_constants: vec![ScalarConstant {
+            sgpr: 0,
+            slot: 4,
+            word: 0,
+        }],
         scalar_buffers: Vec::new(),
         texture_bindings: Vec::new(),
         descriptor_origin_slots: Vec::new(),
@@ -397,14 +495,22 @@ fn compiles_readfirstlane_of_uniform_source_and_refuses_varying_source() {
     let former = vs(&[0x7e0c_0505, 0x7e10_0206], 8); // s6, v5; v_mov_b32 v8, s6
     let compiled = compile_graphics_with_abi(Gfx1030, &former, CONSTANT_PS, &abi)
         .expect("readfirstlane of a scalar-derived VGPR compiles");
-    assert!(compiled.disassembly.contains("v_readfirstlane_b32_e32 s6, v5"));
+    assert!(
+        compiled
+            .disassembly
+            .contains("v_readfirstlane_b32_e32 s6, v5")
+    );
     assert!(compiled.disassembly.contains("v_mov_b32_e32 v8, s6"));
 
     // Guest chain: uniform v5 -> s1 -> s_and s1, 31 -> v_mov v8, s1.
     let guest = vs(&[0x7e02_0505, 0x8701_9f01, 0x7e10_0201], 8);
     let compiled = compile_graphics_with_abi(Gfx1030, &guest, CONSTANT_PS, &abi)
         .expect("readfirstlane -> s_and -> v_mov compiles");
-    assert!(compiled.disassembly.contains("v_readfirstlane_b32_e32 s1, v5"));
+    assert!(
+        compiled
+            .disassembly
+            .contains("v_readfirstlane_b32_e32 s1, v5")
+    );
     assert!(compiled.disassembly.contains("s_and_b32 s1, s1, 31"));
     assert!(compiled.disassembly.contains("v_mov_b32_e32 v8, s1"));
 
@@ -436,8 +542,7 @@ fn compiles_tagged_dynamic_sampler_sample() {
         0xc80c0100, // v_interp_p1_f32_e32 v3, v0, attr0.y
         0xc80d0101, // v_interp_p2_f32_e32 v3, v1, attr0.y
         0xbf808200, // V58 tag: sampler descriptor materializes at s0 (4 words)
-        0xbf800000,
-        0xbf8cc07f, // s_waitcnt lgkmcnt(0)
+        0xbf800000, 0xbf8cc07f, // s_waitcnt lgkmcnt(0)
         0xf0800f08, 0x00010002, // image_sample v[0:3], v[2:3], s[4:11], s[0:3]
         0xf8001c0f, 0x00000100, // packed export mrt0, v0, v1
         0xbf810000,
@@ -467,8 +572,8 @@ fn compiles_cndmask_select_on_vector_compare() {
         0xbf810000,
     ];
     let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
-        .expect("compare + cndmask select compiles");
+    let compiled =
+        compile_graphics(Gfx1030, VARYING_VS, &ps).expect("compare + cndmask select compiles");
     assert!(compiled.ir.contains("select"), "{}", compiled.ir);
 
     // V77-D: the E64 (VOP3) form with the guest SRC2 encoding (bit 18 =
@@ -509,8 +614,8 @@ fn compiles_scc_cselect_b64_exec_mask() {
         0xbf810000,
     ];
     let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
-        .expect("scc + cselect_b64 mask compiles");
+    let compiled =
+        compile_graphics(Gfx1030, VARYING_VS, &ps).expect("scc + cselect_b64 mask compiles");
     assert!(compiled.ir.contains("select"), "{}", compiled.ir);
 
     // V77-D: NSA2 2D-array implicit sample (guest words verified against
@@ -541,7 +646,11 @@ fn compiles_scc_cselect_b64_exec_mask() {
     let compiled = xenora_shader::compile_graphics_with_abi(Gfx1030, VARYING_VS, &ps, &abi)
         .expect("NSA2 2D-array sample compiles");
     assert!(compiled.msl.contains("texture2d_array"), "{}", compiled.msl);
-    assert!(compiled.ir.contains("sample.2darray.f32"), "{}", compiled.ir);
+    assert!(
+        compiled.ir.contains("sample.2darray.f32"),
+        "{}",
+        compiled.ir
+    );
 }
 
 #[test]
@@ -569,7 +678,11 @@ fn compiles_image_load_texel_read() {
     let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let compiled = compile_graphics_with_abi(Gfx1030, VARYING_VS, &ps, &abi)
         .expect("image_load texel read compiles");
-    assert!(compiled.ir.contains("image_load.2d tex0"), "{}", compiled.ir);
+    assert!(
+        compiled.ir.contains("image_load.2d tex0"),
+        "{}",
+        compiled.ir
+    );
     assert!(compiled.msl.contains("tex0.read(uint2"), "{}", compiled.msl);
 }
 
@@ -596,8 +709,8 @@ fn compiles_exec_compare_masked_region_with_merge() {
     words.insert(10, 0xf800180f);
     words.insert(11, 0x04040404);
     let ps: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
-        .expect("EXEC-masked region compiles with merge");
+    let compiled =
+        compile_graphics(Gfx1030, VARYING_VS, &ps).expect("EXEC-masked region compiles with merge");
     assert!(compiled.ir.contains("cmpx.eq.u32"), "{}", compiled.ir);
     assert!(compiled.ir.contains("select"), "{}", compiled.ir);
 }
@@ -608,12 +721,14 @@ fn compiles_mixed_cmp_masklogic_branchvcczero_region() {
     // 0x87ea007e masklogic-to-vcc, 0xbf860007 branch_vccz +7). The compare
     // reads CBV scalar s16 (negated SRC1: s16 < -s16); the masked block's
     // interpolation writes merge at the target by per-lane select.
-    use xenora_shader::{
-        ConstantBuffer, GraphicsAbi, ScalarConstant, compile_graphics_with_abi,
-    };
+    use xenora_shader::{ConstantBuffer, GraphicsAbi, ScalarConstant, compile_graphics_with_abi};
     let mut abi = GraphicsAbi::synthetic();
     abi.constant_buffers = vec![ConstantBuffer { slot: 4, size: 64 }];
-    abi.scalar_constants = vec![ScalarConstant { sgpr: 16, slot: 4, word: 0 }];
+    abi.scalar_constants = vec![ScalarConstant {
+        sgpr: 16,
+        slot: 4,
+        word: 0,
+    }];
     abi.scalar_buffers.clear();
     let words: [u32; 16] = [
         0xc8080000, // v_interp_p1 v2, v0, attr0.x
@@ -625,8 +740,7 @@ fn compiles_mixed_cmp_masklogic_branchvcczero_region() {
         0xbf860007, // s_cbranch_vccz +7 -> offset 0x3c
         0xc8080200, // v_interp_p1 v2, v0, attr0.z (masked, overwrites v2)
         0xc8090201, // v_interp_p2 v2, v1, attr0.z (masked)
-        0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000,
-        0xbf810000,
+        0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf810000,
     ];
     // Export sits at the branch target instead of the trailing end: rebuild
     // with exp+mrt0 v4 at 0x3c and end after it.
@@ -651,7 +765,8 @@ fn compiles_explicit_vertex_abi_and_maps_textures() {
     // constant from a bound constant buffer. The pixel stage samples the
     // resource/sampler pair the ABI maps to texture 2 / sampler 3.
     let abi = GraphicsAbi {
-        indexed_cbvs: Vec::new(), vertex_buffers: vec![VertexBuffer {
+        indexed_cbvs: Vec::new(),
+        vertex_buffers: vec![VertexBuffer {
             slot: 0,
             stride: 32,
             step_rate: InputRate::PerVertex,

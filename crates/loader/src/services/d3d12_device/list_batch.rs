@@ -193,14 +193,20 @@ fn list_batch3_method(
             if a.rdx == 0 {
                 // Measured guest shape (2026-12-10 run): the bind-state
                 // sequence sets pipeline and root signature, then calls
-                // this slot with a null view (rdx=0). Treat a null view as
-                // clearing the index binding: answer success without
-                // recording a binding. A later indexed draw that needs an
-                // index buffer rebinds a real view through the path below.
+                // this slot with a null view (rdx=0). A null view clears
+                // the index binding: record the clear so a previously
+                // bound index buffer cannot be used by a later indexed
+                // draw without an explicit rebind (fail-closed).
                 eprintln!(
-                    "[PHOENIX-V36.9-IBNULL] list={:#x} null index view treated as clear",
+                    "[PHOENIX-V36.9-IBNULL] list={:#x} null index view recorded as clear",
                     a.rcx
                 );
+                state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .cmd_clear_index_buffer(list_handle)
+                    .map_err(|_| FAULT)?;
                 return Ok(0);
             }
             let mut raw = [0u8; 16];

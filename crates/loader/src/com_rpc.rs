@@ -16,6 +16,7 @@
 //! payload length. Frames with another version, flags, session, kind or an
 //! oversized payload terminate the connection.
 
+use crate::tasks::{QOS_CLASS_UTILITY, apply_host_qos};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -456,7 +457,12 @@ impl RpcClient {
         let reader_shared = Arc::clone(&shared);
         let reader = thread::Builder::new()
             .name("xenora-rpc-client".to_owned())
-            .spawn(move || client_reader(reader_stream, reader_shared))
+            .spawn(move || {
+                // UTILITY, not BACKGROUND: prompt wakeup delivers responses
+                // to callers waiting with timeouts.
+                apply_host_qos(QOS_CLASS_UTILITY);
+                client_reader(reader_stream, reader_shared)
+            })
             .map_err(|error| RpcError::Io(error.to_string()))?;
         Ok(Self {
             shared,
@@ -896,7 +902,12 @@ impl RpcServer {
             let worker_handler = Arc::clone(&handler);
             let spawned = thread::Builder::new()
                 .name(format!("xenora-rpc-worker-{index}"))
-                .spawn(move || worker(worker_shared, worker_handler));
+                .spawn(move || {
+                    // UTILITY, not BACKGROUND: handlers produce replies that
+                    // callers block on, so keep them promptly schedulable.
+                    apply_host_qos(QOS_CLASS_UTILITY);
+                    worker(worker_shared, worker_handler)
+                });
             match spawned {
                 Ok(handle) => workers.push(handle),
                 Err(error) => {
@@ -911,8 +922,12 @@ impl RpcServer {
         let reader_shared = Arc::clone(&shared);
         let reader = match thread::Builder::new()
             .name("xenora-rpc-server".to_owned())
-            .spawn(move || server_reader(reader_stream, reader_shared))
-        {
+            .spawn(move || {
+                // UTILITY, not BACKGROUND: delays here postpone dispatch of
+                // every queued request to the workers.
+                apply_host_qos(QOS_CLASS_UTILITY);
+                server_reader(reader_stream, reader_shared)
+            }) {
             Ok(reader) => reader,
             Err(error) => {
                 initiate_server_shutdown(&shared);

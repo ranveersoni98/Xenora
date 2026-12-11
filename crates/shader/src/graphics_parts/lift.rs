@@ -32,27 +32,29 @@ fn lift(
                             reason: "vertex attribute VGPR ranges overlap",
                         });
                     }
-                    registers[register] = Some(ir.push(
-                        None,
-                        Op::VertexAttribute {
-                            buffer: attribute.buffer,
-                            stride: abi
-                                .vertex_buffers
-                                .iter()
-                                .find(|buffer| buffer.slot == attribute.buffer)
-                                .expect("validated vertex buffer")
-                                .stride,
-                            offset: attribute.offset,
-                            format: attribute.format,
-                            component,
-                            step_rate: abi
-                                .vertex_buffers
-                                .iter()
-                                .find(|buffer| buffer.slot == attribute.buffer)
-                                .expect("validated vertex buffer")
-                                .step_rate,
-                        },
-                    ));
+                    registers[register] = Some(
+                        ir.push(
+                            None,
+                            Op::VertexAttribute {
+                                buffer: attribute.buffer,
+                                stride: abi
+                                    .vertex_buffers
+                                    .iter()
+                                    .find(|buffer| buffer.slot == attribute.buffer)
+                                    .expect("validated vertex buffer")
+                                    .stride,
+                                offset: attribute.offset,
+                                format: attribute.format,
+                                component,
+                                step_rate: abi
+                                    .vertex_buffers
+                                    .iter()
+                                    .find(|buffer| buffer.slot == attribute.buffer)
+                                    .expect("validated vertex buffer")
+                                    .step_rate,
+                            },
+                        ),
+                    );
                 }
             }
         }
@@ -60,10 +62,10 @@ fn lift(
 
     let mut scalar_values: [Option<(u8, u32)>; 256] = [None; 256];
     let mut scalar_from_buffer = [false; 256];
-    let mut scalar_immediate: [Option<u32>;256]=[None;256];
+    let mut scalar_immediate: [Option<u32>; 256] = [None; 256];
     // Computed uniform SSA definitions coexist with the old constant and
     // fixed-word sources. Exactly one representation may be live per SGPR.
-    let mut scalar_computed: [Option<Value>;256]=[None;256];
+    let mut scalar_computed: [Option<Value>; 256] = [None; 256];
     for constant in &abi.scalar_constants {
         scalar_values[usize::from(constant.sgpr)] = Some((constant.slot, constant.word));
     }
@@ -86,12 +88,12 @@ fn lift(
     // PHOENIX_V70_DESC_LIFETIME: texture slot most recently materialized
     // at each resource SGPR (8-word tags), for sequential SRV reuse.
     let mut live_texture: [Option<u8>; 256] = [None; 256];
-    let mut saved_exec=[false;53];
+    let mut saved_exec = [false; 53];
     // V77-D: per-lane predicate value carried by a saved mask pair
     // (exec copy = 1.0; andn2 exec,~cmp save = 1-cmp), consumed when
     // the pair is moved into VCC for a branch.
     let mut mask_pair_predicate: [Option<Value>; 53] = [None; 53];
-    let mut exec_expanded=false;
+    let mut exec_expanded = false;
 
     // PHOENIX_V70_INTERPOLATION: first-phase results are in flight.
     // Cell storage lets the per-iteration read closure observe them without
@@ -113,7 +115,11 @@ fn lift(
         let mut written = [false; 4];
         for node in decoded {
             let (reads, complete) = phoenix_v70_vgpr_reads(node.instruction);
-            if !complete { pixel_last_read = [usize::MAX; 4]; bary_read = [true; 4]; break; }
+            if !complete {
+                pixel_last_read = [usize::MAX; 4];
+                bary_read = [true; 4];
+                break;
+            }
             // Interpolation coordinates always consume the hardware
             // barycentric input: the lifter maps the pair to rasterizer
             // interpolation and ignores the source register, so a prior
@@ -126,7 +132,8 @@ fn lift(
             // that writes v0/v1 between interpolation phases.
             for &r in &reads {
                 if r < 4 && !hardware_read && !written[usize::from(r)] {
-                    pixel_last_read[usize::from(r)] = pixel_last_read[usize::from(r)].max(node.offset);
+                    pixel_last_read[usize::from(r)] =
+                        pixel_last_read[usize::from(r)].max(node.offset);
                     bary_read[usize::from(r)] = true;
                 }
             }
@@ -181,7 +188,8 @@ fn lift(
     // offset. Nested loops, exports, interpolation, and descriptor
     // transfers inside a body are honest rejections (one symbolic pass
     // cannot model them).
-    let mut loop_backedge: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut loop_backedge: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
     for (idx, item) in decoded.iter().enumerate() {
         let target = match item.instruction {
             Instruction::BranchVccZero { target }
@@ -195,31 +203,43 @@ fn lift(
             _ => continue,
         };
         let Some(header_idx) = decoded.iter().position(|n| n.offset == target) else {
-            return Err(CompileError::Verify { offset: item.offset, reason: "loop header is not an instruction boundary" });
+            return Err(CompileError::Verify {
+                offset: item.offset,
+                reason: "loop header is not an instruction boundary",
+            });
         };
         for n in &decoded[header_idx..idx] {
             match n.instruction {
                 Instruction::Export { .. } | Instruction::NativeCompressedExport { .. } => {
-                    return Err(CompileError::Verify { offset: n.offset, reason: "export inside a loop body is unsupported" });
+                    return Err(CompileError::Verify {
+                        offset: n.offset,
+                        reason: "export inside a loop body is unsupported",
+                    });
                 }
                 Instruction::Interpolate { .. } | Instruction::InterpolateMove { .. } => {
-                    return Err(CompileError::Verify { offset: n.offset, reason: "interpolation inside a loop body is unsupported" });
+                    return Err(CompileError::Verify {
+                        offset: n.offset,
+                        reason: "interpolation inside a loop body is unsupported",
+                    });
                 }
                 _ => {}
             }
         }
         if loop_backedge.insert(target, idx).is_some() {
-            return Err(CompileError::Verify { offset: item.offset, reason: "multiple loop backedges for one header" });
+            return Err(CompileError::Verify {
+                offset: item.offset,
+                reason: "multiple loop backedges for one header",
+            });
         }
     }
     let mut loop_stack: Vec<LoopState> = Vec::new();
     let mut pc = 0usize;
     let mut exporting = false;
-    let mut lane_vcc:Option<Value>=None;
+    let mut lane_vcc: Option<Value> = None;
     // V77-D SCC SSA: scalar condition code as a 0.0/1.0 float Value,
     // written by modeled compares and nonzero-SCC scalar ALU ops,
     // consumed by s_cselect and s_cbranch_scc. None = unknown/invalidated.
-    let mut scc_value:Option<Value>=None;
+    let mut scc_value: Option<Value> = None;
     // V77-D diagnostic ring: the last 16 decoded instructions, dumped when
     // XENORA_DIAG_UNINITIALIZED_VGPR is set and a read hits a register with
     // no recorded value. Shows whether a defining instruction (for example
@@ -302,7 +322,9 @@ fn lift(
                         Instruction::ScalarUnary { dst, .. }
                         | Instruction::ScalarAlu { dst, .. }
                         | Instruction::ScalarImmediate { dst, .. } => {
-                            if usize::from(dst) < 106 { written_scalar[usize::from(dst)] = true; }
+                            if usize::from(dst) < 106 {
+                                written_scalar[usize::from(dst)] = true;
+                            }
                         }
                         Instruction::ScalarCselectB64 { dst, .. } => {
                             if usize::from(dst) + 1 < 106 {
@@ -336,7 +358,9 @@ fn lift(
                         }
                         if let Some((dst, span)) = phoenix_v70_vgpr_write_span(n.instruction) {
                             if span < 256 {
-                                for r in usize::from(dst)..(usize::from(dst) + usize::from(span)).min(256) {
+                                for r in usize::from(dst)
+                                    ..(usize::from(dst) + usize::from(span)).min(256)
+                                {
                                     seen_write[r] = true;
                                 }
                             }
@@ -350,7 +374,9 @@ fn lift(
                         let (reads, complete) = phoenix_v70_vgpr_reads(n.instruction);
                         if !complete {
                             for r in 0..256 {
-                                if written_vgpr[r] && !seen_write[r] { live_out[r] = true; }
+                                if written_vgpr[r] && !seen_write[r] {
+                                    live_out[r] = true;
+                                }
                             }
                             break;
                         }
@@ -361,7 +387,9 @@ fn lift(
                         }
                         if let Some((dst, span)) = phoenix_v70_vgpr_write_span(n.instruction) {
                             if span < 256 {
-                                for r in usize::from(dst)..(usize::from(dst) + usize::from(span)).min(256) {
+                                for r in usize::from(dst)
+                                    ..(usize::from(dst) + usize::from(span)).min(256)
+                                {
                                     seen_write[r] = true;
                                 }
                             }
@@ -371,12 +399,16 @@ fn lift(
                 let in_frame = !exec_frames.is_empty();
                 let mut vgpr_phis = Vec::new();
                 for r in 0..256 {
-                    if !written_vgpr[r] { continue; }
+                    if !written_vgpr[r] {
+                        continue;
+                    }
                     // Inside a divergent frame the merge select may
                     // reference the register after the loop even when no
                     // instruction reads it; phi any initialized register.
                     let need_phi = upward[r] || live_out[r] || (in_frame && registers[r].is_some());
-                    if !need_phi { continue; }
+                    if !need_phi {
+                        continue;
+                    }
                     let init = match registers[r] {
                         Some(v) => v,
                         None if upward[r] => {
@@ -435,9 +467,8 @@ fn lift(
         let pixel_reserved = |dst: u8| {
             stage == Stage::Pixel && dst < 4 && offset < pixel_last_read[usize::from(dst)]
         };
-        let pixel_span_reserved = |dst: u8, span: u16| {
-            (0..span).any(|i| pixel_reserved(dst.wrapping_add(i as u8)))
-        };
+        let pixel_span_reserved =
+            |dst: u8, span: u16| (0..span).any(|i| pixel_reserved(dst.wrapping_add(i as u8)));
         let read = |register: u8| {
             if pending_interp[usize::from(register)].get().is_some() {
                 return Err(error("source VGPR holds an incomplete interpolation phase"));
@@ -454,7 +485,9 @@ fn lift(
         let write_span = phoenix_v70_vgpr_write_span(instruction);
         if let Some((wdst, wspan)) = write_span {
             let end = u16::from(wdst).saturating_add(wspan).min(256);
-            for r in u16::from(wdst)..end { uniform_vgpr[usize::from(r)] = false; }
+            for r in u16::from(wdst)..end {
+                uniform_vgpr[usize::from(r)] = false;
+            }
         }
         // PHOENIX_V70_INTERPOLATION: no instruction between phases may
         // overwrite a pending destination or read an unrecognized shape.
@@ -465,36 +498,74 @@ fn lift(
                     let end = u16::from(dst).saturating_add(span).min(256);
                     for r in u16::from(dst)..end {
                         if pending_interp[usize::from(r)].get().is_some() {
-                            return Err(error("interpolation destination overwritten before second phase"));
+                            return Err(error(
+                                "interpolation destination overwritten before second phase",
+                            ));
                         }
                     }
                 }
                 if !phoenix_v70_vgpr_reads(instruction).1 {
-                    return Err(error("unrecognized instruction between interpolation phases"));
+                    return Err(error(
+                        "unrecognized instruction between interpolation phases",
+                    ));
                 }
             }
         }
         // PHOENIX_V70_EXEC_REGION: require the EXEC compare to branch immediately (merge runs above, before the read closure borrows registers).
         // V77-D: waits/nops between the EXEC compare and its branch do
         // not disturb EXEC; only a real instruction breaks immediacy.
-        if exec_predicate.is_some() && !matches!(instruction, Instruction::BranchExecZero { .. } | Instruction::WaitLoad | Instruction::WaitStore | Instruction::WaitScalarLoad | Instruction::NativeWaitCounts { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. }) && !matches!(instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000) {
-            return Err(error("V70 EXEC-setting compare must be consumed by an immediate BranchExecZero"));
+        if exec_predicate.is_some()
+            && !matches!(
+                instruction,
+                Instruction::BranchExecZero { .. }
+                    | Instruction::WaitLoad
+                    | Instruction::WaitStore
+                    | Instruction::WaitScalarLoad
+                    | Instruction::NativeWaitCounts { .. }
+                    | Instruction::VectorNop
+                    | Instruction::InstructionPrefetch { .. }
+            )
+            && !matches!(instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000)
+        {
+            return Err(error(
+                "V70 EXEC-setting compare must be consumed by an immediate BranchExecZero",
+            ));
         }
         if let Some((wdst, wspan)) = write_span {
             if let Some(frame) = exec_frames.last_mut() {
                 let end = u16::from(wdst).saturating_add(wspan).min(256);
-                for r in u16::from(wdst)..end { frame.written[usize::from(r)] = true; }
+                for r in u16::from(wdst)..end {
+                    frame.written[usize::from(r)] = true;
+                }
             }
         }
         // Invalidate saved mask provenance on ordinary scalar writes.
-        let write=match instruction {
-            Instruction::ScalarUnary{dst,..}|Instruction::ScalarAlu{dst,..}|Instruction::NativeReadFirstLane{dst,..}=>Some((dst,1)),
-            Instruction::NativeMaskLogic{dst,..}=>Some((dst,2)),
-            Instruction::ScalarPointerLoad{dst,dwords,..}|Instruction::ScalarBufferLoad{dst,dwords,..}|Instruction::NativeScalarPointerLoadReg{dst,dwords,..}=>Some((dst,dwords)),
-            _=>None,
+        let write = match instruction {
+            Instruction::ScalarUnary { dst, .. }
+            | Instruction::ScalarAlu { dst, .. }
+            | Instruction::NativeReadFirstLane { dst, .. } => Some((dst, 1)),
+            Instruction::NativeMaskLogic { dst, .. } => Some((dst, 2)),
+            Instruction::ScalarPointerLoad { dst, dwords, .. }
+            | Instruction::ScalarBufferLoad { dst, dwords, .. }
+            | Instruction::NativeScalarPointerLoadReg { dst, dwords, .. } => Some((dst, dwords)),
+            _ => None,
         };
-        if let Some((dst,n))=write{for r in usize::from(dst)..(usize::from(dst)+usize::from(n)).min(106){saved_exec[r/2]=false;mask_pair_predicate[r/2]=None;}}
-        if exec_expanded && matches!(instruction,Instruction::Export{..}|Instruction::NativeCompressedExport{..}|Instruction::EndProgram){return Err(error("V51 WQM not restored before export or termination"));}
+        if let Some((dst, n)) = write {
+            for r in usize::from(dst)..(usize::from(dst) + usize::from(n)).min(106) {
+                saved_exec[r / 2] = false;
+                mask_pair_predicate[r / 2] = None;
+            }
+        }
+        if exec_expanded
+            && matches!(
+                instruction,
+                Instruction::Export { .. }
+                    | Instruction::NativeCompressedExport { .. }
+                    | Instruction::EndProgram
+            )
+        {
+            return Err(error("V51 WQM not restored before export or termination"));
+        }
         match instruction {
             // PHOENIX_V70_EXEC_REGION: EXEC-setting compares. The mixed
             // form compares a vector/scalar source against a VGPR; the
@@ -506,13 +577,22 @@ fn lift(
                     VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
                     VectorSource::Scalar(r) if r <= 105 => {
                         let r = usize::from(r);
-                        if scalar_pending[r] { return Err(error("V70 EXEC compare reads pending scalar")); }
-                        if let Some(value) = scalar_computed[r] { value }
-                        else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
-                        else {
-                            let Some((slot, word)) = scalar_values[r] else { return Err(error("V70 EXEC compare reads unbound scalar")); };
-                            if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
-                            else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                        if scalar_pending[r] {
+                            return Err(error("V70 EXEC compare reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V70 EXEC compare reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
                     _ => return Err(error("V70 EXEC compare unsupported source")),
@@ -531,13 +611,22 @@ fn lift(
                     VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
                     VectorSource::Scalar(r) if r <= 105 => {
                         let r = usize::from(r);
-                        if scalar_pending[r] { return Err(error("V70 EXEC compare reads pending scalar")); }
-                        if let Some(value) = scalar_computed[r] { value }
-                        else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
-                        else {
-                            let Some((slot, word)) = scalar_values[r] else { return Err(error("V70 EXEC compare reads unbound scalar")); };
-                            if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
-                            else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                        if scalar_pending[r] {
+                            return Err(error("V70 EXEC compare reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V70 EXEC compare reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
                     _ => return Err(error("V70 EXEC compare unsupported source")),
@@ -550,12 +639,19 @@ fn lift(
                 });
             }
             Instruction::BranchExecZero { target } => {
-                let predicate = exec_predicate.take()
+                let predicate = exec_predicate
+                    .take()
                     .ok_or_else(|| error("V70 BranchExecZero without a preceding EXEC compare"))?;
                 if target <= offset {
                     return Err(error("V70 BranchExecZero target must be forward"));
                 }
-                exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert: false });
+                exec_frames.push(ExecFrame {
+                    predicate,
+                    target,
+                    saved: registers,
+                    written: [false; 256],
+                    invert: false,
+                });
             }
             // AND(original EXEC, WQM(original EXEC)) == original EXEC.
             // Only a proven restore is legal in this per-fragment backend.
@@ -564,7 +660,14 @@ fn lift(
             // sources writing a mask pair. The lifter records the per-lane
             // predicate (lane_vcc); a following MaskLogic AND into VCC and
             // BranchVccZero consume it at full EXEC.
-            Instruction::NativeCmpVop3Mixed{op,sdst,src0,src1,abs,neg}=>{
+            Instruction::NativeCmpVop3Mixed {
+                op,
+                sdst,
+                src0,
+                src1,
+                abs,
+                neg,
+            } => {
                 use xenora_decoder::VectorCompareVop3Op;
                 let base_op = match op {
                     VectorCompareVop3Op::CmpLtF32 => xenora_decoder::VectorCompareOp::CmpLtF32,
@@ -582,9 +685,15 @@ fn lift(
                     VectorCompareVop3Op::CmpNeqF32 => xenora_decoder::VectorCompareOp::CmpNeqF32,
                     VectorCompareVop3Op::CmpNltF32 => xenora_decoder::VectorCompareOp::CmpNltF32,
                     VectorCompareVop3Op::CmpFF32 => xenora_decoder::VectorCompareOp::CmpFF32,
-                    _ => return Err(error("V70 mixed VOP3 compare op is outside the f32 predicate subset")),
+                    _ => {
+                        return Err(error(
+                            "V70 mixed VOP3 compare op is outside the f32 predicate subset",
+                        ));
+                    }
                 };
-                let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {
+                let resolve = |src: VectorSource,
+                               ir: &mut StageIr|
+                 -> Result<Value, CompileError> {
                     Ok(match src {
                         VectorSource::Register(r) => registers[usize::from(r)]
                             .ok_or_else(|| {
@@ -608,25 +717,46 @@ fn lift(
                     })
                 };
                 let a0 = resolve(src0, &mut ir)?;
-                let a = ir.push(Some(offset), Op::F32SourceModifier(a0, abs & 1 != 0, neg & 1 != 0));
+                let a = ir.push(
+                    Some(offset),
+                    Op::F32SourceModifier(a0, abs & 1 != 0, neg & 1 != 0),
+                );
                 let b0 = resolve(src1, &mut ir)?;
-                let b = ir.push(Some(offset), Op::F32SourceModifier(b0, abs & 2 != 0, neg & 2 != 0));
+                let b = ir.push(
+                    Some(offset),
+                    Op::F32SourceModifier(b0, abs & 2 != 0, neg & 2 != 0),
+                );
                 lane_vcc = Some(ir.push(Some(offset), Op::F32Predicate(base_op, a, b)));
                 last_cmp_sdst = Some(sdst);
             }
             // PHOENIX_V70_CMP_MIXED: vcc = exec & cmp_mask at full EXEC is
             // the compare predicate itself (the guest's masklogic into VCC).
-            Instruction::NativeMaskLogic{dst:106,src0,src1,op:0} if !exporting=>{
+            Instruction::NativeMaskLogic {
+                dst: 106,
+                src0,
+                src1,
+                op: 0,
+            } if !exporting => {
                 // V77-D: guest loops re-derive VCC inside divergent
                 // regions (s_and_b64 vcc, exec, vcc after an e32 compare
                 // at the backedge). The predicate is lane-local SSA state
                 // either way; region merges already model EXEC masking.
-                if synthetic||stage!=Stage::Pixel||exec_predicate.is_some() {
-                    return Err(error("V70 masklogic-to-VCC outside full-EXEC pixel context"));
+                if synthetic || stage != Stage::Pixel || exec_predicate.is_some() {
+                    return Err(error(
+                        "V70 masklogic-to-VCC outside full-EXEC pixel context",
+                    ));
                 }
-                let other = if src0==126 {src1} else if src1==126 {src0} else { return Err(error("V70 masklogic-to-VCC lacks EXEC operand")); };
+                let other = if src0 == 126 {
+                    src1
+                } else if src1 == 126 {
+                    src0
+                } else {
+                    return Err(error("V70 masklogic-to-VCC lacks EXEC operand"));
+                };
                 if other != 106 && Some(other) != last_cmp_sdst {
-                    return Err(error("V70 masklogic-to-VCC source is not the mixed compare destination"));
+                    return Err(error(
+                        "V70 masklogic-to-VCC source is not the mixed compare destination",
+                    ));
                 }
                 if lane_vcc.is_none() {
                     return Err(error("V70 masklogic-to-VCC without a compare predicate"));
@@ -634,7 +764,8 @@ fn lift(
             }
             Instruction::BranchVccZero { target } | Instruction::BranchVccNonzero { target } => {
                 let invert = matches!(instruction, Instruction::BranchVccNonzero { .. });
-                let predicate = lane_vcc.ok_or_else(|| error("V70 branch-on-VCC without a preceding compare"))?;
+                let predicate = lane_vcc
+                    .ok_or_else(|| error("V70 branch-on-VCC without a preceding compare"))?;
                 if target < offset {
                     // V77-D loop support: backward conditional branch closes
                     // the do-while. Carried registers update their phis
@@ -648,7 +779,9 @@ fn lift(
                         _ => return Err(error("loop backedge without an active loop")),
                     };
                     if state.frame_depth != exec_frames.len() {
-                        return Err(error("loop body leaves a divergent region open at the backedge"));
+                        return Err(error(
+                            "loop body leaves a divergent region open at the backedge",
+                        ));
                     }
                     if pending_interp.iter().any(|pending| pending.get().is_some()) {
                         return Err(error("loop backedge with incomplete interpolation"));
@@ -659,7 +792,13 @@ fn lift(
                     for (reg, phi) in &state.vgpr_phis {
                         let next = registers[usize::from(*reg)]
                             .ok_or_else(|| error("loop-carried VGPR undefined at backedge"))?;
-                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                        ir.push(
+                            Some(offset),
+                            Op::LoopUpdate {
+                                target: *phi,
+                                source: next,
+                            },
+                        );
                     }
                     for (reg, phi) in &state.scalar_phis {
                         let r = usize::from(*reg);
@@ -676,9 +815,21 @@ fn lift(
                         } else {
                             return Err(error("loop-carried scalar undefined at backedge"));
                         };
-                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                        ir.push(
+                            Some(offset),
+                            Op::LoopUpdate {
+                                target: *phi,
+                                source: next,
+                            },
+                        );
                     }
-                    ir.push(Some(offset), Op::LoopBackedge { predicate, continue_when_nonzero: invert });
+                    ir.push(
+                        Some(offset),
+                        Op::LoopBackedge {
+                            predicate,
+                            continue_when_nonzero: invert,
+                        },
+                    );
                     for (reg, phi) in &state.vgpr_phis {
                         registers[usize::from(*reg)] = Some(*phi);
                         uniform_vgpr[usize::from(*reg)] = false;
@@ -692,12 +843,19 @@ fn lift(
                         scalar_unknown[r] = false;
                     }
                 } else {
-                    exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
+                    exec_frames.push(ExecFrame {
+                        predicate,
+                        target,
+                        saved: registers,
+                        written: [false; 256],
+                        invert,
+                    });
                 }
             }
             Instruction::BranchSccZero { target } | Instruction::BranchSccNonzero { target } => {
                 let invert = matches!(instruction, Instruction::BranchSccNonzero { .. });
-                let predicate = scc_value.ok_or_else(|| error("branch-on-SCC without a preceding scalar compare"))?;
+                let predicate = scc_value
+                    .ok_or_else(|| error("branch-on-SCC without a preceding scalar compare"))?;
                 if target < offset {
                     // V77-D loop support: backward conditional branch closes
                     // the do-while. Carried registers update their phis
@@ -711,7 +869,9 @@ fn lift(
                         _ => return Err(error("loop backedge without an active loop")),
                     };
                     if state.frame_depth != exec_frames.len() {
-                        return Err(error("loop body leaves a divergent region open at the backedge"));
+                        return Err(error(
+                            "loop body leaves a divergent region open at the backedge",
+                        ));
                     }
                     if pending_interp.iter().any(|pending| pending.get().is_some()) {
                         return Err(error("loop backedge with incomplete interpolation"));
@@ -722,7 +882,13 @@ fn lift(
                     for (reg, phi) in &state.vgpr_phis {
                         let next = registers[usize::from(*reg)]
                             .ok_or_else(|| error("loop-carried VGPR undefined at backedge"))?;
-                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                        ir.push(
+                            Some(offset),
+                            Op::LoopUpdate {
+                                target: *phi,
+                                source: next,
+                            },
+                        );
                     }
                     for (reg, phi) in &state.scalar_phis {
                         let r = usize::from(*reg);
@@ -739,9 +905,21 @@ fn lift(
                         } else {
                             return Err(error("loop-carried scalar undefined at backedge"));
                         };
-                        ir.push(Some(offset), Op::LoopUpdate { target: *phi, source: next });
+                        ir.push(
+                            Some(offset),
+                            Op::LoopUpdate {
+                                target: *phi,
+                                source: next,
+                            },
+                        );
                     }
-                    ir.push(Some(offset), Op::LoopBackedge { predicate, continue_when_nonzero: invert });
+                    ir.push(
+                        Some(offset),
+                        Op::LoopBackedge {
+                            predicate,
+                            continue_when_nonzero: invert,
+                        },
+                    );
                     for (reg, phi) in &state.vgpr_phis {
                         registers[usize::from(*reg)] = Some(*phi);
                         uniform_vgpr[usize::from(*reg)] = false;
@@ -755,47 +933,96 @@ fn lift(
                         scalar_unknown[r] = false;
                     }
                 } else {
-                    exec_frames.push(ExecFrame { predicate, target, saved: registers, written: [false; 256], invert });
+                    exec_frames.push(ExecFrame {
+                        predicate,
+                        target,
+                        saved: registers,
+                        written: [false; 256],
+                        invert,
+                    });
                 }
             }
-            Instruction::NativeMaskLogic{dst:126,src0,src1,op:0} if !exporting=>{
-                if synthetic||stage!=Stage::Pixel{return Err(error("V53 mask restoration requires pixel ABI"));}
-                let saved=if src0==126 {src1} else if src1==126 {src0} else {return Err(error("V53 AND does not restore EXEC"));};
-                if saved>104||saved%2!=0||!saved_exec[usize::from(saved)/2]{return Err(error("V53 EXEC AND lacks original mask provenance"));}
-                exec_expanded=false;
+            Instruction::NativeMaskLogic {
+                dst: 126,
+                src0,
+                src1,
+                op: 0,
+            } if !exporting => {
+                if synthetic || stage != Stage::Pixel {
+                    return Err(error("V53 mask restoration requires pixel ABI"));
+                }
+                let saved = if src0 == 126 {
+                    src1
+                } else if src1 == 126 {
+                    src0
+                } else {
+                    return Err(error("V53 AND does not restore EXEC"));
+                };
+                if saved > 104 || saved % 2 != 0 || !saved_exec[usize::from(saved) / 2] {
+                    return Err(error("V53 EXEC AND lacks original mask provenance"));
+                }
+                exec_expanded = false;
             }
             // V77-D: exec-derived mask save (observed s_andn2_b64
             // saved, exec, cmp_pair): the destination pair keeps no
             // scalar value (poisoned as data; consumed only by the
             // dst126 restore AND, which checks saved_exec provenance).
-            Instruction::NativeMaskLogic{dst,src0,src1,op:3} if !exporting => {
-                if synthetic||stage!=Stage::Pixel{return Err(error("V53 mask save requires pixel ABI"));}
-                if dst>104||dst%2!=0||(src0!=126&&src1!=126){return Err(error("V53 unsupported masklogic save shape"));}
-                let d=usize::from(dst);
-                if scalar_pending[d]||scalar_pending[d+1]{return Err(error("V53 masklogic save writes pending scalar"));}
-                for r in d..d+2 {
-                    scalar_values[r]=None;scalar_immediate[r]=None;scalar_computed[r]=None;scalar_unknown[r]=true;
-                    live_slot[r]=None;desc_consumed[r]=true;
+            Instruction::NativeMaskLogic {
+                dst,
+                src0,
+                src1,
+                op: 3,
+            } if !exporting => {
+                if synthetic || stage != Stage::Pixel {
+                    return Err(error("V53 mask save requires pixel ABI"));
                 }
-                live_texture[d]=None;
-                saved_exec[d/2]=true;
+                if dst > 104 || dst % 2 != 0 || (src0 != 126 && src1 != 126) {
+                    return Err(error("V53 unsupported masklogic save shape"));
+                }
+                let d = usize::from(dst);
+                if scalar_pending[d] || scalar_pending[d + 1] {
+                    return Err(error("V53 masklogic save writes pending scalar"));
+                }
+                for r in d..d + 2 {
+                    scalar_values[r] = None;
+                    scalar_immediate[r] = None;
+                    scalar_computed[r] = None;
+                    scalar_unknown[r] = true;
+                    live_slot[r] = None;
+                    desc_consumed[r] = true;
+                }
+                live_texture[d] = None;
+                saved_exec[d / 2] = true;
                 if let Some(pred) = lane_vcc {
                     let one = ir.push(None, Op::Constant(0x3f800000));
-                    mask_pair_predicate[d/2] = Some(ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, pred)));
+                    mask_pair_predicate[d / 2] = Some(ir.push(
+                        Some(offset),
+                        Op::Binary(
+                            Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                            one,
+                            pred,
+                        ),
+                    ));
                 }
             }
-            Instruction::NativeMaskPair{dst,src,wqm} if !exporting => {
-                if synthetic||stage!=Stage::Pixel{return Err(error("V51 mask proof requires explicit pixel ABI"));}
+            Instruction::NativeMaskPair { dst, src, wqm } if !exporting => {
+                if synthetic || stage != Stage::Pixel {
+                    return Err(error("V51 mask proof requires explicit pixel ABI"));
+                }
                 if wqm {
-                    if dst!=126||src!=126||exec_expanded{return Err(error("V51 unsupported WQM mask source"));}
-                    exec_expanded=true;
-                } else if dst==126 && src==126 {
+                    if dst != 126 || src != 126 || exec_expanded {
+                        return Err(error("V51 unsupported WQM mask source"));
+                    }
+                    exec_expanded = true;
+                } else if dst == 126 && src == 126 {
                     // s_mov_b64 exec, exec: no-op.
-                } else if dst==126 {
-                    if src>104||src%2!=0||!saved_exec[usize::from(src)/2]{return Err(error("V51 EXEC restore without original-mask proof"));}
-                    exec_expanded=false;
-                } else if src==126 && !exec_expanded && dst<=104 && dst%2==0 {
-                    let d=usize::from(dst);
+                } else if dst == 126 {
+                    if src > 104 || src % 2 != 0 || !saved_exec[usize::from(src) / 2] {
+                        return Err(error("V51 EXEC restore without original-mask proof"));
+                    }
+                    exec_expanded = false;
+                } else if src == 126 && !exec_expanded && dst <= 104 && dst % 2 == 0 {
+                    let d = usize::from(dst);
                     // PHOENIX_V70_DESC_LIFETIME: reject only live spans --
                     // a quad whose descriptor was already consumed (its
                     // last consumer executed earlier in this stream) may
@@ -803,82 +1030,145 @@ fn lift(
                     // A span materialized only after the matching restore
                     // is likewise safe: the saved mask is consumed-equivalent
                     // dead by then in the guest's own scheduling.
-                    let overlaps_live=|base:usize,n:usize| base<d+2&&d<base+n&&!(desc_consumed[d]&&desc_consumed[d+1]);
-                    let typed_live = abi.scalar_buffers.iter().any(|b|overlaps_live(usize::from(b.sgpr),4))||
-                       abi.texture_bindings.iter().any(|b|overlaps_live(usize::from(b.resource),8)||overlaps_live(usize::from(b.sampler),4));
+                    let overlaps_live = |base: usize, n: usize| {
+                        base < d + 2 && d < base + n && !(desc_consumed[d] && desc_consumed[d + 1])
+                    };
+                    let typed_live = abi
+                        .scalar_buffers
+                        .iter()
+                        .any(|b| overlaps_live(usize::from(b.sgpr), 4))
+                        || abi.texture_bindings.iter().any(|b| {
+                            overlaps_live(usize::from(b.resource), 8)
+                                || overlaps_live(usize::from(b.sampler), 4)
+                        });
                     let materializes_before_restore = {
                         let mut found = false;
                         for n in &decoded[pc..] {
                             match n.instruction {
-                                Instruction::NativeMaskPair { dst: 126, src: r, wqm: false } if r == dst => break,
+                                Instruction::NativeMaskPair {
+                                    dst: 126,
+                                    src: r,
+                                    wqm: false,
+                                } if r == dst => break,
                                 // EXEC restore via AND with the saved pair.
-                                Instruction::NativeMaskLogic { dst: 126, src0, src1, op: 0 } if src0 == dst || src1 == dst => break,
+                                Instruction::NativeMaskLogic {
+                                    dst: 126,
+                                    src0,
+                                    src1,
+                                    op: 0,
+                                } if src0 == dst || src1 == dst => break,
                                 Instruction::ScalarNop { cycles } if cycles & 0xf000 == 0x8000 => {
                                     let td = (cycles & 127) as usize;
                                     let tw = ((cycles >> 7) & 31) as usize;
-                                    if td < d + 2 && d < td + tw { found = true; break; }
+                                    if td < d + 2 && d < td + tw {
+                                        found = true;
+                                        break;
+                                    }
                                 }
                                 Instruction::ScalarPointerLoad { dst: td, .. }
                                 | Instruction::ScalarBufferLoad { dst: td, .. }
                                 | Instruction::NativeScalarPointerLoadReg { dst: td, .. }
-                                    if usize::from(td) < d + 2 && d < usize::from(td) + 4 => { found = true; break; }
+                                    if usize::from(td) < d + 2 && d < usize::from(td) + 4 =>
+                                {
+                                    found = true;
+                                    break;
+                                }
                                 _ => {}
                             }
                         }
                         found
                     };
-                    if scalar_pending[d..d+2].iter().any(|p|*p)||(typed_live&&materializes_before_restore){
+                    if scalar_pending[d..d + 2].iter().any(|p| *p)
+                        || (typed_live && materializes_before_restore)
+                    {
                         return Err(error("V51 saved EXEC overlaps pending or typed resource"));
                     }
-                    saved_exec[d/2]=true;
-                    mask_pair_predicate[d/2]=Some(ir.push(Some(offset),Op::Constant(0x3f800000)));
-                    for r in d..d+2{scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;scalar_computed[r]=None;desc_consumed[r]=true;}
-                } else if dst==106 && !wqm {
+                    saved_exec[d / 2] = true;
+                    mask_pair_predicate[d / 2] =
+                        Some(ir.push(Some(offset), Op::Constant(0x3f800000)));
+                    for r in d..d + 2 {
+                        scalar_values[r] = None;
+                        scalar_immediate[r] = None;
+                        scalar_from_buffer[r] = false;
+                        scalar_computed[r] = None;
+                        desc_consumed[r] = true;
+                    }
+                } else if dst == 106 && !wqm {
                     // s_mov_b64 vcc, saved_pair: branch predicate becomes
                     // the predicate the saved pair carries.
-                    if src==126 {
-                        lane_vcc=Some(ir.push(Some(offset),Op::Constant(0x3f800000)));
-                    } else if src<=104 && src%2==0 {
-                        lane_vcc=Some(mask_pair_predicate[usize::from(src)/2].ok_or_else(||error("V51 mask pair to VCC without predicate provenance"))?);
-                    } else { return Err(error("V51 unsupported mask pair to VCC")); }
-                } else if src==106 && !exec_expanded && dst<=104 && dst%2==0 {
+                    if src == 126 {
+                        lane_vcc = Some(ir.push(Some(offset), Op::Constant(0x3f800000)));
+                    } else if src <= 104 && src % 2 == 0 {
+                        lane_vcc =
+                            Some(mask_pair_predicate[usize::from(src) / 2].ok_or_else(|| {
+                                error("V51 mask pair to VCC without predicate provenance")
+                            })?);
+                    } else {
+                        return Err(error("V51 unsupported mask pair to VCC"));
+                    }
+                } else if src == 106 && !exec_expanded && dst <= 104 && dst % 2 == 0 {
                     // s_mov_b64 saved, vcc: pair now carries lane_vcc.
-                    let d=usize::from(dst);
-                    let pred=lane_vcc.ok_or_else(||error("V51 mask pair save of unbound VCC"))?;
-                    if scalar_pending[d..d+2].iter().any(|p|*p){return Err(error("V51 saved VCC overlaps pending scalar"));}
-                    for r in d..d+2{scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;scalar_computed[r]=None;desc_consumed[r]=true;}
-                    mask_pair_predicate[d/2]=Some(pred);
-                } else {return Err(error("V51 unsupported mask pair in raster lowering"));}
+                    let d = usize::from(dst);
+                    let pred =
+                        lane_vcc.ok_or_else(|| error("V51 mask pair save of unbound VCC"))?;
+                    if scalar_pending[d..d + 2].iter().any(|p| *p) {
+                        return Err(error("V51 saved VCC overlaps pending scalar"));
+                    }
+                    for r in d..d + 2 {
+                        scalar_values[r] = None;
+                        scalar_immediate[r] = None;
+                        scalar_from_buffer[r] = false;
+                        scalar_computed[r] = None;
+                        desc_consumed[r] = true;
+                    }
+                    mask_pair_predicate[d / 2] = Some(pred);
+                } else {
+                    return Err(error("V51 unsupported mask pair in raster lowering"));
+                }
             }
-            Instruction::VectorUnaryVop3 { op, dst, src }
-                if graphics_unary(op.base()) =>
-            {
+            Instruction::VectorUnaryVop3 { op, dst, src } if graphics_unary(op.base()) => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 registers[usize::from(dst)] =
                     Some(ir.push(Some(offset), Op::Unary(op.base().lowering(), read(src)?)));
                 uniform_vgpr[usize::from(dst)] = uniform_vgpr[usize::from(src)];
             }
-            Instruction::VectorUnary {
-                op,
-                dst,
-                src,
-            } if graphics_unary(op) => {
+            Instruction::VectorUnary { op, dst, src } if graphics_unary(op) => {
                 // PHOENIX_FIRST_LIGHT_V32: existing unary helpers also accept explicit scalar operands.
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
-                let source=match src {
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r)=>{
-                        let r=usize::from(r);
-                        if scalar_pending[r]{return Err(error("scalar load read before wait"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{let Some((slot,word))=scalar_values[r] else{return Err(error("unbound unary scalar"));};
-                        if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}}
+                let source = match src {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("scalar load read before wait"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("unbound unary scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        }
                     }
-                    VectorSource::Dpp(_)=>return Err(error("graphics unary DPP requires wave execution")),
+                    VectorSource::Dpp(_) => {
+                        return Err(error("graphics unary DPP requires wave execution"));
+                    }
                 };
                 // PHOENIX_V70_READFIRSTLANE: scalar/immediate unary sources
                 // (the guest converts a uniform scalar to a VGPR this way)
@@ -888,7 +1178,8 @@ fn lift(
                     VectorSource::Scalar(_) | VectorSource::Immediate(_) => true,
                     VectorSource::Dpp(_) => false,
                 };
-                registers[usize::from(dst)] = Some(ir.push(Some(offset),Op::Unary(op.lowering(),source)));
+                registers[usize::from(dst)] =
+                    Some(ir.push(Some(offset), Op::Unary(op.lowering(), source)));
             }
             Instruction::VectorPackF16Vop3 {
                 op: _,
@@ -897,7 +1188,9 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -916,7 +1209,9 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -934,7 +1229,7 @@ fn lift(
                 src0: VectorSource::Register(src0),
                 src1: VectorSource::Register(src1),
                 src2: VectorSource::Register(src2),
-            } if true 
+            } if true
                 && matches!(
                     op,
                     VectorF16TernaryVop3Op::FmaF16
@@ -944,7 +1239,9 @@ fn lift(
                 ) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let node = match op {
                     VectorF16TernaryVop3Op::Min3F16 => Op::F16Min3,
@@ -962,7 +1259,9 @@ fn lift(
                 src1: VectorSource::Register(src1),
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let first = read(src0)?;
                 let second = read(src1)?;
@@ -996,7 +1295,9 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1023,7 +1324,9 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1047,7 +1350,9 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1070,7 +1375,9 @@ fn lift(
                 select,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1092,7 +1399,9 @@ fn lift(
                 src2,
             } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let value = ir.push(
                     Some(offset),
@@ -1103,7 +1412,11 @@ fn lift(
             // PHOENIX_V63_INTERPOLATION: Metal owns rasterizer parameter
             // storage. This opt-in maps only the observed implicit system SGPR
             // setup to the existing paired-varying path, not arbitrary M0 uses.
-            Instruction::ScalarUnary{op:xenora_decoder::ScalarUnaryOp::MovB32,dst:124,src:xenora_decoder::ScalarSource::Register(12)} =>{
+            Instruction::ScalarUnary {
+                op: xenora_decoder::ScalarUnaryOp::MovB32,
+                dst: 124,
+                src: xenora_decoder::ScalarSource::Register(12),
+            } => {
                 // V77-D: guest programs re-issue this M0 setup after EXEC
                 // regions for later interpolation batches (maintainer PE
                 // log: second move at 0xd4 after the merge at 0xd0). The
@@ -1111,112 +1424,213 @@ fn lift(
                 // parameter storage), so repeats under the same source and
                 // consumer checks are accepted; the once-only guard was
                 // removed.
-                if synthetic||stage!=Stage::Pixel||!std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v|v=="1"){
+                if synthetic
+                    || stage != Stage::Pixel
+                    || !std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v| v == "1")
+                {
                     return Err(error("V63 M0 requires explicit pixel interpolation ABI"));
                 }
                 // Temporal overlap only: descriptor quads that merely share
                 // s12 in the ABI but materialize later (timed transfers)
                 // do not conflict with reading the entry system register
                 // here; a currently-bound constant or pending load does.
-                if scalar_values[12].is_some()||scalar_immediate[12].is_some()||scalar_computed[12].is_some()||scalar_pending[12]{
+                if scalar_values[12].is_some()
+                    || scalar_immediate[12].is_some()
+                    || scalar_computed[12].is_some()
+                    || scalar_pending[12]
+                {
                     return Err(error("V63 M0 source overlaps explicit user data"));
                 }
-                if !decoded[pc..].iter().any(|n|matches!(n.instruction,Instruction::Interpolate{phase:InterpolationPhase::First,coordinate:0,..})){
+                if !decoded[pc..].iter().any(|n| {
+                    matches!(
+                        n.instruction,
+                        Instruction::Interpolate {
+                            phase: InterpolationPhase::First,
+                            coordinate: 0,
+                            ..
+                        }
+                    )
+                }) {
                     return Err(error("V63 M0 has no supported interpolation consumer"));
                 }
             }
-            Instruction::ScalarUnary {op:xenora_decoder::ScalarUnaryOp::MovB32,dst,src} => {
-                let d=usize::from(dst);
-                if d>105||scalar_pending[d]{return Err(error("V47 invalid or pending scalar MOV destination"));}
-                let (value,immediate,from_buffer,computed,unknown)=match src {
-                    xenora_decoder::ScalarSource::Immediate(bits)=>(None,Some(bits),false,None,false),
-                    xenora_decoder::ScalarSource::Register(src) if src<=105=>{
-                        let r=usize::from(src);
-                        if scalar_pending[r]{return Err(error("V47 scalar MOV reads pending SGPR"));}
-                        if scalar_values[r].is_none()&&scalar_immediate[r].is_none()&&scalar_computed[r].is_none(){
+            Instruction::ScalarUnary {
+                op: xenora_decoder::ScalarUnaryOp::MovB32,
+                dst,
+                src,
+            } => {
+                let d = usize::from(dst);
+                if d > 105 || scalar_pending[d] {
+                    return Err(error("V47 invalid or pending scalar MOV destination"));
+                }
+                let (value, immediate, from_buffer, computed, unknown) = match src {
+                    xenora_decoder::ScalarSource::Immediate(bits) => {
+                        (None, Some(bits), false, None, false)
+                    }
+                    xenora_decoder::ScalarSource::Register(src) if src <= 105 => {
+                        let r = usize::from(src);
+                        if scalar_pending[r] {
+                            return Err(error("V47 scalar MOV reads pending SGPR"));
+                        }
+                        if scalar_values[r].is_none()
+                            && scalar_immediate[r].is_none()
+                            && scalar_computed[r].is_none()
+                        {
                             // PHOENIX_V70_UNKNOWN_SCALAR: unbound entry word
                             // (compact-root/system register) copies as unknown.
-                            (None,None,false,None,true)
-                        }else{
-                            (scalar_values[r],scalar_immediate[r],scalar_from_buffer[r],scalar_computed[r],false)
+                            (None, None, false, None, true)
+                        } else {
+                            (
+                                scalar_values[r],
+                                scalar_immediate[r],
+                                scalar_from_buffer[r],
+                                scalar_computed[r],
+                                false,
+                            )
                         }
                     }
-                    _=>return Err(error("V47 scalar MOV special register is unsupported")),
+                    _ => return Err(error("V47 scalar MOV special register is unsupported")),
                 };
-                scalar_values[d]=value;scalar_immediate[d]=immediate;scalar_from_buffer[d]=from_buffer;scalar_computed[d]=computed;scalar_unknown[d]=unknown;
+                scalar_values[d] = value;
+                scalar_immediate[d] = immediate;
+                scalar_from_buffer[d] = from_buffer;
+                scalar_computed[d] = computed;
+                scalar_unknown[d] = unknown;
             }
-            Instruction::ScalarCompare{op,src0,src1}=>{
+            Instruction::ScalarCompare { op, src0, src1 } => {
                 // V77-D SCC: 32-bit equality compares produce the SCC SSA
                 // value consumed by s_cselect/s_cbranch_scc. Other compare
                 // kinds invalidate SCC (their result is dead unless a later
                 // SCC consumer rejects it as unbound, which is honest).
-                if op.width()!=32 { scc_value=None; }
-                else {
-                    let mut poisoned=false;
-                    let mut operand=|src:xenora_decoder::ScalarSource|->Result<Value,CompileError>{
-                        Ok(match src{
-                            xenora_decoder::ScalarSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                            xenora_decoder::ScalarSource::Register(r) if r<=105=>{
-                                let r=usize::from(r);
-                                if scalar_pending[r]{return Err(error("scalar compare reads pending SGPR"));}
-                                if let Some(v)=scalar_computed[r]{v}
-                                else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
-                                else if let Some((slot,word))=scalar_values[r]{
-                                    if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
-                                    else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
-                                }else{poisoned=true;ir.push(Some(offset),Op::Constant(0))}
-                            }
-                            _=>return Err(error("scalar compare unsupported source")),
-                        })
-                    };
-                    let a=operand(src0)?;let b=operand(src1)?;
-                    if poisoned { scc_value=None; }
-                    else {
+                if op.width() != 32 {
+                    scc_value = None;
+                } else {
+                    let mut poisoned = false;
+                    let mut operand =
+                        |src: xenora_decoder::ScalarSource| -> Result<Value, CompileError> {
+                            Ok(match src {
+                                xenora_decoder::ScalarSource::Immediate(bits) => {
+                                    ir.push(Some(offset), Op::Constant(bits))
+                                }
+                                xenora_decoder::ScalarSource::Register(r) if r <= 105 => {
+                                    let r = usize::from(r);
+                                    if scalar_pending[r] {
+                                        return Err(error("scalar compare reads pending SGPR"));
+                                    }
+                                    if let Some(v) = scalar_computed[r] {
+                                        v
+                                    } else if let Some(bits) = scalar_immediate[r] {
+                                        ir.push(Some(offset), Op::Constant(bits))
+                                    } else if let Some((slot, word)) = scalar_values[r] {
+                                        if scalar_from_buffer[r] {
+                                            ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                        } else {
+                                            ir.push(
+                                                Some(offset),
+                                                Op::UniformConstant { slot, word },
+                                            )
+                                        }
+                                    } else {
+                                        poisoned = true;
+                                        ir.push(Some(offset), Op::Constant(0))
+                                    }
+                                }
+                                _ => return Err(error("scalar compare unsupported source")),
+                            })
+                        };
+                    let a = operand(src0)?;
+                    let b = operand(src1)?;
+                    if poisoned {
+                        scc_value = None;
+                    } else {
                         use xenora_decoder::ScalarCompareOp::*;
-                        scc_value=match op{
-                            CmpEqI32|CmpEqU32=>Some(ir.push(Some(offset),Op::IntEquality(a,b))),
-                            CmpLgI32|CmpLgU32=>{
-                                let eq=ir.push(Some(offset),Op::IntEquality(a,b));
-                                let one=ir.push(None,Op::Constant(0x3f800000));
-                                Some(ir.push(Some(offset),Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32),one,eq)))
+                        scc_value = match op {
+                            CmpEqI32 | CmpEqU32 => {
+                                Some(ir.push(Some(offset), Op::IntEquality(a, b)))
                             }
-                            _=>None,
+                            CmpLgI32 | CmpLgU32 => {
+                                let eq = ir.push(Some(offset), Op::IntEquality(a, b));
+                                let one = ir.push(None, Op::Constant(0x3f800000));
+                                Some(ir.push(
+                                    Some(offset),
+                                    Op::Binary(
+                                        Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                                        one,
+                                        eq,
+                                    ),
+                                ))
+                            }
+                            _ => None,
                         };
                     }
                 }
             }
-            Instruction::ScalarAlu{op:xenora_decoder::ScalarAluOp::CselectB32,dst,src0,src1}=>{
-                let d=usize::from(dst);
-                if d>105||scalar_pending[d]{return Err(error("s_cselect_b32 invalid or pending destination"));}
-                let predicate=scc_value.ok_or_else(||error("s_cselect_b32 reads unbound SCC"))?;
-                let mut poisoned=false;
-                let mut operand=|src:xenora_decoder::ScalarSource|->Result<Value,CompileError>{
-                    Ok(match src{
-                        xenora_decoder::ScalarSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                        xenora_decoder::ScalarSource::Register(r) if r<=105=>{
-                            let r=usize::from(r);
-                            if scalar_pending[r]{return Err(error("s_cselect_b32 reads pending SGPR"));}
-                            if let Some(v)=scalar_computed[r]{v}
-                            else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
-                            else if let Some((slot,word))=scalar_values[r]{
-                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
-                                else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
-                            }else{poisoned=true;ir.push(Some(offset),Op::Constant(0))}
-                        }
-                        _=>return Err(error("s_cselect_b32 unsupported source")),
-                    })
-                };
-                let a=operand(src0)?;let b=operand(src1)?;
-                let value=ir.push(Some(offset),Op::LaneSelect(predicate,a,b));
-                scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;scalar_pending[d]=false;
-                if poisoned{scalar_computed[d]=None;scalar_unknown[d]=true;}else{scalar_computed[d]=Some(value);scalar_unknown[d]=false;}
+            Instruction::ScalarAlu {
+                op: xenora_decoder::ScalarAluOp::CselectB32,
+                dst,
+                src0,
+                src1,
+            } => {
+                let d = usize::from(dst);
+                if d > 105 || scalar_pending[d] {
+                    return Err(error("s_cselect_b32 invalid or pending destination"));
+                }
+                let predicate =
+                    scc_value.ok_or_else(|| error("s_cselect_b32 reads unbound SCC"))?;
+                let mut poisoned = false;
+                let mut operand =
+                    |src: xenora_decoder::ScalarSource| -> Result<Value, CompileError> {
+                        Ok(match src {
+                            xenora_decoder::ScalarSource::Immediate(bits) => {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            }
+                            xenora_decoder::ScalarSource::Register(r) if r <= 105 => {
+                                let r = usize::from(r);
+                                if scalar_pending[r] {
+                                    return Err(error("s_cselect_b32 reads pending SGPR"));
+                                }
+                                if let Some(v) = scalar_computed[r] {
+                                    v
+                                } else if let Some(bits) = scalar_immediate[r] {
+                                    ir.push(Some(offset), Op::Constant(bits))
+                                } else if let Some((slot, word)) = scalar_values[r] {
+                                    if scalar_from_buffer[r] {
+                                        ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                    } else {
+                                        ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                    }
+                                } else {
+                                    poisoned = true;
+                                    ir.push(Some(offset), Op::Constant(0))
+                                }
+                            }
+                            _ => return Err(error("s_cselect_b32 unsupported source")),
+                        })
+                    };
+                let a = operand(src0)?;
+                let b = operand(src1)?;
+                let value = ir.push(Some(offset), Op::LaneSelect(predicate, a, b));
+                scalar_values[d] = None;
+                scalar_immediate[d] = None;
+                scalar_from_buffer[d] = false;
+                scalar_pending[d] = false;
+                if poisoned {
+                    scalar_computed[d] = None;
+                    scalar_unknown[d] = true;
+                } else {
+                    scalar_computed[d] = Some(value);
+                    scalar_unknown[d] = false;
+                }
             }
-            Instruction::ScalarCselectB64{dst,src0,src1}=>{
-                let d=usize::from(dst);
-                if d>104||d%2!=0||scalar_pending[d]||scalar_pending[d+1]{return Err(error("s_cselect_b64 invalid or pending destination pair"));}
-                let predicate=scc_value.ok_or_else(||error("s_cselect_b64 reads unbound SCC"))?;
-                let mut poisoned=false;
-                let mut exec_derived=false;
+            Instruction::ScalarCselectB64 { dst, src0, src1 } => {
+                let d = usize::from(dst);
+                if d > 104 || d % 2 != 0 || scalar_pending[d] || scalar_pending[d + 1] {
+                    return Err(error("s_cselect_b64 invalid or pending destination pair"));
+                }
+                let predicate =
+                    scc_value.ok_or_else(|| error("s_cselect_b64 reads unbound SCC"))?;
+                let mut poisoned = false;
+                let mut exec_derived = false;
                 // Resolve one SGPR half through the same bound-state rules
                 // as the V65 scalar operand resolution.
                 macro_rules! resolve_half {
@@ -1225,12 +1639,20 @@ fn lift(
                         if scalar_pending[r] {
                             return Err(error("s_cselect_b64 reads pending SGPR"));
                         }
-                        if let Some(v) = scalar_computed[r] { v }
-                        else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
-                        else if let Some((slot, word)) = scalar_values[r] {
-                            if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
-                            else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
-                        } else { poisoned = true; ir.push(Some(offset), Op::Constant(0)) }
+                        if let Some(v) = scalar_computed[r] {
+                            v
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else if let Some((slot, word)) = scalar_values[r] {
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        } else {
+                            poisoned = true;
+                            ir.push(Some(offset), Op::Constant(0))
+                        }
                     }};
                 }
                 macro_rules! resolve_pair {
@@ -1264,66 +1686,165 @@ fn lift(
                 let lo = ir.push(Some(offset), Op::LaneSelect(predicate, a_lo, b_lo));
                 let hi = ir.push(Some(offset), Op::LaneSelect(predicate, a_hi, b_hi));
                 for (reg, value) in [(d, lo), (d + 1, hi)] {
-                    scalar_values[reg] = None; scalar_immediate[reg] = None; scalar_from_buffer[reg] = false; scalar_pending[reg] = false;
-                    if poisoned { scalar_computed[reg] = None; scalar_unknown[reg] = true; }
-                    else { scalar_computed[reg] = Some(value); scalar_unknown[reg] = false; }
+                    scalar_values[reg] = None;
+                    scalar_immediate[reg] = None;
+                    scalar_from_buffer[reg] = false;
+                    scalar_pending[reg] = false;
+                    if poisoned {
+                        scalar_computed[reg] = None;
+                        scalar_unknown[reg] = true;
+                    } else {
+                        scalar_computed[reg] = Some(value);
+                        scalar_unknown[reg] = false;
+                    }
                 }
-                if exec_derived { saved_exec[d / 2] = true; }
+                if exec_derived {
+                    saved_exec[d / 2] = true;
+                }
             }
-            Instruction::ScalarAlu{op,dst,src0,src1} if super::phoenix_v65_scalar_op(op)=>{
-                let d=usize::from(dst);
-                if d>105||scalar_pending[d]{return Err(error("V65 invalid or pending scalar ALU destination"));}
+            Instruction::ScalarAlu {
+                op,
+                dst,
+                src0,
+                src1,
+            } if super::phoenix_v65_scalar_op(op) => {
+                let d = usize::from(dst);
+                if d > 105 || scalar_pending[d] {
+                    return Err(error("V65 invalid or pending scalar ALU destination"));
+                }
                 // PHOENIX_V70_UNKNOWN_SCALAR: ALU over an unknown entry word
                 // stays unknown (dead pointer arithmetic); a dummy operand
                 // keeps the SSA shape without inventing a value.
-                let mut poisoned=false;
-                let mut operand=|src:xenora_decoder::ScalarSource|->Result<Value,CompileError>{
-                    Ok(match src{
-                        xenora_decoder::ScalarSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                        xenora_decoder::ScalarSource::Register(r) if r<=105=>{
-                            let r=usize::from(r);
-                            if scalar_pending[r]{return Err(error("V65 scalar ALU reads pending SGPR"));}
-                            if let Some(v)=scalar_computed[r]{v}
-                            else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
-                            else if let Some((slot,word))=scalar_values[r]{
-                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
-                                else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
-                            }else{poisoned=true;ir.push(Some(offset),Op::Constant(0))}
-                        }
-                        _=>return Err(error("V65 unsupported scalar ALU source")),
-                    })
-                };
-                let a=operand(src0)?;let b=operand(src1)?;
-                let value=ir.push(Some(offset),Op::ScalarAlu(op,a,b));
-                scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;
-                if poisoned{scalar_computed[d]=None;scalar_unknown[d]=true;}else{scalar_computed[d]=Some(value);scalar_unknown[d]=false;}
+                let mut poisoned = false;
+                let mut operand =
+                    |src: xenora_decoder::ScalarSource| -> Result<Value, CompileError> {
+                        Ok(match src {
+                            xenora_decoder::ScalarSource::Immediate(bits) => {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            }
+                            xenora_decoder::ScalarSource::Register(r) if r <= 105 => {
+                                let r = usize::from(r);
+                                if scalar_pending[r] {
+                                    return Err(error("V65 scalar ALU reads pending SGPR"));
+                                }
+                                if let Some(v) = scalar_computed[r] {
+                                    v
+                                } else if let Some(bits) = scalar_immediate[r] {
+                                    ir.push(Some(offset), Op::Constant(bits))
+                                } else if let Some((slot, word)) = scalar_values[r] {
+                                    if scalar_from_buffer[r] {
+                                        ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                    } else {
+                                        ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                    }
+                                } else {
+                                    poisoned = true;
+                                    ir.push(Some(offset), Op::Constant(0))
+                                }
+                            }
+                            _ => return Err(error("V65 unsupported scalar ALU source")),
+                        })
+                    };
+                let a = operand(src0)?;
+                let b = operand(src1)?;
+                let value = ir.push(Some(offset), Op::ScalarAlu(op, a, b));
+                scalar_values[d] = None;
+                scalar_immediate[d] = None;
+                scalar_from_buffer[d] = false;
+                if poisoned {
+                    scalar_computed[d] = None;
+                    scalar_unknown[d] = true;
+                } else {
+                    scalar_computed[d] = Some(value);
+                    scalar_unknown[d] = false;
+                }
                 // SCC model (V77-D): ops whose SCC is the nonzero test of
                 // the result produce a fresh SCC value; carry/overflow/
                 // selected-source SCC definitions are not modeled and
                 // invalidate SCC rather than leaving a stale value live.
                 if op.writes_scc() {
                     use xenora_decoder::ScalarAluOp::*;
-                    if poisoned || matches!(op, AddU32|SubU32|AddcU32|SubbU32|AddI32|SubI32|MinI32|MinU32|MaxI32|MaxU32|Lshl1AddU32|Lshl2AddU32|Lshl3AddU32|Lshl4AddU32) {
-                        scc_value=None;
+                    if poisoned
+                        || matches!(
+                            op,
+                            AddU32
+                                | SubU32
+                                | AddcU32
+                                | SubbU32
+                                | AddI32
+                                | SubI32
+                                | MinI32
+                                | MinU32
+                                | MaxI32
+                                | MaxU32
+                                | Lshl1AddU32
+                                | Lshl2AddU32
+                                | Lshl3AddU32
+                                | Lshl4AddU32
+                        )
+                    {
+                        scc_value = None;
                     } else {
-                        let zero=ir.push(None,Op::Constant(0));
-                        let eq=ir.push(Some(offset),Op::IntEquality(value,zero));
-                        let one=ir.push(None,Op::Constant(0x3f800000));
-                        scc_value=Some(ir.push(Some(offset),Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32),one,eq)));
+                        let zero = ir.push(None, Op::Constant(0));
+                        let eq = ir.push(Some(offset), Op::IntEquality(value, zero));
+                        let one = ir.push(None, Op::Constant(0x3f800000));
+                        scc_value = Some(ir.push(
+                            Some(offset),
+                            Op::Binary(
+                                Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                                one,
+                                eq,
+                            ),
+                        ));
                     }
                 }
             }
-            Instruction::BufferLoad{data,index,resource,width:xenora_decoder::BufferLoadWidth::Dwordx4} =>{
-                if synthetic||!abi.indexed_cbvs.contains(&resource){return Err(error("V60 indexed load requires typed CBV contract"));}
-                if data>252||pixel_reserved(data){return Err(error("V60 invalid indexed load destination"));}
-                let r=usize::from(resource);
-                if r+4>106||scalar_values[r..r+4].iter().any(Option::is_some)||scalar_immediate[r..r+4].iter().any(Option::is_some)||scalar_computed[r..r+4].iter().any(Option::is_some)||scalar_pending[r..r+4].iter().any(|p|*p){return Err(error("V60 CBV descriptor overwritten or pending"));}
-                for r in r..r+4 { desc_consumed[r] = true; }
-                let b=abi.scalar_buffers.iter().find(|b|b.sgpr==resource).ok_or_else(||error("V60 missing CBV descriptor"))?;
-                if !abi.constant_buffers.iter().any(|c|c.slot==b.slot&&c.size==65536){return Err(error("V60 missing full bounded CBV snapshot"));}
-                let address=read(index)?;
-                for component in 0..4u8{
-                    registers[usize::from(data+component)]=Some(ir.push(Some(offset),Op::IndexedCbvLoad{slot:b.slot,index:address,component}));
+            Instruction::BufferLoad {
+                data,
+                index,
+                resource,
+                width: xenora_decoder::BufferLoadWidth::Dwordx4,
+            } => {
+                if synthetic || !abi.indexed_cbvs.contains(&resource) {
+                    return Err(error("V60 indexed load requires typed CBV contract"));
+                }
+                if data > 252 || pixel_reserved(data) {
+                    return Err(error("V60 invalid indexed load destination"));
+                }
+                let r = usize::from(resource);
+                if r + 4 > 106
+                    || scalar_values[r..r + 4].iter().any(Option::is_some)
+                    || scalar_immediate[r..r + 4].iter().any(Option::is_some)
+                    || scalar_computed[r..r + 4].iter().any(Option::is_some)
+                    || scalar_pending[r..r + 4].iter().any(|p| *p)
+                {
+                    return Err(error("V60 CBV descriptor overwritten or pending"));
+                }
+                for r in r..r + 4 {
+                    desc_consumed[r] = true;
+                }
+                let b = abi
+                    .scalar_buffers
+                    .iter()
+                    .find(|b| b.sgpr == resource)
+                    .ok_or_else(|| error("V60 missing CBV descriptor"))?;
+                if !abi
+                    .constant_buffers
+                    .iter()
+                    .any(|c| c.slot == b.slot && c.size == 65536)
+                {
+                    return Err(error("V60 missing full bounded CBV snapshot"));
+                }
+                let address = read(index)?;
+                for component in 0..4u8 {
+                    registers[usize::from(data + component)] = Some(ir.push(
+                        Some(offset),
+                        Op::IndexedCbvLoad {
+                            slot: b.slot,
+                            index: address,
+                            component,
+                        },
+                    ));
                 }
             }
             Instruction::ScalarBufferLoad {
@@ -1348,35 +1869,80 @@ fn lift(
                     .ok_or(CompileError::GraphicsAbi {
                         reason: "scalar buffer names an undeclared constant buffer",
                     })?;
-                let descriptor_base=usize::from(resource);
-                if descriptor_base+4>scalar_values.len() || scalar_values[descriptor_base..descriptor_base+4].iter().any(Option::is_some)||scalar_immediate[descriptor_base..descriptor_base+4].iter().any(Option::is_some)||scalar_computed[descriptor_base..descriptor_base+4].iter().any(Option::is_some) || scalar_pending[descriptor_base..descriptor_base+4].iter().any(|v|*v){
+                let descriptor_base = usize::from(resource);
+                if descriptor_base + 4 > scalar_values.len()
+                    || scalar_values[descriptor_base..descriptor_base + 4]
+                        .iter()
+                        .any(Option::is_some)
+                    || scalar_immediate[descriptor_base..descriptor_base + 4]
+                        .iter()
+                        .any(Option::is_some)
+                    || scalar_computed[descriptor_base..descriptor_base + 4]
+                        .iter()
+                        .any(Option::is_some)
+                    || scalar_pending[descriptor_base..descriptor_base + 4]
+                        .iter()
+                        .any(|v| *v)
+                {
                     return Err(error("V46 scalar buffer descriptor overwritten or pending"));
                 }
-                for r in descriptor_base..descriptor_base+4 { desc_consumed[r] = true; }
+                for r in descriptor_base..descriptor_base + 4 {
+                    desc_consumed[r] = true;
+                }
                 // Register-offset SMEM consumes a bounded draw-time CBV snapshot.
                 // Do not interpret descriptor words as arbitrary guest pointers.
-                if let Some(reg)=soffset {
-                    if synthetic||buffer.size!=65536||offset%4!=0||!matches!(dwords,1|2|4|8|16)||reg>105||u16::from(dst)+u16::from(dwords)>106{
+                if let Some(reg) = soffset {
+                    if synthetic
+                        || buffer.size != 65536
+                        || offset % 4 != 0
+                        || !matches!(dwords, 1 | 2 | 4 | 8 | 16)
+                        || reg > 105
+                        || u16::from(dst) + u16::from(dwords) > 106
+                    {
                         return Err(error("V65 dynamic scalar CBV shape"));
                     }
-                    let r=usize::from(reg);
-                    if scalar_pending[r]{return Err(error("V65 dynamic CBV offset pending"));}
-                    let address=if let Some(v)=scalar_computed[r]{v}
-                    else if let Some(bits)=scalar_immediate[r]{ir.push(None,Op::Constant(bits))}
-                    else if let Some((slot,word))=scalar_values[r]{
-                        if scalar_from_buffer[r]{ir.push(None,Op::BufferLoad{slot,word})}
-                        else{ir.push(None,Op::UniformConstant{slot,word})}
-                    }else{return Err(error("V65 dynamic CBV offset unbound"));};
-                    let first=usize::from(dst);let end=first+usize::from(dwords);
-                    if scalar_pending[first..end].iter().any(|p|*p){return Err(error("V65 overlapping pending dynamic CBV"));}
-                    for (i,d) in (first..end).enumerate(){
-                        let displacement=offset.checked_add(i as u32*4).ok_or_else(||error("V65 CBV displacement overflow"))?;
-                        scalar_computed[d]=Some(ir.push(None,Op::DynamicCbvWord{slot:buffer.slot,byte_offset:address,displacement}));
-                        scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;scalar_pending[d]=true;
+                    let r = usize::from(reg);
+                    if scalar_pending[r] {
+                        return Err(error("V65 dynamic CBV offset pending"));
+                    }
+                    let address = if let Some(v) = scalar_computed[r] {
+                        v
+                    } else if let Some(bits) = scalar_immediate[r] {
+                        ir.push(None, Op::Constant(bits))
+                    } else if let Some((slot, word)) = scalar_values[r] {
+                        if scalar_from_buffer[r] {
+                            ir.push(None, Op::BufferLoad { slot, word })
+                        } else {
+                            ir.push(None, Op::UniformConstant { slot, word })
+                        }
+                    } else {
+                        return Err(error("V65 dynamic CBV offset unbound"));
+                    };
+                    let first = usize::from(dst);
+                    let end = first + usize::from(dwords);
+                    if scalar_pending[first..end].iter().any(|p| *p) {
+                        return Err(error("V65 overlapping pending dynamic CBV"));
+                    }
+                    for (i, d) in (first..end).enumerate() {
+                        let displacement = offset
+                            .checked_add(i as u32 * 4)
+                            .ok_or_else(|| error("V65 CBV displacement overflow"))?;
+                        scalar_computed[d] = Some(ir.push(
+                            None,
+                            Op::DynamicCbvWord {
+                                slot: buffer.slot,
+                                byte_offset: address,
+                                displacement,
+                            },
+                        ));
+                        scalar_values[d] = None;
+                        scalar_immediate[d] = None;
+                        scalar_from_buffer[d] = false;
+                        scalar_pending[d] = true;
                     }
                     continue;
                 }
-                if offset % 4 != 0 || !matches!(dwords,1|2|4|8|16) {
+                if offset % 4 != 0 || !matches!(dwords, 1 | 2 | 4 | 8 | 16) {
                     return Err(error("unaligned or invalid scalar buffer load"));
                 }
                 let first = offset / 4;
@@ -1394,21 +1960,27 @@ fn lift(
                 for index in 0..usize::from(dwords) {
                     let word = first + index as u32;
                     let register = usize::from(dst) + index;
-                    if scalar_pending[register]{return Err(error("V47 overlapping pending scalar load"));}
-                    scalar_immediate[register]=None;scalar_computed[register]=None;scalar_unknown[register]=false;
+                    if scalar_pending[register] {
+                        return Err(error("V47 overlapping pending scalar load"));
+                    }
+                    scalar_immediate[register] = None;
+                    scalar_computed[register] = None;
+                    scalar_unknown[register] = false;
                     scalar_values[register] = Some((buffer.slot, word));
                     scalar_from_buffer[register] = true;
                     scalar_pending[register] = true;
                 }
             }
-            Instruction::WaitScalarLoad | Instruction::NativeWaitCounts{lgkm:0,..} => {
+            Instruction::WaitScalarLoad | Instruction::NativeWaitCounts { lgkm: 0, .. } => {
                 for pending in &mut scalar_pending {
                     *pending = false;
                 }
             }
             Instruction::MoveB32 { dst, src } => {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let value = match src {
                     VectorSource::Register(register) => read(register)?,
@@ -1425,17 +1997,21 @@ fn lift(
                                 "scalar load result is read before s_waitcnt lgkmcnt(0)",
                             ));
                         }
-                        if let Some(value)=scalar_computed[register]{value}else if let Some(bits)=scalar_immediate[register]{ir.push(Some(offset),Op::Constant(bits))}else{
-                        let Some((slot, word)) = scalar_values[register] else {
-                            return Err(error(
-                                "source SGPR is not initialized by the graphics ABI",
-                            ));
-                        };
-                        if scalar_from_buffer[register] {
-                            ir.push(Some(offset), Op::BufferLoad { slot, word })
+                        if let Some(value) = scalar_computed[register] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[register] {
+                            ir.push(Some(offset), Op::Constant(bits))
                         } else {
-                            ir.push(Some(offset), Op::UniformConstant { slot, word })
-                        }
+                            let Some((slot, word)) = scalar_values[register] else {
+                                return Err(error(
+                                    "source SGPR is not initialized by the graphics ABI",
+                                ));
+                            };
+                            if scalar_from_buffer[register] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
                     VectorSource::Dpp(_) => {
@@ -1471,13 +2047,22 @@ fn lift(
                     VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
                     VectorSource::Scalar(r) if r <= 105 => {
                         let r = usize::from(r);
-                        if scalar_pending[r] { return Err(error("V70 cndmask reads pending scalar")); }
-                        if let Some(value) = scalar_computed[r] { value }
-                        else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
-                        else {
-                            let Some((slot, word)) = scalar_values[r] else { return Err(error("V70 cndmask reads unbound scalar")); };
-                            if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
-                            else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                        if scalar_pending[r] {
+                            return Err(error("V70 cndmask reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V70 cndmask reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
                     _ => return Err(error("V70 cndmask unsupported source")),
@@ -1489,7 +2074,13 @@ fn lift(
             // V77-D: VOP3 (E64) form of the same select, with VGPR numeric
             // sources and the vcc_lo lane mask in SRC2 (decoder-enforced).
             // Operand order matches the proven E32 form above.
-            Instruction::VectorCndmaskVop3 { dst, src0, src1, cond, .. } => {
+            Instruction::VectorCndmaskVop3 {
+                dst,
+                src0,
+                src1,
+                cond,
+                ..
+            } => {
                 if pixel_reserved(dst) {
                     return Err(error("reserved pixel VGPR"));
                 }
@@ -1508,13 +2099,23 @@ fn lift(
                         let mut pair_poisoned = false;
                         let mut half = |r: u8, ir: &mut StageIr| -> Result<Value, CompileError> {
                             let r = usize::from(r);
-                            if scalar_pending[r] { return Err(error("V70 cndmask reads pending scalar")); }
-                            if let Some(v) = scalar_computed[r] { Ok(v) }
-                            else if let Some(bits) = scalar_immediate[r] { Ok(ir.push(Some(offset), Op::Constant(bits))) }
-                            else if let Some((slot, word)) = scalar_values[r] {
-                                if scalar_from_buffer[r] { Ok(ir.push(Some(offset), Op::BufferLoad { slot, word })) }
-                                else { Ok(ir.push(Some(offset), Op::UniformConstant { slot, word })) }
-                            } else { pair_poisoned = true; Ok(ir.push(Some(offset), Op::Constant(0))) }
+                            if scalar_pending[r] {
+                                return Err(error("V70 cndmask reads pending scalar"));
+                            }
+                            if let Some(v) = scalar_computed[r] {
+                                Ok(v)
+                            } else if let Some(bits) = scalar_immediate[r] {
+                                Ok(ir.push(Some(offset), Op::Constant(bits)))
+                            } else if let Some((slot, word)) = scalar_values[r] {
+                                if scalar_from_buffer[r] {
+                                    Ok(ir.push(Some(offset), Op::BufferLoad { slot, word }))
+                                } else {
+                                    Ok(ir.push(Some(offset), Op::UniformConstant { slot, word }))
+                                }
+                            } else {
+                                pair_poisoned = true;
+                                Ok(ir.push(Some(offset), Op::Constant(0)))
+                            }
                         };
                         let lo = half(base, &mut ir)?;
                         let hi = half(base + 1, &mut ir)?;
@@ -1524,25 +2125,57 @@ fn lift(
                         let zero = ir.push(None, Op::Constant(0));
                         let one = ir.push(None, Op::Constant(0x3f800000));
                         let eq_lo = ir.push(Some(offset), Op::IntEquality(lo, zero));
-                        let nz_lo = ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, eq_lo));
+                        let nz_lo = ir.push(
+                            Some(offset),
+                            Op::Binary(
+                                Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                                one,
+                                eq_lo,
+                            ),
+                        );
                         let eq_hi = ir.push(Some(offset), Op::IntEquality(hi, zero));
-                        let nz_hi = ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::SubF32), one, eq_hi));
-                        ir.push(Some(offset), Op::Binary(Binary::Vector(xenora_decoder::VectorBinary::AddF32), nz_lo, nz_hi))
+                        let nz_hi = ir.push(
+                            Some(offset),
+                            Op::Binary(
+                                Binary::Vector(xenora_decoder::VectorBinary::SubF32),
+                                one,
+                                eq_hi,
+                            ),
+                        );
+                        ir.push(
+                            Some(offset),
+                            Op::Binary(
+                                Binary::Vector(xenora_decoder::VectorBinary::AddF32),
+                                nz_lo,
+                                nz_hi,
+                            ),
+                        )
                     }
                 };
-                let resolve = |src: VectorSource, ir: &mut StageIr| -> Result<Value, CompileError> {
+                let resolve = |src: VectorSource,
+                               ir: &mut StageIr|
+                 -> Result<Value, CompileError> {
                     Ok(match src {
                         VectorSource::Register(r) => read(r)?,
                         VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
                         VectorSource::Scalar(r) if r <= 105 => {
                             let r = usize::from(r);
-                            if scalar_pending[r] { return Err(error("V70 cndmask reads pending scalar")); }
-                            if let Some(value) = scalar_computed[r] { value }
-                            else if let Some(bits) = scalar_immediate[r] { ir.push(Some(offset), Op::Constant(bits)) }
-                            else {
-                                let Some((slot, word)) = scalar_values[r] else { return Err(error("V70 cndmask reads unbound scalar")); };
-                                if scalar_from_buffer[r] { ir.push(Some(offset), Op::BufferLoad { slot, word }) }
-                                else { ir.push(Some(offset), Op::UniformConstant { slot, word }) }
+                            if scalar_pending[r] {
+                                return Err(error("V70 cndmask reads pending scalar"));
+                            }
+                            if let Some(value) = scalar_computed[r] {
+                                value
+                            } else if let Some(bits) = scalar_immediate[r] {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            } else {
+                                let Some((slot, word)) = scalar_values[r] else {
+                                    return Err(error("V70 cndmask reads unbound scalar"));
+                                };
+                                if scalar_from_buffer[r] {
+                                    ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                } else {
+                                    ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                }
                             }
                         }
                         _ => return Err(error("V70 cndmask unsupported source")),
@@ -1558,40 +2191,76 @@ fn lift(
                 dst,
                 src0,
                 src1,
-            } if true 
+            } if true
                 && matches!(op.lowering(), VectorLowering::Binary(operation) if operation.is_float()) =>
             {
                 // Explicit graphics SSA has the same per-lane FP32 arithmetic
                 // in both stages. Preserve synthetic ABI restrictions and the
                 // reserved interpolation VGPRs in the fragment stage.
                 if synthetic && stage != Stage::Vertex {
-                    return Err(error("graphics binary32 arithmetic is supported in the vertex stage only"));
+                    return Err(error(
+                        "graphics binary32 arithmetic is supported in the vertex stage only",
+                    ));
                 }
                 if pixel_reserved(dst) {
                     return Err(error("reserved pixel VGPR"));
                 }
-                if op.writes_vcc() { return Err(error("V49 arithmetic writes wave state")); }
+                if op.writes_vcc() {
+                    return Err(error("V49 arithmetic writes wave state"));
+                }
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
                 };
                 // PHOENIX_FIRST_LIGHT_V13: checked floating register/constant sources.
-                let first=match src0 {
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits) if f32::from_bits(bits).is_finite()=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Immediate(_)=>return Err(error("nonfinite graphics inline FP32")),
-                    VectorSource::Scalar(r)=>{
-                        let r=usize::from(r);
-                        if scalar_pending[r]{return Err(error("scalar load read before wait"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{let Some((slot,word))=scalar_values[r] else{return Err(error("unbound scalar source"));};
-                        if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}}
+                let first = match src0 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) if f32::from_bits(bits).is_finite() => {
+                        ir.push(Some(offset), Op::Constant(bits))
                     }
-                    VectorSource::Dpp(_)=>return Err(error("DPP requires native wave execution")),
+                    VectorSource::Immediate(_) => {
+                        return Err(error("nonfinite graphics inline FP32"));
+                    }
+                    VectorSource::Scalar(r) => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("scalar load read before wait"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("unbound scalar source"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        }
+                    }
+                    VectorSource::Dpp(_) => {
+                        return Err(error("DPP requires native wave execution"));
+                    }
                 };
-                let second=read(src1)?;
-                let (left,right)=if op.swaps_sources(){(second,first)}else{(first,second)};
-                let value=if matches!(operation,VectorBinary::MinF32|VectorBinary::MaxF32|VectorBinary::MulLegacyF32){
-                    ir.push(Some(offset),Op::IntegerBinary(operation,left,right))
-                }else{ir.push(Some(offset),Op::Binary(Binary::Vector(operation),left,right))};
+                let second = read(src1)?;
+                let (left, right) = if op.swaps_sources() {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                let value = if matches!(
+                    operation,
+                    VectorBinary::MinF32 | VectorBinary::MaxF32 | VectorBinary::MulLegacyF32
+                ) {
+                    ir.push(Some(offset), Op::IntegerBinary(operation, left, right))
+                } else {
+                    ir.push(
+                        Some(offset),
+                        Op::Binary(Binary::Vector(operation), left, right),
+                    )
+                };
                 registers[usize::from(dst)] = Some(value);
             }
             Instruction::VectorAlu {
@@ -1599,11 +2268,13 @@ fn lift(
                 dst,
                 src0: VectorSource::Register(src0),
                 src1,
-            } if true 
+            } if true
                 && matches!(op.lowering(), VectorLowering::Binary(operation) if operation.is_f16()) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
@@ -1624,24 +2295,54 @@ fn lift(
                 };
                 registers[usize::from(dst)] = Some(value);
             }
-            Instruction::VectorAlu{op,dst,src0,src1} if matches!(op.lowering(),VectorLowering::Binary(VectorBinary::CvtPkrtzF16F32))=>{
-                if pixel_reserved(dst){return Err(error("reserved pixel VGPR"));}
-                let first=match src0{
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r)=>{
-                        let r=usize::from(r);
-                        if scalar_pending[r]{return Err(error("V47 pack reads pending SGPR"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                            let Some((slot,word))=scalar_values[r] else{return Err(error("V47 pack reads unbound SGPR"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::VectorAlu {
+                op,
+                dst,
+                src0,
+                src1,
+            } if matches!(
+                op.lowering(),
+                VectorLowering::Binary(VectorBinary::CvtPkrtzF16F32)
+            ) =>
+            {
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
+                }
+                let first = match src0 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("V47 pack reads pending SGPR"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V47 pack reads unbound SGPR"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
-                    VectorSource::Dpp(_)=>return Err(error("V47 pack requires wave execution")),
+                    VectorSource::Dpp(_) => return Err(error("V47 pack requires wave execution")),
                 };
-                let second=read(src1)?;
-                let (l,r)=if op.swaps_sources(){(second,first)}else{(first,second)};
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerBinary(VectorBinary::CvtPkrtzF16F32,l,r)));
+                let second = read(src1)?;
+                let (l, r) = if op.swaps_sources() {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                registers[usize::from(dst)] = Some(ir.push(
+                    Some(offset),
+                    Op::IntegerBinary(VectorBinary::CvtPkrtzF16F32, l, r),
+                ));
             }
             // PHOENIX_FIRST_LIGHT_V11: integer source classes retain their ABI.
             Instruction::VectorAlu {
@@ -1649,158 +2350,344 @@ fn lift(
                 dst,
                 src0,
                 src1,
-            } if true 
+            } if true
                 && matches!(op.lowering(), VectorLowering::Binary(operation) if !operation.is_float()
                     && !operation.is_f16()
                     && !operation.is_pkrtz()
                     && !operation.is_pack_f16()) =>
             {
                 if pixel_reserved(dst) {
-                    return Err(error("pixel input VGPRs 0-3 are reserved for interpolation"));
+                    return Err(error(
+                        "pixel input VGPRs 0-3 are reserved for interpolation",
+                    ));
                 }
                 let VectorLowering::Binary(operation) = op.lowering() else {
                     unreachable!("the guard selected a binary lowering");
                 };
-                let source0=match src0 {
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r)=>{
-                        let r=usize::from(r);
-                        if scalar_pending[r]{return Err(error("scalar load read before wait"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{let Some((slot,word))=scalar_values[r] else{return Err(error("unbound scalar source"));};
-                        if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}}
+                let source0 = match src0 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("scalar load read before wait"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("unbound scalar source"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        }
                     }
-                    VectorSource::Dpp(_)=>return Err(error("graphics DPP source requires wave execution")),
+                    VectorSource::Dpp(_) => {
+                        return Err(error("graphics DPP source requires wave execution"));
+                    }
                 };
-                let source1=read(src1)?;
-                let (left,right)=if op.swaps_sources(){(source1,source0)}else{(source0,source1)};
-                let value=ir.push(Some(offset),Op::IntegerBinary(operation,left,right));
+                let source1 = read(src1)?;
+                let (left, right) = if op.swaps_sources() {
+                    (source1, source0)
+                } else {
+                    (source0, source1)
+                };
+                let value = ir.push(Some(offset), Op::IntegerBinary(operation, left, right));
                 registers[usize::from(dst)] = Some(value);
             }
             // PHOENIX_FIRST_LIGHT_V12: integer VOP3 with explicit SGPR sources.
-            Instruction::VectorBinaryMixedVop3 {op,dst,src0,src1} => {
-                if pixel_reserved(dst) {return Err(error("reserved pixel VGPR"));}
-                let VectorLowering::Binary(operation)=op.lowering() else {return Err(error("unsupported mixed integer operation"));};
-                if operation.is_float() || operation.is_f16(){return Err(error("not an integer VOP3"));}
-                let mut operands=Vec::with_capacity(2);
-                for source in [src0,src1] {
-                    let value=match source {
-                        VectorSource::Register(r)=>read(r)?,
-                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                        VectorSource::Scalar(r)=>{
-                            let r=usize::from(r);
-                            if scalar_pending[r]{return Err(error("scalar load read before wait"));}
-                            if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{let Some((slot,word))=scalar_values[r] else{return Err(error("unbound scalar source"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}}
-                        }
-                        VectorSource::Dpp(_)=>return Err(error("DPP requires native wave execution")),
-                    }; operands.push(value);
+            Instruction::VectorBinaryMixedVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+            } => {
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
                 }
-                let value=ir.push(Some(offset),Op::IntegerBinary(operation,operands[0],operands[1]));
-                registers[usize::from(dst)]=Some(value);
-            }
-            // PHOENIX_FIRST_LIGHT_V31: integer VOP3 in both graphics stages.
-            Instruction::VectorIntegerTernaryVop3 {op,dst,src0,src1,src2} => {
-                if pixel_reserved(dst){return Err(error("reserved pixel VGPR"));}
-                let (a,b,c)=(read(src0)?,read(src1)?,read(src2)?);
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerTernary(op.lowering(),a,b,c)));
-            }
-            Instruction::VectorIntegerMixedVop3 {op,dst,src0,src1,src2} => {
-                if pixel_reserved(dst){return Err(error("reserved pixel VGPR"));}
-                let mut operands=Vec::with_capacity(3);
-                for source in [src0,src1,src2] {
-                    let value=match source {
-                        VectorSource::Register(r)=>read(r)?,
-                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                        VectorSource::Scalar(r)=>{
-                            let r=usize::from(r);
-                            if scalar_pending[r]{return Err(error("scalar load read before wait"));}
-                            if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{let Some((slot,word))=scalar_values[r] else{return Err(error("unbound scalar source"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}}
+                let VectorLowering::Binary(operation) = op.lowering() else {
+                    return Err(error("unsupported mixed integer operation"));
+                };
+                if operation.is_float() || operation.is_f16() {
+                    return Err(error("not an integer VOP3"));
+                }
+                let mut operands = Vec::with_capacity(2);
+                for source in [src0, src1] {
+                    let value = match source {
+                        VectorSource::Register(r) => read(r)?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] {
+                                return Err(error("scalar load read before wait"));
+                            }
+                            if let Some(value) = scalar_computed[r] {
+                                value
+                            } else if let Some(bits) = scalar_immediate[r] {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            } else {
+                                let Some((slot, word)) = scalar_values[r] else {
+                                    return Err(error("unbound scalar source"));
+                                };
+                                if scalar_from_buffer[r] {
+                                    ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                } else {
+                                    ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                }
+                            }
                         }
-                        VectorSource::Dpp(_)=>return Err(error("DPP requires native wave execution")),
+                        VectorSource::Dpp(_) => {
+                            return Err(error("DPP requires native wave execution"));
+                        }
                     };
                     operands.push(value);
                 }
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::IntegerTernary(op.lowering(),operands[0],operands[1],operands[2])));
+                let value = ir.push(
+                    Some(offset),
+                    Op::IntegerBinary(operation, operands[0], operands[1]),
+                );
+                registers[usize::from(dst)] = Some(value);
+            }
+            // PHOENIX_FIRST_LIGHT_V31: integer VOP3 in both graphics stages.
+            Instruction::VectorIntegerTernaryVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                src2,
+            } => {
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
+                }
+                let (a, b, c) = (read(src0)?, read(src1)?, read(src2)?);
+                registers[usize::from(dst)] =
+                    Some(ir.push(Some(offset), Op::IntegerTernary(op.lowering(), a, b, c)));
+            }
+            Instruction::VectorIntegerMixedVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                src2,
+            } => {
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
+                }
+                let mut operands = Vec::with_capacity(3);
+                for source in [src0, src1, src2] {
+                    let value = match source {
+                        VectorSource::Register(r) => read(r)?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] {
+                                return Err(error("scalar load read before wait"));
+                            }
+                            if let Some(value) = scalar_computed[r] {
+                                value
+                            } else if let Some(bits) = scalar_immediate[r] {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            } else {
+                                let Some((slot, word)) = scalar_values[r] else {
+                                    return Err(error("unbound scalar source"));
+                                };
+                                if scalar_from_buffer[r] {
+                                    ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                } else {
+                                    ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                }
+                            }
+                        }
+                        VectorSource::Dpp(_) => {
+                            return Err(error("DPP requires native wave execution"));
+                        }
+                    };
+                    operands.push(value);
+                }
+                registers[usize::from(dst)] = Some(ir.push(
+                    Some(offset),
+                    Op::IntegerTernary(op.lowering(), operands[0], operands[1], operands[2]),
+                ));
             }
             // PHOENIX_V59_LEGACY: route the existing typed DX9 multiply
             // through the established legacy semantics, not ordinary fmul.
-            Instruction::VectorFloatAluVop3{dst,src0,src1,abs,neg,omod,clamp,..} if abs<4&&neg<4 =>{
-                if pixel_reserved(dst){return Err(error("reserved pixel VGPR"));}
-                let mut operands=Vec::with_capacity(2);
-                for src in [src0,src1]{
-                    let v=match src{
-                        VectorSource::Register(r)=>read(r)?,
-                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                        VectorSource::Scalar(r) if r<=105=>{
-                            let r=usize::from(r);if scalar_pending[r]{return Err(error("legacy multiply reads pending scalar"));}
-                            if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                                let Some((slot,word))=scalar_values[r] else{return Err(error("legacy multiply reads unbound scalar"));};
-                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::VectorFloatAluVop3 {
+                dst,
+                src0,
+                src1,
+                abs,
+                neg,
+                omod,
+                clamp,
+                ..
+            } if abs < 4 && neg < 4 => {
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
+                }
+                let mut operands = Vec::with_capacity(2);
+                for src in [src0, src1] {
+                    let v = match src {
+                        VectorSource::Register(r) => read(r)?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r <= 105 => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] {
+                                return Err(error("legacy multiply reads pending scalar"));
+                            }
+                            if let Some(value) = scalar_computed[r] {
+                                value
+                            } else if let Some(bits) = scalar_immediate[r] {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            } else {
+                                let Some((slot, word)) = scalar_values[r] else {
+                                    return Err(error("legacy multiply reads unbound scalar"));
+                                };
+                                if scalar_from_buffer[r] {
+                                    ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                } else {
+                                    ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                }
                             }
                         }
-                        _=>return Err(error("legacy multiply unsupported source")),
-                    };operands.push(v);
+                        _ => return Err(error("legacy multiply unsupported source")),
+                    };
+                    operands.push(v);
                 }
-                let a=ir.push(Some(offset),Op::F32SourceModifier(operands[0],abs&1!=0,neg&1!=0));
-                let b=ir.push(Some(offset),Op::F32SourceModifier(operands[1],abs&2!=0,neg&2!=0));
-                let mut value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulLegacyF32,a,b));
-                if omod!=0{
-                    let scale=ir.push(Some(offset),Op::Constant([0.0f32,2.0,4.0,0.5][omod as usize].to_bits()));
-                    value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulF32,value,scale));
+                let a = ir.push(
+                    Some(offset),
+                    Op::F32SourceModifier(operands[0], abs & 1 != 0, neg & 1 != 0),
+                );
+                let b = ir.push(
+                    Some(offset),
+                    Op::F32SourceModifier(operands[1], abs & 2 != 0, neg & 2 != 0),
+                );
+                let mut value = ir.push(
+                    Some(offset),
+                    Op::IntegerBinary(VectorBinary::MulLegacyF32, a, b),
+                );
+                if omod != 0 {
+                    let scale = ir.push(
+                        Some(offset),
+                        Op::Constant([0.0f32, 2.0, 4.0, 0.5][omod as usize].to_bits()),
+                    );
+                    value = ir.push(
+                        Some(offset),
+                        Op::IntegerBinary(VectorBinary::MulF32, value, scale),
+                    );
                 }
-                if clamp{value=ir.push(Some(offset),Op::F32ClampUnit(value));}
-                registers[usize::from(dst)]=Some(value);
+                if clamp {
+                    value = ir.push(Some(offset), Op::F32ClampUnit(value));
+                }
+                registers[usize::from(dst)] = Some(value);
             }
-            Instruction::NativeSqrtF32{dst,src} =>{
-                if synthetic || pixel_reserved(dst){return Err(error("V70 sqrt requires explicit ABI and nonreserved destination"));}
-                let a=match src{
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r) if r<=105=>{
-                        let r=usize::from(r);if scalar_pending[r]{return Err(error("V70 sqrt reads pending scalar"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                            let Some((slot,word))=scalar_values[r] else{return Err(error("V70 sqrt reads unbound scalar"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::NativeSqrtF32 { dst, src } => {
+                if synthetic || pixel_reserved(dst) {
+                    return Err(error(
+                        "V70 sqrt requires explicit ABI and nonreserved destination",
+                    ));
+                }
+                let a = match src {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("V70 sqrt reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V70 sqrt reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
-                    _=>return Err(error("V70 sqrt unsupported source")),
+                    _ => return Err(error("V70 sqrt unsupported source")),
                 };
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Sqrt(a)));
+                registers[usize::from(dst)] = Some(ir.push(Some(offset), Op::F32Sqrt(a)));
             }
-            Instruction::NativeRcpF32{dst,src} =>{
-                if synthetic || pixel_reserved(dst){return Err(error("V54 reciprocal requires explicit ABI and nonreserved destination"));}
-                let a=match src{
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r) if r<=105=>{
-                        let r=usize::from(r);if scalar_pending[r]{return Err(error("V54 reciprocal reads pending scalar"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                            let Some((slot,word))=scalar_values[r] else{return Err(error("V54 reciprocal reads unbound scalar"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::NativeRcpF32 { dst, src } => {
+                if synthetic || pixel_reserved(dst) {
+                    return Err(error(
+                        "V54 reciprocal requires explicit ABI and nonreserved destination",
+                    ));
+                }
+                let a = match src {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("V54 reciprocal reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V54 reciprocal reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
-                    _=>return Err(error("V54 reciprocal unsupported source")),
+                    _ => return Err(error("V54 reciprocal unsupported source")),
                 };
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Reciprocal(a)));
+                registers[usize::from(dst)] = Some(ir.push(Some(offset), Op::F32Reciprocal(a)));
             }
-            Instruction::NativeCosF32{dst,src} | Instruction::NativeSinF32{dst,src} =>{
-                if synthetic || pixel_reserved(dst){return Err(error("trig requires explicit ABI and nonreserved destination"));}
-                let a=match src{
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r) if r<=105=>{
-                        let r=usize::from(r);if scalar_pending[r]{return Err(error("trig reads pending scalar"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                            let Some((slot,word))=scalar_values[r] else{return Err(error("trig reads unbound scalar"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::NativeCosF32 { dst, src } | Instruction::NativeSinF32 { dst, src } => {
+                if synthetic || pixel_reserved(dst) {
+                    return Err(error(
+                        "trig requires explicit ABI and nonreserved destination",
+                    ));
+                }
+                let a = match src {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("trig reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("trig reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
-                    _=>return Err(error("trig unsupported source")),
+                    _ => return Err(error("trig unsupported source")),
                 };
-                let value=if matches!(instruction,Instruction::NativeCosF32{..}){ir.push(Some(offset),Op::F32Cos(a))}else{ir.push(Some(offset),Op::F32Sin(a))};
-                registers[usize::from(dst)]=Some(value);
+                let value = if matches!(instruction, Instruction::NativeCosF32 { .. }) {
+                    ir.push(Some(offset), Op::F32Cos(a))
+                } else {
+                    ir.push(Some(offset), Op::F32Sin(a))
+                };
+                registers[usize::from(dst)] = Some(value);
             }
             // PHOENIX_V70_READFIRSTLANE: v_readfirstlane_b32 sDst, src takes
             // lane 0's source value in every lane; the destination is an
@@ -1809,211 +2696,553 @@ fn lift(
             // (scalar/immediate definition, or a uniform VGPR); a varying
             // VGPR source is rejected rather than approximated -- the wave
             // compilers execute the true cross-lane exchange.
-            Instruction::NativeReadFirstLane{dst,src}=>{
-                let d=usize::from(dst);
-                if d>105||scalar_pending[d]{return Err(error("V70 readfirstlane invalid or pending scalar destination"));}
-                let value=match src{
-                    VectorSource::Register(r)=>{
-                        if !uniform_vgpr[usize::from(r)]{return Err(error("V70 readfirstlane source VGPR is not lane-uniform"));}
+            Instruction::NativeReadFirstLane { dst, src } => {
+                let d = usize::from(dst);
+                if d > 105 || scalar_pending[d] {
+                    return Err(error(
+                        "V70 readfirstlane invalid or pending scalar destination",
+                    ));
+                }
+                let value = match src {
+                    VectorSource::Register(r) => {
+                        if !uniform_vgpr[usize::from(r)] {
+                            return Err(error("V70 readfirstlane source VGPR is not lane-uniform"));
+                        }
                         read(r)?
                     }
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r) if r<=105=>{
-                        let r=usize::from(r);
-                        if scalar_pending[r]{return Err(error("V70 readfirstlane reads pending scalar"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                            let Some((slot,word))=scalar_values[r] else{return Err(error("V70 readfirstlane reads unbound scalar"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("V70 readfirstlane reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V70 readfirstlane reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
-                    _=>return Err(error("V70 readfirstlane unsupported source")),
+                    _ => return Err(error("V70 readfirstlane unsupported source")),
                 };
-                scalar_values[d]=None;scalar_immediate[d]=None;scalar_from_buffer[d]=false;
-                scalar_computed[d]=Some(value);scalar_unknown[d]=false;
+                scalar_values[d] = None;
+                scalar_immediate[d] = None;
+                scalar_from_buffer[d] = false;
+                scalar_computed[d] = Some(value);
+                scalar_unknown[d] = false;
             }
-            Instruction::VectorCompare{op,src0,src1} if matches!(op,xenora_decoder::VectorCompareOp::CmpFF32|xenora_decoder::VectorCompareOp::CmpLtF32|xenora_decoder::VectorCompareOp::CmpEqF32|xenora_decoder::VectorCompareOp::CmpGtF32|xenora_decoder::VectorCompareOp::CmpLeF32|xenora_decoder::VectorCompareOp::CmpGeF32|xenora_decoder::VectorCompareOp::CmpLgF32|xenora_decoder::VectorCompareOp::CmpNeqF32|xenora_decoder::VectorCompareOp::CmpNgeF32|xenora_decoder::VectorCompareOp::CmpNleF32|xenora_decoder::VectorCompareOp::CmpNltF32|xenora_decoder::VectorCompareOp::CmpNgtF32|xenora_decoder::VectorCompareOp::CmpNlgF32|xenora_decoder::VectorCompareOp::CmpOF32|xenora_decoder::VectorCompareOp::CmpUF32)=>{
-                let a=match src0{
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r) if r<=105=>{
-                        let r=usize::from(r);if scalar_pending[r]{return Err(error("compare reads pending scalar"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                            let Some((slot,word))=scalar_values[r]else{return Err(error("compare reads unbound scalar"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::VectorCompare { op, src0, src1 }
+                if matches!(
+                    op,
+                    xenora_decoder::VectorCompareOp::CmpFF32
+                        | xenora_decoder::VectorCompareOp::CmpLtF32
+                        | xenora_decoder::VectorCompareOp::CmpEqF32
+                        | xenora_decoder::VectorCompareOp::CmpGtF32
+                        | xenora_decoder::VectorCompareOp::CmpLeF32
+                        | xenora_decoder::VectorCompareOp::CmpGeF32
+                        | xenora_decoder::VectorCompareOp::CmpLgF32
+                        | xenora_decoder::VectorCompareOp::CmpNeqF32
+                        | xenora_decoder::VectorCompareOp::CmpNgeF32
+                        | xenora_decoder::VectorCompareOp::CmpNleF32
+                        | xenora_decoder::VectorCompareOp::CmpNltF32
+                        | xenora_decoder::VectorCompareOp::CmpNgtF32
+                        | xenora_decoder::VectorCompareOp::CmpNlgF32
+                        | xenora_decoder::VectorCompareOp::CmpOF32
+                        | xenora_decoder::VectorCompareOp::CmpUF32
+                ) =>
+            {
+                let a = match src0 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("compare reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("compare reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
                         }
                     }
-                    _=>return Err(error("unsupported compare source")),
+                    _ => return Err(error("unsupported compare source")),
                 };
-                let b=read(src1)?;
-                lane_vcc=Some(ir.push(Some(offset),Op::F32Predicate(op,a,b)));
+                let b = read(src1)?;
+                lane_vcc = Some(ir.push(Some(offset), Op::F32Predicate(op, a, b)));
             }
-            Instruction::NativeCndmaskImmediate{dst,src0,src1} =>{
-                if pixel_reserved(dst){return Err(error("reserved pixel VGPR"));}
-                let p=lane_vcc.ok_or_else(||error("conditional mask reads unbound VCC"))?;
-                let a=ir.push(Some(offset),Op::Constant(src0));
-                let b=ir.push(Some(offset),Op::Constant(src1));
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::LaneSelect(p,a,b)));
+            Instruction::NativeCndmaskImmediate { dst, src0, src1 } => {
+                if pixel_reserved(dst) {
+                    return Err(error("reserved pixel VGPR"));
+                }
+                let p = lane_vcc.ok_or_else(|| error("conditional mask reads unbound VCC"))?;
+                let a = ir.push(Some(offset), Op::Constant(src0));
+                let b = ir.push(Some(offset), Op::Constant(src1));
+                registers[usize::from(dst)] = Some(ir.push(Some(offset), Op::LaneSelect(p, a, b)));
             }
 
             // PHOENIX_V62_MIXED_F32: lane-local arithmetic, ordinary sources only.
-            Instruction::NativeBinaryF32Vop3{op,dst,src0,src1,abs,neg,omod,clamp} =>{
-                if pixel_reserved(dst){return Err(error("V62 reserved pixel VGPR"));}
-                if abs>=4||neg>=4{return Err(error("V62 invalid modifiers"));}
-                let base=op.base();
-                let VectorLowering::Binary(operation)=base.lowering() else{return Err(error("V62 not binary"));};
-                if !matches!(operation,VectorBinary::AddF32|VectorBinary::SubF32|VectorBinary::MulF32|VectorBinary::MinF32|VectorBinary::MaxF32){return Err(error("V62 not supported FP32"));}
-                let mut operands=Vec::with_capacity(2);
-                for src in [src0,src1]{
-                    let v=match src{
-                        VectorSource::Register(r)=>read(r)?,
-                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                        VectorSource::Scalar(r) if r<=105=>{
-                            let r=usize::from(r);if scalar_pending[r]{return Err(error("V62 reads pending scalar"));}
-                            if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                                let Some((slot,word))=scalar_values[r]else{return Err(error("V62 reads unbound scalar"));};
-                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::NativeBinaryF32Vop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                abs,
+                neg,
+                omod,
+                clamp,
+            } => {
+                if pixel_reserved(dst) {
+                    return Err(error("V62 reserved pixel VGPR"));
+                }
+                if abs >= 4 || neg >= 4 {
+                    return Err(error("V62 invalid modifiers"));
+                }
+                let base = op.base();
+                let VectorLowering::Binary(operation) = base.lowering() else {
+                    return Err(error("V62 not binary"));
+                };
+                if !matches!(
+                    operation,
+                    VectorBinary::AddF32
+                        | VectorBinary::SubF32
+                        | VectorBinary::MulF32
+                        | VectorBinary::MinF32
+                        | VectorBinary::MaxF32
+                ) {
+                    return Err(error("V62 not supported FP32"));
+                }
+                let mut operands = Vec::with_capacity(2);
+                for src in [src0, src1] {
+                    let v = match src {
+                        VectorSource::Register(r) => read(r)?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r <= 105 => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] {
+                                return Err(error("V62 reads pending scalar"));
+                            }
+                            if let Some(value) = scalar_computed[r] {
+                                value
+                            } else if let Some(bits) = scalar_immediate[r] {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            } else {
+                                let Some((slot, word)) = scalar_values[r] else {
+                                    return Err(error("V62 reads unbound scalar"));
+                                };
+                                if scalar_from_buffer[r] {
+                                    ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                } else {
+                                    ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                }
                             }
                         }
-                        _=>return Err(error("V62 unsupported source")),
-                    };operands.push(v);
+                        _ => return Err(error("V62 unsupported source")),
+                    };
+                    operands.push(v);
                 }
                 // ABS then NEG affect raw binary32 bits, including signed zero.
-                let a=ir.push(Some(offset),Op::F32SourceModifier(operands[0],abs&1!=0,neg&1!=0));
-                let b=ir.push(Some(offset),Op::F32SourceModifier(operands[1],abs&2!=0,neg&2!=0));
-                let (a,b)=if base.swaps_sources(){(b,a)}else{(a,b)};
-                let mut value=ir.push(Some(offset),Op::IntegerBinary(operation,a,b));
-                if omod!=0{
-                    let scale=ir.push(Some(offset),Op::Constant([0.0f32,2.0,4.0,0.5][omod as usize].to_bits()));
-                    value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulF32,value,scale));
+                let a = ir.push(
+                    Some(offset),
+                    Op::F32SourceModifier(operands[0], abs & 1 != 0, neg & 1 != 0),
+                );
+                let b = ir.push(
+                    Some(offset),
+                    Op::F32SourceModifier(operands[1], abs & 2 != 0, neg & 2 != 0),
+                );
+                let (a, b) = if base.swaps_sources() { (b, a) } else { (a, b) };
+                let mut value = ir.push(Some(offset), Op::IntegerBinary(operation, a, b));
+                if omod != 0 {
+                    let scale = ir.push(
+                        Some(offset),
+                        Op::Constant([0.0f32, 2.0, 4.0, 0.5][omod as usize].to_bits()),
+                    );
+                    value = ir.push(
+                        Some(offset),
+                        Op::IntegerBinary(VectorBinary::MulF32, value, scale),
+                    );
                 }
-                if clamp{value=ir.push(Some(offset),Op::F32ClampUnit(value));}
-                registers[usize::from(dst)]=Some(value);
+                if clamp {
+                    value = ir.push(Some(offset), Op::F32ClampUnit(value));
+                }
+                registers[usize::from(dst)] = Some(value);
             }
-            Instruction::NativeFmaF32{dst,sources,abs,neg,omod,clamp} =>{
-                if synthetic || pixel_reserved(dst){return Err(error("V50 FMA requires explicit ABI and nonreserved destination"));}
-                let mut operands=Vec::with_capacity(3);
-                for source in sources{
-                    let value=match source{
-                        VectorSource::Register(r)=>read(r)?,
-                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                        VectorSource::Scalar(r) if r<=105=>{
-                            let r=usize::from(r);
-                            if scalar_pending[r]{return Err(error("V50 FMA reads pending scalar"));}
-                            if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                                let Some((slot,word))=scalar_values[r] else{return Err(error("V50 FMA reads unbound scalar"));};
-                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::NativeFmaF32 {
+                dst,
+                sources,
+                abs,
+                neg,
+                omod,
+                clamp,
+            } => {
+                if synthetic || pixel_reserved(dst) {
+                    return Err(error(
+                        "V50 FMA requires explicit ABI and nonreserved destination",
+                    ));
+                }
+                let mut operands = Vec::with_capacity(3);
+                for source in sources {
+                    let value = match source {
+                        VectorSource::Register(r) => read(r)?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r <= 105 => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] {
+                                return Err(error("V50 FMA reads pending scalar"));
+                            }
+                            if let Some(value) = scalar_computed[r] {
+                                value
+                            } else if let Some(bits) = scalar_immediate[r] {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            } else {
+                                let Some((slot, word)) = scalar_values[r] else {
+                                    return Err(error("V50 FMA reads unbound scalar"));
+                                };
+                                if scalar_from_buffer[r] {
+                                    ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                } else {
+                                    ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                }
                             }
                         }
-                        _=>return Err(error("V50 FMA unsupported source")),
-                    };operands.push(value);
+                        _ => return Err(error("V50 FMA unsupported source")),
+                    };
+                    operands.push(value);
                 }
-                let mut value=ir.push(Some(offset),Op::F32Fma(operands[0],operands[1],operands[2],abs,neg));
-                if omod!=0{
-                    let scale=ir.push(Some(offset),Op::Constant([0.0f32,2.0,4.0,0.5][omod as usize].to_bits()));
-                    value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulF32,value,scale));
+                let mut value = ir.push(
+                    Some(offset),
+                    Op::F32Fma(operands[0], operands[1], operands[2], abs, neg),
+                );
+                if omod != 0 {
+                    let scale = ir.push(
+                        Some(offset),
+                        Op::Constant([0.0f32, 2.0, 4.0, 0.5][omod as usize].to_bits()),
+                    );
+                    value = ir.push(
+                        Some(offset),
+                        Op::IntegerBinary(VectorBinary::MulF32, value, scale),
+                    );
                 }
-                if clamp{value=ir.push(Some(offset),Op::F32ClampUnit(value));}
-                registers[usize::from(dst)]=Some(value);
+                if clamp {
+                    value = ir.push(Some(offset), Op::F32ClampUnit(value));
+                }
+                registers[usize::from(dst)] = Some(value);
             }
-            Instruction::NativeFmacF32{dst,src0,src1,abs,neg,omod,clamp} =>{
-                if synthetic || pixel_reserved(dst){return Err(error("V50 FMAC requires explicit ABI and nonreserved destination"));}
-                let a=match src0{
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r) if r<=105=>{
-                        let r=usize::from(r);if scalar_pending[r]{return Err(error("V50 FMAC reads pending scalar"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                            let Some((slot,word))=scalar_values[r] else{return Err(error("V50 FMAC reads unbound scalar"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+            Instruction::NativeFmacF32 {
+                dst,
+                src0,
+                src1,
+                abs,
+                neg,
+                omod,
+                clamp,
+            } => {
+                if synthetic || pixel_reserved(dst) {
+                    return Err(error(
+                        "V50 FMAC requires explicit ABI and nonreserved destination",
+                    ));
+                }
+                let a = match src0 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("V50 FMAC reads pending scalar"));
                         }
-                    }
-                    _=>return Err(error("V50 FMAC unsupported source")),
-                };
-                let b=match src1{
-                    VectorSource::Register(r)=>read(r)?,
-                    VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                    VectorSource::Scalar(r) if r<=105=>{
-                        let r=usize::from(r);if scalar_pending[r]{return Err(error("V50 FMAC reads pending scalar"));}
-                        if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                            let Some((slot,word))=scalar_values[r] else{return Err(error("V50 FMAC reads unbound scalar"));};
-                            if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
-                        }
-                    }
-                    _=>return Err(error("V50 FMAC unsupported source")),
-                };
-                let c=read(dst)?;
-                let mut value=ir.push(Some(offset),Op::F32Fma(a,b,c,abs,neg));
-                if omod!=0{
-                    let scale=ir.push(Some(offset),Op::Constant([0.0f32,2.0,4.0,0.5][omod as usize].to_bits()));
-                    value=ir.push(Some(offset),Op::IntegerBinary(VectorBinary::MulF32,value,scale));
-                }
-                if clamp{value=ir.push(Some(offset),Op::F32ClampUnit(value));}
-                registers[usize::from(dst)]=Some(value);
-            }
-            Instruction::NativeFloatTriple{dst,sources,mode} =>{
-                if synthetic||pixel_reserved(dst)||mode>2{return Err(error("V51 triple ABI"));}
-                let a=read(sources[0])?;let b=read(sources[1])?;let c=read(sources[2])?;
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Triple(a,b,c,mode,0,0)));
-            }
-            Instruction::NativeFloatTripleMixed{dst,sources,mode,abs,neg} =>{
-                if synthetic||pixel_reserved(dst)||mode>2{return Err(error("V51 triple ABI"));}
-                let mut values=Vec::with_capacity(3);
-                for source in sources{
-                    let value=match source{
-                        VectorSource::Register(r)=>read(r)?,
-                        VectorSource::Immediate(bits)=>ir.push(Some(offset),Op::Constant(bits)),
-                        VectorSource::Scalar(r) if r<=105=>{
-                            let r=usize::from(r);if scalar_pending[r]{return Err(error("V51 triple pending scalar"));}
-                            if let Some(value)=scalar_computed[r]{value}else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}else{
-                                let Some((slot,word))=scalar_values[r] else{return Err(error("V51 triple unbound scalar"));};
-                                if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V50 FMAC reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
                             }
                         }
-                        _=>return Err(error("V51 triple source")),
-                    };values.push(value);
+                    }
+                    _ => return Err(error("V50 FMAC unsupported source")),
+                };
+                let b = match src1 {
+                    VectorSource::Register(r) => read(r)?,
+                    VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                    VectorSource::Scalar(r) if r <= 105 => {
+                        let r = usize::from(r);
+                        if scalar_pending[r] {
+                            return Err(error("V50 FMAC reads pending scalar"));
+                        }
+                        if let Some(value) = scalar_computed[r] {
+                            value
+                        } else if let Some(bits) = scalar_immediate[r] {
+                            ir.push(Some(offset), Op::Constant(bits))
+                        } else {
+                            let Some((slot, word)) = scalar_values[r] else {
+                                return Err(error("V50 FMAC reads unbound scalar"));
+                            };
+                            if scalar_from_buffer[r] {
+                                ir.push(Some(offset), Op::BufferLoad { slot, word })
+                            } else {
+                                ir.push(Some(offset), Op::UniformConstant { slot, word })
+                            }
+                        }
+                    }
+                    _ => return Err(error("V50 FMAC unsupported source")),
+                };
+                let c = read(dst)?;
+                let mut value = ir.push(Some(offset), Op::F32Fma(a, b, c, abs, neg));
+                if omod != 0 {
+                    let scale = ir.push(
+                        Some(offset),
+                        Op::Constant([0.0f32, 2.0, 4.0, 0.5][omod as usize].to_bits()),
+                    );
+                    value = ir.push(
+                        Some(offset),
+                        Op::IntegerBinary(VectorBinary::MulF32, value, scale),
+                    );
                 }
-                registers[usize::from(dst)]=Some(ir.push(Some(offset),Op::F32Triple(values[0],values[1],values[2],mode,abs,neg)));
+                if clamp {
+                    value = ir.push(Some(offset), Op::F32ClampUnit(value));
+                }
+                registers[usize::from(dst)] = Some(value);
             }
-            Instruction::InterpolateMove {..} => return Err(error("primitive parameter coefficients are not yet bound")),
+            Instruction::NativeFloatTriple { dst, sources, mode } => {
+                if synthetic || pixel_reserved(dst) || mode > 2 {
+                    return Err(error("V51 triple ABI"));
+                }
+                let a = read(sources[0])?;
+                let b = read(sources[1])?;
+                let c = read(sources[2])?;
+                registers[usize::from(dst)] =
+                    Some(ir.push(Some(offset), Op::F32Triple(a, b, c, mode, 0, 0)));
+            }
+            Instruction::NativeFloatTripleMixed {
+                dst,
+                sources,
+                mode,
+                abs,
+                neg,
+            } => {
+                if synthetic || pixel_reserved(dst) || mode > 2 {
+                    return Err(error("V51 triple ABI"));
+                }
+                let mut values = Vec::with_capacity(3);
+                for source in sources {
+                    let value = match source {
+                        VectorSource::Register(r) => read(r)?,
+                        VectorSource::Immediate(bits) => ir.push(Some(offset), Op::Constant(bits)),
+                        VectorSource::Scalar(r) if r <= 105 => {
+                            let r = usize::from(r);
+                            if scalar_pending[r] {
+                                return Err(error("V51 triple pending scalar"));
+                            }
+                            if let Some(value) = scalar_computed[r] {
+                                value
+                            } else if let Some(bits) = scalar_immediate[r] {
+                                ir.push(Some(offset), Op::Constant(bits))
+                            } else {
+                                let Some((slot, word)) = scalar_values[r] else {
+                                    return Err(error("V51 triple unbound scalar"));
+                                };
+                                if scalar_from_buffer[r] {
+                                    ir.push(Some(offset), Op::BufferLoad { slot, word })
+                                } else {
+                                    ir.push(Some(offset), Op::UniformConstant { slot, word })
+                                }
+                            }
+                        }
+                        _ => return Err(error("V51 triple source")),
+                    };
+                    values.push(value);
+                }
+                registers[usize::from(dst)] = Some(ir.push(
+                    Some(offset),
+                    Op::F32Triple(values[0], values[1], values[2], mode, abs, neg),
+                ));
+            }
+            // Flat single-phase parameter read: v_interp_mov_f32 with the
+            // P0 selector (parameter 2; display names p10/p20/p0 index by
+            // selector 0/1/2) loads the base parameter value directly,
+            // with no I/J pairing. P0 is the first vertex's value (the
+            // provoking vertex), so this maps to flat interpolation of
+            // that attribute; decode.rs selects the Metal `flat`
+            // qualifier for attributes read only this way. The P10/P20
+            // delta selectors stay refused below: they are terms of a
+            // computed barycentric interpolation, not flat values.
+            Instruction::InterpolateMove {
+                dst,
+                parameter: 2,
+                attribute: attribute @ 0..=7,
+                component,
+            } if stage == Stage::Pixel && (dst >= 2 || !pixel_reserved(dst)) && !exporting => {
+                registers[usize::from(dst)] =
+                    Some(ir.push(Some(offset), Op::Interpolate(attribute, component)));
+            }
+            Instruction::InterpolateMove { .. } => {
+                return Err(error("primitive parameter coefficients are not yet bound"));
+            }
             // V27: explicit raw pointer binding. The host resolves its live
             // root and supplies the shader-derived byte extent before draw.
             // Do not treat a pointer overwritten by a scalar load as the root.
-            Instruction::ScalarPointerLoad {dst,base,offset:byte_offset,dwords} => {
-                let b=usize::from(base);let d=usize::from(dst);let n=usize::from(dwords);
-                if b%2!=0||b+2>106||d+n>106||byte_offset%4!=0||!matches!(dwords,1|2|4|8|16){return Err(error("invalid V27 raw scalar pointer load"));}
-                if scalar_values[b..b+2].iter().any(Option::is_some)||scalar_immediate[b..b+2].iter().any(Option::is_some)||scalar_computed[b..b+2].iter().any(Option::is_some)||scalar_pending[b..b+2].iter().any(|v|*v){return Err(error("raw pointer has been overwritten"));}
-                let binding=abi.scalar_buffers.iter().find(|binding|binding.sgpr==base).ok_or_else(||error("raw pointer has no explicit ABI binding"))?;
-                let buffer=abi.constant_buffers.iter().find(|buffer|buffer.slot==binding.slot).ok_or(CompileError::GraphicsAbi{reason:"raw pointer buffer missing"})?;
-                let end=byte_offset.checked_add(u32::from(dwords)*4).ok_or_else(||error("raw pointer load overflows"))?;
-                if end>buffer.size{return Err(error("raw pointer load outside declared buffer"));}
-                for i in 0..n{if scalar_pending[d+i]{return Err(error("overlapping pending scalar load"));}}
-                for i in 0..n{scalar_immediate[d+i]=None;scalar_computed[d+i]=None;scalar_unknown[d+i]=false;scalar_values[d+i]=Some((binding.slot,byte_offset/4+i as u32));scalar_from_buffer[d+i]=true;scalar_pending[d+i]=true;}
+            Instruction::ScalarPointerLoad {
+                dst,
+                base,
+                offset: byte_offset,
+                dwords,
+            } => {
+                let b = usize::from(base);
+                let d = usize::from(dst);
+                let n = usize::from(dwords);
+                if b % 2 != 0
+                    || b + 2 > 106
+                    || d + n > 106
+                    || byte_offset % 4 != 0
+                    || !matches!(dwords, 1 | 2 | 4 | 8 | 16)
+                {
+                    return Err(error("invalid V27 raw scalar pointer load"));
+                }
+                if scalar_values[b..b + 2].iter().any(Option::is_some)
+                    || scalar_immediate[b..b + 2].iter().any(Option::is_some)
+                    || scalar_computed[b..b + 2].iter().any(Option::is_some)
+                    || scalar_pending[b..b + 2].iter().any(|v| *v)
+                {
+                    return Err(error("raw pointer has been overwritten"));
+                }
+                let binding = abi
+                    .scalar_buffers
+                    .iter()
+                    .find(|binding| binding.sgpr == base)
+                    .ok_or_else(|| error("raw pointer has no explicit ABI binding"))?;
+                let buffer = abi
+                    .constant_buffers
+                    .iter()
+                    .find(|buffer| buffer.slot == binding.slot)
+                    .ok_or(CompileError::GraphicsAbi {
+                        reason: "raw pointer buffer missing",
+                    })?;
+                let end = byte_offset
+                    .checked_add(u32::from(dwords) * 4)
+                    .ok_or_else(|| error("raw pointer load overflows"))?;
+                if end > buffer.size {
+                    return Err(error("raw pointer load outside declared buffer"));
+                }
+                for i in 0..n {
+                    if scalar_pending[d + i] {
+                        return Err(error("overlapping pending scalar load"));
+                    }
+                }
+                for i in 0..n {
+                    scalar_immediate[d + i] = None;
+                    scalar_computed[d + i] = None;
+                    scalar_unknown[d + i] = false;
+                    scalar_values[d + i] = Some((binding.slot, byte_offset / 4 + i as u32));
+                    scalar_from_buffer[d + i] = true;
+                    scalar_pending[d + i] = true;
+                }
             }
             // PHOENIX_V66_DYNAMIC_SMEM: register-offset load through an entry
             // root pointer. The host binds the live root as a 64 KiB window
             // holding only the guest resource's real bytes; each destination
             // SGPR becomes `window[base + soffset + offset + 4i]`, evaluated
             // with the runtime value of `soffset`. No pointer chasing.
-            Instruction::NativeScalarPointerLoadReg{dst,base,offset:byte_offset,soffset,dwords} => {
-                let b=usize::from(base);let d=usize::from(dst);let n=usize::from(dwords);
-                if synthetic||b%2!=0||b+2>106||d+n>106||soffset>105||byte_offset%4!=0||!matches!(dwords,1|2|4|8|16){return Err(error("invalid V66 dynamic scalar pointer load"));}
-                if scalar_values[b..b+2].iter().any(Option::is_some)||scalar_immediate[b..b+2].iter().any(Option::is_some)||scalar_computed[b..b+2].iter().any(Option::is_some)||scalar_pending[b..b+2].iter().any(|v|*v){return Err(error("V66 dynamic pointer has been overwritten"));}
-                let binding=abi.scalar_buffers.iter().find(|binding|binding.sgpr==base).ok_or_else(||error("V66 dynamic pointer has no explicit ABI binding"))?;
-                let buffer=abi.constant_buffers.iter().find(|buffer|buffer.slot==binding.slot).ok_or(CompileError::GraphicsAbi{reason:"V66 dynamic pointer buffer missing"})?;
-                if buffer.size!=65536{return Err(error("V66 dynamic pointer requires a 64 KiB root window"));}
-                let r=usize::from(soffset);
-                if scalar_pending[r]{return Err(error("V66 dynamic pointer offset pending"));}
-                let address=if let Some(v)=scalar_computed[r]{v}
-                    else if let Some(bits)=scalar_immediate[r]{ir.push(Some(offset),Op::Constant(bits))}
-                    else if let Some((slot,word))=scalar_values[r]{
-                        if scalar_from_buffer[r]{ir.push(Some(offset),Op::BufferLoad{slot,word})}
-                        else{ir.push(Some(offset),Op::UniformConstant{slot,word})}
-                    }else{return Err(error("V66 dynamic pointer offset unbound"));};
-                if scalar_pending[d..d+n].iter().any(|p|*p){return Err(error("overlapping pending scalar load"));}
-                for i in 0..n{
-                    let displacement=byte_offset.checked_add(i as u32*4).ok_or_else(||error("V66 displacement overflow"))?;
-                    scalar_computed[d+i]=Some(ir.push(Some(offset),Op::DynamicCbvWord{slot:binding.slot,byte_offset:address,displacement}));
-                    scalar_values[d+i]=None;scalar_immediate[d+i]=None;scalar_unknown[d+i]=false;scalar_from_buffer[d+i]=false;scalar_pending[d+i]=true;
+            Instruction::NativeScalarPointerLoadReg {
+                dst,
+                base,
+                offset: byte_offset,
+                soffset,
+                dwords,
+            } => {
+                let b = usize::from(base);
+                let d = usize::from(dst);
+                let n = usize::from(dwords);
+                if synthetic
+                    || b % 2 != 0
+                    || b + 2 > 106
+                    || d + n > 106
+                    || soffset > 105
+                    || byte_offset % 4 != 0
+                    || !matches!(dwords, 1 | 2 | 4 | 8 | 16)
+                {
+                    return Err(error("invalid V66 dynamic scalar pointer load"));
+                }
+                if scalar_values[b..b + 2].iter().any(Option::is_some)
+                    || scalar_immediate[b..b + 2].iter().any(Option::is_some)
+                    || scalar_computed[b..b + 2].iter().any(Option::is_some)
+                    || scalar_pending[b..b + 2].iter().any(|v| *v)
+                {
+                    return Err(error("V66 dynamic pointer has been overwritten"));
+                }
+                let binding = abi
+                    .scalar_buffers
+                    .iter()
+                    .find(|binding| binding.sgpr == base)
+                    .ok_or_else(|| error("V66 dynamic pointer has no explicit ABI binding"))?;
+                let buffer = abi
+                    .constant_buffers
+                    .iter()
+                    .find(|buffer| buffer.slot == binding.slot)
+                    .ok_or(CompileError::GraphicsAbi {
+                        reason: "V66 dynamic pointer buffer missing",
+                    })?;
+                if buffer.size != 65536 {
+                    return Err(error("V66 dynamic pointer requires a 64 KiB root window"));
+                }
+                let r = usize::from(soffset);
+                if scalar_pending[r] {
+                    return Err(error("V66 dynamic pointer offset pending"));
+                }
+                let address = if let Some(v) = scalar_computed[r] {
+                    v
+                } else if let Some(bits) = scalar_immediate[r] {
+                    ir.push(Some(offset), Op::Constant(bits))
+                } else if let Some((slot, word)) = scalar_values[r] {
+                    if scalar_from_buffer[r] {
+                        ir.push(Some(offset), Op::BufferLoad { slot, word })
+                    } else {
+                        ir.push(Some(offset), Op::UniformConstant { slot, word })
+                    }
+                } else {
+                    return Err(error("V66 dynamic pointer offset unbound"));
+                };
+                if scalar_pending[d..d + n].iter().any(|p| *p) {
+                    return Err(error("overlapping pending scalar load"));
+                }
+                for i in 0..n {
+                    let displacement = byte_offset
+                        .checked_add(i as u32 * 4)
+                        .ok_or_else(|| error("V66 displacement overflow"))?;
+                    scalar_computed[d + i] = Some(ir.push(
+                        Some(offset),
+                        Op::DynamicCbvWord {
+                            slot: binding.slot,
+                            byte_offset: address,
+                            displacement,
+                        },
+                    ));
+                    scalar_values[d + i] = None;
+                    scalar_immediate[d + i] = None;
+                    scalar_unknown[d + i] = false;
+                    scalar_from_buffer[d + i] = false;
+                    scalar_pending[d + i] = true;
                 }
             }
             // PHOENIX_V70_INTERPOLATION: phase lifetimes, not adjacency.
@@ -2032,7 +3261,9 @@ fn lift(
                 component,
             } if stage == Stage::Pixel && (dst >= 2 || !pixel_reserved(dst)) && !exporting => {
                 if pending_interp[usize::from(dst)].get().is_some() {
-                    return Err(error("interpolation first phase repeated before second phase"));
+                    return Err(error(
+                        "interpolation first phase repeated before second phase",
+                    ));
                 }
                 pending_interp[usize::from(dst)].set(Some((attribute, component)));
             }
@@ -2045,10 +3276,15 @@ fn lift(
             } if stage == Stage::Pixel && (dst >= 2 || !pixel_reserved(dst)) && !exporting => {
                 match pending_interp[usize::from(dst)].get() {
                     Some((pending_attribute, pending_component))
-                        if pending_attribute == attribute && pending_component == component => {
+                        if pending_attribute == attribute && pending_component == component =>
+                    {
                         pending_interp[usize::from(dst)].set(None);
                     }
-                    _ => return Err(error("interpolation second phase without matching first phase")),
+                    _ => {
+                        return Err(error(
+                            "interpolation second phase without matching first phase",
+                        ));
+                    }
                 }
                 registers[usize::from(dst)] =
                     Some(ir.push(Some(offset), Op::Interpolate(attribute, component)));
@@ -2058,22 +3294,37 @@ fn lift(
             // found by resource SGPR; the quad must be untouched (a timed
             // transfer tag may materialize it before the wait, exactly as
             // for sampled resources).
-            Instruction::ImageLoad { dst, coord, resource, dmask, array_coord, tfe }
-                if stage == Stage::Pixel && (dst >= 2 || !pixel_span_reserved(dst, dmask.count_ones() as u16 + u16::from(tfe))) && !exporting => {
+            Instruction::ImageLoad {
+                dst,
+                coord,
+                resource,
+                dmask,
+                array_coord,
+                tfe,
+            } if stage == Stage::Pixel
+                && (dst >= 2
+                    || !pixel_span_reserved(dst, dmask.count_ones() as u16 + u16::from(tfe)))
+                && !exporting =>
+            {
                 let binding = abi
                     .texture_bindings
                     .iter()
                     .find(|binding| binding.resource == resource)
-                    .ok_or_else(|| error("image_load resource is not mapped by the graphics ABI"))?;
+                    .ok_or_else(|| {
+                        error("image_load resource is not mapped by the graphics ABI")
+                    })?;
                 let base = usize::from(resource);
                 if base + 8 > scalar_values.len()
-                    || scalar_values[base..base+8].iter().any(Option::is_some)
-                    || scalar_immediate[base..base+8].iter().any(Option::is_some)
-                    || scalar_computed[base..base+8].iter().any(Option::is_some)
-                    || scalar_pending[base..base+8].iter().any(|v| *v) {
+                    || scalar_values[base..base + 8].iter().any(Option::is_some)
+                    || scalar_immediate[base..base + 8].iter().any(Option::is_some)
+                    || scalar_computed[base..base + 8].iter().any(Option::is_some)
+                    || scalar_pending[base..base + 8].iter().any(|v| *v)
+                {
                     return Err(error("V70 image_load descriptor overwritten or pending"));
                 }
-                for r in base..base+8 { desc_consumed[r] = true; }
+                for r in base..base + 8 {
+                    desc_consumed[r] = true;
+                }
                 if !(1..=15).contains(&dmask) {
                     return Err(error("image_load requires a nonempty RGBA mask"));
                 }
@@ -2083,16 +3334,39 @@ fn lift(
                 // index for DIM=5 loads; TFE appends a fail-flag VGPR.
                 let slice = array_coord.map(|z| read(z)).transpose()?;
                 let texture_index = live_texture[usize::from(resource)].unwrap_or(binding.texture);
-                let texel = ir.push(Some(offset), Op::TexelLoad { u, v, slice, texture_index });
+                let texel = ir.push(
+                    Some(offset),
+                    Op::TexelLoad {
+                        u,
+                        v,
+                        slice,
+                        texture_index,
+                    },
+                );
                 let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
-                for (register, component) in registers[usize::from(dst)..=usize::from(dst).saturating_add((dmask.count_ones() - 1) as usize)]
+                for (register, component) in registers[usize::from(dst)
+                    ..=usize::from(dst).saturating_add((dmask.count_ones() - 1) as usize)]
                     .iter_mut()
                     .zip(channels)
                 {
-                    *register = Some(ir.push(Some(offset), Op::SampleChannel { sample: texel, component }));
+                    *register = Some(ir.push(
+                        Some(offset),
+                        Op::SampleChannel {
+                            sample: texel,
+                            component,
+                        },
+                    ));
                 }
                 if tfe {
-                    let flag = ir.push(Some(offset), Op::TexelLoadFail { u, v, slice: slice.expect("TFE implies DIM5 array form"), texture_index });
+                    let flag = ir.push(
+                        Some(offset),
+                        Op::TexelLoadFail {
+                            u,
+                            v,
+                            slice: slice.expect("TFE implies DIM5 array form"),
+                            texture_index,
+                        },
+                    );
                     let slot = usize::from(dst) + dmask.count_ones() as usize;
                     registers[slot] = Some(flag);
                 }
@@ -2110,7 +3384,10 @@ fn lift(
                 resource,
                 sampler,
                 dmask,
-            } if stage == Stage::Pixel && (dst >= 2 || !pixel_span_reserved(dst, dmask.count_ones() as u16)) && !exporting => {
+            } if stage == Stage::Pixel
+                && (dst >= 2 || !pixel_span_reserved(dst, dmask.count_ones() as u16))
+                && !exporting =>
+            {
                 // The ABI maps the resource and sampler register pair to the
                 // Metal texture and sampler slots. The synthetic ABI keeps the
                 // historical s[0:7]/s[8:11] -> texture 0/sampler 0 mapping.
@@ -2129,11 +3406,27 @@ fn lift(
                     })?;
                 // No mutable/raw descriptor register is silently treated as an
                 // unchanged Metal texture binding.
-                for (base,count) in [(usize::from(resource),8usize),(usize::from(sampler),4usize)]{
-                    if base+count>scalar_values.len() || scalar_values[base..base+count].iter().any(Option::is_some)||scalar_immediate[base..base+count].iter().any(Option::is_some)||scalar_computed[base..base+count].iter().any(Option::is_some) || scalar_pending[base..base+count].iter().any(|v|*v){
+                for (base, count) in [
+                    (usize::from(resource), 8usize),
+                    (usize::from(sampler), 4usize),
+                ] {
+                    if base + count > scalar_values.len()
+                        || scalar_values[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_immediate[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_computed[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_pending[base..base + count].iter().any(|v| *v)
+                    {
                         return Err(error("V46 sampled descriptor overwritten or pending"));
                     }
-                    for r in base..base+count { desc_consumed[r] = true; }
+                    for r in base..base + count {
+                        desc_consumed[r] = true;
+                    }
                 }
                 let texture_index = live_texture[usize::from(resource)].unwrap_or(binding.texture);
                 let sampler_index = binding.sampler_index;
@@ -2175,8 +3468,16 @@ fn lift(
                         Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
                 }
             }
-            Instruction::NativeImageSample2d {dst,coords,resource,sampler,dmask}
-                if stage==Stage::Pixel && (dst>=2 || !pixel_span_reserved(dst, dmask.count_ones() as u16)) && !exporting => {
+            Instruction::NativeImageSample2d {
+                dst,
+                coords,
+                resource,
+                sampler,
+                dmask,
+            } if stage == Stage::Pixel
+                && (dst >= 2 || !pixel_span_reserved(dst, dmask.count_ones() as u16))
+                && !exporting =>
+            {
                 // The ABI maps the resource and sampler register pair to the
                 // Metal texture and sampler slots. The synthetic ABI keeps the
                 // historical s[0:7]/s[8:11] -> texture 0/sampler 0 mapping.
@@ -2195,11 +3496,27 @@ fn lift(
                     })?;
                 // No mutable/raw descriptor register is silently treated as an
                 // unchanged Metal texture binding.
-                for (base,count) in [(usize::from(resource),8usize),(usize::from(sampler),4usize)]{
-                    if base+count>scalar_values.len() || scalar_values[base..base+count].iter().any(Option::is_some)||scalar_immediate[base..base+count].iter().any(Option::is_some)||scalar_computed[base..base+count].iter().any(Option::is_some) || scalar_pending[base..base+count].iter().any(|v|*v){
+                for (base, count) in [
+                    (usize::from(resource), 8usize),
+                    (usize::from(sampler), 4usize),
+                ] {
+                    if base + count > scalar_values.len()
+                        || scalar_values[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_immediate[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_computed[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_pending[base..base + count].iter().any(|v| *v)
+                    {
                         return Err(error("V46 sampled descriptor overwritten or pending"));
                     }
-                    for r in base..base+count { desc_consumed[r] = true; }
+                    for r in base..base + count {
+                        desc_consumed[r] = true;
+                    }
                 }
                 let texture_index = live_texture[usize::from(resource)].unwrap_or(binding.texture);
                 let sampler_index = binding.sampler_index;
@@ -2209,9 +3526,17 @@ fn lift(
                 let dst_end = dst
                     .checked_add(dmask.count_ones() as u8 - 1)
                     .ok_or_else(|| error("image sample result span exceeds v255"))?;
-                let u=read(coords[0])?;
-                let v=read(coords[1])?;
-                let sample=ir.push(Some(offset),Op::Sample2dImplicit{u,v,texture_index,sampler_index});
+                let u = read(coords[0])?;
+                let v = read(coords[1])?;
+                let sample = ir.push(
+                    Some(offset),
+                    Op::Sample2dImplicit {
+                        u,
+                        v,
+                        texture_index,
+                        sampler_index,
+                    },
+                );
                 let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
                 for (register, component) in registers[usize::from(dst)..=usize::from(dst_end)]
                     .iter_mut()
@@ -2221,18 +3546,44 @@ fn lift(
                         Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
                 }
             }
-            Instruction::NativeImageSample2dArray {dst,coords,resource,sampler,dmask}
-                if stage==Stage::Pixel && (dst>=2 || !pixel_span_reserved(dst, dmask.count_ones() as u16)) && !exporting => {
+            Instruction::NativeImageSample2dArray {
+                dst,
+                coords,
+                resource,
+                sampler,
+                dmask,
+            } if stage == Stage::Pixel
+                && (dst >= 2 || !pixel_span_reserved(dst, dmask.count_ones() as u16))
+                && !exporting =>
+            {
                 let binding = abi
                     .texture_bindings
                     .iter()
                     .find(|binding| binding.resource == resource && binding.sampler == sampler)
-                    .ok_or_else(|| error("array sampling register pair is not mapped by the graphics ABI"))?;
-                for (base,count) in [(usize::from(resource),8usize),(usize::from(sampler),4usize)]{
-                    if base+count>scalar_values.len() || scalar_values[base..base+count].iter().any(Option::is_some)||scalar_immediate[base..base+count].iter().any(Option::is_some)||scalar_computed[base..base+count].iter().any(Option::is_some) || scalar_pending[base..base+count].iter().any(|v|*v){
+                    .ok_or_else(|| {
+                        error("array sampling register pair is not mapped by the graphics ABI")
+                    })?;
+                for (base, count) in [
+                    (usize::from(resource), 8usize),
+                    (usize::from(sampler), 4usize),
+                ] {
+                    if base + count > scalar_values.len()
+                        || scalar_values[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_immediate[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_computed[base..base + count]
+                            .iter()
+                            .any(Option::is_some)
+                        || scalar_pending[base..base + count].iter().any(|v| *v)
+                    {
                         return Err(error("V46 sampled descriptor overwritten or pending"));
                     }
-                    for r in base..base+count { desc_consumed[r] = true; }
+                    for r in base..base + count {
+                        desc_consumed[r] = true;
+                    }
                 }
                 let texture_index = live_texture[usize::from(resource)].unwrap_or(binding.texture);
                 let sampler_index = binding.sampler_index;
@@ -2242,10 +3593,19 @@ fn lift(
                 let dst_end = dst
                     .checked_add(dmask.count_ones() as u8 - 1)
                     .ok_or_else(|| error("image sample result span exceeds v255"))?;
-                let u=read(coords[0])?;
-                let v=read(coords[1])?;
-                let array=read(coords[2])?;
-                let sample=ir.push(Some(offset),Op::Sample2dArray{u,v,array,texture_index,sampler_index});
+                let u = read(coords[0])?;
+                let v = read(coords[1])?;
+                let array = read(coords[2])?;
+                let sample = ir.push(
+                    Some(offset),
+                    Op::Sample2dArray {
+                        u,
+                        v,
+                        array,
+                        texture_index,
+                        sampler_index,
+                    },
+                );
                 let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
                 for (register, component) in registers[usize::from(dst)..=usize::from(dst_end)]
                     .iter_mut()
@@ -2257,8 +3617,17 @@ fn lift(
             }
             // PHOENIX_V41_PACKED_EXPORT: lower the documented full RGBA
             // packed binary16 color export in the ordinary graphics compiler.
-            Instruction::NativeCompressedExport { target, sources, done, valid_mask } => {
-                if !exec_frames.is_empty() { return Err(error("V70 export inside a divergent EXEC region is unsupported")); }
+            Instruction::NativeCompressedExport {
+                target,
+                sources,
+                done,
+                valid_mask,
+            } => {
+                if !exec_frames.is_empty() {
+                    return Err(error(
+                        "V70 export inside a divergent EXEC region is unsupported",
+                    ));
+                }
                 if stage != Stage::Pixel || target >= 4 || !valid_mask {
                     return Err(error("invalid packed color export"));
                 }
@@ -2273,14 +3642,22 @@ fn lift(
                     ir.push(Some(offset), Op::ExportHalf(ba, false)),
                     ir.push(Some(offset), Op::ExportHalf(ba, true)),
                 ];
-                ir.colors[usize::from(target)] = Some(Export { offset, values, done });
+                ir.colors[usize::from(target)] = Some(Export {
+                    offset,
+                    values,
+                    done,
+                });
                 exporting = true;
             }
             Instruction::Export {
                 target,
                 sources: [a, b, c, d],
             } => {
-                if !exec_frames.is_empty() { return Err(error("V70 export inside a divergent EXEC region is unsupported")); }
+                if !exec_frames.is_empty() {
+                    return Err(error(
+                        "V70 export inside a divergent EXEC region is unsupported",
+                    ));
+                }
                 let slot = match (stage, target) {
                     (Stage::Vertex, ExportTarget::Position0) => &mut ir.position,
                     (Stage::Vertex, ExportTarget::Parameter(index)) => {
@@ -2313,22 +3690,32 @@ fn lift(
             // PHOENIX_V58_DESCRIPTOR_LIFETIME: materialization is a reaching
             // definition, not a preexisting scalar value. Invalidate the old
             // scalar values only at the actual, validated transfer point.
-            Instruction::ScalarNop { cycles } if cycles&0xf000==0x8000 => {
-                if synthetic{return Err(error("V58 internal transfer requires explicit stage ABI"));}
-                let dst=(cycles&127) as usize;let words=((cycles>>7)&31) as usize;
-                if !matches!(words,4|8|16)||dst%4!=0||dst+words>106{return Err(error("V58 invalid descriptor transfer tag"));}
+            Instruction::ScalarNop { cycles } if cycles & 0xf000 == 0x8000 => {
+                if synthetic {
+                    return Err(error("V58 internal transfer requires explicit stage ABI"));
+                }
+                let dst = (cycles & 127) as usize;
+                let words = ((cycles >> 7) & 31) as usize;
+                if !matches!(words, 4 | 8 | 16) || dst % 4 != 0 || dst + words > 106 {
+                    return Err(error("V58 invalid descriptor transfer tag"));
+                }
                 // PHOENIX_V70_DESC_LIFETIME: resolve the origin code first;
                 // a CBV slot match disambiguates spans shared with a texture
                 // binding at the same SGPR (sequential rematerialization).
                 let tag_code = decoded.get(pc).and_then(|n| match n.instruction {
-                    Instruction::ScalarNop { cycles } if cycles & 0xf000 != 0x8000 => Some(cycles as u8),
+                    Instruction::ScalarNop { cycles } if cycles & 0xf000 != 0x8000 => {
+                        Some(cycles as u8)
+                    }
                     _ => None,
                 });
                 let code_slot = tag_code.and_then(|code| {
-                    abi.descriptor_origin_slots.iter().find(|&&(d, c, _)| usize::from(d) == dst && c == code).map(|&(_, _, slot)| slot)
+                    abi.descriptor_origin_slots
+                        .iter()
+                        .find(|&&(d, c, _)| usize::from(d) == dst && c == code)
+                        .map(|&(_, _, slot)| slot)
                 });
-                let mut cursor=dst;
-                while cursor<dst+words{
+                let mut cursor = dst;
+                while cursor < dst + words {
                     if cursor == dst && words == 4 && code_slot.is_some() {
                         cursor += 4;
                         continue;
@@ -2337,13 +3724,29 @@ fn lift(
                     // texture transfers whose SGPR quad also carries a
                     // sampler binding (sequential rematerialization); the
                     // origin code resolved above is authoritative.
-                    if cursor == dst && words == 8 && code_slot.is_some_and(|slot| abi.texture_bindings.iter().any(|b| usize::from(b.resource) == cursor && b.texture == slot)) {
+                    if cursor == dst
+                        && words == 8
+                        && code_slot.is_some_and(|slot| {
+                            abi.texture_bindings
+                                .iter()
+                                .any(|b| usize::from(b.resource) == cursor && b.texture == slot)
+                        })
+                    {
                         cursor += 8;
                         continue;
                     }
-                    let cb=abi.scalar_buffers.iter().any(|b|usize::from(b.sgpr)==cursor);
-                    let tex=abi.texture_bindings.iter().any(|b|usize::from(b.resource)==cursor);
-                    let samp=abi.texture_bindings.iter().any(|b|usize::from(b.sampler)==cursor);
+                    let cb = abi
+                        .scalar_buffers
+                        .iter()
+                        .any(|b| usize::from(b.sgpr) == cursor);
+                    let tex = abi
+                        .texture_bindings
+                        .iter()
+                        .any(|b| usize::from(b.resource) == cursor);
+                    let samp = abi
+                        .texture_bindings
+                        .iter()
+                        .any(|b| usize::from(b.sampler) == cursor);
                     // V77-D: a dynamic (tag code >= 8) 4-word transfer whose
                     // quad is classified ambiguously (shared texture/
                     // sampler bases, or CBV/sampler sharing one quad) is
@@ -2353,46 +3756,86 @@ fn lift(
                     // binding statically by (resource, sampler) pair or
                     // scalar-buffer slot. Static transfers keep the strict
                     // unique-binding rule below.
-                    let dynamic4 = words==4 && tag_code.is_some_and(|c|c>=8);
-                    let span=match (cb,tex,samp){(true,false,false)|(false,false,true)=>4,(false,true,false)=>8,(true,true,false) if words==8=>8,_ if dynamic4 && (cb||tex||samp)=>4,_=>{
-                        if std::env::var_os("XENORA_V58_TRACE").is_some() {
-                            eprintln!("[v58-trace] offset={offset:#x} dst=s{dst} words={words} cursor=s{cursor} cb={cb} tex={tex} samp={samp} code_slot={code_slot:?} tag_code={tag_code:?} origin_slots={:?} tex_bindings={:?} scalar_buffers={:?}", abi.descriptor_origin_slots, abi.texture_bindings.iter().map(|b|(b.resource,b.sampler,b.texture,b.sampler_index)).collect::<Vec<_>>(), abi.scalar_buffers.iter().map(|b|(b.sgpr,b.slot)).collect::<Vec<_>>());
+                    let dynamic4 = words == 4 && tag_code.is_some_and(|c| c >= 8);
+                    let span = match (cb, tex, samp) {
+                        (true, false, false) | (false, false, true) => 4,
+                        (false, true, false) => 8,
+                        (true, true, false) if words == 8 => 8,
+                        _ if dynamic4 && (cb || tex || samp) => 4,
+                        _ => {
+                            if std::env::var_os("XENORA_V58_TRACE").is_some() {
+                                eprintln!(
+                                    "[v58-trace] offset={offset:#x} dst=s{dst} words={words} cursor=s{cursor} cb={cb} tex={tex} samp={samp} code_slot={code_slot:?} tag_code={tag_code:?} origin_slots={:?} tex_bindings={:?} scalar_buffers={:?}",
+                                    abi.descriptor_origin_slots,
+                                    abi.texture_bindings
+                                        .iter()
+                                        .map(|b| (
+                                            b.resource,
+                                            b.sampler,
+                                            b.texture,
+                                            b.sampler_index
+                                        ))
+                                        .collect::<Vec<_>>(),
+                                    abi.scalar_buffers
+                                        .iter()
+                                        .map(|b| (b.sgpr, b.slot))
+                                        .collect::<Vec<_>>()
+                                );
+                            }
+                            return Err(error(
+                                "V58 transfer lacks unique typed descriptor binding",
+                            ));
                         }
-                        return Err(error("V58 transfer lacks unique typed descriptor binding"));
-                    }};
-                    if cursor+span>dst+words{return Err(error("V58 incomplete descriptor transfer"));}
-                    cursor+=span;
+                    };
+                    if cursor + span > dst + words {
+                        return Err(error("V58 incomplete descriptor transfer"));
+                    }
+                    cursor += span;
                 }
                 // PHOENIX_V70_DESC_LIFETIME: bind this span to the slot the
                 // tag's origin code resolved to (validated above).
                 if words == 4 {
                     if let Some(slot) = code_slot {
-                        for r in dst..dst + 4 { live_slot[r] = Some(slot); }
+                        for r in dst..dst + 4 {
+                            live_slot[r] = Some(slot);
+                        }
                     }
                 } else if words == 8 {
                     if let Some(slot) = code_slot {
                         live_texture[dst] = Some(slot);
                     }
                 }
-                for r in dst..dst+words{
-                    if scalar_pending[r]{return Err(error("V58 overlapping pending scalar transfer"));}
-                    scalar_values[r]=None;scalar_immediate[r]=None;scalar_from_buffer[r]=false;scalar_computed[r]=None;scalar_unknown[r]=false;scalar_pending[r]=true;desc_consumed[r]=false;
+                for r in dst..dst + words {
+                    if scalar_pending[r] {
+                        return Err(error("V58 overlapping pending scalar transfer"));
+                    }
+                    scalar_values[r] = None;
+                    scalar_immediate[r] = None;
+                    scalar_from_buffer[r] = false;
+                    scalar_computed[r] = None;
+                    scalar_unknown[r] = false;
+                    scalar_pending[r] = true;
+                    desc_consumed[r] = false;
                 }
             }
             // PHOENIX_V59_SYNCHRONOUS_WAITS: SSA samples and exports have
             // no asynchronous VM/EXP queue. A nonzero LGKM count must not
             // release pending scalar loads. Only the existing LGKM=0 path does.
-            Instruction::WaitLoad | Instruction::WaitStore => {},
-            Instruction::NativeWaitCounts { lgkm, .. } if lgkm != 0 => {},
+            Instruction::WaitLoad | Instruction::WaitStore => {}
+            Instruction::NativeWaitCounts { lgkm, .. } if lgkm != 0 => {}
             // V77-D: s_mov_b32 null, 0 writes a discarded destination.
-            Instruction::NativeNullMove => {},
-            Instruction::ScalarNop { .. } | Instruction::VectorNop | Instruction::InstructionPrefetch { .. } => {},
+            Instruction::NativeNullMove => {}
+            Instruction::ScalarNop { .. }
+            | Instruction::VectorNop
+            | Instruction::InstructionPrefetch { .. } => {}
             Instruction::EndProgram => {
                 if !loop_stack.is_empty() {
                     return Err(error("loop is not closed by a backward branch"));
                 }
                 if !exec_frames.is_empty() {
-                    return Err(error("V70 divergent EXEC region is not closed by its branch target"));
+                    return Err(error(
+                        "V70 divergent EXEC region is not closed by its branch target",
+                    ));
                 }
                 if pending_interp.iter().any(|pending| pending.get().is_some()) {
                     return Err(error("interpolation first phase without second phase"));
@@ -2421,7 +3864,13 @@ fn lift(
                     // at the target decides the values.
                 } else if exec_frames.is_empty() {
                     let zero = ir.push(Some(offset), Op::Constant(0));
-                    exec_frames.push(ExecFrame { predicate: zero, target, saved: registers, written: [false; 256], invert: false });
+                    exec_frames.push(ExecFrame {
+                        predicate: zero,
+                        target,
+                        saved: registers,
+                        written: [false; 256],
+                        invert: false,
+                    });
                 } else {
                     return Err(error("V70 unconditional branch crosses a divergent region"));
                 }
@@ -2450,4 +3899,3 @@ fn lift(
         reason: "missing program termination",
     })
 }
-

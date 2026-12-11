@@ -44,7 +44,9 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
     "std",
+    "CAFrameRateRange",
     "CALayer",
+    "CAMetalDisplayLink",
     "CAMetalLayer",
     "objc2-core-foundation",
     "objc2-metal",

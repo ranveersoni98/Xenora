@@ -337,9 +337,10 @@ pub(crate) const D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 
 /// remaining public flag bits are admitted only after a runtime observation
 /// or documented need appears, so an unobserved signature is never silently
 /// accepted.
-pub(crate) const ADMITTED_ROOT_SIGNATURE_FLAGS: u32 = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
-    | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+pub(crate) const ADMITTED_ROOT_SIGNATURE_FLAGS: u32 =
+    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
 /// Largest image the software reference draws for a textured draw.
 pub const MAX_SOFTWARE_TEXTURED_PIXELS: usize = 4096;
@@ -561,11 +562,47 @@ impl TextureFormat {
     /// Bytes of one level of `width` × `height` texels.
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
-            Self::Rgba8Unorm | Self::R32Uint | Self::R11G11B10Float | Self::Rg16Float | Self::Rg16Unorm | Self::R32Float | Self::Rgb10A2Unorm | Self::Rgb10A2Uint | Self::Rgba8UnormSrgb | Self::Rgba8Uint | Self::Rgba8Snorm | Self::Rgba8Sint | Self::Rg16Uint | Self::Rg16Snorm | Self::Rg16Sint | Self::R32Sint => width as usize * height as usize * 4,
-            Self::Rgba16Float | Self::Rg32Float | Self::Rgba16Unorm | Self::Rgba16Uint | Self::Rgba16Snorm | Self::Rgba16Sint | Self::Rg32Uint | Self::Rg32Sint | Self::R32FloatX8X24Typeless | Self::X32TypelessG8X24Uint => width as usize * height as usize * 8,
-            Self::Rgba32Float | Self::Rgba32Uint | Self::Rgba32Sint => width as usize * height as usize * 16,
-            Self::Rg8Unorm | Self::Rg8Uint | Self::Rg8Snorm | Self::Rg8Sint | Self::R16Float | Self::R16Unorm | Self::R16Uint | Self::R16Snorm | Self::R16Sint => width as usize * height as usize * 2,
-            Self::R8Unorm | Self::R8Uint | Self::R8Snorm | Self::R8Sint => width as usize * height as usize,
+            Self::Rgba8Unorm
+            | Self::R32Uint
+            | Self::R11G11B10Float
+            | Self::Rg16Float
+            | Self::Rg16Unorm
+            | Self::R32Float
+            | Self::Rgb10A2Unorm
+            | Self::Rgb10A2Uint
+            | Self::Rgba8UnormSrgb
+            | Self::Rgba8Uint
+            | Self::Rgba8Snorm
+            | Self::Rgba8Sint
+            | Self::Rg16Uint
+            | Self::Rg16Snorm
+            | Self::Rg16Sint
+            | Self::R32Sint => width as usize * height as usize * 4,
+            Self::Rgba16Float
+            | Self::Rg32Float
+            | Self::Rgba16Unorm
+            | Self::Rgba16Uint
+            | Self::Rgba16Snorm
+            | Self::Rgba16Sint
+            | Self::Rg32Uint
+            | Self::Rg32Sint
+            | Self::R32FloatX8X24Typeless
+            | Self::X32TypelessG8X24Uint => width as usize * height as usize * 8,
+            Self::Rgba32Float | Self::Rgba32Uint | Self::Rgba32Sint => {
+                width as usize * height as usize * 16
+            }
+            Self::Rg8Unorm
+            | Self::Rg8Uint
+            | Self::Rg8Snorm
+            | Self::Rg8Sint
+            | Self::R16Float
+            | Self::R16Unorm
+            | Self::R16Uint
+            | Self::R16Snorm
+            | Self::R16Sint => width as usize * height as usize * 2,
+            Self::R8Unorm | Self::R8Uint | Self::R8Snorm | Self::R8Sint => {
+                width as usize * height as usize
+            }
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
     }
@@ -903,7 +940,12 @@ impl RootSignature {
             }
             // Codec validates structure; do not infer an executable binding
             // from the legacy t0/s0 authored path for static-sampler signatures.
-            return Ok(Self { device, model, srv: None, sampler: None });
+            return Ok(Self {
+                device,
+                model,
+                srv: None,
+                sampler: None,
+            });
         }
         let mut srv = None;
         let mut sampler = None;
@@ -919,8 +961,11 @@ impl RootSignature {
                         // Never derive the executable t0/s0 pair from a flagged
                         // range; its binding lifetime has not been implemented.
                         if range.flags != 0 {
-                            if !require_textured_pair && model.version == 2
-                                && range.flags == 1 && range.space != 0 {
+                            if !require_textured_pair
+                                && model.version == 2
+                                && range.flags == 1
+                                && range.space != 0
+                            {
                                 continue;
                             }
                             return Err(GraphicsError::Unsupported(
@@ -993,10 +1038,15 @@ impl RootSignature {
             ));
         }
         if srv.is_some() != sampler.is_some() {
-            if require_textured_pair {return Err(GraphicsError::Unsupported("root signature without both an SRV and a sampler table"));}
+            if require_textured_pair {
+                return Err(GraphicsError::Unsupported(
+                    "root signature without both an SRV and a sampler table",
+                ));
+            }
             // No incomplete legacy pair is exposed. Typed V46 resolves each
             // register and range against the actual COM signature instead.
-            srv=None;sampler=None;
+            srv = None;
+            sampler = None;
         }
         Ok(Self {
             device,
@@ -1045,7 +1095,8 @@ impl RootSignature {
         Self::from_model(
             device,
             Rts0RootSignature {
-                static_samplers: vec![], version: 1,
+                static_samplers: vec![],
+                version: 1,
                 flags: 0,
                 parameters,
             },
@@ -1057,13 +1108,33 @@ impl RootSignature {
 #[derive(Clone, Copy, Debug)]
 enum Descriptor {
     // V23 non-owning structured buffer view, distinct from raw/typed SRVs.
-    PhoenixV23Structured {base:u64,width:u64,first:u64,count:u32,stride:u32,extension:u32},
+    PhoenixV23Structured {
+        base: u64,
+        width: u64,
+        first: u64,
+        count: u32,
+        stride: u32,
+        extension: u32,
+    },
     // A non-owning linear sRGB 1D view, never a normalized RGBA8 2D alias.
-    PhoenixV22Srgb1d { address:u64, width:u32, bytes:u64 },
+    PhoenixV22Srgb1d {
+        address: u64,
+        width: u32,
+        bytes: u64,
+    },
     #[allow(dead_code)]
-    PhoenixV19CubeSrv { address:u64, bytes:u64, dimension:u32, faces:u32, format:u32 },
+    PhoenixV19CubeSrv {
+        address: u64,
+        bytes: u64,
+        dimension: u32,
+        faces: u32,
+        format: u32,
+    },
     /// A view of an actual native MSAA allocation, not a single-sample alias.
-    PhoenixV17MsaaSrv { resource:GraphicsHandle, format:u32 },
+    PhoenixV17MsaaSrv {
+        resource: GraphicsHandle,
+        format: u32,
+    },
     /// Experimental console sampler metadata.
     /// Native S# encoding and shader execution are unsupported.
     ConsoleSampler {
@@ -1090,7 +1161,12 @@ enum Descriptor {
     /// (UNKNOWN format, nonzero stride) created by CreateSrv over a placed
     /// buffer. Range-validated at creation; draw-time execution remains
     /// unsupported (same status as RawBufferSrv today).
-    StructuredBufferSrv { resource: GraphicsHandle, first: u64, count: u32, stride: u32 },
+    StructuredBufferSrv {
+        resource: GraphicsHandle,
+        first: u64,
+        count: u32,
+        stride: u32,
+    },
     RawBufferSrv {
         resource: GraphicsHandle,
         _offset: u64,
@@ -1116,7 +1192,14 @@ enum Descriptor {
     // PHOENIX_NATIVE_BATCH_V9: preserve exact DXGI identity for typed
     // non-owning views; do not interpret integer/float bits as RGBA8.
     // PHOENIX_NATIVE_BATCH_V10: preserve volume identity in metadata.
-    SparseTypedTextureSrv { _format:u32, _dimension:u32, _address:u64, _bytes:u64, _width:u32, _height:u32 },
+    SparseTypedTextureSrv {
+        _format: u32,
+        _dimension: u32,
+        _address: u64,
+        _bytes: u64,
+        _width: u32,
+        _height: u32,
+    },
     SparseR16UintSrv {
         _allocation_base: u64,
         _allocation_size: u64,
@@ -1255,7 +1338,7 @@ struct TableBindings {
     /// with the live heap so a rewritten or copied descriptor is never
     /// mistaken for the contents the table was recorded against.
     table_revisions: [Option<u64>; 64],
-    phoenix_v44_written:BTreeMap<usize,std::collections::BTreeSet<u32>>,
+    phoenix_v44_written: BTreeMap<usize, std::collections::BTreeSet<u32>>,
     root_constants: BTreeMap<usize, Vec<u32>>,
     root_cbvs: BTreeMap<usize, u64>,
     root_srvs: BTreeMap<usize, u64>,
@@ -1269,7 +1352,7 @@ impl Default for TableBindings {
             sampler_heap: None,
             tables: [None; 64],
             table_revisions: [None; 64],
-            phoenix_v44_written:BTreeMap::new(),
+            phoenix_v44_written: BTreeMap::new(),
             root_constants: BTreeMap::new(),
             root_cbvs: BTreeMap::new(),
             root_srvs: BTreeMap::new(),
@@ -1418,8 +1501,11 @@ pub struct AbiGeometryDraw<'a> {
 
 /// Compiler for guest native code with explicit ABI metadata.
 // PHOENIX_V43_STAGE_ABI
-pub type PhoenixV43StageCompiler = Arc<dyn Fn(&[u8], &[u8], &GraphicsAbi, &GraphicsAbi)
-    -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync>;
+pub type PhoenixV43StageCompiler = Arc<
+    dyn Fn(&[u8], &[u8], &GraphicsAbi, &GraphicsAbi) -> Result<CompiledRdna2Pipeline, GraphicsError>
+        + Send
+        + Sync,
+>;
 
 pub type Rdna2AbiPipelineCompiler = Arc<
     dyn Fn(&[u8], &[u8], &GraphicsAbi) -> Result<CompiledRdna2Pipeline, GraphicsError>
@@ -1430,55 +1516,80 @@ pub type Rdna2AbiPipelineCompiler = Arc<
 pub type Rdna2GeometryRenderer =
     Arc<dyn Fn(&AbiGeometryDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
 
-
-
 // Native root records identify root slot and register, not register space.
 // Resolve space from the actual signature and preserve it at draw time.
-fn phoenix_v36_2_root_space(binding:&Binding,expected:u32)->Option<u32>{
+fn phoenix_v36_2_root_space(binding: &Binding, expected: u32) -> Option<u32> {
     match binding {
-        Binding::Descriptor{kind:3,register,space,..} if *register==expected && matches!(*space,0|3)=>Some(*space),
-        _=>None,
+        Binding::Descriptor {
+            kind: 3,
+            register,
+            space,
+            ..
+        } if *register == expected && matches!(*space, 0 | 3) => Some(*space),
+        _ => None,
     }
 }
 #[cfg(test)]
 #[test]
-fn phoenix_v36_2_root_identity(){
-    let mk=|kind,register,space|Binding::Descriptor{kind,register,space,flags:0};
-    assert_eq!(phoenix_v36_2_root_space(&mk(3,0,0),0),Some(0));
-    assert_eq!(phoenix_v36_2_root_space(&mk(3,0,3),0),Some(3));
-    assert_eq!(phoenix_v36_2_root_space(&mk(3,1,3),0),None);
-    assert_eq!(phoenix_v36_2_root_space(&mk(2,0,3),0),None);
-    assert_eq!(phoenix_v36_2_root_space(&mk(3,0,7),0),None);
+fn phoenix_v36_2_root_identity() {
+    let mk = |kind, register, space| Binding::Descriptor {
+        kind,
+        register,
+        space,
+        flags: 0,
+    };
+    assert_eq!(phoenix_v36_2_root_space(&mk(3, 0, 0), 0), Some(0));
+    assert_eq!(phoenix_v36_2_root_space(&mk(3, 0, 3), 0), Some(3));
+    assert_eq!(phoenix_v36_2_root_space(&mk(3, 1, 3), 0), None);
+    assert_eq!(phoenix_v36_2_root_space(&mk(2, 0, 3), 0), None);
+    assert_eq!(phoenix_v36_2_root_space(&mk(3, 0, 7), 0), None);
 }
 
 #[derive(Clone, Debug)]
 struct PhoenixV36GraphicsPlan {
-    code: Vec<u8>, stage: xenora_shader::phoenix_v36_graphics::Stage,
-    root_signature: GraphicsHandle, root_slot: u8, register: u32, register_space: u32,
-    color_format:u32,
-    depth_format:u32, depth_state:[u32;2],
-    stencil_state:[u32;7],
+    code: Vec<u8>,
+    stage: xenora_shader::phoenix_v36_graphics::Stage,
+    root_signature: GraphicsHandle,
+    root_slot: u8,
+    register: u32,
+    register_space: u32,
+    color_format: u32,
+    depth_format: u32,
+    depth_state: [u32; 2],
+    stencil_state: [u32; 7],
 }
 
 /// Draw contract for the opt-in V36 vertex-pulling renderer.
 pub struct PhoenixV36GraphicsDraw<'a> {
     pub prepared: &'a Arc<dyn std::any::Any + Send + Sync>,
-    pub root_packet: &'a [u8], pub indices: Option<&'a [u32]>,
-    pub vertex_count: u32, pub viewport: (usize,usize),
-    pub color_format:u32,
-    pub depth:Option<&'a PhoenixV16MsaaToken>, pub depth_state:[u32;2],
-    pub stencil_state:[u32;7], pub stencil_reference:u32,
-    pub clear_color: [u8;4], pub initial_pixels: Option<&'a [u8]>,
+    pub root_packet: &'a [u8],
+    pub indices: Option<&'a [u32]>,
+    pub vertex_count: u32,
+    pub viewport: (usize, usize),
+    pub color_format: u32,
+    pub depth: Option<&'a PhoenixV16MsaaToken>,
+    pub depth_state: [u32; 2],
+    pub stencil_state: [u32; 7],
+    pub stencil_reference: u32,
+    pub blend_factor: [f32; 4],
+    pub clear_color: [u8; 4],
+    pub initial_pixels: Option<&'a [u8]>,
 }
-type PhoenixV366Compiler=Arc<dyn Fn(&[u8],&[u8],u32,u32,[u8;8])->Result<CompiledRdna2Pipeline,GraphicsError>+Send+Sync>;
-type PhoenixV366ColorClear=Arc<dyn Fn(u32,[usize;2],[f32;4])->Result<Vec<u8>,GraphicsError>+Send+Sync>;
-type PhoenixV36GraphicsRenderer=Arc<dyn Fn(&PhoenixV36GraphicsDraw<'_>)->Result<Vec<u8>,GraphicsError>+Send+Sync>;
+type PhoenixV366Compiler = Arc<
+    dyn Fn(&[u8], &[u8], u32, u32, [u8; 8]) -> Result<CompiledRdna2Pipeline, GraphicsError>
+        + Send
+        + Sync,
+>;
+type PhoenixV366ColorClear =
+    Arc<dyn Fn(u32, [usize; 2], [f32; 4]) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+type PhoenixV36GraphicsRenderer =
+    Arc<dyn Fn(&PhoenixV36GraphicsDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 struct Rdna2PipelineEntry {
-    phoenix_v44:Option<PhoenixV44Plan>,
-    phoenix_v36_graphics:Option<PhoenixV36GraphicsPlan>,
-    phoenix_v27_roots:Option<Vec<PhoenixV27StageRoots>>,
+    phoenix_v44: Option<PhoenixV44Plan>,
+    phoenix_v36_graphics: Option<PhoenixV36GraphicsPlan>,
+    phoenix_v27_roots: Option<Vec<PhoenixV27StageRoots>>,
     device: GraphicsHandle,
     compiled: Option<CompiledRdna2Pipeline>,
     /// Present only for a pipeline created with explicit ABI metadata.
@@ -1489,14 +1600,42 @@ struct Rdna2PipelineEntry {
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
     // V30: console memory synchronization in the ordered guest executor.
-    PhoenixV30WaitValue { address: u64, width: u8, comparison: u32, value: u64, mask: u64 },
-    PhoenixV30WriteValue { address: u64, width: u8, value: u64 },
-    PhoenixV33bTimestamp {address:u64},
-    PhoenixV18AttachmentClear {target:GraphicsHandle,clear:PhoenixV18Clear},
-    PhoenixV368DepthTarget {depth:Option<GraphicsHandle>},
-    PhoenixV371StencilRef {reference:u32},
-    PhoenixV368Resolve {dst:GraphicsHandle,src:GraphicsHandle},
-    PhoenixV366ColorClear {target:GraphicsHandle,color:[f32;4]},
+    PhoenixV30WaitValue {
+        address: u64,
+        width: u8,
+        comparison: u32,
+        value: u64,
+        mask: u64,
+    },
+    PhoenixV30WriteValue {
+        address: u64,
+        width: u8,
+        value: u64,
+    },
+    PhoenixV33bTimestamp {
+        address: u64,
+    },
+    PhoenixV18AttachmentClear {
+        target: GraphicsHandle,
+        clear: PhoenixV18Clear,
+    },
+    PhoenixV368DepthTarget {
+        depth: Option<GraphicsHandle>,
+    },
+    PhoenixV371StencilRef {
+        reference: u32,
+    },
+    PhoenixV372BlendFactor {
+        factor: [f32; 4],
+    },
+    PhoenixV368Resolve {
+        dst: GraphicsHandle,
+        src: GraphicsHandle,
+    },
+    PhoenixV366ColorClear {
+        target: GraphicsHandle,
+        color: [f32; 4],
+    },
     SetProvisionedDxilPipeline {
         id: u32,
     },
@@ -1567,6 +1706,7 @@ pub enum GraphicsCommand {
         offset: usize,
         format: IndexFormat,
     },
+    ClearIndexBuffer,
     DrawIndexedInstanced {
         index_count_per_instance: u32,
         instance_count: u32,
@@ -1658,9 +1798,19 @@ enum PhoenixV33Job {
 /// completed command.
 #[derive(Clone, Debug)]
 enum PhoenixV36Job {
-    List { list: GraphicsHandle, next: usize, state: Option<PhoenixV36ExecState> },
-    Wait { fence: GraphicsHandle, value: u64 },
-    Signal { fence: GraphicsHandle, value: u64 },
+    List {
+        list: GraphicsHandle,
+        next: usize,
+        state: Option<PhoenixV36ExecState>,
+    },
+    Wait {
+        fence: GraphicsHandle,
+        value: u64,
+    },
+    Signal {
+        fence: GraphicsHandle,
+        value: u64,
+    },
 }
 
 /// Renderer-local bound state for one executing command list. V36 suspends
@@ -1672,7 +1822,8 @@ struct PhoenixV36ExecState {
     clear_color: [u8; 4],
     target_handle: Option<GraphicsHandle>,
     depth_target: Option<GraphicsHandle>,
-    stencil_reference:u32,
+    stencil_reference: u32,
+    blend_factor: [f32; 4],
     vertex_resource: Option<GraphicsHandle>,
     vertex_offset: usize,
     vertex_stride: usize,
@@ -1697,7 +1848,10 @@ impl PhoenixV36ExecState {
             clear_color: [0, 0, 0, 255],
             target_handle: None,
             depth_target: None,
-            stencil_reference:0,
+            stencil_reference: 0,
+            // D3D12 default blend factor used by BLEND_FACTOR before any
+            // OMSetBlendFactor call.
+            blend_factor: [1.0; 4],
             vertex_resource: None,
             vertex_offset: 0,
             vertex_stride: 0,
@@ -2079,29 +2233,65 @@ struct ProvisionedDxil {
     render: ProvisionedDxilRender,
 }
 
-pub type PhoenixV16MsaaToken=Arc<dyn std::any::Any+Send+Sync>;
-#[derive(Clone,Copy,Debug)]
-pub struct PhoenixV16MsaaDesc {pub base:u64,pub bytes:u64,pub width:usize,pub height:usize,pub samples:usize,pub mip_levels:u32,pub depth:bool,pub clear:[u8;20]}
-type PhoenixV16MsaaFactory=Arc<dyn Fn(PhoenixV16MsaaDesc,Option<&PhoenixV16MsaaToken>)->Result<PhoenixV16MsaaToken,GraphicsError>+Send+Sync>;
-struct PhoenixV16MsaaEntry {device:GraphicsHandle,desc:PhoenixV16MsaaDesc,token:PhoenixV16MsaaToken,state:ResourceStates,phoenix_v368_clear_mask:u32}
-#[derive(Clone,Copy,Debug)]
-pub enum PhoenixV18Clear {Color([u8;4]),Depth{flags:u32,depth:f32,stencil:u8}}
-type PhoenixV18ClearBackend=Arc<dyn Fn(&PhoenixV16MsaaToken,PhoenixV18Clear)->Result<(),GraphicsError>+Send+Sync>;
+pub type PhoenixV16MsaaToken = Arc<dyn std::any::Any + Send + Sync>;
+#[derive(Clone, Copy, Debug)]
+pub struct PhoenixV16MsaaDesc {
+    pub base: u64,
+    pub bytes: u64,
+    pub width: usize,
+    pub height: usize,
+    pub samples: usize,
+    pub mip_levels: u32,
+    pub depth: bool,
+    pub clear: [u8; 20],
+}
+type PhoenixV16MsaaFactory = Arc<
+    dyn Fn(
+            PhoenixV16MsaaDesc,
+            Option<&PhoenixV16MsaaToken>,
+        ) -> Result<PhoenixV16MsaaToken, GraphicsError>
+        + Send
+        + Sync,
+>;
+struct PhoenixV16MsaaEntry {
+    device: GraphicsHandle,
+    desc: PhoenixV16MsaaDesc,
+    token: PhoenixV16MsaaToken,
+    state: ResourceStates,
+    phoenix_v368_clear_mask: u32,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum PhoenixV18Clear {
+    Color([u8; 4]),
+    Depth { flags: u32, depth: f32, stencil: u8 },
+}
+type PhoenixV18ClearBackend =
+    Arc<dyn Fn(&PhoenixV16MsaaToken, PhoenixV18Clear) -> Result<(), GraphicsError> + Send + Sync>;
 
 // PHOENIX_V40_WAVE_RUNNER
 /// Explicit, complete fragment waves with caller-established lane order and
 /// interpolation. Not a draw command, rasterizer, or presentation result.
-pub type PhoenixV40FragmentBackend = Arc<dyn Fn(
-    &[u8], &crate::cci::V38FragmentSnapshot, &[u32], &[f32],
-) -> Result<Vec<[f32; 4]>, GraphicsError> + Send + Sync>;
+pub type PhoenixV40FragmentBackend = Arc<
+    dyn Fn(
+            &[u8],
+            &crate::cci::V38FragmentSnapshot,
+            &[u32],
+            &[f32],
+        ) -> Result<Vec<[f32; 4]>, GraphicsError>
+        + Send
+        + Sync,
+>;
 
 pub struct GraphicsContext {
-    phoenix_v16_msaa:HashMap<GraphicsHandle,PhoenixV16MsaaEntry>,
-    phoenix_v16_msaa_factory:Option<PhoenixV16MsaaFactory>,
-    phoenix_v18_clear:Option<PhoenixV18ClearBackend>,
-    phoenix_v369_alpha_read:Option<Arc<dyn Fn(&PhoenixV16MsaaToken)->Result<Vec<u8>,GraphicsError>+Send+Sync>>,
-    phoenix_v370_bgra_write:Option<Arc<dyn Fn(&PhoenixV16MsaaToken,&[u8])->Result<(),GraphicsError>+Send+Sync>>,
-    phoenix_v368_resolve:Option<Arc<dyn Fn(&PhoenixV16MsaaToken)->Result<Vec<u8>,GraphicsError>+Send+Sync>>,
+    phoenix_v16_msaa: HashMap<GraphicsHandle, PhoenixV16MsaaEntry>,
+    phoenix_v16_msaa_factory: Option<PhoenixV16MsaaFactory>,
+    phoenix_v18_clear: Option<PhoenixV18ClearBackend>,
+    phoenix_v369_alpha_read:
+        Option<Arc<dyn Fn(&PhoenixV16MsaaToken) -> Result<Vec<u8>, GraphicsError> + Send + Sync>>,
+    phoenix_v370_bgra_write:
+        Option<Arc<dyn Fn(&PhoenixV16MsaaToken, &[u8]) -> Result<(), GraphicsError> + Send + Sync>>,
+    phoenix_v368_resolve:
+        Option<Arc<dyn Fn(&PhoenixV16MsaaToken) -> Result<Vec<u8>, GraphicsError> + Send + Sync>>,
     provisioned_dxil: Option<ProvisionedDxil>,
     rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
     swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
@@ -2109,12 +2299,12 @@ pub struct GraphicsContext {
     rdna2_compiler: Option<Rdna2PipelineCompiler>,
     rdna2_renderer: Option<Rdna2PipelineRenderer>,
     phoenix_v36_graphics_compiler: Option<PhoenixV366Compiler>,
-    phoenix_v36_6_color_clear:Option<PhoenixV366ColorClear>,
+    phoenix_v36_6_color_clear: Option<PhoenixV366ColorClear>,
     phoenix_v36_graphics_renderer: Option<PhoenixV36GraphicsRenderer>,
     phoenix_v40_fragment_backend: Option<PhoenixV40FragmentBackend>,
     phoenix_v43_stage_compiler: Option<PhoenixV43StageCompiler>,
-    phoenix_v44_compiler:Option<PhoenixV44Compiler>,
-    phoenix_v44_renderer:Option<PhoenixV44Renderer>,
+    phoenix_v44_compiler: Option<PhoenixV44Compiler>,
+    phoenix_v44_renderer: Option<PhoenixV44Renderer>,
     rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
     rdna2_geometry_renderer: Option<Rdna2GeometryRenderer>,
     next_id: u32,
@@ -2153,4 +2343,3 @@ impl Default for GraphicsContext {
         Self::new()
     }
 }
-

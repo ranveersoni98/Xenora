@@ -49,25 +49,39 @@ impl VertexFormat {
             Self::Float32 | Self::Uint32 => 1,
             Self::Float32x2 | Self::Uint32x2 => 2,
             Self::Float32x3 | Self::Uint32x3 => 3,
-            Self::Float32x4 | Self::Uint32x4 | Self::Unorm8x4 | Self::Uint8x4 | Self::Snorm8x4 | Self::Sint8x4 => 4,
+            Self::Float32x4
+            | Self::Uint32x4
+            | Self::Unorm8x4
+            | Self::Uint8x4
+            | Self::Snorm8x4
+            | Self::Sint8x4 => 4,
         }
     }
 
     /// Size of the format in bytes.
     pub const fn byte_width(self) -> u32 {
-        if self.is_packed_rgba8() { 4 } else { 4 * self.components() as u32 }
+        if self.is_packed_rgba8() {
+            4
+        } else {
+            4 * self.components() as u32
+        }
     }
 
     /// Packed RGBA8 formats occupy one dword, but initialize four VGPRs.
     pub const fn is_packed_rgba8(self) -> bool {
-        matches!(self, Self::Unorm8x4 | Self::Uint8x4 | Self::Snorm8x4 | Self::Sint8x4)
+        matches!(
+            self,
+            Self::Unorm8x4 | Self::Uint8x4 | Self::Snorm8x4 | Self::Sint8x4
+        )
     }
 
     /// Lower one packed component into the float-typed SSA representation
     /// used by this compiler. Integer components preserve their raw bits.
     /// `word` is an internal MSL expression for an aligned uint load.
     pub fn packed_rgba8_component_msl(self, word: &str, component: u8) -> Option<String> {
-        if !self.is_packed_rgba8() || component >= 4 { return None; }
+        if !self.is_packed_rgba8() || component >= 4 {
+            return None;
+        }
         let shift = u32::from(component) * 8;
         let byte = format!("(({word} >> {shift}u) & 255u)");
         let signed = format!("(as_type<int>({byte} << 24u) >> 24)");
@@ -332,21 +346,40 @@ pub fn validate_graphics_abi(abi: &GraphicsAbi) -> Result<(), CompileError> {
         // several slots for sequential rematerialization (timed tags
         // rebind it), but only when every entry participates in the timed
         // origin map. Partial overlaps and constant overlaps still reject.
-        let duplicate = abi.scalar_buffers.iter().filter(|b| b.sgpr == buffer.sgpr).count() > 1;
+        let duplicate = abi
+            .scalar_buffers
+            .iter()
+            .filter(|b| b.sgpr == buffer.sgpr)
+            .count()
+            > 1;
         if duplicate
-            && !abi.descriptor_origin_slots.iter().any(|(sgpr, _, slot)| *sgpr == buffer.sgpr && *slot == buffer.slot) {
+            && !abi
+                .descriptor_origin_slots
+                .iter()
+                .any(|(sgpr, _, slot)| *sgpr == buffer.sgpr && *slot == buffer.slot)
+        {
             return fail("scalar buffer descriptor overlaps an initialized scalar");
         }
         for register in usize::from(buffer.sgpr)..usize::from(buffer.sgpr) + 4 {
             if scalars[register] {
-                let from_constant = abi.scalar_constants.iter().any(|c| usize::from(c.sgpr) == register);
+                let from_constant = abi
+                    .scalar_constants
+                    .iter()
+                    .any(|c| usize::from(c.sgpr) == register);
                 // PHOENIX_V70_DESC_LIFETIME: overlaps between two timed
                 // descriptor entries (identical or partially overlapping
                 // quads from sequential rematerialization) are resolved by
                 // timed tags; untimed overlaps still reject.
-                let timed = |slot: u8| abi.descriptor_origin_slots.iter().any(|&(_, _, s)| s == slot);
+                let timed = |slot: u8| {
+                    abi.descriptor_origin_slots
+                        .iter()
+                        .any(|&(_, _, s)| s == slot)
+                };
                 let other_timed = abi.scalar_buffers.iter().any(|b| {
-                    b.slot != buffer.slot && usize::from(b.sgpr) <= register && register < usize::from(b.sgpr) + 4 && timed(b.slot)
+                    b.slot != buffer.slot
+                        && usize::from(b.sgpr) <= register
+                        && register < usize::from(b.sgpr) + 4
+                        && timed(b.slot)
                 });
                 // Constant overlap is sequential reuse when this entry is
                 // timed (the tag rewrites the quad after entry constants
@@ -363,10 +396,20 @@ pub fn validate_graphics_abi(abi: &GraphicsAbi) -> Result<(), CompileError> {
         }
     }
 
-    for (i,&r) in abi.indexed_cbvs.iter().enumerate(){
-        if r%4!=0||r>100||abi.indexed_cbvs[..i].contains(&r){return fail("V60 invalid indexed CBV register");}
-        let Some(binding)=abi.scalar_buffers.iter().find(|b|b.sgpr==r) else{return fail("V60 indexed CBV has no scalar descriptor binding");};
-        if !abi.constant_buffers.iter().any(|b|b.slot==binding.slot&&b.size==65536){return fail("V60 indexed CBV snapshot must be 64 KiB");}
+    for (i, &r) in abi.indexed_cbvs.iter().enumerate() {
+        if r % 4 != 0 || r > 100 || abi.indexed_cbvs[..i].contains(&r) {
+            return fail("V60 invalid indexed CBV register");
+        }
+        let Some(binding) = abi.scalar_buffers.iter().find(|b| b.sgpr == r) else {
+            return fail("V60 indexed CBV has no scalar descriptor binding");
+        };
+        if !abi
+            .constant_buffers
+            .iter()
+            .any(|b| b.slot == binding.slot && b.size == 65536)
+        {
+            return fail("V60 indexed CBV snapshot must be 64 KiB");
+        }
     }
     for (index, binding) in abi.texture_bindings.iter().enumerate() {
         if binding.texture > 31 || binding.sampler_index > 31 {
@@ -383,8 +426,16 @@ pub fn validate_graphics_abi(abi: &GraphicsAbi) -> Result<(), CompileError> {
 enum Op {
     // PHOENIX_V65_SCALAR_SSA: integer data, retained as raw dword SSA values.
     ScalarAlu(xenora_decoder::ScalarAluOp, Value, Value),
-    DynamicCbvWord { slot:u8, byte_offset:Value, displacement:u32 },
-    IndexedCbvLoad { slot:u8,index:Value,component:u8 },
+    DynamicCbvWord {
+        slot: u8,
+        byte_offset: Value,
+        displacement: u32,
+    },
+    IndexedCbvLoad {
+        slot: u8,
+        index: Value,
+        component: u8,
+    },
     VertexInput(Float4Input, u8),
     /// A vertex attribute fetched from an explicit ABI vertex buffer.
     VertexAttribute {
@@ -427,27 +478,35 @@ enum Op {
     /// destination value.
     F16Fma(Value, Value, Value),
     F32Reciprocal(Value), // PHOENIX_V59_RCP
-    F32Sqrt(Value), // PHOENIX_V70_SQRT
-    F32Cos(Value), // V77-D: v_cos_f32 (radians)
-    F32Sin(Value), // V77-D: v_sin_f32 (radians)
+    F32Sqrt(Value),       // PHOENIX_V70_SQRT
+    F32Cos(Value),        // V77-D: v_cos_f32 (radians)
+    F32Sin(Value),        // V77-D: v_sin_f32 (radians)
     /// PHOENIX_V71_OMOD: VOP3 CLAMP output modifier (applied after OMOD):
     /// clamp to [0,1] with NaN -> 0, matching AMD float clamp semantics.
     F32ClampUnit(Value),
     // PHOENIX_V59_LANE_MASK: full EXEC, lane-local predicate only.
-    F32Predicate(xenora_decoder::VectorCompareOp,Value,Value),
-    LaneSelect(Value,Value,Value),
+    F32Predicate(xenora_decoder::VectorCompareOp, Value, Value),
+    LaneSelect(Value, Value, Value),
     // V77-D loop support: a backward conditional branch lowers to a
     // structured MSL do-while. LoopPhi declares a mutable variable before
     // the loop (init value), LoopBegin opens the block, LoopUpdate assigns
     // carried values at the backedge, LoopBackedge breaks or repeats.
-    LoopPhi { init: Value },
+    LoopPhi {
+        init: Value,
+    },
     LoopBegin,
-    LoopUpdate { target: Value, source: Value },
-    LoopBackedge { predicate: Value, continue_when_nonzero: bool },
-    F32SourceModifier(Value,bool,bool), // PHOENIX_V62_MIXED_F32
-    F32Fma(Value, Value, Value,u8,u8),
-    F32Triple(Value, Value, Value,u8,u8,u8), // PHOENIX_V51_MASK_RESOURCE
- // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
+    LoopUpdate {
+        target: Value,
+        source: Value,
+    },
+    LoopBackedge {
+        predicate: Value,
+        continue_when_nonzero: bool,
+    },
+    F32SourceModifier(Value, bool, bool), // PHOENIX_V62_MIXED_F32
+    F32Fma(Value, Value, Value, u8, u8),
+    F32Triple(Value, Value, Value, u8, u8, u8), // PHOENIX_V51_MASK_RESOURCE
+    // PHOENIX_V50_SHADER_RESOURCE_RECOVERY
     /// A VOP3 three-source binary16 minimum.
     F16Min3(Value, Value, Value),
     /// A VOP3 three-source binary16 maximum.
@@ -484,15 +543,36 @@ enum Op {
         sampler_index: u8,
     },
     // PHOENIX_V55_OPERANDS: implicit derivatives are evaluated by the fragment pipeline.
-    Sample2dImplicit { u: Value, v: Value, texture_index: u8, sampler_index: u8 },
+    Sample2dImplicit {
+        u: Value,
+        v: Value,
+        texture_index: u8,
+        sampler_index: u8,
+    },
     // V77-D: NSA2 implicit-LOD sample of a 2D-array texture.
-    Sample2dArray { u: Value, v: Value, array: Value, texture_index: u8, sampler_index: u8 },
+    Sample2dArray {
+        u: Value,
+        v: Value,
+        array: Value,
+        texture_index: u8,
+        sampler_index: u8,
+    },
     // PHOENIX_V70_IMAGE_LOAD: integer texel read (MIMG image_load), no
     // sampler or filtering; coordinates are raw texel indices.
-    TexelLoad { u: Value, v: Value, slice: Option<Value>, texture_index: u8 },
+    TexelLoad {
+        u: Value,
+        v: Value,
+        slice: Option<Value>,
+        texture_index: u8,
+    },
     /// PHOENIX_V70_DIM5_ARRAY: TFE fail flag for a 2D-array texel load
     /// (1.0 when any coordinate is out of bounds, else 0.0).
-    TexelLoadFail { u: Value, v: Value, slice: Value, texture_index: u8 },
+    TexelLoadFail {
+        u: Value,
+        v: Value,
+        slice: Value,
+        texture_index: u8,
+    },
     // PHOENIX_V70_EXEC_CMP: per-lane integer equality predicate (1.0/0.0),
     // the s_cmp/v_cmp EXEC-mask form consumed by BranchExecZero regions.
     IntEquality(Value, Value),
@@ -534,7 +614,9 @@ impl StageIr {
 /// receive one color from buffer 1. Each buffer contains one float4 per
 /// vertex. Pixel VGPRs 0 and 1 are reserved for the I and J barycentric
 /// coordinates. Adjacent interpolation pairs for PARAM0 lower to Metal's
-/// center-perspective interpolation under this ABI. Vertex FP32 addition and
+/// center-perspective interpolation under this ABI. Single-phase P0
+/// parameter reads (`v_interp_mov_f32`, selector 2) lower to flat
+/// interpolation of that attribute. Vertex FP32 addition and
 /// multiplication use separate operations and require the backend's safe and
 /// precise Metal math modes.
 pub fn compile_graphics(
@@ -576,9 +658,15 @@ pub fn compile_graphics_with_stage_abi(
     validate_graphics_abi(vertex_abi)?;
     validate_graphics_abi(pixel_abi)?;
     for cb in &pixel_abi.constant_buffers {
-        if vertex_abi.vertex_buffers.iter().any(|v| v.slot == cb.slot) ||
-            vertex_abi.constant_buffers.iter().any(|v| v.slot == cb.slot && v.size != cb.size) {
-            return Err(CompileError::GraphicsAbi { reason: "stage buffer slot collision" });
+        if vertex_abi.vertex_buffers.iter().any(|v| v.slot == cb.slot)
+            || vertex_abi
+                .constant_buffers
+                .iter()
+                .any(|v| v.slot == cb.slot && v.size != cb.size)
+        {
+            return Err(CompileError::GraphicsAbi {
+                reason: "stage buffer slot collision",
+            });
         }
     }
     let synthetic = vertex_abi.is_synthetic() && pixel_abi.is_synthetic();
@@ -654,13 +742,50 @@ pub fn compile_graphics_with_stage_abi(
             reason: "vertex PARAM0-7 exports do not cover pixel interpolation attributes",
         });
     }
+    // Flat single-phase reads (v_interp_mov_f32 P0, the first-vertex
+    // parameter) interpolate flat; p1/p2 pairs interpolate with
+    // perspective correction. The same attribute must not be read both
+    // ways: one Metal qualifier cannot describe it. (No SPI/interp-mode
+    // record is plumbed into this compiler: GraphicsAbi carries no such
+    // field, so the read form in the pixel stream is the mode signal
+    // available here.)
+    let mut flat_attributes = 0u16;
+    let mut perspective_attributes = 0u16;
+    for node in &pixel_decoded {
+        match node.instruction {
+            Instruction::Interpolate {
+                phase: InterpolationPhase::First,
+                attribute,
+                ..
+            } if attribute <= 7 => perspective_attributes |= 1 << attribute,
+            Instruction::InterpolateMove {
+                parameter: 2,
+                attribute,
+                ..
+            } if attribute <= 7 => flat_attributes |= 1 << attribute,
+            _ => {}
+        }
+    }
+    if flat_attributes & perspective_attributes != 0 {
+        return Err(CompileError::GraphicsLink {
+            reason: "pixel attribute is read with both flat and perspective interpolation",
+        });
+    }
     let interpolates = interpolated_attributes != 0;
-    let uses_barycentric = pixel.values.iter().any(|(_, op)| matches!(op, Op::Barycentric(_)));
-
-    let has_sampling = pixel
+    let uses_barycentric = pixel
         .values
         .iter()
-        .any(|(_, op)| matches!(op, Op::Sample2d { .. } | Op::Sample2dImplicit { .. } | Op::Sample2dArray { .. } | Op::TexelLoad { .. }));
+        .any(|(_, op)| matches!(op, Op::Barycentric(_)));
+
+    let has_sampling = pixel.values.iter().any(|(_, op)| {
+        matches!(
+            op,
+            Op::Sample2d { .. }
+                | Op::Sample2dImplicit { .. }
+                | Op::Sample2dArray { .. }
+                | Op::TexelLoad { .. }
+        )
+    });
 
     let mut disassembly = String::new();
     for (name, instructions) in [("vertex", vertex_decoded), ("pixel", pixel_decoded)] {
@@ -720,8 +845,14 @@ pub fn compile_graphics_with_stage_abi(
         msl.push_str(super::FLOAT_INT_HELPERS);
         msl.push('\n');
     }
-    if [&vertex,&pixel].iter().any(|stage|stage.values.iter().any(|(_,op)|matches!(op,Op::IntegerBinary(VectorBinary::CvtPkrtzF16F32,_,_)))){
-        msl.push_str(super::PKRTZ_HELPERS);msl.push('\n');
+    if [&vertex, &pixel].iter().any(|stage| {
+        stage
+            .values
+            .iter()
+            .any(|(_, op)| matches!(op, Op::IntegerBinary(VectorBinary::CvtPkrtzF16F32, _, _)))
+    }) {
+        msl.push_str(super::PKRTZ_HELPERS);
+        msl.push('\n');
     }
     if uses_dots(&vertex) || uses_dots(&pixel) {
         msl.push_str(super::DOT_HELPERS);
@@ -730,9 +861,18 @@ pub fn compile_graphics_with_stage_abi(
     msl.push_str("struct VertexOutput {\n    float4 position [[position]];\n");
     for (index, export) in vertex.parameters.iter().enumerate() {
         if export.is_some() {
+            // Flat attributes carry Metal's `flat` interpolation
+            // qualifier; all others keep center-perspective. Syntax
+            // verified against the on-machine Metal compiler, which
+            // accepts `[[user(locnN), flat]]` on a stage-in varying.
+            let qualifier = if flat_attributes & (1 << index) != 0 {
+                "flat"
+            } else {
+                "center_perspective"
+            };
             let _ = writeln!(
                 msl,
-                "    float4 parameter{index} [[user(locn{index}), center_perspective]];"
+                "    float4 parameter{index} [[user(locn{index}), {qualifier}]];"
             );
         }
     }
@@ -807,7 +947,11 @@ pub fn compile_graphics_with_stage_abi(
                 .values
                 .iter()
                 .filter_map(|(_, op)| match op {
-                    Op::TexelLoad { slice: Some(_), texture_index, .. } => Some(*texture_index),
+                    Op::TexelLoad {
+                        slice: Some(_),
+                        texture_index,
+                        ..
+                    } => Some(*texture_index),
                     Op::TexelLoadFail { texture_index, .. } => Some(*texture_index),
                     Op::Sample2dArray { texture_index, .. } => Some(*texture_index),
                     _ => None,

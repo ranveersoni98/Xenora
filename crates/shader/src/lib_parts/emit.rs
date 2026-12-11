@@ -1100,11 +1100,63 @@ fn float_arithmetic(left: &str, symbol: &str, right: &str) -> String {
 /// operand zero, so a zero input wins even against NaN or infinity. The guide
 /// does not pin the exact zero sign; the lowering keeps the multiplication
 /// sign bit, and the independent tests do not treat that sign as specified.
+///
+/// The dual mask test differs from a plain multiply exactly when one operand
+/// is zero and the other is infinite or NaN, which proves three sound
+/// elisions. Both operands finite: plain multiply, because a zero times a
+/// finite operand is the same signed zero the mask test forces. One operand
+/// finite: keep only that operand's test, because when it is nonzero a zero
+/// other operand still yields that signed zero from the plain product;
+/// keeping only the unproven operand's test would be unsound (zero times
+/// NaN must stay zero). Neither proven: the dual test, unchanged.
+///
+/// Operands reach this layer as MSL expression strings, so the only sound
+/// finiteness proof available here is a literal with a non-all-ones
+/// exponent (`finite_f32_literal_bits`); SSA names carry no definition here.
 fn legacy_multiply_expression(left: &str, right: &str) -> String {
-    format!(
-        "(({left} & 0x7fffffffu) == 0u || ({right} & 0x7fffffffu) == 0u) ? (({left} ^ {right}) & 0x80000000u) : {}",
-        float_arithmetic(left, "*", right)
-    )
+    let product = float_arithmetic(left, "*", right);
+    match (
+        finite_f32_literal_bits(left),
+        finite_f32_literal_bits(right),
+    ) {
+        (Some(_), Some(_)) => product,
+        (Some(_), None) => format!(
+            "(({left} & 0x7fffffffu) == 0u) ? (({left} ^ {right}) & 0x80000000u) : {product}"
+        ),
+        (None, Some(_)) => format!(
+            "(({right} & 0x7fffffffu) == 0u) ? (({left} ^ {right}) & 0x80000000u) : {product}"
+        ),
+        (None, None) => format!(
+            "(({left} & 0x7fffffffu) == 0u || ({right} & 0x7fffffffu) == 0u) ? (({left} ^ {right}) & 0x80000000u) : {product}"
+        ),
+    }
+}
+
+/// The bits of `value` when it is exactly a generated `0x........u` uint
+/// literal naming a finite binary32 (exponent not all ones), optionally
+/// under identity parentheses or `as_type<uint>(...)` wraps. Anything else
+/// (SSA names, compound expressions) returns `None`: no finiteness proof is
+/// attempted on derived-value expression text.
+fn finite_f32_literal_bits(value: &str) -> Option<u32> {
+    let mut inner = value;
+    loop {
+        if inner.len() >= 2 && inner.starts_with('(') && inner.ends_with(')') {
+            inner = &inner[1..inner.len() - 1];
+        } else if let Some(rest) = inner
+            .strip_prefix("as_type<uint>(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            inner = rest;
+        } else {
+            break;
+        }
+    }
+    let hex = inner.strip_prefix("0x")?.strip_suffix('u')?;
+    if hex.len() != 8 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bits = u32::from_str_radix(hex, 16).ok()?;
+    (bits & 0x7f80_0000 != 0x7f80_0000).then_some(bits)
 }
 
 /// Guide 12.7 V_MIN_F32 (page 132) and V_MAX_F32 (page 133) on the register

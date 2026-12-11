@@ -326,10 +326,21 @@ impl Scheduler {
                 rip: report.main.rip,
             });
         }
+        if !notifying
+            && let Err(reason) = self.pump_graphics(memory)
+        {
+            return Turn::Stop(Outcome::Fault {
+                thread: main_id,
+                reason,
+                rip: report.main.rip,
+            });
+        }
         if !notifying && let Some(outcome) = self.wake(engine, memory, main_id, budget, report) {
             return Turn::Stop(outcome);
         }
         let Some(id) = self.next_ready() else {
+            // When not notifying, the graphics pump above and the wake
+            // retries have already run this turn without freeing a waiter.
             // A spent budget may have left waiters untried, and must not sleep.
             if report.instructions >= budget {
                 return Turn::Continue;
@@ -377,6 +388,37 @@ impl Scheduler {
                 Turn::Continue
             }
         }
+    }
+
+    /// Advance suspended V33/V36 graphics jobs at a turn boundary.
+    ///
+    /// A job can become runnable without any service call: a thread may
+    /// spin in guest code on a guest-memory cell a suspended job writes
+    /// once its `WaitValue` is satisfied, and observe the write only if a
+    /// pump runs. Pumping before `wake` also covers the all-blocked case:
+    /// `idle` can declare deadlock only after this pump and the wake
+    /// retries following it in the same turn found no runnable thread.
+    /// Each pump already runs until a pass makes no progress, so one call
+    /// is maximal up to its internal bound.
+    ///
+    /// This advances fence completion inside the graphics context but does
+    /// not write slot-12 completed-value cells; those addresses live in the
+    /// D3D12 object table and only fence service calls sync them. A thread
+    /// blocked in a fence or wait service still observes the new completion
+    /// when `wake` re-dispatches that service.
+    fn pump_graphics(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
+        let mut graphics = self.state.graphics.lock().expect("guest graphics state");
+        // Same sentinel and logging as the fence service boundaries. Their
+        // `FAULT` constant is module-private to `d3d12_device`.
+        graphics.phoenix_v33_pump(memory).map_err(|error| {
+            eprintln!("[PHOENIX-V33-PUMP] {error:?}");
+            ExitReason::IllegalInstruction(0xfe)
+        })?;
+        graphics.phoenix_v36_pump(memory).map_err(|error| {
+            eprintln!("[PHOENIX-V36-PUMP] {error:?}");
+            ExitReason::IllegalInstruction(0xfe)
+        })?;
+        Ok(())
     }
 
     fn cix_snapshot(&self, phase: &str, main_id: u32, report: &ScheduleReport) {

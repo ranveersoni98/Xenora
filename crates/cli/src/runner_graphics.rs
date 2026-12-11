@@ -755,6 +755,7 @@ fn install_metal_backend(
                         },
                         draw.stencil_state,
                         draw.stencil_reference,
+                        draw.blend_factor,
                     )
                     .map_err(backend_error);
             }
@@ -773,6 +774,7 @@ fn install_metal_backend(
                         draw.clear_color,
                         draw.initial_pixels,
                         xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
+                        draw.blend_factor,
                     )
                     .map_err(backend_error);
             }
@@ -790,6 +792,7 @@ fn install_metal_backend(
                     draw.clear_color,
                     draw.initial_pixels,
                     xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
+                    draw.blend_factor,
                 )
                 .map_err(backend_error)
         },
@@ -1692,6 +1695,13 @@ fn phoenix_v371_native_blend(
             8 => F::OneMinusDestinationAlpha,
             9 => F::DestinationColor,
             10 => F::OneMinusDestinationColor,
+            // D3D12 BLEND_FACTOR/INV_BLEND_FACTOR use the vec4 blend
+            // constant, which is exactly Metal's blend color.
+            12 => F::BlendColor,
+            13 => F::OneMinusBlendColor,
+            // Everything else stays an error, including SRC_ALPHA_SAT (11)
+            // (unmapped here) and the dual-source SRC1_*/INV_SRC1_* factors
+            // (14-17), which have no Metal equivalent.
             _ => return Err(GraphicsError::InvalidDescriptor),
         })
     };

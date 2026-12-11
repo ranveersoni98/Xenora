@@ -4,8 +4,10 @@
 //!
 //! Wraps Metal binary archives with explicit file-hygiene validation (leaf
 //! symlink refusal, regular-file checks, `MAX_ARCHIVE_BYTES` caps, atomic
-//! temp-file + rename persistence) and explicit `MTL_SHADER_VALIDATION` mode
-//! matching so cached pipelines never silently cross validation configurations.
+//! temp-file + rename persistence with a `sync_all` of the serialized file
+//! before the rename and rejection of zero-length output) and explicit
+//! `MTL_SHADER_VALIDATION` mode matching so cached pipelines never silently
+//! cross validation configurations.
 
 use std::fs;
 use std::path::Path;
@@ -24,6 +26,16 @@ use crate::compute::MetalError;
 
 /// Upper bound on serialized `MTLBinaryArchive` files accepted or written.
 pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum number of binary archives that may be attached at once.
+///
+/// This is a local Xenora policy bound, not an Apple-derived limit: Apple
+/// publishes no numeric maximum for the archive array passed to
+/// `MTLPipelineDescriptor::setBinaryArchives`. Sixty-four bounds accidental
+/// unbounded shard fan-out (and the per-pipeline-build lookup cost that
+/// grows with shard count) while leaving ample headroom over current shard
+/// counts.
+pub const MAX_ATTACHED_BINARY_ARCHIVES: usize = 64;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -278,6 +290,12 @@ impl PipelineBinaryArchive {
     }
 
     /// Atomically serializes this archive to `path` via a sibling temp file and rename.
+    ///
+    /// The serialized temp file is flushed to storage with `sync_all`
+    /// (parent-directory fsync is best-effort) before the rename replaces
+    /// `path`, so a crash cannot expose a renamed-but-unsynced or partially
+    /// written archive. Zero-length serialized output is rejected as an
+    /// error rather than installed at `path`.
     pub fn save_to_path(&mut self, path: &Path) -> Result<u64, MetalError> {
         let _ = inspect_leaf_path(path, "save_binary_archive")?;
         let parent = path
@@ -348,16 +366,25 @@ impl PipelineBinaryArchive {
             }
         };
 
-        if written_len > MAX_ARCHIVE_BYTES {
+        if let Err(error) = validate_serialized_archive_len(written_len) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+
+        // Flush the serialized bytes to storage before the rename so the
+        // replacement at `path` is never a renamed-but-unsynced file.
+        if let Err(error) = fs::OpenOptions::new()
+            .write(true)
+            .open(&temp_path)
+            .and_then(|file| file.sync_all())
+        {
             let _ = fs::remove_file(&temp_path);
             return Err(MetalError::new(
                 "save_binary_archive",
-                format!(
-                    "serialized archive ({written_len} bytes) exceeds {}-byte bound",
-                    MAX_ARCHIVE_BYTES
-                ),
+                format!("failed to sync serialized archive: {error}"),
             ));
         }
+        sync_parent_dir_best_effort(parent);
 
         fs::rename(&temp_path, path).map_err(|error| {
             let _ = fs::remove_file(&temp_path);
@@ -366,8 +393,58 @@ impl PipelineBinaryArchive {
                 format!("failed to replace archive file: {error}"),
             )
         })?;
+        // Best-effort: make the rename itself durable where the filesystem
+        // supports directory fsync.
+        sync_parent_dir_best_effort(parent);
         self.stats.save_count = self.stats.save_count.saturating_add(1);
         Ok(written_len)
+    }
+}
+
+/// Validates the length of a serialized archive temp file: zero-length
+/// output (an empty or truncated serialization) and output above
+/// [`MAX_ARCHIVE_BYTES`] are errors.
+fn validate_serialized_archive_len(written_len: u64) -> Result<(), MetalError> {
+    if written_len == 0 {
+        return Err(MetalError::new(
+            "save_binary_archive",
+            "serialized archive is empty (0 bytes)",
+        ));
+    }
+    if written_len > MAX_ARCHIVE_BYTES {
+        return Err(MetalError::new(
+            "save_binary_archive",
+            format!(
+                "serialized archive ({written_len} bytes) exceeds {}-byte bound",
+                MAX_ARCHIVE_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an attach request against the local
+/// [`MAX_ATTACHED_BINARY_ARCHIVES`] policy bound. Zero is allowed: an empty
+/// attach detaches every archive.
+pub(crate) fn validate_attached_archive_count(count: usize) -> Result<(), MetalError> {
+    if count > MAX_ATTACHED_BINARY_ARCHIVES {
+        return Err(MetalError::new(
+            "attach_binary_archives",
+            format!(
+                "attached archive count ({count}) exceeds {}-archive local policy bound",
+                MAX_ATTACHED_BINARY_ARCHIVES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Best-effort fsync of a directory so a preceding temp-file write or rename
+/// in it is durable on filesystems that support directory fsync. Errors are
+/// ignored: not every filesystem permits opening or syncing a directory.
+fn sync_parent_dir_best_effort(parent: &Path) {
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
 }
 
@@ -459,7 +536,10 @@ fn path_to_file_url(path: &Path, op: &'static str) -> Result<Retained<NSURL>, Me
 
 #[cfg(test)]
 mod tests {
-    use super::{BinaryArchiveStats, fnv1a_64, shard_index};
+    use super::{
+        BinaryArchiveStats, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES, fnv1a_64,
+        shard_index, validate_attached_archive_count, validate_serialized_archive_len,
+    };
 
     #[test]
     fn fnv1a_64_matches_published_vectors() {
@@ -486,6 +566,23 @@ mod tests {
         for hash in [0_u64, 1, 42, u64::MAX] {
             assert!(shard_index(hash, 5) < 5);
         }
+    }
+
+    #[test]
+    fn serialized_len_rejects_empty_and_oversized_output() {
+        assert!(validate_serialized_archive_len(0).is_err());
+        assert!(validate_serialized_archive_len(1).is_ok());
+        assert!(validate_serialized_archive_len(MAX_ARCHIVE_BYTES).is_ok());
+        assert!(validate_serialized_archive_len(MAX_ARCHIVE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn attached_count_enforces_local_policy_bound() {
+        // Zero detaches all archives and stays valid; the bound itself is
+        // allowed and anything above it is rejected.
+        assert!(validate_attached_archive_count(0).is_ok());
+        assert!(validate_attached_archive_count(MAX_ATTACHED_BINARY_ARCHIVES).is_ok());
+        assert!(validate_attached_archive_count(MAX_ATTACHED_BINARY_ARCHIVES + 1).is_err());
     }
 
     #[test]

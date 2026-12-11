@@ -422,6 +422,19 @@ pub struct MetalPresenter {
     /// Read once at construction from `XENORA_PRESENT_30HZ_PACING`
     /// (`"1"` enables timed presentation); never re-read per frame.
     present_30hz_pacing: bool,
+    /// A `CAMetalDisplayLink` is currently driving this presenter. Set by
+    /// the (future) window-loop integration via
+    /// [`Self::set_display_link_active`] when the link is attached, cleared
+    /// when it is invalidated. While set, the finish path must never use a
+    /// timed present: `presentDrawable:afterMinimumDuration:` (and
+    /// `presentDrawable:atTime:`) assert under an active display link, so
+    /// the presentation is refused (logged once) and the plain
+    /// `presentDrawable:` path is taken instead.
+    display_link_active: bool,
+    /// Whether the refusal of timed pacing under an active display link has
+    /// already been logged for the current activation; reset when the flag
+    /// is cleared so a later activation logs again.
+    display_link_timed_pacing_refused: bool,
     /// MetalFX mode for this presenter, read once at construction from
     /// `XENORA_METALFX` (like `present_30hz_pacing`) and then replaced by
     /// [`Self::set_post_processor`] / [`Self::set_metalfx_mode`] when the
@@ -578,6 +591,8 @@ impl NativeCompute {
             presented_timing: Arc::new(PresentedTiming::new()),
             present_30hz_pacing: std::env::var_os("XENORA_PRESENT_30HZ_PACING")
                 .is_some_and(|value| value == "1"),
+            display_link_active: false,
+            display_link_timed_pacing_refused: false,
             metalfx_mode: metalfx_mode_from_env(),
             spatial_stage: MetalFxSpatialStage::new(),
         })
@@ -635,6 +650,29 @@ impl MetalPresenter {
     #[must_use]
     pub const fn metalfx_mode(&self) -> MetalFxMode {
         self.metalfx_mode
+    }
+
+    /// Mark whether a `CAMetalDisplayLink` is currently driving this
+    /// presenter (default `false`).
+    ///
+    /// While active, [`PresentFrame::finish`] / `finish_and_wait` refuse the
+    /// `XENORA_PRESENT_30HZ_PACING` timed present (`presentDrawable:
+    /// afterMinimumDuration:` asserts under a display link), log the refusal
+    /// once per activation, and fall back to plain `presentDrawable:`. With
+    /// the flag clear, the construction-time pacing setting applies exactly
+    /// as before. The caller must pair activation with actually attaching
+    /// the link, and clear it when the link is invalidated.
+    pub fn set_display_link_active(&mut self, active: bool) {
+        self.display_link_active = active;
+        if !active {
+            self.display_link_timed_pacing_refused = false;
+        }
+    }
+
+    /// Whether a `CAMetalDisplayLink` is currently driving this presenter.
+    #[must_use]
+    pub const fn display_link_active(&self) -> bool {
+        self.display_link_active
     }
 
     /// Ensure the reusable cached source texture in slot `(sequence - 1) % 3`
@@ -855,6 +893,109 @@ impl MetalPresenter {
                 sequence,
                 texture,
                 drawable,
+                command,
+            })
+        })
+    }
+
+    /// Acquire the next frame from a caller-supplied drawable instead of
+    /// calling `nextDrawable` on the layer.
+    ///
+    /// This is the `CAMetalDisplayLink` companion to [`Self::acquire_frame`]:
+    /// a display-link callback must draw into `update.drawable()` and never
+    /// call `nextDrawable` there (the link already vends the drawable for
+    /// that tick). The bounded frames-in-flight retirement, command-buffer
+    /// creation and sequence-event wait mirror `acquire_frame` exactly; the
+    /// layer/device validation is mirrored too, except
+    /// `allowsNextDrawableTimeout`, which only governs the `nextDrawable`
+    /// call this method skips. The supplied drawable must belong to this
+    /// presenter's layer and its texture must match the configured device,
+    /// `LAYER_PIXEL_FORMAT` and extent, or acquisition fails without
+    /// consuming the sequence number. Headless presenters have no layer to
+    /// supply a drawable, so they refuse it rather than silently falling
+    /// back to the ring.
+    ///
+    /// The drawable is `CAMetalDrawable`, not plain `MTLDrawable`:
+    /// `CAMetalDisplayLinkUpdate::drawable()` returns that type, `MTLDrawable`
+    /// exposes no `texture()` to validate against, and it is the type
+    /// [`PresentFrame`] stores. `&mut self` (not `&self`) matches
+    /// `acquire_frame`, because the returned frame borrows the presenter
+    /// mutably. Callers driving a real display link must also call
+    /// [`Self::set_display_link_active`] so the finish path refuses timed
+    /// presents; this method deliberately does not set that flag itself.
+    pub fn acquire_frame_with_drawable(
+        &mut self,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    ) -> Result<PresentFrame<'_>, MetalError> {
+        autoreleasepool(|_| {
+            let sequence = self.next_sequence;
+            if sequence > MAX_PRESENT_FRAMES_IN_FLIGHT as u64 {
+                let required = sequence - MAX_PRESENT_FRAMES_IN_FLIGHT as u64;
+                self.retire_through(required)?;
+            }
+            if self.width == 0 || self.height == 0 {
+                return Err(MetalError::new(
+                    "acquire_frame_with_drawable",
+                    "zero-sized layer has no drawable",
+                ));
+            }
+
+            let command = self.queue.commandBuffer().ok_or_else(|| {
+                MetalError::new(
+                    "commandBuffer",
+                    "presentation command buffer creation failed",
+                )
+            })?;
+            // Commands on a queue may overlap: each presentation depends on
+            // the prior event signal so a later sequence cannot bypass it.
+            if sequence > 1 {
+                command.encodeWaitForEvent_value((*self.event).as_ref(), sequence - 1);
+            }
+            let (texture, retained_drawable) = match &mut self.target {
+                PresentTarget::Headless { .. } => {
+                    return Err(MetalError::new(
+                        "acquire_frame_with_drawable",
+                        "headless presenter has no CAMetalLayer drawable; \
+                         use acquire_frame for the texture ring",
+                    ));
+                }
+                PresentTarget::Layer { layer } => {
+                    if layer.device().is_none_or(|device| {
+                        !std::ptr::eq(Retained::as_ptr(&device), &*self.device)
+                    }) || layer.pixelFormat() != LAYER_PIXEL_FORMAT
+                    {
+                        return Err(MetalError::new(
+                            "acquire_frame_with_drawable",
+                            "layer no longer has the configured device or format",
+                        ));
+                    }
+                    let drawable_layer = drawable.layer();
+                    if !std::ptr::eq(&*drawable_layer, &**layer) {
+                        return Err(MetalError::new(
+                            "acquire_frame_with_drawable",
+                            "drawable does not belong to this presenter's layer",
+                        ));
+                    }
+                    let texture = drawable.texture();
+                    if !std::ptr::eq(Retained::as_ptr(&texture.device()), &*self.device)
+                        || texture.pixelFormat() != LAYER_PIXEL_FORMAT
+                        || texture.width() != self.width
+                        || texture.height() != self.height
+                    {
+                        return Err(MetalError::new(
+                            "acquire_frame_with_drawable",
+                            "drawable does not match configured device, format or extent",
+                        ));
+                    }
+                    (texture, Message::retain(drawable))
+                }
+            };
+
+            Ok(PresentFrame {
+                presenter: self,
+                sequence,
+                texture,
+                drawable: Some(retained_drawable),
                 command,
             })
         })
@@ -1345,10 +1486,30 @@ impl PresentFrame<'_> {
                 // CAMetalDrawable implements MTLDrawable. Presenting through the
                 // command buffer orders presentation after the encoded render pass
                 // on Metal's submission timeline.
-                // Timed pacing is mutually exclusive with any future
-                // CAMetalDisplayLink path; `afterMinimumDuration:` needs
+                // Timed pacing is mutually exclusive with a CAMetalDisplayLink
+                // path: `presentDrawable:afterMinimumDuration:` (like
+                // `presentDrawable:atTime:`) asserts while a display link is
+                // active, so under an active link it is refused — logged once
+                // per activation — and the plain present is taken instead of
+                // ever reaching the timed selector. With no link active the
+                // construction-time `XENORA_PRESENT_30HZ_PACING` setting
+                // applies unchanged; `afterMinimumDuration:` needs
                 // macOS 10.15.4+, below Xenora's deployment target.
-                if self.presenter.present_30hz_pacing {
+                if self.presenter.present_30hz_pacing && self.presenter.display_link_active {
+                    if !self.presenter.display_link_timed_pacing_refused {
+                        self.presenter.display_link_timed_pacing_refused = true;
+                        eprintln!(
+                            "[presentation] refusing XENORA_PRESENT_30HZ_PACING timed \
+                             present while a CAMetalDisplayLink is active (timed \
+                             presents assert under a display link); falling back to \
+                             plain presentDrawable:"
+                        );
+                    }
+                }
+                if timed_pacing_allowed(
+                    self.presenter.present_30hz_pacing,
+                    self.presenter.display_link_active,
+                ) {
                     self.command
                         .presentDrawable_afterMinimumDuration(drawable.as_ref(), 1.0 / 30.0);
                 } else {
@@ -1378,6 +1539,15 @@ impl PresentFrame<'_> {
             })
         })
     }
+}
+
+/// Whether the timed (`presentDrawable:afterMinimumDuration:`) present path
+/// may be used for a frame: only when construction-time 30 Hz pacing was
+/// requested *and* no `CAMetalDisplayLink` is active, because timed presents
+/// assert under an active display link. Pure so the guard's truth table is
+/// testable without a GPU.
+fn timed_pacing_allowed(present_30hz_pacing: bool, display_link_active: bool) -> bool {
+    present_30hz_pacing && !display_link_active
 }
 
 /// Presenter MetalFX mode from `XENORA_METALFX`, read once at construction
@@ -1591,5 +1761,75 @@ mod tests {
         assert_eq!(presenter.metalfx_mode(), MetalFxMode::Spatial);
         presenter.set_post_processor(None);
         assert_eq!(presenter.metalfx_mode(), MetalFxMode::Off);
+    }
+
+    #[test]
+    fn display_link_guard_refuses_timed_pacing_only_when_link_active() {
+        // No pacing requested: plain present either way.
+        assert!(!timed_pacing_allowed(false, false));
+        assert!(!timed_pacing_allowed(false, true));
+        // Pacing requested: timed present only with no display link; an
+        // active link must refuse it (timed presents assert there).
+        assert!(timed_pacing_allowed(true, false));
+        assert!(!timed_pacing_allowed(true, true));
+    }
+
+    #[test]
+    fn display_link_active_defaults_false_and_setter_toggles() {
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
+        assert!(!presenter.display_link_active());
+        presenter.set_display_link_active(true);
+        assert!(presenter.display_link_active());
+        presenter.set_display_link_active(false);
+        assert!(!presenter.display_link_active());
+    }
+
+    #[test]
+    fn acquire_frame_with_drawable_validates_and_finishes() {
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let mut presenter = gpu.new_layer_presenter(4, 4).unwrap();
+        let layer = presenter.layer().expect("layer-backed presenter");
+        // A detached layer may report bounded drawable loss instead of
+        // vending one; there is then nothing to hand to the new path.
+        let Some(drawable) = layer.nextDrawable() else {
+            return;
+        };
+        // A headless presenter cannot supply a layer drawable: it must
+        // refuse rather than silently use its ring, and the refusal must
+        // not consume the sequence (the layer acquire below is sequence 1).
+        let mut headless = gpu.new_headless_presenter(4, 4).unwrap();
+        let Err(error) = headless.acquire_frame_with_drawable(drawable.as_ref()) else {
+            panic!("headless presenter accepted a layer drawable");
+        };
+        assert_eq!(error.operation, "acquire_frame_with_drawable");
+
+        let frame = presenter
+            .acquire_frame_with_drawable(drawable.as_ref())
+            .unwrap();
+        assert_eq!(frame.sequence(), 1);
+        frame.encode_clear([9, 8, 7, 255]).unwrap();
+        let presented = frame.finish_and_wait().unwrap();
+        assert_eq!(presented.sequence, 1);
+
+        // A drawable vended at the old extent must be refused after a
+        // resize, with the same extent message `acquire_frame` uses.
+        let Some(stale) = layer.nextDrawable() else {
+            return;
+        };
+        presenter.resize(8, 4).unwrap();
+        let Err(error) = presenter.acquire_frame_with_drawable(stale.as_ref()) else {
+            panic!("stale-extent drawable was accepted after resize");
+        };
+        assert_eq!(error.operation, "acquire_frame_with_drawable");
+        assert!(
+            error
+                .to_string()
+                .contains("drawable does not match configured device, format or extent")
+        );
     }
 }

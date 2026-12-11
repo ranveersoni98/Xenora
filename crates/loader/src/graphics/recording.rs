@@ -1494,6 +1494,34 @@ impl GraphicsContext {
         })
     }
 
+    pub(crate) fn create_sparse_texture_srv(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        bytes: u64,
+        format: u32,
+        dimension: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        if bytes == 0 || base.checked_add(bytes).is_none() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::SparseTextureSrv {
+                _address: base,
+                _bytes: bytes,
+                _format: format,
+                _dimension: dimension,
+            },
+            Some(device),
+        )
+    }
+
     /// Unified backing lookup for console texture raw SRVs: MSAA registry
     /// span, then generic resources by guest backing span.
     pub(crate) fn phoenix_find_backing_texture(

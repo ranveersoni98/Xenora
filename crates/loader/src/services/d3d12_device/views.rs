@@ -655,6 +655,7 @@ fn cxliii_create_raw_srv_x(
             }
             let slot =
                 decode_view_heap_slot(&o, state, a.rcx, a.r9).ok_or("texture raw SRV destination")?;
+            let dev_graphics = o.0.get(&a.rcx).map(|x| x.handle);
             let found = o.0.values().find_map(|obj| {
                 let info = obj.resource.as_ref()?;
                 let lo = info.upload?;
@@ -699,8 +700,35 @@ fn cxliii_create_raw_srv_x(
                 }
             };
             let Some((handle, relative)) = found else {
+                // No owning Xenora resource resolves, but the guest span
+                // may still be live heap memory (suballocation gap). Admit
+                // a sparse descriptor record ONLY over a verified live
+                // span; execution stays unsupported downstream.
+                let live_span = m.cxxviii_is_physical_span(base, end)
+                    || m.clxxvii_sparse_backing(base, end).is_some();
+                if live_span {
+                    if let Some(dev) = dev_graphics {
+                        state
+                            .graphics
+                            .lock()
+                            .unwrap()
+                            .create_sparse_texture_srv(
+                                dev,
+                                base,
+                                end,
+                                tex_format,
+                                read32(&view_desc, 4),
+                                CpuDescriptorHandle(a.r9),
+                            )
+                            .map_err(|_| "sparse texture SRV installation rejected")?;
+                        eprintln!(
+                            "[CXLIII-TEXRAW-SPARSE] tex={tex_width}x{tex_height} fmt={tex_format} base={base:#x} bytes={end:#x} slot={slot:?} execution=unsupported"
+                        );
+                        return Ok(());
+                    }
+                }
                 eprintln!(
-                    "[CXLIII-TEXRAW-REJECT] no placed texture contains base={base:#x} end=+{end:#x} tex={tex_width}x{tex_height} fmt={tex_format} nearest_uploads={:?}",
+                    "[CXLIII-TEXRAW-REJECT] no placed texture contains base={base:#x} end=+{end:#x} tex={tex_width}x{tex_height} fmt={tex_format} live_span={live_span} nearest_uploads={:?}",
                     near.iter().take(6).collect::<Vec<_>>()
                 );
                 return Err("texture raw SRV backing not found");

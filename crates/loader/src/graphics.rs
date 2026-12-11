@@ -7042,7 +7042,7 @@ impl GraphicsContext {
                 let (width, height) = TextureFormat::level_extent(width, height, level);
                 width.is_multiple_of(4) && height.is_multiple_of(4)
             });
-            if !all_aligned && mip_levels != full_chain {
+            if !all_aligned {
                 return Err(GraphicsError::Unsupported(
                     "BC1 size not a multiple of four",
                 ));

@@ -182,6 +182,18 @@ impl ModuleCatalog {
             .ok_or(DynamicModuleRegistrationError::CatalogUnavailable)?;
         modules.register_dynamic(registration)
     }
+
+    /// Track a package-owned image for thread notifications without taking
+    /// ownership of its process detach or image mapping.
+    pub(crate) fn register_package_module(
+        &self,
+        registration: DynamicModuleRegistration,
+    ) -> Result<u64, DynamicModuleRegistrationError> {
+        let modules = self
+            .get()
+            .ok_or(DynamicModuleRegistrationError::CatalogUnavailable)?;
+        modules.register_with_owner(registration, true)
+    }
 }
 
 /// Metadata for one prepared guest module admitted to the in-memory catalog.
@@ -278,6 +290,7 @@ pub(crate) enum ModulePhase {
 }
 
 struct DynamicModule {
+    package_owned: bool,
     thread_notifications_disabled: bool,
     phase: ModulePhase,
     ready_epoch: u64,
@@ -301,6 +314,13 @@ pub(crate) fn register_dynamic_module(
     registry
         .module_catalog
         .register_dynamic_module(registration)
+}
+
+pub(crate) fn register_package_module(
+    registry: &ImportRegistry,
+    registration: DynamicModuleRegistration,
+) -> Result<u64, DynamicModuleRegistrationError> {
+    registry.module_catalog.register_package_module(registration)
 }
 
 /// Modules that are loaded for as long as the process runs.

@@ -1,4 +1,33 @@
     #[test]
+    fn free_library_does_not_unload_package_owned_image() {
+        const BASE: u64 = 0x1_8004_0000;
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, 0x1000, MemoryPermissions::READ_EXECUTE)
+            .unwrap();
+        register_package_module(
+            &registry,
+            DynamicModuleRegistration {
+                name: "package.dll".into(),
+                base: BASE,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(free_library_service(&registry, &mut memory, BASE), 1);
+        let modules = registry.module_catalog.get().unwrap();
+        assert!(modules.is_dynamic_module(BASE));
+        assert!(modules.references.lock().unwrap().is_loaded(&memory, BASE));
+        assert!(memory.fetch_instruction_byte(BASE).is_ok());
+    }
+
+    #[test]
     fn dynamic_registration_rejects_collisions_and_out_of_image_exports() {
         const BASE: u64 = 0x1_8004_0000;
         const IMAGE_SIZE: u32 = 0x6000;

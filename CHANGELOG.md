@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Kept initial package images alive through package detach while retaining worker-thread notifications, and cleaned up package-owned catalog and TLS state after shutdown.
+
 - Fixed a barrier test fixture to map the guest memory containing its input record before writing it.
 - Corrected root-signature descriptor-range errors to report invalid arguments, and aligned synthetic loader tests with their documented allocation, query and execution contracts.
 

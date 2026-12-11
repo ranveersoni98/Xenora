@@ -99,6 +99,14 @@ impl Modules {
         &self,
         registration: DynamicModuleRegistration,
     ) -> Result<u64, DynamicModuleRegistrationError> {
+        self.register_with_owner(registration, false)
+    }
+
+    fn register_with_owner(
+        &self,
+        registration: DynamicModuleRegistration,
+        package_owned: bool,
+    ) -> Result<u64, DynamicModuleRegistrationError> {
         self.validate_dynamic_registration(&registration)?;
         let canonical_name = registration.name.to_ascii_lowercase();
         let base = registration.base;
@@ -112,6 +120,7 @@ impl Modules {
         dynamic.ready_epoch += 1;
         let ready_epoch = dynamic.ready_epoch;
         dynamic.modules.push(DynamicModule {
+            package_owned,
             thread_notifications_disabled: false,
             phase: ModulePhase::Ready,
             ready_epoch,
@@ -125,6 +134,11 @@ impl Modules {
         // One count is the batch's own reference, matching Windows per-load
         // counting; batch modules are no longer pinned process-resident.
         references.counts.insert(base, 1);
+        if package_owned {
+            // The package retains its initial images until its own detach
+            // sequence completes, even if guest references are released.
+            references.pinned.insert(base);
+        }
         dynamic.initialization_order.push(base);
         Ok(base)
     }

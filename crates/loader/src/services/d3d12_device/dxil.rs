@@ -565,7 +565,10 @@ fn dxil_method(
             Ok(0)
         }
         "ListDxilTopology" => {
-            if a.rdx != 4 {
+            // Console topologies: 4 triangle list, 6 triangle fan,
+            // 17 rectangles, 18 line loop, 19 quads, 20 quad strip — all
+            // execute as triangle lists (see cmd_set_primitive_topology).
+            if !matches!(a.rdx, 4 | 6 | 17 | 18 | 19 | 20) {
                 return Err(FAULT);
             }
             let mut g = state.graphics.lock().unwrap();

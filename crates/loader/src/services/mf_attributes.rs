@@ -362,7 +362,7 @@ fn attr_method(
             m.write_u32(a.r9, u32::from(equal)).map_err(fault)?;
             Ok(0)
         }
-        7 | 8 | 9 | 10 => {
+        7..=10 => {
             if a.r8 == 0 {
                 return Ok(E_POINTER);
             }
@@ -1549,7 +1549,7 @@ mod pcm {
                             Ok(0)
                         }
                         44 => {
-                            let removed: Vec<u64> = buffers.drain(..).collect();
+                            let removed: Vec<u64> = std::mem::take(buffers);
                             for buffer in removed {
                                 release(s, m, buffer)?;
                             }

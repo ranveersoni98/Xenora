@@ -238,15 +238,21 @@ const BINARY_ARCHIVE_SHARDS: usize = 16;
 /// source path completely unaffected. `XENORA_BINARY_ARCHIVE=0` disables
 /// silently (explicit opt-out).
 ///
-/// `finish` is idempotent: the first call saves-if-dirty and prints the one
-/// stats line; later calls still save-if-dirty (in case more functions were
-/// recorded after the first finish) but do not re-print stats. `Drop` saves
-/// only, never prints stats, and never panics by construction: every lock is
-/// poison-recovered with `into_inner` (matching the Metal backend), and the
-/// Metal calls used return `Result`/`()` instead of panicking.
+/// `finish` is idempotent: the first call saves-if-dirty, writes the
+/// drawn-pipelines summary (`drawn-summary.txt` beside the drawn manifest,
+/// see `write_drawn_summary`), and prints the one stats line; later calls
+/// still save-if-dirty and refresh the summary (in case more was recorded
+/// after the first finish) but do not re-print stats. `Drop` saves and
+/// writes the summary only when no successful summary write happened and
+/// the session saw GPU activity, never prints stats, and never panics by
+/// construction: every lock is poison-recovered with `into_inner`
+/// (matching the Metal backend), and the Metal calls used return
+/// `Result`/`()` instead of panicking.
 pub struct BinaryArchiveSession {
     gpu: Arc<NativeCompute>,
     shard_paths: Vec<PathBuf>,
+    summary_path: PathBuf,
+    summary_written: AtomicBool,
     last_saved_recorded: Mutex<u64>,
     finished: AtomicBool,
 }
@@ -324,6 +330,8 @@ impl BinaryArchiveSession {
             return None;
         }
         gpu.enable_drawn_pipeline_manifest(dir.join("drawn-pipelines.txt"));
+        let summary_path = dir.join("drawn-summary.txt");
+        Self::log_previous_drawn_summary(&summary_path);
         if std::env::var_os("XENORA_BINARY_ARCHIVE_STRICT").is_some_and(|value| value == "1") {
             gpu.set_fail_on_binary_archive_miss(true);
             eprintln!("[binary-archive] strict: fail-on-binary-archive-miss enabled");
@@ -331,6 +339,8 @@ impl BinaryArchiveSession {
         Some(Self {
             gpu: Arc::clone(gpu),
             shard_paths,
+            summary_path,
+            summary_written: AtomicBool::new(false),
             last_saved_recorded: Mutex::new(0),
             finished: AtomicBool::new(false),
         })
@@ -375,11 +385,130 @@ impl BinaryArchiveSession {
         }
     }
 
-    /// End the session: save-if-dirty, and print the one stats line on the
-    /// first call only (see the type-level idempotence note).
+    /// Logs the previous run's drawn-summary counts (the `key=value`
+    /// header lines) when a summary from an earlier run is present.
+    /// Silent when absent or unparseable; fail-open like the rest of the
+    /// session. Only the header is read (bounded lines), never the hash
+    /// lists.
+    fn log_previous_drawn_summary(summary_path: &std::path::Path) {
+        use std::io::BufRead as _;
+        let Ok(file) = std::fs::File::open(summary_path) else {
+            return;
+        };
+        let mut drawn = None;
+        let mut prepared = None;
+        let mut undrawn = None;
+        for line in std::io::BufReader::new(file).lines().take(32) {
+            let Ok(line) = line else { break };
+            if let Some(value) = line.strip_prefix("drawn_pipelines=") {
+                drawn = value.trim().parse::<u64>().ok();
+            } else if let Some(value) = line.strip_prefix("prepared_pipelines=") {
+                prepared = value.trim().parse::<u64>().ok();
+            } else if let Some(value) = line.strip_prefix("undrawn_pipelines=") {
+                undrawn = value.trim().parse::<u64>().ok();
+            }
+            if drawn.is_some() && prepared.is_some() && undrawn.is_some() {
+                break;
+            }
+        }
+        if let (Some(drawn), Some(prepared), Some(undrawn)) = (drawn, prepared, undrawn) {
+            eprintln!(
+                "[binary-archive] previous drawn-summary drawn_pipelines={drawn} prepared_pipelines={prepared} undrawn_pipelines={undrawn} path={}",
+                summary_path.display()
+            );
+        }
+    }
+
+    /// Writes the drawn-pipelines summary snapshot (`drawn-summary.txt`
+    /// in the archive directory, beside `drawn-pipelines.txt`): the
+    /// drawn/prepared/undrawn counts, the exact prepared-but-never-drawn
+    /// hash set (residency candidates for a later warm-up: a boot
+    /// enumeration prepares far more pipelines than any run draws from),
+    /// then one `drawn <hash>` line per drawn pipeline. Replaced
+    /// atomically (temporary beside the target, then rename) so the
+    /// previous run's summary stays readable until the new one is
+    /// complete. Plain file IO, so the `XENORA_BINARY_ARCHIVE_AUTOSAVE=0`
+    /// Metal-serialization kill-switch does not skip it. Fail-open: logs
+    /// and returns `false` on error. Returns whether it was written.
+    fn write_drawn_summary(&self) -> bool {
+        let drawn = self.gpu.drawn_pipeline_key_hashes();
+        let prepared_unique: std::collections::BTreeSet<u64> =
+            self.gpu.prepared_pipeline_key_hashes().into_iter().collect();
+        let undrawn: Vec<u64> = prepared_unique.difference(&drawn).copied().collect();
+        let aggregate = self.gpu.binary_archive_stats();
+        let opened_existing = self
+            .gpu
+            .binary_archives_stats()
+            .iter()
+            .any(|stats| stats.opened_existing);
+        let mut text = format!(
+            "# drawn-pipelines summary (one run, overwritten at finish)\n# device={}\nshards={}\nopened_existing={opened_existing}\ncompute_lookups={}\nrender_lookups={}\nrecorded_functions={}\ndrawn_pipelines={}\nprepared_pipelines={}\nprepared_unique_pipelines={}\nundrawn_pipelines={}\ndrawn_not_prepared={}\n# residency candidates: prepared but never drawn this run\n",
+            self.gpu.device_name(),
+            self.shard_paths.len(),
+            aggregate.map(|stats| stats.archive_lookups).unwrap_or(0),
+            aggregate.map(|stats| stats.render_lookups).unwrap_or(0),
+            aggregate.map(|stats| stats.recorded_functions).unwrap_or(0),
+            drawn.len(),
+            self.gpu.prepared_pipeline_cache_len(),
+            prepared_unique.len(),
+            undrawn.len(),
+            drawn.difference(&prepared_unique).count(),
+        );
+        for hash in &undrawn {
+            text.push_str(&format!("undrawn {hash:016x}\n"));
+        }
+        for hash in &drawn {
+            text.push_str(&format!("drawn {hash:016x}\n"));
+        }
+        let tmp_extension = format!("tmp-{}", std::process::id());
+        let tmp_path = self.summary_path.with_extension(&tmp_extension);
+        let written = std::fs::write(&tmp_path, &text)
+            .and_then(|()| std::fs::rename(&tmp_path, &self.summary_path));
+        match written {
+            Ok(()) => {
+                self.summary_written.store(true, Ordering::SeqCst);
+                true
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                eprintln!(
+                    "[binary-archive] drawn-summary write failed for {}: {error}",
+                    self.summary_path.display()
+                );
+                false
+            }
+        }
+    }
+
+    /// Drop backstop for `write_drawn_summary`: writes only when no
+    /// successful summary write happened yet and this session saw guest
+    /// activity (recorded functions, or any drawn pipeline). The
+    /// activity guard keeps a session dropped immediately after install
+    /// (no guest run yet) from overwriting the previous run's summary
+    /// with an empty one, while faulted runs that return before
+    /// `finish` still leave a summary (and the saved archives) behind.
+    fn write_drawn_summary_if_active(&self) {
+        if self.summary_written.load(Ordering::SeqCst) {
+            return;
+        }
+        let recorded = self
+            .gpu
+            .binary_archive_stats()
+            .map(|stats| stats.recorded_functions)
+            .unwrap_or(0);
+        if recorded == 0 && self.gpu.drawn_pipeline_key_hashes().is_empty() {
+            return;
+        }
+        let _ = self.write_drawn_summary();
+    }
+
+    /// End the session: save-if-dirty, write the drawn summary, and
+    /// print the one stats line on the first call only (see the
+    /// type-level idempotence note).
     pub fn finish(&self) {
         let already_finished = self.finished.swap(true, Ordering::SeqCst);
         self.save_if_dirty();
+        let summary_written = self.write_drawn_summary();
         if already_finished {
             return;
         }
@@ -399,15 +528,22 @@ impl BinaryArchiveSession {
             aggregate.map(|stats| stats.recorded_functions).unwrap_or(0),
             prepared.saturating_sub(drawn),
         );
+        eprintln!(
+            "[binary-archive] drawn-summary written={summary_written} path={}",
+            self.summary_path.display()
+        );
     }
 }
 
 impl Drop for BinaryArchiveSession {
     fn drop(&mut self) {
-        // Save-if-dirty only: no stats line, and no panic path (poison-
-        // recovered locks; Metal save/stats calls return instead of
-        // panicking).
+        // Save-if-dirty plus the summary backstop (see
+        // `write_drawn_summary_if_active`): no stats line, and no panic
+        // path (poison-recovered locks; Metal save/stats calls return
+        // instead of panicking; the summary write is plain file IO,
+        // logged on failure).
         self.save_if_dirty();
+        self.write_drawn_summary_if_active();
     }
 }
 

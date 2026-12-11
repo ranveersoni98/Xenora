@@ -297,9 +297,13 @@ where
         )));
         window.center();
         window.makeKeyAndOrderFront(None);
-        if config.fullscreen {
-            window.toggleFullScreen(None);
-        }
+        // A terminal-launched process is not necessarily the active app;
+        // fullscreen toggles (and key input) silently no-op until we are.
+        app.activate();
+        // Defer the startup fullscreen toggle to the first loop turn:
+        // toggling before the run loop services the window is ignored
+        // by AppKit on some macOS versions.
+        let mut pending_fullscreen = config.fullscreen;
 
         let initial_bounds = view.bounds();
         let initial_observed = retina_drawable_extent(
@@ -549,6 +553,12 @@ where
         let mut last_thermal_check = window_started;
 
         loop {
+            if pending_fullscreen {
+                pending_fullscreen = false;
+                app.activate();
+                window.toggleFullScreen(None);
+                eprintln!("[window] fullscreen requested at startup (key f toggles)");
+            }
             // Deadline-anchored wait (replaces the distantPast poll plus
             // 4 ms sleep, ~250 wakeups/s even when idle): when no packet
             // is queued, block in AppKit until the next event or the
@@ -631,7 +641,10 @@ where
                     match chars.to_string().as_str() {
                         "1" => apply_preset_without_restart(PresentationPreset::P1080),
                         "2" => apply_preset_without_restart(PresentationPreset::P1440),
-                        "f" | "F" => window.toggleFullScreen(None),
+                        "f" | "F" => {
+                            app.activate();
+                            window.toggleFullScreen(None);
+                        }
                         _ => {}
                     }
                 }

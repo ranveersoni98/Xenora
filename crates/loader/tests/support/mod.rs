@@ -176,6 +176,7 @@ impl Guest {
         let (bytes, _) = build_image(imports, routines);
         let pe = ParsedPe::parse(&bytes).unwrap();
         let mut memory = pe.load_into_memory(&bytes).unwrap().memory;
+        memory.set_main_image(BASE, 0x20000, BASE + u64::from(CODE_RVA));
         memory
             .map_region(SCRATCH, SCRATCH_LEN as usize, MemoryPermissions::READ_WRITE)
             .unwrap();

@@ -1028,10 +1028,29 @@ pub(crate) fn resolve_delay_loaded_api(
         state.set_last_error(teb, ERROR_INVALID_PARAMETER);
         return Ok(CallbackStart::Return(0));
     }
-    let Some(image) = registry
-        .image_size(memory, parent_base)
-        .and_then(|size| GuestImage::parse(memory, parent_base, size).ok())
-    else {
+    let Some(size) = registry.image_size(memory, parent_base) else {
+        state.set_last_error(teb, ERROR_INVALID_PARAMETER);
+        return Ok(CallbackStart::Return(0));
+    };
+    // The descriptor and thunk cells must live inside the parent image: a
+    // resolution driven by out-of-image memory would patch memory the image
+    // does not own, so the runtime refuses at the boundary instead of
+    // failing gracefully.
+    let inside = |at: u64, len: u64| {
+        at >= parent_base
+            && at
+                .checked_add(len - 1)
+                .is_some_and(|end| end < parent_base + u64::from(size))
+    };
+    if std::env::var_os("XENORA_PROBE").is_some() {
+        eprintln!(
+            "[probe] resolve parent={parent_base:#x} size={size:#x} desc={descriptor:#x} thunk={thunk:#x} flags={flags}"
+        );
+    }
+    if !inside(descriptor, 32) || !inside(thunk, 8) {
+        return Err(ExitReason::IllegalInstruction(0xfe));
+    }
+    let Some(image) = GuestImage::parse(memory, parent_base, size).ok() else {
         state.set_last_error(teb, ERROR_INVALID_PARAMETER);
         return Ok(CallbackStart::Return(0));
     };
@@ -1155,15 +1174,58 @@ fn delay_load_info(dll_name: u64, proc_name: u64) -> [u8; DELAYLOAD_INFO_SIZE] {
     info
 }
 
+/// Narrow ASCII name for the provisioned-hook consultation. Returns `None`
+/// when the bytes are not a printable bounded string, so real failure-info
+/// arguments never produce a spurious lookup key.
+fn provisioned_name(memory: &GuestMemory, address: u64) -> Option<String> {
+    let mut name = String::new();
+    for index in 0..260u64 {
+        let unit = memory.read_u8(address.checked_add(index)?).ok()?;
+        if unit == 0 {
+            return (!name.is_empty()).then_some(name);
+        }
+        if !(0x20..=0x7e).contains(&unit) {
+            return None;
+        }
+        name.push(char::from(unit));
+    }
+    None
+}
+
 /// Register the documented failure-hook export. It is a context service, like
 /// `kernel32.dll!RaiseException`, because it drives the exception dispatcher
-/// and never returns a value through the ordinary Win64 return slot.
-pub(crate) fn register(registry: &mut ImportRegistry) {
-    registry.register_context_service(
+/// and never returns a value through the ordinary Win64 return slot. A guest
+/// hook provisioned through the provider surface answers first: the entry is
+/// validated as executable memory and the service emulates the ordinary
+/// return the delayed-import helper expects.
+pub(crate) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    let st = Arc::clone(state);
+    registry.register_context_service_with(
         "kernel32.dll",
         "DelayLoadFailureHook",
         ServiceStatus::Partial,
-        delay_load_failure_hook,
+        move |args, cpu, memory| {
+            let provisioned = provisioned_name(memory, args.rcx).and_then(|dll| {
+                let proc = if args.rdx <= u64::from(u16::MAX) {
+                    format!("#{}", args.rdx)
+                } else {
+                    provisioned_name(memory, args.rdx)?
+                };
+                st.phoenix_delay_hook(&dll, &proc)
+            });
+            if let Some(entry) = provisioned {
+                memory
+                    .fetch_instruction_byte(entry)
+                    .map_err(ExitReason::MemoryFault)?;
+                let rsp = cpu.get(crate::cpu::Register::Rsp);
+                let ret = memory.read_u64(rsp).map_err(ExitReason::MemoryFault)?;
+                cpu.set(crate::cpu::Register::Rsp, rsp.wrapping_add(8));
+                cpu.rip = ret;
+                cpu.set(crate::cpu::Register::Rax, entry);
+                return Ok(());
+            }
+            delay_load_failure_hook(args, cpu, memory)
+        },
     );
     for module in [
         "kernelbase.dll",

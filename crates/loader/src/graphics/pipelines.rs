@@ -96,7 +96,7 @@ impl GraphicsContext {
     /// snapshot; otherwise an Arc clone. Semantics match the historical
     /// per-step deep clone (a guest-created pipeline between steps is
     /// visible from the next step because creation bumps the version).
-    pub(crate) fn rdna2_pipelines_snapshot_arc(
+    fn rdna2_pipelines_snapshot_arc(
         &mut self,
     ) -> Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>> {
         let version = self.rdna2_pipelines_version;

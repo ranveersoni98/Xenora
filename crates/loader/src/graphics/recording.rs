@@ -1475,6 +1475,37 @@ impl GraphicsContext {
         )
     }
 
+    /// Raw buffer view over a texture resource's backing (console
+    /// CreateRawSrvX with a TEXTURE2D description): the resource may live
+    /// in the MSAA registry instead of the generic resource store.
+    pub(crate) fn create_texture_raw_buffer_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if element_count == 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = self
+            .resources
+            .get(&resource)
+            .map(|r| r.device)
+            .or_else(|| self.phoenix_v16_msaa.get(&resource).map(|e| e.device))
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::RawBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
     pub(crate) fn create_raw_buffer_shader_resource_view(
         &mut self,
         resource: GraphicsHandle,

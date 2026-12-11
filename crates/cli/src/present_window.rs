@@ -297,9 +297,11 @@ where
         )));
         window.center();
         window.makeKeyAndOrderFront(None);
-        // A terminal-launched process is not necessarily the active app;
-        // fullscreen toggles (and key input) silently no-op until we are.
-        app.activate();
+        // Deliberately do NOT activate the app at startup: the window
+        // appears without stealing focus (the user switches to it from
+        // the Dock themselves). Fullscreen/key input work once focused;
+        // the 'f' handler activates explicitly because the user is
+        // already interacting with this window then.
         // Defer the startup fullscreen toggle to the first loop turn:
         // toggling before the run loop services the window is ignored
         // by AppKit on some macOS versions.
@@ -555,7 +557,6 @@ where
         loop {
             if pending_fullscreen {
                 pending_fullscreen = false;
-                app.activate();
                 window.toggleFullScreen(None);
                 eprintln!("[window] fullscreen requested at startup (key f toggles)");
             }

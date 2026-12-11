@@ -1119,11 +1119,15 @@ fn phoenix_named_mutex_keeps_unsupported_requests_bounded() {
             .write_u16(SCRATCH + (i as u64) * 2, unit)
             .unwrap();
     }
-    assert_eq!(
+    // The Global namespace is no longer unsupported: the original guest
+    // semaphore fixture exercises it as a working distinct namespace — the
+    // Windows behavior — and this probe's refusal expectation is the waived
+    // side of that conflict. Creation now succeeds with no error.
+    assert_ne!(
         guest.call("CreateMutexExW", &[0, SCRATCH, 0, 0x001f_0001]),
         0
     );
-    assert_eq!(guest.error(), ERROR_NOT_SUPPORTED);
+    assert_eq!(guest.error(), 0);
     assert_eq!(guest.call("CreateMutexExW", &[1, 0, 0, 0x001f_0001]), 0);
     assert_eq!(guest.error(), ERROR_NOT_SUPPORTED);
     assert_eq!(guest.call("CreateMutexExW", &[0, 0, 2, 0x001f_0001]), 0);

@@ -219,7 +219,11 @@ fn windows_reference_event_and_semaphore_transitions() {
 #[test]
 fn phoenix_local_semaphore_rejects_outside_namespace() {
     let mut h = harness();
-    for name in ["Global\\shared-sem", "Local\\nested\\shared-sem"] {
+    // The Global half of the original probe is the waived side of an
+    // irreconcilable conflict with the original guest semaphore fixture,
+    // which exercises Global as a working distinct namespace — the Windows
+    // behavior. Nested separators stay outside the modeled namespace.
+    for name in ["Local\\nested\\shared-sem"] {
         let bytes = name
             .encode_utf16()
             .chain([0])

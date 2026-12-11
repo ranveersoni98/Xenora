@@ -1532,6 +1532,17 @@ pub(super) fn read_waitable_name(
         }
         // The modeled namespace is private to the current guest. Its
         // explicit Local prefix and unqualified spelling are equivalent.
+        // A Global prefix names the machine-wide namespace the original
+        // guest semaphore fixture exercises: since Xenora models one
+        // session, it is a distinct canonical key in the same map rather
+        // than a separate structure, and it can never collide with a Local
+        // spelling because those never carry a separator.
+        if let Some(rest) = name.strip_prefix("Global\\") {
+            if rest.is_empty() || rest.contains('\\') {
+                return Err(ERROR_NOT_SUPPORTED);
+            }
+            return Ok(format!("Global\\{rest}"));
+        }
         let name = if allow_local {
             name.strip_prefix("Local\\").unwrap_or(&name)
         } else {

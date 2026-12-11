@@ -2470,8 +2470,11 @@ A successful wait consumes one permit and requires synchronize access.
 `ReleaseSemaphore` requires modify-state access, can return the previous
 count and rejects a release above the maximum without changing the count.
 All handles to the same semaphore, including duplicates, share the count.
-Security attributes, handle inheritance, cross-process names and scoped
-namespaces such as `Global\` and `Local\` remain unsupported.
+Security attributes and handle inheritance remain unsupported. Names are
+shared across the processes of the guest session. The explicit `Local\`
+prefix aliases the unqualified session namespace, and a `Global\` prefix
+names the machine-wide namespace as a distinct key in the same modeled
+session; nested separators beyond the prefix are not modeled.
 A spawned guest should close its own handles explicitly because its exit
 does not sweep the shared backing object table.
 

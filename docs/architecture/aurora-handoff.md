@@ -10,7 +10,7 @@ and gaps; the [evidence matrix](../research/aurora-evidence.csv) identifies
 unmeasured hypotheses. The [plan](aurora-performance-plan.md) and
 [work ledger](aurora-work-items.csv) identify ownership and required gates.
 The [exploratory baseline](../benchmarks/aurora/README.md) records an original
-LZ4 workload and its battery-powered samples. A paired battery-powered experiment is recorded there; it is limited to one synthetic pattern and is not protocol-compliant acceptance evidence.
+LZ4 workload and its battery-powered samples. Paired battery-powered experiments are recorded there; it covers three synthetic inputs and is not protocol-compliant acceptance evidence.
 
 Next: complete substantive research screening, coordinate streaming ownership, and expand testing of the measured hypothesis against original linked,
 independent, overlapping and malformed frames. CPU and memory results require
@@ -27,3 +27,5 @@ run workspace, GPU, mutation or sustained-render gates. No other worktree was mo
 - `cargo fmt --all -- --check` exited 1, reporting existing formatting differences in unrelated workspace files; raw output is `artifacts/aurora/fmt-workspace.log`. Workspace tests, full lint, native GPU and sustained rendering remain unrun. The probe executable and candidate executable were checked with `file`, `lipo -archs`, and `otool -L`: both are arm64 and list libz and libSystem.
 
 The initial integration base was `db2e368f20c1e4404aac36be3f2a5edcfbb2faf6`; integration commit `d36b9a180d0cd924c495623f9276710b3580814f` was subsequently merged. It changed loader graphics files outside this experiment. Recheck integration and affected tests before marking the draft ready.
+
+Further original mixed and noise fixture timings, one-process peak RSS, fixture hashes, and reproduction steps are recorded in the [benchmark note](../benchmarks/aurora/README.md). The noise comparison is inconclusive; no AC-and-idle acceptance or sustained result is claimed.

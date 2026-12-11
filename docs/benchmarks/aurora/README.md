@@ -20,7 +20,7 @@ Reproduce with:
 
 ```sh
 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=artifacts/aurora/target \
-  cargo run --locked --offline --release --manifest-path benchmarks/aurora/Cargo.toml
+  cargo run --locked --offline --release --manifest-path benchmarks/aurora/Cargo.toml --bin aurora-lz4-probe
 ```
 
 The original executable was built from identical probe source in ignored
@@ -60,3 +60,53 @@ fixture suggests a substantial improvement, but it is exploratory: the
 AC-and-idle protocol, other match patterns, peak RSS, independent acceptance
 and sustained behavior remain unverified. It is not a general throughput or
 game-performance claim.
+
+## Additional fixture shapes
+
+On the same battery-powered host, two original 4 MiB payloads were generated
+with Python 3.15.2 and seed `0xA0A0`: pseudorandom noise and alternating
+pseudorandom / 251-byte-period blocks. The latter was encoded with linked
+blocks; the linked flag alone does not prove a cross-block backreference. Both
+have 64 KiB block limits, content size and block checksums. `lz4 -t` passed for
+both; the probe also compared every decoded byte with the original payload.
+
+| Fixture | Baseline median of five run medians | Candidate median of five run medians | Run-median range baseline / candidate |
+| --- | ---: | ---: | --- |
+| Noise | 1.378 ms | 1.352 ms | 1.337–2.538 / 1.337–1.478 ms |
+| Mixed, linked flag | 2.037 ms | 1.073 ms | 2.019–2.121 / 1.043–1.600 ms |
+
+Each run had two warmups and ten measured samples, with five alternating
+process pairs per fixture. Noise is inconclusive within the observed spread.
+The mixed result is promising but remains a single synthetic input under
+noncompliant battery and load conditions. Single `/usr/bin/time -l` process
+measurements reported peak RSS of 14,352,384 bytes for both noise binaries and
+12,271,616 bytes for both mixed binaries. Those totals include input, expected
+output, allocator and runtime; they are not scratch usage or a memory profile.
+Raw timing and memory files are under `artifacts/aurora/compare/`.
+
+Recreate the fixtures with native ARM64 `lz4` 1.11.1 and Python 3.15.2:
+
+```sh
+python3 benchmarks/aurora/generate.py artifacts/aurora/compare
+lz4 -q -z -B4 -BI -BX --content-size --single-thread artifacts/aurora/compare/noise.raw artifacts/aurora/compare/noise.lz4
+lz4 -q -z -B4 -BD -BX --content-size --single-thread artifacts/aurora/compare/mixed.raw artifacts/aurora/compare/mixed.lz4
+lz4 -t artifacts/aurora/compare/noise.lz4
+lz4 -t artifacts/aurora/compare/mixed.lz4
+```
+
+SHA-256: noise raw `98baf45a17f3f618dbe11578b63d7d342b19e8758fabba17126d0d47fe71a794`,
+noise frame `767ee7879db54528f4a0253b22eccadb0af6257ba2dbe76275529fcd70cd46d8`,
+mixed raw `b7ab703a481c94c022101ac453f612843a990ad3681f386d074543ae250a4779`,
+mixed frame `79cd909c5c563c33535840427d04478e3f3de2345f405d1f904b73c9c10b912e`.
+
+`benchmarks/aurora/prepare-baseline.sh db2e368f20c1e4404aac36be3f2a5edcfbb2faf6 artifacts/aurora/fresh-baseline`
+reconstructs the baseline streaming source and identical file probe in a new
+directory. Its minimal standalone manifest disables optional Metal features;
+the source is from the given commit, but its packaging differs from the
+workspace. Build that probe with `CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=artifacts/aurora/fresh-baseline-target cargo build --offline --release --manifest-path artifacts/aurora/fresh-baseline/probe/Cargo.toml`.
+Build the candidate with `CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=artifacts/aurora/fresh-candidate-target cargo build --locked --offline --release --manifest-path benchmarks/aurora/Cargo.toml --bin files`.
+Run each resulting `release/files` with the same frame and raw payload paths,
+alternating order and retaining every printed sample. Baseline and candidate
+executables were both reported as arm64 by `file` and `lipo`; `otool -L` for
+the candidate listed libz and libSystem. Recheck architecture and host
+conditions for any new measurement.

@@ -1447,12 +1447,10 @@ fn uses_float_int(stage: &StageIr) -> bool {
 const GRAPHICS_SGPRS: usize = 106;
 
 fn scalar_index(register: u8) -> Result<usize, &'static str> {
-    // Descriptor SGPRs are protected dynamically by the overwrite/pending
-    // checks at binding and use sites, not by static range reservation.
-    if register <= 105 {
+    if (12..=105).contains(&register) {
         Ok(usize::from(register))
     } else {
-        Err("graphics special scalar registers are reserved")
+        Err("graphics scalar registers s0-s11 and special registers are reserved")
     }
 }
 
@@ -1862,7 +1860,7 @@ fn lift(
                         ))
                     }
                 } else {
-                    Err(error("source SGPR is not initialized by the graphics ABI"))
+                    Err(error("graphics scalar source is uninitialized"))
                 }
             }};
         }
@@ -2406,15 +2404,21 @@ fn lift(
                 dst,
                 src,
             } if !exporting => {
+                if let Err(reason) = scalar_index(dst) {
+                    return Err(error(reason));
+                }
                 let d = usize::from(dst);
-                if d > 105 || scalar_pending[d] {
+                if scalar_pending[d] {
                     return Err(error("V47 invalid or pending scalar MOV destination"));
                 }
                 let (value, immediate, from_buffer, computed) = match src {
                     xenora_decoder::ScalarSource::Immediate(bits) => {
                         (None, Some(bits), false, None)
                     }
-                    xenora_decoder::ScalarSource::Register(src) if src <= 105 => {
+                    xenora_decoder::ScalarSource::Register(src) => {
+                        if let Err(reason) = scalar_index(src) {
+                            return Err(error(reason));
+                        }
                         let r = usize::from(src);
                         if scalar_pending[r]
                             || (scalar_values[r].is_none()
@@ -2422,7 +2426,7 @@ fn lift(
                                 && scalar_computed[r].is_none())
                         {
                             return Err(error(
-                                "V47 scalar MOV reads uninitialized or pending SGPR",
+                                "graphics scalar source is uninitialized or pending",
                             ));
                         }
                         (

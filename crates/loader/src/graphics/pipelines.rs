@@ -1663,13 +1663,6 @@ impl GraphicsContext {
                 .checked_mul(height)
                 .and_then(|p| p.checked_mul(4))
                 .ok_or(GraphicsError::InvalidViewport)?;
-            let initial = self
-                .phoenix_v369_alpha_read
-                .as_ref()
-                .ok_or(GraphicsError::NativeMetalRequired)?(&token)?;
-            if initial.len() != total {
-                return Err(GraphicsError::InvalidDescriptor);
-            }
             let prepared = entry
                 .compiled
                 .as_ref()
@@ -1679,18 +1672,17 @@ impl GraphicsContext {
                 .phoenix_v36_graphics_renderer
                 .clone()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
-            let write = self
-                .phoenix_v370_bgra_write
-                .as_ref()
-                .ok_or(GraphicsError::NativeMetalRequired)?;
-            let pixels = renderer(&PhoenixV36GraphicsDraw {
+            // In-place render into the retained token texture (load
+            // action): no initial readback/upload, no result readback or
+            // write-back. The token holds the frame afterwards.
+            let _pixels = renderer(&PhoenixV36GraphicsDraw {
                 prepared,
                 root_packet: &packet,
                 indices,
                 vertex_count: count,
                 viewport: st.viewport,
                 clear_color: st.clear_color,
-                initial_pixels: Some(&initial),
+                initial_pixels: None,
                 color_format: 28,
                 depth: depth.as_ref(),
                 depth_state: plan.depth_state,
@@ -1698,19 +1690,15 @@ impl GraphicsContext {
                 stencil_reference: st.stencil_reference,
                 blend_factor: st.blend_factor,
                 quad_mask: st.quad_mask,
+                retained_target: Some(&token),
                 depth_bounds: st.depth_bounds,
             })?;
-            if pixels.len() != total {
-                return Err(GraphicsError::InvalidDescriptor);
-            }
-            write(&token, &pixels)?;
             st.pending_clear = false;
             st.rendered_output = None;
             st.draw_count += 1;
             st.phoenix_v18_attachment_work = true;
             eprintln!(
-                "[PHOENIX-V36.6-RGBA-DRAW] vertices={count} bytes={total} native=true changed={}",
-                pixels != initial
+                "[PHOENIX-V36.6-RGBA-DRAW] vertices={count} bytes={total} native=true in_place=true"
             );
             return Ok(());
         }
@@ -1798,6 +1786,7 @@ impl GraphicsContext {
                 stencil_reference: st.stencil_reference,
                 blend_factor: st.blend_factor,
                 quad_mask: st.quad_mask,
+                retained_target: None,
                 depth_bounds: st.depth_bounds,
             })?;
             if pixels.len() != total {
@@ -1889,6 +1878,7 @@ impl GraphicsContext {
                 stencil_reference: st.stencil_reference,
                 blend_factor: st.blend_factor,
                 quad_mask: st.quad_mask,
+                retained_target: None,
                 depth_bounds: st.depth_bounds,
             })?;
             if pixels.len() != total {
@@ -1972,6 +1962,7 @@ impl GraphicsContext {
             stencil_reference: st.stencil_reference,
             blend_factor: st.blend_factor,
             quad_mask: st.quad_mask,
+                retained_target: None,
                 depth_bounds: st.depth_bounds,
         })?;
         if pixels.len() != total {

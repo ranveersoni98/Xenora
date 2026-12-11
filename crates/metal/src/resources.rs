@@ -1188,6 +1188,11 @@ pub struct PhoenixV16Msaa {
     bytes: usize,
 }
 impl PhoenixV16Msaa {
+    /// The retained native texture (for in-place rendering into it).
+    pub fn texture(&self) -> &Retained<ProtocolObject<dyn MTLTexture>> {
+        &self._texture.0
+    }
+
     pub fn aliases(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.heap, &other.heap)
     }

@@ -59,6 +59,7 @@ impl NativeCompute {
             depth,
             stencil,
             blend_color,
+            None,
         )
     }
 
@@ -81,6 +82,7 @@ impl NativeCompute {
         depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
         stencil_state: Option<([u32; 7], u32)>,
         blend_color: [f32; 4],
+        target_texture: Option<&Retained<ProtocolObject<dyn MTLTexture>>>,
     ) -> Result<Vec<u8>, MetalError> {
         validate_geometry_streams(vertex_buffers, constant_buffers)?;
         if let Some(slot) = fault_slot {
@@ -209,22 +211,42 @@ impl NativeCompute {
             };
             texture_descriptor.setStorageMode(MTLStorageMode::Shared);
             texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
-            let texture = self
-                .device
-                .newTextureWithDescriptor(&texture_descriptor)
-                .ok_or_else(|| {
-                    MetalError::new(
-                        "newTextureWithDescriptor",
-                        "render target allocation failed",
-                    )
-                })?;
+            let texture = if let Some(target) = target_texture {
+                if target.pixelFormat() != format.metal()
+                    || target.width() != width
+                    || target.height() != height
+                {
+                    return Err(MetalError::new(
+                        "render_into_texture",
+                        "target format/extent mismatch",
+                    ));
+                }
+                target.clone()
+            } else {
+                self.device
+                    .newTextureWithDescriptor(&texture_descriptor)
+                    .ok_or_else(|| {
+                        MetalError::new(
+                            "newTextureWithDescriptor",
+                            "render target allocation failed",
+                        )
+                    })?
+            };
 
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
             let [red, green, blue, alpha] = clear.map(|value| f64::from(value) / 255.0);
             // SAFETY: Slot 0 is always present on MTLRenderPassDescriptor.
             let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             color.setTexture(Some(&texture));
-            if let Some(existing) = initial_pixels {
+            if target_texture.is_some() {
+                if initial_pixels.is_some() {
+                    return Err(MetalError::new(
+                        "render_into_texture",
+                        "initial_pixels upload not allowed with in-place target",
+                    ));
+                }
+                color.setLoadAction(MTLLoadAction::Load);
+            } else if let Some(existing) = initial_pixels {
                 let region = MTLRegion {
                     origin: MTLOrigin { x: 0, y: 0, z: 0 },
                     size: MTLSize {
@@ -426,6 +448,9 @@ impl NativeCompute {
             }
             drop(retained_buffers);
 
+            if target_texture.is_some() {
+                return Ok(Vec::new());
+            }
             let mut out = vec![0u8; pixels * bpp];
             let region = MTLRegion {
                 origin: MTLOrigin { x: 0, y: 0, z: 0 },

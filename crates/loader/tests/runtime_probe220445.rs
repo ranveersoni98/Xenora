@@ -45,6 +45,7 @@ const CREATE_ALWAYS: u64 = 2;
 const ERROR_INVALID_HANDLE: u64 = 6;
 const ERROR_INVALID_PARAMETER: u64 = 87;
 const EN_US_LCID: u64 = 0x0409;
+const FR_FR_LCID: u64 = 0x040c;
 const EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
 
 const WIDE: u64 = SCRATCH;
@@ -125,7 +126,9 @@ fn locale_name_and_geo_answers_are_bounded() {
     let en_us = wide(&mut guest, "en-US");
     assert_eq!(guest.call("LocaleNameToLCID", &[en_us]), EN_US_LCID);
     let fr_fr = wide(&mut guest, "fr-FR");
-    assert_eq!(guest.call("LocaleNameToLCID", &[fr_fr]), 0);
+    assert_eq!(guest.call("LocaleNameToLCID", &[fr_fr]), FR_FR_LCID);
+    let unknown = wide(&mut guest, "xx-XX");
+    assert_eq!(guest.call("LocaleNameToLCID", &[unknown]), 0);
     assert_eq!(guest.call("LocaleNameToLCID", &[0]), EN_US_LCID);
 
     // "US" plus a terminator is three UTF-16 code units. A shorter buffer is

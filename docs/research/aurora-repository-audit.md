@@ -74,3 +74,35 @@ partial; no code, attachments or workload-specific assets were inspected.
 - [#468](https://github.com/larpcity/larp/issues/468) reports an orphan-cleanup experiment that did not explain observed growth. Measure live bytes, retained capacity and process footprint separately. [#795](https://github.com/larpcity/larp/pull/795) and [#826](https://github.com/larpcity/larp/pull/826) are closed; their performance and lifetime claims are unverified.
 - [#464](https://github.com/larpcity/larp/pull/464) discusses removing a synchronous drain, with a reviewer questioning safety. Measure waits and prove in-flight ownership before changing synchronization.
 - [#3003](https://github.com/larpcity/larp/issues/3003) reports similar median but worse p99 presentation intervals under differing conditions. [#3976](https://github.com/larpcity/larp/issues/3976) reports pacing options did not measurably improve pacing and was closed as a duplicate. [#4006](https://github.com/larpcity/larp/issues/4006) was also closed as a duplicate; closure does not establish a fix. Measure completed and presented frames separately on original workloads.
+
+Additional streaming discussions reinforce measurement boundaries:
+[discussion #3915](https://github.com/larpcity/larp/discussions/3915) reports
+pool refusals in a run with confounded quality settings; saturation alone does
+not establish the frame-time cause. [#4388](https://github.com/larpcity/larp/issues/4388)
+reports copy costs on a discrete-GPU host, not Apple unified memory.
+[PR #641](https://github.com/larpcity/larp/pull/641) discusses fragmentation
+and [PR #642](https://github.com/larpcity/larp/pull/642) bounded idle caches;
+closed status does not prove either approach effective. [PR #2231](https://github.com/larpcity/larp/pull/2231)
+discusses streaming completion behavior, but its mixed history prevents
+attributing all listed tests to that change. Original Xenora experiments must
+measure completed bytes, refusals and tail latency, preserve existing
+cancellation/completion semantics, and prove ownership before reuse.
+
+Another title-metadata search screened benchmark, mutex, contention,
+regression, latency and batch terms (first page, up to 30 each), followed by
+selected public discussions. Coverage is still partial. In
+[#2556](https://github.com/larpcity/larp/issues/2556), a previously bundled
+locking change fell within spread when isolated on a newer base; a separate
+retention trial raised memory concerns, and reducing background CPU work was
+reported to worsen GPU-bound frame time. These are reasons to measure both
+retained memory and end-to-end latency, not Xenora results.
+[#1861](https://github.com/larpcity/larp/issues/1861) describes a cold cache
+rebuild after a producer change; audit semantic cache identity and separate
+cold from warm measurements. [#663](https://github.com/larpcity/larp/issues/663)
+discusses alternating runs and cache-state confusion, including a silently
+ignored setting. Its workload-specific material was not used.
+[#5458](https://github.com/larpcity/larp/issues/5458) and
+[PR #5270](https://github.com/larpcity/larp/pull/5270),
+[PR #5284](https://github.com/larpcity/larp/pull/5284), and
+[PR #5385](https://github.com/larpcity/larp/pull/5385) report benchmark-data
+boundary and encoding concerns; independently test Xenora's own report inputs.

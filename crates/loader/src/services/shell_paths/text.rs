@@ -174,7 +174,7 @@ pub(super) fn is_space<U: Unit>(unit: U) -> bool {
 /// The value of one ASCII digit, or `None`.
 pub(super) fn digit_value<U: Unit>(unit: U) -> Option<u32> {
     unit.as_byte()
-        .and_then(|byte| (byte.is_ascii_digit()).then_some(u32::from(byte - b'0')))
+        .and_then(|byte| (byte.is_ascii_digit()).then(|| u32::from(byte - b'0')))
 }
 
 /// The value of one ASCII hexadecimal digit, or `None`.

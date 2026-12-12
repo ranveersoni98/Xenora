@@ -52,6 +52,10 @@ fn request(
     let input = w(b, 48) as usize;
     let mem = options & (1 << 22) != 0;
     let zlib = options & 1 != 0;
+    // PAGE_DESTINATION (bit 21), BCPack (bits 1-4) and any nonzero
+    // intermediate_size (offset 52) are unsupported here: they fall into
+    // this gate and the caller queues them as Command::Failed, completed
+    // in order through the next status marker at drain.
     if options & !((1u64 << 22) | 1) != 0 || w(b, 52) != 0 {
         return Err(NOT_IMPL);
     }
@@ -103,21 +107,6 @@ fn request(
     })
 }
 
-fn auto(
-    f: &mut Factory,
-    m: &mut GuestMemory,
-    p: u64,
-    service: &ServicesState,
-) -> Result<(), ExitReason> {
-    let lane = f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
-    if lane
-        .auto_threshold()
-        .is_some_and(|threshold| lane.commands.len() == threshold)
-    {
-        drain(f, m, p, false, service)?;
-    }
-    Ok(())
-}
 fn query_identity(
     f: &mut Factory,
     a: &Win64Args,
@@ -229,9 +218,18 @@ pub(super) fn register(
                 }
                 if matches!(slot, 9 | 10) {return Ok(NOT_IMPL)}
                 if lane.closed{return Err(LIMIT)}
-                // Even an explicit-submit queue must make room before accepting
-                // another command. Drain before acquiring any new references.
-                if matches!(slot, 3..=5 | 12) && lane.commands.len() == lane.capacity {
+                // Requests must not execute before the guest's Submit: the
+                // guest maps destinations and fills source/page lists in its
+                // own submit path, after enqueueing. The only automatic
+                // drain is the last-resort full-queue self-submit (as in
+                // longroad's dstorage `queue`): one slot always stays free
+                // (usable capacity is capacity-1, matching Query's empty
+                // count), so when the next command would overflow, drain
+                // the pending queue first, then accept it. No half-capacity
+                // or post-enqueue auto-submit.
+                if matches!(slot, 3..=5 | 12)
+                    && lane.commands.len() + 1 >= lane.capacity.max(2)
+                {
                     drain(&mut f, m, p, false, &service)?;
                 }
                 let command = match slot {
@@ -295,7 +293,6 @@ pub(super) fn register(
                     lane.bytes += request.cost();
                 }
                 lane.commands.push_back(command);
-                auto(&mut f, m, p, &service)?;
                 Ok(0)
             });
     }

@@ -76,6 +76,11 @@
         closed: bool, commands: VecDeque<Command>, bytes: usize, first_failure: u64,
     }
     impl Lane {
+        // Query reporting only: commands never execute on reaching this
+        // count. Execution happens at guest Submit, or at the pre-enqueue
+        // full-queue gate in storage_batch_register (usable capacity is
+        // capacity-1 there). Bit zero of the descriptor options word
+        // selects whether Query reports a threshold at all.
         fn auto_threshold(&self) -> Option<usize> {
             (self.options & 1 == 0).then_some(self.capacity)
         }

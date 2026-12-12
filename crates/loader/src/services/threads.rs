@@ -313,6 +313,21 @@ pub(super) enum Pending {
     Threadpool {
         deadline: Option<u64>,
     },
+    /// Parked in EnterCriticalSection on another thread's section. Recorded
+    /// so the scheduler can probe ownership instead of relying solely on
+    /// generation bumps from LeaveCriticalSection.
+    Section {
+        lock: u64,
+    },
+}
+
+/// Cheap readiness snapshot for the scheduler's wake probe: everything the
+/// scheduler needs to decide a retry without holding the thread table.
+pub(crate) enum WaitProbe {
+    Ready,
+    Section { lock: u64, teb: u64 },
+    Address { address: u64, compare: [u8; 8], size: u8 },
+    NotReady,
 }
 
 impl Pending {
@@ -326,7 +341,7 @@ impl Pending {
             Self::TaskQueue { deadline, .. } => *deadline,
             Self::Threadpool { deadline } => *deadline,
             Self::Srw { deadline, .. } => *deadline,
-            Self::Condition(_) | Self::Address(_) => None,
+            Self::Condition(_) | Self::Address(_) | Self::Section { .. } => None,
         }
     }
 
@@ -378,14 +393,13 @@ impl ThreadTable {
         })
     }
 
-    /// Cheap readiness peek for the scheduler's wake pass: true when this
-    /// thread's pending wait is satisfiable right now (object signaled /
-    /// address word changed), even if no service signal bumped the wake
-    /// generation. Contended waitables report not-ready (retried next
-    /// pass); the full resume predicates still run on the retry slice.
-    pub(crate) fn wait_probe_ready(&self, memory: &GuestMemory, id: u32) -> bool {
+    /// Cheap readiness snapshot for the scheduler's wake pass: everything
+    /// needed to decide a retry without holding the thread table.
+    /// Contended waitables report not-ready (retried next pass); the full
+    /// resume predicates still run on the retry slice.
+    pub(crate) fn wait_probe_snapshot(&self, id: u32, now: u64) -> WaitProbe {
         let Some(thread) = self.threads.get(&id) else {
-            return false;
+            return WaitProbe::NotReady;
         };
         let teb = thread.teb;
         match self.waits.get(&teb) {
@@ -395,19 +409,33 @@ impl ThreadTable {
                         .try_lock()
                         .is_ok_and(|guard| guard.is_ready(teb))
                 };
-                if wait.all {
+                let satisfied = if wait.all {
                     !wait.objects.is_empty() && wait.objects.iter().all(ready)
                 } else {
                     wait.objects.iter().any(ready)
+                };
+                if satisfied {
+                    WaitProbe::Ready
+                } else {
+                    WaitProbe::NotReady
                 }
             }
-            Some(Pending::Address(wait)) => {
-                let width = wait.size as usize;
-                let mut current = [0u8; 8];
-                memory.read_bytes(wait.address, &mut current[..width]).is_ok()
-                    && current[..width] != wait.compare[..width]
+            Some(Pending::Section { lock }) => WaitProbe::Section { lock: *lock, teb },
+            Some(Pending::Condition(sleep)) => {
+                if sleep.phase != SleepPhase::Asleep
+                    || sleep.deadline.is_some_and(|deadline| now >= deadline)
+                {
+                    WaitProbe::Ready
+                } else {
+                    WaitProbe::NotReady
+                }
             }
-            _ => false,
+            Some(Pending::Address(wait)) => WaitProbe::Address {
+                address: wait.address,
+                compare: wait.compare,
+                size: wait.size,
+            },
+            _ => WaitProbe::NotReady,
         }
     }
 
@@ -424,10 +452,12 @@ impl ThreadTable {
                 Some(Pending::Address(_)) => "address",
                 Some(Pending::TaskQueue { .. }) => "taskqueue",
                 Some(Pending::Threadpool { .. }) => "threadpool",
+                Some(Pending::Section { .. }) => "section",
             };
             let deadline = wait.and_then(Pending::deadline);
             let remaining_ms = deadline.map(|d| d.saturating_sub(now) / TICKS_PER_MILLI);
             let target = match wait {
+                Some(Pending::Section { lock }) => format!("section@{lock:#x}"),
                 Some(Pending::Srw { lock, .. }) => format!("{lock:#x}"),
                 Some(Pending::Condition(sleep)) => format!("{:#x}", sleep.variable),
                 Some(Pending::Address(wait)) => format!("{:#x}", wait.address),

@@ -2135,7 +2135,7 @@ fn sampled_texture_key_matches_only_identical_content() {
         None
     );
     assert_eq!(sampled_texture_bytes(0, 4), Some(0));
-    assert_eq!(sampled_texture_bytes(u32::MAX, 2), None);
+    assert_eq!(sampled_texture_bytes(u32::MAX, u32::MAX), None);
 }
 
 // PHOENIX_V40_WAVE_RUNNER

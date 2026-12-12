@@ -36,8 +36,9 @@
 
         let mut desc = [0u8;32];
         desc[0..8].copy_from_slice(&1u64.to_le_bytes());
-        desc[8..10].copy_from_slice(&8192u16.to_le_bytes());
-        desc[24..32].copy_from_slice(&1u64.to_le_bytes());
+        desc[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+        desc[10]=127;
+        desc[24..32].copy_from_slice(&0x80u64.to_le_bytes());
 
         m.write_bytes(p+128,&desc).unwrap();
 
@@ -59,6 +60,13 @@
             Ok(E_OUTOFMEMORY)
         );
 
+        let info = p + 256;
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueQuery1",queues[0],info,0,0),Ok(0));
+        assert_eq!(m.read_u16(info+8).unwrap(),8192);
+        assert_eq!(m.read_u16(info+10).unwrap(),2);
+        assert_eq!(m.read_u64(info+24).unwrap(),0x80);
+        assert_eq!(m.read_u16(info+34).unwrap(),8192);
+        assert_eq!(invoke(&mut m,PRIVATE,"SetStagingBufferSize",f,0,0,0),Ok(CIV_INVALIDARG));
         for handle in queues {
             assert_eq!(
                 invoke(&mut m,PRIVATE,"QueueRelease",handle,0,0,0),
@@ -163,7 +171,7 @@
         assert_eq!(memory.read_u16(output + 8).unwrap(), 8);
         assert_eq!(memory.read_u64(output + 24).unwrap(), 0);
         assert_eq!(memory.read_u16(output + 32).unwrap(), 7);
-        assert_eq!(memory.read_u16(output + 34).unwrap(), 4);
+        assert_eq!(memory.read_u16(output + 34).unwrap(), 8);
         assert_eq!(
             invoke(&mut memory, PRIVATE, "QueueRelease", [queue, 0, 0, 0]),
             Ok(0)

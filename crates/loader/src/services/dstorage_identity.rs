@@ -28,23 +28,15 @@ fn civ_supported(requested: Option<[u8; 16]>, enabled: bool) -> bool {
     requested == Some(UNKNOWN) || (enabled && requested == Some(CIV_FACTORY))
 }
 
-// Actual bounded host staging allocation. No queue or file object is exposed yet,
-// so this subset cannot have outstanding storage work. Future queue/file adapters
-// must enforce the no-live-objects rule before resizing or releasing the buffer.
+// Zero releases staging. The guest may request any byte count between the bounds.
 fn civ_staging(f: &mut Factory, size: u32) -> u64 {
-    let size = size as usize;
-    if ![
-        0,
-        16 * CIV_MIB,
-        20 * CIV_MIB,
-        24 * CIV_MIB,
-        28 * CIV_MIB,
-        CIV_DEFAULT,
-    ]
-    .contains(&size)
-    {
+    if !f.files.is_empty() || !f.storage_batch.queues.is_empty() {
         return CIV_INVALIDARG;
     }
+    let size = match size {
+        0 => 0,
+        n => (n as usize).clamp(16 * CIV_MIB, 512 * CIV_MIB),
+    };
     if f.staging.len() == size {
         return 0;
     }
@@ -80,7 +72,7 @@ fn ds_tag_matches(tag: u64, mask: u64, value: u64) -> bool {
 // event polling stay in exactly one place. Production registration
 // order (services_parts/registration.rs) registers d3d12 before
 // dstorage, so the handlers are present; a dstorage-only registration
-// captures none and slot 5 keeps the previous LIMIT rejection.
+// captures none and slot 5 queues a skipped fence.
 const D3D12_PRIVATE: &str = "xenora_d3d12_com.dll";
 
 #[derive(Clone)]
@@ -382,7 +374,7 @@ fn register_configured(
                         };
                         let mut bytes = [0u8; CVII_FILE_SPAN];
                         bytes[..8].copy_from_slice(&(address + 8).to_le_bytes());
-                        for (chunk, entry) in bytes[8..].chunks_exact_mut(8).zip(file_entries) {
+                        for (chunk, entry) in bytes[8..].as_chunks_mut::<8>().0.iter_mut().zip(file_entries) {
                             chunk.copy_from_slice(&entry.to_le_bytes());
                         }
                         if let Err(e) = m.write_bytes(address, &bytes) {
@@ -442,9 +434,7 @@ fn register_configured(
             move |a, _, _| {
                 let mut f = shared.lock().expect("storage factory");
                 live(&f, a.rcx)?;
-                let answer = if f.files.is_empty()
-                    && f.storage_batch.queues.is_empty()
-                    && a.rdx <= u32::MAX as u64
+                let answer = if a.rdx <= u32::MAX as u64
                 {
                     civ_staging(&mut f, a.rdx as u32)
                 } else {
@@ -469,7 +459,6 @@ fn register_configured(
         for slot in 9..16 {
             let name = format!("FactorySlot{slot}");
             let shared = Arc::clone(&factory);
-            let queue_entries = queue_entries;
             registry.register_with_status(
                 PRIVATE,
                 &name,

@@ -34,6 +34,75 @@ fn query(
     Ok(0)
 }
 
+// Turn every descriptor error into an ordered queue item. No guest bytes
+// are copied until submission, and an invalid request never pins a destination.
+fn request(
+    f: &mut Factory,
+    memory: &GuestMemory,
+    service: &ServicesState,
+    queue: u64,
+    b: &[u8; 72],
+) -> Result<Transfer, u64> {
+    let lane = &f.storage_batch.queues[&queue];
+    let options = q(b, 0);
+    let destination = q(b, 8);
+    let output = w(b, 24) as usize;
+    let source_ptr = q(b, 32);
+    let offset = q(b, 40);
+    let input = w(b, 48) as usize;
+    let mem = options & (1 << 22) != 0;
+    let zlib = options & 1 != 0;
+    if options & !((1u64 << 22) | 1) != 0 || w(b, 52) != 0 {
+        return Err(NOT_IMPL);
+    }
+    if mem != lane.memory_source
+        || q(b, 16) != 0
+        || !(1..=MAX_COPY).contains(&input)
+        || !(1..=MAX_COPY).contains(&output)
+        || (!zlib && input != output)
+        || (mem && offset != 0)
+        || offset.checked_add(input as u64).is_none()
+        || lane.bytes > MAX_BYTES - PENDING_REQUEST_BYTES
+        || !range_free(f, destination, output as u64)
+        || memory
+            .validate_access(destination, output, "write")
+            .is_err()
+    {
+        return Err(CIV_INVALIDARG);
+    }
+    let source = if mem {
+        memory
+            .validate_access(source_ptr, input, "read")
+            .map_err(|_| CIV_INVALIDARG)?;
+        Source::Memory(source_ptr)
+    } else {
+        let file = f.files.get_mut(&source_ptr).ok_or(CIV_INVALIDARG)?;
+        let handle = file.handle.ok_or(CIV_INVALIDARG)?;
+        if file.pinned.is_none() {
+            let backing = super::super::files::phoenix_pin_read_source(service, handle)
+                .map_err(|_| CIV_INVALIDARG)?;
+            file.pinned = Some(Arc::new(backing));
+        }
+        Source::File(
+            Arc::clone(file.pinned.as_ref().ok_or(CIV_INVALIDARG)?),
+            offset,
+        )
+    };
+    if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
+        eprintln!(
+            "[DS-REQUEST] memory={mem} zlib={zlib} offset={offset:#x} input={input} output={output}"
+        );
+    }
+    Ok(Transfer {
+        source,
+        destination,
+        input,
+        output,
+        zlib,
+        tag: q(b, 56),
+    })
+}
+
 fn auto(
     f: &mut Factory,
     m: &mut GuestMemory,
@@ -43,7 +112,7 @@ fn auto(
     let lane = f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
     if lane
         .auto_threshold()
-        .is_some_and(|threshold| lane.commands.len() >= threshold)
+        .is_some_and(|threshold| lane.commands.len() == threshold)
     {
         drain(f, m, p, false, service)?;
     }
@@ -158,106 +227,76 @@ pub(super) fn register(
                     8=>{lane.closed=true;drain(&mut f,m,p,true,&service)?;return Ok(0)},
                     _=>{}
                 }
+                if matches!(slot, 9 | 10) {return Ok(NOT_IMPL)}
                 if lane.closed{return Err(LIMIT)}
-                match slot {
-                    3=>{
-                        // Only virtual-address destinations and reference-observed
-                        // file/memory source bits; unknown transformations fail closed.
-                        let mut b = [0u8; 72];
-                        read(m, a.rdx, &mut b)?;
-                        let options = q(&b, 0);
-                        let destination = q(&b, 8);
-                        let output = w(&b, 24) as usize;
-                        let source_ptr = q(&b, 32);
-                        let offset = q(&b, 40);
-                        let input = w(&b, 48) as usize;
-                        let tag = q(&b, 56);
-                        let mem = options & (1 << 22) != 0;
-                        let zlib = options & 1 != 0;
-                        let cost = PENDING_REQUEST_BYTES;
-                        if options & !((1u64 << 22) | 1) != 0
-                            || mem != lane.memory_source || q(&b, 16) != 0
-                            || w(&b, 52) != 0 || input == 0 || output == 0
-                            || input > MAX_COPY || output > MAX_COPY
-                            || (!zlib && input != output)
-                            || (mem && offset != 0)
-                            || lane.commands.len() >= lane.capacity
-                            || lane.bytes.checked_add(cost).is_none_or(|n| n > MAX_BYTES)
-                        {
-                            eprintln!("[DS-REQUEST-REJECT] options={options:#x} memory={mem} queue_memory={} input={input} output={output} offset={offset:#x} page_offset={:#x} intermediate={} depth={} budget={}", lane.memory_source, q(&b,16), w(&b,52), lane.commands.len(), lane.bytes);
-                            return Err(LIMIT);
+                // Even an explicit-submit queue must make room before accepting
+                // another command. Drain before acquiring any new references.
+                if matches!(slot, 3..=5 | 12) && lane.commands.len() == lane.capacity {
+                    drain(&mut f, m, p, false, &service)?;
+                }
+                let command = match slot {
+                    3 => {
+                        let mut b = [0; 72];
+                        let transfer = read(m, a.rdx, &mut b)
+                            .map_err(|_| CIV_INVALIDARG)
+                            .and_then(|()| request(&mut f, m, &service, p, &b));
+                        match transfer {
+                            Ok(transfer) => Command::Copy(transfer),
+                            Err(hr) => Command::Failed { hr, tag: q(&b, 56) },
                         }
-                        let source = if mem {
-                            m.validate_access(source_ptr, input, "read").map_err(ExitReason::MemoryFault)?;
-                            Source::Memory(source_ptr)
-                        } else {
-                            let Some(file) = f.files.get_mut(&source_ptr) else {
-                                eprintln!("[DS-REQUEST-REJECT] not an open file object");
-                                return Err(LIMIT);
-                            };
-                            let Some(handle) = file.handle else { return Err(LIMIT); };
-                            let pinned = if let Some(source) = &file.pinned {
-                                Arc::clone(source)
-                            } else {
-                                let source = match super::super::files::phoenix_pin_read_source(&service, handle) {
-                                    Ok(source) => Arc::new(source),
-                                    Err(error) => { eprintln!("[DS-REQUEST-REJECT] pin: {error}"); return Err(LIMIT); }
-                                };
-                                file.pinned = Some(Arc::clone(&source));
-                                source
-                            };
-                            if offset.checked_add(input as u64).is_none() { return Err(LIMIT); }
-                            Source::File(pinned, offset)
+                    }
+                    4 => {
+                        let i = a.r8 as u32 as usize;
+                        let Some(st) = f.storage_batch.statuses.get_mut(&a.rdx) else {
+                            return Ok(CIV_INVALIDARG);
                         };
-                        m.validate_access(destination, output, "write").map_err(ExitReason::MemoryFault)?;
-                        if !range_free(&f, destination, output as u64) { return Err(LIMIT); }
-                        let request = Transfer { source, destination, input, output, zlib, tag };
+                        let Some(entry) = st.values.get_mut(i) else {return Ok(CIV_INVALIDARG)};
+                        let Some(refs) = st.refs.checked_add(1) else {return Ok(E_OUTOFMEMORY)};
+                        st.refs = refs;
+                        *entry = PENDING;
+                        Command::Marker(a.rdx, i)
+                    }
+                    5 => {
+                        let (fence, value) = (a.rdx, a.r8);
+                        if fence != 0 && value != u64::MAX
+                            && fence_handlers.is_some_and(|h| h.retain(fence, m))
+                        {
+                            Command::SignalFence(fence, value)
+                        } else {
+                            static WARN: std::sync::Once = std::sync::Once::new();
+                            WARN.call_once(|| eprintln!("[DS-FENCE] skipped unavailable fence {fence:#x} on queue {p:#x}"));
+                            Command::SkippedFence
+                        }
+                    }
+                    6 => {drain(&mut f, m, p, false, &service)?; return Ok(0)}
+                    7 => {
                         let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
-                        lane.bytes += request.cost();
-                        lane.commands.push_back(Command::Copy(request));
-                        if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
-                            eprintln!("[DS-REQUEST] memory={mem} zlib={zlib} offset={offset:#x} input={input} output={output}");
-                        }
-                        auto(&mut f, m, p, &service)?;
-                        Ok(0)
+                        lane.commands.retain(|cmd| match cmd {
+                            Command::Copy(r) if super::ds_tag_matches(r.tag, a.rdx, a.r8) => {
+                                lane.bytes -= r.cost();
+                                false
+                            }
+                            Command::Failed {tag, ..} => !super::ds_tag_matches(*tag, a.rdx, a.r8),
+                            _ => true,
+                        });
+                        return Ok(0)
                     }
-                    4=>{
-                        if lane.commands.len()>=lane.capacity{return Err(LIMIT)}
-                        let i=a.r8 as usize;let st=f.storage_batch.statuses.get_mut(&a.rdx).ok_or(LIMIT)?;
-                        let entry=st.values.get_mut(i).ok_or(LIMIT)?;if *entry==PENDING{return Err(LIMIT)}
-                        st.refs=st.refs.checked_add(1).ok_or(LIMIT)?;*entry=PENDING;
-                        f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?.commands.push_back(Command::Marker(a.rdx,i));auto(&mut f,m,p,&service)?;Ok(0)
-                    }
-                    5=>{
-                        // SignalFence(fence, value): queue slot 5 (rcx=queue,
-                        // rdx=fence object, r8=value). The fence is retained
-                        // now and signaled in order at drain; u64::MAX is the
-                        // graphics layer's reserved value and is refused here
-                        // before any reference is taken.
-                        if lane.commands.len()>=lane.capacity{return Err(LIMIT)}
-                        let fence=a.rdx;let value=a.r8;
-                        if fence==0||value==u64::MAX{eprintln!("[DS-FENCE-REJECT] queue={p:#x} fence={fence:#x} value={value}");return Err(LIMIT)}
-                        let Some(handlers)=fence_handlers.clone() else{eprintln!("[DS-FENCE-REJECT] queue={p:#x} fence={fence:#x} value={value} no d3d12 fence handlers");return Err(LIMIT)};
-                        if !handlers.retain(fence,m){eprintln!("[DS-FENCE-REJECT] queue={p:#x} untracked fence={fence:#x} value={value}");return Err(LIMIT)}
-                        lane.commands.push_back(Command::SignalFence(fence,value));
-                        auto(&mut f,m,p,&service)?;Ok(0)
-                    },
-                    6=>{drain(&mut f,m,p,false,&service)?;Ok(0)},
-                    7=>{let mut removed=0;lane.commands.retain(|cmd|match cmd{Command::Copy(r) if super::ds_tag_matches(r.tag,a.rdx,a.r8)=>{removed+=r.cost();false},_=>true});lane.bytes-=removed;Ok(0)},
                     12 => {
-                        if lane.commands.len() >= lane.capacity {
-                            return Err(LIMIT);
-                        }
-                        let event = retain_event(&service, a.rdx)?;
+                        let Ok(event) = retain_event(&service, a.rdx) else {return Ok(CIV_INVALIDARG)};
                         if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
                             eprintln!("[event-trace] DS QueueSetEvent queue={p:#x} handle={:#x} event_ptr={:p}", a.rdx, event);
                         }
-                        lane.commands.push_back(Command::SetEvent(event));
-                        auto(&mut f, m, p, &service)?;
-                        Ok(0)
+                        Command::SetEvent(event)
                     }
-                    _=>{eprintln!("[DS-BATCH] unsupported queue slot={slot}");Err(LIMIT)}
+                    _ => return Ok(NOT_IMPL),
+                };
+                let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
+                if let Command::Copy(request) = &command {
+                    lane.bytes += request.cost();
                 }
+                lane.commands.push_back(command);
+                auto(&mut f, m, p, &service)?;
+                Ok(0)
             });
     }
     let expose = |name: &str| {

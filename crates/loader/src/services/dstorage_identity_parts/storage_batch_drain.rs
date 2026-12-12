@@ -10,22 +10,19 @@ fn drop_status(f: &mut Factory, m: &mut GuestMemory, p: u64) -> Result<u64, Exit
     }
     Ok(n as u64)
 }
-fn marker(
-    f: &mut Factory,
-    m: &mut GuestMemory,
-    p: u64,
-    index: usize,
-    hr: u64,
-) -> Result<(), ExitReason> {
-    *f.storage_batch
-        .statuses
-        .get_mut(&p)
-        .ok_or(LIMIT)?
-        .values
-        .get_mut(index)
-        .ok_or(LIMIT)? = hr;
-    drop_status(f, m, p)?;
-    Ok(())
+fn marker(f: &mut Factory, m: &mut GuestMemory, p: u64, index: usize, hr: u64) {
+    let Some(status) = f.storage_batch.statuses.get_mut(&p) else {
+        eprintln!("[DS-MARKER] missing status array {p:#x}");
+        return;
+    };
+    if let Some(entry) = status.values.get_mut(index) {
+        *entry = hr;
+    } else {
+        eprintln!("[DS-MARKER] missing entry {p:#x}[{index}]");
+    }
+    if let Err(error) = drop_status(f, m, p) {
+        eprintln!("[DS-MARKER] release {p:#x} failed: {error:?}");
+    }
 }
 #[derive(Default)]
 struct DrainStats {
@@ -86,6 +83,14 @@ fn drain(
     let mut worker_inputs = std::array::from_fn(|_| Vec::new());
     while let Some(cmd) = cmds.pop_front() {
         match cmd {
+            Command::SkippedFence => stats.fence_failed += 1,
+            Command::Failed { hr: failure, .. } if !abort => {
+                stats.failed += 1;
+                if hr == 0 {
+                    hr = failure;
+                }
+            }
+            Command::Failed { .. } => stats.cancelled += 1,
             Command::Copy(_) if abort => stats.cancelled += 1,
             Command::Copy(transfer) => {
                 let workers = f.storage_batch.workers.as_ref().filter(|_| file_lane);
@@ -131,7 +136,7 @@ fn drain(
                 }
             }
             Command::Marker(a, i) => {
-                marker(f, m, a, i, if abort { ABORT } else { hr })?;
+                marker(f, m, a, i, if abort { ABORT } else { hr });
                 hr = 0;
             }
             Command::SignalFence(fence, value) => {
@@ -215,4 +220,55 @@ fn drain(
             .first_failure = hr;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn missing_marker_does_not_strand_following_status_or_event() {
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let mut f = Factory::default();
+    let mut memory = GuestMemory::new();
+    let event = Arc::new(Mutex::new(Waitable::Event {
+        manual_reset: true,
+        signaled: false,
+    }));
+    f.storage_batch.statuses.insert(
+        2,
+        Status {
+            refs: 2,
+            identity: UNKNOWN,
+            values: vec![PENDING],
+        },
+    );
+    f.storage_batch.queues.insert(
+        3,
+        Lane {
+            refs: 1,
+            identity: UNKNOWN,
+            capacity: 4,
+            memory_source: true,
+            priority: 0,
+            name: 0,
+            options: 0,
+            closed: false,
+            bytes: 0,
+            first_failure: 0,
+            commands: VecDeque::from([
+                Command::Marker(1, 0),
+                Command::Failed {
+                    hr: NOT_IMPL,
+                    tag: 1,
+                },
+                Command::Marker(2, 0),
+                Command::SetEvent(Arc::clone(&event)),
+            ]),
+        },
+    );
+    assert_eq!(drain(&mut f, &mut memory, 3, false, &service), Ok(()));
+    assert_eq!(f.storage_batch.statuses[&2].values, [NOT_IMPL]);
+    assert_eq!(f.storage_batch.statuses[&2].refs, 1);
+    assert!(matches!(
+        *event.lock().unwrap(),
+        Waitable::Event { signaled: true, .. }
+    ));
 }

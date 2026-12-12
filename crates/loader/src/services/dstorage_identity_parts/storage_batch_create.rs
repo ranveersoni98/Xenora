@@ -47,6 +47,8 @@
     }
     enum Command {
         Copy(Transfer),
+        Failed { hr: u64, tag: u64 },
+        SkippedFence,
         Marker(u64, usize),
         // SignalFence(fence object, value): enqueued in queue order, so
         // drain signals only after every earlier copy on this queue has
@@ -75,7 +77,7 @@
     }
     impl Lane {
         fn auto_threshold(&self) -> Option<usize> {
-            (self.options == 0).then(|| self.capacity.div_ceil(2))
+            (self.options & 1 == 0).then_some(self.capacity)
         }
     }
 
@@ -146,7 +148,7 @@
         let p=match m.map_heap_allocation(PROCESS_HEAP,span){Ok(p)=>p,Err(_)=>return Ok(None)};
         let mut b=vec![0u8;span];
         b[..8].copy_from_slice(&(p+8).to_le_bytes());
-        for (dst,v) in b[8..].chunks_exact_mut(8).zip(entries){dst.copy_from_slice(&v.to_le_bytes());}
+        for (dst,v) in b[8..].as_chunks_mut::<8>().0.iter_mut().zip(entries){dst.copy_from_slice(&v.to_le_bytes());}
         let result=m.write_bytes(p,&b).and_then(|_|m.write_u64(out,p));
         if let Err(e)=result {m.release_heap_allocation(PROCESS_HEAP,p);return Err(ExitReason::MemoryFault(e));}
         Ok(Some(p))
@@ -198,20 +200,9 @@
             return Ok(CIV_INVALIDARG);
         }
 
-        if !(1..=MAX_QUEUE).contains(&cap) {
-            eprintln!("[DS-QUEUE-REJECT] capacity={cap} limit={MAX_QUEUE}");
-            return Ok(CIV_INVALIDARG);
-        }
-
-        if !(-1..=2).contains(&priority) {
-            eprintln!("[DS-QUEUE-REJECT] priority={priority}");
-            return Ok(CIV_INVALIDARG);
-        }
-
-        if options & !1 != 0 {
-            eprintln!("[DS-QUEUE-REJECT] options={options:#x}");
-            return Ok(CIV_INVALIDARG);
-        }
+        let cap = cap.clamp(1, MAX_QUEUE);
+        let priority = priority.clamp(-1, 2);
+        // Preserve opaque descriptor bits for Query1. Only bit zero controls submission.
         if f.storage_batch.queues.len() >= MAX_LIVE_QUEUES {
         eprintln!(
             "[DS-LIMIT] live queues={} limit={MAX_LIVE_QUEUES}",
@@ -219,10 +210,8 @@
         );
         return Ok(E_OUTOFMEMORY);
     }
-        if q(&b, 0) == 0 {
-            if let Err(hr) = f.storage_batch.prepare_file_workers() {
-                return Ok(hr);
-            }
+        if q(&b, 0) == 0 && let Err(hr) = f.storage_batch.prepare_file_workers() {
+            return Ok(hr);
         }
         let Some(p) = publish(m,a.r9,entries)? else {
         eprintln!("[DS-LIMIT] queue guest heap allocation failed");

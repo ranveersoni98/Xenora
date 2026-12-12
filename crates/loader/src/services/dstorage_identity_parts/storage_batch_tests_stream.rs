@@ -15,7 +15,7 @@
         let mut desc=[0u8;32];
         desc[..8].copy_from_slice(&1u64.to_le_bytes());
         desc[8..10].copy_from_slice(&4159u16.to_le_bytes());
-        desc[24]=1; // explicit submit: never auto-drain to conceal accounting errors
+        desc[24]=1; // explicit submit until an enqueue needs room
         m.write_bytes(p+128,&desc).unwrap();
         assert_eq!(run(&mut m,PRIVATE,"FactorySlot10",[f,p+128,p,p+80]),Ok(0));
         let queue=m.read_u64(p+80).unwrap();
@@ -31,7 +31,9 @@
             assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,p+0x180,0,0]),Ok(0));
         }
         assert_eq!(m.read_u32(p+0x20000).unwrap(),0);
-        assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,p+0x180,0,0]),Err(LIMIT));
+        assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,p+0x180,0,0]),Ok(0));
+        assert_eq!(m.read_u32(p+0x20000).unwrap(),0x12345678);
+        m.write_u32(p+0x20000,0).unwrap();
         assert_eq!(run(&mut m,PRIVATE,"QueueCancel",[queue,u64::MAX,7,0]),Ok(0));
         assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,p+0x180,0,0]),Ok(0));
         assert_eq!(run(&mut m,PRIVATE,"QueueSubmit",[queue,0,0,0]),Ok(0));
@@ -143,6 +145,10 @@
             Ok(0)
         );
         let status = m.read_u64(scratch + 0x58).unwrap();
+        // FileRelease invalidated the handle. This request must not stop the
+        // queue or overwrite the first error retained from the previous submit.
+        m.write_u64(scratch + 0x180 + 8, target(1)).unwrap();
+        assert_eq!(run(&mut m, PRIVATE, "QueueEnqueueRequest", [queue, scratch + 0x180, 0, 0]), Ok(0));
         let event = Arc::new(Mutex::new(super::super::events::Waitable::Event {
             manual_reset: true,
             signaled: false,

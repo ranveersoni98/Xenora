@@ -91,15 +91,15 @@
         for invalid in [0, 44, 48, 52] {
             assert_eq!(
                 queue_method(&mut memory, "QueueSetEvent", queue, invalid),
-                Err(LIMIT)
+                Ok(CIV_INVALIDARG)
             );
         }
         assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
         assert_eq!(
             queue_method(&mut memory, "QueueSetEvent", queue, 40),
-            Err(LIMIT)
+            Ok(0)
         );
-        assert!(!signaled(&original));
+        assert!(signaled(&original));
         service.objects.lock().unwrap().handles.remove(&40);
         insert(40, Arc::clone(&replacement), EVENT_MODIFY_STATE);
         assert_eq!(queue_method(&mut memory, "QueueCancel", queue, 0), Ok(0));
@@ -122,6 +122,8 @@
         assert!(!signaled(&replacement));
 
         let queue = make_queue(&mut memory, 2, 0);
+        assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
+        assert!(!signaled(&replacement));
         assert_eq!(queue_method(&mut memory, "QueueSetEvent", queue, 40), Ok(0));
         assert!(signaled(&replacement));
         assert_eq!(queue_method(&mut memory, "QueueRelease", queue, 0), Ok(0));
@@ -153,6 +155,35 @@
         assert_eq!(m.read_u32(p+0x210).unwrap(),u32::from_le_bytes(*b"test"));
         assert_eq!(invoke(&mut m,PRIVATE,"StatusIsComplete",a,0,0,0),Ok(1));
         assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(0));
+        for method in ["QueueErrorEvent", "QueueErrorRecord"] {
+            assert_eq!(invoke(&mut m,PRIVATE,method,q,0,0,0),Ok(0x80004001));
+        }
+        // Distinguish unsupported compression/page layouts from invalid lengths.
+        for (at, value, expected) in [
+            (0, (1<<22)|2, 0x80004001),
+            (0, (1<<22)|(1<<21), 0x80004001),
+            (52, 4, 0x80004001),
+            (24, 5, CIV_INVALIDARG),
+            (48, 0x1000001, CIV_INVALIDARG),
+            (40, 1, CIV_INVALIDARG),
+        ] {
+            m.write_bytes(p+0x100,&req).unwrap();
+            m.write_u32(p+0x100+at,value).unwrap();
+            assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueRequest",q,p+0x100,0,0),Ok(0));
+            assert_eq!(invoke(&mut m,PRIVATE,"QueueSubmit",q,0,0,0),Ok(0));
+            assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueStatus",q,a,0,0),Ok(0));
+            assert_eq!(invoke(&mut m,PRIVATE,"QueueSubmit",q,0,0,0),Ok(0));
+            assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(expected));
+        }
+        m.write_bytes(p+0x100,&req).unwrap();
+        // Two references to one pending index must both be released. The second
+        // marker consumes the failure following the first marker.
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueStatus",q,a,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueRequest",q,0,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueSignal",q,42,1,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueStatus",q,a,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"QueueSubmit",q,0,0,0),Ok(0));
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(CIV_INVALIDARG));
         // A canceled copy must not write bytes or poison the next marker.
         m.write_u64(p+0x100+56,9).unwrap();
         m.write_u32(p+0x210,0).unwrap();
@@ -275,7 +306,7 @@
         let status = m.read_u64(p + 0x48).unwrap();
         let mut desc = [0u8; 32];
         desc[..8].copy_from_slice(&1u64.to_le_bytes());
-        desc[8..10].copy_from_slice(&4u16.to_le_bytes());
+        desc[8..10].copy_from_slice(&8u16.to_le_bytes());
         desc[24..].copy_from_slice(&1u64.to_le_bytes());
         m.write_bytes(p + 0x80, &desc).unwrap();
         assert_eq!(ds(&reg, &mut m, "FactorySlot10", [factory, p + 0x80, p, p + 0x50]), Ok(0));
@@ -293,18 +324,18 @@
         assert_eq!(ds(&reg, &mut m, "QueueEnqueueRequest", [queue, p + 0x100, 0, 0]), Ok(0));
         assert_eq!(ds(&reg, &mut m, "QueueEnqueueStatus", [queue, status, 0, 0]), Ok(0));
         assert_eq!(ds(&reg, &mut m, "StatusIsComplete", [status, 0, 0, 0]), Ok(0));
-        // Rejected signals take no reference and consume no queue slot.
+        // Unavailable signals take no reference and retain queue order.
         assert_eq!(
             ds(&reg, &mut m, "QueueSignal", [queue, 0, 7, 0]),
-            Err(LIMIT)
+            Ok(0)
         );
         assert_eq!(
             ds(&reg, &mut m, "QueueSignal", [queue, fence, u64::MAX, 0]),
-            Err(LIMIT)
+            Ok(0)
         );
         assert_eq!(
             ds(&reg, &mut m, "QueueSignal", [queue, 0xdead_0000, 7, 0]),
-            Err(LIMIT)
+            Ok(0)
         );
         assert_eq!(ds(&reg, &mut m, "QueueSignal", [queue, fence, 7, 0]), Ok(0));
         assert_eq!(

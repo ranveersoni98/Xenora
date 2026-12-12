@@ -41,8 +41,9 @@ pub use render::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
     IndexedPass, MetalBufferStream, MetalRenderFence, MetalResourceStage, MetalSamplerBinding,
-    MetalTextureBinding, PhoenixV366DepthDraw, PreparedBlendAttachment, PreparedDepthFormat,
-    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, RetainedDrawQueue,
+    MetalTextureBinding, PhoenixV366DepthDraw, PreparedBlendAttachment, PreparedColorAttachment,
+    PreparedDepthFormat, PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat,
+    RetainedDrawQueue,
 };
 
 const MAX_THREADS_PER_GROUP: usize = 64;

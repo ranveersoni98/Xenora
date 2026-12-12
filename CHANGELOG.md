@@ -6,6 +6,9 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Registered Metal fence completion handlers before committing their command buffers so deadline retries share the original wakeup.
+- Fixed runtime catalog verification to recognize the test files included by the split service suite without accepting orphaned files.
+
 - Fixed swapchain presentation of an explicitly cleared back buffer without a render-target bind. A completed clear can be presented once and never increments the genuine draw count.
 
 - Added `XENORA_FRAME_PREWARM=used` to prepare previously submitted synthetic frame pipeline states at creation. Only bounded usage hints persist. The translated draw manifest reuses its open append handle.

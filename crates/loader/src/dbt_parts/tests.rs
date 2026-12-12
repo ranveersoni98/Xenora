@@ -65,6 +65,22 @@
     }
 
     #[test]
+    fn dense_code_comparison_distinguishes_mismatch_from_ineligible_span() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, 0x1000, MemoryPermissions::READ_EXECUTE, &[1, 2, 3])
+            .unwrap();
+        let compare = |address, bytes: &[u8]| memory.contiguous_code_matches::<3>(address, bytes);
+        assert_eq!(compare(ENTRY, &[1, 2, 3]), Some(true));
+        assert_eq!(compare(ENTRY, &[1, 2, 4]), Some(false));
+        assert_eq!(compare(ENTRY + 1, &[2, 3]), Some(true));
+        assert_eq!(compare(ENTRY, &[1, 2, 3, 0]), None);
+        assert_eq!(compare(ENTRY + 0xfff, &[0, 0]), None);
+        assert_eq!(compare(u64::MAX, &[0]), None);
+        assert_eq!(compare(ENTRY, &[]), None);
+    }
+
+    #[test]
     fn cached_block_rechecks_execute_and_guard_on_byte_identical_mappings() {
         let code = mov_eax(7);
         let mut memory = GuestMemory::new();

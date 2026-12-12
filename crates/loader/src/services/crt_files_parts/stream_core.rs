@@ -367,17 +367,31 @@ impl FileStreams {
             stream.error = true;
             return Err(EBADF);
         }
-        let file_arc = drive.drive_file_arc(&stream.path).ok_or(EBADF)?;
-        let file_data = file_arc.lock().expect("synthetic file");
-        let len = file_data.len();
-        let mut at = stream.position.min(len);
+        // Stream-aware read (see `drive_read_into`): a streamed file's
+        // sparse pages hold only its length, so the loop walks a raw
+        // window from the host stream instead. In text mode one output
+        // byte can consume two raw bytes (CR LF), so the window holds
+        // twice the limit plus the byte a trailing CR peeks at; the loop
+        // stops at the limit long before the window can run short.
+        let len = drive.drive_file_len(&stream.path).ok_or(EBADF)?;
+        let start = stream.position.min(len);
+        let capacity = if stream.text && limit > 0 {
+            limit.saturating_mul(2).saturating_add(1)
+        } else {
+            limit.max(1)
+        };
+        let capacity = capacity.min(usize::try_from(len - start).unwrap_or(usize::MAX));
+        let raw = drive
+            .drive_read_window(&stream.path, start, capacity)
+            .ok_or(EBADF)?;
         if limit == 0 {
-            let ended = at == len || (stream.text && file_data.read_byte(at) == Some(CTRL_Z));
+            let ended = start == len || (stream.text && raw.first() == Some(&CTRL_Z));
             return Ok((!ended).then(Vec::new));
         }
         let mut line = Vec::new();
+        let mut at = 0usize;
         while line.len() < limit {
-            let Some(mut byte) = file_data.read_byte(at) else {
+            let Some(mut byte) = raw.get(at).copied() else {
                 stream.eof = true;
                 break;
             };
@@ -386,7 +400,7 @@ impl FileStreams {
                     stream.eof = true;
                     break;
                 }
-                if byte == b'\r' && file_data.read_byte(at + 1) == Some(b'\n') {
+                if byte == b'\r' && raw.get(at + 1) == Some(&b'\n') {
                     at += 1;
                     byte = b'\n';
                 }
@@ -397,7 +411,7 @@ impl FileStreams {
                 break;
             }
         }
-        stream.position = at;
+        stream.position = start + at as u64;
         Ok((!line.is_empty()).then_some(line))
     }
 
@@ -426,9 +440,13 @@ impl FileStreams {
         if !stream.readable || !orient(stream, false) {
             return Err(EBADF);
         }
-        let data = drive.drive_file_bytes(&stream.path).ok_or(EBADF)?;
-        let at = usize::try_from(stream.position).map_or(data.len(), |at| at.min(data.len()));
-        Ok((data, at, stream.text))
+        // Stream-aware (see `drive_read_into`): the bytes from the
+        // position, with the same total-length bound the whole-file read
+        // applied, so the scanner starts at the front of the window.
+        let data = drive
+            .drive_file_bytes_from(&stream.path, stream.position)
+            .ok_or(EBADF)?;
+        Ok((data, 0, stream.text))
     }
 
     /// After a formatted read: the cursor follows the input consumed and
@@ -514,18 +532,30 @@ impl FileStreams {
         // pushed-back bytes exactly as a file does.
         let device = is_nul_path(&stream.path);
         if !device {
-            let file_arc = drive.drive_file_arc(&stream.path).ok_or(EBADF)?;
-            let file_data = file_arc.lock().expect("synthetic file");
-            let len = file_data.len();
-            let mut at = stream.position.min(len);
-            let start = at;
-            while bytes.len() < limit && at < len {
-                let mut byte = file_data.read_byte(at).unwrap_or(0);
+            // Stream-aware (see `drive_read_into`): walk a raw window
+            // from the host stream when the file is streamed, the sparse
+            // pages otherwise. Text mode can consume two raw bytes per
+            // output byte (CR LF), hence the doubled window there, as in
+            // `read_wide_line`.
+            let len = drive.drive_file_len(&stream.path).ok_or(EBADF)?;
+            let start = stream.position.min(len);
+            let capacity = if stream.text {
+                limit.saturating_mul(2).saturating_add(1)
+            } else {
+                limit
+            };
+            let capacity = capacity.min(usize::try_from(len - start).unwrap_or(usize::MAX));
+            let raw = drive
+                .drive_read_window(&stream.path, start, capacity)
+                .ok_or(EBADF)?;
+            let mut at = 0usize;
+            while bytes.len() < limit && at < raw.len() {
+                let mut byte = raw[at];
                 if stream.text {
                     if byte == CTRL_Z {
                         break;
                     }
-                    if byte == b'\r' && file_data.read_byte(at + 1) == Some(b'\n') {
+                    if byte == b'\r' && raw.get(at + 1) == Some(&b'\n') {
                         at += 1;
                         byte = b'\n';
                     }
@@ -533,7 +563,7 @@ impl FileStreams {
                 at += 1;
                 bytes.push(byte);
             }
-            stream.position += at - start;
+            stream.position += at as u64;
         }
         Ok(bytes)
     }
@@ -551,5 +581,107 @@ impl FileStreams {
         backing
             .as_ref()
             .map(|backing| (std::sync::Arc::clone(&backing.state), backing.write))
+    }
+}
+
+#[cfg(test)]
+mod streamed_read_tests {
+    use super::*;
+    use crate::memory::GuestMemory;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A streamed (host-backed, CXIII) file reads through the CRT paths
+    /// exactly as kernel32 `ReadFile` reads it: `fread` and `_read` see
+    /// the host bytes, not `EBADF` from the metadata-only sparse entry,
+    /// and text translation still applies over the host window.
+    #[test]
+    fn crt_reads_see_streamed_host_bytes() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "xenora-crt-stream-{}-{}-{}.rpf",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let content: &[u8] = b"RPF1hello\r\nworld\x1aTAIL";
+        {
+            let mut host = std::fs::File::create(&path).unwrap();
+            host.write_all(content).unwrap();
+        }
+        let mut drive = ObjectState::default();
+        // Admit the stream exactly as `provision_asset_stream` does: a
+        // length-only sparse entry plus the host descriptor.
+        drive.drive_create("large.rpf");
+        drive
+            .files
+            .get("large.rpf")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .set_len(content.len() as u64);
+        drive
+            .cxiii_streams
+            .insert("large.rpf".to_owned(), std::fs::File::open(&path).unwrap());
+        assert!(drive.drive_file_arc("large.rpf").is_none());
+
+        let mut streams = FileStreams::default();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x4000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        // `fread` over a binary stream, then a seek and the text line.
+        let binary = streams
+            .open(&mut memory, &mut drive, b"large.rpf", b"rb", false)
+            .expect("fopen rb");
+        assert_eq!(
+            streams.read_stream_bytes(&drive, binary, 4).unwrap(),
+            b"RPF1"
+        );
+        streams.seek(&drive, binary, 4, 0).unwrap();
+        assert_eq!(
+            streams.read_stream_bytes(&drive, binary, 5).unwrap(),
+            b"hello"
+        );
+        // The formatted-read window starts at the stream position.
+        let (window, at, text) = streams.reading(&drive, binary).unwrap();
+        assert_eq!((at, text), (0, false));
+        assert!(window.starts_with(b"\r\nworld"));
+
+        let text_stream = streams
+            .open(&mut memory, &mut drive, b"large.rpf", b"r", false)
+            .expect("fopen r");
+        assert_eq!(
+            streams.read_line(&drive, text_stream, 64).unwrap(),
+            Some(b"RPF1hello\n".to_vec())
+        );
+
+        // `_read` over an owned descriptor reads the same host bytes.
+        let fd = streams
+            .open_descriptor(&mut drive, b"large.rpf", 0x8000, false)
+            .expect("_open");
+        assert_eq!(streams.descriptor_read(&drive, fd, 4).unwrap(), b"RPF1");
+        assert_eq!(streams.descriptor_read(&drive, fd, 2).unwrap(), b"he");
+
+        // Sparse (in-memory) files are unchanged by the streamed path.
+        drive.install_drive_file("small.txt", b"in-memory");
+        let sparse = streams
+            .open(&mut memory, &mut drive, b"small.txt", b"rb", false)
+            .expect("fopen sparse");
+        assert_eq!(
+            streams.read_stream_bytes(&drive, sparse, 9).unwrap(),
+            b"in-memory"
+        );
     }
 }

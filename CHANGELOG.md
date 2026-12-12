@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Fixed CRT stream and descriptor reads (`fread`, `fgets`, `fgetws`, formatted reads and `_read`) returning `EBADF` on streamed host files such as `.rpf` archives: they now read through the same host-stream path as kernel32 `ReadFile`, so a guest loading streamed assets via `fopen`/`fread` or `_open`/`_read` sees the file bytes instead of failing while the kernel32 entrance succeeded. Sparse in-memory files keep their existing behavior, local unit coverage added for the streamed CRT paths, and no game-execution claim is made.
+
 - Added a known crash-offset classifier to fault diagnostics (`XENORA_FAULT_TRACE`/`XENORA_NULL_FAULT_TRACE`): when the fault RIP is inside the main image, known boot-relevant RVAs (UI pool assert, boot-screen DLAA end gated on its register signature, package mount, watchdog, streaming deadlock, audio lock, and the handle-not-registered lookup sentinel — not asserted as truncated `.rpf`) now print a cause and what-helps line after the guest context. Unknown offsets are unchanged, and this is diagnostics only with no guest-visible behavior change.
 
 - Added guest-drive support for `_wopen`, `_wfopen_s`, `_wfsopen` (shared access), `_wutime64` and `SetCurrentDirectoryA`. The narrow and wide directory calls share the same working directory.

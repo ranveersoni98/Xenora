@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Merged adjacent compatible synthetic frame passes and folded matching color clears into their first encoder. Added optional frame pipeline preparation at creation with `XENORA_FRAME_PREWARM=1` and a two or three drawable window limit with `XENORA_PRESENT_FRAMES_IN_FLIGHT`.
+
 - Changed native graphics to draw into retained BGRA targets, bind small prepared streams inline, and check resource identity and generation before routing window textures. Plane composition avoids intermediate image clones.
 - Added rolling display interval percentiles and opt-in prepared draw timing with `XENORA_PROFILE_DRAWS=1`. Host completion includes GPU work.
 - Reduced repeated descriptor heap scans and guest code mapping lookups during ARM64 translation cache verification. Local synthetic coverage only. Independent acceptance and game FPS remain unverified.

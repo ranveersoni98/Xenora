@@ -807,7 +807,11 @@ fn install_metal_backend(
         });
         Ok(adapter)
     })?;
-    graphics.set_frame_backend(MetalFrameBackend::new(&gpu)?)?;
+    let mut frames = MetalFrameBackend::new(&gpu)?;
+    frames.set_pipeline_prewarming(
+        std::env::var_os("XENORA_FRAME_PREWARM").is_some_and(|value| value == "1"),
+    );
+    graphics.set_frame_backend(frames)?;
     let flat_gpu = Arc::clone(&gpu);
     let flat_profile = profile.clone();
     graphics.set_metal_backend(move |vertices, (width, height), clear| {

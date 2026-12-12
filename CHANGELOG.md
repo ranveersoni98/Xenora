@@ -6,9 +6,13 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added a known crash-offset classifier to fault diagnostics (`XENORA_FAULT_TRACE`/`XENORA_NULL_FAULT_TRACE`): when the fault RIP is inside the main image, known boot-relevant RVAs (UI pool assert, boot-screen DLAA end gated on its register signature, package mount, watchdog, streaming deadlock, audio lock, and the handle-not-registered lookup sentinel — not asserted as truncated `.rpf`) now print a cause and what-helps line after the guest context. Unknown offsets are unchanged, and this is diagnostics only with no guest-visible behavior change.
+
 - Added guest-drive support for `_wopen`, `_wfopen_s`, `_wfsopen` (shared access), `_wutime64` and `SetCurrentDirectoryA`. The narrow and wide directory calls share the same working directory.
 
 - Fixed PresentX guest traps on pending graphics work and unusable planes. PresentX now pumps both queues with guest fence cells, snapshots available RGBA8 planes and skips invalid entries.
+
+- Fixed multi-plane presentation promoting the wrong plane to base: `present_display_planes` no longer drops a structurally valid plane merely because it has no rendered/clear epoch on this path or because its resource-state word was left by a copy/resolve. Dropping it re-indexed the admitted list and could make a later UI-only plane (black with subtitles/HUD, the shape traced in ScarlettMac PRs #22/#23, where plane 0 is the scene on Series S) the base. Such planes are now presented as-is in guest order; HDR10 base selection (first HDR10 plane with a nonempty, non-null resource list, else plane 0) and the structural gates are unchanged, and a never-drawn plane still never counts as a genuine draw. Focused loader unit tests cover the predicate and the never-drawn-first-plane case.
 
 - Added guest MONITORX, MWAITX, RDPRU, RDPID and both immediate and register forms of SSE4a EXTRQ and INSERTQ to the interpreter and ARM64 translator. MONITORX is a hint. PAUSE and MWAITX end scheduled translation slices early. RDPRU approximates counters with host monotonic time and RDPID returns processor zero. Guest CPUID feature bits remain unchanged.
 

@@ -1,91 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Original tagged DSP fixture; not the native Xbox XDsp ABI.
+//! Synchronous guest DSP completion. No convolution engine.
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::GuestMemory;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const DLL: &str = "chad.dll";
-const TAG: u64 = 0x3150_5344_4152_4f4e;
+const POINTER: u64 = 0x80004003;
 const INVALID: u64 = 0x80070057;
 const OOM: u64 = 0x8007000e;
 const UNSUPPORTED: u64 = 0x80004001;
 const ACTIVE: u64 = 0x8ac810a4;
 const MAX_CLIENTS: usize = 8;
-const MAX_STREAMS: usize = 32;
-const MAX_TAPS: usize = 32;
-const MAX_SAMPLES: usize = 4096;
+const MAX_STREAMS: usize = 256;
 type R<T> = Result<T, u64>;
-
-fn bounded(v: u64, max: usize) -> R<usize> {
-    let n = usize::try_from(v).map_err(|_| INVALID)?;
-    if n == 0 || n > max {
-        Err(INVALID)
-    } else {
-        Ok(n)
-    }
-}
 fn span(m: &GuestMemory, p: u64, n: usize, mode: &'static str) -> R<()> {
     if p == 0 || p.checked_add(n as u64).is_none() {
         return Err(INVALID);
     }
     m.validate_access(p, n, mode).map_err(|_| INVALID)
 }
-fn samples(m: &GuestMemory, p: u64, n: usize) -> R<Vec<i16>> {
-    span(m, p, n * 2, "read")?;
-    let mut bytes = vec![0; n * 2];
-    m.read_bytes(p, &mut bytes).map_err(|_| INVALID)?;
-    Ok(bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| i16::from_le_bytes(*b))
-        .collect())
-}
-fn write_handle(m: &mut GuestMemory, p: u64, h: u64) -> R<()> {
-    span(m, p, 8, "write")?;
-    m.write_u64(p, h).map_err(|_| INVALID)
-}
-#[derive(Clone)]
-struct Filter {
-    taps: Vec<i16>,
-    history: VecDeque<i16>,
-}
-impl Filter {
-    fn new(taps: Vec<i16>) -> R<Self> {
-        bounded(taps.len() as u64, MAX_TAPS)?;
-        let history = VecDeque::from(vec![0; taps.len()]);
-        Ok(Self { taps, history })
-    }
-    fn process(&mut self, input: &[i16]) -> Vec<i16> {
-        input
-            .iter()
-            .map(|&v| {
-                self.history.pop_back();
-                self.history.push_front(v);
-                let sum: i64 = self
-                    .taps
-                    .iter()
-                    .zip(&self.history)
-                    .map(|(&a, &b)| i64::from(a) * i64::from(b))
-                    .sum();
-                (sum / 32768).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
-            })
-            .collect()
-    }
-}
-struct Client {
-    limit: usize,
-}
 struct Stream {
     client: u64,
-    filter: Filter,
+    status: u64,
+    frames: usize,
+    channels: usize,
+    dry: bool,
 }
 #[derive(Default)]
 struct State {
     next: u64,
-    clients: BTreeMap<u64, Client>,
+    clients: BTreeMap<u64, usize>,
     streams: BTreeMap<u64, Stream>,
 }
 impl State {
@@ -96,78 +42,120 @@ impl State {
         }
         Ok((n, 0x4453_5000_0000 | n))
     }
-    fn connect(
-        &mut self,
-        m: &mut GuestMemory,
-        tag: u64,
-        limit: u64,
-        out: u64,
-        reserved: u64,
-    ) -> R<u64> {
-        if tag != TAG || reserved != 0 {
-            return Err(UNSUPPORTED);
+
+    fn connect(&mut self, m: &mut GuestMemory, a: &Win64Args) -> R<u64> {
+        let channels = a.get(4, m).map_err(|_| INVALID)? as u32;
+        let out = a.get(5, m).map_err(|_| POINTER)?;
+        let limit = a.r9 as u32 as usize;
+        if a.rcx == 0
+            || !(65536..=0x1f400000).contains(&(a.rdx as u32))
+            || a.r8 as u32 > 128
+            || limit > MAX_STREAMS
+            || channels > 2
+        {
+            return Err(INVALID);
         }
-        let limit = bounded(limit, MAX_STREAMS)?;
         if self.clients.len() >= MAX_CLIENTS {
             return Err(OOM);
         }
         let (n, h) = self.next_handle()?;
-        write_handle(m, out, h)?;
-        self.clients.insert(h, Client { limit });
+        m.write_u64(out, h).map_err(|_| POINTER)?;
+        self.clients.insert(h, limit);
         self.next = n;
         Ok(0)
-    }
-    fn can_activate(&self, client: u64) -> R<()> {
-        let c = self.clients.get(&client).ok_or(INVALID)?;
-        if self.streams.len() >= MAX_STREAMS
-            || self.streams.values().filter(|s| s.client == client).count() >= c.limit
-        {
-            return Err(OOM);
-        }
-        Ok(())
     }
     fn activate(
         &mut self,
         m: &mut GuestMemory,
         client: u64,
-        ptr: u64,
-        count: u64,
+        p: u64,
+        status_out: u64,
         out: u64,
     ) -> R<u64> {
-        self.can_activate(client)?;
-        let count = bounded(count, MAX_TAPS)?;
-        let filter = Filter::new(samples(m, ptr, count)?)?;
+        let limit = *self.clients.get(&client).ok_or(INVALID)?;
+        span(m, p, 28, "read")?;
+        let field = |i| m.read_u32(p + i).map_err(|_| INVALID);
+        let (kind, options, frames, channels) = (
+            field(0)?,
+            field(4)?,
+            field(8)? as usize,
+            field(12)? as usize,
+        );
+        // The packed IR length and pointer at offsets 16 and 20 are unused in dry mode.
+        if !matches!(frames, 512 | 1024 | 2048)
+            || !matches!(channels, 1 | 2)
+            || (channels == 1 && options & 10 != 0)
+            || (if kind == 1 {
+                frames == 2048 || options & 4 != 0
+            } else {
+                channels != 1
+            })
+        {
+            return Err(INVALID);
+        }
+        if self.streams.values().filter(|s| s.client == client).count() >= limit {
+            return Err(OOM);
+        }
+        for ptr in [status_out, out] {
+            span(m, ptr, 8, "write").map_err(|_| POINTER)?;
+        }
         let (n, h) = self.next_handle()?;
-        write_handle(m, out, h)?;
-        self.streams.insert(h, Stream { client, filter });
+        let status = m
+            .map_heap_allocation(crate::memory::PROCESS_HEAP, 16)
+            .map_err(|_| OOM)?;
+        m.write_bytes(status, &[0; 16]).map_err(|_| INVALID)?;
+        m.write_u64(status_out, status).map_err(|_| POINTER)?;
+        m.write_u64(out, h).map_err(|_| POINTER)?;
+        self.streams.insert(
+            h,
+            Stream {
+                client,
+                status,
+                frames,
+                channels,
+                dry: kind == 1,
+            },
+        );
         self.next = n;
         Ok(0)
     }
-    fn submit(
-        &mut self,
-        m: &mut GuestMemory,
-        stream: u64,
-        input: u64,
-        output: u64,
-        count: u64,
-    ) -> R<u64> {
-        let s = self.streams.get_mut(&stream).ok_or(INVALID)?;
-        let n = bounded(count, MAX_SAMPLES)?;
-        span(m, output, n * 2, "write")?;
-        let data = samples(m, input, n)?;
-        // Snapshot input before writing, including overlapping or in-place buffers.
-        let mut next = s.filter.clone();
-        let bytes: Vec<u8> = next
-            .process(&data)
-            .into_iter()
-            .flat_map(i16::to_le_bytes)
-            .collect();
-        m.write_bytes(output, &bytes).map_err(|_| INVALID)?;
-        s.filter = next;
+    fn submit(&self, m: &mut GuestMemory, h: u64, p: u64, ticket: u64) -> R<u64> {
+        let s = self.streams.get(&h).ok_or(INVALID)?;
+        span(m, p, 32, "read")?;
+        if ticket != 0 {
+            span(m, ticket, 4, "write")?;
+        }
+        span(m, s.status, 16, "write")?;
+        let next = m.read_u32(s.status).map_err(|_| INVALID)?.wrapping_add(1);
+        let input = m.read_u64(p + 8).map_err(|_| INVALID)?;
+        let output = m.read_u64(p + 16).map_err(|_| INVALID)?;
+        if output != 0 {
+            let mut data = vec![0; s.frames * s.channels * 4];
+            if s.dry && input != 0 {
+                m.read_bytes(input, &mut data).map_err(|_| INVALID)?;
+                let start = f32::from_bits(m.read_u32(p).map_err(|_| INVALID)?);
+                let end = f32::from_bits(m.read_u32(p + 4).map_err(|_| INVALID)?);
+                let step = (end - start) / s.frames as f32;
+                for (i, sample) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *sample = (f32::from_le_bytes(*sample)
+                        * (start + step * (i / s.channels) as f32))
+                        .to_le_bytes();
+                }
+            }
+            m.write_bytes(output, &data).map_err(|_| INVALID)?;
+        }
+        m.write_u32(s.status, next).map_err(|_| INVALID)?;
+        m.write_u32(s.status + 12, 0).map_err(|_| INVALID)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        m.write_u32(s.status + 4, next).map_err(|_| INVALID)?;
+        if ticket != 0 {
+            m.write_u32(ticket, next).map_err(|_| INVALID)?;
+        }
         Ok(0)
     }
-    fn deactivate(&mut self, stream: u64) -> R<u64> {
-        self.streams.remove(&stream).ok_or(INVALID)?;
+    fn deactivate(&mut self, m: &mut GuestMemory, h: u64) -> R<u64> {
+        let s = self.streams.remove(&h).ok_or(INVALID)?;
+        m.release_heap_allocation(crate::memory::PROCESS_HEAP, s.status);
         Ok(0)
     }
     fn disconnect(&mut self, client: u64) -> R<u64> {
@@ -183,10 +171,10 @@ impl State {
     fn invoke(&mut self, name: &str, a: &Win64Args, m: &mut GuestMemory) -> R<u64> {
         let (x, y, z, w) = (a.rcx, a.rdx, a.r8, a.r9);
         match name {
-            "XDspConnectWithMaximumStreamLimit" => self.connect(m, x, y, z, w),
+            "XDspConnectWithMaximumStreamLimit" => self.connect(m, a),
             "XDspActivate" => self.activate(m, x, y, z, w),
-            "XDspSubmitCommand" => self.submit(m, x, y, z, w),
-            "XDspDeactivate" => self.deactivate(x),
+            "XDspSubmitCommand" => self.submit(m, x, y, z),
+            "XDspDeactivate" => self.deactivate(m, x),
             "XDspDisconnect" => self.disconnect(x),
             _ => Err(UNSUPPORTED),
         }
@@ -210,44 +198,35 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         });
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::PROCESS_HEAP;
     #[test]
-    fn wave43_filter_history() {
-        let mut f = Filter::new(vec![16384, 16384]).unwrap();
-        assert_eq!(f.process(&[1000, 3000]), vec![500, 2000]);
-        assert_eq!(f.process(&[5000, -1000]), vec![4000, 2000]);
-        let mut other = Filter::new(vec![16384, 16384]).unwrap();
-        assert_eq!(other.process(&[1000]), vec![500]);
-    }
-    #[test]
-    fn wave43_filter_bounds() {
-        assert!(matches!(Filter::new(vec![]), Err(INVALID)));
-        assert!(matches!(Filter::new(vec![0; MAX_TAPS + 1]), Err(INVALID)));
-        let mut f = Filter::new(vec![32767, 32767]).unwrap();
-        assert_eq!(f.process(&[30000, 30000]), vec![29999, 32767]);
-        let mut f = Filter::new(vec![32767, 32767]).unwrap();
-        assert_eq!(f.process(&[-30000, -30000]), vec![-29999, -32768]);
-        assert_eq!(bounded(4097, MAX_SAMPLES), Err(INVALID));
-    }
-    #[test]
-    fn wave43_lifecycle() {
-        let mut s = State::default();
-        s.clients.insert(1, Client { limit: 1 });
-        assert_eq!(s.can_activate(1), Ok(()));
-        s.streams.insert(
-            2,
-            Stream {
-                client: 1,
-                filter: Filter::new(vec![16384]).unwrap(),
-            },
-        );
-        assert_eq!(s.can_activate(1), Err(OOM));
-        assert_eq!(s.disconnect(1), Err(ACTIVE));
-        assert_eq!(s.deactivate(2), Ok(0));
-        assert_eq!(s.deactivate(2), Err(INVALID));
-        assert_eq!(s.disconnect(1), Ok(0));
-        assert_eq!(s.can_activate(1), Err(INVALID));
+    fn unsupported_stream_silences_and_wraps_ticket() {
+        let mut m = GuestMemory::new();
+        let p = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        let mut state = State::default();
+        state.clients.insert(1, 1);
+        m.write_u32(p, 99).unwrap();
+        m.write_u32(p + 8, 512).unwrap();
+        m.write_u32(p + 12, 2).unwrap();
+        assert_eq!(state.activate(&mut m, 1, p, p + 32, p + 40), Err(INVALID));
+        m.write_u32(p + 12, 1).unwrap();
+        state.activate(&mut m, 1, p, p + 32, p + 40).unwrap();
+        let h = m.read_u64(p + 40).unwrap();
+        let status = m.read_u64(p + 32).unwrap();
+        m.write_u32(status, u32::MAX).unwrap();
+        m.write_u32(status + 4, u32::MAX).unwrap();
+        m.write_u64(p + 80, p + 256).unwrap();
+        m.write_bytes(p + 256, &[255; 2048]).unwrap();
+        state.submit(&mut m, h, p + 64, 0).unwrap();
+        assert_eq!(m.read_u64(status).unwrap(), 0);
+        assert_eq!(m.read_u64(p + 256).unwrap(), 0);
+        assert_eq!(m.read_u64(p + 256 + 2040).unwrap(), 0);
+        assert_eq!(state.deactivate(&mut m, h), Ok(0));
+        assert_eq!(state.deactivate(&mut m, h), Err(INVALID));
+        assert_eq!(state.disconnect(1), Ok(0));
     }
 }

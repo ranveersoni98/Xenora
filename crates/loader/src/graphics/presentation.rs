@@ -470,7 +470,17 @@ impl GraphicsContext {
     /// is the base, otherwise use the first usable plane. Remaining planes
     /// are blended over it in the order given (see
     /// [`compose_present_planes`]). The output size is the base plane's
-    /// size. On success every plane's presented epoch advances to its
+    /// size. Epoch and resource-state bookkeeping are evidence fields
+    /// (`genuine_draw` below), not admission gates: a structurally valid
+    /// plane that was never drawn or cleared on this path — or whose state
+    /// word was left by a copy/resolve — is presented as-is. Rejecting it
+    /// would silently re-index the admitted list and promote a later
+    /// (e.g. UI-only) plane to base, the black-frame-with-subtitles shape
+    /// ScarlettMac PRs #22/#23 traced to showing the wrong plane, while
+    /// here the first plane is the scene and the next is the UI. Structural
+    /// gates (device, guest backing, Texture2D, RGBA8, one array/mip,
+    /// bounded extent, exact data length) still apply.
+    /// On success every plane's presented epoch advances to its
     /// rendered epoch and its draw count since present resets, the total
     /// draw count is recorded, and a genuine draw on any plane (including
     /// a HUD plane over a clear-only transparent base) sets the sticky
@@ -524,13 +534,11 @@ impl GraphicsContext {
                 || r.texture_format != Some(TextureFormat::Rgba8Unorm)
                 || r.desc.depth_or_array_size != 1
                 || r.desc.mip_levels != 1
-                || !matches!(r.state.0, 0 | 4 | 8)
                 || w == 0
                 || h == 0
                 || w > 4096
                 || h > 4096
                 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(r.data.len())
-                || (!busy && r.rendered_epoch == 0 && r.phoenix_v36_4_clear_epoch == 0)
             {
                 continue;
             }
@@ -1010,6 +1018,29 @@ mod multiplane_present_tests {
             present_base_plane_index(&[plane(12), plane(12)]),
             Some(0)
         );
+        // The HDR10 pick requires a nonempty resource list, mirroring
+        // larp's base-plane predicate; otherwise fall back to plane 0.
+        let hdr10_no_resources = PresentPlane {
+            count: 0,
+            resources_null: false,
+            resource: GraphicsHandle::NULL,
+            colour_space: HDR10_COLOUR_SPACE,
+        };
+        let hdr10_null_resources = PresentPlane {
+            count: 1,
+            resources_null: true,
+            resource: GraphicsHandle::NULL,
+            colour_space: HDR10_COLOUR_SPACE,
+        };
+        assert_eq!(
+            present_base_plane_index(&[plane(0), hdr10_no_resources, plane(12)]),
+            Some(2)
+        );
+        assert_eq!(
+            present_base_plane_index(&[plane(0), hdr10_null_resources]),
+            Some(0)
+        );
+        assert_eq!(present_base_plane_index(&[hdr10_no_resources]), Some(0));
     }
 
     #[test]
@@ -1167,6 +1198,36 @@ mod multiplane_present_tests {
     }
 
     #[test]
+    fn present_keeps_never_drawn_first_plane_as_base() {
+        // Series S shape from ScarlettMac PRs #22/#23: plane 0 is the
+        // scene, plane 1 is the UI over black. If plane 0 is dropped for
+        // having no rendered/clear epoch on this path (or for a state
+        // word left by a copy), plane 1 becomes the base and the frame
+        // is black with only the UI on it. Present plane 0 as-is.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let scene_pixels: Vec<u8> = [10, 20, 30, 255].repeat(4);
+        let scene = presentable_plane(&mut g, device, 0x10000, 2, 2, &scene_pixels, 0, 0, 0);
+        g.resources.get_mut(&scene).unwrap().state = ResourceStates::COPY_SOURCE;
+        let ui = presentable_plane(&mut g, device, 0x20000, 2, 2, &[0; 16], 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+
+        g.present_display_planes(queue, &[plane(scene), plane(ui)]).unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), vec![(scene_pixels, 2, 2, 1)]);
+        assert_eq!(g.resources[&scene].presented_epoch, 0);
+        assert_eq!(g.resources[&ui].presented_epoch, 1);
+    }
+
+    #[test]
     fn present_skips_unusable_planes_and_snapshots_suspended_queues() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
@@ -1183,17 +1244,24 @@ mod multiplane_present_tests {
         };
 
         g.present_display_planes(queue, &[]).unwrap();
-        g.present_display_planes(queue, &[plane(GraphicsHandle::NULL), plane(unrendered)]).unwrap();
+        // An unknown handle is skipped; a never-drawn guest-backed plane
+        // is presented as-is rather than dropped (dropping it here would
+        // re-index later planes into the base slot).
+        g.present_display_planes(queue, &[plane(GraphicsHandle::NULL)]).unwrap();
         assert!(seen.lock().unwrap().is_empty());
         assert_eq!(g.present_sequence, 0);
+        g.present_display_planes(queue, &[plane(GraphicsHandle::NULL), plane(unrendered)]).unwrap();
+        assert_eq!(seen.lock().unwrap()[0].0, vec![0; 16]);
+        assert_eq!(g.present_sequence, 1);
+        assert!(!g.phoenix_v36_5_native_draw_presented());
         g.present_display_planes(queue, &[plane(unrendered), plane(base), plane(base)]).unwrap();
-        assert_eq!(seen.lock().unwrap()[0].0, vec![9; 16]);
+        assert_eq!(seen.lock().unwrap()[1].0, vec![9; 16]);
         let q = g.queues.get_mut(&queue).unwrap();
         q.phoenix_v33_failed = true;
         q.phoenix_v36_jobs.push_back(PhoenixV36Job::Wait { fence: GraphicsHandle::NULL, value: 1 });
         g.present_display_planes(queue, &[plane(base)]).unwrap();
-        assert_eq!(g.present_sequence, 2);
-        assert_eq!(seen.lock().unwrap()[1].0, vec![9; 16]);
+        assert_eq!(g.present_sequence, 3);
+        assert_eq!(seen.lock().unwrap()[2].0, vec![9; 16]);
         assert!(g.phoenix_v36_pending(queue));
     }
 

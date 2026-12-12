@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Changed guest audio setup to use packed XDsp, ACP and XApu records. DSP tickets, registered ACP messages and XApu results complete synchronously. XApu supports guest result events and PCM pitch conversion. Spatial audio setup returns a live stream object. Opus outputs silence, DSP uses dry audio or silence, and SHAPE graphs and spatial rendering are not executed.
+
 - Fixed a race between headless Metal fence signals and immediate guest completion reads. Headless verification waits for the actual shared event with a one-second deadline. Windowed signaling remains asynchronous.
 
 - Kept released swapchain buffers alive while command lists still reference their contents. List reset and destruction retry reclamation.

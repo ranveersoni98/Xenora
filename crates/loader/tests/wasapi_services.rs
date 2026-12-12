@@ -83,7 +83,7 @@ impl Guest {
         self.memory.read_u64(DATA).unwrap()
     }
 
-    fn stream(&mut self, tag: u16, bits: u16, channels: u16) -> (u64, u64) {
+    fn device(&mut self) -> u64 {
         // Windows GUID layout stores the first three fields little endian.
         self.memory
             .write_bytes(
@@ -110,7 +110,11 @@ impl Guest {
         );
         let enumerator = self.object();
         assert_eq!(self.method(enumerator, 4, &[0, 0, DATA]), 0);
-        let device = self.object();
+        assert_eq!(self.method(enumerator, 2, &[]), 0);
+        self.object()
+    }
+    fn stream(&mut self, tag: u16, bits: u16, channels: u16) -> (u64, u64) {
+        let device = self.device();
         self.memory
             .write_bytes(
                 DATA + 48,
@@ -162,7 +166,7 @@ impl Guest {
         assert_eq!(self.method(client, 14, &[DATA + 64, DATA]), 0);
         let render = self.object();
         assert_eq!(self.method(device, 2, &[]), 0);
-        assert_eq!(self.method(enumerator, 2, &[]), 0);
+
         (client, render)
     }
 }
@@ -229,4 +233,77 @@ fn float_stereo_packet_preserves_channel_order_and_stop_reset() {
     assert_eq!(guest.method(client, 12, &[]), 0);
     assert_eq!(guest.method(render, 2, &[]), 0);
     assert_eq!(guest.method(client, 2, &[]), 0);
+}
+
+#[test]
+fn spatial_setup_returns_live_stream() {
+    let mut g = Guest::new();
+    let device = g.device();
+    g.memory
+        .write_bytes(
+            DATA + 48,
+            &[
+                0x66, 0xe0, 0xf8, 0xbb, 0xaa, 0xaa, 0xbe, 0x49, 0x9a, 0x4d, 0xfd, 0x2a, 0x85, 0x8e,
+                0xa2, 0x7f,
+            ],
+        )
+        .unwrap();
+    assert_eq!(g.method(device, 3, &[DATA + 48, 1, 0, DATA]), 0);
+    let client = g.object();
+    assert_eq!(g.method(client, 6, &[DATA]), 0);
+    let formats = g.object();
+    assert_eq!(g.method(formats, 3, &[DATA]), 0);
+    assert_eq!(g.memory.read_u32(DATA).unwrap(), 1);
+    assert_eq!(g.method(formats, 4, &[0, DATA]), 0);
+    let format = g.object();
+    assert_eq!(g.memory.read_u32(format + 4).unwrap(), 48000);
+    assert_eq!(g.method(client, 8, &[format]), 0);
+    assert_eq!(g.method(client, 10, &[0, 0, DATA]), 0);
+    let stream = g.object();
+    assert_ne!(stream, 0);
+    assert_eq!(g.method(stream, 2, &[]), 0);
+}
+
+#[test]
+fn acp_vtable_posts_registered_messages_and_notifies_live_blocks() {
+    let mut g = Guest::new();
+    let export = |g: &mut Guest, name: &str, values: &[u64]| {
+        let args = g.args(values);
+        let d = g
+            .registry
+            .resolve("AcpHal.dll", &ImportName::Name(name.into()))
+            .unwrap();
+        (d.handler)(&args, &mut g.cpu, &mut g.memory).unwrap()
+    };
+    assert_eq!(export(&mut g, "AcpHalCreate", &[DATA]), 0);
+    let h = g.object();
+    assert_eq!(g.method(h, 0, &[8, 4]), 0);
+    assert_eq!(g.method(h, 13, &[]), 0x80004001);
+    assert_eq!(export(&mut g, "ApuCreateHeap", &[1024, 0]), 0);
+    assert_eq!(export(&mut g, "ApuAlloc", &[DATA, DATA + 8, 64, 64, 1]), 0);
+    let block = g.object();
+    let device = g.memory.read_u32(DATA + 8).unwrap() as u64;
+    let payload = DATA + 16;
+    let msg = DATA + 64;
+    g.memory.write_u32(payload, 0x12).unwrap();
+    g.memory.write_u32(payload + 4, 73).unwrap();
+    assert_eq!(g.method(h, 2, &[2, 0, 0, payload, 0]), 0);
+    let id = 0xabcd_1234_9876_5678;
+    assert_eq!(g.method(h, 2, &[1, id, 0, payload, device + 4]), 0);
+    assert_eq!(g.memory.read_u32(block + 4).unwrap(), 1);
+    assert_eq!(g.method(h, 4, &[]), 2);
+    assert_eq!(g.method(h, 3, &[msg]), 1);
+    assert_eq!(g.memory.read_u32(msg).unwrap(), 2);
+    assert_eq!(g.memory.read_u32(msg + 12).unwrap(), 73);
+    assert_eq!(g.method(h, 3, &[msg]), 1);
+    assert_eq!(g.memory.read_u32(msg).unwrap(), 16);
+    assert_eq!(g.memory.read_u32(msg + 12).unwrap(), 1);
+    assert_eq!(g.memory.read_u64(msg + 16).unwrap(), id);
+    assert_eq!(g.method(h, 3, &[msg]), 0);
+    assert_eq!(g.method(h, 2, &[9, 0, 0, 0, device + 1]), 0);
+    assert_eq!(g.memory.read_u32(block).unwrap(), 0);
+    assert_eq!(export(&mut g, "ApuFree", &[block]), 0);
+    assert_eq!(g.method(h, 2, &[9, 0, 0, 0, device]), 0);
+    assert_eq!(g.method(h, 1, &[]), 0);
+    assert_eq!(g.method(h, 5, &[]), 0);
 }

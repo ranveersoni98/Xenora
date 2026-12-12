@@ -374,7 +374,12 @@ fn register_configured(
                         };
                         let mut bytes = [0u8; CVII_FILE_SPAN];
                         bytes[..8].copy_from_slice(&(address + 8).to_le_bytes());
-                        for (chunk, entry) in bytes[8..].as_chunks_mut::<8>().0.iter_mut().zip(file_entries) {
+                        for (chunk, entry) in bytes[8..]
+                            .as_chunks_mut::<8>()
+                            .0
+                            .iter_mut()
+                            .zip(file_entries)
+                        {
                             chunk.copy_from_slice(&entry.to_le_bytes());
                         }
                         if let Err(e) = m.write_bytes(address, &bytes) {
@@ -434,8 +439,7 @@ fn register_configured(
             move |a, _, _| {
                 let mut f = shared.lock().expect("storage factory");
                 live(&f, a.rcx)?;
-                let answer = if a.rdx <= u32::MAX as u64
-                {
+                let answer = if a.rdx <= u32::MAX as u64 {
                     civ_staging(&mut f, a.rdx as u32)
                 } else {
                     CIV_INVALIDARG

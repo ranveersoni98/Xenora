@@ -41,27 +41,59 @@ impl ServicesState {
     }
 
     /// PHOENIX_CXIII_STREAM: admit one already-opened read-only host archive.
-    /// Only explicit flat basenames are admitted. The guest never chooses
-    /// a host path. The sparse entry stores length only, not content.
+    /// `name` is a host-selected relative key (`data\levels.rpf`,
+    /// `movies\intro.bik`; a flat basename still works), with `/` folding
+    /// to `\`. Missing parents are created as drive directories, bounded
+    /// by the drive directory limit. The guest never chooses a host path.
+    /// The sparse entry stores length only, not content, so the count is
+    /// bounded by the drive file limit and each length by
+    /// `MAX_LOGICAL_FILE_SIZE`, not by the copied-snapshot byte budgets.
     pub fn provision_asset_stream(&self, name: &str, file: std::fs::File) -> Result<(), &'static str> {
-        if name.is_empty() || name.len() > 128 || name.starts_with('.')
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
-            return Err("invalid stream archive basename");
+        let normalized = name.replace('/', "\\");
+        let key = normalized.to_lowercase();
+        if key.is_empty() || key.encode_utf16().count() >= 260
+            || key.split('\\').any(|component| {
+                component.is_empty() || component.starts_with('.')
+                    || !valid_component(component)
+            }) {
+            return Err("invalid stream archive relative path");
         }
         let metadata = file.metadata().map_err(|_| "cannot inspect archive descriptor")?;
         if !metadata.is_file() || metadata.len() > MAX_LOGICAL_FILE_SIZE {
             return Err("invalid stream archive length or type");
         }
-        let key = name.to_ascii_lowercase();
         let mut objects = self.objects.lock().expect("guest object state");
-        if objects.cxiii_streams.len() >= 32 {
+        if objects.cxiii_streams.len() >= MAX_FILES {
             return Err("too many stream archives");
         }
-        if !matches!(objects.drive_entry(&key), DriveEntry::Missing { parent: true }) {
-            return Err("stream archive name already exists");
+        let mut created = Vec::new();
+        let components: Vec<&str> = key.split('\\').collect();
+        let mut parent_failed = false;
+        for depth in 1..components.len() {
+            let prefix = components[..depth].join("\\");
+            match objects.drive_entry(&prefix) {
+                DriveEntry::Directory => {}
+                DriveEntry::Missing { parent: true } if objects.drive_create_dir(&prefix) => {
+                    created.push(prefix);
+                }
+                _ => {
+                    parent_failed = true;
+                    break;
+                }
+            }
         }
-        if !objects.drive_create(&key) {
-            return Err("stream archive file count exceeded");
+        let admitted = !parent_failed
+            && matches!(objects.drive_entry(&key), DriveEntry::Missing { parent: true })
+            && objects.drive_create(&key);
+        if !admitted {
+            for prefix in created.iter().rev() {
+                let _ = objects.drive_rmdir(prefix);
+            }
+            return Err(if parent_failed {
+                "stream archive parent is not a directory"
+            } else {
+                "stream archive name already exists"
+            });
         }
         objects.files.get(&key).expect("new metadata entry")
             .lock().expect("synthetic file").set_len(metadata.len());
@@ -84,5 +116,59 @@ impl ServicesState {
             return Err("fixture data drive capacity exceeded");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod asset_stream_provisioning_tests {
+    use super::*;
+    use crate::services::MockClock;
+    use std::io::Write;
+
+    #[test]
+    fn asset_streams_keep_relative_keys_and_create_parent_directories() {
+        let path = std::env::temp_dir().join(format!(
+            "xenora-asset-stream-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let mut host = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let _cleanup = Cleanup(path.clone());
+        host.write_all(b"authored-stream-bytes").unwrap();
+        drop(host);
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let open = || std::fs::File::open(&path).unwrap();
+        state.provision_asset_stream("Data\\Levels.rpf", open()).unwrap();
+        state.provision_asset_stream("movies/intro.bik", open()).unwrap();
+        state.provision_asset_stream("loose file.rpf", open()).unwrap();
+        assert!(state.provision_asset_stream("DATA/LEVELS.RPF", open()).is_err());
+        assert!(state.provision_asset_stream("../bad.rpf", open()).is_err());
+        assert!(state.provision_asset_stream("data\\..\\bad.rpf", open()).is_err());
+        assert!(state.provision_asset_stream("\\abs.rpf", open()).is_err());
+        assert!(state.provision_asset_stream("c:\\bad.rpf", open()).is_err());
+        assert!(state.provision_asset_stream("data\\\\double.rpf", open()).is_err());
+        assert!(state.provision_asset_stream("data\\levels.rpf\\child.rpf", open()).is_err());
+
+        let objects = state.objects.lock().unwrap();
+        assert_eq!(objects.drive_entry("data"), DriveEntry::Directory);
+        assert_eq!(objects.drive_entry("movies"), DriveEntry::Directory);
+        assert_eq!(objects.drive_file_len("data\\levels.rpf"), Some(21));
+        assert_eq!(objects.drive_file_len("movies\\intro.bik"), Some(21));
+        assert_eq!(objects.drive_file_len("loose file.rpf"), Some(21));
+        assert_eq!(objects.drive_used_bytes(), 0);
     }
 }

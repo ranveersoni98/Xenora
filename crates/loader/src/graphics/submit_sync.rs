@@ -1591,9 +1591,16 @@ impl GraphicsContext {
                         .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                         .is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
-                    return Err(GraphicsError::Unsupported(
-                        "V36.8 depth requires translated native pipeline",
-                    ));
+                    // The list's pipeline was recorded but never translated to
+                    // a native one (its bind is dropped at the service
+                    // boundary). Drop the draw, as larp drops draws against
+                    // uncompiled pipelines, instead of faulting the guest.
+                    eprintln!(
+                        "[PHOENIX-V36.8-DRAW-DROP] depth={} pipeline={:?} reason=untranslated",
+                        st.depth_target.is_some(),
+                        st.active_rdna2_pipeline
+                    );
+                    return Ok(true);
                 }
                 if let Some(entry) = st
                     .active_rdna2_pipeline
@@ -1998,9 +2005,16 @@ impl GraphicsContext {
                         .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
                         .is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
-                    return Err(GraphicsError::Unsupported(
-                        "V36.8 depth requires translated native pipeline",
-                    ));
+                    // The list's pipeline was recorded but never translated to
+                    // a native one (its bind is dropped at the service
+                    // boundary). Drop the draw, as larp drops draws against
+                    // uncompiled pipelines, instead of faulting the guest.
+                    eprintln!(
+                        "[PHOENIX-V36.8-DRAW-DROP] depth={} pipeline={:?} reason=untranslated",
+                        st.depth_target.is_some(),
+                        st.active_rdna2_pipeline
+                    );
+                    return Ok(true);
                 }
                 if let Some(entry) = st
                     .active_rdna2_pipeline

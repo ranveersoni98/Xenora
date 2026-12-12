@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Fixed a race between headless Metal fence signals and immediate guest completion reads. Headless verification waits for the actual shared event with a one-second deadline. Windowed signaling remains asynchronous.
+
 - Kept released swapchain buffers alive while command lists still reference their contents. List reset and destruction retry reclamation.
 
 - Fixed descriptor binding validation so explicitly addressed console heaps retain their guest addressing while synthetic CPU handles cannot stand in for GPU handles. Authored texture tables now invalidate on root object changes without dropping equal console layouts.

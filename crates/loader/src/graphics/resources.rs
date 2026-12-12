@@ -207,6 +207,7 @@ impl GraphicsContext {
                 phoenix_v36_4_clear_epoch: 0,
                 presented_epoch: 0,
                 draw_count_since_present: 0,
+                explicit_clear_since_present: false,
                 last_submitted_ns: 0,
                 last_gpu_completed_ns: 0,
                 dxgi_format,

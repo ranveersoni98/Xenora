@@ -55,6 +55,7 @@ impl GraphicsContext {
             rdna2_snapshot_cache: None,
             swizzle_modes: HashMap::new(),
             address_r8_resources: Vec::new(),
+            released_back_buffers: Vec::new(),
             rdna2_compiler: None,
             rdna2_renderer: None,
             phoenix_v36_graphics_compiler: None,
@@ -76,6 +77,7 @@ impl GraphicsContext {
             command_lists: HashMap::new(),
             resources: HashMap::new(),
             descriptor_heaps: HashMap::new(),
+            cpu_heap_bases: Default::default(),
             root_signatures: HashMap::new(),
             last_presentation: Arc::new(Mutex::new(FramePresentation::default())),
             presented_frames: Arc::new(Mutex::new(Vec::new())),
@@ -2034,6 +2036,7 @@ impl GraphicsContext {
             // action): no initial readback/upload, no result readback or
             // write-back. The token holds the frame afterwards.
             let _pixels = renderer(&PhoenixV36GraphicsDraw {
+                target_handle,
                 prepared,
                 root_packet: &packet,
                 indices,
@@ -2110,9 +2113,8 @@ impl GraphicsContext {
             }
             return Ok(());
         }
-        // V37.0: retain the actual native BGRA8 resource. Draw with the
-        // translated shader and its checked ABI, then copy completed native
-        // format bytes back to the retained texture. Never present BGRA as RGBA.
+        // Preserve the native BGRA attachment and load it directly, without
+        // materializing a CPU image or reinterpreting the channel order.
         if self.phoenix_v16_msaa.contains_key(&target_handle) {
             let r = self.phoenix_v370_color_entry(target_handle, 87)?;
             let (width, height) = st.viewport;
@@ -2159,13 +2161,6 @@ impl GraphicsContext {
                 .checked_mul(height)
                 .and_then(|p| p.checked_mul(4))
                 .ok_or(GraphicsError::InvalidViewport)?;
-            let initial = self
-                .phoenix_v369_alpha_read
-                .as_ref()
-                .ok_or(GraphicsError::NativeMetalRequired)?(&token)?;
-            if initial.len() != total {
-                return Err(GraphicsError::InvalidDescriptor);
-            }
             let prepared = entry
                 .compiled
                 .as_ref()
@@ -2175,18 +2170,15 @@ impl GraphicsContext {
                 .phoenix_v36_graphics_renderer
                 .clone()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
-            let write = self
-                .phoenix_v370_bgra_write
-                .as_ref()
-                .ok_or(GraphicsError::NativeMetalRequired)?;
             let pixels = renderer(&PhoenixV36GraphicsDraw {
+                target_handle,
                 prepared,
                 root_packet: &packet,
                 indices,
                 vertex_count: count,
                 viewport: st.viewport,
                 clear_color: st.clear_color,
-                initial_pixels: Some(&initial),
+                initial_pixels: None,
                 color_format: 87,
                 depth: depth.as_ref(),
                 depth_state: plan.depth_state,
@@ -2194,20 +2186,18 @@ impl GraphicsContext {
                 stencil_reference: st.stencil_reference,
                 blend_factor: st.blend_factor,
                 quad_mask: st.quad_mask,
-                retained_target: None,
+                retained_target: Some(&token),
                 depth_bounds: st.depth_bounds,
             })?;
-            if pixels.len() != total {
+            if !pixels.is_empty() {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            write(&token, &pixels)?;
             st.pending_clear = false;
             st.rendered_output = None;
             st.draw_count += 1;
             st.phoenix_v18_attachment_work = true;
             eprintln!(
-                "[PHOENIX-V37.0-BGRA-DRAW] vertices={count} bytes={total} native=true changed={}",
-                pixels != initial
+                "[PHOENIX-V37.0-BGRA-DRAW] vertices={count} bytes={total} native=true in_place=true"
             );
             return Ok(());
         }
@@ -2272,6 +2262,7 @@ impl GraphicsContext {
                 .clone()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
             let pixels = renderer(&PhoenixV36GraphicsDraw {
+                target_handle,
                 prepared,
                 root_packet: &packet,
                 indices,
@@ -2356,6 +2347,7 @@ impl GraphicsContext {
             .clone()
             .ok_or(GraphicsError::NativeMetalRequired)?;
         let pixels = renderer(&PhoenixV36GraphicsDraw {
+            target_handle,
             prepared,
             root_packet: &packet,
             indices,
@@ -2922,6 +2914,25 @@ mod pipeline_snapshot_tests {
         ctx.rdna2_pipelines.insert(handle, entry);
         ctx.bump_rdna2_pipelines_version();
         handle
+    }
+
+    #[test]
+    fn descriptor_index_obeys_gaps_and_replacement() {
+        let mut ctx = GraphicsContext::new();
+        let device = ctx.create_device().unwrap();
+        let mut create = |base| ctx.create_com_descriptor_heap_at(device, 0, 2, false, Some(base)).unwrap();
+        let high = create(0x30000);
+        let low = create(0x10000);
+        let step = u64::from(DESCRIPTOR_HANDLE_INCREMENT);
+        assert_eq!(ctx.decode_cpu_descriptor_handle(0x10000 + step), Some((low, 1)));
+        assert_eq!(ctx.decode_cpu_descriptor_handle(0x10000 + 2 * step), None);
+        assert_eq!(ctx.decode_cpu_descriptor_handle(0x30001), None);
+        assert_eq!(ctx.decode_cpu_descriptor_handle(0x30000), Some((high, 0)));
+        ctx.destroy_descriptor_heap(low).unwrap();
+        assert_eq!(ctx.decode_cpu_descriptor_handle(0x10000), None);
+        let new = ctx.create_com_descriptor_heap_at(device, 0, 2, false, Some(0x10000)).unwrap();
+        assert_ne!(new, low);
+        assert_eq!(ctx.decode_cpu_descriptor_handle(0x10000), Some((new, 0)));
     }
 
     #[test]

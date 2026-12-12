@@ -285,6 +285,8 @@ pub struct GraphicsResource {
     pub presented_epoch: u64,
     /// Number of genuine draws targeting this resource since its last present.
     pub draw_count_since_present: usize,
+    /// One completed explicit RTV clear, independent of genuine draw evidence.
+    pub explicit_clear_since_present: bool,
     /// Monotonic nanosecond timestamp when the latest drawing submission began.
     pub last_submitted_ns: u64,
     /// Monotonic nanosecond timestamp when that drawing submission completed.
@@ -920,6 +922,7 @@ struct RequiredTableBinding {
 /// COM root signatures may be empty or contain root constants / CBV / UAV tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootSignature {
+    preserve_equal_com_layout: bool,
     /// The device that created this root signature.
     device: GraphicsHandle,
     model: Rts0RootSignature,
@@ -1034,6 +1037,7 @@ impl RootSignature {
             // Codec validates structure; do not infer an executable binding
             // from the legacy t0/s0 authored path for static-sampler signatures.
             return Ok(Self {
+                preserve_equal_com_layout: !require_textured_pair,
                 device,
                 model,
                 srv: None,
@@ -1154,6 +1158,7 @@ impl RootSignature {
             sampler = None;
         }
         Ok(Self {
+            preserve_equal_com_layout: !require_textured_pair,
             device,
             model,
             srv,
@@ -1845,6 +1850,8 @@ struct PhoenixV36GraphicsPlan {
 
 /// Draw contract for the opt-in V36 vertex-pulling renderer.
 pub struct PhoenixV36GraphicsDraw<'a> {
+    /// Includes the registry generation, so a reused slot cannot match a stale draw.
+    pub target_handle: GraphicsHandle,
     pub prepared: &'a Arc<dyn std::any::Any + Send + Sync>,
     pub root_packet: &'a [u8],
     pub indices: Option<&'a [u32]>,
@@ -2152,6 +2159,7 @@ struct PhoenixV36ExecState {
     vertex_stride: usize,
     index_buffer: Option<(GraphicsHandle, usize, IndexFormat)>,
     rendered_output: Option<((usize, usize), Vec<u8>)>,
+    explicit_clears: std::collections::HashSet<GraphicsHandle>,
     pending_clear: bool,
     draw_count: usize,
     phoenix_v18_attachment_work: bool,
@@ -2185,6 +2193,7 @@ impl PhoenixV36ExecState {
             vertex_stride: 0,
             index_buffer: None,
             rendered_output: None,
+            explicit_clears: Default::default(),
             pending_clear: false,
             draw_count: 0,
             phoenix_v18_attachment_work: false,
@@ -2352,6 +2361,11 @@ pub struct FramePresentation {
 /// Optional native presentation callback invoked on explicit swapchain Present.
 pub type NativePresenter =
     Box<dyn Fn(&[u8], usize, usize, u64) -> Result<(), GraphicsError> + Send + Sync>;
+
+type ResourcePresenter = Box<
+    dyn Fn(&[u8], usize, usize, u64, Option<GraphicsHandle>) -> Result<(), GraphicsError>
+        + Send + Sync,
+>;
 
 /// Parameters of a DXGI swapchain managed by [`GraphicsContext`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2640,6 +2654,7 @@ pub struct GraphicsContext {
         Option<(u64, Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>>)>,
     swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
     address_r8_resources: Vec<GraphicsHandle>,
+    released_back_buffers: Vec<GraphicsHandle>,
     rdna2_compiler: Option<Rdna2PipelineCompiler>,
     rdna2_renderer: Option<Rdna2PipelineRenderer>,
     phoenix_v36_graphics_compiler: Option<PhoenixV366Compiler>,
@@ -2662,6 +2677,8 @@ pub struct GraphicsContext {
     resources: HashMap<GraphicsHandle, GraphicsResource>,
     /// Descriptor heaps by handle ID, which descriptor handles encode.
     descriptor_heaps: HashMap<u32, DescriptorHeap>,
+    /// Non-overlapping, explicitly addressed CPU heaps only.
+    cpu_heap_bases: std::collections::BTreeMap<u64, u32>,
     root_signatures: HashMap<GraphicsHandle, RootSignature>,
     pub last_presentation: Arc<Mutex<FramePresentation>>,
     pub presented_frames: Arc<Mutex<Vec<SwapChainPresentedFrame>>>,
@@ -2670,7 +2687,7 @@ pub struct GraphicsContext {
     next_swapchain_id: u32,
     present_sequence: u64,
     phoenix_v36_5_presented_draw: bool,
-    native_presenter: Option<NativePresenter>,
+    native_presenter: Option<ResourcePresenter>,
     /// Optional active backend renderer (e.g. Native Metal).
     backend: Option<SharedBackendRenderer>,
     /// Optional backend renderer for textured draws.

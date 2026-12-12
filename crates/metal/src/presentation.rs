@@ -272,6 +272,10 @@ pub trait PresentationPostProcessor: Send + Sync {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PresentationStats {
     pub frames_submitted: u64,
+    /// Submitted frames that actually encoded a MetalFX spatial pass.
+    pub spatial_encoded_frames: u64,
+    /// Submitted spatial requests handled by conventional scaling.
+    pub spatial_bypassed_frames: u64,
     /// Frames encoded from a caller-supplied GPU texture via
     /// `PresentFrame::encode_present_texture` (zero CPU frame copies:
     /// no readback, no mailbox clone, no `replaceRegion` upload).
@@ -313,6 +317,9 @@ pub struct PresentationStats {
     /// been recorded yet. Unlike `max_present_delta_ns`, a single startup
     /// stall cannot poison this value forever.
     pub mean_present_delta_ns: u64,
+    /// Nearest-rank p50, p95 and p99 of the most recent 512 valid display
+    /// intervals. Zeroes indicate that no interval has been observed.
+    pub recent_present_percentiles_ns: [u64; 3],
     /// Counts of on-glass present gaps by duration bucket, in nanoseconds:
     /// `[0]` < 20 ms, `[1]` 20–28 ms, `[2]` 28–38 ms, `[3]` 38–50 ms
     /// (50 ms inclusive), `[4]` > 50 ms. The entries sum to the number of
@@ -374,6 +381,7 @@ struct PresentedTiming {
     delta_sum_ns: AtomicU64,
     delta_count: AtomicU64,
     delta_buckets: [AtomicU64; 5],
+    recent_deltas: [AtomicU64; 512],
 }
 
 /// Bucket index for an on-glass present gap, in nanoseconds:
@@ -448,6 +456,7 @@ impl PresentedTiming {
             max_delta_ns: AtomicU64::new(0),
             delta_sum_ns: AtomicU64::new(0),
             delta_count: AtomicU64::new(0),
+            recent_deltas: [const { AtomicU64::new(0) }; 512],
             delta_buckets: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -490,11 +499,27 @@ impl PresentedTiming {
         self.min_delta_ns.fetch_min(delta_ns, Ordering::Relaxed);
         self.max_delta_ns.fetch_max(delta_ns, Ordering::Relaxed);
         self.delta_sum_ns.fetch_add(delta_ns, Ordering::Relaxed);
-        self.delta_count.fetch_add(1, Ordering::Relaxed);
+        let index = self.delta_count.fetch_add(1, Ordering::Relaxed) as usize;
+        self.recent_deltas[index % self.recent_deltas.len()].store(delta_ns, Ordering::Relaxed);
         self.delta_buckets[present_delta_bucket(delta_ns)].fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot_into(&self, stats: &mut PresentationStats) {
+        // Snapshotting is advisory while presented callbacks are active.
+        // Keep sorting and allocation off the drawable callback.
+        let mut samples = self
+            .recent_deltas
+            .each_ref()
+            .map(|n| n.load(Ordering::Relaxed));
+        samples.sort_unstable();
+        let valid = &samples[samples.partition_point(|&n| n == 0)..];
+        stats.recent_present_percentiles_ns = [50, 95, 99].map(|p| {
+            if valid.is_empty() {
+                0
+            } else {
+                valid[(valid.len() * p).div_ceil(100) - 1]
+            }
+        });
         stats.last_presented_time_secs =
             f64::from_bits(self.last_presented_time_bits.load(Ordering::Relaxed));
         stats.frames_presented_on_glass = self.frames_presented_on_glass.load(Ordering::Relaxed);
@@ -550,6 +575,7 @@ fn register_presented_handler(
 /// successful finish encodes the frame number into one `MTLSharedEvent`, so
 /// the same ordering rule applies to layer-backed and headless frames.
 pub struct MetalPresenter {
+    flight_limit: usize,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
@@ -686,6 +712,8 @@ enum PresentTarget {
 #[must_use]
 pub struct PresentFrame<'a> {
     presenter: &'a mut MetalPresenter,
+    spatial_requested: bool,
+    spatial_encoded: bool,
     sequence: u64,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
@@ -734,7 +762,12 @@ impl NativeCompute {
         validate_present_extent(width, height)?;
         autoreleasepool(|_| {
             let ring = new_present_textures(self.device(), width, height)?;
-            self.new_presenter(PresentTarget::Headless { ring }, width, height)
+            self.new_presenter(
+                PresentTarget::Headless { ring },
+                width,
+                height,
+                MAX_PRESENT_FRAMES_IN_FLIGHT,
+            )
         })
     }
 
@@ -749,6 +782,17 @@ impl NativeCompute {
         width: usize,
         height: usize,
     ) -> Result<MetalPresenter, MetalError> {
+        let limit = match std::env::var_os("XENORA_PRESENT_FRAMES_IN_FLIGHT") {
+            None => MAX_PRESENT_FRAMES_IN_FLIGHT,
+            Some(value) if value == "2" => 2,
+            Some(value) if value == "3" => 3,
+            Some(_) => {
+                return Err(MetalError::new(
+                    "XENORA_PRESENT_FRAMES_IN_FLIGHT",
+                    "expected 2 or 3",
+                ));
+            }
+        };
         validate_present_extent(width, height)?;
         autoreleasepool(|_| {
             let layer = CAMetalLayer::new();
@@ -762,7 +806,7 @@ impl NativeCompute {
             // that helper rejects framebuffer-only textures), so the
             // headless path is unaffected.
             layer.setFramebufferOnly(true);
-            layer.setMaximumDrawableCount(MAX_PRESENT_FRAMES_IN_FLIGHT);
+            layer.setMaximumDrawableCount(limit);
             layer.setAllowsNextDrawableTimeout(true);
             layer.setPresentsWithTransaction(false);
             // Explicit display sync (already the CAMetalLayer default):
@@ -786,7 +830,7 @@ impl NativeCompute {
                 // `AnyObject` generics the binding expects; the property copies on set.
                 unsafe { layer.setDeveloperHUDProperties(Some(hud_properties.cast_unchecked())) };
             }
-            self.new_presenter(PresentTarget::Layer { layer }, width, height)
+            self.new_presenter(PresentTarget::Layer { layer }, width, height, limit)
         })
     }
 
@@ -795,6 +839,7 @@ impl NativeCompute {
         target: PresentTarget,
         width: usize,
         height: usize,
+        flight_limit: usize,
     ) -> Result<MetalPresenter, MetalError> {
         let event = self
             .device()
@@ -802,6 +847,7 @@ impl NativeCompute {
             .ok_or_else(|| MetalError::new("newSharedEvent", "presentation event unavailable"))?;
         event.setSignaledValue(0);
         Ok(MetalPresenter {
+            flight_limit,
             device: Message::retain(self.device()),
             queue: Message::retain(self.queue()),
             event,
@@ -811,7 +857,7 @@ impl NativeCompute {
             next_sequence: 1,
             retired_sequence: 0,
             gpu_sampled_sequence: 0,
-            submitted: VecDeque::with_capacity(MAX_PRESENT_FRAMES_IN_FLIGHT),
+            submitted: VecDeque::with_capacity(flight_limit),
             source_ring: [None, None, None],
             staging_buffers: RefCell::new(StagingBufferRing::new()),
             pipelines: None,
@@ -1067,8 +1113,8 @@ impl MetalPresenter {
     pub fn acquire_frame(&mut self) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
             let sequence = self.next_sequence;
-            if sequence > MAX_PRESENT_FRAMES_IN_FLIGHT as u64 {
-                let required = sequence - MAX_PRESENT_FRAMES_IN_FLIGHT as u64;
+            if sequence > self.flight_limit as u64 {
+                let required = sequence - self.flight_limit as u64;
                 self.retire_through(required)?;
             }
             if self.width == 0 || self.height == 0 {
@@ -1130,6 +1176,8 @@ impl MetalPresenter {
             };
 
             Ok(PresentFrame {
+                spatial_requested: false,
+                spatial_encoded: false,
                 presenter: self,
                 sequence,
                 texture,
@@ -1170,8 +1218,8 @@ impl MetalPresenter {
     ) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
             let sequence = self.next_sequence;
-            if sequence > MAX_PRESENT_FRAMES_IN_FLIGHT as u64 {
-                let required = sequence - MAX_PRESENT_FRAMES_IN_FLIGHT as u64;
+            if sequence > self.flight_limit as u64 {
+                let required = sequence - self.flight_limit as u64;
                 self.retire_through(required)?;
             }
             if self.width == 0 || self.height == 0 {
@@ -1233,6 +1281,8 @@ impl MetalPresenter {
             };
 
             Ok(PresentFrame {
+                spatial_requested: false,
+                spatial_encoded: false,
                 presenter: self,
                 sequence,
                 texture,
@@ -1653,6 +1703,7 @@ impl PresentFrame<'_> {
         // rectangle the quad draws into (the full target for the 16:9
         // presets), matching the Swift stage's aspect-fitted output.
         let spatial_prepared = if self.presenter.metalfx_mode == MetalFxMode::Spatial {
+            self.spatial_requested = true;
             let config = MetalFxSpatialConfig::new(
                 (src_width, src_height),
                 (viewport_rect.2, viewport_rect.3),
@@ -1708,6 +1759,7 @@ impl PresentFrame<'_> {
                 .spatial_stage
                 .encode(&self.command, &src_texture)
         {
+            self.spatial_encoded = true;
             sampled_texture = prepared.output_texture.clone();
         }
 
@@ -1892,6 +1944,7 @@ impl PresentFrame<'_> {
         // the bytes path.
         let mut sampled_texture: Retained<ProtocolObject<dyn MTLTexture>> = Message::retain(source);
         if self.presenter.metalfx_mode == MetalFxMode::Spatial {
+            self.spatial_requested = true;
             let config = MetalFxSpatialConfig::new(
                 (src_width, src_height),
                 (viewport_rect.2, viewport_rect.3),
@@ -1903,6 +1956,7 @@ impl PresentFrame<'_> {
                 && source.usage().contains(prepared.required_color_usage)
                 && self.presenter.spatial_stage.encode(&self.command, source)
             {
+                self.spatial_encoded = true;
                 sampled_texture = prepared.output_texture.clone();
             }
         }
@@ -2066,7 +2120,7 @@ impl PresentFrame<'_> {
                 self.presenter.next_sequence.checked_add(1).ok_or_else(|| {
                     MetalError::new("presentation sequence", "sequence overflowed")
                 })?;
-            debug_assert!(self.presenter.submitted.len() < MAX_PRESENT_FRAMES_IN_FLIGHT);
+            debug_assert!(self.presenter.submitted.len() < self.presenter.flight_limit);
             self.presenter.submitted.push_back(SubmittedFrame {
                 sequence: self.sequence,
                 command: self.command.clone(),
@@ -2074,6 +2128,11 @@ impl PresentFrame<'_> {
             self.command.commit();
             self.presenter.next_sequence = next_sequence;
             self.presenter.stats.frames_submitted += 1;
+            if self.spatial_encoded {
+                self.presenter.stats.spatial_encoded_frames += 1;
+            } else if self.spatial_requested {
+                self.presenter.stats.spatial_bypassed_frames += 1;
+            }
             if wait {
                 self.presenter.retire_through(self.sequence)?;
             }
@@ -2301,6 +2360,32 @@ mod tests {
         assert_eq!(retina_drawable_extent(960.0, 540.0, 2.0), (1920, 1080));
         assert_eq!(retina_drawable_extent(1280.0, 720.0, 2.0), (2560, 1440));
         assert_eq!(retina_drawable_extent(2560.0, 1440.0, 2.0), (4096, 2304));
+    }
+
+    #[test]
+    fn recent_present_percentiles_expire_old_intervals() {
+        let timing = PresentedTiming::new();
+        let mut stats = PresentationStats::default();
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [0; 3]);
+        let mut time = 1.0;
+        timing.record(time);
+        for i in 1..=100 {
+            time += f64::from(i) / 1000.0;
+            timing.record(time);
+        }
+        timing.record(0.0);
+        timing.snapshot_into(&mut stats);
+        assert_eq!(
+            stats.recent_present_percentiles_ns,
+            [50_000_000, 95_000_000, 99_000_000]
+        );
+        for _ in 0..512 {
+            time += 1.0 / 120.0;
+            timing.record(time);
+        }
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [8_333_333; 3]);
     }
 
     #[test]

@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2644 |
+| Canonical services | 2655 |
 | Typed registry services | 1177 |
-| Manual code registrations | 1467 |
+| Manual code registrations | 1478 |
 | Canonical libraries | 123 |
 | Implemented | 447 |
-| Partial | 2083 |
+| Partial | 2094 |
 | Stub | 114 |
 | Data-import services | 25 |
 | Aliases of every kind | 1341 |
@@ -75,7 +75,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-shcore-stream-l1-1-0.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-shcore-unicodeansi-l1-1-0.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 16 | 10 | 6 | 0 | 4 | 12 | 0 | 0 |
-| <code>bink2scarlett.dll</code> | <code>other</code> | 27 | 0 | 27 | 0 | 0 | 27 | 0 | 0 |
+| <code>bink2scarlett.dll</code> | <code>other</code> | 29 | 0 | 29 | 0 | 0 | 29 | 0 | 0 |
 | <code>cabinet.dll</code> | <code>other</code> | 21 | 21 | 0 | 0 | 0 | 21 | 0 | 0 |
 | <code>chad.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 62 | 62 | 0 | 0 | 24 | 38 | 0 | 0 |
@@ -108,7 +108,7 @@ independent acceptance or compatibility claims.
 | <code>rpcrt4.dll</code> | <code>other</code> | 10 | 1 | 9 | 0 | 1 | 9 | 0 | 0 |
 | <code>shell32.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>ucrtbase.dll</code> | <code>c-runtime</code> | 359 | 331 | 28 | 0 | 116 | 243 | 0 | 2 |
-| <code>user32.dll</code> | <code>other</code> | 32 | 0 | 32 | 0 | 0 | 32 | 0 | 0 |
+| <code>user32.dll</code> | <code>other</code> | 35 | 0 | 35 | 0 | 0 | 35 | 0 | 0 |
 | <code>userenv.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 17 | 1 | 16 | 0 | 0 | 17 | 0 | 0 |
 | <code>vcruntime140_1.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
@@ -121,10 +121,10 @@ independent acceptance or compatibility claims.
 | <code>xboxbvhbuilder.dll</code> | <code>other</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
 | <code>xcrdapi.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>xenora_audio_fixture.dll</code> | <code>xenora-fixture</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
-| <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 28 | 0 | 28 | 0 | 0 | 28 | 0 | 0 |
+| <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 29 | 0 | 29 | 0 | 0 | 29 | 0 | 0 |
 | <code>xenora_bvh_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_com_objects.dll</code> | <code>xenora-fixture</code> | 24 | 0 | 24 | 0 | 0 | 24 | 0 | 0 |
-| <code>xenora_d3d12_com.dll</code> | <code>xenora-fixture</code> | 114 | 0 | 114 | 0 | 0 | 114 | 0 | 0 |
+| <code>xenora_d3d12_com.dll</code> | <code>xenora-fixture</code> | 118 | 0 | 118 | 0 | 0 | 118 | 0 | 0 |
 | <code>xenora_d3d12_xs_fixture.dll</code> | <code>xenora-fixture</code> | 14 | 0 | 14 | 0 | 0 | 14 | 0 | 0 |
 | <code>xenora_d3d_blob.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
@@ -146,7 +146,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_wasapi.dll</code> | <code>xenora-fixture</code> | 35 | 0 | 35 | 0 | 0 | 35 | 0 | 0 |
 | <code>xenora_wnf.dll</code> | <code>xenora-fixture</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 44 | 0 | 44 | 0 | 0 | 44 | 0 | 0 |
-| <code>xenora_xg_linear_computer.dll</code> | <code>xenora-fixture</code> | 12 | 0 | 12 | 0 | 0 | 12 | 0 | 0 |
+| <code>xenora_xg_linear_computer.dll</code> | <code>xenora-fixture</code> | 13 | 0 | 13 | 0 | 0 | 13 | 0 | 0 |
 | <code>xg_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 65 | 11 | 54 | 0 | 7 | 58 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |

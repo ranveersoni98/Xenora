@@ -386,6 +386,7 @@ pub(super) fn release(
         let mut objects = objects.lock().unwrap();
         let mut graphics = state.graphics.lock().unwrap();
         let mut queue = VecDeque::from([at]);
+        let mut released_buffers = Vec::new();
         let mut first = true;
         let mut first_remaining = 0u64;
         while let Some(cur) = queue.pop_front() {
@@ -420,6 +421,9 @@ pub(super) fn release(
                     }
                     graphics.destroy_fence(object.handle)
                 }
+                Kind::Resource if released_buffers.contains(&cur) => {
+                    graphics.release_swapchain_buffer(object.handle)
+                }
                 Kind::Resource => graphics.destroy_resource(object.handle),
                 Kind::ViewHeap => graphics.destroy_descriptor_heap(object.handle),
                 Kind::RootSignature => graphics.destroy_root_signature(object.handle),
@@ -437,13 +441,22 @@ pub(super) fn release(
                     };
                     let sc_id = sc.id;
                     for &buf_ptr in &sc.buffer_ptrs {
+                        released_buffers.push(buf_ptr);
                         queue.push_back(buf_ptr);
                     }
                     queue.push_back(sc.queue_ptr);
                     graphics.destroy_swapchain(sc_id).map(|_| ())
                 }
             }
-            .map_err(|_| FAULT)?;
+            .map_err(|error| {
+                if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
+                    eprintln!(
+                        "[graphics-release] handle={:?} error={error:?}",
+                        object.handle
+                    );
+                }
+                FAULT
+            })?;
             let parent = object.parent;
             let backing = if object.cxxviii_placed_desc.is_none() {
                 object.resource.as_ref().and_then(|r| r.upload)

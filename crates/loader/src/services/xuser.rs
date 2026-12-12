@@ -21,6 +21,8 @@ const E_INVALIDARG: u64 = 0x8007_0057;
 const E_HANDLE: u64 = 0x8007_0006;
 const E_INSUFFICIENT_BUFFER: u64 = 0x8007_007A;
 const E_OUTOFMEMORY: u64 = 0x8007_000E;
+/// The documented "no such user" failure for the find-by-id calls.
+const E_USER_NOT_FOUND: u64 = 0x8924_5104;
 const FIRST_USER_HANDLE: u64 = 0x5553_5200_0000_0001;
 const MAX_USER_HANDLES: usize = 256;
 pub(super) const LEGACY_FIXTURE_KEY: &str = "local-fixture-user";
@@ -64,6 +66,9 @@ pub(crate) struct XUsers {
     // Published before the async completion is scheduled, so a completion
     // routine calling XUserAddResult at once always finds its handle.
     add_results: BTreeMap<u64, Option<u64>>,
+    // Registration tokens for change events. The callback itself is never
+    // stored: the offline user set never changes, so it is never invoked.
+    next_change_token: u64,
 }
 
 impl Default for XUsers {
@@ -73,23 +78,71 @@ impl Default for XUsers {
             handles: BTreeMap::new(),
             next_handle: FIRST_USER_HANDLE,
             add_results: BTreeMap::new(),
+            next_change_token: 1,
         }
     }
 }
 
 impl XUsers {
     fn open_default_handle(&mut self) -> Result<u64, u64> {
-        let directory = self.directory.as_ref().ok_or(E_INVALIDARG)?;
+        let local_id = {
+            let directory = self.directory.as_ref().ok_or(E_INVALIDARG)?;
+            let ids = directory.local_user_ids().map_err(|_| E_OUTOFMEMORY)?;
+            ids.first().copied().ok_or(E_OUTOFMEMORY)?
+        };
+        self.open_handle_for_local_id(local_id)
+    }
+
+    fn open_handle_for_local_id(&mut self, local_id: u64) -> Result<u64, u64> {
         if self.handles.len() >= MAX_USER_HANDLES {
             return Err(E_OUTOFMEMORY);
         }
-        let ids = directory.local_user_ids().map_err(|_| E_OUTOFMEMORY)?;
-        let local_id = ids.first().copied().ok_or(E_OUTOFMEMORY)?;
-        let user = directory.user_handle(local_id).map_err(|_| E_OUTOFMEMORY)?;
+        let user = {
+            let directory = self.directory.as_ref().ok_or(E_INVALIDARG)?;
+            directory.user_handle(local_id).map_err(|_| E_OUTOFMEMORY)?
+        };
         let handle = self.next_handle;
         self.next_handle = handle.checked_add(1).ok_or(E_OUTOFMEMORY)?;
         self.handles.insert(handle, user);
         Ok(handle)
+    }
+
+    /// The handle for the user named by a local ID or a synthetic XUID.
+    /// An already-open matching handle wins, so repeated finds return the
+    /// same singleton handle while it is alive; otherwise a directory user
+    /// with that ID is opened. No match is the documented not-found error.
+    fn find_handle(&mut self, id: u64, by_xuid: bool) -> Result<u64, u64> {
+        for (handle, user) in &self.handles {
+            let candidate = if by_xuid {
+                synthetic_id(user)
+            } else {
+                user.local_id().map_err(|_| E_HANDLE)
+            };
+            if matches!(candidate, Ok(found) if found == id) {
+                return Ok(*handle);
+            }
+        }
+        let local_id = {
+            let directory = self.directory.as_ref().ok_or(E_USER_NOT_FOUND)?;
+            let ids = directory.local_user_ids().map_err(|_| E_USER_NOT_FOUND)?;
+            let mut matched = None;
+            for candidate_id in ids {
+                let user = directory
+                    .user_handle(candidate_id)
+                    .map_err(|_| E_USER_NOT_FOUND)?;
+                let candidate = if by_xuid {
+                    synthetic_id(&user)
+                } else {
+                    user.local_id().map_err(|_| E_HANDLE)
+                };
+                if matches!(candidate, Ok(found) if found == id) {
+                    matched = Some(candidate_id);
+                    break;
+                }
+            }
+            matched.ok_or(E_USER_NOT_FOUND)?
+        };
+        self.open_handle_for_local_id(local_id)
     }
 
     pub(crate) fn user(&self, handle: u64) -> Result<&UserHandle, u64> {
@@ -357,7 +410,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                 return Ok(E_INVALIDARG);
             }
             // Granted; deny reason 0 (none), written when a reason slot is
-            // supplied in the fifth argument.
+            // supplied in the fifth argument. Arguments: rcx user, rdx
+            // options, r8 privilege, r9 has-privilege out, stack deny-reason
+            // out. That is also the shape the thunk slot receives once its
+            // leading `this` is dropped, so one handler serves both.
             let reason = args.get(4, memory).unwrap_or(0);
             if reason != 0 {
                 memory
@@ -371,13 +427,153 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         },
     );
 
+    // Handle ordering for the named API: -1/0/1 as the handles compare.
+    registry.register_with_status(
+        MODULE,
+        "XUserCompare",
+        ServiceStatus::Partial,
+        move |args, _cpu, _memory| {
+            Ok(match args.rcx.cmp(&args.rdx) {
+                std::cmp::Ordering::Less => u64::MAX,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            })
+        },
+    );
+
+    let max_users = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserGetMaxUsers",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.rcx == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            let users = max_users.xusers.lock().expect("XUser state");
+            let count = users
+                .directory
+                .as_ref()
+                .and_then(|directory| directory.local_user_ids().ok())
+                .map_or(1, |ids| ids.len())
+                .max(1);
+            drop(users);
+            memory
+                .write_u32(args.rcx, count as u32)
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    let find_local = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserFindUserByLocalId",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.rdx == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            let handle = {
+                let mut users = find_local.xusers.lock().expect("XUser state");
+                match users.find_handle(args.rcx, false) {
+                    Ok(handle) => handle,
+                    Err(error) => return Ok(error),
+                }
+            };
+            write_u64(memory, args.rdx, handle).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    let find_id = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserFindUserById",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.rdx == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            let handle = {
+                let mut users = find_id.xusers.lock().expect("XUser state");
+                match users.find_handle(args.rcx, true) {
+                    Ok(handle) => handle,
+                    Err(error) => return Ok(error),
+                }
+            };
+            write_u64(memory, args.rdx, handle).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    // Same permissive probe shape as GetState/GetIsGuest above: answered
+    // for any handle value, 3 is the adult age group.
+    registry.register_with_status(
+        MODULE,
+        "XUserGetAgeGroup",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.rdx == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            memory
+                .write_u32(args.rdx, 3)
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    let register_change = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserRegisterForChangeEvent",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.r9 == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            // The queue, context, and callback arguments are not stored or
+            // invoked: the offline user set never changes underneath a title.
+            let token = {
+                let mut users = register_change.xusers.lock().expect("XUser state");
+                let token = users.next_change_token;
+                users.next_change_token = token.wrapping_add(1).max(1);
+                token
+            };
+            write_u64(memory, args.r9, token).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    registry.register_with_status(
+        MODULE,
+        "XUserUnregisterForChangeEvent",
+        ServiceStatus::Partial,
+        move |_args, _cpu, _memory| Ok(1),
+    );
+
+    // The block is the fourth argument (r9): rcx user, rdx options,
+    // r8 privilege, r9 block. In the thunk slot shape
+    // (this, handle, options, privilege, block) the block likewise lands
+    // in r9 once `this` is dropped, so both callers read the same slot.
     let resolve = std::sync::Arc::clone(state);
     registry.register_with_status(
         MODULE,
         "XUserResolvePrivilegeAsync",
         ServiceStatus::Partial,
         move |args, _cpu, memory| {
-            super::xasync::complete_native_offline(&resolve, memory, args.r8, 0)
+            super::xasync::complete_native_offline(&resolve, memory, args.r9, 0)
+        },
+    );
+
+    let resolve_ui = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserResolvePrivilegeWithUiAsync",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            super::xasync::complete_native_offline(&resolve_ui, memory, args.r9, 0)
         },
     );
 
@@ -389,6 +585,19 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         move |args, _cpu, _memory| {
             Ok(super::xasync::native_offline_status(
                 &resolve_result,
+                args.rcx,
+            ))
+        },
+    );
+
+    let resolve_ui_result = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserResolvePrivilegeWithUiResult",
+        ServiceStatus::Partial,
+        move |args, _cpu, _memory| {
+            Ok(super::xasync::native_offline_status(
+                &resolve_ui_result,
                 args.rcx,
             ))
         },
@@ -541,13 +750,14 @@ mod tests {
             .binding(MODULE, "XUserResolvePrivilegeAsync")
             .unwrap()
             .handler;
+        // The block is the fourth argument (r9); r8 carries the privilege.
         assert_eq!(
             resolve_handler(
                 &Win64Args {
                     rcx: 12345,
                     rdx: 0,
-                    r8: resolve_block,
-                    r9: 0,
+                    r8: 2,
+                    r9: resolve_block,
                     rsp: 0,
                 },
                 &mut CpuState::new(0, 0),
@@ -558,6 +768,137 @@ mod tests {
         assert_eq!(
             call("XUserResolvePrivilegeResult", resolve_block, 0, &mut memory),
             Ok(0)
+        );
+        // The WithUi name has the same block slot and completes at once.
+        let ui_block = 0x1600;
+        memory.write_u64(ui_block, 0).unwrap();
+        let ui_handler = &registry
+            .binding(MODULE, "XUserResolvePrivilegeWithUiAsync")
+            .unwrap()
+            .handler;
+        assert_eq!(
+            ui_handler(
+                &Win64Args {
+                    rcx: 12345,
+                    rdx: 0,
+                    r8: 2,
+                    r9: ui_block,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                &mut memory,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            call(
+                "XUserResolvePrivilegeWithUiResult",
+                ui_block,
+                0,
+                &mut memory
+            ),
+            Ok(0)
+        );
+
+        // Find-by-id returns the live singleton handle for the fixture
+        // user's local ID (1) and synthetic XUID, and the documented
+        // not-found HRESULT for anything else.
+        let synthetic = 0x5845_4e4f_0000_0000 | 1;
+        assert_eq!(
+            call("XUserFindUserByLocalId", 1, output, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), user);
+        assert_eq!(
+            call("XUserFindUserById", synthetic, output, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), user);
+        memory.write_u64(output, 0xfeed).unwrap();
+        assert_eq!(
+            call("XUserFindUserByLocalId", 999, output, &mut memory),
+            Ok(0x8924_5104)
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), 0xfeed);
+        // The two finds are strict: a local ID is not an XUID and vice versa.
+        assert_eq!(
+            call("XUserFindUserById", 1, output, &mut memory),
+            Ok(0x8924_5104)
+        );
+        assert_eq!(
+            call("XUserFindUserByLocalId", synthetic, output, &mut memory),
+            Ok(0x8924_5104)
+        );
+        assert_eq!(
+            call("XUserFindUserByLocalId", 1, 0, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+
+        // Max users is the one fixture user; the age group probe is adult.
+        let max_out = probe + 32;
+        assert_eq!(call("XUserGetMaxUsers", max_out, 0, &mut memory), Ok(0));
+        assert_eq!(memory.read_u32(max_out).unwrap(), 1);
+        assert_eq!(
+            call("XUserGetMaxUsers", 0, 0, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+        let age_out = probe + 36;
+        assert_eq!(call("XUserGetAgeGroup", 12345, age_out, &mut memory), Ok(0));
+        assert_eq!(memory.read_u32(age_out).unwrap(), 3);
+        assert_eq!(
+            call("XUserGetAgeGroup", 12345, 0, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+
+        // Handle ordering, and change-event registration handing out
+        // distinct nonzero tokens without storing the callback.
+        assert_eq!(call("XUserCompare", 5, 7, &mut memory), Ok(u64::MAX));
+        assert_eq!(call("XUserCompare", 7, 5, &mut memory), Ok(1));
+        assert_eq!(call("XUserCompare", 5, 5, &mut memory), Ok(0));
+        let token_out = probe + 40;
+        let register_handler = &registry
+            .binding(MODULE, "XUserRegisterForChangeEvent")
+            .unwrap()
+            .handler;
+        let register_args = |token_slot| Win64Args {
+            rcx: 0,
+            rdx: 0,
+            r8: 0x3000,
+            r9: token_slot,
+            rsp: 0,
+        };
+        assert_eq!(
+            register_handler(
+                &register_args(token_out),
+                &mut CpuState::new(0, 0),
+                &mut memory,
+            ),
+            Ok(0)
+        );
+        let first_token = memory.read_u64(token_out).unwrap();
+        assert_ne!(first_token, 0);
+        assert_eq!(
+            register_handler(
+                &register_args(token_out),
+                &mut CpuState::new(0, 0),
+                &mut memory,
+            ),
+            Ok(0)
+        );
+        let second_token = memory.read_u64(token_out).unwrap();
+        assert_ne!(second_token, 0);
+        assert_ne!(second_token, first_token);
+        assert_eq!(
+            register_handler(&register_args(0), &mut CpuState::new(0, 0), &mut memory,),
+            Ok(E_INVALIDARG)
+        );
+        assert_eq!(
+            call("XUserUnregisterForChangeEvent", first_token, 0, &mut memory),
+            Ok(1)
+        );
+        assert_eq!(
+            call("XUserUnregisterForChangeEvent", first_token, 1, &mut memory),
+            Ok(1)
         );
 
         let next = state.xusers.lock().unwrap().next_handle;

@@ -61,7 +61,8 @@ pub(crate) struct XUsers {
     directory: Option<LocalUserDirectory>,
     handles: BTreeMap<u64, UserHandle>,
     next_handle: u64,
-    // None reserves a block until XAsync accepts its completion.
+    // Published before the async completion is scheduled, so a completion
+    // routine calling XUserAddResult at once always finds its handle.
     add_results: BTreeMap<u64, Option<u64>>,
 }
 
@@ -114,10 +115,12 @@ fn write_u64(memory: &mut GuestMemory, address: u64, value: u64) -> Result<(), M
 fn add_async(
     state: &ServicesState,
     memory: &mut GuestMemory,
-    options: u64,
+    _options: u64,
     block: u64,
 ) -> Result<u64, ExitReason> {
-    if options & !0x7 != 0 || block == 0 {
+    // Options are accepted and ignored: the offline local user is added the
+    // same way whatever the caller asked for.
+    if block == 0 {
         return Ok(E_INVALIDARG);
     }
     let handle = {
@@ -129,16 +132,17 @@ fn add_async(
             Ok(handle) => handle,
             Err(error) => return Ok(error),
         };
-        users.add_results.insert(block, None);
+        // Publish the result before completing: the completion routine may
+        // run as soon as completion is scheduled and call XUserAddResult,
+        // which must already find the handle instead of a pending slot.
+        users.add_results.insert(block, Some(handle));
         handle
     };
     // XAsync takes its own operation and queue locks. Keep those outside
     // the XUser lock, including when completion scheduling fails.
     let result = super::xasync::complete_native_offline(state, memory, block, 0);
-    let mut users = state.xusers.lock().expect("XUser state");
-    if matches!(result, Ok(0)) {
-        users.add_results.insert(block, Some(handle));
-    } else {
+    if !matches!(result, Ok(0)) {
+        let mut users = state.xusers.lock().expect("XUser state");
         users.add_results.remove(&block);
         drop(users.remove_handle(handle));
     }
@@ -307,6 +311,88 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             Ok(0)
         },
     );
+
+    // Permissive probe chain for the one offline local user: signed in,
+    // never a guest, every privilege granted. These answer for any handle
+    // value so a title's sign-in probing never stalls on identity checks
+    // the synthetic fixture cannot fail meaningfully; token calls are not
+    // registered here and stay fail-fast.
+    registry.register_with_status(
+        MODULE,
+        "XUserGetState",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.rdx == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            // 0: signed in.
+            memory
+                .write_u32(args.rdx, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    registry.register_with_status(
+        MODULE,
+        "XUserGetIsGuest",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.rdx == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            memory
+                .write_bytes(args.rdx, &[0])
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    registry.register_with_status(
+        MODULE,
+        "XUserCheckPrivilege",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            if args.r9 == 0 {
+                return Ok(E_INVALIDARG);
+            }
+            // Granted; deny reason 0 (none), written when a reason slot is
+            // supplied in the fifth argument.
+            let reason = args.get(4, memory).unwrap_or(0);
+            if reason != 0 {
+                memory
+                    .write_u32(reason, 0)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            memory
+                .write_bytes(args.r9, &[1])
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
+    );
+
+    let resolve = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserResolvePrivilegeAsync",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            super::xasync::complete_native_offline(&resolve, memory, args.r8, 0)
+        },
+    );
+
+    let resolve_result = std::sync::Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XUserResolvePrivilegeResult",
+        ServiceStatus::Partial,
+        move |args, _cpu, _memory| {
+            Ok(super::xasync::native_offline_status(
+                &resolve_result,
+                args.rcx,
+            ))
+        },
+    );
 }
 
 #[cfg(test)]
@@ -380,6 +466,98 @@ mod tests {
         assert_eq!(
             call("XUserAddResult", block, output, &mut memory),
             Ok(E_INVALIDARG)
+        );
+
+        // A block naming a completion routine on the default (ThreadPool)
+        // process queue completes like any other: the routine is queued on
+        // the completion port and the result stays queryable.
+        let pool_block = 0x1400;
+        memory
+            .map_region_with_data(0x3000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        memory.write_u64(pool_block, 0).unwrap();
+        memory.write_u64(pool_block + 16, 0x3000).unwrap();
+        // Arbitrary options bits are accepted and ignored.
+        assert_eq!(
+            call("XUserAddAsync", 0xffff, pool_block, &mut memory),
+            Ok(0)
+        );
+        assert_eq!(
+            call("XUserAddResult", pool_block, output, &mut memory),
+            Ok(0)
+        );
+        assert_ne!(memory.read_u64(output).unwrap(), 0);
+        assert_eq!(
+            call(
+                "XUserCloseHandle",
+                memory.read_u64(output).unwrap(),
+                0,
+                &mut memory
+            ),
+            Ok(0)
+        );
+
+        // Permissive probes: signed in, not a guest, every privilege
+        // granted, privilege resolution completes at once.
+        let probe = output + 0x40;
+        memory.write_u64(probe, u64::MAX).unwrap();
+        assert_eq!(call("XUserGetState", 12345, probe, &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(probe).unwrap() & 0xffff_ffff, 0);
+        memory.write_bytes(probe + 8, &[9]).unwrap();
+        assert_eq!(
+            call("XUserGetIsGuest", 12345, probe + 8, &mut memory),
+            Ok(0)
+        );
+        let mut byte = [0u8; 1];
+        memory.read_bytes(probe + 8, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        memory.write_u64(probe + 24, u64::MAX).unwrap();
+        memory.write_bytes(probe + 16, &[9]).unwrap();
+        memory.write_u64(0x1828, probe + 24).unwrap();
+        let privilege_handler = &registry
+            .binding(MODULE, "XUserCheckPrivilege")
+            .unwrap()
+            .handler;
+        assert_eq!(
+            privilege_handler(
+                &Win64Args {
+                    rcx: 12345,
+                    rdx: 0,
+                    r8: 0,
+                    r9: probe + 16,
+                    rsp: 0x1800,
+                },
+                &mut CpuState::new(0, 0),
+                &mut memory,
+            ),
+            Ok(0)
+        );
+        memory.read_bytes(probe + 16, &mut byte).unwrap();
+        assert_eq!(byte, [1]);
+        assert_eq!(memory.read_u64(probe + 24).unwrap() & 0xffff_ffff, 0);
+        let resolve_block = 0x1500;
+        memory.write_u64(resolve_block, 0).unwrap();
+        let resolve_handler = &registry
+            .binding(MODULE, "XUserResolvePrivilegeAsync")
+            .unwrap()
+            .handler;
+        assert_eq!(
+            resolve_handler(
+                &Win64Args {
+                    rcx: 12345,
+                    rdx: 0,
+                    r8: resolve_block,
+                    r9: 0,
+                    rsp: 0,
+                },
+                &mut CpuState::new(0, 0),
+                &mut memory,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            call("XUserResolvePrivilegeResult", resolve_block, 0, &mut memory),
+            Ok(0)
         );
 
         let next = state.xusers.lock().unwrap().next_handle;

@@ -40,6 +40,8 @@ exact revision and known limitations.
 
 - Auto-detect title DLLs beside the executable: DLLs the exe imports that Xenora does not provide as a host service (measured shape: the title's own `Bink2Scarlett.dll`, whose real exports now bind instead of the playback fixture) load as package modules without `--package`. Host-provided modules (system DLLs, VC runtimes, DXGI/D3D12/GameInput, the ACP audio fixtures, FidelityFX loader) are never auto-loaded; `XENORA_NO_AUTO_PACKAGE=1` disables detection.
 
+- Fixed `XENORA_ASSET_STREAM_ROOT` provisioning to walk the selected title tree recursively instead of only root-level `.rpf` files (32-file cap): regular `.rpf` and `.bik` files are now admitted under their root-relative guest keys (`data\*.rpf`, `movies\*.bik`), mirroring the reference runtime mounting the whole title directory at `G:`, with the count raised to the drive file limit (256), parents materialised as drive directories, symlinks not followed, and each file still bounded by the loader's logical-size limit. Root files keep their bare names, so existing flat setups are unchanged; this is Xenora synthetic-drive provisioning, not a live host mount, and no game-execution claim is made.
+
 - Changed the fallback keyboard layout so Esc sends Start (Delete remains B); Enter/Space (A) and Tab (Start) are unchanged.
 
 - Fixed a race between headless Metal fence signals and immediate guest completion reads. Headless verification waits for the actual shared event with a one-second deadline. Windowed signaling remains asynchronous.
@@ -3057,5 +3059,3 @@ remains unsupported.
 
 - Removed the speculative seven-phase roadmap from the README.
 - `fclose` of a standard stream no longer stops the guest: it closes the underlying descriptor exactly as `_close` of it does, as the CRT does not reserve the standard streams on Windows (#1273). BusyBox awk closes its input when stdin reaches EOF before exit — every awk construct reading stdin to end-of-file died with the refusal sentinel, while output was still correct. The full measured matrix now passes: pipelines, file redirection, numeric processing, early exit and subsequent spawns. Local verification only.
-- Fixed `XENORA_ASSET_STREAM_ROOT` provisioning to walk the selected title tree recursively instead of only root-level `.rpf` files (32-file cap): regular `.rpf` and `.bik` files are now admitted under their root-relative guest keys (`data\*.rpf`, `movies\*.bik`), mirroring the reference runtime mounting the whole title directory at `G:`, with the count raised to the drive file limit (256), parents materialised as drive directories, symlinks not followed, and each file still bounded by the loader's logical-size limit. Root files keep their bare names, so existing flat setups are unchanged; this is Xenora synthetic-drive provisioning, not a live host mount, and no game-execution claim is made.
-

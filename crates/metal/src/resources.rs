@@ -1202,11 +1202,16 @@ impl PhoenixV16Msaa {
     }
     /// Direct retained color draws require exclusive heap ownership, just
     /// like the CPU upload and readback paths.
-    pub fn checked_color_target(&self) -> Result<&Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+    pub fn checked_color_target(
+        &self,
+    ) -> Result<&Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
         let texture = self.texture();
         if Arc::strong_count(&self.heap) != 1
             || texture.sampleCount() != 1
-            || !matches!(texture.pixelFormat(), MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::RGBA8Unorm)
+            || !matches!(
+                texture.pixelFormat(),
+                MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::RGBA8Unorm
+            )
             || !(1..=4096).contains(&texture.width())
             || !(1..=4096).contains(&texture.height())
         {

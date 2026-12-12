@@ -503,7 +503,10 @@ impl PresentedTiming {
     fn snapshot_into(&self, stats: &mut PresentationStats) {
         // Snapshotting is advisory while presented callbacks are active.
         // Keep sorting and allocation off the drawable callback.
-        let mut samples = self.recent_deltas.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let mut samples = self
+            .recent_deltas
+            .each_ref()
+            .map(|n| n.load(Ordering::Relaxed));
         samples.sort_unstable();
         let valid = &samples[samples.partition_point(|&n| n == 0)..];
         stats.recent_present_percentiles_ns = [50, 95, 99].map(|p| {
@@ -753,7 +756,12 @@ impl NativeCompute {
         validate_present_extent(width, height)?;
         autoreleasepool(|_| {
             let ring = new_present_textures(self.device(), width, height)?;
-            self.new_presenter(PresentTarget::Headless { ring }, width, height, MAX_PRESENT_FRAMES_IN_FLIGHT)
+            self.new_presenter(
+                PresentTarget::Headless { ring },
+                width,
+                height,
+                MAX_PRESENT_FRAMES_IN_FLIGHT,
+            )
         })
     }
 
@@ -772,9 +780,12 @@ impl NativeCompute {
             None => MAX_PRESENT_FRAMES_IN_FLIGHT,
             Some(value) if value == "2" => 2,
             Some(value) if value == "3" => 3,
-            Some(_) => return Err(MetalError::new(
-                "XENORA_PRESENT_FRAMES_IN_FLIGHT", "expected 2 or 3",
-            )),
+            Some(_) => {
+                return Err(MetalError::new(
+                    "XENORA_PRESENT_FRAMES_IN_FLIGHT",
+                    "expected 2 or 3",
+                ));
+            }
         };
         validate_present_extent(width, height)?;
         autoreleasepool(|_| {
@@ -2346,7 +2357,10 @@ mod tests {
         }
         timing.record(0.0);
         timing.snapshot_into(&mut stats);
-        assert_eq!(stats.recent_present_percentiles_ns, [50_000_000, 95_000_000, 99_000_000]);
+        assert_eq!(
+            stats.recent_present_percentiles_ns,
+            [50_000_000, 95_000_000, 99_000_000]
+        );
         for _ in 0..512 {
             time += 1.0 / 120.0;
             timing.record(time);

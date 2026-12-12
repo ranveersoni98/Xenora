@@ -99,42 +99,69 @@ fn present_x(
 ) {
     let records =
         phoenix_v36_5_present_prefix(memory, u64::from(args.rdx as u32), args.r8, args.r9);
-    let Ok(objects) = objects.lock() else {
-        eprintln!("[PresentX] unavailable object table");
-        return;
+    // Resolve the queue and its planes, and snapshot the fence cells,
+    // under the objects lock (objects-before-graphics order, as in
+    // `sync_all_fence_cells`). An unresolved queue or an unavailable
+    // object table skips only the display half: larp runs held work at
+    // present regardless of plane validity, so the pump below still runs
+    // with the snapshot (or the scheduler-published cells when the table
+    // is unavailable) and wakes waiters on changed cells. Pump and
+    // present failures are logged and continued, never faults.
+    let objects_guard = objects.lock().ok();
+    let (queue_handle, planes, cells) = match objects_guard.as_ref() {
+        Some(objects) => {
+            publish_scheduler_fence_cells(state, objects);
+            let queue = objects.0.get(&args.rcx).filter(|o| o.kind == Kind::Queue);
+            let planes: Vec<_> = match queue {
+                Some(queue) => records
+                    .iter()
+                    .filter_map(|record| {
+                        let obj = objects.0.get(&record.first_resource)?;
+                        let info = obj.resource.as_ref()?;
+                        // Keep admission in sync with the RGBA8 snapshot decoder.
+                        (obj.kind == Kind::Resource
+                            && obj.parent == queue.parent
+                            && obj.clxvi_backing.is_some()
+                            && info.flags == 0x00300005
+                            && info.format == 28)
+                            .then_some(crate::graphics::PresentPlane {
+                                resource: obj.handle,
+                                colour_space: record.colour_space,
+                                count: record.count,
+                                resources_null: record.resources_null,
+                            })
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let handle = queue.map(|q| q.handle);
+            if handle.is_none() {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    eprintln!(
+                        "[PresentX] queue {:#x} not registered; pumping fences without presenting",
+                        args.rcx
+                    )
+                });
+            }
+            (handle, planes, fence_cell_snapshot(objects))
+        }
+        None => {
+            eprintln!("[PresentX] unavailable object table; pumping published fence cells");
+            (None, Vec::new(), state.scheduler_fence_cell_snapshot())
+        }
     };
-    let Some(queue) = objects.0.get(&args.rcx).filter(|o| o.kind == Kind::Queue) else {
-        return;
-    };
-    let handle = queue.handle;
-    let planes: Vec<_> = records
-        .iter()
-        .filter_map(|record| {
-            let obj = objects.0.get(&record.first_resource)?;
-            let info = obj.resource.as_ref()?;
-            // Keep admission in sync with the RGBA8 snapshot decoder.
-            (obj.kind == Kind::Resource
-                && obj.parent == queue.parent
-                && obj.clxvi_backing.is_some()
-                && info.flags == 0x00300005
-                && info.format == 28)
-                .then_some(crate::graphics::PresentPlane {
-                    resource: obj.handle,
-                    colour_space: record.colour_space,
-                    count: record.count,
-                    resources_null: record.resources_null,
-                })
-        })
-        .collect();
-    // Hold objects through the cell writes, then release both locks before waking waiters.
-    let cells = fence_cell_snapshot(&objects);
     let Ok(mut graphics) = state.graphics.lock() else {
         eprintln!("[PresentX] unavailable graphics context");
         return;
     };
+    // Hold the objects lock (when taken) through the cell writes so a
+    // concurrent release cannot free a cell mid-pump; release both locks
+    // before waking waiters.
     let changed = graphics.pump_present_fences(memory, &cells);
-    drop(objects);
-    if !planes.is_empty()
+    drop(objects_guard);
+    if let Some(handle) = queue_handle
+        && !planes.is_empty()
         && let Err(error) = graphics.present_display_planes(handle, &planes)
     {
         static WARN: std::sync::Once = std::sync::Once::new();
@@ -173,4 +200,65 @@ fn phoenix_v36_5_present_prefix_validation() {
         assert_eq!(parsed[0].first_resource, 0x21000);
     }
     assert!(phoenix_v36_5_present_prefix(&m, 1, u64::MAX, 0).is_empty());
+}
+
+#[test]
+fn present_x_pumps_fence_cells_when_queue_unresolved() {
+    // An unregistered queue pointer skips the display half only: the
+    // handler still pumps both queue models with the fence-cell snapshot,
+    // so a guest polling the cell is not stranded by a bad `this`.
+    let state = crate::ServicesState::new(std::sync::Arc::new(crate::MockClock::new(0)));
+    let fence = {
+        let mut g = state.graphics.lock().unwrap();
+        let device = g.create_device().unwrap();
+        let fence = g.create_fence(device, 0).unwrap();
+        g.fence_signal(fence, 7).unwrap();
+        fence
+    };
+    let mut table = Objects::default();
+    table.0.insert(
+        0x50000,
+        Object {
+            kind: Kind::Fence,
+            references: 1,
+            handle: fence,
+            parent: None,
+            resource: None,
+            rtv: None,
+            descriptor_backing: None,
+            fence_completed_cell: Some(0x10000),
+            dxil_pipeline: None,
+            dxil_mode: false,
+            cxviii_queue_desc: None,
+            cxx_list_desc: None,
+            cxxviii_placed_desc: None,
+            clxxi_query_heap: None,
+            clxxix_signature: None,
+            clxxxvi_page_pools: ClxxxviPagePools::default(),
+            clxvi_backing: None,
+            phoenix_v28_callback: None,
+            dxgi: None,
+        },
+    );
+    let objects = Mutex::new(table);
+    let mut m = GuestMemory::new();
+    m.map_region(0x10000, 8192, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    // One well-formed plane record; the options word is garbage on purpose.
+    m.write_u32(0x11008, 1).unwrap();
+    m.write_u64(0x11010, 0x11800).unwrap();
+    m.write_u64(0x11800, 0x12340).unwrap();
+    let args = Win64Args {
+        rcx: 0x9999000,
+        rdx: 1,
+        r8: 0x11000,
+        r9: u64::MAX,
+        rsp: 0,
+    };
+    present_x(&state, &objects, &args, &mut m);
+    assert_eq!(
+        m.read_u64(0x10000).unwrap(),
+        7,
+        "present pumps and syncs fence cells even with an unregistered queue"
+    );
 }

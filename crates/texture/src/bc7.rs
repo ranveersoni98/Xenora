@@ -307,29 +307,29 @@ pub fn decode_bc7(block: [u8; 16]) -> [[u8; 4]; 16] {
         };
     }
 
-    let subset_of = |texel: usize| -> usize {
-        match mode.subsets {
-            2 => usize::from(PARTITION2[partition][texel]),
-            3 => usize::from(PARTITION3[partition][texel]),
-            _ => 0,
-        }
+    // Partition row and anchor texels are selected once per block, not
+    // re-matched against the subset count for every texel and index read.
+    // A sentinel anchor of 255 never matches a texel index, which keeps the
+    // single-subset modes on the same code path as the partitioned ones.
+    let partition_row: &[u8; 16] = match mode.subsets {
+        2 => &PARTITION2[partition],
+        3 => &PARTITION3[partition],
+        _ => &[0; 16],
     };
-    let is_anchor = |texel: usize| -> bool {
-        texel == 0
-            || match mode.subsets {
-                2 => texel == usize::from(ANCHOR2[partition]),
-                3 => {
-                    texel == usize::from(ANCHOR3_2[partition])
-                        || texel == usize::from(ANCHOR3_3[partition])
-                }
-                _ => false,
-            }
+    let (anchor1, anchor2) = match mode.subsets {
+        2 => (usize::from(ANCHOR2[partition]), usize::MAX),
+        3 => (
+            usize::from(ANCHOR3_2[partition]),
+            usize::from(ANCHOR3_3[partition]),
+        ),
+        _ => (usize::MAX, usize::MAX),
     };
     let mut read_indices = |width: u32| -> [u32; 16] {
         let mut out = [0u32; 16];
         if width > 0 {
             for (texel, index) in out.iter_mut().enumerate() {
-                *index = bits.read(width - u32::from(is_anchor(texel)));
+                let anchor = texel == 0 || texel == anchor1 || texel == anchor2;
+                *index = bits.read(width - u32::from(anchor));
             }
         }
         out
@@ -347,12 +347,14 @@ pub fn decode_bc7(block: [u8; 16]) -> [[u8; 4]; 16] {
         (primary, mode.index_bits, secondary, mode.index2_bits)
     };
 
+    let color_weights = weights(color_bits);
+    let alpha_weights = weights(alpha_bits);
     let mut out = [[0u8; 4]; 16];
-    for (texel, px) in out.iter_mut().enumerate() {
-        let subset = subset_of(texel);
+    for (texel, (px, &subset_byte)) in out.iter_mut().zip(partition_row.iter()).enumerate() {
+        let subset = usize::from(subset_byte);
         let (e0, e1) = (colors[2 * subset], colors[2 * subset + 1]);
-        let wc = weights(color_bits)[color_index[texel] as usize];
-        let wa = weights(alpha_bits)[alpha_index[texel] as usize];
+        let wc = color_weights[color_index[texel] as usize];
+        let wa = alpha_weights[alpha_index[texel] as usize];
         for channel in 0..3 {
             px[channel] = interpolate(e0[channel], e1[channel], wc);
         }

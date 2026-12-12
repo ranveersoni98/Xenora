@@ -129,6 +129,42 @@ pub(crate) fn axis(v: f64) -> i16 {
     scaled.round() as i16
 }
 
+/// Combines two snapshots into one.
+///
+/// This is [`merge`] specialized to two sources: identical results,
+/// including the tie rule, without building a slice for the caller.
+pub(crate) fn merge_pair(first: &PadState, second: &PadState) -> PadState {
+    let mut out = PadState {
+        buttons: first.buttons | second.buttons,
+        left_trigger: first.left_trigger.max(second.left_trigger),
+        right_trigger: first.right_trigger.max(second.right_trigger),
+        ..PadState::default()
+    };
+    let first_left = i64::from(first.left_x) * i64::from(first.left_x)
+        + i64::from(first.left_y) * i64::from(first.left_y);
+    let second_left = i64::from(second.left_x) * i64::from(second.left_x)
+        + i64::from(second.left_y) * i64::from(second.left_y);
+    if second_left > first_left {
+        out.left_x = second.left_x;
+        out.left_y = second.left_y;
+    } else {
+        out.left_x = first.left_x;
+        out.left_y = first.left_y;
+    }
+    let first_right = i64::from(first.right_x) * i64::from(first.right_x)
+        + i64::from(first.right_y) * i64::from(first.right_y);
+    let second_right = i64::from(second.right_x) * i64::from(second.right_x)
+        + i64::from(second.right_y) * i64::from(second.right_y);
+    if second_right > first_right {
+        out.right_x = second.right_x;
+        out.right_y = second.right_y;
+    } else {
+        out.right_x = first.right_x;
+        out.right_y = first.right_y;
+    }
+    out
+}
+
 /// Combines several snapshots into one.
 ///
 /// Buttons are combined with OR, so one source never releases a button that

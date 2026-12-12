@@ -147,6 +147,50 @@ impl BufferPool {
         Ok(buffer)
     }
 
+    /// Acquire an exact-size shared buffer whose words are all `fill`.
+    ///
+    /// On a miss this allocates with `newBufferWithLength_options` and fills
+    /// the shared storage directly, so a poisoned or zeroed output buffer
+    /// costs one write pass instead of building a host vector, copying it
+    /// into Metal with `newBufferWithBytes_length_options`, and discarding
+    /// the host copy. Exact-size matching (including the miss counter) is
+    /// deliberately the same policy as [`Self::acquire`].
+    fn acquire_filled(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        byte_len: usize,
+        fill: u32,
+    ) -> Result<SharedBuffer, MetalError> {
+        debug_assert!(byte_len.is_multiple_of(size_of::<u32>()));
+        let buffer =
+            if let Some(index) = self.idle.iter().position(|idle| idle.byte_len == byte_len) {
+                let idle = self.idle.swap_remove(index);
+                self.idle_bytes -= idle.byte_len;
+                idle.buffer
+            } else {
+                // SAFETY of the fill below does not depend on the source: a fresh
+                // shared buffer is uninitialized and exclusively ours.
+                let buffer = device
+                    .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| {
+                        MetalError::new("newBufferWithLength", "shared buffer allocation failed")
+                    })?;
+                self.allocations += 1;
+                buffer
+            };
+        // SAFETY: The buffer is live, holds exactly byte_len bytes, and is
+        // either idle (no command references it) or freshly allocated. The
+        // slice covers its whole contents and u32 accepts every bit pattern.
+        unsafe {
+            let words = std::slice::from_raw_parts_mut(
+                buffer.contents().cast::<u32>().as_ptr(),
+                byte_len / size_of::<u32>(),
+            );
+            words.fill(fill);
+        }
+        Ok(buffer)
+    }
+
     fn release(&mut self, buffer: SharedBuffer) {
         let byte_len = buffer.length();
         if self.idle.len() >= MAX_POOLED_BUFFERS
@@ -928,9 +972,16 @@ impl NativeCompute {
                     "device or pipeline would require too many threadgroups",
                 ));
             }
-            let command = self.queue.commandBuffer().ok_or_else(|| {
-                MetalError::new("commandBuffer", "command buffer creation failed")
-            })?;
+            // Unretained references: this synchronous path waits for
+            // completion (complete_command below) while the borrowed UMA
+            // buffers and the local pipeline are all still alive, so the
+            // command buffer need not retain/release them.
+            let command = self
+                .queue
+                .commandBufferWithUnretainedReferences()
+                .ok_or_else(|| {
+                    MetalError::new("commandBuffer", "command buffer creation failed")
+                })?;
             let encoder = command.computeCommandEncoder().ok_or_else(|| {
                 MetalError::new("computeCommandEncoder", "compute encoder creation failed")
             })?;
@@ -1625,6 +1676,36 @@ impl NativeCompute {
         }
         .ok_or_else(|| MetalError::new("newBufferWithBytes", "shared buffer allocation failed"))
     }
+
+    /// Check a shared buffer out of the bounded pool with `words` copied in.
+    /// The caller must return it with [`Self::release_pooled_buffer`] only
+    /// after no in-flight or pending command references it (for the
+    /// synchronous paths here, after command completion and any CPU read of
+    /// its contents).
+    fn pooled_buffer(&self, words: &[u32]) -> Result<SharedBuffer, MetalError> {
+        self.buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .acquire(&self.device, words)
+    }
+
+    /// Check an exact-size filled shared buffer out of the pool; see
+    /// `BufferPool::acquire_filled` for why this avoids a host copy.
+    fn pooled_filled_buffer(&self, byte_len: usize, fill: u32) -> Result<SharedBuffer, MetalError> {
+        self.buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .acquire_filled(&self.device, byte_len, fill)
+    }
+
+    /// Return a buffer checked out via [`Self::pooled_buffer`] or
+    /// [`Self::pooled_filled_buffer`] to the pool for reuse.
+    fn release_pooled_buffer(&self, buffer: SharedBuffer) {
+        self.buffer_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release(buffer)
+    }
 }
 
 include!("compute_parts/helpers.rs");
@@ -1802,11 +1883,14 @@ impl NativeCompute {
         autoreleasepool(|_| {
             let mut buffers = Vec::with_capacity(inputs.len());
             for &(slot, data) in inputs {
-                buffers.push((slot, self.new_buffer(data)?));
+                buffers.push((slot, self.pooled_buffer(data)?));
             }
+            // Unretained references: buffers are local and the completion
+            // wait below happens before they are read back or returned to
+            // the pool, so the command buffer need not retain them.
             let cmd = self
                 .queue
-                .commandBuffer()
+                .commandBufferWithUnretainedReferences()
                 .ok_or_else(|| fail("command buffer"))?;
             let enc = cmd.computeCommandEncoder().ok_or_else(|| fail("encoder"))?;
             enc.setComputePipelineState(&prepared.pipeline);
@@ -1832,7 +1916,7 @@ impl NativeCompute {
             );
             enc.endEncoding();
             complete_command(&cmd)?;
-            let mut output = Vec::new();
+            let mut output = Vec::with_capacity(prepared.layouts.len());
             for layout in prepared.layouts.iter().filter(|l| l.writable) {
                 let (_, b) = buffers
                     .iter()
@@ -1845,6 +1929,12 @@ impl NativeCompute {
                 }
                 .to_vec();
                 output.push((layout.slot, data));
+            }
+            // Completion was checked and every writable buffer has been
+            // copied out above, so none of these buffers is referenced by a
+            // pending command; return them for reuse instead of deallocating.
+            for (_, buffer) in buffers {
+                self.release_pooled_buffer(buffer);
             }
             Ok(output)
         })

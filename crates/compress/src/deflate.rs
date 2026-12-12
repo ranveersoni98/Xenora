@@ -194,6 +194,7 @@ include!("deflate_parts/inflater_core.rs");
 include!("deflate_parts/inflater_headers.rs");
 include!("deflate_parts/inflater_decode.rs");
 include!("deflate_parts/inflater_finish.rs");
+include!("deflate_parts/inflater_fast.rs");
 
 /// Decompress a raw DEFLATE stream, producing at most `max_output` bytes.
 pub fn inflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
@@ -248,6 +249,18 @@ fn one_shot_decode(
     dictionary: &[u8],
     max_output: usize,
 ) -> Result<Vec<u8>> {
+    if container != Container::Gzip {
+        // Allocation-light fast path: read the input in place and reserve
+        // once, sized by the input rather than the (often loose) cap.
+        let capacity = max_output.min(input.len().saturating_mul(3));
+        let mut out = Vec::with_capacity(capacity);
+        let mut sink = VecSink {
+            vec: &mut out,
+            limit: max_output,
+        };
+        decode_fast(container, input, dictionary, &mut sink)?;
+        return Ok(out);
+    }
     let mut decoder = Inflater::new(container, max_output);
     if !dictionary.is_empty() {
         decoder = decoder.with_dictionary(dictionary);

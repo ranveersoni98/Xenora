@@ -53,6 +53,7 @@ impl KnownBits {
 /// same bits in every lane.
 fn wave_uniform_values(operations: &[(usize, Op)]) -> Vec<bool> {
     let mut uniform = Vec::with_capacity(operations.len());
+    let mut scratch: Vec<Value> = Vec::with_capacity(4);
     for operation in operations.iter().map(|(_, operation)| *operation) {
         uniform.push(match operation {
             Op::Constant(_) | Op::LaneMask { .. } | Op::CarryMask { .. } => true,
@@ -73,7 +74,11 @@ fn wave_uniform_values(operations: &[(usize, Op)]) -> Vec<bool> {
             | Op::VccArithmetic { .. }
             | Op::DsRead { .. }
             | Op::DsAtomic { returns: true, .. } => false,
-            _ => operation.operands().iter().all(|value| uniform[value.0]),
+            _ => {
+                scratch.clear();
+                operation.operands_into(&mut scratch);
+                scratch.iter().all(|value| uniform[value.0])
+            },
         });
     }
     uniform
@@ -198,6 +203,14 @@ fn finite_f32_values(operations: &[(usize, Op)]) -> Vec<bool> {
 /// That is the bounded domain in which the derivative-computed LOD is zero, so
 /// the leading instruction bias can be lowered as the explicit Metal level.
 fn validate_bounded_sample_operations(operations: &[(usize, Op)]) -> Result<(), CompileError> {
+    // Fast path: with no biased sample the uniformity proof (and its
+    // allocation) is never observable — the loop below only rejects those.
+    if !operations
+        .iter()
+        .any(|(_, operation)| matches!(operation, Op::Sample { biased: true, .. }))
+    {
+        return Ok(());
+    }
     let uniform = wave_uniform_values(operations);
     for (offset, operation) in operations {
         if let Op::Sample {
@@ -225,7 +238,29 @@ pub fn compile(architecture: Architecture, bytes: &[u8]) -> Result<CompiledShade
 }
 
 /// Compiles like [`compile`], with optional IR passes selected by `options`.
+///
+/// Results are memoized by (architecture, bytes, options, lifter
+/// environment) in [`cached_translation`]: the same shader bytecode is
+/// routinely recompiled for many pipelines, and the translation is pure.
 pub fn compile_with(
+    architecture: Architecture,
+    bytes: &[u8],
+    options: CompileOptions,
+) -> Result<CompiledShader, CompileError> {
+    let mut key = Vec::with_capacity(bytes.len() + 24);
+    key.extend_from_slice(format!("{architecture:?}").as_bytes());
+    key.push(0);
+    key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    key.extend_from_slice(bytes);
+    key.push(u8::from(options.fold_constants));
+    key.push(u8::from(options.eliminate_common_subexpressions));
+    push_translation_cache_env(&mut key);
+    cached_translation(key, || {
+        compile_with_uncached(architecture, bytes, options)
+    })
+}
+
+fn compile_with_uncached(
     architecture: Architecture,
     bytes: &[u8],
     options: CompileOptions,
@@ -242,20 +277,48 @@ pub fn compile_with(
         eliminate_common_subexpressions(&mut operations);
     }
 
-    let output_memory = if operations
-        .iter()
-        .any(|(_, op)| matches!(op, Op::FlatLoad { .. } | Op::FlatStore { .. }))
-    {
-        ComputeOutputMemory::FlatAperture
-    } else if operations.iter().any(|(_, op)| matches!(op, Op::LaneIndex)) {
-        ComputeOutputMemory::SharedIndexed
-    } else {
-        ComputeOutputMemory::LaneLocal
-    };
-    let disassembly = decoded.iter().map(|line| format!("{line}\n")).collect();
-    let mut ir = String::new();
-    let reads_grid = operations.iter().any(|(_, operation)| {
-        matches!(
+    // Single pass over the operation stream computing every feature flag
+    // the header and helper blocks below need; previously each flag was
+    // its own `operations.iter().any(...)` scan over the whole stream.
+    #[derive(Default)]
+    struct OpFlags {
+        has_flat: bool,
+        has_lane_index: bool,
+        reads_grid: bool,
+        samples: bool,
+        image_loads: bool,
+        image_stores: bool,
+        uses_ds: bool,
+        last_permute: Option<usize>,
+        uses_scatter: bool,
+        ternaries: bool,
+        dots: bool,
+        packed_f16: bool,
+        half_conversion: bool,
+        integer_to_half: bool,
+        ds_add_f32: bool,
+        med3_f16: bool,
+        ldexp_f16: bool,
+        half_binary: bool,
+        pkrtz: bool,
+        half_fract: bool,
+        half_rounding: bool,
+        f32_fract: bool,
+        float_int: bool,
+        saturating: bool,
+        atomics: bool,
+        scratch: bool,
+        pragma: bool,
+    }
+    let mut flags = OpFlags::default();
+    for (index, &(_, operation)) in operations.iter().enumerate() {
+        if matches!(operation, Op::FlatLoad { .. } | Op::FlatStore { .. }) {
+            flags.has_flat = true;
+        }
+        if matches!(operation, Op::LaneIndex) {
+            flags.has_lane_index = true;
+        }
+        if matches!(
             operation,
             Op::LaneMask { .. }
                 | Op::CarryMask { .. }
@@ -269,25 +332,219 @@ pub fn compile_with(
                 | Op::BufferAtomicCmpSwap { .. }
                 | Op::FlatLoad { .. }
                 | Op::FlatStore { .. }
-        )
-    });
+        ) {
+            flags.reads_grid = true;
+        }
+        if matches!(
+            operation,
+            Op::Sample { .. } | Op::SampleD { .. } | Op::Gather4 { .. }
+        ) {
+            flags.samples = true;
+        }
+        if matches!(operation, Op::ImageLoad { .. } | Op::ImageGetResInfo { .. }) {
+            flags.image_loads = true;
+        }
+        if matches!(operation, Op::ImageStore { .. }) {
+            flags.image_stores = true;
+        }
+        if matches!(
+            operation,
+            Op::DsWrite { .. }
+                | Op::DsWrite2 { .. }
+                | Op::DsRead { .. }
+                | Op::DsAtomic { .. }
+                | Op::DsBarrier
+        ) {
+            flags.uses_ds = true;
+        }
+        if matches!(operation, Op::DsPermute { .. }) {
+            flags.last_permute = Some(index);
+        }
+        if matches!(
+            operation,
+            Op::DsPermute {
+                selection: DsLaneSelection::Indexed { scatter: true, .. },
+                ..
+            }
+        ) {
+            flags.uses_scatter = true;
+        }
+        if matches!(operation, Op::Ternary(_, _, _, _)) {
+            flags.ternaries = true;
+        }
+        if matches!(operation, Op::PackedDot(..)) {
+            flags.dots = true;
+        }
+        if matches!(operation, Op::PackedF16 { .. } | Op::PackedF16Fma { .. }) {
+            flags.packed_f16 = true;
+        }
+        if matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::ConvertF16ToF32
+                    | VectorUnary::ConvertF32ToF16
+                    | VectorUnary::ConvertF16ToU16
+                    | VectorUnary::ConvertF16ToI16,
+                _
+            )
+        ) {
+            flags.half_conversion = true;
+        }
+        if matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::ConvertU16ToF16 | VectorUnary::ConvertI16ToF16,
+                _
+            )
+        ) {
+            flags.integer_to_half = true;
+        }
+        if matches!(
+            operation,
+            Op::DsAtomic {
+                kind: DsAtomicKind::AddF32,
+                ..
+            }
+        ) {
+            flags.ds_add_f32 = true;
+        }
+        if matches!(
+            operation,
+            Op::Ternary(VectorTernary::Med3F16, _, _, _)
+        ) {
+            flags.med3_f16 = true;
+        }
+        if matches!(
+            operation,
+            Op::Binary(Binary::Vector(operation), _, _) if operation.is_ldexp_f16()
+        ) {
+            flags.ldexp_f16 = true;
+        }
+        if match operation {
+            Op::Binary(Binary::Vector(operation), _, _) => operation.is_f16(),
+            Op::Ternary(
+                VectorTernary::FmaF16 | VectorTernary::Min3F16 | VectorTernary::Max3F16,
+                _,
+                _,
+                _,
+            ) => true,
+            _ => false,
+        } {
+            flags.half_binary = true;
+        }
+        if matches!(
+            operation,
+            Op::Binary(Binary::Vector(operation), _, _) if operation.is_pkrtz()
+        ) {
+            flags.pkrtz = true;
+        }
+        if matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::FractF16 | VectorUnary::FrexpMantF16 | VectorUnary::FrexpExpI16F16,
+                _
+            )
+        ) {
+            flags.half_fract = true;
+        }
+        if matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::TruncateF16
+                    | VectorUnary::FloorF16
+                    | VectorUnary::CeilingF16
+                    | VectorUnary::RoundNearestEvenF16,
+                _
+            )
+        ) {
+            flags.half_rounding = true;
+        }
+        if matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::FractF32 | VectorUnary::FrexpMantF32 | VectorUnary::FrexpExpI32F32,
+                _
+            )
+        ) {
+            flags.f32_fract = true;
+        }
+        if matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::ConvertF32ToU32
+                    | VectorUnary::ConvertF32ToI32
+                    | VectorUnary::ConvertRpiF32ToI32
+                    | VectorUnary::ConvertFlrF32ToI32
+                    | VectorUnary::ConvertI4ToF32,
+                _
+            )
+        ) {
+            flags.float_int = true;
+        }
+        if matches!(
+            operation,
+            Op::Packed {
+                select: PackedSelect { clamp: true, .. },
+                ..
+            } | Op::PackedMad {
+                select: PackedSelect { clamp: true, .. },
+                ..
+            }
+        ) {
+            flags.saturating = true;
+        }
+        if matches!(
+            operation,
+            Op::BufferAtomicAdd { .. } | Op::BufferAtomicCmpSwap { .. }
+        ) {
+            flags.atomics = true;
+        }
+        if matches!(
+            operation,
+            Op::ScratchLoad { .. } | Op::ScratchStore { .. }
+        ) {
+            flags.scratch = true;
+        }
+        if matches!(
+            operation,
+            Op::Binary(
+                Binary::Vector(
+                    VectorBinary::AddF32
+                        | VectorBinary::SubF32
+                        | VectorBinary::MulF32
+                        | VectorBinary::MulLegacyF32,
+                ),
+                _,
+                _
+            ) | Op::Sample { .. }
+                | Op::SampleD { .. }
+                | Op::Gather4 { .. }
+                | Op::ImageStore { .. }
+        ) {
+            flags.pragma = true;
+        }
+    }
+    let output_memory = if flags.has_flat {
+        ComputeOutputMemory::FlatAperture
+    } else if flags.has_lane_index {
+        ComputeOutputMemory::SharedIndexed
+    } else {
+        ComputeOutputMemory::LaneLocal
+    };
+    let mut disassembly = String::with_capacity(decoded.len() * 40);
+    for line in &decoded {
+        let _ = writeln!(disassembly, "{line}");
+    }
+    let mut ir = String::with_capacity(operations.len() * 48);
+    let reads_grid = flags.reads_grid;
     let grid = if reads_grid {
         ",\n    uint grid [[threads_per_grid]]"
     } else {
         ""
     };
-    let samples = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Sample { .. } | Op::SampleD { .. } | Op::Gather4 { .. }
-        )
-    });
-    let image_loads = operations.iter().any(|(_, operation)| {
-        matches!(operation, Op::ImageLoad { .. } | Op::ImageGetResInfo { .. })
-    });
-    let image_stores = operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::ImageStore { .. }));
+    let samples = flags.samples;
+    let image_loads = flags.image_loads;
+    let image_stores = flags.image_stores;
     if samples && (image_loads || image_stores) {
         // One texture object cannot expose both Metal sample and typed-read access.
         // The bounded fixtures keep the operations in separate programs.
@@ -296,29 +553,10 @@ pub fn compile_with(
             reason: "typed image loads cannot be mixed with texture sampling",
         });
     }
-    let uses_ds = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::DsWrite { .. }
-                | Op::DsWrite2 { .. }
-                | Op::DsRead { .. }
-                | Op::DsAtomic { .. }
-                | Op::DsBarrier
-        )
-    });
-    let last_permute = operations
-        .iter()
-        .rposition(|(_, op)| matches!(op, Op::DsPermute { .. }));
+    let uses_ds = flags.uses_ds;
+    let last_permute = flags.last_permute;
     let uses_permute = last_permute.is_some();
-    let uses_scatter = operations.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::DsPermute {
-                selection: DsLaneSelection::Indexed { scatter: true, .. },
-                ..
-            }
-        )
-    });
+    let uses_scatter = flags.uses_scatter;
     // A texture and sampler pair must precede the grid attribute, so the
     // parameter list is built in one piece instead of rewriting the signature.
     let sampled = if samples {
@@ -330,49 +568,16 @@ pub fn compile_with(
     } else {
         ""
     };
-    let ternaries = operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::Ternary(_, _, _, _)));
-    let dots = operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::PackedDot(..)));
+    let ternaries = flags.ternaries;
+    let dots = flags.dots;
     // Helper blocks are emitted only when the operations need them, so a
     // shader that just widens binary16 does not carry the packed arithmetic and
     // packed templates.
-    let packed_f16 = operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::PackedF16 { .. } | Op::PackedF16Fma { .. }));
-    let half_conversion = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Unary(
-                VectorUnary::ConvertF16ToF32
-                    | VectorUnary::ConvertF32ToF16
-                    | VectorUnary::ConvertF16ToU16
-                    | VectorUnary::ConvertF16ToI16,
-                _
-            )
-        )
-    });
-    let integer_to_half = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Unary(
-                VectorUnary::ConvertU16ToF16 | VectorUnary::ConvertI16ToF16,
-                _
-            )
-        )
-    });
+    let packed_f16 = flags.packed_f16;
+    let half_conversion = flags.half_conversion;
+    let integer_to_half = flags.integer_to_half;
     let mut helpers = String::new();
-    if operations.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::DsAtomic {
-                kind: DsAtomicKind::AddF32,
-                ..
-            }
-        )
-    }) {
+    if flags.ds_add_f32 {
         helpers.push_str(include_str!("../lds_f32_add.metal"));
     }
     if ternaries {
@@ -387,40 +592,11 @@ pub fn compile_with(
     if dots {
         helpers.push_str(DOT_HELPERS);
     }
-    let med3_f16 = operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::Ternary(VectorTernary::Med3F16, _, _, _)));
-    let ldexp_f16 = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Binary(Binary::Vector(operation), _, _) if operation.is_ldexp_f16()
-        )
-    });
-    let half_binary = operations.iter().any(|(_, operation)| match operation {
-        Op::Binary(Binary::Vector(operation), _, _) => operation.is_f16(),
-        Op::Ternary(
-            VectorTernary::FmaF16 | VectorTernary::Min3F16 | VectorTernary::Max3F16,
-            _,
-            _,
-            _,
-        ) => true,
-        _ => false,
-    });
-    let pkrtz = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Binary(Binary::Vector(operation), _, _) if operation.is_pkrtz()
-        )
-    });
-    let half_fract = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Unary(
-                VectorUnary::FractF16 | VectorUnary::FrexpMantF16 | VectorUnary::FrexpExpI16F16,
-                _
-            )
-        )
-    });
+    let med3_f16 = flags.med3_f16;
+    let ldexp_f16 = flags.ldexp_f16;
+    let half_binary = flags.half_binary;
+    let pkrtz = flags.pkrtz;
+    let half_fract = flags.half_fract;
     if packed_f16 || integer_to_half || half_fract || half_binary || med3_f16 {
         helpers.push_str(F16_CLASSIFY_HELPERS);
     }
@@ -436,18 +612,7 @@ pub fn compile_with(
     if half_conversion {
         helpers.push_str(F16_CONVERSION_HELPERS);
     }
-    let half_rounding = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Unary(
-                VectorUnary::TruncateF16
-                    | VectorUnary::FloorF16
-                    | VectorUnary::CeilingF16
-                    | VectorUnary::RoundNearestEvenF16,
-                _
-            )
-        )
-    });
+    let half_rounding = flags.half_rounding;
     if half_rounding {
         helpers.push_str(F16_ROUNDING_HELPERS);
     }
@@ -463,55 +628,19 @@ pub fn compile_with(
     if med3_f16 {
         helpers.push_str(F16_MED3_HELPERS);
     }
-    let f32_fract = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Unary(
-                VectorUnary::FractF32 | VectorUnary::FrexpMantF32 | VectorUnary::FrexpExpI32F32,
-                _
-            )
-        )
-    });
+    let f32_fract = flags.f32_fract;
     if f32_fract {
         helpers.push_str(F32_FRACT_HELPERS);
     }
-    let float_int = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Unary(
-                VectorUnary::ConvertF32ToU32
-                    | VectorUnary::ConvertF32ToI32
-                    | VectorUnary::ConvertRpiF32ToI32
-                    | VectorUnary::ConvertFlrF32ToI32
-                    | VectorUnary::ConvertI4ToF32,
-                _
-            )
-        )
-    });
+    let float_int = flags.float_int;
     if float_int {
         helpers.push_str(FLOAT_INT_HELPERS);
     }
-    let saturating = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Packed {
-                select: PackedSelect { clamp: true, .. },
-                ..
-            } | Op::PackedMad {
-                select: PackedSelect { clamp: true, .. },
-                ..
-            }
-        )
-    });
+    let saturating = flags.saturating;
     if saturating {
         helpers.push_str(PACKED_SAT_HELPERS);
     }
-    let atomics = operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::BufferAtomicAdd { .. } | Op::BufferAtomicCmpSwap { .. }
-        )
-    });
+    let atomics = flags.atomics;
     let output_type = if atomics {
         "device atomic_uint* output"
     } else {
@@ -525,7 +654,9 @@ pub fn compile_with(
     } else {
         ("", "")
     };
-    let mut msl = format!(
+    let mut msl = String::with_capacity(helpers.len() + operations.len() * 64 + 512);
+    let _ = write!(
+        msl,
         "#include <metal_stdlib>\nusing namespace metal;\n{helpers}{threadgroup_limit}kernel void {ENTRY_POINT}(\n    device const uint* input [[buffer(0)]],\n    {output_type} [[buffer(1)]],\n{sampled}    uint index [[thread_position_in_grid]]{grid}{thread_index}) {{\n"
     );
     if uses_ds {
@@ -536,10 +667,7 @@ pub fn compile_with(
         // colliding lanes must not cause a Metal non-atomic data race.
         msl.push_str("    threadgroup atomic_uint xenora_lds[4096];\n    const uint xenora_ds_wave_base = (thread_index >> 5u) * 256u;\n    if ((thread_index & 31u) == 0u) {\n        for (uint ds_slot = 0u; ds_slot < 256u; ds_slot += 1u) {\n            atomic_store_explicit(&xenora_lds[xenora_ds_wave_base + ds_slot], 0u, memory_order_relaxed);\n        }\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     }
-    if operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::ScratchLoad { .. } | Op::ScratchStore { .. }))
-    {
+    if flags.scratch {
         msl.push_str(
             "    thread uchar xenora_scratch[64];
     for (uint xenora_scratch_index = 0u; xenora_scratch_index < 64u; xenora_scratch_index += 1u) {
@@ -554,24 +682,7 @@ pub fn compile_with(
     if uses_scatter {
         msl.push_str("    threadgroup atomic_uint xenora_permute_owner[512];\n");
     }
-    if operations.iter().any(|(_, operation)| {
-        matches!(
-            operation,
-            Op::Binary(
-                Binary::Vector(
-                    VectorBinary::AddF32
-                        | VectorBinary::SubF32
-                        | VectorBinary::MulF32
-                        | VectorBinary::MulLegacyF32,
-                ),
-                _,
-                _
-            ) | Op::Sample { .. }
-                | Op::SampleD { .. }
-                | Op::Gather4 { .. }
-                | Op::ImageStore { .. }
-        )
-    }) {
+    if flags.pragma {
         msl.push_str("    #pragma clang fp contract(off)\n    #pragma clang fp reassociate(off)\n");
     }
     let ds_store = |index: String, value: String| {
@@ -586,6 +697,7 @@ pub fn compile_with(
     let finite_facts = finite_f32_values(&operations);
     // Wave-uniform values: identical in every lane of an RDNA wave.
     let mut uniform = Vec::with_capacity(operations.len());
+    let mut operand_scratch: Vec<Value> = Vec::with_capacity(4);
     for (index, &(offset, operation)) in operations.iter().enumerate() {
         let dest = Value(index);
         uniform.push(match operation {
@@ -605,7 +717,11 @@ pub fn compile_with(
             | Op::DsRead { .. }
             | Op::DsPermute { .. }
             | Op::DsAtomic { returns: true, .. } => false,
-            _ => operation.operands().iter().all(|value| uniform[value.0]),
+            _ => {
+                operand_scratch.clear();
+                operation.operands_into(&mut operand_scratch);
+                operand_scratch.iter().all(|value| uniform[value.0])
+            },
         });
         let thread = |value: Value| value.to_string();
         let (step, statement) = match operation {
@@ -955,7 +1071,9 @@ pub fn compile_with(
                 ) {
                     Vec::new()
                 } else {
-                    operation.operands()
+                    let mut inputs = Vec::with_capacity(4);
+                    operation.operands_into(&mut inputs);
+                    inputs
                 };
                 emit_lane_mask(
                     &mut msl,
@@ -1676,7 +1794,7 @@ fn emit_lane_mask(
             });
         }
         cone[value.0] = true;
-        pending.extend(operation.operands());
+        operation.operands_into(&mut pending);
     }
     let name = |value: Value| {
         if cone[value.0] {

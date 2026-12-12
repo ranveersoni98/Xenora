@@ -40,10 +40,7 @@ impl Inflater {
                     return corrupt();
                 }
                 self.account(length)?;
-                for _ in 0..length {
-                    let byte = self.window[(self.window_at + WINDOW - dist) & (WINDOW - 1)];
-                    self.push_byte(out, byte);
-                }
+                self.push_match(out, dist, length);
                 Ok(false)
             }
             _ => corrupt(),
@@ -98,10 +95,25 @@ impl Inflater {
                                 })
                             }
                             1 => {
-                                let literal = Table::build(&fixed_literal_lengths(), false)?;
                                 // Codes 30 and 31 exist in the fixed code but
-                                // are rejected when decoded.
-                                let distance = Table::build(&[5u8; 32], false)?;
+                                // are rejected when decoded. The fixed pair
+                                // is built once per process and shared.
+                                static FIXED_LITERAL: std::sync::OnceLock<Table> =
+                                    std::sync::OnceLock::new();
+                                static FIXED_DISTANCE: std::sync::OnceLock<Table> =
+                                    std::sync::OnceLock::new();
+                                let literal = FIXED_LITERAL
+                                    .get_or_init(|| {
+                                        Table::build(&fixed_literal_lengths(), false)
+                                            .ok()
+                                            .unwrap()
+                                    })
+                                    .clone();
+                                let distance = FIXED_DISTANCE
+                                    .get_or_init(|| {
+                                        Table::build(&[5u8; 32], false).ok().unwrap()
+                                    })
+                                    .clone();
                                 Ok(State::Codes {
                                     literal,
                                     distance,
@@ -133,9 +145,26 @@ impl Inflater {
                     let bytes = self.available() / 8;
                     let take = remaining.min(bytes);
                     self.account(take)?;
-                    for _ in 0..take {
-                        let byte = self.take_byte()?;
-                        self.push_byte(out, byte);
+                    if self.position.is_multiple_of(8) {
+                        // Stored blocks are byte-aligned: copy the run
+                        // straight into the output and the ring window.
+                        let start = self.position / 8;
+                        let chunk = &self.input[start..start + take];
+                        let first = take.min(WINDOW - self.window_at);
+                        self.window[self.window_at..self.window_at + first]
+                            .copy_from_slice(&chunk[..first]);
+                        if take > first {
+                            self.window[..take - first].copy_from_slice(&chunk[first..]);
+                        }
+                        out.extend_from_slice(chunk);
+                        self.window_at = (self.window_at + take) & (WINDOW - 1);
+                        self.filled = (self.filled + take).min(WINDOW);
+                        self.position += take * 8;
+                    } else {
+                        for _ in 0..take {
+                            let byte = self.take_byte()?;
+                            self.push_byte(out, byte);
+                        }
                     }
                     if take < remaining {
                         self.state = State::Stored {

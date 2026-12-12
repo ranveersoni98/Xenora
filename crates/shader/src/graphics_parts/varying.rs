@@ -45,135 +45,143 @@ fn graphics_unary(op: VectorUnaryOp) -> bool {
     )
 }
 
+/// Helper-block needs of one emitted value, classified in a single pass
+/// over a stage (previously one `.any` scan per block).
+#[derive(Clone, Copy, Default)]
+struct HelperFlags {
+    packed_f16: bool,
+    integer_to_half: bool,
+    half_fract: bool,
+    half_binary: bool,
+    half_ldexp: bool,
+    half_med3: bool,
+    half_conversion: bool,
+    half_rounding: bool,
+    f32_fract: bool,
+    float_int: bool,
+    dots: bool,
+    pkrtz: bool,
+}
+
+fn classify_helper_op(op: &Op, flags: &mut HelperFlags) {
+    match op {
+        Op::PackedF16 { .. } => flags.packed_f16 = true,
+        Op::PackedDot(..) => flags.dots = true,
+        Op::F16Med3(..) => {
+            flags.half_med3 = true;
+            flags.half_binary = true;
+        }
+        Op::F16Fma(..) | Op::F16Min3(..) | Op::F16Max3(..) => flags.half_binary = true,
+        Op::Binary(Binary::Vector(operation), _, _) => {
+            if operation.is_ldexp_f16() {
+                flags.half_ldexp = true;
+            }
+            if operation.is_f16() {
+                flags.half_binary = true;
+            }
+        }
+        Op::IntegerBinary(VectorBinary::CvtPkrtzF16F32, _, _) => flags.pkrtz = true,
+        Op::Unary(operator, _) => match operator {
+            VectorUnary::ConvertF16ToF32
+            | VectorUnary::ConvertF32ToF16
+            | VectorUnary::ConvertF16ToU16
+            | VectorUnary::ConvertF16ToI16 => flags.half_conversion = true,
+            VectorUnary::ConvertU16ToF16 | VectorUnary::ConvertI16ToF16 => {
+                flags.integer_to_half = true;
+            }
+            VectorUnary::TruncateF16
+            | VectorUnary::FloorF16
+            | VectorUnary::CeilingF16
+            | VectorUnary::RoundNearestEvenF16 => flags.half_rounding = true,
+            VectorUnary::FractF16
+            | VectorUnary::FrexpMantF16
+            | VectorUnary::FrexpExpI16F16 => flags.half_fract = true,
+            VectorUnary::FractF32
+            | VectorUnary::FrexpMantF32
+            | VectorUnary::FrexpExpI32F32 => flags.f32_fract = true,
+            VectorUnary::ConvertF32ToU32
+            | VectorUnary::ConvertF32ToI32
+            | VectorUnary::ConvertRpiF32ToI32
+            | VectorUnary::ConvertFlrF32ToI32
+            | VectorUnary::ConvertI4ToF32 => flags.float_int = true,
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn helper_flags(stage: &StageIr) -> HelperFlags {
+    let mut flags = HelperFlags::default();
+    for (_, op) in &stage.values {
+        classify_helper_op(op, &mut flags);
+    }
+    flags
+}
+
 /// Whether any emitted value needs the packed binary16 helper blocks.
+#[allow(dead_code)]
 fn uses_packed_f16(stage: &StageIr) -> bool {
-    stage
-        .values
-        .iter()
-        .any(|(_, op)| matches!(op, Op::PackedF16 { .. }))
+    helper_flags(stage).packed_f16
 }
 
 /// Whether any emitted value widens or narrows binary16.
+#[allow(dead_code)]
 fn uses_half_conversion(stage: &StageIr) -> bool {
-    stage.values.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::Unary(
-                VectorUnary::ConvertF16ToF32
-                    | VectorUnary::ConvertF32ToF16
-                    | VectorUnary::ConvertF16ToU16
-                    | VectorUnary::ConvertF16ToI16,
-                _
-            )
-        )
-    })
+    helper_flags(stage).half_conversion
 }
 
 /// Whether any emitted value converts a 16-bit integer to binary16.
+#[allow(dead_code)]
 fn uses_integer_to_half(stage: &StageIr) -> bool {
-    stage.values.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::Unary(
-                VectorUnary::ConvertU16ToF16 | VectorUnary::ConvertI16ToF16,
-                _
-            )
-        )
-    })
+    helper_flags(stage).integer_to_half
 }
 
 /// Whether any emitted value needs the integer dot-product helper block.
+#[allow(dead_code)]
 fn uses_dots(stage: &StageIr) -> bool {
-    stage
-        .values
-        .iter()
-        .any(|(_, op)| matches!(op, Op::PackedDot(..)))
+    helper_flags(stage).dots
 }
 
 /// Whether any emitted value needs the binary16 median helper.
+#[allow(dead_code)]
 fn uses_half_med3(stage: &StageIr) -> bool {
-    stage
-        .values
-        .iter()
-        .any(|(_, op)| matches!(op, Op::F16Med3(..)))
+    helper_flags(stage).half_med3
 }
 
 /// Whether any emitted value needs the binary16 power-of-two scaling helper.
+#[allow(dead_code)]
 fn uses_half_ldexp(stage: &StageIr) -> bool {
-    stage.values.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::Binary(Binary::Vector(operation), _, _) if operation.is_ldexp_f16()
-        )
-    })
+    helper_flags(stage).half_ldexp
 }
 
 /// Whether any emitted value needs the binary16 arithmetic helpers.
+#[allow(dead_code)]
 fn uses_half_binary(stage: &StageIr) -> bool {
-    stage.values.iter().any(|(_, op)| match op {
-        Op::Binary(Binary::Vector(operation), _, _) => operation.is_f16(),
-        Op::F16Fma(..) | Op::F16Min3(..) | Op::F16Max3(..) | Op::F16Med3(..) => true,
-        _ => false,
-    })
+    helper_flags(stage).half_binary
 }
 
 /// Whether any emitted value needs the binary16 integral-rounding helpers.
+#[allow(dead_code)]
 fn uses_half_rounding(stage: &StageIr) -> bool {
-    stage.values.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::Unary(
-                VectorUnary::TruncateF16
-                    | VectorUnary::FloorF16
-                    | VectorUnary::CeilingF16
-                    | VectorUnary::RoundNearestEvenF16,
-                _
-            )
-        )
-    })
+    helper_flags(stage).half_rounding
 }
 
 /// Whether any emitted value needs the binary16 fract/frexp helper block.
+#[allow(dead_code)]
 fn uses_half_fract(stage: &StageIr) -> bool {
-    stage.values.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::Unary(
-                VectorUnary::FractF16 | VectorUnary::FrexpMantF16 | VectorUnary::FrexpExpI16F16,
-                _
-            )
-        )
-    })
+    helper_flags(stage).half_fract
 }
 
 /// Whether any emitted value needs the binary32 fract/frexp helper block.
+#[allow(dead_code)]
 fn uses_f32_fract(stage: &StageIr) -> bool {
-    stage.values.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::Unary(
-                VectorUnary::FractF32 | VectorUnary::FrexpMantF32 | VectorUnary::FrexpExpI32F32,
-                _
-            )
-        )
-    })
+    helper_flags(stage).f32_fract
 }
 
 /// Whether any emitted value needs the binary32/integer conversion helpers.
+#[allow(dead_code)]
 fn uses_float_int(stage: &StageIr) -> bool {
-    stage.values.iter().any(|(_, op)| {
-        matches!(
-            op,
-            Op::Unary(
-                VectorUnary::ConvertF32ToU32
-                    | VectorUnary::ConvertF32ToI32
-                    | VectorUnary::ConvertRpiF32ToI32
-                    | VectorUnary::ConvertFlrF32ToI32
-                    | VectorUnary::ConvertI4ToF32,
-                _
-            )
-        )
-    })
+    helper_flags(stage).float_int
 }
 
 

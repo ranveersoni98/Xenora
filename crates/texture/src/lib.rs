@@ -82,6 +82,9 @@ pub struct TiledBc1<'a> {
     mips: u32,
     layers: usize,
     layer_bytes: usize,
+    /// Byte offset of each mip level within one layer, computed once at
+    /// construction so per-block readers never re-walk the mip chain.
+    mip_offsets: Vec<usize>,
 }
 
 impl<'a> TiledBc1<'a> {
@@ -96,11 +99,17 @@ impl<'a> TiledBc1<'a> {
         if width == 0 || height == 0 || layers == 0 || mips == 0 || mips > max_mips {
             return Err(TextureError::InvalidLayout);
         }
-        let layer_bytes = (0..mips).try_fold(0usize, |total, mip| {
-            total
+        let mut mip_offsets = Vec::new();
+        mip_offsets
+            .try_reserve_exact(mips as usize)
+            .map_err(|_| TextureError::AllocationFailed)?;
+        let mut layer_bytes = 0usize;
+        for mip in 0..mips {
+            mip_offsets.push(layer_bytes);
+            layer_bytes = layer_bytes
                 .checked_add(mip_bytes(width, height, mip)?)
-                .ok_or(TextureError::SizeOverflow)
-        })?;
+                .ok_or(TextureError::SizeOverflow)?;
+        }
         let size = layer_bytes
             .checked_mul(layers)
             .ok_or(TextureError::SizeOverflow)?;
@@ -114,6 +123,7 @@ impl<'a> TiledBc1<'a> {
             mips,
             layers,
             layer_bytes,
+            mip_offsets,
         })
     }
 
@@ -133,7 +143,8 @@ impl<'a> TiledBc1<'a> {
         }
         let (width, height) = mip_blocks(self.width, self.height, mip);
         let base = self.mip_base(layer, mip)?;
-        let tile_row_stride = width.div_ceil(TILE_BLOCKS) * TILE_BYTES;
+        let tiles_x = width.div_ceil(TILE_BLOCKS);
+        let tile_row_stride = tiles_x * TILE_BYTES;
         let full_tiles = width / TILE_BLOCKS;
         let edge_bytes = (width % TILE_BLOCKS) * BLOCK_BYTES;
         let mut blocks = Vec::new();
@@ -141,17 +152,22 @@ impl<'a> TiledBc1<'a> {
         blocks
             .try_reserve_exact(width * height * BLOCK_BYTES)
             .map_err(|_| TextureError::AllocationFailed)?;
-        // Construction requires the exact padded length, so each selected tile row is in bounds.
-        for y in 0..height {
-            let row_start =
-                base + (y / TILE_BLOCKS) * tile_row_stride + (y % TILE_BLOCKS) * TILE_ROW_BYTES;
-            for tile in 0..full_tiles {
-                let start = row_start + tile * TILE_BYTES;
-                blocks.extend_from_slice(&self.bytes[start..start + TILE_ROW_BYTES]);
-            }
-            if edge_bytes != 0 {
-                let start = row_start + full_tiles * TILE_BYTES;
-                blocks.extend_from_slice(&self.bytes[start..start + edge_bytes]);
+        // Construction requires the exact padded length, so each tile-row span
+        // is in bounds and can be bounds-checked once per tile row; the
+        // chunks_exact iterator then yields each tile without index arithmetic.
+        for tile_row in 0..height.div_ceil(TILE_BLOCKS) {
+            let row_start = base + tile_row * tile_row_stride;
+            let span = &self.bytes[row_start..row_start + tiles_x * TILE_BYTES];
+            let (full_span, edge_span) = span.split_at(full_tiles * TILE_BYTES);
+            let rows_here = (height - tile_row * TILE_BLOCKS).min(TILE_BLOCKS);
+            for local_y in 0..rows_here {
+                let within = local_y * TILE_ROW_BYTES;
+                for tile in full_span.as_chunks::<TILE_BYTES>().0 {
+                    blocks.extend_from_slice(&tile[within..within + TILE_ROW_BYTES]);
+                }
+                if edge_bytes != 0 {
+                    blocks.extend_from_slice(&edge_span[within..within + edge_bytes]);
+                }
             }
         }
         Ok(blocks)
@@ -184,11 +200,13 @@ impl<'a> TiledBc1<'a> {
     }
 
     fn mip_base(&self, layer: usize, mip: u32) -> Result<usize, TextureError> {
-        let mut base = layer * self.layer_bytes;
-        for prior in 0..mip {
-            base += mip_bytes(self.width, self.height, prior)?;
-        }
-        Ok(base)
+        // Construction checked the total span, so this product stays in bounds.
+        let within_layer = self
+            .mip_offsets
+            .get(mip as usize)
+            .copied()
+            .ok_or(TextureError::OutOfBounds)?;
+        Ok(layer * self.layer_bytes + within_layer)
     }
 }
 

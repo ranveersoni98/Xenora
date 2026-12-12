@@ -116,7 +116,7 @@ impl NativeCompute {
         validate_words(source, entry, input)?;
         validate_image_resource_binding(input, texture)?;
         autoreleasepool(|_| {
-            let fault = self.new_buffer(&[0])?;
+            let fault = self.pooled_buffer(&[0])?;
             let output = self
                 .run_sized(
                     source,
@@ -132,6 +132,10 @@ impl NativeCompute {
             // SAFETY: run_sized returned after the command buffer completed, so
             // the GPU no longer writes the live, one-word shared buffer.
             let flags = unsafe { fault.contents().cast::<u32>().as_ptr().read() };
+            // The submission retained its own reference and released it on
+            // retire; the flags are copied out, so return the buffer to the
+            // pool instead of deallocating it per call.
+            self.release_pooled_buffer(fault);
             image_store_domain_result(flags)?;
             Ok(output)
         })
@@ -163,7 +167,7 @@ impl NativeCompute {
         validate_words(source, entry, input)?;
         validate_image_binding(input, texture, sampler)?;
         autoreleasepool(|_| {
-            let fault = self.new_buffer(&[0])?;
+            let fault = self.pooled_buffer(&[0])?;
             let output = self
                 .run_sized(
                     source,
@@ -180,6 +184,9 @@ impl NativeCompute {
             // SAFETY: run_sized returned after the command buffer completed, so
             // the GPU no longer writes the live, one-word shared buffer.
             let flags = unsafe { fault.contents().cast::<u32>().as_ptr().read() };
+            // See run_words_typed_image_store: the submission's retain was
+            // released on retire, so return the buffer to the pool here.
+            self.release_pooled_buffer(fault);
             sample_domain_result(flags)?;
             Ok(output)
         })

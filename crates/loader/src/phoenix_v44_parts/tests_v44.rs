@@ -50,6 +50,7 @@ fn phoenix_v44_root_constants_are_not_invented() {
     let mut st = PhoenixV36ExecState::new();
     st.bindings.root_signature = Some((root, g.root_signatures[&root].clone()));
     let mut plan = PhoenixV44Plan {
+        topology: crate::pipeline_stream::PrimitiveTopology::Triangle,
         root,
         bindings: vec![PhoenixV44Binding {
             metal: 1,
@@ -155,6 +156,7 @@ fn phoenix_v66_dynamic_root_window_copies_only_resource_bytes() {
         dynamic: true,
     };
     let mut plan = PhoenixV44Plan {
+        topology: crate::pipeline_stream::PrimitiveTopology::Triangle,
         root,
         bindings: vec![PhoenixV44Binding {
             metal: 1,
@@ -190,3 +192,43 @@ fn phoenix_v66_dynamic_root_window_copies_only_resource_bytes() {
     assert!(g.phoenix_v44_constants(&st, &plan, device, &m).is_err());
 }
 
+
+#[cfg(test)]
+#[test]
+fn rect_expansion_completes_fourth_corner_and_emits_both_triangles() {
+    use xenora_shader::{VertexAttribute, VertexFormat};
+    // One rectangle, stride 16: float4 position at 0. Vertices are the
+    // top-left, bottom-left, bottom-right corners; the corner between the
+    // other two is v1, so v3 = v0 + v2 - v1 = (1, 0), the top-right.
+    let vert = |x: f32, y: f32| {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&x.to_le_bytes());
+        b[4..8].copy_from_slice(&y.to_le_bytes());
+        b
+    };
+    let mut staged = Vec::new();
+    for (x, y) in [(0.0f32, 0.0f32), (0.0, 1.0), (1.0, 1.0)] {
+        staged.extend_from_slice(&vert(x, y));
+    }
+    let attrs = [VertexAttribute {
+        vgpr: 0,
+        buffer: 0,
+        offset: 0,
+        format: VertexFormat::Float32x4,
+    }];
+    let out = GraphicsContext::expand_rect_vertices(&staged, 16, &attrs).unwrap();
+    assert_eq!(out.len(), 6 * 16);
+    let at = |i: usize| &out[i * 16..(i + 1) * 16];
+    assert_eq!(at(0), &staged[0..16]);
+    assert_eq!(at(1), &staged[16..32]);
+    assert_eq!(at(2), &staged[32..48]);
+    assert_eq!(at(3), &staged[0..16]);
+    assert_eq!(at(4), &staged[32..48]);
+    let fourth = at(5);
+    let fx = f32::from_le_bytes([fourth[0], fourth[1], fourth[2], fourth[3]]);
+    let fy = f32::from_le_bytes([fourth[4], fourth[5], fourth[6], fourth[7]]);
+    assert_eq!((fx, fy), (1.0, 0.0));
+    // Rejected shapes stay rejected.
+    assert!(GraphicsContext::expand_rect_vertices(&staged[..32], 16, &attrs).is_none());
+    assert!(GraphicsContext::expand_rect_vertices(&staged, 0, &attrs).is_none());
+}

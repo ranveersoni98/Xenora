@@ -8,6 +8,7 @@ impl GraphicsContext {
             .queues
             .values()
             .any(|queue| queue.fence_waits.iter().any(|(handle, _)| *handle == fence)
+                || queue.pending_signals.iter().any(|(handle, _)| *handle == fence)
                 || queue.phoenix_v33_jobs.iter().any(|j|matches!(j,PhoenixV33Job::Wait{fence:f,..}|PhoenixV33Job::Signal{fence:f,..} if *f==fence))
                 || queue.phoenix_v36_jobs.iter().any(|j|matches!(j,PhoenixV36Job::Wait{fence:f,..}|PhoenixV36Job::Signal{fence:f,..} if *f==fence)))
         {
@@ -38,6 +39,13 @@ impl GraphicsContext {
         }
         timeline.last_signal = value;
         timeline.completed_ns = Some(monotonic_nanos());
+        // A CPU signal may satisfy waits holding ordinary queue signals
+        // behind them; drain those queues now (best-effort: the signal
+        // itself already succeeded).
+        let queues: Vec<GraphicsHandle> = self.queues.keys().copied().collect();
+        for queue in queues {
+            let _ = self.drain_pending_signals(queue);
+        }
         Ok(())
     }
 
@@ -264,6 +272,18 @@ impl GraphicsContext {
             if q.phoenix_v33_jobs.iter().any(|j|matches!(j,PhoenixV33Job::Signal{fence:f,value:v} if *f==fence && *v>value)){return Err(GraphicsError::Unsupported("V33 decreasing queued fence signal"));}
             q.phoenix_v33_jobs.push_back(PhoenixV33Job::Signal{fence,value});return Ok(());
         }
+        // A signal behind unmet waits is legal queueing: hold it in order
+        // instead of failing. It applies once the waits ahead of it are
+        // satisfied (see drain_pending_signals); dropping it here would
+        // leave the guest spinning on a fence value that never lands.
+        if !self.queue_waits_satisfied(queue)? {
+            let pending = &mut self.queues.get_mut(&queue).unwrap().pending_signals;
+            if pending.len() >= 4096 {
+                return Err(GraphicsError::FenceLimitExceeded);
+            }
+            pending.push_back((fence, value));
+            return Ok(());
+        }
         self.apply_queue_waits(queue, self.backend_id)?;
         let timeline = self.fences.get_mut(&fence).unwrap();
         if let Some(native) = &timeline.native {
@@ -272,6 +292,72 @@ impl GraphicsContext {
         timeline.last_signal = value;
         timeline.completed_ns = Some(monotonic_nanos());
         Ok(())
+    }
+
+    /// Whether every ordinary fence wait recorded on `queue` is already
+    /// satisfied by its producer's last signal.
+    fn queue_waits_satisfied(
+        &self,
+        queue: GraphicsHandle,
+    ) -> Result<bool, GraphicsError> {
+        let waits = &self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?
+            .fence_waits;
+        for &(handle, value) in waits {
+            let fence = self.fence(handle)?;
+            if fence.native.is_some() != (self.backend_id == GraphicsBackendId::MetalNative) {
+                return Err(GraphicsError::Unsupported(
+                    "fence belongs to another backend",
+                ));
+            }
+            if fence.last_signal < value {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Apply held ordinary queue signals in submission order once the
+    /// waits ahead of them are satisfied. Stops at the first signal whose
+    /// preceding waits are still unmet.
+    fn drain_pending_signals(
+        &mut self,
+        queue: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        loop {
+            let front = self
+                .queues
+                .get(&queue)
+                .ok_or(GraphicsError::InvalidQueueHandle)?
+                .pending_signals
+                .front()
+                .copied();
+            let Some((fence, value)) = front else {
+                return Ok(());
+            };
+            if !self.queue_waits_satisfied(queue)? {
+                return Ok(());
+            }
+            self.apply_queue_waits_inner(queue, self.backend_id)?;
+            self.queues
+                .get_mut(&queue)
+                .unwrap()
+                .pending_signals
+                .pop_front();
+            let timeline = self
+                .fences
+                .get_mut(&fence)
+                .ok_or(GraphicsError::InvalidFenceHandle)?;
+            if value >= timeline.last_signal {
+                if let Some(native) = &timeline.native {
+                    native(FenceOperation::Signal(value))?;
+                }
+                timeline.last_signal = value;
+                timeline.completed_ns = Some(monotonic_nanos());
+            }
+        }
     }
 
     fn fence(&self, fence: GraphicsHandle) -> Result<&GraphicsFence, GraphicsError> {
@@ -321,6 +407,15 @@ impl GraphicsContext {
     }
 
     fn apply_queue_waits(
+        &mut self,
+        queue: GraphicsHandle,
+        backend: GraphicsBackendId,
+    ) -> Result<(), GraphicsError> {
+        self.apply_queue_waits_inner(queue, backend)?;
+        self.drain_pending_signals(queue)
+    }
+
+    fn apply_queue_waits_inner(
         &mut self,
         queue: GraphicsHandle,
         backend: GraphicsBackendId,
@@ -396,5 +491,25 @@ mod wait_promptness_tests {
         // A reached value still succeeds immediately.
         g.fence_signal(fence, 2).unwrap();
         assert!(g.wait_for_fence(fence, 2, Duration::from_secs(1)).is_ok());
+    }
+
+    /// A queue signal recorded behind an unmet wait is legal queueing:
+    /// it must be held in order (not rejected/dropped) and applied once
+    /// the producer satisfies the wait.
+    #[test]
+    fn ordinary_queue_signal_behind_unmet_wait_is_held_then_applied() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        let out = g.create_fence(device, 0).unwrap();
+        g.queue_wait(queue, gate, 3).unwrap();
+        g.queue_signal(queue, out, 5).unwrap();
+        assert_eq!(g.fence_completed_value(out).unwrap(), 0);
+        assert!(g.destroy_fence(out).is_err());
+        g.fence_signal(gate, 3).unwrap();
+        assert_eq!(g.fence_completed_value(out).unwrap(), 5);
+        g.destroy_fence(out).unwrap();
+        g.destroy_fence(gate).unwrap();
     }
 }

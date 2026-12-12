@@ -70,11 +70,13 @@ impl Bits {
     }
 
     /// Table 122's reversed `v[a..b]` with `a < b`: the lowest block bit
-    /// lands in bit `b` and each following bit one position lower.
+    /// lands in bit `b` and each following bit one position lower. Reading
+    /// the whole field at once and reversing its bits places them exactly
+    /// so, without a per-bit loop.
     fn reversed(&mut self, target: &mut i32, low: u32, high: u32) {
-        for bit in (low..=high).rev() {
-            *target |= (self.take(1) << bit) as i32;
-        }
+        let width = high - low + 1;
+        let value = self.take(width);
+        *target |= ((value.reverse_bits() >> (32 - width)) << low) as i32;
     }
 }
 

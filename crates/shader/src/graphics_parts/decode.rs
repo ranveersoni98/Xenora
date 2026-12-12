@@ -238,7 +238,52 @@ impl GraphicsAbi {
     }
 
     fn is_synthetic(&self) -> bool {
-        self == &Self::synthetic()
+        // Field-wise comparison against the synthetic table instead of
+        // constructing (allocating) a fresh `synthetic()` ABI per call;
+        // this runs on every graphics compilation.
+        self.vertex_buffers.as_slice()
+            == [
+                VertexBuffer {
+                    slot: 0,
+                    stride: 16,
+                    step_rate: InputRate::PerVertex,
+                },
+                VertexBuffer {
+                    slot: 1,
+                    stride: 16,
+                    step_rate: InputRate::PerVertex,
+                },
+            ]
+            .as_slice()
+            && self.vertex_attributes.as_slice()
+                == [
+                    VertexAttribute {
+                        vgpr: 0,
+                        buffer: 0,
+                        offset: 0,
+                        format: VertexFormat::Float32x4,
+                    },
+                    VertexAttribute {
+                        vgpr: 4,
+                        buffer: 1,
+                        offset: 0,
+                        format: VertexFormat::Float32x4,
+                    },
+                ]
+                .as_slice()
+            && self.texture_bindings.as_slice()
+                == [TextureBinding {
+                    resource: 0,
+                    sampler: 8,
+                    texture: 0,
+                    sampler_index: 0,
+                }]
+                .as_slice()
+            && self.constant_buffers.is_empty()
+            && self.scalar_constants.is_empty()
+            && self.scalar_buffers.is_empty()
+            && self.indexed_cbvs.is_empty()
+            && self.descriptor_origin_slots.is_empty()
     }
 }
 
@@ -689,6 +734,111 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
     pixel_abi: &GraphicsAbi,
     enabled_color_targets: Option<u8>,
 ) -> Result<CompiledShader, CompileError> {
+    // Memoized like the compute path (see `cached_translation`): pipelines
+    // routinely recompile the same stage bytecode under the same ABI.
+    let mut key = Vec::with_capacity(vertex.len() + pixel.len() + 256);
+    key.extend_from_slice(format!("{architecture:?}").as_bytes());
+    key.push(0);
+    key.extend_from_slice(&(vertex.len() as u32).to_le_bytes());
+    key.extend_from_slice(vertex);
+    key.extend_from_slice(&(pixel.len() as u32).to_le_bytes());
+    key.extend_from_slice(pixel);
+    push_graphics_abi_cache_key(vertex_abi, &mut key);
+    push_graphics_abi_cache_key(pixel_abi, &mut key);
+    match enabled_color_targets {
+        None => key.push(0),
+        Some(mask) => {
+            key.push(1);
+            key.push(mask);
+        }
+    }
+    push_translation_cache_env(&mut key);
+    cached_translation(key, || {
+        compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
+            architecture,
+            vertex,
+            pixel,
+            vertex_abi,
+            pixel_abi,
+            enabled_color_targets,
+        )
+    })
+}
+
+/// Exact serialization of every ABI field, for the translation cache key:
+/// two ABIs share a key iff they are equal.
+fn push_graphics_abi_cache_key(abi: &GraphicsAbi, key: &mut Vec<u8>) {
+    let len = |key: &mut Vec<u8>, n: usize| key.extend_from_slice(&(n as u32).to_le_bytes());
+    len(key, abi.vertex_buffers.len());
+    for buffer in &abi.vertex_buffers {
+        key.push(buffer.slot);
+        key.extend_from_slice(&buffer.stride.to_le_bytes());
+        key.push(match buffer.step_rate {
+            InputRate::PerVertex => 0,
+            InputRate::PerInstance => 1,
+        });
+    }
+    len(key, abi.vertex_attributes.len());
+    for attribute in &abi.vertex_attributes {
+        key.push(attribute.vgpr);
+        key.push(attribute.buffer);
+        key.extend_from_slice(&attribute.offset.to_le_bytes());
+        key.push(match attribute.format {
+            VertexFormat::Float32 => 0,
+            VertexFormat::Float32x2 => 1,
+            VertexFormat::Float32x3 => 2,
+            VertexFormat::Float32x4 => 3,
+            VertexFormat::Uint32 => 4,
+            VertexFormat::Uint32x2 => 5,
+            VertexFormat::Uint32x3 => 6,
+            VertexFormat::Uint32x4 => 7,
+            VertexFormat::Unorm8x4 => 8,
+            VertexFormat::Uint8x4 => 9,
+            VertexFormat::Snorm8x4 => 10,
+            VertexFormat::Sint8x4 => 11,
+        });
+    }
+    len(key, abi.constant_buffers.len());
+    for buffer in &abi.constant_buffers {
+        key.push(buffer.slot);
+        key.extend_from_slice(&buffer.size.to_le_bytes());
+    }
+    len(key, abi.scalar_constants.len());
+    for constant in &abi.scalar_constants {
+        key.push(constant.sgpr);
+        key.push(constant.slot);
+        key.extend_from_slice(&constant.word.to_le_bytes());
+    }
+    len(key, abi.scalar_buffers.len());
+    for buffer in &abi.scalar_buffers {
+        key.push(buffer.sgpr);
+        key.push(buffer.slot);
+    }
+    len(key, abi.indexed_cbvs.len());
+    key.extend_from_slice(&abi.indexed_cbvs);
+    len(key, abi.texture_bindings.len());
+    for binding in &abi.texture_bindings {
+        key.push(binding.resource);
+        key.push(binding.sampler);
+        key.push(binding.texture);
+        key.push(binding.sampler_index);
+    }
+    len(key, abi.descriptor_origin_slots.len());
+    for (sgpr, tag, slot) in &abi.descriptor_origin_slots {
+        key.push(*sgpr);
+        key.push(*tag);
+        key.push(*slot);
+    }
+}
+
+fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
+    architecture: Architecture,
+    vertex: &[u8],
+    pixel: &[u8],
+    vertex_abi: &GraphicsAbi,
+    pixel_abi: &GraphicsAbi,
+    enabled_color_targets: Option<u8>,
+) -> Result<CompiledShader, CompileError> {
     validate_graphics_abi(vertex_abi)?;
     validate_graphics_abi(pixel_abi)?;
     for cb in &pixel_abi.constant_buffers {
@@ -846,7 +996,8 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
         )
     });
 
-    let mut disassembly = String::new();
+    let mut disassembly =
+        String::with_capacity((vertex_decoded.len() + pixel_decoded.len()) * 40 + 16);
     for (name, instructions) in [("vertex", vertex_decoded), ("pixel", pixel_decoded)] {
         let _ = writeln!(disassembly, "{name}:");
         for instruction in instructions {
@@ -854,12 +1005,17 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
         }
     }
 
-    let mut ir = String::from("vertex:\n");
-    let mut msl = String::from("#include <metal_stdlib>\nusing namespace metal;\n\n");
-    let packed_f16 = uses_packed_f16(&vertex) || uses_packed_f16(&pixel);
-    let integer_to_half = uses_integer_to_half(&vertex) || uses_integer_to_half(&pixel);
-    let half_fract = uses_half_fract(&vertex) || uses_half_fract(&pixel);
-    let half_binary = uses_half_binary(&vertex) || uses_half_binary(&pixel);
+    let mut ir = String::with_capacity((vertex.values.len() + pixel.values.len()) * 48 + 16);
+    ir.push_str("vertex:\n");
+    let mut msl = String::with_capacity((vertex.values.len() + pixel.values.len()) * 64 + 2048);
+    msl.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+    // One classification pass per stage replaces the per-helper scans.
+    let vertex_flags = helper_flags(&vertex);
+    let pixel_flags = helper_flags(&pixel);
+    let packed_f16 = vertex_flags.packed_f16 || pixel_flags.packed_f16;
+    let integer_to_half = vertex_flags.integer_to_half || pixel_flags.integer_to_half;
+    let half_fract = vertex_flags.half_fract || pixel_flags.half_fract;
+    let half_binary = vertex_flags.half_binary || pixel_flags.half_binary;
     if packed_f16 || integer_to_half || half_fract || half_binary {
         msl.push_str(super::F16_CLASSIFY_HELPERS);
         msl.push('\n');
@@ -868,11 +1024,11 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
         msl.push_str(super::F16_ARITHMETIC_HELPERS);
         msl.push('\n');
     }
-    if uses_half_ldexp(&vertex) || uses_half_ldexp(&pixel) {
+    if vertex_flags.half_ldexp || pixel_flags.half_ldexp {
         msl.push_str(super::F16_LDEXP_HELPERS);
         msl.push('\n');
     }
-    if uses_half_med3(&vertex) || uses_half_med3(&pixel) {
+    if vertex_flags.half_med3 || pixel_flags.half_med3 {
         msl.push_str(super::F16_MED3_HELPERS);
         msl.push('\n');
     }
@@ -884,11 +1040,11 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
         msl.push_str(super::F16_INTEGER_HELPERS);
         msl.push('\n');
     }
-    if uses_half_conversion(&vertex) || uses_half_conversion(&pixel) {
+    if vertex_flags.half_conversion || pixel_flags.half_conversion {
         msl.push_str(super::F16_CONVERSION_HELPERS);
         msl.push('\n');
     }
-    if uses_half_rounding(&vertex) || uses_half_rounding(&pixel) {
+    if vertex_flags.half_rounding || pixel_flags.half_rounding {
         msl.push_str(super::F16_ROUNDING_HELPERS);
         msl.push('\n');
     }
@@ -896,24 +1052,19 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
         msl.push_str(super::F16_FRACT_HELPERS);
         msl.push('\n');
     }
-    if uses_f32_fract(&vertex) || uses_f32_fract(&pixel) {
+    if vertex_flags.f32_fract || pixel_flags.f32_fract {
         msl.push_str(super::F32_FRACT_HELPERS);
         msl.push('\n');
     }
-    if uses_float_int(&vertex) || uses_float_int(&pixel) {
+    if vertex_flags.float_int || pixel_flags.float_int {
         msl.push_str(super::FLOAT_INT_HELPERS);
         msl.push('\n');
     }
-    if [&vertex, &pixel].iter().any(|stage| {
-        stage
-            .values
-            .iter()
-            .any(|(_, op)| matches!(op, Op::IntegerBinary(VectorBinary::CvtPkrtzF16F32, _, _)))
-    }) {
+    if vertex_flags.pkrtz || pixel_flags.pkrtz {
         msl.push_str(super::PKRTZ_HELPERS);
         msl.push('\n');
     }
-    if uses_dots(&vertex) || uses_dots(&pixel) {
+    if vertex_flags.dots || pixel_flags.dots {
         msl.push_str(super::DOT_HELPERS);
         msl.push('\n');
     }

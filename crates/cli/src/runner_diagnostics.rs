@@ -120,6 +120,9 @@ pub(super) struct Reporter(Option<Arc<Mutex<Writer>>>);
 struct Writer {
     channel: UnixStream,
     terminal: bool,
+    /// Reused record buffer; cleared per send instead of allocating a Vec
+    /// for every diagnostic record. Only touched under this Writer's lock.
+    record: Vec<u8>,
 }
 
 impl Reporter {
@@ -137,6 +140,7 @@ impl Reporter {
         Ok(Self(Some(Arc::new(Mutex::new(Writer {
             channel,
             terminal: false,
+            record: Vec::new(),
         })))))
     }
 
@@ -186,13 +190,20 @@ impl Reporter {
         if writer.terminal {
             return;
         }
-        let mut record = Vec::with_capacity(3 + payload.len());
-        record.push(tag);
-        record.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-        record.extend_from_slice(payload);
+        writer.record.clear();
+        writer.record.push(tag);
+        writer
+            .record
+            .extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        writer.record.extend_from_slice(payload);
         // A failed or partial diagnostic write must not affect guest execution.
         // Stop emitting records if a valid boundary can no longer be assumed.
-        let sent = writer.channel.write_all(&record).is_ok();
+        let sent = {
+            let Writer {
+                channel, record, ..
+            } = &mut *writer;
+            channel.write_all(record).is_ok()
+        };
         writer.terminal = tag != STAGE || !sent;
     }
 }

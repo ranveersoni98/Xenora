@@ -50,10 +50,24 @@ pub struct PhoenixV70DynamicSrv {
 }
 
 /// Partition proven dynamic transfers by the kind of their entry root:
-/// kind-3 table roots split by transfer width (4 dwords keep the existing
-/// CBV path, 8 dwords become dynamic SRV descriptors); kind-6 compact roots
-/// become dynamic sampler descriptors. Any other root kind, and any other
-/// width for a kind-3 root, is rejected.
+/// kind-3 table roots and kind-5 resource-heap roots split by transfer
+/// width (4 dwords keep the existing CBV path, 8 dwords become dynamic SRV
+/// descriptors); kind-6 compact roots become dynamic sampler descriptors.
+/// Any other root kind, and any other width for a kind-3/5 root, is
+/// rejected.
+///
+/// Kind 5 is the 32-bit CBV/SRV/UAV heap-address root (SM 6.6 dynamic
+/// resources): descriptors the shader selects are loaded from it exactly
+/// as from a kind-3 table root, at a byte offset the proven index supplies.
+/// Xenora has treated kind-5 roots like kind-3 table roots since the
+/// guest-proven VS compact-CBV fix (relocation origins, the dynamic
+/// probe's root list, stage pass 1/2 and the dynamic CBV loop all admit
+/// `3 | 5`); this partition was the one consumer that still rejected
+/// them. Admission here cannot by itself produce a wrong binding: the
+/// stage still requires the root's slot to name a descriptor-table
+/// parameter, and draw-time resolution checks the resolved descriptor's
+/// actual kind (CBV for the 4-dword form, SRV for the 8-dword form)
+/// before any bytes are read.
 fn phoenix_v70_partition_dynamic(
     record: &crate::cci::NativeRecordCensus,
     transfers: &[xenora_shader::PhoenixV66DynamicTransfer],
@@ -75,7 +89,7 @@ fn phoenix_v70_partition_dynamic(
             return Err(GraphicsError::InvalidDescriptor);
         }
         match root.kind {
-            3 => match t.dwords {
+            3 | 5 => match t.dwords {
                 4 => cbv.push(*t),
                 8 => srvs.push(PhoenixV70DynamicSrv {
                     dst: t.dst,
@@ -85,16 +99,16 @@ fn phoenix_v70_partition_dynamic(
                 }),
                 w => {
                     return Err(phoenix_v44_unsupported(&format!(
-                        "V70 dynamic descriptor root kind=3 dwords={w} sgpr={}",
-                        t.root
+                        "V70 dynamic descriptor root kind={} dwords={w} sgpr={} root_slot={} words={}",
+                        root.kind, t.root, root.root_slot, root.words
                     )));
                 }
             },
             6 => {
                 if t.dwords != 4 {
                     return Err(phoenix_v44_unsupported(&format!(
-                        "V70 dynamic sampler descriptor dwords={} sgpr={}",
-                        t.dwords, t.root
+                        "V70 dynamic sampler descriptor dwords={} sgpr={} root_slot={} words={}",
+                        t.dwords, t.root, root.root_slot, root.words
                     )));
                 }
                 samplers.push(PhoenixV70DynamicSampler {
@@ -106,8 +120,8 @@ fn phoenix_v70_partition_dynamic(
             }
             k => {
                 return Err(phoenix_v44_unsupported(&format!(
-                    "V70 dynamic descriptor root kind={k} sgpr={}",
-                    t.root
+                    "V70 dynamic descriptor root kind={k} dwords={} sgpr={} root_slot={} register={} words={}",
+                    t.dwords, t.root, root.root_slot, root.register, root.words
                 )));
             }
         }

@@ -435,7 +435,10 @@ fn compiles_flat_p0_parameter_reads_and_refuses_delta_and_mixed_reads() {
         0xbf810000,
     ];
     let ps: Vec<u8> = flat_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    assert_eq!(xenora_shader::phoenix_v33b_graphics_code(&ps, false).unwrap(), ps);
+    assert_eq!(
+        xenora_shader::phoenix_v33b_graphics_code(&ps, false).unwrap(),
+        ps
+    );
     let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
         .expect("single-phase P0 parameter reads compile as flat interpolation");
     assert!(

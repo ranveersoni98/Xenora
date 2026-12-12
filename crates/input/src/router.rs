@@ -5,7 +5,7 @@
 use crate::error::ConfigError;
 use crate::keyboard::{KeyboardConfig, KeyboardTranslator};
 use crate::mouse::{MouseConfig, MouseTranslator};
-use crate::pad::{PadState, merge};
+use crate::pad::{PadState, merge, merge_pair};
 
 /// The number of gamepad slots a router fills.
 const SLOTS: usize = 4;
@@ -343,9 +343,11 @@ impl Router {
     ///
     /// A slot without a connected source reads as nothing.
     pub fn output(&self, now_ms: u64) -> [Option<PadState>; SLOTS] {
-        let keyboard_mouse = merge(&[self.keyboard.state(now_ms), self.mouse.state(now_ms)]);
+        // `output` runs once per guest poll, so it builds no heap value:
+        // sources are merged from fixed-size stack arrays, and a source
+        // the mode does not read is never sampled.
         match self.config.mode {
-            RoutingMode::KeyboardMouseOnly => [Some(keyboard_mouse), None, None, None],
+            RoutingMode::KeyboardMouseOnly => [Some(self.keyboard_mouse(now_ms)), None, None, None],
             RoutingMode::PhysicalOnly => {
                 let mut out = [None; SLOTS];
                 for slot in 0..SLOTS {
@@ -355,52 +357,69 @@ impl Router {
             }
             RoutingMode::Automatic => {
                 let mut out = [None; SLOTS];
-                let mut states = vec![keyboard_mouse];
-                if let Some(device) = self.devices[0] {
-                    states.push(device.state);
-                }
-                out[0] = Some(merge(&states));
+                let keyboard_mouse = self.keyboard_mouse(now_ms);
+                out[0] = Some(match self.devices[0] {
+                    Some(device) => merge_pair(&keyboard_mouse, &device.state),
+                    None => keyboard_mouse,
+                });
                 for slot in 1..SLOTS {
                     out[slot] = self.devices[slot].map(|device| device.state);
                 }
                 out
             }
             RoutingMode::Combined => {
-                let mut states = vec![keyboard_mouse];
+                let mut states = [PadState::default(); SLOTS + 1];
+                states[0] = self.keyboard_mouse(now_ms);
+                let mut count = 1;
                 for device in self.devices.iter().flatten() {
-                    states.push(device.state);
+                    states[count] = device.state;
+                    count += 1;
                 }
                 let mut out = [None; SLOTS];
-                out[0] = Some(merge(&states));
+                out[0] = Some(merge(&states[..count]));
                 out
             }
             RoutingMode::LastActive => {
                 let mut out = [None; SLOTS];
                 out[0] = match self.active {
-                    SourceId::KeyboardMouse => Some(keyboard_mouse),
+                    SourceId::KeyboardMouse => Some(self.keyboard_mouse(now_ms)),
                     SourceId::Device(id) => self.device_state_of(id),
                 };
                 out
             }
             RoutingMode::Explicit => {
+                // Each source's slot is looked up once, in the merge
+                // order the slots were always built in (keyboard/mouse
+                // first, then devices in slot order), and each slot is
+                // merged from a stack array.
+                let mut by_slot = [[PadState::default(); SLOTS + 1]; SLOTS];
+                let mut counts = [0_usize; SLOTS];
+                if let Some(slot) = self.assignment(SourceId::KeyboardMouse) {
+                    let slot = slot as usize;
+                    by_slot[slot][counts[slot]] = self.keyboard_mouse(now_ms);
+                    counts[slot] += 1;
+                }
+                for device in self.devices.iter().flatten() {
+                    if let Some(slot) = self.assignment(SourceId::Device(device.id)) {
+                        let slot = slot as usize;
+                        by_slot[slot][counts[slot]] = device.state;
+                        counts[slot] += 1;
+                    }
+                }
                 let mut out = [None; SLOTS];
                 for (slot, entry) in out.iter_mut().enumerate() {
-                    let mut states: Vec<PadState> = Vec::new();
-                    if self.assignment(SourceId::KeyboardMouse) == Some(slot as u8) {
-                        states.push(keyboard_mouse);
-                    }
-                    for device in self.devices.iter().flatten() {
-                        if self.assignment(SourceId::Device(device.id)) == Some(slot as u8) {
-                            states.push(device.state);
-                        }
-                    }
-                    if !states.is_empty() {
-                        *entry = Some(merge(&states));
+                    if counts[slot] > 0 {
+                        *entry = Some(merge(&by_slot[slot][..counts[slot]]));
                     }
                 }
                 out
             }
         }
+    }
+
+    /// The merged keyboard-and-mouse snapshot for the given time.
+    fn keyboard_mouse(&self, now_ms: u64) -> PadState {
+        merge_pair(&self.keyboard.state(now_ms), &self.mouse.state(now_ms))
     }
 
     /// The snapshot a tracked device holds.

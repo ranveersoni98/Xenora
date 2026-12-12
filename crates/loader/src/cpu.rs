@@ -592,10 +592,21 @@ impl<'a> Interpreter<'a> {
     /// Single-step execution. Returns Ok(Some(ExitReason)) on clean exit
     /// (HLT/SYSCALL). An error leaves the guest state unchanged.
     pub fn step(&mut self) -> Result<Option<ExitReason>, ExitReason> {
-        let memory = &*self.memory;
-        let insn = decode(self.cpu.rip, |address| {
-            memory.fetch_instruction_byte(address)
-        })
+        let rip = self.cpu.rip;
+        // When a dense executable region holds a maximum-length instruction
+        // at RIP, fetch from its slice instead of rescanning the region
+        // table for every byte; the bytewise path is unchanged otherwise.
+        let insn = if let Some(code) = self.memory.instruction_bytes(rip) {
+            decode(rip, |address| {
+                let index = address.wrapping_sub(rip) as usize;
+                code.get(index)
+                    .copied()
+                    .ok_or(MemoryError::UnmappedAddress(address))
+            })
+        } else {
+            let memory = &*self.memory;
+            decode(rip, |address| memory.fetch_instruction_byte(address))
+        }
         .map_err(ExitReason::from)?;
         x86_exec::execute(&mut self.cpu, self.memory, &insn)
     }

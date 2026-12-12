@@ -96,10 +96,21 @@ fn image_sample_operands(
     // appends one fail-flag VGPR after the data destinations (AMD ISA).
     let array2d = op == ImageSampleOp::ImageLoad && (first >> 3) & 0x7 == 5;
     let tfe = array2d && (first >> 16) & 1 == 1;
+    // PHOENIX_V47_3D_LZ: DIM (bits 3-5) value 2 is SQ_RSRC_IMG_3D (LLVM
+    // gfx1030 encodings: image_sample_lz dim:SQ_RSRC_IMG_3D assembles to
+    // low byte 0x10 vs 0x08 for 2D). Only image_sample_lz is admitted in
+    // volume form, with every modifier flag clear; its address tuple is
+    // (u, v, w), so `coord` starts three VGPRs (see address_components).
+    let volume3d = op == ImageSampleOp::ImageSampleLz && (first >> 3) & 0x7 == 2;
     let (fixed_mask, fixed_value) = if array2d {
         // DIM (bits 3-5) and TFE (bit 16) are variable in array form.
         let mask = MIMG_FIXED_MASK & !(0x38 | 0x1_0000);
         (mask, (MIMG_FIXED_2D | 0x1000) & mask)
+    } else if volume3d {
+        // DIM (bits 3-5) is variable in volume form; all other fixed
+        // bits stay at their 2D zero-modifier values.
+        let mask = MIMG_FIXED_MASK & !0x38;
+        (mask, MIMG_FIXED_2D & mask)
     } else if typed {
         (MIMG_FIXED_MASK, MIMG_FIXED_2D | 0x1000)
     } else {
@@ -110,6 +121,8 @@ fn image_sample_operands(
             mnemonic,
             if typed {
                 "expected dim:SQ_RSRC_IMG_2D unorm with other modifier flags clear"
+            } else if op == ImageSampleOp::ImageSampleLz {
+                "expected dim:SQ_RSRC_IMG_2D or dim:SQ_RSRC_IMG_3D with zero modifier flags"
             } else {
                 "expected dim:SQ_RSRC_IMG_2D with zero modifier flags"
             },
@@ -162,11 +175,13 @@ fn image_sample_operands(
     if u16::from(dst) + components - 1 > 255 {
         return Err(unsupported(mnemonic, "destination span exceeds v255"));
     }
-    // The address tuple is (u, v) for LZ and GATHER4, (u, v, lod) for L,
-    // (bias, u, v) for B and six derivative/coordinate words for D.
+    // The address tuple is (u, v) for LZ and GATHER4, (u, v, w) for the
+    // DIM=2 volume LZ, (u, v, lod) for L, (bias, u, v) for B and six
+    // derivative/coordinate words for D.
     let address_components: u16 = match op {
         ImageSampleOp::ImageGetResInfo => 1,
         ImageSampleOp::ImageLoad if array2d => 3,
+        ImageSampleOp::ImageSampleLz if volume3d => 3,
         ImageSampleOp::ImageSampleLz
         | ImageSampleOp::ImageGather4
         | ImageSampleOp::ImageLoad

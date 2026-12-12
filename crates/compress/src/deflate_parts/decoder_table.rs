@@ -15,10 +15,13 @@ fn corrupt<T>() -> Step<T> {
 
 const FAST_BITS: u32 = 10;
 
+#[derive(Clone)]
 struct Table {
-    fast: Vec<u16>,
+    // Shared so the process-wide fixed tables can be cloned per block
+    // without reallocating or rebuilding them.
+    fast: std::sync::Arc<[u16]>,
     counts: [u16; 16],
-    symbols: Vec<u16>,
+    symbols: std::sync::Arc<[u16]>,
 }
 
 impl Table {
@@ -80,9 +83,9 @@ impl Table {
             }
         }
         Ok(Self {
-            fast,
+            fast: std::sync::Arc::from(fast),
             counts,
-            symbols,
+            symbols: std::sync::Arc::from(symbols),
         })
     }
 }

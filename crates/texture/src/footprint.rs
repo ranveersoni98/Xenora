@@ -192,8 +192,14 @@ impl BcTextureLayout {
         }
 
         let dst = &mut dst[fp.offset..fp.offset + fp.byte_len];
-        dst.fill(0);
-        copy_rows(src, fp.row_bytes, dst, fp.row_pitch, fp.row_bytes);
+        if fp.row_pitch == fp.row_bytes {
+            // Tight rows leave no padding to clear: the fill-then-copy-rows
+            // pass collapses to the single copy it would entirely overwrite.
+            dst.copy_from_slice(src);
+        } else {
+            dst.fill(0);
+            copy_rows(src, fp.row_bytes, dst, fp.row_pitch, fp.row_bytes);
+        }
         Ok(())
     }
 
@@ -249,18 +255,38 @@ impl<'a> PackedBcUpload<'a> {
             return Err(TextureError::InvalidByteLength);
         }
 
+        // Identical, padding-free footprints make the repack the identity: one
+        // whole-buffer copy instead of a zero fill plus a row copy per
+        // subresource. Any padding at all keeps the general path, which is
+        // what zeroes dirty source padding in the destination.
+        if self.layout.mips == layout.mips
+            && self.layout.layer_stride == layout.layer_stride
+            && footprints_are_tight(&self.layout.mips, self.layout.layer_stride)
+        {
+            dst.copy_from_slice(self.bytes);
+            return Ok(());
+        }
+
         dst.fill(0);
         for layer in 0..layout.desc.layers {
             for (&source, &target) in self.layout.mips.iter().zip(&layout.mips) {
                 let source = self.layout.at_layer(source, layer);
                 let target = layout.at_layer(target, layer);
-                copy_rows(
-                    &self.bytes[source.offset..source.offset + source.byte_len],
-                    source.row_pitch,
-                    &mut dst[target.offset..target.offset + target.byte_len],
-                    target.row_pitch,
-                    source.row_bytes,
-                );
+                let src = &self.bytes[source.offset..source.offset + source.byte_len];
+                let dst_row = &mut dst[target.offset..target.offset + target.byte_len];
+                if source.row_pitch == source.row_bytes && target.row_pitch == target.row_bytes {
+                    // Both rows are tight, so the whole subresource is one
+                    // contiguous copy (the lengths agree: same description).
+                    dst_row.copy_from_slice(src);
+                } else {
+                    copy_rows(
+                        src,
+                        source.row_pitch,
+                        dst_row,
+                        target.row_pitch,
+                        source.row_bytes,
+                    );
+                }
             }
         }
         Ok(())
@@ -336,6 +362,20 @@ fn align_up(value: usize, alignment: usize) -> Result<usize, TextureError> {
     value
         .checked_next_multiple_of(alignment)
         .ok_or(TextureError::SizeOverflow)
+}
+
+/// True when every mip is tight-rowed and the mips (and the layer stride)
+/// pack with no placement or row padding anywhere in the buffer.
+fn footprints_are_tight(mips: &[BcFootprint], layer_stride: usize) -> bool {
+    let mut next = 0usize;
+    for fp in mips {
+        if fp.row_pitch != fp.row_bytes || fp.offset != next {
+            return false;
+        }
+        // Construction checked the total span, so this cannot overflow.
+        next += fp.byte_len;
+    }
+    next == layer_stride
 }
 
 fn copy_rows(src: &[u8], src_pitch: usize, dst: &mut [u8], dst_pitch: usize, row_bytes: usize) {

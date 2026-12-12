@@ -308,14 +308,36 @@ impl TiledSurfaceLayout {
             return Ok(linear);
         }
 
-        let elem_bytes = self.desc.element.bytes();
-        for y in 0..self.desc.height {
-            for x in 0..self.desc.width {
-                let off = self.element_offset(x, y)?;
-                linear.extend_from_slice(&tiled[off..off + elem_bytes]);
-            }
-        }
+        // Runs are appended in linear order (tile row, local row, tile column,
+        // run), so the reserved vector needs no zero-filled pre-pass.
+        self.detile_run_slices(tiled, |run| linear.extend_from_slice(run));
+        debug_assert_eq!(linear.len(), self.linear_bytes);
         Ok(linear)
+    }
+
+    /// Detiles `tiled` into the first [`Self::linear_byte_len`] bytes of `out`
+    /// as a tightly packed row-major buffer, leaving any trailing bytes of
+    /// `out` untouched. This lets an upload batch reuse one destination
+    /// buffer across subresources instead of allocating per detile.
+    pub fn detile_into(&self, tiled: &[u8], out: &mut [u8]) -> Result<(), TextureError> {
+        if tiled.len() != self.tiled_bytes || out.len() < self.linear_bytes {
+            return Err(TextureError::InvalidByteLength);
+        }
+        if self.desc.swizzle == SwizzleMode::Linear {
+            out[..self.linear_bytes].copy_from_slice(tiled);
+            return Ok(());
+        }
+        // Sequential run splits keep the destination cursor bounds-check free:
+        // the runs exactly partition `out[..linear_bytes]` in linear order.
+        let mut rest = &mut out[..self.linear_bytes];
+        self.detile_run_slices(tiled, |run| {
+            let cur = std::mem::take(&mut rest);
+            let (dst, tail) = cur.split_at_mut(run.len());
+            dst.copy_from_slice(run);
+            rest = tail;
+        });
+        debug_assert!(rest.is_empty());
+        Ok(())
     }
 
     /// Packs a tightly packed row-major linear byte slice into the tiled layout (zeroing edge padding).
@@ -328,23 +350,82 @@ impl TiledSurfaceLayout {
             .try_reserve_exact(self.tiled_bytes)
             .map_err(|_| TextureError::AllocationFailed)?;
         tiled.resize(self.tiled_bytes, 0);
+        self.tile_runs_into(linear, &mut tiled);
+        Ok(tiled)
+    }
 
+    /// Packs `linear` into the first [`Self::tiled_byte_len`] bytes of `out`,
+    /// zeroing edge-tile padding and leaving any trailing bytes untouched.
+    pub fn tile_into(&self, linear: &[u8], out: &mut [u8]) -> Result<(), TextureError> {
+        if linear.len() != self.linear_bytes || out.len() < self.tiled_bytes {
+            return Err(TextureError::InvalidByteLength);
+        }
+        let out = &mut out[..self.tiled_bytes];
+        out.fill(0);
+        self.tile_runs_into(linear, out);
+        Ok(())
+    }
+
+    /// Copies whole maximal runs of elements that are contiguous in both the
+    /// linear row and their tile, one slice per run instead of one offset
+    /// computation and bounds check per element. Runs are precomputed once
+    /// per call for a full tile row and reused for every tile, mirroring
+    /// larp's per-macro-tile block copy (`crates/larp-formats/src/texture.rs`).
+    fn tile_runs_into(&self, linear: &[u8], tiled: &mut [u8]) {
         if self.desc.swizzle == SwizzleMode::Linear {
             tiled.copy_from_slice(linear);
-            return Ok(tiled);
+            return;
         }
-
         let elem_bytes = self.desc.element.bytes();
-        for y in 0..self.desc.height {
-            let row_base = y * self.desc.width * elem_bytes;
-            for x in 0..self.desc.width {
-                let src_off = row_base + x * elem_bytes;
-                let dst_off = self.element_offset(x, y)?;
-                tiled[dst_off..dst_off + elem_bytes]
-                    .copy_from_slice(&linear[src_off..src_off + elem_bytes]);
+        let rows_runs = self.tile_row_runs();
+        let mut rest = linear;
+        for_each_tile_run(self, &rows_runs, elem_bytes, |dst_off, len_bytes| {
+            let (src, tail) = rest.split_at(len_bytes);
+            tiled[dst_off..dst_off + len_bytes].copy_from_slice(src);
+            rest = tail;
+        });
+    }
+
+    /// Emits each maximal both-contiguous run of `tiled` in linear order.
+    fn detile_run_slices<F: FnMut(&[u8])>(&self, tiled: &[u8], mut emit: F) {
+        let elem_bytes = self.desc.element.bytes();
+        let rows_runs = self.tile_row_runs();
+        for_each_tile_run(self, &rows_runs, elem_bytes, |src_off, len_bytes| {
+            emit(&tiled[src_off..src_off + len_bytes])
+        });
+    }
+
+    /// Maximal runs of consecutive in-tile element indices along each local
+    /// tile row. The local x of a run is the cumulative length of the runs
+    /// before it in its row. Only rows present in this surface are computed.
+    fn tile_row_runs(&self) -> Vec<Vec<TileRun>> {
+        let masks = match self.desc.swizzle {
+            SwizzleMode::Block64KBZ | SwizzleMode::Linear => None,
+            swizzle => Some(standard_masks(swizzle, self.desc.element)),
+        };
+        let elem_of = |lx: usize, ly: usize| -> u32 {
+            match masks {
+                Some((xb, yb)) => tile_index_from_masks(xb, yb, lx, ly) as u32,
+                None => morton_interleave(lx, self.x_bits, ly, self.y_bits, false) as u32,
             }
+        };
+        let rows = self.tile_height.min(self.desc.height);
+        let mut all = Vec::with_capacity(rows);
+        for ly in 0..rows {
+            let mut runs: Vec<TileRun> = Vec::new();
+            for lx in 0..self.tile_width {
+                let elem = elem_of(lx, ly);
+                match runs.last_mut() {
+                    // Consecutive local x continuing the run is contiguous in
+                    // the tile (element indices increase by one), so the whole
+                    // run is one memcpy in both directions.
+                    Some(run) if run.elem + run.len == elem => run.len += 1,
+                    _ => runs.push(TileRun { elem, len: 1 }),
+                }
+            }
+            all.push(runs);
         }
-        Ok(tiled)
+        all
     }
 }
 
@@ -358,11 +439,53 @@ pub fn tile_from_linear(linear: &[u8], desc: TiledSurfaceDesc) -> Result<Vec<u8>
     TiledSurfaceLayout::new(desc)?.tile_from_linear(linear)
 }
 
+/// One maximal run of elements contiguous in both a linear row and their
+/// tile: `len` elements starting at in-tile element `elem`.
+struct TileRun {
+    elem: u32,
+    len: u32,
+}
+
+/// Walks every tile run of `layout` in linear (row-major) order: tile row,
+/// local row, tile column, then run within the row segment. Edge tiles are
+/// clipped to the surface extent. `visit` receives each run's byte offset in
+/// the tiled buffer and its byte length. The runs partition the linear
+/// buffer exactly, in order.
+fn for_each_tile_run(
+    layout: &TiledSurfaceLayout,
+    rows_runs: &[Vec<TileRun>],
+    elem_bytes: usize,
+    mut visit: impl FnMut(usize, usize),
+) {
+    let tiles_y = layout.desc.height.div_ceil(layout.tile_height);
+    for ty in 0..tiles_y {
+        let tile_h = (layout.desc.height - ty * layout.tile_height).min(layout.tile_height);
+        for row_runs in rows_runs.iter().take(tile_h) {
+            for tx in 0..layout.tiles_x {
+                let tile_w = (layout.desc.width - tx * layout.tile_width).min(layout.tile_width);
+                let tile_base = (ty * layout.tiles_x + tx) * layout.tile_bytes;
+                let mut lx = 0usize;
+                for run in row_runs {
+                    if lx >= tile_w {
+                        break;
+                    }
+                    let len = (run.len as usize).min(tile_w - lx);
+                    visit(tile_base + run.elem as usize * elem_bytes, len * elem_bytes);
+                    lx += len;
+                }
+            }
+        }
+    }
+}
+
 // Standard GFX10 tile permutations measured using public AMD AddrLib.
 // Reference: Mesa aef7195d4f0eb45087c1d3c2baa596595efe6d96; FAMILY_NV, revision 0x28, GB_ADDR_CONFIG 0x444,
 // pipe_bank_xor=0, single mip/slice/sample. Not an Xbox layout mapping.
-fn standard_tile_index(swizzle: SwizzleMode, element: ElementLayout, x: usize, y: usize) -> usize {
-    let (xb, yb): (&[usize], &[usize]) = match (swizzle, element.bytes()) {
+fn standard_masks(
+    swizzle: SwizzleMode,
+    element: ElementLayout,
+) -> (&'static [usize], &'static [usize]) {
+    match (swizzle, element.bytes()) {
         (SwizzleMode::Micro256BS, 1) => (&[1, 2, 4, 8], &[16, 32, 64, 128]),
         (SwizzleMode::Micro256BS, 2) => (&[1, 2, 4, 64], &[8, 16, 32]),
         (SwizzleMode::Micro256BS, 4) => (&[1, 2, 32], &[4, 8, 16]),
@@ -391,19 +514,25 @@ fn standard_tile_index(swizzle: SwizzleMode, element: ElementLayout, x: usize, y
         ),
         (SwizzleMode::Block64KBS, 16) => (&[4, 8, 32, 128, 512, 2048], &[1, 2, 16, 64, 256, 1024]),
         _ => unreachable!("standard tile mode and supported element size"),
-    };
+    }
+}
+
+/// Branch-free deposit of x/y bits into a standard tile element index: each
+/// mask bit is included exactly when the corresponding coordinate bit is set.
+fn tile_index_from_masks(xb: &[usize], yb: &[usize], x: usize, y: usize) -> usize {
     let mut index = 0;
     for (i, &mask) in xb.iter().enumerate() {
-        if (x >> i) & 1 != 0 {
-            index |= mask;
-        }
+        index |= mask * ((x >> i) & 1);
     }
     for (i, &mask) in yb.iter().enumerate() {
-        if (y >> i) & 1 != 0 {
-            index |= mask;
-        }
+        index |= mask * ((y >> i) & 1);
     }
     index
+}
+
+fn standard_tile_index(swizzle: SwizzleMode, element: ElementLayout, x: usize, y: usize) -> usize {
+    let (xb, yb) = standard_masks(swizzle, element);
+    tile_index_from_masks(xb, yb, x, y)
 }
 
 fn morton_interleave(
@@ -538,6 +667,51 @@ mod tests {
                     assert_eq!(roundtrip, linear);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn into_buffer_variants_match_allocating_ones_and_spare_the_tail() {
+        for swizzle in [
+            SwizzleMode::Micro256BS,
+            SwizzleMode::Block4KBS,
+            SwizzleMode::Block64KBS,
+            SwizzleMode::Block64KBZ,
+        ] {
+            let desc = TiledSurfaceDesc {
+                width: 17,
+                height: 13,
+                element: ElementLayout::Bpp8,
+                swizzle,
+                pipe_bank_xor: 0,
+            };
+            let layout = TiledSurfaceLayout::new(desc).expect("valid surface");
+            let linear_len = layout.linear_byte_len();
+            let linear: Vec<u8> = (0..linear_len).map(|i| (i * 31 + 7) as u8).collect();
+            let tiled = layout.tile_from_linear(&linear).expect("tile");
+
+            // detile_into over a reused buffer with a sentinel tail.
+            let mut buf = vec![0xAAu8; linear_len + 11];
+            layout.detile_into(&tiled, &mut buf).expect("detile into");
+            assert_eq!(&buf[..linear_len], linear.as_slice());
+            assert_eq!(&buf[linear_len..], [0xAA; 11]);
+            // And it agrees with the allocating detile byte for byte.
+            assert_eq!(layout.detile_to_linear(&tiled).expect("detile"), linear);
+
+            // tile_into over a dirty buffer: padding must come out zeroed.
+            let mut tbuf = vec![0x55u8; layout.tiled_byte_len() + 5];
+            layout.tile_into(&linear, &mut tbuf).expect("tile into");
+            assert_eq!(&tbuf[..layout.tiled_byte_len()], tiled.as_slice());
+            assert_eq!(&tbuf[layout.tiled_byte_len()..], [0x55; 5]);
+
+            assert_eq!(
+                layout.detile_into(&tiled, &mut buf[..linear_len - 1]),
+                Err(TextureError::InvalidByteLength)
+            );
+            assert_eq!(
+                layout.tile_into(&linear[..linear_len - 8], &mut tbuf),
+                Err(TextureError::InvalidByteLength)
+            );
         }
     }
 

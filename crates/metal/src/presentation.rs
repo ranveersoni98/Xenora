@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::Message;
+use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::sel;
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
@@ -45,8 +47,44 @@ pub const HIGH_QUALITY_PRESENT_HEIGHT: usize = 1440;
 /// Maximum number of submitted frames that may be incomplete at once.
 pub const MAX_PRESENT_FRAMES_IN_FLIGHT: usize = 3;
 /// The pixel format used by the headless texture ring.
+///
+/// # Color contract (canonical statement for the present chain)
+///
+/// Xenora has exactly two color rules, and every format mapping in
+/// `resources.rs`, `render_parts/prepared_types.rs` and this file follows
+/// them:
+///
+/// 1. **DXGI-tagged textures keep DXGI semantics.** `RGBA8Unorm` /
+///    `BGRA8Unorm` (DXGI 28/87) are linear byte containers: sampling
+///    returns `byte / 255` unchanged. `RGBA8Unorm_sRGB` /
+///    `BGRA8Unorm_sRGB` (DXGI 29/91) are sRGB-encoded: sampling decodes
+///    to linear in hardware and rendering into them encodes linear back
+///    to sRGB bytes. Alpha is never converted. Changing either mapping
+///    would change values guest shaders sample, so neither is changed.
+/// 2. **The final presented frame is a display-encoded sRGB byte image,
+///    transported byte-exactly.** CPU frame bytes are uploaded into
+///    non-sRGB `RGBA8Unorm` source/ring textures (rule 1: identity on
+///    sample), pass through the present quad or blit into the non-sRGB
+///    `BGRA8Unorm` drawable (identity on write), and only the
+///    `CAMetalLayer.colorspace` declaration marks those bytes as sRGB
+///    for WindowServer color matching. The layer format therefore stays
+///    `BGRA8Unorm`: switching it to `BGRA8Unorm_sRGB` would make the
+///    quad encode linear to sRGB and change every presented byte.
+///
+/// Known gap, by design of rule 2: sampling a genuine `_sRGB` guest
+/// texture (DXGI 29/91) through the present quad decodes it to linear
+/// and stores those linear values into the non-sRGB drawable, which is
+/// then displayed tagged as sRGB — too dark. No current caller does
+/// this (the texture-present caller forwards DXGI 28 sources only, and
+/// the bytes path uploads already-encoded bytes), and fixing it needs
+/// an sRGB present pipeline, so it is documented here rather than
+/// papered over. Guest-internal sampling of 29 textures is unaffected
+/// and remains exact under rule 1.
 pub const PRESENT_PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
 /// CAMetalLayer supports BGRA8Unorm for ordinary 8-bit native display.
+/// Non-sRGB on purpose: see the color contract on
+/// [`PRESENT_PIXEL_FORMAT`]. The sRGB tagging lives in
+/// `CAMetalLayer.colorspace`, set at layer construction.
 const LAYER_PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 const PRESENT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -553,18 +591,18 @@ impl PresentedTiming {
 // The typed `MTLDrawable::addPresentedHandler` binding (objc2-metal's
 // `block2` feature, enabled in Cargo.toml) takes an `RcBlock`; Metal
 // copies and retains it until the drawable's presentation is reported.
+// The presenter builds this block once at construction
+// (`MetalPresenter::presented_handler`) and registers the same block on
+// every drawable, so the present path allocates no block (and clones no
+// `Arc`) per frame; Metal's own per-drawable copy is unchanged.
 fn register_presented_handler(
     drawable: &ProtocolObject<dyn CAMetalDrawable>,
-    timing: Arc<PresentedTiming>,
+    handler: &RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLDrawable>>)>,
 ) {
-    let handler = RcBlock::new(move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
-        // SAFETY: Metal invokes the handler with a valid drawable pointer.
-        timing.record(unsafe { presented.as_ref() }.presentedTime());
-    });
     // SAFETY: `handler` matches MTLDrawablePresentedHandler exactly and
-    // captures only the Arc<PresentedTiming> clone. CAMetalDrawable
+    // captures only the presenter's Arc<PresentedTiming>. CAMetalDrawable
     // conforms to MTLDrawable.
-    unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
+    unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(handler)) };
 }
 
 /// A bounded presentation surface backed either by a `CAMetalLayer` or by a
@@ -606,6 +644,13 @@ pub struct MetalPresenter {
     last_frame_instant: Option<Instant>,
     stats: PresentationStats,
     presented_timing: Arc<PresentedTiming>,
+    /// The single `addPresentedHandler` block for this presenter, built
+    /// once at construction and registered on every layer drawable at
+    /// finish. Metal copies and retains the block per drawable until
+    /// presentation is reported, so re-registering this one block is
+    /// behaviour-identical to building a fresh block per frame — minus
+    /// the per-frame heap allocation and `Arc` clone.
+    presented_handler: RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLDrawable>>)>,
     /// Read once at construction from `XENORA_PRESENT_30HZ_PACING`
     /// (`"1"` enables timed presentation); never re-read per frame.
     present_30hz_pacing: bool,
@@ -798,6 +843,12 @@ impl NativeCompute {
             let layer = CAMetalLayer::new();
             layer.setDevice(Some(self.device()));
             layer.setPixelFormat(LAYER_PIXEL_FORMAT);
+            // Color contract rule 2 (see PRESENT_PIXEL_FORMAT): drawable
+            // bytes are the guest's display-encoded image, moved
+            // byte-exactly through non-sRGB formats. Declare them sRGB
+            // explicitly; a nil colorspace would mean "no color
+            // matching" and leave the interpretation to WindowServer.
+            set_layer_colorspace_srgb(&layer)?;
             // Framebuffer-only drawables: in layer mode the drawable texture
             // is only ever a render attachment (clear / scaled pass). Nothing
             // samples or reads back a layer texture — `read_texture_rgba8`
@@ -806,7 +857,18 @@ impl NativeCompute {
             // that helper rejects framebuffer-only textures), so the
             // headless path is unaffected.
             layer.setFramebufferOnly(true);
-            layer.setMaximumDrawableCount(limit);
+            // Always triple-buffer the drawable pool (Apple's maximum:
+            // CAMetalLayer.h restricts maximumDrawableCount to [2, 3],
+            // default 3), independent of the GPU frames-in-flight limit
+            // above. The pool depth is display-recycling headroom, not
+            // GPU pipeline depth: with flight_limit=2 coupled to a
+            // 2-drawable pool, retiring frame n-2 leaves both drawables
+            // still awaiting display recycling, so `nextDrawable` stalls
+            // (up to its 1-second timeout, then nil) on the presenting
+            // thread. Keeping 3 drawables while retiring at most
+            // flight_limit frames guarantees a drawable outside the
+            // GPU-in-flight set at every acquire.
+            layer.setMaximumDrawableCount(MAX_PRESENT_FRAMES_IN_FLIGHT);
             layer.setAllowsNextDrawableTimeout(true);
             layer.setPresentsWithTransaction(false);
             // Explicit display sync (already the CAMetalLayer default):
@@ -846,6 +908,14 @@ impl NativeCompute {
             .newSharedEvent()
             .ok_or_else(|| MetalError::new("newSharedEvent", "presentation event unavailable"))?;
         event.setSignaledValue(0);
+        let presented_timing = Arc::new(PresentedTiming::new());
+        let presented_handler: RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLDrawable>>)> = {
+            let timing = Arc::clone(&presented_timing);
+            RcBlock::new(move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                // SAFETY: Metal invokes the handler with a valid drawable pointer.
+                timing.record(unsafe { presented.as_ref() }.presentedTime());
+            })
+        };
         Ok(MetalPresenter {
             flight_limit,
             device: Message::retain(self.device()),
@@ -864,7 +934,8 @@ impl NativeCompute {
             post_processor: None,
             last_frame_instant: None,
             stats: PresentationStats::default(),
-            presented_timing: Arc::new(PresentedTiming::new()),
+            presented_timing,
+            presented_handler,
             present_30hz_pacing: std::env::var_os("XENORA_PRESENT_30HZ_PACING")
                 .is_some_and(|value| value == "1"),
             display_link_active: false,
@@ -1110,6 +1181,13 @@ impl MetalPresenter {
     /// Acquire the next frame after enforcing the bounded frames-in-flight
     /// timeline. A layer whose drawable is temporarily unavailable returns an
     /// explicit error instead of blocking forever.
+    ///
+    /// Callers on a latency-sensitive thread (e.g. the window/main thread)
+    /// should call this as late as possible in the frame: `nextDrawable`
+    /// can block that thread until the layer's drawable timeout
+    /// (`allowsNextDrawableTimeout`, up to ~1 s on a starved pool) while it
+    /// waits for a recycled drawable. Display-link callers avoid the call
+    /// entirely via [`Self::acquire_frame_with_drawable`].
     pub fn acquire_frame(&mut self) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
             let sequence = self.next_sequence;
@@ -1309,6 +1387,42 @@ impl MetalPresenter {
         aspect_fit: Option<(usize, usize)>,
     ) -> Result<PresentedFrame, MetalError> {
         let mut frame = self.acquire_frame()?;
+        frame.encode_present_texture(source, filter, aspect_fit)?;
+        frame.finish()
+    }
+
+    /// Present one CPU pixel buffer into a caller-supplied (display-link)
+    /// drawable: acquire via [`Self::acquire_frame_with_drawable`], encode
+    /// via [`PresentFrame::encode_present_rgba8_scaled`], and finish.
+    /// `finish` takes the plain `presentDrawable:` path whenever
+    /// [`Self::set_display_link_active`] has been called, which timed
+    /// presents require (they assert under an active `CAMetalDisplayLink`).
+    pub fn present_rgba8_with_drawable(
+        &mut self,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+        rgba8: &[u8],
+        src_width: usize,
+        src_height: usize,
+        filter: UpscaleFilter,
+        aspect_fit: Option<(usize, usize)>,
+    ) -> Result<PresentedFrame, MetalError> {
+        let mut frame = self.acquire_frame_with_drawable(drawable)?;
+        frame.encode_present_rgba8_scaled(rgba8, src_width, src_height, filter, aspect_fit)?;
+        frame.finish()
+    }
+
+    /// Present one caller-supplied GPU texture into a caller-supplied
+    /// (display-link) drawable, with no CPU frame copies. The
+    /// display-link companion to [`Self::present_texture`]; see
+    /// [`Self::present_rgba8_with_drawable`] for the plain-present rule.
+    pub fn present_texture_with_drawable(
+        &mut self,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+        source: &ProtocolObject<dyn MTLTexture>,
+        filter: UpscaleFilter,
+        aspect_fit: Option<(usize, usize)>,
+    ) -> Result<PresentedFrame, MetalError> {
+        let mut frame = self.acquire_frame_with_drawable(drawable)?;
         frame.encode_present_texture(source, filter, aspect_fit)?;
         frame.finish()
     }
@@ -1554,27 +1668,20 @@ impl PresentFrame<'_> {
                 "pixel buffer byte length does not match frame extent",
             ));
         }
-        let converted;
-        let source_bytes = if self.texture.pixelFormat() == LAYER_PIXEL_FORMAT {
-            let mut bgra = Vec::with_capacity(rgba8.len());
-            for px in rgba8.as_chunks::<4>().0 {
-                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
-            converted = bgra;
-            converted.as_slice()
-        } else {
-            rgba8
-        };
         autoreleasepool(|_| {
             // Acquire this sequence's staging slot (allocating only when
-            // it is empty or too small) and copy the texels into it. The
-            // ring borrow ends before the blit is encoded; the retained
-            // clone below keeps the buffer alive for the command buffer.
+            // it is empty or too small). The ring borrow ends before the
+            // blit is encoded; the retained clone below keeps the buffer
+            // alive for the command buffer. Texels are written straight
+            // into the staging buffer (swizzling RGBA->BGRA in place when
+            // the target needs it) instead of building a converted `Vec`
+            // copy first — one allocation and one full-frame copy fewer
+            // per upload on the swizzle path, identical bytes either way.
             let staging = {
                 let slot = staging_slot_for_sequence(self.sequence);
                 let mut ring = self.presenter.staging_buffers.borrow_mut();
                 let cached_len = ring.slots[slot].as_ref().map(|buffer| buffer.length());
-                if staging_needs_allocation(cached_len, source_bytes.len()) {
+                if staging_needs_allocation(cached_len, expected) {
                     // Release the undersized buffer before allocating its
                     // replacement, so growth never holds both.
                     ring.slots[slot] = None;
@@ -1582,7 +1689,7 @@ impl PresentFrame<'_> {
                         .presenter
                         .device
                         .newBufferWithLength_options(
-                            source_bytes.len(),
+                            expected,
                             MTLResourceOptions::StorageModeShared,
                         )
                         .ok_or_else(|| {
@@ -1591,23 +1698,31 @@ impl PresentFrame<'_> {
                     ring.allocations = ring.allocations.saturating_add(1);
                     ring.slots[slot] = Some(buffer);
                 }
-                let staging = ring.slots[slot]
+                ring.slots[slot]
                     .clone()
-                    .expect("staging buffer present after allocation check");
-                // SAFETY: the buffer's length is at least `source_bytes.len()`
-                // (fresh allocations are exact-length; cached buffers passed
-                // `staging_needs_allocation` above), it uses shared storage,
-                // and `source_bytes` holds exactly that many initialized
-                // bytes. Writes to this slot are GPU-complete by the
-                // acquisition retirement rule (see `StagingBufferRing`).
-                unsafe {
-                    source_bytes.as_ptr().copy_to_nonoverlapping(
-                        staging.contents().cast::<u8>().as_ptr(),
-                        source_bytes.len(),
-                    );
-                }
-                staging
+                    .expect("staging buffer present after allocation check")
             };
+            // SAFETY: the buffer's length is at least `expected` (fresh
+            // allocations are exact-length; cached buffers passed
+            // `staging_needs_allocation` above), it uses shared storage,
+            // and `rgba8` holds exactly `expected` initialized bytes.
+            // Writes to this slot are GPU-complete by the acquisition
+            // retirement rule (see `StagingBufferRing`).
+            let staging_bytes = unsafe {
+                std::slice::from_raw_parts_mut(staging.contents().cast::<u8>().as_ptr(), expected)
+            };
+            if self.texture.pixelFormat() == LAYER_PIXEL_FORMAT {
+                for (dst_px, src_px) in staging_bytes
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(rgba8.as_chunks::<4>().0)
+                {
+                    dst_px.copy_from_slice(&[src_px[2], src_px[1], src_px[0], src_px[3]]);
+                }
+            } else {
+                staging_bytes.copy_from_slice(rgba8);
+            }
             let blit = self.command.blitCommandEncoder().ok_or_else(|| {
                 MetalError::new(
                     "blitCommandEncoder",
@@ -2077,10 +2192,7 @@ impl PresentFrame<'_> {
                 // Record the on-glass `presentedTime` for this drawable
                 // (the handler fires asynchronously on Metal's queue and
                 // folds into `PresentationStats` via `PresentedTiming`).
-                register_presented_handler(
-                    drawable.as_ref(),
-                    Arc::clone(&self.presenter.presented_timing),
-                );
+                register_presented_handler(drawable.as_ref(), &self.presenter.presented_handler);
                 // CAMetalDrawable implements MTLDrawable. Presenting through the
                 // command buffer orders presentation after the encoded render pass
                 // on Metal's submission timeline.
@@ -2151,6 +2263,19 @@ impl PresentFrame<'_> {
 /// testable without a GPU.
 fn timed_pacing_allowed(present_30hz_pacing: bool, display_link_active: bool) -> bool {
     present_30hz_pacing && !display_link_active
+}
+
+/// Encode budget for one `CAMetalDisplayLink` tick, in seconds:
+/// `target_timestamp - now`, clamped at zero, where both timestamps are
+/// on the `CACurrentMediaTime` timebase (`CAMetalDisplayLinkUpdate::
+/// targetTimestamp` is the display-refresh time the tick targets, and
+/// `now` is `CACurrentMediaTime()` sampled in the callback). A
+/// non-positive result means the tick is already at/past its target;
+/// callers typically count that as a missed budget and still present
+/// (a plain `presentDrawable:` lands on a later refresh rather than
+/// asserting or dropping the frame).
+pub fn display_link_encode_budget_seconds(target_timestamp: f64, now: f64) -> f64 {
+    (target_timestamp - now).max(0.0)
 }
 
 /// Primitive facts about a candidate texture source, gathered from the
@@ -2308,6 +2433,83 @@ fn validate_extent(allow_zero: bool, width: usize, height: usize) -> Result<(), 
             if allow_zero { "0" } else { "1" }
         ),
     ))
+}
+
+// The typed `CAMetalLayer::setColorspace:` binding is gated behind
+// objc2-quartz-core's `objc2-core-graphics` feature, which this crate
+// does not enable. Declare the two CoreGraphics/CoreFoundation entry
+// points directly (same pattern as the `msg_send!` use in `uma.rs`)
+// and guard the selector at runtime; failure is an error, never a
+// silent nil-colorspace fallback. The opaque type below mirrors the
+// generated CoreGraphics binding so `msg_send!` sees the correct
+// `^{CGColorSpace=}` argument encoding instead of `^v`; it is only
+// ever handled through pointers produced by the functions below.
+#[allow(dead_code)]
+#[repr(C)]
+struct CGColorSpace {
+    _inner: [u8; 0],
+}
+
+objc2_core_foundation::cf_type!(unsafe impl CGColorSpace {});
+objc2::cf_objc2_type!(
+    unsafe impl RefEncode<"CGColorSpace"> for CGColorSpace {}
+);
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut CGColorSpace;
+    static kCGColorSpaceSRGB: *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(colorspace: *const CGColorSpace);
+}
+
+/// Create the sRGB `CGColorSpace`, install it as `layer`'s colorspace,
+/// and verify by reading it back. The layer retains the colorspace, so
+/// the creation reference is released after the set.
+fn set_layer_colorspace_srgb(layer: &CAMetalLayer) -> Result<(), MetalError> {
+    if !layer.respondsToSelector(sel!(setColorspace:)) {
+        return Err(MetalError::new(
+            "setColorspace",
+            "CAMetalLayer does not respond to setColorspace:",
+        ));
+    }
+    // SAFETY: `kCGColorSpaceSRGB` is the CoreGraphics sRGB name constant;
+    // `CGColorSpaceCreateWithName` returns a +1 retained colorspace or null.
+    let colorspace = unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) };
+    if colorspace.is_null() {
+        return Err(MetalError::new(
+            "CGColorSpaceCreateWithName",
+            "failed to create the sRGB color space",
+        ));
+    }
+    // SAFETY: `colorspace` is a valid retained CGColorSpace and the
+    // selector was verified above. The layer retains it on set.
+    let _: () = unsafe { msg_send![layer, setColorspace: colorspace] };
+    // SAFETY: balanced with the +1 creation reference above; the layer
+    // holds its own retain.
+    unsafe { CFRelease(colorspace.cast_const()) };
+    if layer_colorspace(layer).is_null() {
+        return Err(MetalError::new(
+            "colorspace",
+            "CAMetalLayer did not retain the sRGB color space",
+        ));
+    }
+    Ok(())
+}
+
+/// The layer's installed `CGColorSpace` as a borrowed pointer (null when
+/// unset). Borrowed: the layer owns the reference, callers must not
+/// release it.
+fn layer_colorspace(layer: &CAMetalLayer) -> *const CGColorSpace {
+    if !layer.respondsToSelector(sel!(colorspace)) {
+        return std::ptr::null();
+    }
+    // SAFETY: `colorspace` is the CAMetalLayer getter returning the
+    // installed CGColorSpace (borrowed, +0) or null.
+    unsafe { msg_send![layer, colorspace] }
 }
 
 fn new_present_textures(
@@ -2694,6 +2896,13 @@ mod tests {
     }
 
     #[test]
+    fn display_link_encode_budget_is_target_minus_now_clamped_at_zero() {
+        assert_eq!(display_link_encode_budget_seconds(10.0, 9.75), 0.25);
+        assert_eq!(display_link_encode_budget_seconds(10.0, 10.0), 0.0);
+        assert_eq!(display_link_encode_budget_seconds(10.0, 10.5), 0.0);
+    }
+
+    #[test]
     fn display_link_active_defaults_false_and_setter_toggles() {
         let Ok(gpu) = NativeCompute::new() else {
             return;
@@ -2848,6 +3057,46 @@ mod tests {
         assert_eq!(
             present_texture_route(rgba, rgba, (64, 64), (64, 64), true, false, false),
             PresentTextureRoute::Quad
+        );
+    }
+
+    #[test]
+    fn mid_grey_is_byte_exact_through_the_present_copy_chain() {
+        // Color contract rule 2 (see PRESENT_PIXEL_FORMAT): the present
+        // chain is a byte-exact passthrough for display-encoded bytes.
+        // Mid-grey 128 is the discriminating value: an erroneous
+        // sRGB-decode without re-encode would turn it into 55, and an
+        // erroneous encode would turn it into 188. Nearest filtering
+        // and a 1:1 extent keep every output texel a pure copy.
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
+        let pixels = [128u8, 128, 128, 255].repeat(16);
+        let mut frame = presenter.acquire_frame().unwrap();
+        frame
+            .encode_present_rgba8_scaled(&pixels, 4, 4, UpscaleFilter::Nearest, None)
+            .unwrap();
+        let presented = frame.finish_and_wait().unwrap();
+        let read = unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, 4, 4) }.unwrap();
+        assert_eq!(read, pixels);
+    }
+
+    #[test]
+    fn layer_presenter_declares_srgb_colorspace_over_bgra8_drawables() {
+        // Color contract rule 2: the layer format stays non-sRGB
+        // BGRA8Unorm (byte passthrough) and the sRGB tagging is carried
+        // by an explicit colorspace instead of nil ("no color matching").
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let presenter = gpu.new_layer_presenter(4, 4).unwrap();
+        let layer = presenter.layer().expect("layer-backed presenter");
+        assert_eq!(layer.pixelFormat(), LAYER_PIXEL_FORMAT);
+        assert_eq!(LAYER_PIXEL_FORMAT, MTLPixelFormat::BGRA8Unorm);
+        assert!(
+            !layer_colorspace(&layer).is_null(),
+            "CAMetalLayer.colorspace must be the explicitly installed sRGB space"
         );
     }
 

@@ -95,9 +95,15 @@ fn worker_ids(m: &crate::memory::GuestMemory, p: u64, n: u64) -> Option<Vec<u32>
         return None;
     }
     p.checked_add((n * 4) as u64)?;
+    // One validated bulk read of the whole id array (at most
+    // MAX_WORKERS entries) instead of a resolver walk per element.
+    // A span that is only partly mapped fails whole here, exactly as
+    // the per-element reads failed when reaching the unmapped part.
+    let mut b = [0u8; MAX_WORKERS * 4];
+    m.read_bytes(p, &mut b[..n * 4]).ok()?;
     let mut ids = Vec::with_capacity(n);
-    for i in 0..n {
-        let id = m.read_u32(p + 4 * i as u64).ok()?;
+    for chunk in b[..n * 4].as_chunks::<4>().0 {
+        let id = u32::from_le_bytes(*chunk);
         if ids.contains(&id) {
             return None;
         }

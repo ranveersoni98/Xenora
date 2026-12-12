@@ -46,10 +46,7 @@ const SECURITY_ATTRIBUTES_SIZE: usize = 24;
 /// whole record, faulting like the sibling services that dereference guest
 /// pointers. The contents are then ignored: Xenora has no ACL model, so the
 /// security descriptor and inherit flag do not change the object created.
-fn validate_security_attributes(
-    memory: &GuestMemory,
-    attributes: u64,
-) -> Result<(), ExitReason> {
+fn validate_security_attributes(memory: &GuestMemory, attributes: u64) -> Result<(), ExitReason> {
     if attributes == 0 {
         return Ok(());
     }
@@ -1344,8 +1341,7 @@ mod tests {
         // A readable (even nonsensical) record is accepted everywhere a
         // `SECURITY_ATTRIBUTES` pointer is taken, and null still works.
         assert_ne!(
-            create_semaphore_typed(&state, &memory, TEST_TEB, TEST_ATTRS, 0, 1, 0, true)
-                .unwrap(),
+            create_semaphore_typed(&state, &memory, TEST_TEB, TEST_ATTRS, 0, 1, 0, true).unwrap(),
             0
         );
         assert_ne!(
@@ -1405,8 +1401,16 @@ mod tests {
             0
         );
         assert_ne!(
-            create_named_event200(&state, &memory, TEST_TEB, TEST_ATTRS, 0, 2, EVENT_ALL_ACCESS)
-                .unwrap(),
+            create_named_event200(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_ATTRS,
+                0,
+                2,
+                EVENT_ALL_ACCESS
+            )
+            .unwrap(),
             0
         );
         let wide: Vec<u8> = "AttrsEvent"
@@ -1433,16 +1437,7 @@ mod tests {
         // each memory-carrying create path, including a record that only
         // partly fits in the mapping.
         for result in [
-            create_semaphore_typed(
-                &state,
-                &memory,
-                TEST_TEB,
-                TEST_UNMAPPED,
-                0,
-                1,
-                0,
-                true,
-            ),
+            create_semaphore_typed(&state, &memory, TEST_TEB, TEST_UNMAPPED, 0, 1, 0, true),
             create_mutex_typed(&state, &memory, TEST_TEB, TEST_UNMAPPED, 0, 0, true),
             create_mutex_ex_typed(
                 &state,
@@ -1492,8 +1487,7 @@ mod tests {
         // Posting more than the remaining headroom fails whole: the count
         // and the previous-count output are both left untouched.
         assert_eq!(
-            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 2, TEST_OUT)
-                .unwrap(),
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 2, TEST_OUT).unwrap(),
             0
         );
         assert_eq!(state.last_error(TEST_TEB), ERROR_TOO_MANY_POSTS);
@@ -1502,14 +1496,12 @@ mod tests {
         // A fitting release writes the previous count (still the original
         // one, proving the failed post changed nothing) before incrementing.
         assert_eq!(
-            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, TEST_OUT)
-                .unwrap(),
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, TEST_OUT).unwrap(),
             1
         );
         assert_eq!(memory.read_u32(TEST_OUT).unwrap(), 1);
         assert_eq!(
-            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, TEST_OUT)
-                .unwrap(),
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, TEST_OUT).unwrap(),
             0
         );
         assert_eq!(state.last_error(TEST_TEB), ERROR_TOO_MANY_POSTS);
@@ -1524,8 +1516,7 @@ mod tests {
     #[test]
     fn signal_object_and_wait_fails_whole_at_the_semaphore_maximum() {
         let (state, mut memory) = test_state();
-        let signal =
-            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 1, 1, 0, true).unwrap();
+        let signal = create_semaphore_typed(&state, &memory, TEST_TEB, 0, 1, 1, 0, true).unwrap();
         let wait = create_event_typed(&state, TEST_TEB, 0, 0, 1, 0).unwrap();
         assert_ne!(signal, 0);
         assert_ne!(wait, 0);

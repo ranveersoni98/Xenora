@@ -214,13 +214,13 @@ impl NativeCompute {
                 }
             }
         }
-        let poison: Vec<Vec<u32>> = slot_words
-            .iter()
-            .map(|&words| vec![0xA5A5_A5A5; words])
-            .collect();
+        // Fill each output slot directly in shared storage instead of
+        // building a host poison vector per slot and copying it into Metal
+        // (see BufferPool::acquire_filled). Byte counts were already
+        // overflow- and device-limit-checked above.
         let mut outputs = Vec::with_capacity(slot_count);
-        for words in &poison {
-            match pool.acquire(&self.device, words) {
+        for &words in &slot_words {
+            match pool.acquire_filled(&self.device, words * size_of::<u32>(), 0xA5A5_A5A5) {
                 Ok(buffer) => outputs.push(buffer),
                 Err(error) => {
                     for input in inputs.into_iter().flatten() {
@@ -278,6 +278,8 @@ impl NativeCompute {
                 ));
             }
         };
+        // Resolve the barrier selector once per batch, not once per barrier.
+        let has_buffer_barrier = encoder.respondsToSelector(sel!(memoryBarrierWithScope:));
         for (index, fixture) in commands.iter().enumerate() {
             encoder.setComputePipelineState(&pipelines[index]);
             // SAFETY: Every input and output slot is live, initialized and
@@ -293,7 +295,7 @@ impl NativeCompute {
                 size(widths[index]),
             );
             if index + 1 < commands.len() {
-                if !encoder.respondsToSelector(sel!(memoryBarrierWithScope:)) {
+                if !has_buffer_barrier {
                     drop(table);
                     self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
                     return Err(MetalError::new(
@@ -336,7 +338,10 @@ impl NativeCompute {
                     commit_seconds: 0.0,
                     wait_seconds: 0.0,
                     readback_seconds: 0.0,
-                    output: vec![0; resources.word_counts[*slot]],
+                    // Readback destination only: retire() overwrites every
+                    // word from the completed slot buffers before this is
+                    // observable (and drops it unread on error).
+                    output: uninitialized_words(resources.word_counts[*slot]),
                 },
             )
             .collect();

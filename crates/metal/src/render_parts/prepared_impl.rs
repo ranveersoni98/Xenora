@@ -35,7 +35,102 @@ fn retained_target_matches(
         && texture_sample_count == 1
 }
 
+/// A freshly created Shared render target kept for reuse by a later
+/// synchronous draw of the same format and extent.
+///
+/// A fresh attachment is fully overwritten on every draw (a clear load, or
+/// a full-region `replaceRegion` upload followed by load), so recycling
+/// the texture is invisible to callers. A texture only returns to the pool
+/// after `finish()` has waited for GPU completion and any readback has
+/// run, and entries are verified to belong to the current device, which
+/// also prunes textures left behind by a previous device. The pool is
+/// thread-local: draws are synchronous on the calling thread, so no other
+/// thread can observe a pooled texture mid-draw.
+struct PooledRenderTarget {
+    format: MTLPixelFormat,
+    width: usize,
+    height: usize,
+    bytes: usize,
+    texture: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+const MAX_POOLED_RENDER_TARGETS: usize = 8;
+const MAX_POOLED_RENDER_TARGET_BYTES: usize = 128 * 1024 * 1024;
+
+thread_local! {
+    static PREPARED_TARGET_POOL: std::cell::RefCell<Vec<PooledRenderTarget>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl NativeCompute {
+    fn new_fresh_render_target(
+        &self,
+        format: MTLPixelFormat,
+        width: usize,
+        height: usize,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+        // SAFETY: dimensions are validated nonzero/bounded by the caller and `format` is a prepared-pipeline render-target format.
+        let texture_descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format, width, height, false,
+            )
+        };
+        texture_descriptor.setStorageMode(MTLStorageMode::Shared);
+        texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
+        self.device
+            .newTextureWithDescriptor(&texture_descriptor)
+            .ok_or_else(|| {
+                MetalError::new("newTextureWithDescriptor", "render target allocation failed")
+            })
+    }
+
+    fn acquire_pooled_render_target(
+        &self,
+        format: MTLPixelFormat,
+        width: usize,
+        height: usize,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        use objc2_metal::MTLResource as _;
+        PREPARED_TARGET_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            pool.retain(|entry| {
+                std::ptr::eq(
+                    Retained::as_ptr(&entry.texture.device()),
+                    Retained::as_ptr(&self.device),
+                )
+            });
+            let index = pool.iter().position(|entry| {
+                entry.format == format && entry.width == width && entry.height == height
+            })?;
+            Some(pool.swap_remove(index).texture)
+        })
+    }
+
+    fn release_pooled_render_target(
+        &self,
+        format: MTLPixelFormat,
+        width: usize,
+        height: usize,
+        bytes: usize,
+        texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    ) {
+        PREPARED_TARGET_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let pooled_bytes = pool.iter().map(|entry| entry.bytes).sum::<usize>();
+            if pool.len() < MAX_POOLED_RENDER_TARGETS
+                && bytes <= MAX_POOLED_RENDER_TARGET_BYTES.saturating_sub(pooled_bytes)
+            {
+                pool.push(PooledRenderTarget {
+                    format,
+                    width,
+                    height,
+                    bytes,
+                    texture,
+                });
+            }
+        });
+    }
+
     // Preserve the original single-sampler API for existing callers.
     #[allow(clippy::too_many_arguments)]
     fn render_prepared_impl(
@@ -58,6 +153,7 @@ impl NativeCompute {
         depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
         stencil: Option<([u32; 7], u32)>,
         blend_color: [f32; 4],
+        target_texture: Option<&Retained<ProtocolObject<dyn MTLTexture>>>,
     ) -> Result<Vec<u8>, MetalError> {
         let mut textures = Vec::new();
         let mut samplers = Vec::new();
@@ -96,7 +192,7 @@ impl NativeCompute {
             depth,
             stencil,
             blend_color,
-            None,
+            target_texture,
             None,
         )
     }
@@ -272,12 +368,17 @@ impl NativeCompute {
         // No-op when no manifest is enabled.
         self.record_drawn_pipeline(prepared.key_hash());
 
+        // Only a synchronous draw (no pending queue) may reuse pooled
+        // fresh targets: its completion is waited on below before the
+        // texture can return to the pool or be read back.
+        let synchronous = pending.is_none();
         autoreleasepool(|_| {
             // Create or adopt every color attachment. Retained targets were
             // matched against their prepared format and the draw extent
             // before encoding, so they are used as-is.
             struct ColorSlot {
                 texture: Retained<ProtocolObject<dyn MTLTexture>>,
+                format: MTLPixelFormat,
                 retained: bool,
                 bpp: usize,
             }
@@ -285,29 +386,17 @@ impl NativeCompute {
             for (attachment, format) in attachments.iter().zip(&prepared.color_formats) {
                 let texture = if let Some(target) = attachment.retained {
                     target.clone()
+                } else if synchronous {
+                    match self.acquire_pooled_render_target(format.metal(), width, height) {
+                        Some(texture) => texture,
+                        None => self.new_fresh_render_target(format.metal(), width, height)?,
+                    }
                 } else {
-                    // SAFETY: dimensions are validated nonzero/bounded above and `format` is a prepared-pipeline render-target format.
-                    let texture_descriptor = unsafe {
-                        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                            format.metal(),
-                            width,
-                            height,
-                            false,
-                        )
-                    };
-                    texture_descriptor.setStorageMode(MTLStorageMode::Shared);
-                    texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
-                    self.device
-                        .newTextureWithDescriptor(&texture_descriptor)
-                        .ok_or_else(|| {
-                            MetalError::new(
-                                "newTextureWithDescriptor",
-                                "render target allocation failed",
-                            )
-                        })?
+                    self.new_fresh_render_target(format.metal(), width, height)?
                 };
                 colors.push(ColorSlot {
                     texture,
+                    format: format.metal(),
                     retained: attachment.retained.is_some(),
                     bpp: format.phoenix_v366_bpp(),
                 });
@@ -577,17 +666,41 @@ impl NativeCompute {
                     out.push(Vec::new());
                     continue;
                 }
-                let mut bytes = vec![0u8; pixels * slot.bpp];
-                // SAFETY: bytes has length width * height * bpp and the fresh texture is this format, Shared.
+                // Read into uninitialized capacity: `getBytes` below writes
+                // every byte of the `width*height` region at
+                // `bytesPerRow == width*bpp`, so the buffer never needs the
+                // zero-fill `vec![0u8; ..]` would pay for first.
+                let byte_len = pixels * slot.bpp;
+                let mut bytes = Vec::with_capacity(byte_len);
+                let spare = &mut bytes.spare_capacity_mut()[..byte_len];
+                // SAFETY: spare has byte_len writable slots and the fresh texture is this format, Shared.
                 unsafe {
                     slot.texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                        NonNull::new(bytes.as_mut_ptr().cast()).expect("non-null pixel buffer"),
+                        NonNull::new(spare.as_mut_ptr().cast()).expect("non-null pixel buffer"),
                         width * slot.bpp,
                         region,
                         0,
                     );
                 }
+                // SAFETY: getBytes initialized all byte_len bytes above.
+                unsafe { bytes.set_len(byte_len) };
                 out.push(bytes);
+            }
+            // The draw has completed and readback is done, so fresh
+            // textures are idle and may be recycled by the next
+            // synchronous draw instead of being freed and reallocated.
+            if synchronous {
+                for slot in colors {
+                    if !slot.retained {
+                        self.release_pooled_render_target(
+                            slot.format,
+                            width,
+                            height,
+                            pixels * slot.bpp,
+                            slot.texture,
+                        );
+                    }
+                }
             }
             Ok(out)
         })

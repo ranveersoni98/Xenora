@@ -66,18 +66,138 @@ impl GraphicsContext {
     }
 
     /// Create committed resource (Buffer or Texture).
+    /// Whether any completed GPU work has produced this resource's contents:
+    /// a genuine draw, an explicit clear, or a completed presentation. Such
+    /// a resource's bytes live in the host shadow, so a guest address must
+    /// never be substituted for them after the fact.
+    pub(crate) fn resource_is_render_produced(res: &GraphicsResource) -> bool {
+        res.rendered_epoch > 0
+            || res.presented_epoch > 0
+            || res.draw_count_since_present > 0
+            || res.explicit_clear_since_present
+            || res.phoenix_v36_4_clear_epoch > 0
+    }
+
+    /// Bind a proven guest data address to an ordinary texture so sampled
+    /// reads live-read guest memory (see `read_resource`) instead of copying
+    /// the creation-time shadow. This is the single proof gate for every
+    /// binding source; callers must supply an address they have already
+    /// validated as the texture's data home:
+    ///
+    /// - placed heap offset: the resource was placed into a guest heap range
+    ///   whose base is `address`;
+    /// - borrowed standard texture: the view description names `address`
+    ///   and the span was verified live before this call;
+    /// - CLXVI arena allocation: `address` came from the guest allocator
+    ///   callback (see `clxvi_bind_guest_backing`).
+    ///
+    /// Proof is enforced here, with no environment gate: the resource must
+    /// be an unbound 2D texture, `address` must satisfy `alignment`
+    /// (a power of two, at least 16) and fit the whole shadow, the resource
+    /// must not be render-produced, and the span must not alias any other
+    /// live guest-backed resource or placed-registry span. Binding a
+    /// render-produced resource is refused so GPU-drawn contents are never
+    /// replaced by a stale or unrelated guest read.
+    pub(crate) fn bind_proven_guest_backing(
+        &mut self, resource: GraphicsHandle, address: u64, alignment: u64,
+    ) -> Result<(), GraphicsError> {
+        let (len, _device) = {
+            let res = self.resources.get(&resource).ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.desc.dimension != ResourceDimension::Texture2D
+                || res.guest_backing_addr.is_some()
+            {
+                return Err(GraphicsError::Unsupported("proven backing: not an unbound texture"));
+            }
+            if Self::resource_is_render_produced(res) {
+                return Err(GraphicsError::Unsupported(
+                    "proven backing: render-produced resource",
+                ));
+            }
+            (res.data.len() as u64, res.device)
+        };
+        if address == 0
+            || !alignment.is_power_of_two()
+            || alignment < 16
+            || address % alignment != 0
+        {
+            return Err(GraphicsError::Unsupported("proven backing: address alignment"));
+        }
+        let end = address
+            .checked_add(len)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        for other in self.resources.values() {
+            if other.handle == resource {
+                continue;
+            }
+            if let Some(base) = other.guest_backing_addr {
+                let other_end = base
+                    .checked_add(other.data.len() as u64)
+                    .ok_or(GraphicsError::InvalidGpuAddress)?;
+                if address < other_end && base < end {
+                    return Err(GraphicsError::Unsupported(
+                        "proven backing: aliases live guest backing",
+                    ));
+                }
+            }
+        }
+        for entry in self.phoenix_v16_msaa.values() {
+            let placed_end = entry.desc.base.saturating_add(entry.desc.bytes);
+            if address < placed_end && entry.desc.base < end {
+                return Err(GraphicsError::Unsupported(
+                    "proven backing: aliases placed guest backing",
+                ));
+            }
+        }
+        self.resources
+            .get_mut(&resource)
+            .expect("resource checked above")
+            .guest_backing_addr = Some(address);
+        Ok(())
+    }
+
+    /// The guest base of a whole-resource GPU-address mapping, when exactly
+    /// one reservation maps this unbound, never-render-produced texture at
+    /// offset 0 over its full shadow length. Any partial, duplicate or
+    /// render-produced mapping is unproven and resolves to `None`, leaving
+    /// sampled reads on the host shadow.
+    pub(crate) fn proven_mapped_guest_backing(
+        &self, resource: GraphicsHandle,
+    ) -> Option<u64> {
+        let res = self.resources.get(&resource)?;
+        if res.desc.dimension != ResourceDimension::Texture2D
+            || res.guest_backing_addr.is_some()
+            || Self::resource_is_render_produced(res)
+        {
+            return None;
+        }
+        let mut found: Option<u64> = None;
+        for range in self.gpu_addresses.ranges.values() {
+            let Some((mapped, offset)) = range.mapped else {
+                continue;
+            };
+            if mapped != resource
+                || range.device != res.device
+                || offset != 0
+                || range.size != res.data.len() as u64
+            {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(range.base);
+        }
+        found
+    }
+
     // Associate an already validated guest allocation with a texture shadow.
     // This does not implement GPU tiling or coherent native Metal storage.
+    // The CLXVI arena returns 64 KiB-aligned allocations only, so its proof
+    // alignment is 65536; the shared proof gate above carries the rest.
     pub(crate) fn clxvi_bind_guest_backing(
         &mut self, resource: GraphicsHandle, address: u64,
     ) -> Result<(), GraphicsError> {
-        let res = self.resources.get_mut(&resource).ok_or(GraphicsError::InvalidResourceHandle)?;
-        if res.desc.dimension != ResourceDimension::Texture2D
-            || res.guest_backing_addr.is_some() || address == 0 || address % 65536 != 0 {
-            return Err(GraphicsError::Unsupported("invalid CLXVI backing"));
-        }
-        res.guest_backing_addr = Some(address);
-        Ok(())
+        self.bind_proven_guest_backing(resource, address, 65536)
     }
 
     pub fn create_committed_resource(

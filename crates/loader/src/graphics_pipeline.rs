@@ -445,7 +445,14 @@ impl PipelineSpec {
         let topology = stream
             .primitive_topology()
             .map_err(|_| AbiError::Unsupported("primitive topology"))?;
-        if topology != PrimitiveTopology::Triangle {
+        // Rectangle lists (pipeline topology type 19) are admitted: the
+        // V44 draw path completes each three-vertex rectangle to two
+        // triangles CPU-side from the staged vertex bytes. Point, line and
+        // patch topologies stay rejected.
+        if !matches!(
+            topology,
+            PrimitiveTopology::Triangle | PrimitiveTopology::RectList
+        ) {
             return Err(AbiError::Unsupported("primitive topology"));
         }
         let sample = stream
@@ -492,7 +499,8 @@ impl PipelineSpec {
             return Err(AbiError::Unsupported("alpha to coverage"));
         }
         if extended {
-            if (0..usize::from(render_targets.count)).any(|i| attachment_blend(&blend, i).is_none()) {
+            if (0..usize::from(render_targets.count)).any(|i| attachment_blend(&blend, i).is_none())
+            {
                 return Err(AbiError::Unsupported("V37.1 blend equation"));
             }
             // Inactive attachments have no effect on the PSO.

@@ -171,6 +171,10 @@ impl NativeCompute {
                         pass.height,
                         MTLStorageMode::Shared,
                         MTLTextureUsage::RenderTarget,
+                        // Color targets are read back with `getBytes`
+                        // below: CPU readback, so refuse the GPU-optimized
+                        // layout whose decompression it would pay for.
+                        false,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -183,6 +187,10 @@ impl NativeCompute {
                         pass.height,
                         MTLStorageMode::Private,
                         MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
+                        // Depth is read back by a GPU compute dispatch
+                        // (`read_depth_exact`), never by the CPU directly,
+                        // so it keeps the GPU-optimized layout allowed.
+                        true,
                     )
                 })
                 .transpose()?;
@@ -199,6 +207,10 @@ impl NativeCompute {
                         .objectAtIndexedSubscript(index)
                 };
                 attachment.setTexture(Some(texture));
+                // Clear load retained: draws are individual triangles and
+                // do not provably cover every texel; the clear color is
+                // part of the pass contract. Store retained: every target
+                // is read back with `getBytes` after completion.
                 attachment.setLoadAction(MTLLoadAction::Clear);
                 let [red, green, blue, alpha] = target.clear.map(f64::from);
                 attachment.setClearColor(MTLClearColor {
@@ -214,6 +226,9 @@ impl NativeCompute {
                 attachment.setTexture(Some(texture));
                 attachment.setLoadAction(MTLLoadAction::Clear);
                 attachment.setClearDepth(f64::from(clear));
+                // Store retained: `read_depth_exact` reads this texture
+                // back with a compute dispatch after the pass, so its
+                // contents are consumed outside the pass.
                 attachment.setStoreAction(MTLStoreAction::Store);
             }
 
@@ -462,6 +477,7 @@ impl NativeCompute {
         height: usize,
         storage: MTLStorageMode,
         usage: MTLTextureUsage,
+        allow_gpu_optimized_contents: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
         // SAFETY: dimensions were checked against the bounded graphics-pass
         // contract and every format used here is renderable on Apple family 7.
@@ -472,6 +488,7 @@ impl NativeCompute {
         };
         descriptor.setStorageMode(storage);
         descriptor.setUsage(usage);
+        descriptor.setAllowGPUOptimizedContents(allow_gpu_optimized_contents);
         self.device
             .newTextureWithDescriptor(&descriptor)
             .ok_or_else(|| {

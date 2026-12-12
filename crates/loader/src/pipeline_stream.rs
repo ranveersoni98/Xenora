@@ -604,6 +604,11 @@ pub enum PrimitiveTopology {
     Line,
     Triangle,
     Patch,
+    /// Console rectangle lists: three vertices per rectangle, the hardware
+    /// completes the fourth corner. The pipeline-stream type value is 19;
+    /// the matching command-list topology is 17. These are separate fields
+    /// and must not be conflated.
+    RectList,
 }
 
 impl PrimitiveTopology {
@@ -613,8 +618,20 @@ impl PrimitiveTopology {
             2 => Self::Line,
             3 => Self::Triangle,
             4 => Self::Patch,
+            19 => Self::RectList,
             _ => return Err(PipelineError::OutOfRange("primitive topology")),
         })
+    }
+
+    /// The raw pipeline-stream topology word.
+    pub const fn raw(self) -> u32 {
+        match self {
+            Self::Point => 1,
+            Self::Line => 2,
+            Self::Triangle => 3,
+            Self::Patch => 4,
+            Self::RectList => 19,
+        }
     }
 }
 
@@ -1004,7 +1021,12 @@ mod tests {
         let mut bytes = observed();
         bytes.extend_from_slice(&[0xaa; 4]);
         assert_eq!(PipelineStream::parse(&bytes).unwrap().subobjects.len(), 15);
-        assert!(PipelineStream::parse(&[0u8; 4]).unwrap().subobjects.is_empty());
+        assert!(
+            PipelineStream::parse(&[0u8; 4])
+                .unwrap()
+                .subobjects
+                .is_empty()
+        );
         assert!(PipelineStream::parse(&[]).unwrap().subobjects.is_empty());
 
         // Twelve bytes starting with a root-signature record: the sixteen
@@ -1045,8 +1067,7 @@ mod tests {
         sample_only.extend_from_slice(&17u32.to_le_bytes());
         sample_only.extend_from_slice(&sample_desc_payload(1, 0));
         assert_eq!(sample_only.len(), 12);
-        let stream =
-            PipelineStream::parse(&sample_only).expect("final sample desc without tail");
+        let stream = PipelineStream::parse(&sample_only).expect("final sample desc without tail");
         assert_eq!(
             stream.sample_desc().unwrap(),
             SampleDesc {

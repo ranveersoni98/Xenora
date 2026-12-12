@@ -1311,9 +1311,8 @@ pub(super) fn tls_alloc(
     teb: u64,
 ) -> Result<u64, ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
-    let free = |i: &u32| {
-        !synch.tls_allocated.contains_key(i) && !memory.runtime_tls_index_in_use(*i)
-    };
+    let free =
+        |i: &u32| !synch.tls_allocated.contains_key(i) && !memory.runtime_tls_index_in_use(*i);
     let Some(index) = (0..TLS_GUEST_SLOTS.min(TLS_MAX_INDEXES))
         .find(&free)
         .or_else(|| (TLS_GUEST_SLOTS..TLS_MAX_INDEXES).find(&free))

@@ -33,12 +33,30 @@ impl Allocator {
     }
     fn record(&mut self, p: u64, n: usize) -> Result<(), ExitReason> {
         let end = p.checked_add(n as u64).ok_or(LIMIT)?;
-        if p == 0
-            || self
-                .live
-                .iter()
-                .any(|(&q, &size)| q < end && p < q.saturating_add(size as u64))
-        {
+        if p == 0 {
+            return Err(LIMIT);
+        }
+        // Overlap check against the neighbours only, instead of
+        // scanning every live allocation. `live` only ever gains
+        // intervals through this checked insert, so its intervals are
+        // pairwise non-overlapping and sorted by start: an earlier
+        // interval ends no later than the predecessor's start, and a
+        // later interval starts no earlier than the successor, so if
+        // neither neighbour overlaps `[p, end)` nothing does. The
+        // disjoint ranges keep a same-start predecessor (the `..=p`
+        // range) and the strictly-greater successor distinct,
+        // matching the previous full-scan predicate exactly.
+        let predecessor_overlaps = self
+            .live
+            .range(..=p)
+            .next_back()
+            .is_some_and(|(&q, &size)| p < q.saturating_add(size as u64));
+        let successor_overlaps = self
+            .live
+            .range((std::ops::Bound::Excluded(p), std::ops::Bound::Unbounded))
+            .next()
+            .is_some_and(|(&q, _)| q < end);
+        if predecessor_overlaps || successor_overlaps {
             return Err(LIMIT);
         }
         self.live.insert(p, n);
@@ -208,6 +226,19 @@ mod tests {
         assert_eq!(s.total, 0);
         assert!(s.forget(0x1000).is_err());
         s.configure(Some((1, 2))).unwrap();
+    }
+    #[test]
+    fn wave36_allocator_overlap_neighbours() {
+        let mut s = Allocator::default();
+        s.record(0x1000, 8).unwrap();
+        s.record(0x2000, 8).unwrap();
+        // Overlaps the successor interval only.
+        assert!(s.record(0x1ffc, 8).is_err());
+        // Overlaps the predecessor interval only.
+        assert!(s.record(0x1004, 0x800).is_err());
+        // Exactly adjacent on both sides is not an overlap.
+        s.record(0x1008, 0xff8).unwrap();
+        assert_eq!(s.total, 8 + 8 + 0xff8);
     }
     #[test]
     fn wave36_allocator_bounds() {

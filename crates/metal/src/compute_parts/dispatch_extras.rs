@@ -80,11 +80,13 @@ impl NativeCompute {
                     "Wave64 width unsupported",
                 ));
             }
-            let data = self.new_buffer(input)?;
-            let fault = self.new_buffer(&[u32::MAX; 64])?;
+            let data = self.pooled_buffer(input)?;
+            let fault = self.pooled_filled_buffer(64 * size_of::<u32>(), u32::MAX)?;
+            // Unretained references: data/fault are local, the texture is
+            // borrowed for this call, and complete_command waits below.
             let cmd = self
                 .queue
-                .commandBuffer()
+                .commandBufferWithUnretainedReferences()
                 .ok_or_else(|| MetalError::new("resource dispatch", "command buffer"))?;
             let enc = cmd
                 .computeCommandEncoder()
@@ -103,6 +105,10 @@ impl NativeCompute {
             let result =
                 unsafe { std::slice::from_raw_parts(fault.contents().cast::<u32>().as_ptr(), 64) }
                     .to_vec();
+            // Completion was checked and the fault words copied out, so
+            // return both buffers to the pool for the next dispatch.
+            self.release_pooled_buffer(data);
+            self.release_pooled_buffer(fault);
             if result.iter().any(|&x| x != 0) {
                 return Err(MetalError::new(
                     "resource dispatch",
@@ -195,10 +201,12 @@ impl NativeCompute {
                 "#include <metal_stdlib>\nusing namespace metal;\nkernel void phoenix_v21_sample(device uint* out [[buffer(0)]], {ty} tex [[texture(0)]],uint gid [[thread_position_in_grid]]) {{ constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::nearest); const float3 dir[6]={{float3(1,0,0),float3(-1,0,0),float3(0,1,0),float3(0,-1,0),float3(0,0,1),float3(0,0,-1)}}; uint4 p=uint4(round(clamp({expr},0.0f,1.0f)*255.0f)); out[gid]=p.x|(p.y<<8)|(p.z<<16)|(p.w<<24); }}"
             );
             let (pipe, _, _) = self.prepare_compute_pipeline(&source, "phoenix_v21_sample")?;
-            let result = self.new_buffer(&vec![0u32; n])?;
+            let result = self.pooled_filled_buffer(n * size_of::<u32>(), 0)?;
+            // Unretained references: texture and result are local and
+            // complete_command waits below before either is released.
             let cmd = self
                 .queue
-                .commandBuffer()
+                .commandBufferWithUnretainedReferences()
                 .ok_or_else(|| MetalError::new("singleton array", "command buffer"))?;
             let enc = cmd
                 .computeCommandEncoder()
@@ -215,10 +223,11 @@ impl NativeCompute {
             enc.dispatchThreads_threadsPerThreadgroup(size(n), size(width));
             enc.endEncoding();
             complete_command(&cmd)?;
-            Ok(
+            let output =
                 unsafe { std::slice::from_raw_parts(result.contents().cast::<u32>().as_ptr(), n) }
-                    .to_vec(),
-            )
+                    .to_vec();
+            self.release_pooled_buffer(result);
+            Ok(output)
         })
     }
 

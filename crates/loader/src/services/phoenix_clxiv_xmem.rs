@@ -252,9 +252,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return Ok(CallbackStart::Return(0));
         }
         let Some((entry, free)) = hooks(m)? else {
-            return Ok(CallbackStart::Return(default_alloc(
-                &host, m, a.rcx, a.rdx,
-            )));
+            return Ok(CallbackStart::Return(default_alloc(&host, m, a.rcx, a.rdx)));
         };
         // Allocation failures (unrepresentable size, full live table, a
         // callback already pending on this thread, a poisoned lock)

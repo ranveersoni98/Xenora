@@ -4,7 +4,7 @@ use super::ServicesState;
 use super::bink_container::{Cursor, Mode, Movie};
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const DLL: &str = "xenora_bink_fixture.dll";
@@ -35,16 +35,40 @@ fn n(v: u64, max: usize) -> R<usize> {
     }
 }
 fn put(m: &mut GuestMemory, p: u64, v: u64) -> R<()> {
-    check(m, p, 8, "write")?;
+    // No separate pre-validation: `write_u64` resolves the whole span
+    // before copying any byte, so an invalid pointer fails with the
+    // same INVALID and writes nothing, without a second resolver walk.
+    // The null-pointer rejection `check` applied is kept explicitly.
+    if p == 0 {
+        return Err(INVALID);
+    }
     m.write_u64(p, v).map_err(|_| INVALID)
 }
 fn out(m: &mut GuestMemory, p: u64, v: &[u64]) -> R<()> {
-    check(m, p, v.len() * 8, "write")?;
+    // Serialize into a stack buffer instead of a fresh `Vec` per call:
+    // every out-record here is at most eight qwords. Larger slices keep
+    // the previous heap path. As in `put`, the write itself validates
+    // the whole span before copying, and the null/empty rejections
+    // `check` applied are preserved.
+    if p == 0 || v.is_empty() {
+        return Err(INVALID);
+    }
+    if v.len() <= 8 {
+        let mut b = [0u8; 64];
+        for (i, x) in v.iter().enumerate() {
+            b[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
+        }
+        return m.write_bytes(p, &b[..v.len() * 8]).map_err(|_| INVALID);
+    }
     let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
     m.write_bytes(p, &b).map_err(|_| INVALID)
 }
 fn read(m: &GuestMemory, p: u64, len: usize) -> R<Vec<u8>> {
-    check(m, p, len, "read")?;
+    if p == 0 || len == 0 || p.checked_add(len as u64).is_none() {
+        return Err(INVALID);
+    }
+    // `read_bytes` validates before copying into the local buffer, so
+    // the separate pre-validation only repeated that walk.
     let mut b = vec![0; len];
     m.read_bytes(p, &mut b).map_err(|_| INVALID)?;
     Ok(b)
@@ -56,7 +80,10 @@ fn copy(m: &mut GuestMemory, p: u64, cap: u64, b: &[u8]) -> R<()> {
     if b.is_empty() {
         return Ok(());
     };
-    check(m, p, b.len(), "write")?;
+    if p == 0 {
+        return Err(INVALID);
+    }
+    // The write validates the destination span whole before copying.
     m.write_bytes(p, b).map_err(|_| INVALID)
 }
 
@@ -81,6 +108,10 @@ struct Playback {
     buffer: Option<(u64, usize)>,
     volumes: BTreeMap<u32, u32>,
     wave47_buffer: Option<Wave47Buffer>,
+    /// Reusable staging for external RGBA copies: sized once on first
+    /// use and kept at capacity, so a per-frame copy no longer
+    /// allocates (and zero-fills) a fresh full-frame buffer each call.
+    rgba_scratch: Vec<u8>,
     hbink: Option<u64>,
     open_flags: u32,
     last_frame: u32,
@@ -101,8 +132,10 @@ impl Playback {
         if self.cursor.mode() == Mode::Ended {
             return Err(EMPTY);
         }
+        // Validation only: the demux still walks every audio header,
+        // but no audio packet list is built to be thrown away.
         self.movie
-            .packets(self.cursor.position())
+            .video_packet(self.cursor.position())
             .map_err(|_| INVALID)?;
         self.packet = Some(self.stamp());
         self.last_frame = self.cursor.position() as u32 + 1;
@@ -175,6 +208,7 @@ impl State {
                 buffer: None,
                 volumes: BTreeMap::new(),
                 wave47_buffer: None,
+                rgba_scratch: Vec::new(),
                 hbink: if native { Some(handle) } else { None },
                 open_flags: flags,
                 last_frame: 0,
@@ -269,16 +303,24 @@ impl State {
     }
 }
 fn ids(m: &GuestMemory, p: u64, count: u64) -> R<Vec<u32>> {
-    let b = read(m, p, n(count, MAX_WORKERS)? * 4)?;
-    let values: Vec<u32> = b
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|x| u32::from_le_bytes(*x))
-        .collect();
-    if values.iter().copied().collect::<BTreeSet<_>>().len() != values.len() {
+    let count = n(count, MAX_WORKERS)?;
+    // At most MAX_WORKERS ids: read them into a stack buffer in one
+    // validated span instead of allocating a buffer (and, for the
+    // duplicate check, a `BTreeSet`) on every submit/stop/join call.
+    // The bounds/null/overflow rejection is the one `read` applied.
+    if p == 0 || p.checked_add((count * 4) as u64).is_none() {
         return Err(INVALID);
-    };
+    }
+    let mut b = [0u8; MAX_WORKERS * 4];
+    m.read_bytes(p, &mut b[..count * 4]).map_err(|_| INVALID)?;
+    let mut values = Vec::with_capacity(count);
+    for chunk in b[..count * 4].as_chunks::<4>().0 {
+        let value = u32::from_le_bytes(*chunk);
+        if values.contains(&value) {
+            return Err(INVALID);
+        }
+        values.push(value);
+    }
     Ok(values)
 }
 
@@ -556,14 +598,21 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
             let p = s.get(a.rcx)?;
             p.ready()?;
             let (dst, cap) = p.buffer.ok_or(INVALID)?;
-            let packets = p.movie.packets(p.cursor.position()).map_err(|_| INVALID)?;
+            // Video-only demux: same validation as `packets`, but no
+            // audio packet list is built for a call that copies video.
+            let video = p
+                .movie
+                .video_packet(p.cursor.position())
+                .map_err(|_| INVALID)?;
+            // Kept: this check guards the copy below, so an invalid
+            // out-pointer still fails before any packet byte is copied.
             check(m, a.rdx, 8, "write")?;
-            let end = dst.checked_add(packets.video.len() as u64).ok_or(INVALID)?;
+            let end = dst.checked_add(video.len() as u64).ok_or(INVALID)?;
             if a.rdx < end && dst < a.rdx + 8 {
                 return Err(INVALID);
             };
-            copy(m, dst, cap as u64, packets.video)?;
-            put(m, a.rdx, packets.video.len() as u64)
+            copy(m, dst, cap as u64, video)?;
+            put(m, a.rdx, video.len() as u64)
         }
         "AudioTrackInfo" => {
             let p = s.get(a.rcx)?;
@@ -670,11 +719,18 @@ fn wave37_key(movie: &Movie, frame: u32, flags: u32) -> R<u64> {
     }
     let frame = frame as usize - 1;
     let exclusive = flags & 128 != 0;
-    let previous = (0..=frame)
-        .rev()
-        .find(|&i| (!exclusive || i != frame) && movie.keyframe(i).unwrap_or(false));
-    let next = (frame..movie.frame_count())
-        .find(|&i| (!exclusive || i != frame) && movie.keyframe(i).unwrap_or(false));
+    // Binary searches over the movie's precomputed keyframe index;
+    // they select exactly the frames the previous linear scans found:
+    // the nearest key at-or-before (or strictly before, when exclusive)
+    // and at-or-after (strictly after, when exclusive) `frame`.
+    let keys = movie.keyframes();
+    let previous = keys
+        [..keys.partition_point(|&k| (k as usize) < frame || (!exclusive && k as usize == frame))]
+        .last();
+    let previous = previous.map(|&i| i as usize);
+    let next = keys
+        .get(keys.partition_point(|&k| (k as usize) < frame || (exclusive && k as usize == frame)))
+        .map(|&i| i as usize);
     let selected = match flags & 3 {
         0 => previous,
         1 => next,
@@ -1096,26 +1152,42 @@ fn wave47_register_frame(p: &mut Playback, m: &GuestMemory, desc: u64) -> R<u64>
     });
     Ok(0)
 }
-fn wave47_copy_rgba(p: &Playback, m: &mut GuestMemory, src: u64, len: u64) -> R<u64> {
+fn wave47_copy_rgba(p: &mut Playback, m: &mut GuestMemory, src: u64, len: u64) -> R<u64> {
     p.idle()?;
     p.ready()?;
     let dst = p.wave47_buffer.ok_or(INVALID)?;
     let (row, span) = wave47_layout(p.movie.width, p.movie.height, dst.pitch)?;
-    let packed = row.checked_mul(p.movie.height as usize).ok_or(INVALID)?;
+    let height = p.movie.height as usize;
+    let packed = row.checked_mul(height).ok_or(INVALID)?;
     if len != packed as u64 || span != dst.span {
         return Err(INVALID);
     }
     if !wave47_disjoint(src, packed, dst.address, span) {
         return Err(INVALID);
     }
-    // Snapshot source and prevalidate every destination row before committing.
-    let data = read(m, src, packed)?;
+    // Snapshot the source into the playback's reusable scratch (grown
+    // once, then kept at capacity) and prevalidate every destination
+    // row before committing, exactly as the previous fresh-buffer
+    // version did. Reading into scratch has no guest-visible effect,
+    // so it can happen before the destination row checks; the
+    // destination is still untouched unless every row validates.
+    if src == 0 {
+        return Err(INVALID);
+    }
+    if p.rgba_scratch.len() < packed {
+        p.rgba_scratch.resize(packed, 0);
+    }
+    let (data, dst_address, pitch) = {
+        let scratch = &mut p.rgba_scratch[..packed];
+        m.read_bytes(src, scratch).map_err(|_| INVALID)?;
+        (scratch, dst.address, dst.pitch)
+    };
     check(m, dst.address, span, "write")?;
-    for y in 0..p.movie.height as usize {
-        check(m, dst.address + (y * dst.pitch) as u64, row, "write")?;
+    for y in 0..height {
+        check(m, dst_address + (y * pitch) as u64, row, "write")?;
     }
     for (y, pixels) in data.chunks_exact(row).enumerate() {
-        m.write_bytes(dst.address + (y * dst.pitch) as u64, pixels)
+        m.write_bytes(dst_address + (y * pitch) as u64, pixels)
             .map_err(|_| INVALID)?;
     }
     Ok(0)
@@ -1388,7 +1460,11 @@ fn wave48_sync(p: &Playback, m: &mut GuestMemory) -> R<()> {
     for (i, v) in wave48_prefix(p).iter().enumerate() {
         b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    check(m, addr, W48_HBINK_PREFIX, "write")?;
+    // The write validates the span whole before copying, so the
+    // previous separate pre-validation only repeated that resolver
+    // walk on every (possibly polled) control call. The prefix is
+    // still rewritten on every call, preserving the exact failure
+    // behaviour for an unmapped HBINK address.
     m.write_bytes(addr, &b).map_err(|_| INVALID)
 }
 fn wave48_sync_handle(s: &State, handle: u64, m: &mut GuestMemory) -> R<()> {
@@ -1423,6 +1499,16 @@ fn wave48_ansi_name(bytes: &[u8]) -> Option<String> {
 fn wave48_read_name(m: &GuestMemory, addr: u64) -> Option<String> {
     if addr == 0 {
         return None;
+    }
+    // Fast path: one validated 260-byte read instead of up to 260
+    // single-byte reads. When the name ends near an unmapped page
+    // the bulk read fails where the byte loop would have stopped at
+    // the NUL first, so fall back to the byte loop, which reproduces
+    // the original result exactly (including `None` on the first
+    // unreadable byte before any NUL).
+    let mut bulk = [0u8; 260];
+    if m.read_bytes(addr, &mut bulk).is_ok() {
+        return wave48_ansi_name(&bulk);
     }
     let mut bytes = Vec::new();
     for i in 0..260u64 {

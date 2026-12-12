@@ -81,6 +81,12 @@ pub struct Scheduler {
     // differs from the one at its last retry, a wait deadline is due, or no
     // thread can run (forced pass before `idle`, preserving deadlock checks).
     wake_last_tried: Mutex<std::collections::BTreeMap<u32, u64>>,
+    // Title-watchdog feeder (see `WatchdogFeedState` below): enabled unless
+    // `XENORA_WATCHDOG_FEED=0`. The heartbeat VA itself is resolved per run
+    // in `run_with_engine`, gated on the same trap bytes `cix_snapshot`
+    // checks, so a different title build never feeds unrelated data.
+    watchdog_feeding: bool,
+    watchdog_feed: Mutex<WatchdogFeedState>,
 }
 
 /// Flat-counter episode tracked across `cix_snapshot` samples for the
@@ -189,6 +195,266 @@ fn parse_stall_threshold_s(cix_trace: bool, raw: Option<&str>) -> u64 {
     }
     raw.and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(20)
+}
+
+// `os_signpost` (Instruments) intervals for `turn` and the nested
+// `pump_graphics` call, gated by the existing scheduler trace flag
+// (`cix_trace`, `XENORA_CIX_SCHED_TRACE`, latched in `Scheduler::new`):
+// with it off, `begin` short-circuits before any FFI, log creation, or
+// id generation. With it on, one process-lifetime log handle (category
+// `DynamicTracing`, so `os_signpost_enabled` is true only while
+// Instruments records) is cached in a `OnceLock`, and each interval pays
+// exactly one `os_signpost_enabled` check at BEGIN; END reuses the
+// stored active flag. Turn intervals are strictly serial — one host
+// thread runs the `run_with_engine` loop and `pump_graphics` is only
+// called from `turn` — so both use `OS_SIGNPOST_ID_EXCLUSIVE` instead of
+// generating an id. Targets without the macOS signpost ABI get a no-op
+// interval of the same shape.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[used]
+static SCHEDULER_SIGNPOST_DSO: u8 = 0;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    fn _os_log_create(
+        dso: *mut std::ffi::c_void,
+        subsystem: *const std::ffi::c_char,
+        category: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_void;
+    fn os_signpost_enabled(log: *mut std::ffi::c_void) -> bool;
+    fn _os_signpost_emit_with_name_impl(
+        dso: *mut std::ffi::c_void,
+        log: *mut std::ffi::c_void,
+        signpost_type: u8,
+        signpost_id: u64,
+        name: *const std::ffi::c_char,
+        format: *const std::ffi::c_char,
+        buf: *mut u8,
+        size: u32,
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const SCHEDULER_SIGNPOST_EXCLUSIVE: u64 = 0xEEEE_B0B5_B2B2_EEEE;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const SCHEDULER_SIGNPOST_INTERVAL_BEGIN: u8 = 1;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const SCHEDULER_SIGNPOST_INTERVAL_END: u8 = 2;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn scheduler_signpost_log() -> *mut std::ffi::c_void {
+    // Stored as an address: raw pointers are neither `Send` nor `Sync`
+    // for the `OnceLock`, while `os_log_t` handles are thread-safe and
+    // this one is process-lifetime.
+    static LOG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| unsafe {
+        _os_log_create(
+            &raw const SCHEDULER_SIGNPOST_DSO as *mut std::ffi::c_void,
+            c"org.xenora.app".as_ptr(),
+            c"DynamicTracing".as_ptr(),
+        ) as usize
+    }) as *mut std::ffi::c_void
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn scheduler_signpost_emit(signpost_type: u8, name: &std::ffi::CStr) {
+    // SAFETY: the log handle is process-lifetime, `name` is a
+    // `&'static CStr`, and the empty format carries no arguments. The
+    // buffer replicates the SDK macro's no-argument form exactly:
+    // `__builtin_os_log_format_buffer_size("")` is 2 and the packed
+    // bytes for an empty format are `00 00`, so a zeroed buffer passed
+    // with size 2 matches `OS_LOG_CALL_WITH_FORMAT_NAME`. (A null buffer
+    // with size 0 traps inside libsystem even while signposts are
+    // enabled; the zeroed 2-byte form survives in both states.)
+    let mut buf = [0u64; 1];
+    unsafe {
+        _os_signpost_emit_with_name_impl(
+            &raw const SCHEDULER_SIGNPOST_DSO as *mut std::ffi::c_void,
+            scheduler_signpost_log(),
+            signpost_type,
+            SCHEDULER_SIGNPOST_EXCLUSIVE,
+            name.as_ptr(),
+            c"".as_ptr(),
+            buf.as_mut_ptr().cast::<u8>(),
+            2,
+        );
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn scheduler_signpost_begin(name: &std::ffi::CStr) -> bool {
+    let log = scheduler_signpost_log();
+    // SAFETY: `log` is the process-lifetime handle from the cache above.
+    if log.is_null() || !unsafe { os_signpost_enabled(log) } {
+        return false;
+    }
+    scheduler_signpost_emit(SCHEDULER_SIGNPOST_INTERVAL_BEGIN, name);
+    true
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn scheduler_signpost_end(name: &std::ffi::CStr) {
+    scheduler_signpost_emit(SCHEDULER_SIGNPOST_INTERVAL_END, name);
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn scheduler_signpost_begin(_name: &std::ffi::CStr) -> bool {
+    false
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn scheduler_signpost_end(_name: &std::ffi::CStr) {}
+
+/// RAII `os_signpost` BEGIN/END pair; inactive unless the trace gate was
+/// on and signposts were enabled at `begin`.
+struct SchedulerSignpost {
+    name: &'static std::ffi::CStr,
+    active: bool,
+}
+
+impl SchedulerSignpost {
+    #[inline]
+    fn begin(enabled: bool, name: &'static std::ffi::CStr) -> Self {
+        Self {
+            name,
+            active: enabled && scheduler_signpost_begin(name),
+        }
+    }
+}
+
+impl Drop for SchedulerSignpost {
+    fn drop(&mut self) {
+        if self.active {
+            scheduler_signpost_end(self.name);
+        }
+    }
+}
+
+// Title-watchdog heartbeat feeder.
+//
+// The title ends itself (trap at `title+0x23cf683`, paired in crash
+// reports with `title+0x2215c35`) when its watchdog thread sees the
+// heartbeat qword at `title+0x71b6338` unchanged for 30 of its 1-second
+// looks — the value only the title's main loop advances. Slow first-run
+// host work (thousands of synchronous pipeline compilations, native fence
+// waits) keeps that loop still long enough to trip it even though the
+// host is making progress. This feeder increments the heartbeat every
+// 500 ms while host work is the reason the loop is still, mirroring the
+// reference model's pattern (feed while pipelines are queued/being made
+// or a title thread waits on one).
+//
+// Xenora feeds cooperatively at the top of the `run_with_engine` loop
+// rather than from a background thread: `GuestMemory` is owned by the
+// scheduler thread (its regions are host buffers behind `&mut`, not a
+// fixed host VA the title is mapped at), so no other thread may touch it.
+// Cooperative feeding is sufficient here because the watchdog itself is
+// guest code: it can only execute on a scheduler slice, clips inside one
+// host service call cannot be observed by it, and the feeder runs before
+// every turn dispatch — so however long a single host operation takes,
+// the watchdog's next slice always sees a heartbeat fed within the last
+// cadence while feed conditions held.
+//
+// Feed conditions, both observable by the scheduler without touching the
+// graphics layer: (a) the previous turn was host-dominated (≥10 ms of
+// wall time for at most one quantum of guest instructions — pipeline
+// creation, graphics pumps, native waits), or (b) any guest thread is
+// currently blocked in a wait (fence/pipeline waits park the waiter while
+// the host progresses it). Neither condition alone feeds: the heartbeat
+// must also have been static for a full cadence, so a guest main loop
+// that is advancing the heartbeat itself is never written to, and a
+// static heartbeat with neither condition (guest code spinning or hung
+// with no host work outstanding) is deliberately not fed, leaving the
+// title's own watchdog — and the scheduler's deadlock outcome — intact.
+//
+// The VA and trap-byte gate are exactly the ones `cix_snapshot` already
+// uses to read this qword (called out there as reference-measured
+// offsets); the constants below duplicate the literals there so this
+// feeder stays out of that function's region.
+const WATCHDOG_TRAP_OFFSET: u64 = 0x23cf683;
+const WATCHDOG_HEARTBEAT_OFFSET: u64 = 0x71b6338;
+const WATCHDOG_TRAP_BYTES: [u8; 11] = [
+    0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d,
+];
+/// Cadence between heartbeat increments while feeding (the watchdog
+/// samples once a second and tolerates 30 unchanged looks, so 500 ms
+/// keeps it unambiguously fed).
+const WATCHDOG_FEED_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// Previous-turn wall time at or above which the turn counts as
+/// host-dominated ("host busy") for feed condition (a).
+const WATCHDOG_SLOW_TURN: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Resolve the title watchdog heartbeat VA for this run: `main_image`
+/// base plus the verified offset, only when the trap instruction at
+/// `+0x23cf683` matches this build byte for byte (the same gate as
+/// `cix_snapshot`); `None` for any other build, which leaves the feeder
+/// dormant for the whole run.
+fn watchdog_heartbeat_va(memory: &GuestMemory) -> Option<u64> {
+    let main = memory.main_image?;
+    let trap = main.base.saturating_add(WATCHDOG_TRAP_OFFSET);
+    let mut trap_bytes = [0u8; 11];
+    (memory.read_bytes(trap, &mut trap_bytes).is_ok() && trap_bytes == WATCHDOG_TRAP_BYTES)
+        .then(|| main.base.saturating_add(WATCHDOG_HEARTBEAT_OFFSET))
+}
+
+/// Feeding state tracked across `run_with_engine` iterations. `observe`
+/// is pure (sample and conditions in, value to write out) so the cadence
+/// logic is unit-testable without guest memory.
+#[derive(Default)]
+struct WatchdogFeedState {
+    prev_heartbeat: Option<u64>,
+    static_since: Option<std::time::Instant>,
+    /// The value this feeder last wrote; seeing it again means "still
+    /// static", not "the guest advanced", so our own increments never
+    /// reset the static clock.
+    last_fed_value: Option<u64>,
+    last_fed_at: Option<std::time::Instant>,
+    /// End of the current host-busy latch: refreshed by every busy
+    /// observation, expiring one cadence after the last one.
+    busy_until: Option<std::time::Instant>,
+    feeds: u64,
+    announced: bool,
+}
+
+impl WatchdogFeedState {
+    /// Sample the heartbeat at `now`. `host_busy_now` is feed condition
+    /// (a) or (b) holding at this iteration. Returns the value to store
+    /// (`heartbeat + 1`, wrapping) when a feed is due.
+    fn observe(
+        &mut self,
+        now: std::time::Instant,
+        heartbeat: u64,
+        host_busy_now: bool,
+    ) -> Option<u64> {
+        if host_busy_now {
+            self.busy_until = Some(now + WATCHDOG_FEED_INTERVAL);
+        }
+        let guest_advanced = self.prev_heartbeat.is_some_and(|prev| prev != heartbeat)
+            && self.last_fed_value != Some(heartbeat);
+        self.prev_heartbeat = Some(heartbeat);
+        if guest_advanced || self.static_since.is_none() {
+            // The guest moved the heartbeat itself (or this is the first
+            // sample): the static clock starts now and nothing is fed.
+            self.static_since = Some(now);
+            self.last_fed_value = None;
+            return None;
+        }
+        let busy = self.busy_until.is_some_and(|until| now <= until);
+        let static_since = self.static_since?;
+        if !busy || now.duration_since(static_since) < WATCHDOG_FEED_INTERVAL {
+            return None;
+        }
+        if self
+            .last_fed_at
+            .is_some_and(|at| now.duration_since(at) < WATCHDOG_FEED_INTERVAL)
+        {
+            return None;
+        }
+        let new_value = heartbeat.wrapping_add(1);
+        self.last_fed_value = Some(new_value);
+        self.last_fed_at = Some(now);
+        self.feeds = self.feeds.saturating_add(1);
+        Some(new_value)
+    }
 }
 
 enum Turn {
@@ -313,6 +579,8 @@ impl Scheduler {
             cix_steps: Mutex::new(std::collections::BTreeMap::new()),
             interpreter_exit: Mutex::new(None),
             wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
+            watchdog_feeding: std::env::var("XENORA_WATCHDOG_FEED").ok().as_deref() != Some("0"),
+            watchdog_feed: Mutex::new(WatchdogFeedState::default()),
         }
     }
 
@@ -382,6 +650,15 @@ impl Scheduler {
         self.bump_wake_generation();
         let mut cix_last = std::time::Instant::now();
         let mut cix_sample = 0usize;
+        // Title-watchdog feeder (see `WatchdogFeedState`): resolved once
+        // per run from this build's trap bytes; the loop below feeds it
+        // before every turn dispatch while host work holds the title's
+        // main loop still.
+        let watchdog_va = self
+            .watchdog_feeding
+            .then(|| watchdog_heartbeat_va(memory))
+            .flatten();
+        let mut last_turn_duration = std::time::Duration::ZERO;
         if self.cix_trace {
             self.cix_steps.lock().expect("CIX counters").clear();
             eprintln!(
@@ -390,6 +667,7 @@ impl Scheduler {
             );
         }
         while report.instructions < budget {
+            self.feed_watchdog(memory, watchdog_va, last_turn_duration);
             if self.cix_trace {
                 cix_sample = cix_sample.wrapping_add(1);
                 if cix_sample % 256 == 0 && cix_last.elapsed().as_secs() >= 1 {
@@ -397,6 +675,7 @@ impl Scheduler {
                     cix_last = std::time::Instant::now();
                 }
             }
+            let turn_started = std::time::Instant::now();
             match self.turn(engine, memory, main_id, budget, &mut report) {
                 Turn::Continue => {}
                 Turn::Stop(outcome) => {
@@ -404,12 +683,21 @@ impl Scheduler {
                     break;
                 }
             }
+            last_turn_duration = turn_started.elapsed();
         }
         if report.outcome == Outcome::BudgetExhausted && self.all_ended() {
             report.outcome = Outcome::AllThreadsExited;
         }
         if self.cix_trace {
             self.cix_snapshot("stop", main_id, &report, memory);
+        }
+        let feeds = self
+            .watchdog_feed
+            .lock()
+            .expect("watchdog feed state")
+            .feeds;
+        if feeds > 0 {
+            eprintln!("[xenora-watchdog] fed the title heartbeat {feeds} times during this run");
         }
         let continues = report.outcome == Outcome::BudgetExhausted;
         self.state
@@ -426,6 +714,7 @@ impl Scheduler {
         budget: usize,
         report: &mut ScheduleReport,
     ) -> Turn {
+        let _signpost = SchedulerSignpost::begin(self.cix_trace, c"scheduler_turn");
         // Thread notifications run on their own thread, but retain exclusive
         // scheduler turns until the module catalog can accept transitions.
         let notifying = engine
@@ -570,6 +859,7 @@ impl Scheduler {
     /// frees the cell) drops the entry instead of publishing into freed
     /// guest memory.
     fn pump_graphics(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
+        let _signpost = SchedulerSignpost::begin(self.cix_trace, c"pump_graphics");
         let snapshot = self.state.scheduler_fence_cell_snapshot();
         let mut graphics = self.state.graphics.lock().expect("guest graphics state");
         let frame_pending = graphics.frame_pending_submissions();
@@ -763,6 +1053,51 @@ impl Scheduler {
 
     fn bump_wake_generation(&self) {
         self.state.hooks.bump_wake_generation();
+    }
+
+    /// Whether any guest thread is currently parked in a wait (feed
+    /// condition (b): fence/pipeline waits the host progresses via pumps
+    /// and wake passes while their owner stays still).
+    fn any_blocked(&self) -> bool {
+        let table = self.state.threads.lock().expect("guest thread table");
+        table
+            .threads
+            .values()
+            .any(|thread| thread.suspend == 0 && matches!(thread.run, RunState::Blocked(_)))
+    }
+
+    /// Feed the title watchdog heartbeat if due (see
+    /// `WatchdogFeedState`): sampled and written before every turn
+    /// dispatch from the `run_with_engine` loop. `host_busy` is the
+    /// previous turn having been host-dominated (≥ `WATCHDOG_SLOW_TURN`:
+    /// pipeline compilation and other synchronous host work inside a
+    /// service call) or any thread currently blocked in a wait. A no-op
+    /// when feeding is disabled, the build did not verify, or the
+    /// heartbeat sample cannot be read.
+    fn feed_watchdog(
+        &self,
+        memory: &mut GuestMemory,
+        heartbeat_va: Option<u64>,
+        last_turn_duration: std::time::Duration,
+    ) {
+        if !self.watchdog_feeding {
+            return;
+        }
+        let Some(va) = heartbeat_va else { return };
+        let Ok(sample) = memory.read_u64(va) else {
+            return;
+        };
+        let host_busy = last_turn_duration >= WATCHDOG_SLOW_TURN || self.any_blocked();
+        let mut state = self.watchdog_feed.lock().expect("watchdog feed state");
+        if let Some(new_value) = state.observe(std::time::Instant::now(), sample, host_busy)
+            && memory.write_u64(va, new_value).is_ok()
+            && !state.announced
+        {
+            state.announced = true;
+            eprintln!(
+                "[xenora-watchdog] feeding the title heartbeat at {va:#x} every 500ms while host work (pipeline compilation or blocked waits) keeps the title's main loop still; XENORA_WATCHDOG_FEED=0 disables"
+            );
+        }
     }
 
     /// Record a service signal made since the last sample: object releases,
@@ -1390,5 +1725,77 @@ mod stall_tests {
         assert!(observe(&mut state, at(t0, 100), 120, 0, 0, 0, 5).is_none());
         assert!(observe(&mut state, at(t0, 105), 130, 0, 0, 0, 5).is_none());
         assert!(observe(&mut state, at(t0, 110), 140, 0, 0, 0, 5).is_some());
+    }
+}
+
+#[cfg(test)]
+mod watchdog_feed_tests {
+    use super::WatchdogFeedState;
+    use std::time::{Duration, Instant};
+
+    fn at(base: Instant, millis: u64) -> Instant {
+        base + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn feeds_at_500ms_cadence_while_static_and_busy() {
+        let t0 = Instant::now();
+        let mut state = WatchdogFeedState::default();
+        // First sample only starts the static clock.
+        assert_eq!(state.observe(t0, 100, true), None);
+        assert_eq!(state.observe(at(t0, 499), 100, true), None);
+        assert_eq!(state.observe(at(t0, 500), 100, true), Some(101));
+        // Our own increment (101) is not a guest advance, and the cadence
+        // gate holds the next feed for a full interval.
+        assert_eq!(state.observe(at(t0, 900), 101, true), None);
+        assert_eq!(state.observe(at(t0, 1000), 101, true), Some(102));
+        assert_eq!(state.feeds, 2);
+    }
+
+    #[test]
+    fn never_feeds_while_the_guest_is_advancing_the_heartbeat() {
+        let t0 = Instant::now();
+        let mut state = WatchdogFeedState::default();
+        assert_eq!(state.observe(t0, 100, true), None);
+        assert_eq!(state.observe(at(t0, 600), 200, true), None);
+        assert_eq!(state.observe(at(t0, 1200), 300, true), None);
+        assert_eq!(state.feeds, 0);
+    }
+
+    #[test]
+    fn static_heartbeat_without_host_work_is_not_fed() {
+        let t0 = Instant::now();
+        let mut state = WatchdogFeedState::default();
+        assert_eq!(state.observe(t0, 100, false), None);
+        assert_eq!(state.observe(at(t0, 10_000), 100, false), None);
+        assert_eq!(state.feeds, 0);
+        // Host work starting later feeds immediately: the heartbeat has
+        // already been static far past one cadence.
+        assert_eq!(state.observe(at(t0, 10_001), 100, true), Some(101));
+    }
+
+    #[test]
+    fn busy_latch_expires_one_cadence_after_the_last_busy_observation() {
+        let t0 = Instant::now();
+        let mut state = WatchdogFeedState::default();
+        assert_eq!(state.observe(t0, 100, true), None);
+        assert_eq!(state.observe(at(t0, 600), 100, true), Some(101));
+        // Latch ran to t0+1100; past it, with no busy observation, the
+        // cadence alone does not feed.
+        assert_eq!(state.observe(at(t0, 1200), 101, false), None);
+        assert_eq!(state.observe(at(t0, 5_000), 101, false), None);
+        assert_eq!(state.feeds, 1);
+    }
+
+    #[test]
+    fn guest_advance_after_feeding_restarts_the_static_clock() {
+        let t0 = Instant::now();
+        let mut state = WatchdogFeedState::default();
+        assert_eq!(state.observe(t0, 100, true), None);
+        assert_eq!(state.observe(at(t0, 600), 100, true), Some(101));
+        // The guest resumes and writes its own time.
+        assert_eq!(state.observe(at(t0, 700), 5_000, true), None);
+        assert_eq!(state.observe(at(t0, 1_100), 5_000, true), None);
+        assert_eq!(state.observe(at(t0, 1_200), 5_000, true), Some(5_001));
     }
 }

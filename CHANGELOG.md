@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added guest MONITORX, MWAITX, RDPRU, RDPID and both immediate and register forms of SSE4a EXTRQ and INSERTQ to the interpreter and ARM64 translator. MONITORX is a hint. PAUSE and MWAITX end scheduled translation slices early. RDPRU approximates counters with host monotonic time and RDPID returns processor zero. Guest CPUID feature bits remain unchanged.
+
 - Fixed guest DirectStorage queues so unsupported or invalid requests report failure through status markers. Full queues drain to make room, repeated status indices are accepted, and unavailable fences or missing markers no longer stop later work. Queue settings and nonzero staging sizes are clamped. File worker panics become failed requests.
 
 - Changed guest audio setup to use packed XDsp, ACP and XApu records. DSP tickets, registered ACP messages and XApu results complete synchronously. XApu supports guest result events and PCM pitch conversion. Spatial audio setup returns a live stream object. Opus outputs silence, DSP uses dry audio or silence, and SHAPE graphs and spatial rendering are not executed.

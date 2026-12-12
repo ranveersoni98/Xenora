@@ -1439,11 +1439,82 @@ impl Emitter<'_> {
         self.store_reg(insn.reg, insn.size, X12);
     }
 
+    fn sse4a_field(&mut self, insn: &Insn) {
+        let Some(RmOperand::Reg(src)) = insn.rm else {
+            unreachable!("register-only SSE4a")
+        };
+        let dst = if insn.encoding == Encoding::RmImmXmm {
+            src.index
+        } else {
+            insn.reg.index
+        };
+        let insert = insn.op == Op::Insertq;
+        self.asm.ldr_uoff_64(X9, X19, xmm_offset(dst));
+        if insn.encoding == Encoding::XmmRm {
+            self.asm
+                .ldr_uoff_64(X10, X19, xmm_offset(src.index) + if insert { 8 } else { 0 });
+        } else {
+            self.asm.load_imm_64(X10, insn.imm);
+        }
+        // ARM64 variable shifts use the low six bits. Shifting all ones
+        // right by -length modulo 64 also handles length zero (all bits).
+        self.asm.lsr_imm_64(X11, X10, 8);
+        self.asm.sub_reg_64(X12, XZR, X10);
+        self.asm.load_imm_64(X13, u64::MAX);
+        self.asm.lsrv(X13, X13, X12, true);
+        if insert {
+            self.asm.ldr_uoff_64(X14, X19, xmm_offset(src.index));
+            self.asm.and_reg_64(X14, X14, X13);
+            self.asm.lslv_64(X14, X14, X11);
+            self.asm.lslv_64(X13, X13, X11);
+            self.asm.mvn_64(X13, X13);
+            self.asm.and_reg_64(X9, X9, X13);
+            self.asm.orr_reg_64(X9, X9, X14);
+        } else {
+            self.asm.lsrv(X9, X9, X11, true);
+            self.asm.and_reg_64(X9, X9, X13);
+        }
+        self.store_halves(dst, X9, XZR);
+    }
+
     /// Lower an instruction accepted by [`is_native`].
     fn lower(&mut self, insn: &Insn, completed: usize, live: u8) {
         let flags = live & insn.op.flags_written() != 0;
         match insn.op {
-            Op::Nop | Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
+            Op::Pause | Op::Mwaitx => {
+                self.asm.load_imm_64(X9, insn.next_rip());
+                self.asm.str_uoff_64(X9, X19, RIP_OFFSET);
+                self.asm.load_imm_64(X9, 1);
+                self.asm.str_uoff_64(
+                    X9,
+                    X20,
+                    std::mem::offset_of!(BlockContext, wait_hint) as u32,
+                );
+            }
+            Op::Rdpid => {
+                let Some(RmOperand::Reg(dst)) = insn.rm else {
+                    unreachable!("register-only RDPID")
+                };
+                self.asm.str_uoff_64(XZR, X19, reg_offset(dst.index));
+            }
+            Op::Rdpru => {
+                self.asm
+                    .ldr_uoff_32(X1, X19, reg_offset(Register::Rcx as u8));
+                self.call_helper(rdpru_helper as *const () as u64);
+                self.asm.lsr_imm_64(X9, X0, 32);
+                self.asm.mov_reg_32(X10, X0);
+                self.asm
+                    .str_uoff_64(X9, X19, reg_offset(Register::Rdx as u8));
+                self.asm
+                    .str_uoff_64(X10, X19, reg_offset(Register::Rax as u8));
+            }
+            Op::Extrq | Op::Insertq => self.sse4a_field(insn),
+            Op::Nop
+            | Op::Monitorx
+            | Op::Prefetchnta
+            | Op::Prefetcht0
+            | Op::Prefetcht1
+            | Op::Prefetcht2 => {}
             // x86 LFENCE/SFENCE differ in which access classes they order.
             // A full inner-shareable ARM64 barrier is deliberately stronger
             // than either and is the same barrier MFENCE needs. Keeping one
@@ -1737,7 +1808,10 @@ mod inline_load_tests {
     #[test]
     fn inline_load_size_accepts_plain_base_plus_displacement_loads() {
         // mov rcx, [rax+8]
-        assert_eq!(inline_load_size(&decode_one(&[0x48, 0x8B, 0x48, 0x08])), Some(8));
+        assert_eq!(
+            inline_load_size(&decode_one(&[0x48, 0x8B, 0x48, 0x08])),
+            Some(8)
+        );
         // mov eax, [rax]
         assert_eq!(inline_load_size(&decode_one(&[0x8B, 0x00])), Some(4));
         // mov ax, [rax]
@@ -1791,4 +1865,3 @@ mod inline_load_tests {
         assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
     }
 }
-

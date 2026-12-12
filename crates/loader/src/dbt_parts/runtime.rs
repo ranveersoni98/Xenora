@@ -52,6 +52,8 @@ struct BlockContext {
     fast_guest_end: u64,
     fast_host_base: u64,
     fast_epoch: u64,
+    /// A translated PAUSE or MWAITX ended this chain.
+    wait_hint: u64,
 }
 
 const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
@@ -697,6 +699,10 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
     }
 }
 
+extern "C" fn rdpru_helper(_ctx: *mut BlockContext, selector: u32) -> u64 {
+    x86_exec::rdpru_count(selector)
+}
+
 extern "C" fn set_exit_reason_helper(ctx: *mut BlockContext, code: u64) {
     unsafe {
         if code == 1 && (*ctx).exit_reason.is_none() {
@@ -730,6 +736,7 @@ mod fast_load_probe_tests {
             fast_guest_end: 0,
             fast_host_base: 0,
             fast_epoch: 0,
+            wait_hint: 0,
         }
     }
 

@@ -1031,7 +1031,51 @@ pub fn execute(
             next = read_mem(memory, sp, 8)?;
             cpu.gpr[RSP] = sp.wrapping_add(8).wrapping_add(insn.imm);
         }
-        Op::Nop => {}
+        // MONITORX does not arm a host monitor. MWAITX can return spuriously.
+        Op::Nop | Op::Monitorx | Op::Mwaitx | Op::Pause => {}
+        Op::Rdpru => {
+            let count = rdpru_count(cpu.gpr[RCX] as u32);
+            cpu.gpr[RAX] = u64::from(count as u32);
+            cpu.gpr[RDX] = count >> 32;
+        }
+        Op::Rdpid => {
+            let RmOperand::Reg(dst) = rm_operand(insn)? else {
+                return Err(ExitReason::IllegalInstruction(0xc7));
+            };
+            // One synthetic processor, consistent with RDTSCP's TSC_AUX.
+            cpu.gpr[dst.index as usize] = 0;
+        }
+        Op::Extrq | Op::Insertq => {
+            let RmOperand::Reg(rm) = rm_operand(insn)? else {
+                return Err(ExitReason::IllegalInstruction(0x0f));
+            };
+            let dst = if insn.encoding == Encoding::RmImmXmm {
+                rm
+            } else {
+                insn.reg
+            };
+            let original = cpu.xmm[dst.index as usize] as u64;
+            let source = cpu.xmm[rm.index as usize];
+            let control = match (insn.encoding, insn.op) {
+                (Encoding::XmmRm, Op::Insertq) => (source >> 64) as u64,
+                (Encoding::XmmRm, _) => source as u64,
+                _ => insn.imm,
+            };
+            let shift = (control >> 8) & 63;
+            let width = control & 63;
+            let mask = if width == 0 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            // Truncate fields crossing bit 63 and zero the undefined high XMM lane.
+            let result = if insn.op == Op::Extrq {
+                (original >> shift) & mask
+            } else {
+                (original & !(mask << shift)) | (((source as u64) & mask) << shift)
+            };
+            cpu.xmm[dst.index as usize] = u128::from(result);
+        }
         // Every load and store of an instruction completes before the next
         // instruction starts, on one host thread, so guest accesses are already
         // totally ordered and a fence has nothing further to enforce.
@@ -1238,6 +1282,16 @@ pub fn execute(
     Ok(None)
 }
 
+/// Approximate both MPERF and APERF with the host monotonic performance
+/// counter. This is independent of the deterministic guest TSC.
+pub(crate) fn rdpru_count(selector: u32) -> u64 {
+    use crate::services::{Clock, SystemClock};
+    match selector {
+        0 | 1 => SystemClock.performance_count(),
+        _ => 0,
+    }
+}
+
 /// CMPXCHG8B, and CMPXCHG16B under REX.W (Intel SDM Vol. 2A,
 /// CMPXCHG8B/CMPXCHG16B). The memory operand holds two halves of the operand
 /// size. It is compared with rDX:rAX and replaced by rCX:rBX when they match;
@@ -1378,13 +1432,99 @@ mod phoenix_v25_clzero_tests {
             &[0x66, 0x0f, 1, 0xfc],
             &[0x64, 0x0f, 1, 0xfc],
             &[0x48, 0x0f, 1, 0xfc],
-            &[0x0f, 1, 0xfb],
-            &[0x0f, 1, 0xfd],
+            &[0x0f, 1, 0xfe],
             &[0x0f, 1, 0x3c],
         ] {
             assert!(decode_bytes(code).is_err(), "unexpected form {code:02x?}");
         }
         assert!(decode_bytes(&[0x0f, 1]).is_err());
+    }
+
+    #[test]
+    fn zen_waits_and_processor_id_preserve_unrelated_state() {
+        for (bytes, op) in [
+            (&[0x0f, 1, 0xfa][..], Op::Monitorx),
+            (&[0x0f, 1, 0xfb], Op::Mwaitx),
+            (&[0xf3, 0x90], Op::Pause),
+            (&[0xf3, 0x41, 0x0f, 0xc7, 0xf9], Op::Rdpid),
+        ] {
+            let insn = decode_bytes(bytes).unwrap();
+            assert_eq!(insn.op, op);
+            let mut cpu = CpuState::new(0x1000, 0);
+            cpu.gpr.fill(u64::MAX);
+            cpu.flags.cf = true;
+            let mut expected = cpu.clone();
+            expected.rip += bytes.len() as u64;
+            if op == Op::Rdpid {
+                expected.gpr[9] = 0;
+            }
+            assert_eq!(execute(&mut cpu, &mut GuestMemory::new(), &insn), Ok(None));
+            assert_eq!(cpu, expected);
+        }
+        assert_eq!(cpuid(0x8000_0001, 0)[2] & ((1 << 6) | (1 << 29)), 0);
+        for code in [
+            &[0x0f, 0xc7, 0xf8][..],
+            &[0xf3, 0x0f, 0xc7, 0x38],
+            &[0xf0, 0x0f, 1, 0xfb],
+            &[0x66, 0x0f, 0x78, 0xc8, 1, 2],
+            &[0xf2, 0x0f, 0x79, 0],
+            &[0x66, 0x0f, 0x78, 0xc0, 1],
+        ] {
+            assert!(decode_bytes(code).is_err(), "{code:x?}");
+        }
+    }
+
+    #[test]
+    fn zen_rdpru_counter_and_unknown_selector() {
+        use crate::services::{Clock, SystemClock};
+        let insn = decode_bytes(&[0x0f, 1, 0xfd]).unwrap();
+        assert_eq!(insn.op, Op::Rdpru);
+        for selector in [0, 1, 2] {
+            let mut cpu = CpuState::new(0x1000, 0);
+            cpu.gpr.fill(u64::MAX);
+            cpu.gpr[RCX] = selector;
+            let before = SystemClock.performance_count();
+            execute(&mut cpu, &mut GuestMemory::new(), &insn).unwrap();
+            let after = SystemClock.performance_count();
+            assert_eq!(cpu.gpr[RCX], selector);
+            assert!(cpu.gpr[RAX] <= u32::MAX as u64 && cpu.gpr[RDX] <= u32::MAX as u64);
+            let count = cpu.gpr[RAX] | (cpu.gpr[RDX] << 32);
+            if selector < 2 {
+                assert!((before..=after).contains(&count));
+            } else {
+                assert_eq!(count, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn zen_sse4a_field_controls() {
+        for (code, src, expected) in [
+            (&[0x66, 0x0f, 0x78, 0xc3, 4, 8][..], 0, 0xb),
+            (&[0x66, 0x0f, 0x79, 0xd9], 0x0804, 0xb),
+            (&[0xf2, 0x0f, 0x78, 0xd9, 4, 8], 5, 0xa5cd),
+            (&[0xf2, 0x0f, 0x79, 0xd9], (0x0804u128 << 64) | 5, 0xa5cd),
+            (
+                &[0xf2, 0x0f, 0x78, 0xd9, 0, 0],
+                u64::MAX as u128,
+                u64::MAX as u128,
+            ),
+        ] {
+            let mut cpu = CpuState::new(0x1000, 0);
+            cpu.xmm[3] = (1 << 127) | 0xabcd;
+            cpu.xmm[1] = src;
+            cpu.ymm_high[3] = 123;
+            let mut wanted = cpu.clone();
+            wanted.rip += code.len() as u64;
+            wanted.xmm[3] = expected;
+            execute(
+                &mut cpu,
+                &mut GuestMemory::new(),
+                &decode_bytes(code).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cpu, wanted);
+        }
     }
 
     #[test]

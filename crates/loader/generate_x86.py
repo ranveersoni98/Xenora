@@ -50,7 +50,7 @@ FLAGS = ["cf", "zf", "sf", "of", "pf", "af"]
 PREFIXES = {"", "66", "f3", "f2"}
 # Opcode table per opcode map and mandatory prefix. No other combination has a
 # table, so a form cannot use it.
-TABLES = {("1", ""): "ONE_BYTE", ("0f", ""): "TWO_BYTE", ("0f", "66"): "TWO_BYTE_66",
+TABLES = {("1", ""): "ONE_BYTE", ("1", "f3"): "ONE_BYTE_F3", ("0f", ""): "TWO_BYTE", ("0f", "66"): "TWO_BYTE_66",
           ("0f", "f3"): "TWO_BYTE_F3", ("0f", "f2"): "TWO_BYTE_F2",
           ("0f38", "66"): "THREE_BYTE_38_66", ("0f38", "f2"): "THREE_BYTE_38_F2",
           ("0f3a", "66"): "THREE_BYTE_3A_66", ("0f38", ""): "THREE_BYTE_38_NP"}
@@ -85,6 +85,9 @@ ENCS = {
     "xmm_rm": ("XmmRm", True, {""}),
     "rm_xmm": ("RmXmm", True, {""}),
     "xmm_rm_imm": ("XmmRmImm", True, {"ub"}),
+    # SSE4a encodes length then index. Decode both bytes as a little-endian word.
+    "xmm_rm_field": ("XmmRmImm", True, {"iw"}),
+    "rm_field": ("RmImmXmm", True, {"iw"}),
     # The operand size is that of the length registers.
     "xmm_rm_length": ("XmmRmLength", True, {"ub"}),
     "rm_xmm_imm": ("RmXmmImm", True, {"ub"}),
@@ -118,7 +121,7 @@ VEX_SRCS = {"v": 0, "b": 1, "w": 2, "d": 4, "q": 8, "x": 16, "": 255}
 # Encodings whose ModRM operand is the destination, so LOCK can apply to it.
 RM_DESTINATIONS = {"rm_reg", "rm", "rm_imm", "rm_one", "rm_cl", "rm_reg_imm", "rm_reg_cl"}
 # Encodings whose ModRM operand is an XMM register or memory of the source width.
-XMM_RM = {"xmm_rm", "rm_xmm", "xmm_rm_imm", "rm_xmm_imm", "xmm_rm_length", "rm_imm_xmm", "reg_xmm", "reg_xmm_imm"}
+XMM_RM = {"xmm_rm_field", "rm_field", "xmm_rm", "rm_xmm", "xmm_rm_imm", "rm_xmm_imm", "xmm_rm_length", "rm_imm_xmm", "reg_xmm", "reg_xmm_imm"}
 # Those whose operand size is that of a general register.
 GENERAL_SIZED = {"xmm_rm_length", "reg_xmm", "reg_xmm_imm"}
 # One-byte opcodes that are prefixes or the two-byte escape, never instructions.

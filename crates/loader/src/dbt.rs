@@ -547,7 +547,7 @@ impl DbtEngine {
     /// As [`Self::run`], but stop at the first block boundary that reaches the
     /// budget. Repeated slices reuse whole blocks instead of compiling a
     /// shortened one at every cutoff. The budget may be exceeded by less than
-    /// one block.
+    /// one block. PAUSE and MWAITX can return a shorter slice.
     pub(crate) fn run_slice(
         &mut self,
         cpu: &mut CpuState,
@@ -783,6 +783,7 @@ impl DbtEngine {
                 fast_guest_end: 0,
                 fast_host_base: 0,
                 fast_epoch: 0,
+                wait_hint: 0,
             };
 
             self.metrics.dbt_dispatches += 1;
@@ -826,6 +827,12 @@ impl DbtEngine {
                     final_state: cpu.clone(),
                     exit_reason: exit,
                 };
+            }
+            // The scheduler requeues an exhausted slice at the back. GuestYield
+            // would count an extra service call and normally requeue at the front.
+            // Exact-budget runs have no scheduler and simply continue.
+            if !exact && ctx.wait_hint != 0 {
+                break;
             }
             if ctx.missed_slot != 0 {
                 self.link_metrics.link_fallbacks += 1;

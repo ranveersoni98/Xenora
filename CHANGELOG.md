@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added `XENORA_FRAME_PREWARM=used` to prepare previously submitted synthetic frame pipeline states at creation. Only bounded usage hints persist. The translated draw manifest reuses its open append handle.
+
 - Added separate counters for actual MetalFX spatial encodes and bypassed requests. The headless spatial comparison rejects bypasses, missing timestamps and incorrect color witnesses before reporting timings.
 
 - Added a bounded asynchronous Metal queue for independent retained color draws, with ordered shader fault reporting and rejection of in-flight target reuse. Guest paths requiring immediate results still wait for completion.

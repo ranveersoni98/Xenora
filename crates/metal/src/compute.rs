@@ -361,6 +361,7 @@ struct BatchCommandSpec<'a> {
 /// hashes against the prepared-pipeline cache at shutdown; `warned`
 /// latches the one-time append-failure log.
 struct DrawnManifest {
+    file: std::fs::File,
     path: std::path::PathBuf,
     seen: BTreeSet<u64>,
     warned: bool,
@@ -1514,13 +1515,17 @@ impl NativeCompute {
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut file| file.write_all(header.as_bytes()));
+            .and_then(|mut file| {
+                file.write_all(header.as_bytes())?;
+                Ok(file)
+            });
         match append {
-            Ok(()) => {
+            Ok(file) => {
                 *self
                     .drawn_manifest
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(DrawnManifest {
+                    file,
                     path,
                     seen: BTreeSet::new(),
                     warned: false,
@@ -1559,11 +1564,7 @@ impl NativeCompute {
             return;
         }
         let line = format!("drawn {hash:016x}\n");
-        let append = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&manifest.path)
-            .and_then(|mut file| file.write_all(line.as_bytes()));
+        let append = manifest.file.write_all(line.as_bytes());
         if let Err(error) = append {
             if !manifest.warned {
                 manifest.warned = true;

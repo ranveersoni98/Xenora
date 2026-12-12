@@ -320,7 +320,9 @@ pub(crate) fn register_package_module(
     registry: &ImportRegistry,
     registration: DynamicModuleRegistration,
 ) -> Result<u64, DynamicModuleRegistrationError> {
-    registry.module_catalog.register_package_module(registration)
+    registry
+        .module_catalog
+        .register_package_module(registration)
 }
 
 /// Modules that are loaded for as long as the process runs.

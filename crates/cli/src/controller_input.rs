@@ -407,6 +407,11 @@ fn poll_loop(
     let mut previous: Vec<RawPad> = Vec::new();
     let mut logged_empty = false;
     let mut logged_count: Option<usize> = None;
+    // Opt-in synthetic Start/A pulses for titles whose idle/landing
+    // screen waits for a first button press (measured GTA VI shape: the
+    // idle screen waits for Start/A forever with no pad connected).
+    let synth_press = std::env::var_os("XENORA_SYNTH_START_PRESS").is_some_and(|v| v == "1");
+    let mut synth_tick: u64 = 0;
     while !stop.load(Ordering::Acquire) {
         let pads = poll_native();
         if pads.is_empty() && !logged_empty {
@@ -427,6 +432,27 @@ fn poll_loop(
                 for slot in 0..MAX_PADS {
                     let snapshot = pads.get(slot).map(raw_to_xinput);
                     state.set_xinput_controller(slot as u32, snapshot);
+                }
+                if synth_press && pads.is_empty() {
+                    synth_tick = synth_tick.wrapping_add(1);
+                    let phase = synth_tick % 300;
+                    let buttons = if phase < 12 {
+                        xenora_input::buttons::A | xenora_input::buttons::START
+                    } else {
+                        0
+                    };
+                    state.set_xinput_controller(
+                        0,
+                        Some(XInputControllerState {
+                            buttons,
+                            ..XInputControllerState::default()
+                        }),
+                    );
+                    if phase == 0 {
+                        eprintln!(
+                            "[controller] synthetic Start/A pulse (XENORA_SYNTH_START_PRESS=1)"
+                        );
+                    }
                 }
             }
             ControllerMode::Keyboard => {

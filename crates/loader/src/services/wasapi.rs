@@ -301,17 +301,18 @@ impl Wasapi {
             }
             memory.release_heap_allocation(heap, address);
             if let Some(parent) = object.parent {
-                let stream = self
-                    .objects
-                    .get_mut(&parent)
-                    .unwrap()
-                    .stream
-                    .as_mut()
-                    .unwrap();
-                if let Some(packet) = stream.packet.take() {
-                    memory.release_heap_allocation(heap, packet.address);
+                // Only render clients borrow packets from their parent audio client.
+                if object.kind == Kind::Render
+                    && let Some(stream) = self
+                        .objects
+                        .get_mut(&parent)
+                        .and_then(|p| p.stream.as_mut())
+                {
+                    if let Some(packet) = stream.packet.take() {
+                        memory.release_heap_allocation(heap, packet.address);
+                    }
+                    stream.zero_packet_thread = None;
                 }
-                stream.zero_packet_thread = None;
                 self.release(memory, parent);
             }
         }

@@ -37,6 +37,27 @@ const MUTEX_ALL_ACCESS: u32 = 0x001f_0001;
 const CREATE_MUTEX_INITIAL_OWNER: u32 = 1;
 const ERROR_NOT_OWNER: u32 = 288;
 
+/// Size of a guest `SECURITY_ATTRIBUTES` on the 64-bit guest ABI:
+/// `nLength`, `lpSecurityDescriptor` and `bInheritHandle`, with padding.
+const SECURITY_ATTRIBUTES_SIZE: usize = 24;
+
+/// Validate a guest `SECURITY_ATTRIBUTES` pointer for the create calls.
+/// A null pointer needs nothing; a non-null one must be readable for the
+/// whole record, faulting like the sibling services that dereference guest
+/// pointers. The contents are then ignored: Xenora has no ACL model, so the
+/// security descriptor and inherit flag do not change the object created.
+fn validate_security_attributes(
+    memory: &GuestMemory,
+    attributes: u64,
+) -> Result<(), ExitReason> {
+    if attributes == 0 {
+        return Ok(());
+    }
+    memory
+        .validate_access(attributes, SECURITY_ATTRIBUTES_SIZE, "read")
+        .map_err(ExitReason::MemoryFault)
+}
+
 pub(super) enum Waitable {
     Event {
         manual_reset: bool,
@@ -727,6 +748,7 @@ pub(super) fn create_semaphore_ex_typed(
             attributes, count, maximum, name, flags, flags as u32, access
         );
     }
+    // Windows reserve `flags` for future use and require it to be zero.
     if (flags as u32) != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
@@ -768,7 +790,8 @@ fn create_semaphore_inner(
         wide,
         access,
     } = request;
-    if attributes != 0 || access & !SEMAPHORE_ALL_ACCESS != 0 {
+    validate_security_attributes(memory, attributes)?;
+    if access & !SEMAPHORE_ALL_ACCESS != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     let name = match name {
@@ -921,7 +944,12 @@ pub(super) fn create_event_typed(
     signaled: u64,
     name: u64,
 ) -> Result<u64, ExitReason> {
-    if attributes != 0 || name != 0 {
+    // This entry receives no guest memory, so a non-null
+    // `SECURITY_ATTRIBUTES` cannot be readability-checked here the way the
+    // memory-carrying create paths check it; it is accepted and its
+    // contents ignored (Xenora has no ACL model).
+    let _ = attributes;
+    if name != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     insert_waitable(
@@ -943,9 +971,28 @@ pub(super) fn create_event_ex_typed(
     flags: u64,
     access: u64,
 ) -> Result<u64, ExitReason> {
+    // Legacy entry with no guest memory (see `create_event_typed`): a
+    // non-null `SECURITY_ATTRIBUTES` is accepted unchecked here; the
+    // memory-carrying named-event path validates it before creating.
+    create_event_ex_inner(state, None, teb, attributes, name, flags, access)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_event_ex_inner(
+    state: &ServicesState,
+    memory: Option<&GuestMemory>,
+    teb: u64,
+    attributes: u64,
+    name: u64,
+    flags: u64,
+    access: u64,
+) -> Result<u64, ExitReason> {
+    if let Some(memory) = memory {
+        validate_security_attributes(memory, attributes)?;
+    }
     let flags = flags as u32;
     let access = access as u32;
-    if attributes != 0 || name != 0 || access & !EVENT_ALL_ACCESS != 0 {
+    if name != 0 || access & !EVENT_ALL_ACCESS != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     if flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET) != 0 {
@@ -1165,7 +1212,8 @@ pub(super) fn create_mutex_ex_typed(
             "[mutex-ex] attributes={attributes:#x} name={name:#x} flags={flags:#x} access={access:#x} wide={wide}"
         );
     }
-    if attributes != 0 || access & !MUTEX_ALL_ACCESS != 0 {
+    validate_security_attributes(memory, attributes)?;
+    if access & !MUTEX_ALL_ACCESS != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     if flags & !CREATE_MUTEX_INITIAL_OWNER != 0 {
@@ -1221,9 +1269,7 @@ pub(super) fn create_mutex_typed(
     name: u64,
     wide: bool,
 ) -> Result<u64, ExitReason> {
-    if attributes != 0 {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
-    }
+    validate_security_attributes(memory, attributes)?;
     insert_mutex(
         state,
         memory,
@@ -1263,6 +1309,238 @@ mod tests {
         assert!(find_semaphore(&objects, &parent, name).is_none());
         // A retained pending wait can still see the old object.
         assert!(object.lock().unwrap().is_ready(0));
+    }
+
+    const TEST_TEB: u64 = 0xE000;
+    const TEST_BASE: u64 = 0x1_0000;
+    const TEST_ATTRS: u64 = 0x1_0100;
+    const TEST_OUT: u64 = 0x1_0200;
+    const TEST_NAME: u64 = 0x1_0300;
+    const TEST_UNMAPPED: u64 = 0xDEAD_0000;
+
+    fn test_state() -> (Arc<ServicesState>, GuestMemory) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(
+                TEST_BASE,
+                0x1000,
+                crate::memory::MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        // Any readable record is accepted; its contents are ignored.
+        memory.write_bytes(TEST_ATTRS, &[0xFF; 24]).unwrap();
+        (state, memory)
+    }
+
+    fn poll(state: &Arc<ServicesState>, memory: &mut GuestMemory, handle: u64) -> u64 {
+        u64::from(wait_for_single(state, memory, TEST_TEB, handle, 0, 0, false).unwrap())
+    }
+
+    #[test]
+    fn security_attributes_accepted_when_readable_and_fault_when_not() {
+        let (state, mut memory) = test_state();
+
+        // A readable (even nonsensical) record is accepted everywhere a
+        // `SECURITY_ATTRIBUTES` pointer is taken, and null still works.
+        assert_ne!(
+            create_semaphore_typed(&state, &memory, TEST_TEB, TEST_ATTRS, 0, 1, 0, true)
+                .unwrap(),
+            0
+        );
+        assert_ne!(
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap(),
+            0
+        );
+        assert_ne!(
+            create_semaphore_ex_typed(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_ATTRS,
+                0,
+                1,
+                0,
+                true,
+                0,
+                SEMAPHORE_ALL_ACCESS as u64,
+            )
+            .unwrap(),
+            0
+        );
+        // `CreateSemaphoreEx` reserves its flags: nonzero is invalid.
+        assert_eq!(
+            create_semaphore_ex_typed(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_ATTRS,
+                0,
+                1,
+                0,
+                true,
+                1,
+                SEMAPHORE_ALL_ACCESS as u64,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_INVALID_PARAMETER);
+        assert_ne!(
+            create_mutex_typed(&state, &memory, TEST_TEB, TEST_ATTRS, 0, 0, true).unwrap(),
+            0
+        );
+        assert_ne!(
+            create_mutex_ex_typed(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_ATTRS,
+                0,
+                0,
+                MUTEX_ALL_ACCESS as u64,
+                true,
+            )
+            .unwrap(),
+            0
+        );
+        assert_ne!(
+            create_named_event200(&state, &memory, TEST_TEB, TEST_ATTRS, 0, 2, EVENT_ALL_ACCESS)
+                .unwrap(),
+            0
+        );
+        let wide: Vec<u8> = "AttrsEvent"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        memory.write_bytes(TEST_NAME, &wide).unwrap();
+        assert_ne!(
+            create_named_event200(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_ATTRS,
+                TEST_NAME,
+                2,
+                EVENT_ALL_ACCESS,
+            )
+            .unwrap(),
+            0
+        );
+
+        // An unreadable record faults instead of creating the object, on
+        // each memory-carrying create path, including a record that only
+        // partly fits in the mapping.
+        for result in [
+            create_semaphore_typed(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_UNMAPPED,
+                0,
+                1,
+                0,
+                true,
+            ),
+            create_mutex_typed(&state, &memory, TEST_TEB, TEST_UNMAPPED, 0, 0, true),
+            create_mutex_ex_typed(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_UNMAPPED,
+                0,
+                0,
+                MUTEX_ALL_ACCESS as u64,
+                true,
+            ),
+            create_named_event200(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_UNMAPPED,
+                0,
+                2,
+                EVENT_ALL_ACCESS,
+            ),
+            create_semaphore_typed(
+                &state,
+                &memory,
+                TEST_TEB,
+                TEST_BASE + 0x1000 - 8,
+                0,
+                1,
+                0,
+                true,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(ExitReason::MemoryFault(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_semaphore_fails_whole_beyond_the_maximum() {
+        let (state, mut memory) = test_state();
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 1, 2, 0, true).unwrap();
+        assert_ne!(semaphore, 0);
+        memory.write_u32(TEST_OUT, 0xDEAD_BEEF).unwrap();
+
+        // Posting more than the remaining headroom fails whole: the count
+        // and the previous-count output are both left untouched.
+        assert_eq!(
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 2, TEST_OUT)
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_TOO_MANY_POSTS);
+        assert_eq!(memory.read_u32(TEST_OUT).unwrap(), 0xDEAD_BEEF);
+
+        // A fitting release writes the previous count (still the original
+        // one, proving the failed post changed nothing) before incrementing.
+        assert_eq!(
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, TEST_OUT)
+                .unwrap(),
+            1
+        );
+        assert_eq!(memory.read_u32(TEST_OUT).unwrap(), 1);
+        assert_eq!(
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, TEST_OUT)
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_TOO_MANY_POSTS);
+        assert_eq!(memory.read_u32(TEST_OUT).unwrap(), 1);
+
+        // The count reached the maximum exactly twice.
+        assert_eq!(poll(&state, &mut memory, semaphore), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, semaphore), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, semaphore), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn signal_object_and_wait_fails_whole_at_the_semaphore_maximum() {
+        let (state, mut memory) = test_state();
+        let signal =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 1, 1, 0, true).unwrap();
+        let wait = create_event_typed(&state, TEST_TEB, 0, 0, 1, 0).unwrap();
+        assert_ne!(signal, 0);
+        assert_ne!(wait, 0);
+
+        // Signaling a full semaphore posts nothing and does not wait: the
+        // wait object stays signaled for a later poll.
+        assert_eq!(
+            signal_object_and_wait(&state, TEST_TEB, signal, wait, 0, 0).unwrap(),
+            WAIT_FAILED as u32
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_TOO_MANY_POSTS);
+        assert_eq!(poll(&state, &mut memory, signal), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, signal), WAIT_TIMEOUT);
+        assert_eq!(poll(&state, &mut memory, wait), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, wait), WAIT_TIMEOUT);
     }
 }
 
@@ -1317,9 +1595,10 @@ pub(super) fn create_named_event200(
     access: u32,
 ) -> Result<u64, ExitReason> {
     if name == 0 {
-        return create_event_ex_typed(s, teb, attrs, name, flags as u64, access as u64);
+        return create_event_ex_inner(s, Some(m), teb, attrs, name, flags as u64, access as u64);
     }
-    if attrs != 0 || access & !EVENT_ALL_ACCESS != 0 {
+    validate_security_attributes(m, attrs)?;
+    if access & !EVENT_ALL_ACCESS != 0 {
         return s.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     if flags & !3 != 0 {

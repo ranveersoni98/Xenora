@@ -98,19 +98,25 @@ struct Slot {
 }
 
 /// Who is driving a slot publication, for fallback stand-in eligibility
-/// (see `Slots::explicitly_driven` / `Slots::fallback_active`).
+/// (see `Slots::fallback_active`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControllerDrive {
-    /// A public host setter call; marks the slot host-driven forever.
+    /// A public host setter call. A `Some` that changes the slot state
+    /// replaces any fallback stand-in on that slot; a `None` against a
+    /// slot currently driven by the stand-in is ignored (the stand-in
+    /// is sticky once adopted), and a `None` against a real publication
+    /// disconnects it without suppressing later re-adoption.
     Explicit,
     /// The GameInput fallback stand-in publication.
     Fallback,
-    /// Withdraw a fallback publication without becoming host-driven.
+    /// Withdraw a fallback publication (the GameInput layer calls this
+    /// when a real pad supersedes the stand-in) so the stand-in can be
+    /// re-adopted once the last real pad disconnects again.
     ClearFallback,
 }
 
 /// Identity of one uninterrupted host publication to a controller slot.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct XInputConnection {
     slot: usize,
     generation: u64,
@@ -145,15 +151,14 @@ pub(crate) struct Slots {
     history: [VecDeque<XInputPublication>; 4],
     last_ordinal: u64,
     /// Slot is currently driven by the GameInput fallback stand-in.
+    /// Sticky once adopted: only a real `Some` publication that changes
+    /// slot 0's state, or an explicit internal clear (the GameInput
+    /// layer withdraws the stand-in when a real pad in any slot
+    /// supersedes it), ends it. A host `None` republication — the shape
+    /// an `auto`-mode poll thread that republishes every slot each tick
+    /// historically sent for "no physical pad" — must not withdraw it
+    /// or suppress re-adoption forever; see `set_xinput_controller_inner`.
     fallback_active: [bool; 4],
-    /// Slot has been driven through the public host setters (including a
-    /// `None` disconnect). Once set, the fallback stand-in never
-    /// republishes that slot: a host that asked to publish controllers
-    /// (for example the CLI controller thread in `auto` mode, which
-    /// republishes every slot every ~16 ms and uses `None` for "no
-    /// physical pad") is authoritative, and its `None` must read as
-    /// disconnected rather than being fought by a synthetic pad.
-    explicitly_driven: [bool; 4],
 }
 
 impl Slots {
@@ -259,24 +264,25 @@ impl ServicesState {
     }
 
     /// Publish the neutral fallback stand-in gamepad on slot 0 when no
-    /// controller publication exists in any slot and slot 0 has never
-    /// been driven through the public host setters. Returns the slot-0
+    /// controller publication exists in any slot. Returns the slot-0
     /// publication when the fallback is (now) the connected publication,
-    /// `None` when a real publication exists or a host publisher is
-    /// authoritative for slot 0. Mirrors the reference emulator's
-    /// "fallback connected iff no pad" rule, with one deliberate
-    /// difference: a host that requested controller publishing (the CLI
-    /// `auto` thread republishing `None` every ~16 ms, the keyboard-mode
-    /// thread, or an embedding host sending controller input) wins, so
-    /// the fallback is sticky only when no host publisher has driven
-    /// slot 0 — the default (`off`) run mode starts no publisher at all.
+    /// `None` while any real publication exists. Mirrors the reference
+    /// emulator's "fallback connected iff no pad" rule (one-pad
+    /// semantics): once adopted the stand-in is sticky — it stays until
+    /// a real pad publication replaces slot 0 (or the GameInput layer
+    /// clears it because a real pad in another slot superseded it) —
+    /// and it is re-adopted by the next call after the last real pad
+    /// disconnects, whatever host drives came before. Host history
+    /// never suppresses it permanently: an earlier host `None` (for
+    /// example an `auto`-mode poll tick racing ahead of GameInput
+    /// registration) is not a forever-disconnect.
     pub(super) fn xinput_ensure_fallback_publication(&self) -> Option<XInputPublication> {
         {
             let slots = self.xinput.lock().unwrap();
             if slots.fallback_active[0] {
                 return slots.publication(0);
             }
-            if slots.controllers.iter().any(|slot| slot.connected) || slots.explicitly_driven[0] {
+            if slots.controllers.iter().any(|slot| slot.connected) {
                 return None;
             }
         }
@@ -290,9 +296,12 @@ impl ServicesState {
         self.xinput.lock().unwrap().publication(0)
     }
 
-    /// Withdraw the fallback stand-in publication without marking slot 0
-    /// host-driven, so the stand-in can return when the last real pad
-    /// disconnects. A no-op when slot 0 is not fallback-driven.
+    /// Withdraw the fallback stand-in publication, so the stand-in can
+    /// return when the last real pad disconnects. The GameInput layer
+    /// calls this only when a real pad publication exists (which blocks
+    /// re-adoption in `xinput_ensure_fallback_publication` until that
+    /// pad disconnects); it is never a mid-session withdrawal path on
+    /// its own. A no-op when slot 0 is not fallback-driven.
     pub(super) fn xinput_clear_fallback_publication(&self) {
         if self.xinput.lock().unwrap().fallback_active[0] {
             self.set_xinput_controller_inner(0, None, false, None, ControllerDrive::ClearFallback);
@@ -450,8 +459,23 @@ impl ServicesState {
         };
         match drive {
             ControllerDrive::Explicit => {
-                slots.explicitly_driven[index] = true;
-                slots.fallback_active[index] = false;
+                if state.is_none() && slots.fallback_active[index] {
+                    // Sticky stand-in: a host `None` republication (the
+                    // `auto`-mode tick shape for "no physical pad")
+                    // racing an adopted fallback must not withdraw it.
+                    // Ignore the disconnect entirely — connection,
+                    // state, metadata and history all stay as published.
+                    return true;
+                }
+                if changed {
+                    // A real publication that changes this slot's state
+                    // replaces any stand-in. An unchanged republication
+                    // (for example the CLI `auto` thread re-publishing
+                    // the neutral stand-in state every tick) keeps the
+                    // fallback flag, so the stand-in identity survives
+                    // byte-identical republishes.
+                    slots.fallback_active[index] = false;
+                }
             }
             ControllerDrive::Fallback => {
                 slots.fallback_active[index] = true;
@@ -1698,9 +1722,9 @@ mod tests {
     }
 
     #[test]
-    fn fallback_publication_is_sticky_until_a_host_publisher_drives_the_slot() {
+    fn fallback_survives_none_and_neutral_republication_in_auto_mode_shape() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-        // Nothing published and slot 0 never host-driven: fall back.
+        // Nothing published: fall back.
         let publication = state
             .xinput_ensure_fallback_publication()
             .expect("fallback publication");
@@ -1710,13 +1734,42 @@ mod tests {
         // Re-ensuring is idempotent and does not advance the ordinal.
         let again = state.xinput_ensure_fallback_publication().unwrap();
         assert_eq!(again.ordinal, publication.ordinal);
-        // Clearing withdraws it without becoming host-driven, so the
-        // stand-in can return (real pad disconnected again).
+        // The historic auto-mode tick shape republishes `None` for every
+        // slot when no physical pad exists. Against an adopted stand-in
+        // that race must not withdraw it or suppress it forever.
+        for slot in 0..4 {
+            assert!(state.set_xinput_controller(slot, None));
+        }
+        let survived = state
+            .xinput_publication_slot(0)
+            .expect("stand-in survives None republication");
+        assert!(survived.fallback);
+        assert_eq!(survived.connection, publication.connection);
+        assert_eq!(survived.ordinal, publication.ordinal);
+        assert_eq!(
+            state.xinput_ensure_fallback_publication().unwrap().ordinal,
+            publication.ordinal
+        );
+        // The current auto-mode shape re-publishes the neutral stand-in
+        // state on slot 0 every tick; that byte-identical republication
+        // keeps the stand-in identity instead of replacing it.
+        assert!(state.set_xinput_controller(0, Some(XInputControllerState::default())));
+        let republished = state.xinput_publication_slot(0).unwrap();
+        assert!(republished.fallback);
+        assert_eq!(republished.ordinal, publication.ordinal);
+        // Clearing withdraws it without suppressing later adoption, so
+        // the stand-in can return (real pad disconnected again).
         state.xinput_clear_fallback_publication();
         assert!(state.xinput_publication_slot(0).is_none());
         assert!(state.xinput_ensure_fallback_publication().is_some());
-        // An explicit host drive replaces the stand-in and retires it:
-        // a following explicit disconnect must stay disconnected.
+    }
+
+    #[test]
+    fn fallback_withdrawn_only_by_real_pad_arrival_and_readopted_on_disconnect() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        assert!(state.xinput_ensure_fallback_publication().is_some());
+        // A real pad publication replaces slot 0: the stand-in is
+        // withdrawn and ensure stays out of the way while it is here.
         assert!(state.set_xinput_controller(
             0,
             Some(XInputControllerState {
@@ -1726,23 +1779,35 @@ mod tests {
         ));
         let real = state.xinput_publication_slot(0).unwrap();
         assert!(!real.fallback);
+        assert_eq!(real.gamepad.buttons, 0x1000);
         assert!(state.xinput_ensure_fallback_publication().is_none());
+        // When the last (only) real pad disconnects, the stand-in is
+        // re-adopted on the next ensure instead of staying suppressed
+        // by the earlier host drives.
         assert!(state.set_xinput_controller(0, None));
-        assert!(
-            state.xinput_ensure_fallback_publication().is_none(),
-            "host-driven slot 0 must not resurrect the fallback"
-        );
+        assert!(state.xinput_publication_slot(0).is_none());
+        let restored = state
+            .xinput_ensure_fallback_publication()
+            .expect("stand-in re-adopted after last real pad disconnect");
+        assert!(restored.fallback);
+        assert_eq!(restored.connection.slot(), 0);
+        assert_eq!(restored.gamepad, XInputControllerState::default());
     }
 
     #[test]
-    fn fallback_is_suppressed_when_a_host_publisher_has_driven_slot_zero() {
+    fn none_republication_before_adoption_does_not_suppress_the_fallback() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-        // The CLI auto controller thread publishes `None` for every slot
-        // on each tick when no physical pad exists; that is an explicit
-        // drive, so no stand-in may appear.
-        assert!(state.set_xinput_controller(0, None));
-        assert!(state.xinput_ensure_fallback_publication().is_none());
-        assert!(state.xinput_publications().is_empty());
+        // Auto-mode ticks can race ahead of GameInput registration:
+        // a full `None` republication before any adoption is a plain
+        // disconnect of nothing, not a permanent host-driven veto.
+        for slot in 0..4 {
+            assert!(state.set_xinput_controller(slot, None));
+        }
+        let publication = state
+            .xinput_ensure_fallback_publication()
+            .expect("fallback adopted after pre-adoption None republication");
+        assert!(publication.fallback);
+        assert_eq!(publication.connection.slot(), 0);
     }
 
     #[test]
@@ -1755,5 +1820,31 @@ mod tests {
         assert_eq!(publications.len(), 1);
         assert_eq!(publications[0].connection.slot(), 2);
         assert!(!publications[0].fallback);
+    }
+
+    #[test]
+    fn fallback_readopted_when_last_real_pad_on_another_slot_disconnects() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        assert!(state.xinput_ensure_fallback_publication().is_some());
+        assert!(state.set_xinput_controller(
+            2,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        // The GameInput layer withdraws the stand-in when a real pad in
+        // any slot supersedes it; mirror that internal clear here.
+        state.xinput_clear_fallback_publication();
+        assert!(state.xinput_publication_slot(0).is_none());
+        assert!(state.xinput_ensure_fallback_publication().is_none());
+        // Last real pad disconnects: re-adopted, not suppressed by the
+        // earlier explicit drives on slots 0 and 2.
+        assert!(state.set_xinput_controller(2, None));
+        let restored = state
+            .xinput_ensure_fallback_publication()
+            .expect("stand-in re-adopted after other-slot pad disconnect");
+        assert!(restored.fallback);
+        assert_eq!(restored.connection.slot(), 0);
     }
 }

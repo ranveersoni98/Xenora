@@ -102,7 +102,7 @@ impl NativeCompute {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_prepared_bindings_impl(
+    fn render_prepared_color_impl(
         &self,
         prepared: &PreparedRenderPipeline,
         vertex_buffers: &[MetalBufferStream<'_>],
@@ -111,8 +111,7 @@ impl NativeCompute {
         vertex_count: u32,
         instance_count: u32,
         [width, height]: [usize; 2],
-        clear: [u8; 4],
-        initial_pixels: Option<&[u8]>,
+        attachments: &[PreparedColorAttachment<'_>],
         textures: &[MetalTextureBinding<'_>],
         samplers: &[MetalSamplerBinding<'_>],
         fault_slot: Option<u8>,
@@ -120,9 +119,8 @@ impl NativeCompute {
         depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
         stencil_state: Option<([u32; 7], u32)>,
         blend_color: [f32; 4],
-        target_texture: Option<&Retained<ProtocolObject<dyn MTLTexture>>>,
         pending: Option<&mut std::collections::VecDeque<PendingDraw>>,
-    ) -> Result<Vec<u8>, MetalError> {
+    ) -> Result<Vec<Vec<u8>>, MetalError> {
         validate_geometry_streams(vertex_buffers, constant_buffers)?;
         if let Some(slot) = fault_slot {
             if slot > MAX_GEOMETRY_SLOT
@@ -138,24 +136,30 @@ impl NativeCompute {
                 ));
             }
         }
-        if prepared.color_formats.len() != 1
+        let color_count = prepared.color_formats.len();
+        if !(1..=8).contains(&color_count)
+            || attachments.len() != color_count
             || ((depth.is_some()
                 && prepared.depth_format != PreparedDepthFormat::Depth32FloatStencil8)
                 || (depth.is_none() && prepared.depth_format != PreparedDepthFormat::None))
             || prepared.sample_count != 1
-            || !retained_target_format_allowed(
-                raw_format,
-                prepared.color_formats[0],
-                target_texture.is_some(),
-            )
+            || (color_count > 1 && pending.is_some())
+            || attachments
+                .iter()
+                .zip(&prepared.color_formats)
+                .any(|(attachment, format)| {
+                    !retained_target_format_allowed(
+                        raw_format,
+                        *format,
+                        attachment.retained.is_some(),
+                    )
+                })
         {
             return Err(MetalError::new(
                 "render_with_prepared_pipeline",
                 "unsupported attachment configuration",
             ));
         }
-        let format = prepared.color_formats[0];
-        let bpp = format.phoenix_v366_bpp();
         if instance_count == 0 {
             return Err(MetalError::new(
                 "render_with_prepared_pipeline",
@@ -180,38 +184,38 @@ impl NativeCompute {
             .checked_mul(height)
             .filter(|&n| n > 0 && n <= limit && width <= 4096 && height <= 4096)
             .ok_or_else(|| MetalError::new("render bounds", "unsupported render target extent"))?;
-        if let Some(existing) = initial_pixels
-            && existing.len() != pixels * bpp
-        {
-            return Err(MetalError::new(
-                "render_with_prepared_pipeline",
-                "initial_pixels length does not match viewport",
-            ));
-        }
-        // In-place retained rendering: the target texture already holds
-        // the prior contents, so an initial upload would be erased by
-        // the load action (and vice versa the upload needs its own
-        // fresh texture). Reject the combination up front, and require
-        // the target's format/extent/samples to match this pipeline
-        // exactly before the draw is recorded or encoded.
-        if let Some(target) = target_texture {
-            if initial_pixels.is_some() {
+        // Per-attachment contract. Each attachment is independent: fresh
+        // attachments may be seeded with native-format bytes, retained
+        // targets must match format, extent and sample count exactly.
+        for (attachment, format) in attachments.iter().zip(&prepared.color_formats) {
+            let bpp = format.phoenix_v366_bpp();
+            if let Some(existing) = attachment.initial
+                && existing.len() != pixels * bpp
+            {
                 return Err(MetalError::new(
-                    "render_into_texture",
-                    "initial_pixels upload not allowed with in-place target",
+                    "render_with_prepared_pipeline",
+                    "initial_pixels length does not match viewport",
                 ));
             }
-            if !retained_target_matches(
-                format,
-                target.pixelFormat(),
-                [target.width(), target.height()],
-                target.sampleCount(),
-                [width, height],
-            ) {
-                return Err(MetalError::new(
-                    "render_into_texture",
-                    "target format/extent mismatch",
-                ));
+            if let Some(target) = attachment.retained {
+                if attachment.initial.is_some() {
+                    return Err(MetalError::new(
+                        "render_into_texture",
+                        "initial_pixels upload not allowed with in-place target",
+                    ));
+                }
+                if !retained_target_matches(
+                    *format,
+                    target.pixelFormat(),
+                    [target.width(), target.height()],
+                    target.sampleCount(),
+                    [width, height],
+                ) {
+                    return Err(MetalError::new(
+                        "render_into_texture",
+                        "target format/extent mismatch",
+                    ));
+                }
             }
         }
 
@@ -269,71 +273,87 @@ impl NativeCompute {
         self.record_drawn_pipeline(prepared.key_hash());
 
         autoreleasepool(|_| {
-            // Retained target: format/extent/samples were matched against
-            // `format` and the draw extent before encoding (above), so the
-            // texture is used as-is — no fresh allocation, upload, or copy.
-            let texture = if let Some(target) = target_texture {
-                target.clone()
-            } else {
-                // SAFETY: dimensions are validated nonzero/bounded above and `format` is a prepared-pipeline render-target format.
-                let texture_descriptor = unsafe {
-                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                        format.metal(),
-                        width,
-                        height,
-                        false,
-                    )
-                };
-                texture_descriptor.setStorageMode(MTLStorageMode::Shared);
-                texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
-                self.device
-                    .newTextureWithDescriptor(&texture_descriptor)
-                    .ok_or_else(|| {
-                        MetalError::new(
-                            "newTextureWithDescriptor",
-                            "render target allocation failed",
+            // Create or adopt every color attachment. Retained targets were
+            // matched against their prepared format and the draw extent
+            // before encoding, so they are used as-is.
+            struct ColorSlot {
+                texture: Retained<ProtocolObject<dyn MTLTexture>>,
+                retained: bool,
+                bpp: usize,
+            }
+            let mut colors = Vec::with_capacity(attachments.len());
+            for (attachment, format) in attachments.iter().zip(&prepared.color_formats) {
+                let texture = if let Some(target) = attachment.retained {
+                    target.clone()
+                } else {
+                    // SAFETY: dimensions are validated nonzero/bounded above and `format` is a prepared-pipeline render-target format.
+                    let texture_descriptor = unsafe {
+                        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                            format.metal(),
+                            width,
+                            height,
+                            false,
                         )
-                    })?
-            };
-
-            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-            let [red, green, blue, alpha] = clear.map(|value| f64::from(value) / 255.0);
-            // SAFETY: Slot 0 is always present on MTLRenderPassDescriptor.
-            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            color.setTexture(Some(&texture));
-            if target_texture.is_some() {
-                // `initial_pixels` with a retained target was rejected
-                // during validation; load preserves prior contents.
-                color.setLoadAction(MTLLoadAction::Load);
-            } else if let Some(existing) = initial_pixels {
-                let region = MTLRegion {
-                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                    size: MTLSize {
-                        width,
-                        height,
-                        depth: 1,
-                    },
+                    };
+                    texture_descriptor.setStorageMode(MTLStorageMode::Shared);
+                    texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
+                    self.device
+                        .newTextureWithDescriptor(&texture_descriptor)
+                        .ok_or_else(|| {
+                            MetalError::new(
+                                "newTextureWithDescriptor",
+                                "render target allocation failed",
+                            )
+                        })?
                 };
-                // SAFETY: existing has length width * height * bpp (checked above) and the fresh texture is `format`, Shared.
-                unsafe {
-                    texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                        region,
-                        0,
-                        NonNull::new(existing.as_ptr().cast_mut().cast()).expect("non-null pixels"),
-                        width * bpp,
-                    );
-                }
-                color.setLoadAction(MTLLoadAction::Load);
-            } else {
-                color.setLoadAction(MTLLoadAction::Clear);
-                color.setClearColor(MTLClearColor {
-                    red,
-                    green,
-                    blue,
-                    alpha,
+                colors.push(ColorSlot {
+                    texture,
+                    retained: attachment.retained.is_some(),
+                    bpp: format.phoenix_v366_bpp(),
                 });
             }
-            color.setStoreAction(MTLStoreAction::Store);
+
+            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+            for (index, (slot, attachment)) in colors.iter().zip(attachments).enumerate() {
+                let [red, green, blue, alpha] = attachment.clear.map(|value| f64::from(value) / 255.0);
+                // SAFETY: index is below the prepared color-format count (1..=8)
+                // and MTLRenderPassDescriptor always has eight color attachments.
+                let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
+                color.setTexture(Some(&slot.texture));
+                if slot.retained {
+                    // `initial_pixels` with a retained target was rejected
+                    // during validation; load preserves prior contents.
+                    color.setLoadAction(MTLLoadAction::Load);
+                } else if let Some(existing) = attachment.initial {
+                    let region = MTLRegion {
+                        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                        size: MTLSize {
+                            width,
+                            height,
+                            depth: 1,
+                        },
+                    };
+                    // SAFETY: existing has length width * height * bpp (checked above) and the fresh texture is this format, Shared.
+                    unsafe {
+                        slot.texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                            region,
+                            0,
+                            NonNull::new(existing.as_ptr().cast_mut().cast()).expect("non-null pixels"),
+                            width * slot.bpp,
+                        );
+                    }
+                    color.setLoadAction(MTLLoadAction::Load);
+                } else {
+                    color.setLoadAction(MTLLoadAction::Clear);
+                    color.setClearColor(MTLClearColor {
+                        red,
+                        green,
+                        blue,
+                        alpha,
+                    });
+                }
+                color.setStoreAction(MTLStoreAction::Store);
+            }
             let zstate = if let Some((token, state)) = depth {
                 let tex = token.phoenix_v368_depth_texture()?;
                 if tex.width() != width || tex.height() != height {
@@ -526,7 +546,10 @@ impl NativeCompute {
                 fault: fault_buffer,
                 started: start,
                 extent: [width, height],
-                target: target_texture.cloned(),
+                target: colors
+                    .first()
+                    .filter(|slot| slot.retained)
+                    .map(|slot| slot.texture.clone()),
             };
             if let Some(queue) = pending {
                 queue.push_back(draw);
@@ -535,15 +558,12 @@ impl NativeCompute {
             draw.finish()?;
             drop(retained_buffers);
 
-            // In-place retained target: the completed draw already lives
-            // in the caller's texture. Skip the CPU readback entirely
-            // (also required for Private-storage tokens, which cannot be
-            // read with `getBytes`); the single completion wait above is
-            // the only remaining synchronization.
-            if target_texture.is_some() {
-                return Ok(Vec::new());
-            }
-            let mut out = vec![0u8; pixels * bpp];
+            // In-place retained targets already hold the draw; their
+            // entries are empty because the completed draw lives in the
+            // caller's texture (also required for Private-storage tokens,
+            // which cannot be read with `getBytes`). Fresh attachments are
+            // read back in their native pixel format.
+            let mut out = Vec::with_capacity(colors.len());
             let region = MTLRegion {
                 origin: MTLOrigin { x: 0, y: 0, z: 0 },
                 size: MTLSize {
@@ -552,17 +572,75 @@ impl NativeCompute {
                     depth: 1,
                 },
             };
-            // SAFETY: out has length width * height * bpp and the fresh texture is `format`, Shared.
-            unsafe {
-                texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    NonNull::new(out.as_mut_ptr().cast()).expect("non-null pixel buffer"),
-                    width * bpp,
-                    region,
-                    0,
-                );
+            for slot in &colors {
+                if slot.retained {
+                    out.push(Vec::new());
+                    continue;
+                }
+                let mut bytes = vec![0u8; pixels * slot.bpp];
+                // SAFETY: bytes has length width * height * bpp and the fresh texture is this format, Shared.
+                unsafe {
+                    slot.texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                        NonNull::new(bytes.as_mut_ptr().cast()).expect("non-null pixel buffer"),
+                        width * slot.bpp,
+                        region,
+                        0,
+                    );
+                }
+                out.push(bytes);
             }
             Ok(out)
         })
+    }
+
+    /// Single-attachment draw. Preserves the original one-target API and its
+    /// RGBA8/raw/retained admission rules on top of the multi-attachment path.
+    #[allow(clippy::too_many_arguments)]
+    fn render_prepared_bindings_impl(
+        &self,
+        prepared: &PreparedRenderPipeline,
+        vertex_buffers: &[MetalBufferStream<'_>],
+        constant_buffers: &[MetalBufferStream<'_>],
+        index_buffer: Option<(&[u32], u32)>,
+        vertex_count: u32,
+        instance_count: u32,
+        extent: [usize; 2],
+        clear: [u8; 4],
+        initial_pixels: Option<&[u8]>,
+        textures: &[MetalTextureBinding<'_>],
+        samplers: &[MetalSamplerBinding<'_>],
+        fault_slot: Option<u8>,
+        raw_format: bool,
+        depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
+        stencil_state: Option<([u32; 7], u32)>,
+        blend_color: [f32; 4],
+        target_texture: Option<&Retained<ProtocolObject<dyn MTLTexture>>>,
+        pending: Option<&mut std::collections::VecDeque<PendingDraw>>,
+    ) -> Result<Vec<u8>, MetalError> {
+        let attachments = [PreparedColorAttachment {
+            clear,
+            initial: initial_pixels,
+            retained: target_texture,
+        }];
+        let mut out = self.render_prepared_color_impl(
+            prepared,
+            vertex_buffers,
+            constant_buffers,
+            index_buffer,
+            vertex_count,
+            instance_count,
+            extent,
+            &attachments,
+            textures,
+            samplers,
+            fault_slot,
+            raw_format,
+            depth,
+            stencil_state,
+            blend_color,
+            pending,
+        )?;
+        Ok(out.pop().unwrap_or_default())
     }
 }
 

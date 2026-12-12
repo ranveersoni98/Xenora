@@ -29,8 +29,9 @@ pub use compute::{
     GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalBufferStream,
     MetalComputeBufferLayout, MetalError, MetalRenderFence, MetalResourceStage,
     MetalSamplerBinding, MetalTextureBinding, NativeCompute, PhoenixV366DepthDraw,
-    PreparedBlendAttachment, PreparedComputeBindings, PreparedDepthFormat, PreparedPipelineDesc,
-    PreparedRenderPipeline, PreparedRenderTargetFormat, RetainedDrawQueue, RunProfile, Submission,
+    PreparedBlendAttachment, PreparedColorAttachment, PreparedComputeBindings, PreparedDepthFormat,
+    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, RetainedDrawQueue,
+    RunProfile, Submission,
     SubmissionGate,
 };
 

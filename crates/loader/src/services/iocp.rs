@@ -602,14 +602,23 @@ mod tests {
     }
 
     #[test]
-    fn batch_timeout_reports_zero_entries_and_alertable_blocking_is_refused() {
+    fn batch_timeout_reports_zero_entries_and_alertable_blocking_blocks() {
         let (state, clock, mut memory, port) = attached();
         assert_eq!(get_ex(&state, &mut memory, port, 4, 0, 0), Ok(0));
         assert_eq!(state.last_error(TEB), ERROR_WAIT_TIMEOUT);
         assert_eq!(memory.read_u32(OUT), Ok(0));
 
+        // Alertable waits block normally (APC delivery is not modeled, but
+        // refusing the wait outright parked guests expecting an alertable
+        // completion wait); past the deadline they time out like any wait.
+        assert!(matches!(
+            get_ex(&state, &mut memory, port, 4, 1, 1),
+            Err(ExitReason::GuestBlocked)
+        ));
+        clock.advance(10_000);
         assert_eq!(get_ex(&state, &mut memory, port, 4, 1, 1), Ok(0));
-        assert_eq!(state.last_error(TEB), ERROR_NOT_SUPPORTED);
+        assert_eq!(state.last_error(TEB), ERROR_WAIT_TIMEOUT);
+        assert_eq!(memory.read_u32(OUT), Ok(0));
 
         assert!(matches!(
             get_ex(&state, &mut memory, port, 4, 1, 0),

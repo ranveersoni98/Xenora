@@ -113,6 +113,28 @@ impl GuestMemory {
             })
     }
 
+    /// Debug/diagnostic summaries of committed regions intersecting a span.
+    pub(crate) fn overlapping_region_summaries(
+        &self,
+        base: u64,
+        end: u64,
+    ) -> Vec<(u64, u64, String)> {
+        self.regions
+            .iter()
+            .filter(|region| {
+                let region_end = region.base + region.data.len() as u64;
+                base < region_end && region.base < end
+            })
+            .map(|region| {
+                (
+                    region.base,
+                    region.base + region.data.len() as u64,
+                    format!("{:?}", region.allocation),
+                )
+            })
+            .collect()
+    }
+
     fn reservation_overlaps(&self, base: u64, end: u64) -> bool {
         self.module_reservations
             .iter()

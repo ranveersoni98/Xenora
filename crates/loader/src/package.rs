@@ -543,6 +543,15 @@ pub fn run_package_startup_with_entry_observer(
     let bases = plan
         .base_addresses()
         .ok_or_else(|| PackageStartupError::InvalidLayout("a planned image has no base".into()))?;
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some_and(|v| v == "1") {
+        eprintln!(
+            "[module-layout] bases={bases:x?} arena={:#x}+{:#x} stack={stack_base:#x}..{stack_top:#x} teb={teb_base:#x}..{teb_end:#x} tls={:#x}..{tls_array_end:#x}",
+            layout.arena.base,
+            layout.arena.size,
+            layout.thread_tls_base,
+            stack_top = layout.stack_top
+        );
+    }
 
     // Inspect every import before any guest byte is written.
     let binding_plan = ModuleBindingPlan::build(&graph, &bases).map_err(|error| {
@@ -638,6 +647,69 @@ pub fn run_package_startup_with_entry_observer(
     let mut memory = GuestMemory::new();
     let reservations =
         map_module_batch(&images, &plan, &mut memory).map_err(PackageStartupError::Map)?;
+
+    // The synthetic startup path records the main image for
+    // GetModuleHandle(NULL)/FROM_ADDRESS lookups; the package path must do
+    // the same from the entry reservation, or guest code that parses its
+    // own PE header through a null handle dereferences zero.
+    memory.main_image = Some(crate::memory::MainImage {
+        base: reservations[entry_image].base,
+        size: images[entry_image].pe.size_of_image,
+        entry_point: reservations[entry_image].entry_point.unwrap_or(0),
+    });
+
+    // Reserve the harness regions before any later step allocates guest
+    // memory (relocation writes only, but service data bindings allocate
+    // Virtual regions from the dynamic allocator, and TLS preparation
+    // allocates module storage): stack, TEB, TLS array and the
+    // return-sentinel page must already own their ranges, exactly as the
+    // synthetic startup path reserves them before binding imports.
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some_and(|v| v == "1") {
+        eprintln!(
+            "[module-layout] pre-harness teb_overlap={:?} tls_overlap={:?} regions={:?} reservations={reservations:?}",
+            memory.first_region_overlap(teb_base, teb_end),
+            memory.first_region_overlap(
+                layout.thread_tls_base,
+                layout.thread_tls_base + crate::tls::TLS_ARRAY_SIZE as u64
+            ),
+            memory.overlapping_region_summaries(layout.thread_tls_base, teb_end)
+        );
+    }
+    // Windows commits stack guard pages on touch: guest _chkstk probes
+    // read the TEB StackLimit and write down through the reserve below
+    // it. Map a 16 MiB reserve under the 64 KiB committed stack and point
+    // StackLimit at its base so probe writes land in mapped memory.
+    const MAIN_STACK_RESERVE: u64 = 0x100_0000;
+    let stack_reserve_base = stack_base - MAIN_STACK_RESERVE;
+    memory
+        .map_region(
+            stack_reserve_base,
+            (STACK_SIZE as u64 + MAIN_STACK_RESERVE) as usize,
+            MemoryPermissions::READ_WRITE,
+        )
+        .map_err(PackageStartupError::Memory)?;
+    memory
+        .map_region(
+            crate::imports::RETURN_SENTINEL_PAGE,
+            RETURN_SENTINEL_PAGE_SIZE,
+            MemoryPermissions::NO_ACCESS,
+        )
+        .map_err(PackageStartupError::Memory)?;
+    map_teb(
+        &mut memory,
+        teb_base,
+        layout.stack_top,
+        layout.thread_tls_base,
+        stack_reserve_base,
+    )
+    .map_err(PackageStartupError::Memory)?;
+    memory
+        .map_region(
+            layout.thread_tls_base,
+            crate::tls::TLS_ARRAY_SIZE,
+            MemoryPermissions::READ_WRITE,
+        )
+        .map_err(PackageStartupError::Memory)?;
     let relocations = relocate_module_batch(&images, &reservations, &mut memory)
         .map_err(PackageStartupError::Relocate)?;
     let exceptions = register_module_exception_directories(&images, &reservations, &mut memory)
@@ -686,35 +758,6 @@ pub fn run_package_startup_with_entry_observer(
             diagnostics: Box::new(diagnostics),
         });
     }
-
-    // Reserve the harness regions before TLS preparation allocates module
-    // storage, so the dynamic allocator cannot choose an address that the
-    // stack, TEB, TLS array or return-sentinel page already owns.
-    memory
-        .map_region(stack_base, STACK_SIZE, MemoryPermissions::READ_WRITE)
-        .map_err(PackageStartupError::Memory)?;
-    memory
-        .map_region(
-            crate::imports::RETURN_SENTINEL_PAGE,
-            RETURN_SENTINEL_PAGE_SIZE,
-            MemoryPermissions::NO_ACCESS,
-        )
-        .map_err(PackageStartupError::Memory)?;
-    map_teb(
-        &mut memory,
-        teb_base,
-        layout.stack_top,
-        layout.thread_tls_base,
-        stack_base,
-    )
-    .map_err(PackageStartupError::Memory)?;
-    memory
-        .map_region(
-            layout.thread_tls_base,
-            crate::tls::TLS_ARRAY_SIZE,
-            MemoryPermissions::READ_WRITE,
-        )
-        .map_err(PackageStartupError::Memory)?;
 
     let tls = prepare_module_tls(&images, &reservations, &mut memory, layout.thread_tls_base)
         .map_err(PackageStartupError::Tls)?;

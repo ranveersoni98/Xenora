@@ -1324,7 +1324,11 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 
     // PHOENIX: Batch 119-124
     phoenix_private_crt::register_batch(registry, &state);
-    for symbol in ["__std_type_info_compare", "__std_terminate"] {
+    for symbol in [
+        "__std_type_info_compare",
+        "__std_terminate",
+        "__std_type_info_destroy_list",
+    ] {
         registry
             .try_alias(
                 "api-ms-win-crt-private-l1-1-0.dll",

@@ -51,9 +51,14 @@ impl ServicesState {
     pub fn provision_asset_stream(&self, name: &str, file: std::fs::File) -> Result<(), &'static str> {
         let normalized = name.replace('/', "\\");
         let key = normalized.to_lowercase();
+        // Only the exact dot components are traversal: `.` and `..` are
+        // refused, while a dot-leading name such as `.intro.bik` stays
+        // provisionable exactly as the guest drive accepts it
+        // (`valid_component`) and as the reference runtime's verbatim
+        // resolver keeps every component that is not exactly `.`/`..`.
         if key.is_empty() || key.encode_utf16().count() >= 260
             || key.split('\\').any(|component| {
-                component.is_empty() || component.starts_with('.')
+                component.is_empty() || matches!(component, "." | "..")
                     || !valid_component(component)
             }) {
             return Err("invalid stream archive relative path");
@@ -82,17 +87,22 @@ impl ServicesState {
                 }
             }
         }
-        let admitted = !parent_failed
-            && matches!(objects.drive_entry(&key), DriveEntry::Missing { parent: true })
-            && objects.drive_create(&key);
+        let entry_free = matches!(objects.drive_entry(&key), DriveEntry::Missing { parent: true });
+        let admitted = !parent_failed && entry_free && objects.drive_create(&key);
         if !admitted {
             for prefix in created.iter().rev() {
                 let _ = objects.drive_rmdir(prefix);
             }
             return Err(if parent_failed {
                 "stream archive parent is not a directory"
-            } else {
+            } else if !entry_free {
                 "stream archive name already exists"
+            } else {
+                // The name was free and every parent materialised, so the
+                // only remaining refusal is the drive file limit (which
+                // also covers pre-provisioned snapshots/config files the
+                // stream count alone does not see).
+                "stream archive drive file limit exceeded"
             });
         }
         objects.files.get(&key).expect("new metadata entry")
@@ -155,6 +165,9 @@ mod asset_stream_provisioning_tests {
         state.provision_asset_stream("Data\\Levels.rpf", open()).unwrap();
         state.provision_asset_stream("movies/intro.bik", open()).unwrap();
         state.provision_asset_stream("loose file.rpf", open()).unwrap();
+        // Dot-leading components are ordinary names for the guest drive;
+        // only the exact `.`/`..` components are traversal (below).
+        state.provision_asset_stream(".hidden\\.intro.bik", open()).unwrap();
         assert!(state.provision_asset_stream("DATA/LEVELS.RPF", open()).is_err());
         assert!(state.provision_asset_stream("../bad.rpf", open()).is_err());
         assert!(state.provision_asset_stream("data\\..\\bad.rpf", open()).is_err());
@@ -166,9 +179,58 @@ mod asset_stream_provisioning_tests {
         let objects = state.objects.lock().unwrap();
         assert_eq!(objects.drive_entry("data"), DriveEntry::Directory);
         assert_eq!(objects.drive_entry("movies"), DriveEntry::Directory);
+        assert_eq!(objects.drive_entry(".hidden"), DriveEntry::Directory);
         assert_eq!(objects.drive_file_len("data\\levels.rpf"), Some(21));
         assert_eq!(objects.drive_file_len("movies\\intro.bik"), Some(21));
         assert_eq!(objects.drive_file_len("loose file.rpf"), Some(21));
+        assert_eq!(objects.drive_file_len(".hidden\\.intro.bik"), Some(21));
         assert_eq!(objects.drive_used_bytes(), 0);
+    }
+
+    #[test]
+    fn asset_stream_file_limit_is_reported_and_rolls_back_parents() {
+        let path = std::env::temp_dir().join(format!(
+            "xenora-asset-stream-cap-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        std::fs::write(&path, b"x").unwrap();
+        let _cleanup = Cleanup(path.clone());
+        let open = || std::fs::File::open(&path).unwrap();
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        // 255 streams plus one snapshot fill the 256-file drive while the
+        // stream-only count stays below its own cap, so the refusal comes
+        // from the drive file limit rather than a taken name.
+        for index in 0..MAX_FILES - 1 {
+            state
+                .provision_asset_stream(&format!("s{index}.rpf"), open())
+                .unwrap();
+        }
+        state.provision_asset_snapshot("snap.rpf", b"x").unwrap();
+        assert_eq!(
+            state.provision_asset_stream("extra\\movie.bik", open()),
+            Err("stream archive drive file limit exceeded")
+        );
+        assert_eq!(
+            state.provision_asset_stream("S0.RPF", open()),
+            Err("stream archive name already exists")
+        );
+        let objects = state.objects.lock().unwrap();
+        // The failed admission created `extra` before hitting the limit;
+        // the rollback must remove it again.
+        assert_eq!(
+            objects.drive_entry("extra"),
+            DriveEntry::Missing { parent: true }
+        );
     }
 }

@@ -1609,6 +1609,54 @@
         ));
     }
 
+    #[test]
+    fn zen_wait_hints_end_only_scheduled_slices() {
+        let code = [0x0f, 1, 0xfa, 0xf3, 0x90, 0x0f, 1, 0xfb, 0xf4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        for (steps, offset) in [(2, 5), (1, 8)] {
+            let result = engine.run_slice(&mut cpu, &mut memory, 32);
+            assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+            assert_eq!(result.instructions_executed, steps);
+            assert_eq!(cpu.rip, ENTRY + offset);
+        }
+        cpu.rip = ENTRY;
+        let result = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+    }
+
+    #[test]
+    fn zen_native_counters_and_sse4a() {
+        use crate::services::{Clock, SystemClock};
+        let code = [0x0f, 1, 0xfd, 0xf3, 0x41, 0x0f, 0xc7, 0xf9, 0xf4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.gpr[9] = u64::MAX;
+        let start = SystemClock.performance_count();
+        let result = engine.run(&mut cpu, &mut memory, 8);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        let value = cpu.get(Register::Rax) | (cpu.get(Register::Rdx) << 32);
+        assert!((start..=SystemClock.performance_count()).contains(&value));
+        assert_eq!(cpu.gpr[9], 0);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        for (bytes, src, expected) in [
+            (&[0x66, 0x0f, 0x78, 0xc3, 4, 8, 0xf4][..], 0, 0xb),
+            (&[0x66, 0x0f, 0x79, 0xd9, 0xf4], 0x0804, 0xb),
+            (&[0xf2, 0x0f, 0x78, 0xd9, 4, 8, 0xf4], 5, 0xa5cd),
+            (&[0xf2, 0x0f, 0x79, 0xd9, 0xf4], (0x0804u128 << 64) | 5, 0xa5cd),
+            (&[0x66, 0x0f, 0x78, 0xc3, 0, 0, 0xf4], 0, 0xabcd),
+        ] {
+            let (mut dbt, mut cpu, mut memory) = fixture(bytes);
+            cpu.xmm[1] = src;
+            cpu.xmm[3] = (1 << 127) | 0xabcd;
+            cpu.ymm_high[3] = 123;
+            assert_eq!(dbt.run(&mut cpu, &mut memory, 8).exit_reason, ExitReason::Halt);
+            assert_eq!(cpu.xmm[3], expected);
+            assert_eq!(cpu.ymm_high[3], 123);
+            assert_eq!(dbt.metrics.interpreter_fallbacks, 0);
+        }
+    }
+
     // PHOENIX_V25_CLZERO: actual DBT guest loop, shared semantics.
     #[test]
     fn phoenix_v25_clzero_dbt_loop() {

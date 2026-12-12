@@ -448,6 +448,13 @@ pub fn is_native(insn: &Insn) -> bool {
         | Op::Jcc
         | Op::Ret
         | Op::Nop
+        | Op::Monitorx
+        | Op::Mwaitx
+        | Op::Pause
+        | Op::Rdpru
+        | Op::Rdpid
+        | Op::Extrq
+        | Op::Insertq
         // PREFETCHh is an architecturally invisible hint. The DBT consumes its
         // decoded address bytes and emits nothing, just like the interpreter.
         | Op::Prefetchnta

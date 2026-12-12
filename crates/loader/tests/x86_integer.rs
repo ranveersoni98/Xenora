@@ -1385,6 +1385,17 @@ fn every_declared_form_is_executed_by_a_fixture() {
         .chain(avx2.lines())
         .chain(f16c.lines())
         .chain(fxstate.lines())
+        // Executed by the zen_* unit fixtures in x86_exec and dbt_parts/tests.
+        .chain([
+            "0f 01 fa | monitorx",
+            "0f 01 fb | mwaitx",
+            "0f 01 fd | rdpru",
+            "f3 41 0f c7 f9 | rdpid r9",
+            "66 0f 78 c3 04 08 | extrq xmm3, 4, 8",
+            "66 0f 79 d9 | extrq xmm3, xmm1",
+            "f2 0f 78 d9 04 08 | insertq xmm3, xmm1, 4, 8",
+            "f2 0f 79 d9 | insertq xmm3, xmm1",
+        ])
     {
         let (hex, _) = line.split_once(" | ").unwrap();
         let code: Vec<u8> = hex

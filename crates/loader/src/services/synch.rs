@@ -1278,11 +1278,46 @@ pub(super) fn interlocked_flush_slist_typed(
     Ok(first)
 }
 
+/// Guest TLS-array slot count physically present per thread (the static
+/// array is `TLS_ARRAY_SIZE` bytes = 512 slots); dynamic indexes at or
+/// beyond it stay host-only and are never mirrored.
+const TLS_GUEST_SLOTS: u32 = 512;
+
+/// The caller thread's guest TLS array base (`TEB+0x58`), when mapped.
+fn tls_guest_array(memory: &GuestMemory, teb: u64) -> Option<u64> {
+    let array = memory.read_u64(teb + 0x58).ok()?;
+    (array != 0).then_some(array)
+}
+
+/// Mirror one dynamic-TLS value into the caller's guest TLS array so
+/// guest code reading `gs:[0x58]` directly sees `TlsSetValue` writes
+/// (and vice versa). Best-effort: unmapped arrays leave the host map
+/// authoritative.
+fn tls_mirror_set(memory: &mut GuestMemory, teb: u64, index: u32, value: u64) {
+    if index >= TLS_GUEST_SLOTS {
+        return;
+    }
+    if let Some(array) = tls_guest_array(memory, teb) {
+        let _ = memory.write_u64_bypass(array + u64::from(index) * 8, value);
+    }
+}
+
 /// `TlsAlloc`: allocate a slot index, clearing any leftover values of a
-/// recycled one.
-pub(super) fn tls_alloc(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+/// recycled one. Static (initial) TLS indexes reserved in guest memory
+/// are skipped, and guest-mirrorable slots (< 512) are preferred.
+pub(super) fn tls_alloc(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    teb: u64,
+) -> Result<u64, ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
-    let Some(index) = (0..TLS_MAX_INDEXES).find(|i| !synch.tls_allocated.contains_key(i)) else {
+    let free = |i: &u32| {
+        !synch.tls_allocated.contains_key(i) && !memory.runtime_tls_index_in_use(*i)
+    };
+    let Some(index) = (0..TLS_GUEST_SLOTS.min(TLS_MAX_INDEXES))
+        .find(&free)
+        .or_else(|| (TLS_GUEST_SLOTS..TLS_MAX_INDEXES).find(&free))
+    else {
         drop(synch);
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, TLS_OUT_OF_INDEXES);
     };
@@ -1292,13 +1327,28 @@ pub(super) fn tls_alloc(state: &ServicesState, teb: u64) -> Result<u64, ExitReas
 }
 
 /// `TlsFree`: release a slot and every thread's value in it.
-pub(super) fn tls_free(state: &ServicesState, teb: u64, index: u32) -> Result<u32, ExitReason> {
+pub(super) fn tls_free(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    index: u32,
+) -> Result<u32, ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
     if synch.tls_allocated.remove(&index).is_none() {
         drop(synch);
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
     synch.tls_values.retain(|&(_, slot), _| slot != index);
+    drop(synch);
+    if index < TLS_GUEST_SLOTS {
+        let tebs: Vec<u64> = {
+            let table = state.threads.lock().expect("guest thread table");
+            table.thread_tebs()
+        };
+        for thread_teb in tebs {
+            tls_mirror_set(memory, thread_teb, index, 0);
+        }
+    }
     Ok(1)
 }
 
@@ -1306,14 +1356,11 @@ pub(super) fn tls_free(state: &ServicesState, teb: u64, index: u32) -> Result<u3
 /// success so a zero value is distinguishable.
 pub(super) fn tls_get_value(
     state: &ServicesState,
+    memory: &GuestMemory,
     teb: u64,
     index: u32,
 ) -> Result<u64, ExitReason> {
-    let value = state
-        .synch
-        .lock()
-        .expect("guest synchronization state")
-        .tls_value(teb, index);
+    let value = tls_read_through(state, memory, teb, index);
     let Some(value) = value else {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     };
@@ -1326,22 +1373,55 @@ pub(super) fn tls_get_value(
 /// the empty-slot and the invalid-index cases.
 pub(super) fn tls_get_value2(
     state: &ServicesState,
+    memory: &GuestMemory,
     teb: u64,
     index: u32,
 ) -> Result<u64, ExitReason> {
     // A zero return can mean either an empty slot or an invalid index.
     // This API leaves the thread's last error untouched in both cases.
-    let value = state
-        .synch
-        .lock()
-        .expect("guest synchronization state")
-        .tls_value(teb, index);
+    let value = tls_read_through(state, memory, teb, index);
     Ok(value.unwrap_or(0))
 }
 
+/// Read a dynamic TLS value, preferring the guest TLS array (which guest
+/// code may write directly) and keeping the host map in sync.
+fn tls_read_through(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    teb: u64,
+    index: u32,
+) -> Option<u64> {
+    let allocated = {
+        let synch = state.synch.lock().expect("guest synchronization state");
+        synch.tls_allocated.contains_key(&index)
+    };
+    if !allocated {
+        return None;
+    }
+    if index < TLS_GUEST_SLOTS
+        && let Some(array) = tls_guest_array(memory, teb)
+        && let Ok(guest_value) = memory.read_u64(array + u64::from(index) * 8)
+    {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        if guest_value == 0 {
+            synch.tls_values.remove(&(teb, index));
+        } else {
+            synch.tls_values.insert((teb, index), guest_value);
+        }
+        return Some(guest_value);
+    }
+    state
+        .synch
+        .lock()
+        .expect("guest synchronization state")
+        .tls_value(teb, index)
+}
+
 /// `TlsSetValue`: write the caller thread's value, zero clearing the slot.
+/// The value is also mirrored into the caller's guest TLS array.
 pub(super) fn tls_set_value(
     state: &ServicesState,
+    memory: &mut GuestMemory,
     teb: u64,
     index: u32,
     value: u64,
@@ -1356,6 +1436,8 @@ pub(super) fn tls_set_value(
     } else {
         synch.tls_values.insert((teb, index), value);
     }
+    drop(synch);
+    tls_mirror_set(memory, teb, index, value);
     Ok(1)
 }
 

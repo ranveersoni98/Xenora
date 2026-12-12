@@ -92,6 +92,9 @@ impl GraphicsContext {
             Some(decoded) => decoded,
             None => {
                 let (handle, index) = self.decode_cpu_descriptor_handle(value)?;
+                // Only explicitly addressed console heaps accept CPU-space
+                // bases. A synthetic CPU descriptor is never a GPU table.
+                self.descriptor_heaps.get(&handle.id)?.cpu_base?;
                 (handle.id, index as usize)
             }
         };
@@ -1443,19 +1446,11 @@ impl GraphicsContext {
                         "root signature belongs to another device",
                     ));
                 }
-                // A root signature whose validated layout differs
-                // invalidates every root argument; re-setting the bound
-                // layout keeps them. Distinct signature objects with equal
-                // layouts are indistinguishable to every root consumer —
-                // the wave-17 root-SRV resolution compares the slot
-                // binding, not the creating handle — so handle identity
-                // alone must not drop live tables or constants.
-                if !st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .is_some_and(|(_, bound)| bound == &layout)
-                {
+                // Console COM layouts preserve equivalent bindings. The
+                // authored texture ABI invalidates tables on identity change.
+                if !st.bindings.root_signature.as_ref().is_some_and(|(handle, bound)| {
+                    handle == root_signature || (layout.preserve_equal_com_layout && bound == &layout)
+                }) {
                     st.bindings.clear_root_bindings();
                 }
                 st.bindings.root_signature = Some((*root_signature, layout));

@@ -107,11 +107,100 @@ fn fence_set_event(
             };
             obj.handle
         };
-        let wait_result = state.graphics.lock().unwrap().wait_for_fence(
-            handle,
-            a.rdx,
-            std::time::Duration::from_secs(1),
-        );
+        // Publish the scheduler fence-cell snapshot at this service
+        // boundary so the scheduler pump writes current completed
+        // values into slot-12 cells even when the last publish (a
+        // slot-12 allocation) predates the latest signal.
+        {
+            let o = objects.lock().unwrap();
+            publish_scheduler_fence_cells(state, &o);
+        }
+        // Poll first: an already-reached fence returns without waiting.
+        // Ready fence events are signalled here exactly as after a wait.
+        let (completed, native, ready) = {
+            let mut g = state.graphics.lock().unwrap();
+            let completed = g.fence_completed_value(handle);
+            let native = completed
+                .is_ok()
+                .then(|| g.fence_is_native(handle).unwrap_or(false))
+                .unwrap_or(false);
+            let ready = g.poll_ready_fence_events().unwrap_or_default();
+            (completed, native, ready)
+        };
+        for ev in ready {
+            super::events::signal_event_handle(state, ev);
+        }
+        match completed {
+            Err(err) => return Ok(map_graphics_sync_error(err)),
+            Ok(done) if done >= a.rdx => return Ok(0),
+            Ok(_) => {}
+        }
+        if state.hooks.is_attached() && !native {
+            // Cooperative park. The previous shape host-slept up to one
+            // second here, which stalled the scheduler's only host
+            // thread: guest threads that would signal this fence could
+            // not run, and queued V33/V36 signal jobs could not pump.
+            // Returning GuestBlocked keeps RIP on this trampoline; the
+            // scheduler re-dispatches the call when its graphics pump
+            // advances queued jobs (and bumps the wake generation on
+            // completed-value changes) or another thread signals. No
+            // Pending entry can be recorded from this layer (the
+            // signature carries no TEB/CPU; plumbing one through
+            // command_method/register_objects is outside this change),
+            // so retry gating rides those generation bumps plus the
+            // forced pass when no thread is ready; an unreachable fence
+            // surfaces as scheduler deadlock instead of a silent
+            // host-sleep timeout. Re-entry simply re-checks the fence,
+            // so parking is idempotent. Detached callers (tests, direct
+            // registry invocation) fall through to the bounded wait.
+            return Err(ExitReason::GuestBlocked);
+        }
+        if native {
+            // A native timeline completes on the GPU without guest
+            // threads, so a bounded host wait is the independent agent
+            // here (the same shape events.rs uses before parking an
+            // object wait). Wait in short slices and poll/signal ready
+            // fence events between slices instead of sleeping the whole
+            // budget in one call.
+            let budget = std::time::Duration::from_secs(1);
+            let started = std::time::Instant::now();
+            loop {
+                let remaining = budget.saturating_sub(started.elapsed());
+                let slice = remaining.min(std::time::Duration::from_millis(10));
+                let wait_result = state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .wait_for_fence(handle, a.rdx, slice);
+                let ready = state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .poll_ready_fence_events()
+                    .unwrap_or_default();
+                for ev in ready {
+                    super::events::signal_event_handle(state, ev);
+                }
+                match wait_result {
+                    Ok(()) => return Ok(0),
+                    Err(GraphicsError::FenceTimeout { .. })
+                        if started.elapsed() < budget =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Ok(map_graphics_sync_error(err)),
+                }
+            }
+        }
+        // Detached, non-native: no scheduler exists to park on, and no
+        // other thread can advance this fence during the wait, so the
+        // graphics layer now reports the timeout promptly (previously
+        // it host-slept the full second to the same outcome).
+        let wait_result = state
+            .graphics
+            .lock()
+            .unwrap()
+            .wait_for_fence(handle, a.rdx, std::time::Duration::from_secs(1));
         let ready = state
             .graphics
             .lock()
@@ -151,6 +240,15 @@ fn fence_set_event(
     };
     for ev in ready_events {
         super::events::signal_event_handle(state, ev);
+    }
+    // Publish the scheduler fence-cell snapshot at this boundary too:
+    // registration may have found the fence already reached (events
+    // signalled above), and the scheduler pump must be able to write
+    // the current completed value into slot-12 cells without waiting
+    // for the next slot-12 call.
+    {
+        let o = objects.lock().unwrap();
+        publish_scheduler_fence_cells(state, &o);
     }
     Ok(result)
 }
@@ -342,5 +440,112 @@ fn fence_completed_cell(
     obj.fence_completed_cell = Some(cell);
     publish_scheduler_fence_cells(state, &o);
     Ok(cell)
+}
+
+#[cfg(test)]
+mod fence_wait_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn fence_object(state: &ServicesState) -> (Mutex<Objects>, u64, GraphicsHandle) {
+        let fence = {
+            let mut g = state.graphics.lock().unwrap();
+            let device = g.create_device().unwrap();
+            g.create_fence(device, 0).unwrap()
+        };
+        let mut table = Objects::default();
+        table.0.insert(
+            0x50000,
+            Object {
+                kind: Kind::Fence,
+                references: 1,
+                handle: fence,
+                parent: None,
+                resource: None,
+                rtv: None,
+                descriptor_backing: None,
+                fence_completed_cell: None,
+                dxil_pipeline: None,
+                dxil_mode: false,
+                cxviii_queue_desc: None,
+                cxx_list_desc: None,
+                cxxviii_placed_desc: None,
+                clxxi_query_heap: None,
+                clxxix_signature: None,
+                clxxxvi_page_pools: ClxxxviPagePools::default(),
+                clxvi_backing: None,
+                phoenix_v28_callback: None,
+                dxgi: None,
+            },
+        );
+        (Mutex::new(table), 0x50000, fence)
+    }
+
+    fn null_event_args(fence_object: u64, value: u64) -> Win64Args {
+        Win64Args {
+            rcx: fence_object,
+            rdx: value,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        }
+    }
+
+    /// Attached to a scheduler, an unreached non-native fence must park
+    /// cooperatively (GuestBlocked, promptly) instead of host-sleeping,
+    /// and the retry after the signal lands must succeed. This is the
+    /// shape the scheduler exercises: park, pump/signal elsewhere,
+    /// re-dispatch the same call.
+    #[test]
+    fn null_event_wait_parks_cooperatively_when_attached() {
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::MockClock::new(0),
+        )));
+        let (objects, fence_object, fence) = fence_object(&state);
+        let mut memory = GuestMemory::new();
+        let cpu = crate::cpu::CpuState::new(0, 0);
+        state.attach_scheduler(&cpu, &memory).unwrap();
+
+        let started = Instant::now();
+        let parked = fence_set_event(&state, &objects, &null_event_args(fence_object, 5));
+        assert!(
+            matches!(parked, Err(ExitReason::GuestBlocked)),
+            "unreached fence must park cooperatively, got {parked:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "parked wait host-slept instead of returning promptly: {:?}",
+            started.elapsed()
+        );
+
+        state.graphics.lock().unwrap().fence_signal(fence, 5).unwrap();
+        assert_eq!(
+            fence_set_event(&state, &objects, &null_event_args(fence_object, 5)),
+            Ok(0),
+            "retry after the signal lands must complete the wait"
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Detached (no scheduler to park on), an unreached non-native fence
+    /// keeps the previous guest-visible outcome — a mapped timeout
+    /// HRESULT — but returns promptly instead of after a one-second
+    /// host sleep that could change nothing.
+    #[test]
+    fn null_event_wait_detached_times_out_promptly() {
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::MockClock::new(0),
+        )));
+        let (objects, fence_object, _fence) = fence_object(&state);
+
+        let started = Instant::now();
+        let result = fence_set_event(&state, &objects, &null_event_args(fence_object, 5));
+        assert_eq!(result, Ok(INVALID));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "detached wait host-slept instead of returning promptly: {:?}",
+            started.elapsed()
+        );
+    }
 }
 

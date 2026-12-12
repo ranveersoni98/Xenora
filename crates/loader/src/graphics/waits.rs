@@ -129,8 +129,23 @@ impl GraphicsContext {
             .ok_or(GraphicsError::InvalidQueueHandle)
     }
 
-    /// Block the host for at most the caller's budget (up to one second).
-    /// Zero is a poll. Times beyond the bound are explicitly unsupported.
+    /// Whether `fence`'s timeline is backed by a native (GPU) event that
+    /// completes independently of guest-thread execution. Service layers
+    /// use this to choose between a bounded host wait on the GPU event
+    /// (native) and returning promptly so the caller can park the guest
+    /// thread cooperatively (non-native: completion then needs scheduler
+    /// pumps or another guest thread, never a host sleep).
+    pub fn fence_is_native(&self, fence: GraphicsHandle) -> Result<bool, GraphicsError> {
+        Ok(self.fence(fence)?.native.is_some())
+    }
+
+    /// Wait for at most the caller's budget (up to one second). Zero is a
+    /// poll. Times beyond the bound are explicitly unsupported. A native
+    /// fence waits host-side on its GPU event, which progresses on its
+    /// own. A non-native fence returns the current completed value
+    /// promptly instead of sleeping (see the `None` arm below); callers
+    /// that can park cooperatively do so on the resulting
+    /// [`GraphicsError::FenceTimeout`].
     pub fn wait_for_fence(
         &self,
         fence: GraphicsHandle,
@@ -157,8 +172,15 @@ impl GraphicsContext {
             Some(native) => native(FenceOperation::HostWait { value, timeout })?,
             None => {
                 // No other thread can submit work to this context during a
-                // host wait in the deterministic reference implementation.
-                std::thread::sleep(timeout);
+                // host wait in the deterministic reference implementation,
+                // so sleeping the whole timeout changed nothing: it only
+                // stalled the host (and every guest thread the scheduler
+                // multiplexes on it) while dependent queued signal jobs
+                // could not run. This layer has no guest memory and no
+                // scheduler handle, so it cannot pump those jobs itself;
+                // return the current completed value promptly and let the
+                // service layer park the guest thread cooperatively
+                // (events.rs object waits, fences.rs null-event waits).
                 completed
             }
         };
@@ -339,4 +361,40 @@ impl GraphicsContext {
         Ok(())
     }
 
+}
+
+#[cfg(test)]
+mod wait_promptness_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Regression test: a non-native fence has no independent agent that
+    /// could advance it during a host wait, so `wait_for_fence` must
+    /// report the timeout promptly instead of host-sleeping the budget
+    /// (which stalled every guest thread while queued signal jobs could
+    /// not run). Semantics are unchanged — still `FenceTimeout` — only
+    /// the pointless sleep is gone.
+    #[test]
+    fn non_native_wait_for_fence_returns_promptly() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let fence = g.create_fence(device, 0).unwrap();
+        assert!(!g.fence_is_native(fence).unwrap());
+
+        let started = Instant::now();
+        let result = g.wait_for_fence(fence, 1, Duration::from_secs(1));
+        assert!(
+            matches!(result, Err(GraphicsError::FenceTimeout { .. })),
+            "unreached non-native fence must time out, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "non-native wait host-slept instead of returning promptly: {:?}",
+            started.elapsed()
+        );
+
+        // A reached value still succeeds immediately.
+        g.fence_signal(fence, 2).unwrap();
+        assert!(g.wait_for_fence(fence, 2, Duration::from_secs(1)).is_ok());
+    }
 }

@@ -123,18 +123,29 @@ impl FileStreams {
         let position_path = stream.path.clone();
         let mut bytes = Vec::new();
         if !is_nul_path(&position_path) {
-            let file_arc = drive.drive_file_arc(&position_path).ok_or(EBADF)?;
-            let file_data = file_arc.lock().expect("synthetic file");
-            let len = file_data.len();
-            let mut at = stream.position.min(len);
-            let start = at;
-            while bytes.len() < limit && at < len {
-                let mut byte = file_data.read_byte(at).unwrap_or(0);
+            // Stream-aware (see `drive_read_into`): kernel32 `ReadFile`
+            // reads a streamed file from its host stream, and `_read`
+            // reads the same bytes through the doubled text window the
+            // stream path uses.
+            let len = drive.drive_file_len(&position_path).ok_or(EBADF)?;
+            let start = stream.position.min(len);
+            let capacity = if stream.text {
+                limit.saturating_mul(2).saturating_add(1)
+            } else {
+                limit
+            };
+            let capacity = capacity.min(usize::try_from(len - start).unwrap_or(usize::MAX));
+            let raw = drive
+                .drive_read_window(&position_path, start, capacity)
+                .ok_or(EBADF)?;
+            let mut at = 0usize;
+            while bytes.len() < limit && at < raw.len() {
+                let mut byte = raw[at];
                 if stream.text {
                     if byte == CTRL_Z {
                         break;
                     }
-                    if byte == b'\r' && file_data.read_byte(at + 1) == Some(b'\n') {
+                    if byte == b'\r' && raw.get(at + 1) == Some(&b'\n') {
                         at += 1;
                         byte = b'\n';
                     }
@@ -142,7 +153,7 @@ impl FileStreams {
                 at += 1;
                 bytes.push(byte);
             }
-            stream.position += at - start;
+            stream.position += at as u64;
         }
         Ok(bytes)
     }
@@ -545,24 +556,36 @@ impl FileStreams {
         if !orient(stream, false) {
             return Err(EBADF);
         }
-        let file_arc = drive.drive_file_arc(&stream.path).ok_or(EBADF)?;
-        let file_data = file_arc.lock().expect("synthetic file");
-        let len = file_data.len();
-        let mut at = stream.position.min(len);
-        let ended = at == len || (stream.text && file_data.read_byte(at) == Some(CTRL_Z));
+        // Stream-aware (see `drive_read_into`): the line is translated
+        // from a raw window over the host stream when the file is
+        // streamed. Text mode consumes two raw bytes per output byte
+        // (CR LF), so the window is doubled, as in `read_bytes`.
+        let len = drive.drive_file_len(&stream.path).ok_or(EBADF)?;
+        let start = stream.position.min(len);
+        let capacity = if stream.text && limit > 0 {
+            limit.saturating_mul(2).saturating_add(1)
+        } else {
+            limit.max(1)
+        };
+        let capacity = capacity.min(usize::try_from(len - start).unwrap_or(usize::MAX));
+        let raw = drive
+            .drive_read_window(&stream.path, start, capacity)
+            .ok_or(EBADF)?;
+        let ended = start == len || (stream.text && raw.first() == Some(&CTRL_Z));
         if limit == 0 {
             // No room to read a character: an empty line unless the stream
             // has ended.
             return Ok((!ended).then(Vec::new));
         }
         let mut line = Vec::new();
-        while line.len() < limit && at < len {
-            let mut byte = file_data.read_byte(at).unwrap_or(0);
+        let mut at = 0usize;
+        while line.len() < limit && at < raw.len() {
+            let mut byte = raw[at];
             if stream.text {
                 if byte == CTRL_Z {
                     break;
                 }
-                if byte == b'\r' && file_data.read_byte(at + 1) == Some(b'\n') {
+                if byte == b'\r' && raw.get(at + 1) == Some(&b'\n') {
                     at += 1;
                     byte = b'\n';
                 }
@@ -575,7 +598,7 @@ impl FileStreams {
         }
         // The position advances by the bytes read, from where it was: a read
         // past the end reads nothing and leaves it there, as POSIX leaves it.
-        stream.position = at;
+        stream.position = start + at as u64;
         if line.is_empty() {
             // End of file: the indicator is set, as ISO C says of the read
             // functions.

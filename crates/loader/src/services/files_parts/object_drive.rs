@@ -192,8 +192,9 @@ impl super::ObjectState {
             .hardlinks
             .get(&followed)
             .map_or(followed.as_str(), String::as_str);
-        // CRT byte reads and section mapping are not stream-aware yet.
-        // Refuse rather than expose metadata-only sparse pages as zeros.
+        // Section mapping (and the cabinet caller) are not stream-aware:
+        // refuse rather than expose metadata-only sparse pages as zeros.
+        // The CRT byte reads go through `drive_read_into` instead.
         if self.cxiii_streams.contains_key(canonical) {
             return None;
         }
@@ -212,6 +213,76 @@ impl super::ObjectState {
                 .expect("synthetic file")
                 .to_vec_bounded(MAX_BYTES)
         })
+    }
+
+    /// Stream-aware positional read for the CRT byte paths: the symmetric
+    /// of kernel32 `ReadFile`, which reads a streamed file through
+    /// `cxiii_read_exact` on the admitted host descriptor rather than the
+    /// metadata-only sparse pages. `drive_file_arc` keeps refusing streamed
+    /// files because the cabinet and section-mapping callers would expose
+    /// those pages as zeros; this read instead fills `output` from the
+    /// host stream when one is admitted and from the sparse pages
+    /// otherwise. The count placed is the bytes available from
+    /// `position`, capped by `output`; `None` when the drive holds no
+    /// such file or the host read fails.
+    pub(super) fn drive_read_into(
+        &self,
+        path: &str,
+        position: u64,
+        output: &mut [u8],
+    ) -> Option<usize> {
+        let followed = self
+            .drive_follow(path, true)
+            .unwrap_or_else(|| path.to_owned());
+        let canonical = self
+            .hardlinks
+            .get(&followed)
+            .map_or(followed.as_str(), String::as_str);
+        let storage = self.files.get(canonical)?;
+        let storage = storage.lock().expect("synthetic file");
+        let available = usize::try_from(storage.len().saturating_sub(position))
+            .unwrap_or(usize::MAX)
+            .min(output.len());
+        if available == 0 {
+            return Some(0);
+        }
+        cxiii_read_exact(
+            self.cxiii_streams.get(canonical),
+            &storage,
+            position,
+            &mut output[..available],
+        )
+        .ok()?;
+        Some(available)
+    }
+
+    /// Up to `capacity` raw bytes from `position` (see `drive_read_into`):
+    /// the window a CRT loop then applies its text translation to.
+    pub(super) fn drive_read_window(
+        &self,
+        path: &str,
+        position: u64,
+        capacity: usize,
+    ) -> Option<Vec<u8>> {
+        let mut raw = vec![0; capacity];
+        let read = self.drive_read_into(path, position, &mut raw)?;
+        raw.truncate(read);
+        Some(raw)
+    }
+
+    /// Bytes from `position` to the end, under the same total-length
+    /// bound `drive_file_bytes` applies, but stream-aware so a formatted
+    /// read (`fscanf`) over an admitted host stream sees its bytes
+    /// instead of failing. A position past the end reads empty.
+    pub(super) fn drive_file_bytes_from(&self, path: &str, position: u64) -> Option<Vec<u8>> {
+        let len = self.drive_file_len(path)?;
+        if len > MAX_BYTES as u64 {
+            return None;
+        }
+        let start = position.min(len);
+        let mut bytes = vec![0; usize::try_from(len - start).ok()?];
+        self.drive_read_into(path, start, &mut bytes)?;
+        Some(bytes)
     }
 
     pub(super) fn drive_used_bytes(&self) -> usize {

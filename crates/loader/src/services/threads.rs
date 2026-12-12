@@ -378,6 +378,39 @@ impl ThreadTable {
         })
     }
 
+    /// Cheap readiness peek for the scheduler's wake pass: true when this
+    /// thread's pending wait is satisfiable right now (object signaled /
+    /// address word changed), even if no service signal bumped the wake
+    /// generation. Contended waitables report not-ready (retried next
+    /// pass); the full resume predicates still run on the retry slice.
+    pub(crate) fn wait_probe_ready(&self, memory: &GuestMemory, id: u32) -> bool {
+        let Some(thread) = self.threads.get(&id) else {
+            return false;
+        };
+        let teb = thread.teb;
+        match self.waits.get(&teb) {
+            Some(Pending::Objects(wait)) => {
+                let ready = |object: &Arc<Mutex<Waitable>>| {
+                    object
+                        .try_lock()
+                        .is_ok_and(|guard| guard.is_ready(teb))
+                };
+                if wait.all {
+                    !wait.objects.is_empty() && wait.objects.iter().all(ready)
+                } else {
+                    wait.objects.iter().any(ready)
+                }
+            }
+            Some(Pending::Address(wait)) => {
+                let width = wait.size as usize;
+                let mut current = [0u8; 8];
+                memory.read_bytes(wait.address, &mut current[..width]).is_ok()
+                    && current[..width] != wait.compare[..width]
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn cix_trace(&self, now: u64, steps: &BTreeMap<u32, usize>) {
         for (&id, thread) in &self.threads {
             let rip = thread.cpu.as_ref().map_or(0, |cpu| cpu.rip);
@@ -395,13 +428,45 @@ impl ThreadTable {
             let deadline = wait.and_then(Pending::deadline);
             let remaining_ms = deadline.map(|d| d.saturating_sub(now) / TICKS_PER_MILLI);
             let target = match wait {
-                Some(Pending::Srw { lock, .. }) => *lock,
-                Some(Pending::Condition(sleep)) => sleep.variable,
-                Some(Pending::Address(wait)) => wait.address,
-                _ => 0,
+                Some(Pending::Srw { lock, .. }) => format!("{lock:#x}"),
+                Some(Pending::Condition(sleep)) => format!("{:#x}", sleep.variable),
+                Some(Pending::Address(wait)) => format!("{:#x}", wait.address),
+                Some(Pending::Objects(pending_wait)) => {
+                    // Name the waited objects by kind/state: a bare 0 here
+                    // hid which semaphore/event a parked worker needs.
+                    let summaries: Vec<String> = pending_wait
+                        .objects
+                        .iter()
+                        .take(4)
+                        .map(|object| match object.try_lock() {
+                            Ok(guard) => match &*guard {
+                                super::events::Waitable::Event { signaled, .. } => {
+                                    format!("event(sig={signaled})")
+                                }
+                                super::events::Waitable::Semaphore {
+                                    count, maximum, ..
+                                } => format!("sem({count}/{maximum})"),
+                                super::events::Waitable::Mutex { owner, .. } => {
+                                    format!("mutex(owner={owner:?})")
+                                }
+                                super::events::Waitable::Thread { id, exit_code } => {
+                                    format!("thread({id},exit={exit_code:?})")
+                                }
+                            },
+                            Err(_) => "locked".to_owned(),
+                        })
+                        .collect();
+                    format!(
+                        "{}#{}all={}",
+                        summaries.join(","),
+                        pending_wait.objects.len(),
+                        pending_wait.all
+                    )
+                }
+                _ => "0".to_owned(),
             };
             eprintln!(
-                "[phoenix-cix-thread] id={id} teb={:#x} rip={rip:#x} state={:?} suspend={} steps={} wait={kind} target={target:#x} deadline={deadline:?} remaining_ms={remaining_ms:?}",
+                "[phoenix-cix-thread] id={id} teb={:#x} rip={rip:#x} state={:?} suspend={} steps={} wait={kind} target={target} deadline={deadline:?} remaining_ms={remaining_ms:?}",
                 thread.teb,
                 thread.run,
                 thread.suspend,

@@ -148,9 +148,11 @@
         req[24..28].copy_from_slice(&4u32.to_le_bytes());req[48..52].copy_from_slice(&4u32.to_le_bytes());m.write_bytes(p+0x100,&req).unwrap();
         assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueRequest",q,p+0x100,0,0),Ok(0));
         assert_eq!(invoke(&mut m,PRIVATE,"QueueEnqueueStatus",q,a,0,0),Ok(0));
-        assert_eq!(invoke(&mut m,PRIVATE,"StatusIsComplete",a,0,0,0),Ok(0));
-        assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(0x8000000a));
-        assert_eq!(m.read_u32(p+0x210).unwrap(),0);
+        // Poll-triggered late release: polling the marker executes the
+        // held batch through it without a submit.
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusIsComplete",a,0,0,0),Ok(1));
+        assert_eq!(invoke(&mut m,PRIVATE,"StatusGetHResult",a,0,0,0),Ok(0));
+        assert_eq!(m.read_u32(p+0x210).unwrap(),u32::from_le_bytes(*b"test"));
         assert_eq!(invoke(&mut m,PRIVATE,"QueueSubmit",q,0,0,0),Ok(0));
         assert_eq!(m.read_u32(p+0x210).unwrap(),u32::from_le_bytes(*b"test"));
         assert_eq!(invoke(&mut m,PRIVATE,"StatusIsComplete",a,0,0,0),Ok(1));
@@ -323,7 +325,9 @@
         m.write_bytes(p + 0x100, &req).unwrap();
         assert_eq!(ds(&reg, &mut m, "QueueEnqueueRequest", [queue, p + 0x100, 0, 0]), Ok(0));
         assert_eq!(ds(&reg, &mut m, "QueueEnqueueStatus", [queue, status, 0, 0]), Ok(0));
-        assert_eq!(ds(&reg, &mut m, "StatusIsComplete", [status, 0, 0, 0]), Ok(0));
+        // Poll-triggered late release executes the copy at the poll;
+        // the fence signals queued afterwards still wait for submit.
+        assert_eq!(ds(&reg, &mut m, "StatusIsComplete", [status, 0, 0, 0]), Ok(1));
         // Unavailable signals take no reference and retain queue order.
         assert_eq!(
             ds(&reg, &mut m, "QueueSignal", [queue, 0, 7, 0]),
@@ -342,7 +346,9 @@
             invoke(&reg, &mut m, D3D_PRIVATE, "FenceCompleted", fence, 0, 0, 0, g + 0x300),
             Ok(3)
         );
-        assert_eq!(m.read_u32(p + 0x210).unwrap(), 0);
+        // The copy already ran at the poll above; only the fence signal
+        // (queued after the marker) waits for the submit.
+        assert_eq!(m.read_u32(p + 0x210).unwrap(), u32::from_le_bytes(*b"test"));
         assert_eq!(ds(&reg, &mut m, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));
         assert_eq!(m.read_u32(p + 0x210).unwrap(), u32::from_le_bytes(*b"test"));
         assert_eq!(ds(&reg, &mut m, "StatusIsComplete", [status, 0, 0, 0]), Ok(1));

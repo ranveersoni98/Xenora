@@ -8,11 +8,14 @@
 //! console-specific difference is either validated explicitly (the
 //! formats-first render-target layout below) or rejected with a diagnostic.
 //!
-//! Parsing is structural: it validates that every subobject is aligned,
-//! in-bounds, non-duplicated and of a known kind. Content validation is
-//! opt-in through the typed accessors, so a pipeline that names a state this
-//! backend cannot execute is rejected at the point where it is used instead of
-//! being silently ignored.
+//! Parsing is structural and tolerant, following larp's stream reader: an
+//! unknown subobject type stops the walk and succeeds with what was
+//! collected, trailing bytes under eight are ignored, and a final blend or
+//! sample-description subobject may omit its alignment tail; only a known
+//! subobject overrunning the stream fails. Content validation is opt-in
+//! through the typed accessors, so a pipeline that names a state this
+//! backend cannot execute is dealt with at the point where it is used
+//! instead of being rejected (or silently ignored) at parse time.
 
 use std::fmt;
 
@@ -21,7 +24,13 @@ pub const MAX_PIPELINE_STREAM_BYTES: usize = 64 * 1024;
 /// Largest number of subobjects accepted.
 pub const MAX_SUBOBJECTS: usize = 64;
 
-/// Public D3D12 pipeline subobject type numbers.
+/// Public D3D12 pipeline subobject type numbers, with the console
+/// numbering for the mesh stages: the console stream numbers amplification
+/// and mesh shaders 23 and 24 where PC numbers them 24 and 25 (larp
+/// `pipeline.rs` `subobject`). Variant discriminants therefore carry the
+/// console numbers; [`SubobjectKind::from_raw`] additionally accepts the
+/// unambiguous PC mesh number 25 as the mesh shader (PC 24 would collide
+/// with the console mesh number and is read as console mesh).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum SubobjectKind {
@@ -48,8 +57,8 @@ pub enum SubobjectKind {
     Flags = 20,
     DepthStencil1 = 21,
     ViewInstancing = 22,
-    AmplificationShader = 24,
-    MeshShader = 25,
+    AmplificationShader = 23,
+    MeshShader = 24,
 }
 
 impl SubobjectKind {
@@ -78,8 +87,12 @@ impl SubobjectKind {
             20 => Self::Flags,
             21 => Self::DepthStencil1,
             22 => Self::ViewInstancing,
-            24 => Self::AmplificationShader,
-            25 => Self::MeshShader,
+            // Console numbering (larp `pipeline.rs`): amplification 23,
+            // mesh 24. PC numbers amplification 24 and mesh 25; 24 is
+            // ambiguous between the two and is read as the console mesh
+            // shader, while PC-only 25 is accepted as mesh too.
+            23 => Self::AmplificationShader,
+            24 | 25 => Self::MeshShader,
             _ => return None,
         })
     }
@@ -107,7 +120,14 @@ impl SubobjectKind {
     /// Payload size in bytes, excluding the type word and its padding.
     const fn payload_size(self) -> usize {
         match self {
-            Self::RootSignature | Self::CachedPso => 8,
+            // Record sizes follow larp's `subobject` table (type word and
+            // padding included): root 16, stages 24, input layout and
+            // cached PSO 24, stream output and render-target formats 40,
+            // blend 336, rasterizer 48, depth stencil 56, sample desc 16,
+            // depth stencil1 64, view instancing 32, the four-byte
+            // payloads 8.
+            Self::RootSignature => 8,
+            Self::CachedPso => 16,
             Self::VertexShader
             | Self::PixelShader
             | Self::DomainShader
@@ -122,7 +142,8 @@ impl SubobjectKind {
             Self::Rasterizer => 44,
             Self::DepthStencil => 52,
             Self::DepthStencil1 => 56,
-            Self::InputLayout | Self::ViewInstancing => 16,
+            Self::ViewInstancing => 24,
+            Self::InputLayout => 16,
             Self::RenderTargetFormats => 36,
             Self::DepthStencilFormat => 4,
             Self::SampleDesc => 8,
@@ -209,29 +230,32 @@ impl<'a> PipelineStream<'a> {
     /// places its payload at the next multiple of the payload alignment. The
     /// next record starts at the next eight-byte boundary after the payload.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, PipelineError> {
-        if bytes.len() > MAX_PIPELINE_STREAM_BYTES {
-            return Err(PipelineError::TooLarge);
-        }
-        if bytes.is_empty() {
-            return Err(PipelineError::Empty);
-        }
-        if !bytes.len().is_multiple_of(8) {
-            return Err(PipelineError::NotAligned);
-        }
+        // Larp's stream reader (`pipeline.rs` `create_stream`): walk while
+        // at least eight bytes remain; an unknown subobject type stops the
+        // walk and succeeds with what was collected; fewer than eight
+        // trailing bytes are ignored. The only structural failure is a
+        // known subobject whose record (or, for a final blend or sample
+        // description, whose data) overruns the stream. Duplicate kinds
+        // are kept in order; `get` then answers the last one, matching
+        // larp's overwrite-on-read state handling. There is no total-size
+        // or subobject-count gate here (the caller bounds the bytes it
+        // copies in); the historical `TooLarge`/`Empty`/`NotAligned`/
+        // `UnknownSubobject` errors are retained for API compatibility
+        // but no longer produced by this walk.
         let mut subobjects = Vec::new();
         let mut offset = 0usize;
-        while offset < bytes.len() {
+        while bytes.len().saturating_sub(offset) >= 8 {
             if offset % 8 != 0 {
-                return Err(PipelineError::NotAligned);
+                // Defensive stop: padded record ends are eight-aligned and
+                // the only unaligned end (a final blend/sample data end)
+                // leaves fewer than eight bytes, so this is unreachable in
+                // a well-formed walk; stop-and-succeed rather than guess.
+                break;
             }
             let raw = word(bytes, offset)?;
-            let kind = SubobjectKind::from_raw(raw).ok_or(PipelineError::UnknownSubobject(raw))?;
-            if subobjects
-                .iter()
-                .any(|existing: &Subobject<'_>| existing.kind == kind)
-            {
-                return Err(PipelineError::Duplicate(kind_name(kind)));
-            }
+            let Some(kind) = SubobjectKind::from_raw(raw) else {
+                break;
+            };
             let alignment = kind.alignment();
             let payload_start = offset
                 .checked_add(4)
@@ -247,27 +271,38 @@ impl<'a> PipelineStream<'a> {
             let payload_end = payload_start
                 .checked_add(kind.payload_size())
                 .ok_or(PipelineError::OutOfRange("payload size"))?;
+            let padded_end = payload_end
+                .checked_add(7)
+                .map(|end| end & !7)
+                .ok_or(PipelineError::OutOfRange("next subobject"))?;
+            let end = if padded_end <= bytes.len() {
+                padded_end
+            } else if matches!(kind, SubobjectKind::Blend | SubobjectKind::SampleDesc)
+                && payload_end == bytes.len()
+            {
+                // Final blend (328 data bytes) or sample description (8)
+                // without its four-byte alignment tail (larp
+                // `subobject_end`).
+                payload_end
+            } else {
+                return Err(PipelineError::Truncated(kind_name(kind)));
+            };
             let payload = bytes
                 .get(payload_start..payload_end)
                 .ok_or(PipelineError::Truncated(kind_name(kind)))?;
             subobjects.push(Subobject { kind, payload });
-            if subobjects.len() > MAX_SUBOBJECTS {
-                return Err(PipelineError::TooLarge);
-            }
-            offset = payload_end
-                .checked_add(7)
-                .map(|end| end & !7)
-                .ok_or(PipelineError::OutOfRange("next subobject"))?;
-        }
-        if offset != bytes.len() {
-            return Err(PipelineError::Truncated("trailing bytes"));
+            offset = end;
         }
         Ok(Self { subobjects })
     }
 
+    /// The payload for `kind`: the last occurrence when a stream repeats
+    /// a kind (duplicates are tolerated now; larp's state reader
+    /// overwrites on each repeat, so the last one wins there too).
     pub fn get(&self, kind: SubobjectKind) -> Option<&'a [u8]> {
         self.subobjects
             .iter()
+            .rev()
             .find(|subobject| subobject.kind == kind)
             .map(|subobject| subobject.payload)
     }
@@ -922,33 +957,155 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_and_unknown_subobjects() {
+    fn tolerates_duplicate_and_unknown_subobjects() {
         let mut bytes = observed();
-        // Rewrite the domain shader type (3 at 0x40) to vertex shader (1).
+        // Rewrite the domain shader type (3 at 0x40) to vertex shader (1):
+        // duplicates are tolerated now and kept in order; `get` answers the
+        // last one (larp's overwrite-on-read), so the shader slot reads the
+        // domain record's (empty) bytecode pair.
         bytes[0x40] = 1;
+        let stream = PipelineStream::parse(&bytes).expect("duplicate tolerated");
         assert_eq!(
-            PipelineStream::parse(&bytes).unwrap_err(),
-            PipelineError::Duplicate("vertex shader")
+            stream
+                .subobjects
+                .iter()
+                .filter(|s| s.kind == SubobjectKind::VertexShader)
+                .count(),
+            2
         );
+        assert_eq!(
+            stream.shader(ShaderStageSlot::Vertex),
+            Some(ShaderBytecode {
+                pointer: 0,
+                length: 0
+            })
+        );
+
+        // An unknown type (0x7f at 0x40) stops the walk and succeeds with
+        // the subobjects collected before it (root, vertex, pixel).
         let mut bytes = observed();
         bytes[0x40] = 0x7f;
+        let stream = PipelineStream::parse(&bytes).expect("unknown stops and succeeds");
         assert_eq!(
-            PipelineStream::parse(&bytes).unwrap_err(),
-            PipelineError::UnknownSubobject(0x7f)
+            stream.subobjects.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![
+                SubobjectKind::RootSignature,
+                SubobjectKind::VertexShader,
+                SubobjectKind::PixelShader,
+            ]
         );
+        assert_eq!(stream.root_signature(), Some(0x308730000));
     }
 
     #[test]
-    fn rejects_unaligned_and_truncated_streams() {
+    fn tolerates_trailing_bytes_and_rejects_only_known_overruns() {
+        // Trailing bytes under eight are ignored (larp's `remaining >= 8`
+        // loop condition), including an all-trailing short stream.
+        let mut bytes = observed();
+        bytes.extend_from_slice(&[0xaa; 4]);
+        assert_eq!(PipelineStream::parse(&bytes).unwrap().subobjects.len(), 15);
+        assert!(PipelineStream::parse(&[0u8; 4]).unwrap().subobjects.is_empty());
+        assert!(PipelineStream::parse(&[]).unwrap().subobjects.is_empty());
+
+        // Twelve bytes starting with a root-signature record: the sixteen
+        // byte record overruns, which is the one structural failure left.
         assert_eq!(
             PipelineStream::parse(&[0u8; 12]).unwrap_err(),
-            PipelineError::NotAligned
+            PipelineError::Truncated("root signature")
         );
         let bytes = observed();
         // A root signature record needs sixteen bytes; eight truncates it.
         assert_eq!(
             PipelineStream::parse(&bytes[..8]).unwrap_err(),
             PipelineError::Truncated("root signature")
+        );
+        // A blend header with only part of its data is an overrun, tail or not.
+        let mut short = Vec::new();
+        short.extend_from_slice(&8u32.to_le_bytes());
+        short.resize(100, 0);
+        assert_eq!(
+            PipelineStream::parse(&short).unwrap_err(),
+            PipelineError::Truncated("blend")
+        );
+    }
+
+    #[test]
+    fn accepts_final_blend_and_sample_without_alignment_tail() {
+        // Blend data is 328 bytes after the type word; the padded record
+        // is 336. Ending exactly at the data end is accepted.
+        let mut blend_only = Vec::new();
+        blend_only.extend_from_slice(&8u32.to_le_bytes());
+        blend_only.extend_from_slice(&blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(blend_only.len(), 332);
+        let stream = PipelineStream::parse(&blend_only).expect("final blend without tail");
+        assert_eq!(stream.blend().unwrap().targets[0].write_mask, 0xf);
+
+        // Sample description data is 8 bytes; record data ends at 12.
+        let mut sample_only = Vec::new();
+        sample_only.extend_from_slice(&17u32.to_le_bytes());
+        sample_only.extend_from_slice(&sample_desc_payload(1, 0));
+        assert_eq!(sample_only.len(), 12);
+        let stream =
+            PipelineStream::parse(&sample_only).expect("final sample desc without tail");
+        assert_eq!(
+            stream.sample_desc().unwrap(),
+            SampleDesc {
+                count: 1,
+                quality: 0
+            }
+        );
+
+        // Partial tails (data end + 1..3 bytes) still overrun.
+        let mut partial = blend_only.clone();
+        partial.push(0);
+        assert_eq!(
+            PipelineStream::parse(&partial).unwrap_err(),
+            PipelineError::Truncated("blend")
+        );
+    }
+
+    #[test]
+    fn console_mesh_numbers_and_pc_mesh_number() {
+        // Console: amplification 23, mesh 24. PC mesh 25 also accepted;
+        // PC amplification 24 collides with console mesh and reads as mesh.
+        assert_eq!(
+            SubobjectKind::from_raw(23),
+            Some(SubobjectKind::AmplificationShader)
+        );
+        assert_eq!(SubobjectKind::from_raw(24), Some(SubobjectKind::MeshShader));
+        assert_eq!(SubobjectKind::from_raw(25), Some(SubobjectKind::MeshShader));
+        assert_eq!(
+            SubobjectKind::AmplificationShader as u32,
+            23,
+            "builder emits the console number"
+        );
+        assert_eq!(SubobjectKind::MeshShader as u32, 24);
+
+        // A stream carrying only mesh and amplification stages parses and
+        // exposes both bytecode descriptors.
+        let bytes = PipelineStreamBuilder::new()
+            .subobject(
+                SubobjectKind::AmplificationShader,
+                &shader_payload(0x1000, 16),
+            )
+            .subobject(SubobjectKind::MeshShader, &shader_payload(0x2000, 16))
+            .build();
+        assert_eq!(bytes[0], 23);
+        assert_eq!(bytes[24], 24);
+        let stream = PipelineStream::parse(&bytes).unwrap();
+        assert_eq!(
+            stream.shader(ShaderStageSlot::Amplification),
+            Some(ShaderBytecode {
+                pointer: 0x1000,
+                length: 16
+            })
+        );
+        assert_eq!(
+            stream.shader(ShaderStageSlot::Mesh),
+            Some(ShaderBytecode {
+                pointer: 0x2000,
+                length: 16
+            })
         );
     }
 

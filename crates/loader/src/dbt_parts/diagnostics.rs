@@ -43,14 +43,32 @@ std::thread_local! {
     static PHOENIX_PREDICATE_CTX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Witness for the GameInput device-callback acceptance predicate at
-/// guest RVA 0x6aec70: it ORs four manager sub-objects' vtable+0x18
-/// results from the callback context (offsets 0x28/0xc8/0x168/0x208).
-/// Logs each manager pointer, its slot-3 method address, and the
-/// method result so a discarded device can be attributed.
-fn phoenix_predicate_witness(cpu: &CpuState, memory: &GuestMemory) {
+fn phoenix_predicate_trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var_os("XENORA_PREDICATE_TRACE").is_some()) {
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_PREDICATE_TRACE").is_some())
+}
+
+/// True when RIP is inside the GameInput device-callback acceptance
+/// window (guest VAs at the measured 0x150000000 load base): the
+/// zero-sentinel gate at 0x1506aec10 and the callback/dispatcher at
+/// 0x152211c80..0x152212170. The DBT loop forces one-instruction
+/// blocks there so the witness below actually observes these RIPs
+/// instead of only block entries.
+fn phoenix_predicate_watch(rip: u64) -> bool {
+    phoenix_predicate_trace_enabled()
+        && ((0x1506_aec00..0x1506_aed20).contains(&rip)
+            || (0x1522_11c80..0x1522_12170).contains(&rip))
+}
+
+/// Witness for the GameInput device-callback acceptance path.
+/// Disassembly-verified shape: the gate at guest 0x1506aec10 compares
+/// the 32-byte device id at holder+0x00 against an all-zero sentinel
+/// (equal => discard); the dispatcher at 0x152211da0 branches on its
+/// result. The older manager predicate at 0x1506aec70 (four
+/// sub-objects at context+0x28/0xc8/0x168/0x208, vtable+0x18) is
+/// logged as well when reached.
+fn phoenix_predicate_witness(cpu: &CpuState, memory: &GuestMemory) {
+    if !phoenix_predicate_trace_enabled() {
         return;
     }
     let rip = cpu.rip;
@@ -58,6 +76,23 @@ fn phoenix_predicate_witness(cpu: &CpuState, memory: &GuestMemory) {
     let rax = cpu.get(Register::Rax);
     let teb = cpu.gs_base;
     let word = |address: u64| memory.read_u64(address).ok();
+    match rip {
+        0x1506aec10 => {
+            let mut id = [0u8; 32];
+            let read = memory.read_bytes(rcx, &mut id).is_ok();
+            eprintln!(
+                "[predicate] gate-enter teb={teb:#x} holder={rcx:#x} id_read={read} id={:02x?}",
+                &id[..]
+            );
+        }
+        0x1506aec35 => {
+            eprintln!("[predicate] gate-compare equal_zero={}", rax as u8);
+        }
+        0x152211dc8 => {
+            eprintln!("[predicate] dispatcher gate-result={}", rax as u8);
+        }
+        _ => {}
+    }
     PHOENIX_PREDICATE_CTX.with(|slot| {
         match rip {
             0x1506aec70 => {

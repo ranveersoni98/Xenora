@@ -140,6 +140,7 @@ pub(super) struct XInputPublication {
     pub(super) fallback: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum XInputHistoryError {
     Disconnected,
     ReferenceTooOld,

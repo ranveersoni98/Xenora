@@ -1,17 +1,80 @@
 /// Slot 86: the console `CreatePipelineState` variant that takes a
 /// `{SIZE_T Size; const void *pPipelineStateSubobjectStream;}` descriptor.
 ///
-/// The stream is parsed structurally, its VS and PS containers are ingested by
-/// the bounded console-shader frontend, and the fixed-function state plus input
-/// layout are validated before any graphics object is created. A pipeline
-/// handle is returned only after a native program was translated into an
-/// executable Metal pipeline. A container that carries no native program, or a
-/// state the bounded backend cannot execute, is rejected with a trace line that
-/// names the rejected input instead of allocating a dummy pipeline.
+/// Pipeline creation is record-and-defer, following larp's
+/// `pipeline.rs`/`object.rs`: a structurally readable stream with a known
+/// pipeline IID always yields a handle. When the bounded frontend can
+/// translate the VS/PS pair into an executable Metal pipeline it does so
+/// synchronously and returns that pipeline; every other accepted shape
+/// (mesh/amplification or single-stage streams, containers the frontend
+/// does not admit, fixed-function state the backend cannot execute, a
+/// missing backend) returns a deferred handle instead of rejecting. A
+/// deferred handle is a `DxilPipeline` object with a null graphics
+/// handle — the existing uncompiled-pipeline machinery: it answers
+/// QueryInterface for every pipeline IID and releases cleanly, but it has
+/// no executable program, so binding it on a list (`ListDxilPipeline`)
+/// fails loudly rather than drawing with a phantom pipeline. Creation
+/// precedence mirrors larp's `hand_out`: null descriptor first
+/// (`E_INVALIDARG`, output untouched), then the IID check, then the
+/// null-output probe (`S_FALSE`). One deliberate deviation is kept: the
+/// unknown-IID path writes a null handle before returning
+/// `E_NOINTERFACE`, as Xenora's entry-zeroing contract and larp's own
+/// `answer` both do; every `E_INVALIDARG` path leaves the output untouched.
+
+/// `S_FALSE`: a null-output probe with a known IID and a valid descriptor
+/// (larp `object.rs` `hand_out`).
+const PIPELINE_S_FALSE: u64 = 1;
+/// `E_POINTER`: a null output on an interface the caller did not ask about,
+/// or an unwritable output (larp `object.rs` `answer`).
+const PIPELINE_E_POINTER: u64 = 0x8000_4003;
+
+/// Allocate a deferred (recorded but uncompiled) pipeline object and hand
+/// it out at `out`: a `DxilPipeline` COM object wrapping a null graphics
+/// handle, parented to the creating device. This is the existing
+/// uncompiled-pipeline machinery the provisioned-DXIL path already uses:
+/// `Release` is a no-op for it, QueryInterface answers all four pipeline
+/// IIDs, and `ListDxilPipeline` recognises the kind but fails loudly (no
+/// provisioned DXIL id, no compiled program) instead of binding a phantom
+/// pipeline, so draws against a deferred handle drop/fail at bind exactly
+/// as draws against a pipeline that was never compiled do today. Returns
+/// `S_OK`, `E_INVALIDARG` (device not live), or `E_OUTOFMEMORY` (device
+/// reference count exhausted / object capacity; the output is left
+/// untouched on those two, matching larp's failure paths).
+fn allocate_deferred_pipeline(
+    objects: &Mutex<Objects>,
+    vt: &[u64],
+    device: u64,
+    out: u64,
+    m: &mut GuestMemory,
+    reason: &str,
+) -> Result<u64, ExitReason> {
+    let allocated = {
+        let mut o = objects.lock().map_err(|_| FAULT)?;
+        let Some(entry) = o.0.get(&device).filter(|x| x.kind == Kind::Device) else {
+            return Ok(INVALID);
+        };
+        if entry.references == u32::MAX {
+            return Ok(OUT_OF_MEMORY);
+        }
+        allocate(m, &mut o, Kind::DxilPipeline, GraphicsHandle::NULL, Some(device), vt)
+    };
+    match allocated {
+        Ok(Some(ptr)) => {
+            m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                eprintln!("[SLOT86-DEFERRED] handle={ptr:#x} reason={reason}; draws fail loudly at bind");
+            }
+            Ok(0)
+        }
+        Ok(None) => Ok(OUT_OF_MEMORY),
+        Err(error) => Err(error),
+    }
+}
 
 // PHOENIX_COMPUTE_BATCH_V8: slot 62 is the six-argument extended compute
-// creator, not the four-argument graphics stream method. Parse only the
-// common compute descriptor prefix and never allocate an unusable PSO.
+// creator, not the four-argument graphics stream method. The descriptor
+// prefix is snapshotted and a deferred handle recorded (below); no native
+// compute program is compiled at creation.
 // SLOT86_NUMERIC_CACHE: memoize the numeric-container extraction in the
 // slot-86 ingestion loop. The guest enumerates tens of thousands of PSO
 // attempts (35,100 prepared in the PE boot) over only a few hundred
@@ -77,22 +140,35 @@ fn slot86_extract_numeric_cached(
 
 fn phoenix_v8_compute_pso(
     objects: &Mutex<Objects>,
+    vt: &[u64],
     a: &Win64Args,
     m: &mut GuestMemory,
     extended: bool,
 ) -> Result<u64, ExitReason> {
-    const POINTER: u64 = 0x8000_4003;
-    const NOTIMPL: u64 = 0x8000_4001;
-    let (iid, out, extensions, extension_ptr) = if extended {
+    // Larp precedence (`pipeline.rs` `create_compute`/`create_compute_x`,
+    // `object.rs` `hand_out`): null descriptor first (`E_INVALIDARG`,
+    // output untouched), then the IID check (unknown IID: `E_POINTER` for
+    // a null output, else a null handle written + `E_NOINTERFACE` — the
+    // one zeroed-output deviation kept, matching larp's `answer`), then
+    // the null-output probe (`S_FALSE`). Root-signature liveness and the
+    // extended creator's extension count are not validated (larp ignores
+    // both); a valid descriptor+IID records a deferred handle (see
+    // `allocate_deferred_pipeline`) instead of `E_NOTIMPL`. Deviations
+    // kept: the device object is still checked, a non-null output must be
+    // writable, output/input aliasing is still refused, and an unreadable
+    // or oversized shader container is still `E_INVALIDARG` — Xenora
+    // cannot copy what larp reads in place, and an unparseable container
+    // no longer rejects (larp copies the bytes without parsing them).
+    let (iid, out) = if extended {
         let Ok(iid) = a.get(4, m) else {
-            return Ok(POINTER);
+            return Ok(PIPELINE_E_POINTER);
         };
         let Ok(out) = a.get(5, m) else {
-            return Ok(POINTER);
+            return Ok(PIPELINE_E_POINTER);
         };
-        (iid, out, a.r8 as u32, a.r9)
+        (iid, out)
     } else {
-        (a.r8, a.r9, 0, 0)
+        (a.r8, a.r9)
     };
     if !objects
         .lock()
@@ -103,75 +179,78 @@ fn phoenix_v8_compute_pso(
     {
         return Ok(INVALID);
     }
-    if out == 0 || m.check_write(out, 8).is_err() {
-        return Ok(POINTER);
-    }
-    let disjoint = |p: u64, n: u64, q: u64, k: u64| match (p.checked_add(n), q.checked_add(k)) {
-        (Some(x), Some(y)) => x <= q || y <= p,
-        _ => false,
-    };
-    if !disjoint(out, 8, a.rcx, 8)
-        || (a.rdx != 0 && !disjoint(out, 8, a.rdx, 24))
-        || (iid != 0 && !disjoint(out, 8, iid, 16))
-    {
+    if a.rdx == 0 {
         return Ok(INVALID);
     }
-    // Snapshot prefix/IID before clearing output; also reject overlap with
-    // shader input bytes (never modify the caller's shader container).
+    if out != 0 && m.check_write(out, 8).is_err() {
+        return Ok(PIPELINE_E_POINTER);
+    }
+    // Snapshot the descriptor before writing anything; also refuse an
+    // output that aliases the descriptor, IID or shader input bytes
+    // (never modify the caller's inputs). A null-output probe has nothing
+    // to alias, so the checks run only for a real output.
     let mut desc = [0u8; 24];
-    let desc_ok = a.rdx != 0 && m.read_bytes(a.rdx, &mut desc).is_ok();
+    if m.read_bytes(a.rdx, &mut desc).is_err() {
+        return Ok(INVALID);
+    }
     let read = |i: usize| u64::from_le_bytes(desc[i..i + 8].try_into().unwrap());
     let (root, code, size) = (read(0), read(8), read(16));
-    if desc_ok
-        && size != 0
-        && (!disjoint(out, 8, code, size) || (root != 0 && !disjoint(out, 8, root, 8)))
-    {
-        return Ok(INVALID);
+    if out != 0 {
+        let disjoint = |p: u64, n: u64, q: u64, k: u64| match (p.checked_add(n), q.checked_add(k)) {
+            (Some(x), Some(y)) => x <= q || y <= p,
+            _ => false,
+        };
+        if !disjoint(out, 8, a.rcx, 8)
+            || !disjoint(out, 8, a.rdx, 24)
+            || (iid != 0 && !disjoint(out, 8, iid, 16))
+            || (size != 0
+                && (code == 0
+                    || !disjoint(out, 8, code, size)
+                    || (root != 0 && !disjoint(out, 8, root, 8))))
+        {
+            return Ok(INVALID);
+        }
     }
-    let iid_ok = matches!(read_iid(m,iid),Ok(Some(v)) if v==DXIL_PIPELINE);
-    m.write_u64(out, 0).map_err(ExitReason::MemoryFault)?;
+    let iid_ok = matches!(read_iid(m, iid), Ok(Some(v)) if is_pipeline_iid(&v));
     if !iid_ok {
+        if out == 0 {
+            return Ok(PIPELINE_E_POINTER);
+        }
+        m.write_u64(out, 0).map_err(ExitReason::MemoryFault)?;
         return Ok(NO_INTERFACE);
     }
-    if !desc_ok || code == 0 || size == 0 || size > crate::cci::MAX_CONTAINER_BYTES as u64 {
-        return Ok(INVALID);
-    }
-    if root != 0
-        && !objects
-            .lock()
-            .map_err(|_| FAULT)?
-            .0
-            .get(&root)
-            .is_some_and(|o| {
-                matches!(o.kind, Kind::RootSignature | Kind::EmptyRoot) && o.parent == Some(a.rcx)
-            })
-    {
-        return Ok(INVALID);
-    }
-    if extensions > 64 || (extensions != 0 && extension_ptr == 0) {
-        return Ok(INVALID);
-    }
-    let mut bytes = vec![0u8; size as usize];
-    if m.read_bytes(code, &mut bytes).is_err() {
-        return Ok(INVALID);
-    }
-    if crate::cci::DxbcContainer::parse(&bytes).is_err() {
-        return Ok(INVALID);
+    // Copy the container when the descriptor carries one (bounds for the
+    // copy only). A null/empty bytecode records an empty deferred
+    // pipeline, as larp's `copy` returning `None` still hands out.
+    let mut bytes = Vec::new();
+    if code != 0 && size != 0 {
+        if size > crate::cci::MAX_CONTAINER_BYTES as u64 {
+            return Ok(INVALID);
+        }
+        bytes = vec![0u8; size as usize];
+        if m.read_bytes(code, &mut bytes).is_err() {
+            return Ok(INVALID);
+        }
     }
     if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
         eprintln!(
-            "[PHOENIX-V8-COMPUTE] slot={} root={root:#x} code_bytes={size} extensions={extensions} out=null hr=0x80004001",
+            "[PHOENIX-V8-COMPUTE] slot={} root={root:#x} code_bytes={size} outcome=deferred",
             if extended { 62 } else { 11 }
         );
-        for l in crate::cci::structure_lines(&bytes) {
-            eprintln!("[PHOENIX-V8-COMPUTE] {l}");
+        if !bytes.is_empty() {
+            for l in crate::cci::structure_lines(&bytes) {
+                eprintln!("[PHOENIX-V8-COMPUTE] {l}");
+            }
+            crate::cci::phoenix_v8_probe_native(&bytes, crate::cci::ShaderStage::Compute, true);
         }
-        crate::cci::phoenix_v8_probe_native(&bytes, crate::cci::ShaderStage::Compute, true);
     }
 
-    // V37.3: classify real compute resource requirements before the existing
-    // E_NOTIMPL return. No compute handle is created until dispatch is wired.
-    if std::env::var_os("XENORA_PHOENIX_V37_3_RESOURCE_TRACE").is_some_and(|v| v == "1") {
+    // V37.3: classify real compute resource requirements for the trace.
+    // The handle is recorded regardless; dispatch against it fails loudly
+    // at execution until compute execution exists.
+    if !bytes.is_empty()
+        && std::env::var_os("XENORA_PHOENIX_V37_3_RESOURCE_TRACE").is_some_and(|v| v == "1")
+    {
         match crate::cci::phoenix_v3_extract_numeric_programs(
             &bytes,
             crate::cci::ShaderStage::Compute,
@@ -189,9 +268,21 @@ fn phoenix_v8_compute_pso(
             Err(e) => eprintln!("[PHOENIX-V37.3-COMPUTE-PLAN] extraction rejected: {e}"),
         }
     }
-    // Correct failure contract until compute ABI, kernel resources and
-    // command-list Dispatch are implemented together. No phantom handles.
-    Ok(NOTIMPL)
+    if out == 0 {
+        return Ok(PIPELINE_S_FALSE);
+    }
+    allocate_deferred_pipeline(
+        objects,
+        vt,
+        a.rcx,
+        out,
+        m,
+        if extended {
+            "compute slot 62 (extended) recorded, not compiled"
+        } else {
+            "compute slot 11 recorded, not compiled"
+        },
+    )
 }
 
 fn slot86_create_pipeline_state(
@@ -202,40 +293,42 @@ fn slot86_create_pipeline_state(
     m: &mut GuestMemory,
 ) -> Result<u64, ExitReason> {
     let trace = std::env::var_os("XENORA_SLOT86_TRACE").is_some();
-    if a.r9 != 0 {
-        m.check_write(a.r9, 8).map_err(ExitReason::MemoryFault)?;
-        m.write_u64(a.r9, 0).map_err(ExitReason::MemoryFault)?;
-    } else {
-        // The pipeline handle has nowhere to go; refuse before compiling.
-        if trace {
-            eprintln!("[SLOT86] descriptor validation rejected: null output pointer");
-        }
-        return Ok(INVALID);
-    }
-    if read_iid(m, a.r8)? != Some(DXIL_PIPELINE) {
-        if trace {
-            eprintln!("[SLOT86] IID rejection: requested interface is not the pipeline-state IID");
-        }
-        return Ok(NO_INTERFACE);
-    }
+    // Larp precedence (`pipeline.rs` `create_stream`, `object.rs`
+    // `hand_out`): null descriptor first (`E_INVALIDARG`, output
+    // untouched), then the IID check (unknown IID: `E_POINTER` for a null
+    // output, else a null handle written + `E_NOINTERFACE` — the one
+    // zeroed-output deviation kept, matching larp's `answer`), then the
+    // stream gates, then the null-output probe (`S_FALSE`, after the
+    // stream parses). Size/alignment gates are larp's: any readable size
+    // is walked (trailing bytes under eight are ignored by the parser);
+    // only a null stream pointer or an unreadable stream rejects here.
     if a.rdx == 0 {
         if trace {
             eprintln!("[SLOT86] descriptor validation rejected: null stream descriptor");
         }
         return Ok(INVALID);
     }
+    if !matches!(read_iid(m, a.r8)?, Some(v) if is_pipeline_iid(&v)) {
+        if trace {
+            eprintln!("[SLOT86] IID rejection: requested interface is not a pipeline-state IID");
+        }
+        if a.r9 == 0 {
+            return Ok(PIPELINE_E_POINTER);
+        }
+        m.write_u64(a.r9, 0).map_err(ExitReason::MemoryFault)?;
+        return Ok(NO_INTERFACE);
+    }
+    if a.r9 != 0 {
+        m.check_write(a.r9, 8).map_err(ExitReason::MemoryFault)?;
+    }
     let size = m.read_u64(a.rdx).map_err(ExitReason::MemoryFault)? as usize;
     let stream_at = m
         .read_u64(a.rdx.checked_add(8).ok_or(FAULT)?)
         .map_err(ExitReason::MemoryFault)?;
-    if !(16..=crate::pipeline_stream::MAX_PIPELINE_STREAM_BYTES).contains(&size)
-        || !size.is_multiple_of(8)
-        || stream_at == 0
-        || !m.can_read(stream_at, size)
-    {
+    if stream_at == 0 || !m.can_read(stream_at, size) {
         if trace {
             eprintln!(
-                "[SLOT86] descriptor validation rejected: size={size} stream={stream_at:#x} (size, alignment, pointer or readability)"
+                "[SLOT86] descriptor validation rejected: size={size} stream={stream_at:#x} (pointer or readability)"
             );
         }
         return Ok(INVALID);
@@ -265,6 +358,27 @@ fn slot86_create_pipeline_state(
         }
     };
 
+    // Probe: a known IID and a stream that parsed answer `S_FALSE`
+    // without allocating or compiling (larp `hand_out`).
+    if a.r9 == 0 {
+        return Ok(PIPELINE_S_FALSE);
+    }
+    // Mesh/amplification streams keep their containers only (larp's
+    // shortcut: only vertex+pixel streams get host pipelines). Record a
+    // deferred handle instead of rejecting.
+    if parsed.get(crate::pipeline_stream::SubobjectKind::AmplificationShader).is_some()
+        || parsed.get(crate::pipeline_stream::SubobjectKind::MeshShader).is_some()
+    {
+        return allocate_deferred_pipeline(
+            objects,
+            vt,
+            a.rcx,
+            a.r9,
+            m,
+            "mesh/amplification stream, container-only",
+        );
+    }
+
     let mut shaders = Vec::new();
     for (slot, expected) in [
         (
@@ -278,20 +392,37 @@ fn slot86_create_pipeline_state(
     ] {
         let Some(bytecode) = parsed.shader(slot) else {
             if trace {
-                eprintln!("[SLOT86] pipeline stream has no {} shader", expected.name());
+                eprintln!(
+                    "[SLOT86] pipeline stream has no {} shader; recording deferred pipeline",
+                    expected.name()
+                );
             }
-            return Ok(INVALID);
+            return allocate_deferred_pipeline(
+                objects,
+                vt,
+                a.rcx,
+                a.r9,
+                m,
+                "single-stage (vertex-only or pixel-only) stream, container-only",
+            );
         };
         if bytecode.pointer == 0 || !(16..=1024 * 1024).contains(&bytecode.length) {
             if trace {
                 eprintln!(
-                    "[SLOT86] {} shader descriptor pointer={:#x} length={} is out of range",
+                    "[SLOT86] {} shader descriptor pointer={:#x} length={} is out of range; recording deferred pipeline",
                     expected.name(),
                     bytecode.pointer,
                     bytecode.length
                 );
             }
-            return Ok(INVALID);
+            return allocate_deferred_pipeline(
+                objects,
+                vt,
+                a.rcx,
+                a.r9,
+                m,
+                "shader descriptor out of range, container-only",
+            );
         }
         let mut blob = vec![0u8; bytecode.length as usize];
         m.read_bytes(bytecode.pointer, &mut blob)
@@ -425,7 +556,14 @@ fn slot86_create_pipeline_state(
         }
     }
     if rejected {
-        return Ok(UNSUPPORTED);
+        return allocate_deferred_pipeline(
+            objects,
+            vt,
+            a.rcx,
+            a.r9,
+            m,
+            "shader container not admitted by the bounded frontend",
+        );
     }
     // Authored and numeric inputs must not silently mix different ABIs.
     let (vertex_code, pixel_code) = if numeric.len() == 2 && console.is_empty() {
@@ -435,11 +573,25 @@ fn slot86_create_pipeline_state(
             console[0].code(crate::cci::ShaderStage::Vertex),
             console[1].code(crate::cci::ShaderStage::Pixel),
         ) else {
-            return Ok(UNSUPPORTED);
+            return allocate_deferred_pipeline(
+                objects,
+                vt,
+                a.rcx,
+                a.r9,
+                m,
+                "authored container carries no native program",
+            );
         };
         (v, p)
     } else {
-        return Ok(UNSUPPORTED);
+        return allocate_deferred_pipeline(
+            objects,
+            vt,
+            a.rcx,
+            a.r9,
+            m,
+            "mixed/unpaired container admission",
+        );
     };
 
     let mut elements = Vec::new();
@@ -457,7 +609,14 @@ fn slot86_create_pipeline_state(
                             if trace {
                                 eprintln!("[SLOT86] input element rejected: {error}");
                             }
-                            return Ok(INVALID);
+                            return allocate_deferred_pipeline(
+                                objects,
+                                vt,
+                                a.rcx,
+                                a.r9,
+                                m,
+                                "input element the frontend cannot execute",
+                            );
                         }
                     }
                 }
@@ -467,7 +626,14 @@ fn slot86_create_pipeline_state(
             if trace {
                 eprintln!("[SLOT86] input layout rejected: {error}");
             }
-            return Ok(INVALID);
+            return allocate_deferred_pipeline(
+                objects,
+                vt,
+                a.rcx,
+                a.r9,
+                m,
+                "input layout the frontend cannot execute",
+            );
         }
     }
     let mut user_sgprs = None;
@@ -480,13 +646,27 @@ fn slot86_create_pipeline_state(
                         metadata.architecture
                     );
                 }
-                return Ok(UNSUPPORTED);
+                return allocate_deferred_pipeline(
+                    objects,
+                    vt,
+                    a.rcx,
+                    a.r9,
+                    m,
+                    "native program architecture not gfx1030",
+                );
             }
             if user_sgprs.is_some_and(|count| count != metadata.user_sgpr_count) {
                 if trace {
                     eprintln!("[SLOT86] stages disagree on the user SGPR count");
                 }
-                return Ok(INVALID);
+                return allocate_deferred_pipeline(
+                    objects,
+                    vt,
+                    a.rcx,
+                    a.r9,
+                    m,
+                    "stages disagree on user SGPR count",
+                );
             }
             user_sgprs = Some(metadata.user_sgpr_count);
         }
@@ -512,7 +692,14 @@ fn slot86_create_pipeline_state(
                         "[SLOT86] root signature {pointer:#x} is not a live object of this device"
                     );
                 }
-                return Ok(INVALID);
+                return allocate_deferred_pipeline(
+                    objects,
+                    vt,
+                    a.rcx,
+                    a.r9,
+                    m,
+                    "root signature is not a live object of this device",
+                );
             };
             v36_root_signature = Some(root_handle);
             root_has_srv_sampler = state
@@ -563,7 +750,14 @@ fn slot86_create_pipeline_state(
                 }
                 eprintln!("[SLOT86] pipeline state rejected: {error}");
             }
-            return Ok(UNSUPPORTED);
+            return allocate_deferred_pipeline(
+                objects,
+                vt,
+                a.rcx,
+                a.r9,
+                m,
+                "fixed-function state the backend cannot execute",
+            );
         }
     };
 
@@ -637,7 +831,14 @@ fn slot86_create_pipeline_state(
                     xenora_shader::phoenix_v52_census_report("VS", vertex_code);
                     xenora_shader::phoenix_v52_census_report("PS", pixel_code);
                 }
-                return Ok(UNSUPPORTED);
+                return allocate_deferred_pipeline(
+                    objects,
+                    vt,
+                    a.rcx,
+                    a.r9,
+                    m,
+                    "V48 vertex-fetch link rejected",
+                );
             }
         }
     }
@@ -650,14 +851,14 @@ fn slot86_create_pipeline_state(
     // behind one pipeline's compile. This mirrors the larp split
     // (`pipeline/make.rs`): host pipelines are made without the
     // title-input lock held, and only a draw asking for that pipeline waits
-    // (`ready`/`wait_for`); everything else proceeds. The guest call itself
-    // still blocks until the native pipeline exists and no handle is
-    // published before `create_*` succeeds below -- Xenora has no
-    // per-pipeline pending object a draw could wait on, so deferring the
-    // return (success before creation) would hand the guest a phantom.
-    // The device is re-validated under a fresh Objects lock before
-    // allocation, since another guest thread may release it while the
-    // compile runs unlocked.
+    // (`ready`/`wait_for`); everything else proceeds. The executable path
+    // below still blocks until the native pipeline exists and publishes no
+    // handle before `create_*` succeeds. Shapes that never reach this path
+    // return earlier through `allocate_deferred_pipeline`: a recorded,
+    // uncompiled handle whose binds fail loudly (see that helper) rather
+    // than a phantom executable pipeline. The device is re-validated under
+    // a fresh Objects lock before allocation, since another guest thread
+    // may release it while the compile runs unlocked.
     let dev_handle = {
         let o = objects.lock().map_err(|_| FAULT)?;
         let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
@@ -676,7 +877,7 @@ fn slot86_create_pipeline_state(
         }
         d.handle
     };
-    let pipeline_handle = {
+    let native_outcome = {
         let mut g = state.graphics.lock().map_err(|_| FAULT)?;
         let native_result = if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
             if !std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v| v == "1")
@@ -722,34 +923,44 @@ fn slot86_create_pipeline_state(
         } else {
             g.create_rdna2_pipeline_from_native(dev_handle, vertex_code, pixel_code, &spec.abi)
         };
-        match native_result {
-            Ok(handle) => handle,
-            Err(error) => {
-                if trace {
-                    let phase = match &error {
-                        GraphicsError::BackendError(message)
-                            if message.starts_with("graphics ABI:") =>
-                        {
-                            "unsupported ABI"
-                        }
-                        GraphicsError::BackendError(message)
-                            if message.starts_with("RDNA2 ABI compile:") =>
-                        {
-                            "shader compilation"
-                        }
-                        GraphicsError::BackendError(_) => "native pipeline preparation or backend",
-                        GraphicsError::Unsupported(_) => "unsupported pipeline backend",
-                        _ => "pipeline creation",
-                    };
-                    eprintln!("[SLOT86] {phase} rejected: {error}");
-                    eprintln!(
-                        "[PHOENIX-V37.1-PSO-REJECT] native={error:?} vs_bytes={} ps_bytes={}",
-                        vertex_code.len(),
-                        pixel_code.len()
-                    );
-                }
-                return Ok(UNSUPPORTED);
+        native_result
+    };
+    let pipeline_handle = match native_outcome {
+        Ok(handle) => handle,
+        Err(error) => {
+            if trace {
+                let phase = match &error {
+                    GraphicsError::BackendError(message)
+                        if message.starts_with("graphics ABI:") =>
+                    {
+                        "unsupported ABI"
+                    }
+                    GraphicsError::BackendError(message)
+                        if message.starts_with("RDNA2 ABI compile:") =>
+                    {
+                        "shader compilation"
+                    }
+                    GraphicsError::BackendError(_) => "native pipeline preparation or backend",
+                    GraphicsError::Unsupported(_) => "unsupported pipeline backend",
+                    _ => "pipeline creation",
+                };
+                eprintln!("[SLOT86] {phase} rejected: {error}");
+                eprintln!(
+                    "[PHOENIX-V37.1-PSO-REJECT] native={error:?} vs_bytes={} ps_bytes={}",
+                    vertex_code.len(),
+                    pixel_code.len()
+                );
             }
+            // The graphics lock was dropped with the compile block above,
+            // so recording the deferred handle here cannot nest locks.
+            return allocate_deferred_pipeline(
+                objects,
+                vt,
+                a.rcx,
+                a.r9,
+                m,
+                "native pipeline preparation failed or unsupported",
+            );
         }
     };
     if trace {
@@ -1077,6 +1288,330 @@ mod pso_tests {
             .unwrap()
             .destroy_rdna2_pipeline(handle)
             .expect("the pipeline was executable");
+    }
+
+    fn guid_text(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
+        let (a, b, c) = (a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes());
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6],
+            d[7],
+        ]
+    }
+
+    /// `(state, registry, objects, memory, device)` with one live device.
+    fn device_setup() -> (
+        Arc<ServicesState>,
+        ImportRegistry,
+        Arc<Mutex<Objects>>,
+        GuestMemory,
+        u64,
+    ) {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut m = GuestMemory::new();
+        for base in [0x8000u64, 0x10000, 0x20000] {
+            m.map_region(base, 0x2000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        m.write_bytes(0x10000, &DEVICE).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let device = m.read_u64(0x10100).unwrap();
+        (state, registry, objects, m, device)
+    }
+
+    fn object_count(objects: &Arc<Mutex<Objects>>) -> usize {
+        objects.lock().unwrap().0.len()
+    }
+
+    fn deferred_kind(objects: &Arc<Mutex<Objects>>, ptr: u64) -> Kind {
+        let objects = objects.lock().unwrap();
+        let object = objects.0.get(&ptr).expect("a pipeline object");
+        assert_eq!(object.handle, GraphicsHandle::NULL, "deferred = uncompiled");
+        object.kind
+    }
+
+    #[test]
+    fn pipeline_iids_match_the_larp_guids_and_answer_qi() {
+        // Independently derived from the GUID text in larp
+        // `pipeline.rs`/`resource.rs` (little-endian memory order).
+        let expected = [
+            guid_text(
+                0x765a30f3,
+                0xf624,
+                0x4c6f,
+                [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
+            ),
+            guid_text(
+                0x63ee58fb,
+                0x1268,
+                0x4835,
+                [0x86, 0xda, 0xf0, 0x08, 0xce, 0x62, 0xf0, 0xd6],
+            ),
+            guid_text(
+                0x905db94b,
+                0xa00c,
+                0x4140,
+                [0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57],
+            ),
+            guid_text(
+                0xc4fec28f,
+                0x7966,
+                0x4e95,
+                [0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8],
+            ),
+        ];
+        assert_eq!(PIPELINE_IIDS, expected);
+        for iid in &expected {
+            assert!(is_pipeline_iid(iid));
+            assert!(Kind::DxilPipeline.supports_iid(iid), "QI answers {iid:02x?}");
+            assert!(Kind::Rdna2Pipeline.supports_iid(iid));
+        }
+        assert!(!is_pipeline_iid(&[0xee; 16]));
+        assert!(!Kind::DxilPipeline.supports_iid(&[0xee; 16]));
+    }
+
+    #[test]
+    fn compute_probe_precedence_and_deferred_recording() {
+        let (_state, registry, objects, mut m, dev) = device_setup();
+        let cs = crate::cci::ContainerBuilder::new()
+            .part(*b"TEST", vec![1, 2, 3, 4])
+            .build();
+        m.write_bytes(0x20800, &cs).unwrap();
+        m.write_u64(0x20700, 0xdead).unwrap(); // bogus root: liveness is not validated
+        m.write_u64(0x20708, 0x20800).unwrap();
+        m.write_u64(0x20710, cs.len() as u64).unwrap();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        let before = object_count(&objects);
+
+        // Probe with a known IID and a valid descriptor: S_FALSE, no object.
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreateComputePipelineState",
+                &mut m,
+                [dev, 0x20700, 0x20900, 0]
+            ),
+            1
+        );
+        assert_eq!(object_count(&objects), before);
+
+        // Probe with an unknown IID: E_POINTER (larp `answer`).
+        m.write_bytes(0x20a00, &[0xee; 16]).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreateComputePipelineState",
+                &mut m,
+                [dev, 0x20700, 0x20a00, 0]
+            ),
+            PIPELINE_E_POINTER
+        );
+        assert_eq!(object_count(&objects), before);
+
+        // Null descriptor: E_INVALIDARG with the output untouched.
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreateComputePipelineState",
+                &mut m,
+                [dev, 0, 0x20900, 0x20920]
+            ),
+            INVALID
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0xdead_beef);
+        assert_eq!(object_count(&objects), before);
+
+        // A pageable IID creates a deferred handle.
+        m.write_bytes(0x20a00, &PIPELINE_IIDS[1]).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreateComputePipelineState",
+                &mut m,
+                [dev, 0x20700, 0x20a00, 0x20920]
+            ),
+            0
+        );
+        let ptr = m.read_u64(0x20920).unwrap();
+        assert_ne!(ptr, 0);
+        assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+
+        // The extended creator ignores its extension count (larp): a huge
+        // count with a null extensions pointer still records deferred.
+        m.write_bytes(0x20a00, &PIPELINE_IIDS[2]).unwrap();
+        m.write_u64(0x8028, 0x20a00).unwrap();
+        m.write_u64(0x8030, 0x20920).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreateComputePipelineStateX",
+                &mut m,
+                [dev, 0x20700, 999, 0]
+            ),
+            0
+        );
+        let ptr = m.read_u64(0x20920).unwrap();
+        assert_ne!(ptr, 0);
+        assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+        assert_eq!(object_count(&objects), before + 2);
+    }
+
+    fn write_stream(m: &mut GuestMemory, stream: &[u8]) {
+        m.write_bytes(0x21000, stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        m.write_u64(0x20808, 0x21000).unwrap();
+    }
+
+    fn slot86(
+        registry: &ImportRegistry,
+        m: &mut GuestMemory,
+        device: u64,
+        iid_at: u64,
+        out_at: u64,
+    ) -> u64 {
+        call(
+            registry,
+            PRIVATE,
+            "CreatePipelineStateX",
+            m,
+            [device, 0x20800, iid_at, out_at],
+        )
+    }
+
+    #[test]
+    fn slot86_probe_precedence_iids_and_container_only_shapes() {
+        let (_state, registry, objects, mut m, device) = device_setup();
+        m.write_bytes(0x20400, &input_elements()).unwrap();
+        let vs =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        m.write_bytes(0x20000, &vs).unwrap();
+        m.write_bytes(ps_at, &ps).unwrap();
+        // No native backend is installed in this setup: the VS+PS stream
+        // below exercises the native-failure deferral, not compilation.
+        write_stream(
+            &mut m,
+            &pipeline_stream(
+                (0x20000, vs.len() as u64),
+                (ps_at, ps.len() as u64),
+                0x20400,
+                2,
+            ),
+        );
+        let before = object_count(&objects);
+
+        // Every pipeline IID records a deferred handle.
+        for iid in PIPELINE_IIDS {
+            m.write_bytes(0x20900, &iid).unwrap();
+            m.write_u64(0x20920, 0xdead_beef).unwrap();
+            assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+            let ptr = m.read_u64(0x20920).unwrap();
+            assert_ne!(ptr, 0);
+            assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+        }
+        assert_eq!(object_count(&objects), before + 4);
+
+        // Probe with a known IID: S_FALSE, nothing allocated.
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0), 1);
+        assert_eq!(object_count(&objects), before + 4);
+
+        // Probe with an unknown IID: E_POINTER.
+        m.write_bytes(0x20900, &[0xee; 16]).unwrap();
+        assert_eq!(
+            slot86(&registry, &mut m, device, 0x20900, 0),
+            PIPELINE_E_POINTER
+        );
+
+        // Null descriptor: E_INVALIDARG, output untouched.
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0, 0x20900, 0x20920]
+            ),
+            INVALID
+        );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0xdead_beef);
+        assert_eq!(object_count(&objects), before + 4);
+
+        // Mesh-only and amplification-only streams record deferred handles.
+        for kind in [
+            crate::pipeline_stream::SubobjectKind::MeshShader,
+            crate::pipeline_stream::SubobjectKind::AmplificationShader,
+        ] {
+            write_stream(
+                &mut m,
+                &crate::pipeline_stream::PipelineStreamBuilder::new()
+                    .subobject(
+                        crate::pipeline_stream::SubobjectKind::RootSignature,
+                        &crate::pipeline_stream::root_signature_payload(0),
+                    )
+                    .subobject(kind, &crate::pipeline_stream::shader_payload(0x20000, 16))
+                    .build(),
+            );
+            m.write_u64(0x20920, 0xdead_beef).unwrap();
+            assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+            let ptr = m.read_u64(0x20920).unwrap();
+            assert_ne!(ptr, 0, "{kind:?}-only stream must record a handle");
+            assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+        }
+
+        // Single-stage streams (vertex-only, pixel-only) record deferred.
+        for (kind, at, len) in [
+            (
+                crate::pipeline_stream::SubobjectKind::VertexShader,
+                0x20000u64,
+                vs.len() as u64,
+            ),
+            (
+                crate::pipeline_stream::SubobjectKind::PixelShader,
+                ps_at,
+                ps.len() as u64,
+            ),
+        ] {
+            write_stream(
+                &mut m,
+                &crate::pipeline_stream::PipelineStreamBuilder::new()
+                    .subobject(
+                        crate::pipeline_stream::SubobjectKind::RootSignature,
+                        &crate::pipeline_stream::root_signature_payload(0),
+                    )
+                    .subobject(kind, &crate::pipeline_stream::shader_payload(at, len))
+                    .build(),
+            );
+            m.write_u64(0x20920, 0xdead_beef).unwrap();
+            assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+            let ptr = m.read_u64(0x20920).unwrap();
+            assert_ne!(ptr, 0, "{kind:?}-only stream must record a handle");
+            assert_eq!(deferred_kind(&objects, ptr), Kind::DxilPipeline);
+        }
+        assert_eq!(object_count(&objects), before + 8);
     }
 }
 

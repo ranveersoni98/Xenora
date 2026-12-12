@@ -168,8 +168,17 @@ pub(super) fn register(
                 }
                 2 => drop_status(&mut f, m, a.rcx),
                 3 | 4 => {
-                    let index = a.rdx as usize;
-                    let mut hr = *st.values.get(index).ok_or(LIMIT)?;
+                    // The index is a u32 parameter (as in EnqueueStatus
+                    // above and in the reference model's status_result):
+                    // the upper bits of rdx are not part of it.
+                    let index = a.rdx as u32 as usize;
+                    let Some(mut hr) = st.values.get(index).copied() else {
+                        // Out-of-range index: the reference model reads
+                        // E_INVALIDARG there, which IsComplete reports as
+                        // done (!= E_PENDING). Match that completion shape
+                        // instead of faulting the polling guest.
+                        return Ok(if slot == 3 { 1 } else { CIV_INVALIDARG });
+                    };
                     if hr == PENDING {
                         // Poll-triggered late release: a held batch whose
                         // status the title is actively polling drains
@@ -314,4 +323,201 @@ pub(super) fn register(
             .expose(reg.service_index(PRIVATE, name).expect("storage method"))
     };
     (sn.map(expose), qn.map(expose))
+}
+
+#[cfg(test)]
+fn ds_poll_fixture() -> (
+    ImportRegistry,
+    Arc<Mutex<Factory>>,
+    Arc<super::super::ServicesState>,
+    GuestMemory,
+) {
+    let service = Arc::new(super::super::ServicesState::new(Arc::new(
+        super::super::MockClock::new(0),
+    )));
+    let mut f = Factory::default();
+    f.storage_batch.statuses.insert(
+        2,
+        Status {
+            refs: 3,
+            identity: UNKNOWN,
+            values: vec![PENDING, PENDING],
+        },
+    );
+    f.storage_batch.queues.insert(
+        3,
+        Lane {
+            refs: 1,
+            identity: UNKNOWN,
+            capacity: 8,
+            memory_source: true,
+            priority: 0,
+            name: 0,
+            options: 1,
+            closed: false,
+            bytes: 0,
+            first_failure: 0,
+            commands: VecDeque::from([Command::Marker(2, 0)]),
+        },
+    );
+    let shared = Arc::new(Mutex::new(f));
+    let mut reg = ImportRegistry::new();
+    register(&mut reg, &shared, &service);
+    (reg, shared, service, GuestMemory::new())
+}
+
+#[cfg(test)]
+fn ds_poll_invoke(
+    reg: &ImportRegistry,
+    m: &mut GuestMemory,
+    name: &str,
+    rcx: u64,
+    rdx: u64,
+) -> Result<u64, ExitReason> {
+    let b = reg.binding(PRIVATE, name).unwrap();
+    (b.handler)(
+        &Win64Args {
+            rcx,
+            rdx,
+            r8: 0,
+            r9: 0,
+            rsp: 0,
+        },
+        &mut crate::CpuState::new(0, 0),
+        m,
+    )
+}
+
+/// The poll-triggered late release is already wired in the status
+/// handlers above (single call site): polling a queued marker with
+/// garbage in the upper half of rdx still reads the u32 index, drains
+/// through that marker, and reports completion.
+#[cfg(test)]
+#[test]
+fn ds_status_poll_truncates_index_and_releases_through_marker() {
+    let (reg, shared, _service, mut m) = ds_poll_fixture();
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 0xffff_ffff_0000_0000),
+        Ok(1)
+    );
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING]);
+    assert_eq!(f.storage_batch.statuses[&2].refs, 2);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+}
+
+/// An entry nobody queued stays pending on poll: the poll-trigger
+/// completes nothing past commands still held ahead of it.
+#[cfg(test)]
+#[test]
+fn ds_status_poll_without_a_queued_marker_stays_pending() {
+    let (reg, _shared, _service, mut m) = ds_poll_fixture();
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 1),
+        Ok(0)
+    );
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusGetHResult", 2, 1),
+        Ok(PENDING)
+    );
+}
+
+/// Out-of-range poll indices read E_INVALIDARG; IsComplete reports
+/// that as done, matching the reference model's status_result /
+/// is_complete pair, instead of faulting the polling guest.
+#[cfg(test)]
+#[test]
+fn ds_status_poll_out_of_range_index_completes_with_invalidarg() {
+    let (reg, shared, _service, mut m) = ds_poll_fixture();
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 7),
+        Ok(1)
+    );
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusGetHResult", 2, 7),
+        Ok(CIV_INVALIDARG)
+    );
+    let f = shared.lock().unwrap();
+    assert_eq!(f.storage_batch.statuses[&2].values, [PENDING, PENDING]);
+    assert_eq!(f.storage_batch.queues[&3].commands.len(), 1);
+}
+
+/// PAGE_DESTINATION and BCPack requests classify as NOT_IMPL at
+/// enqueue; the caller queues them as failed commands that complete
+/// (as failures) through the next status marker at drain.
+#[cfg(test)]
+#[test]
+fn ds_page_and_bcpack_requests_are_not_impl_at_enqueue() {
+    let service = super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let mut f = Factory::default();
+    let mut memory = GuestMemory::new();
+    let heap = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    f.storage_batch.queues.insert(
+        9,
+        Lane {
+            refs: 1,
+            identity: UNKNOWN,
+            capacity: 8,
+            memory_source: true,
+            priority: 0,
+            name: 0,
+            options: 1,
+            closed: false,
+            bytes: 0,
+            first_failure: 0,
+            commands: VecDeque::new(),
+        },
+    );
+    let req = |options: u64| {
+        let mut b = [0u8; 72];
+        b[0..8].copy_from_slice(&options.to_le_bytes());
+        b[8..16].copy_from_slice(&(heap + 0x200).to_le_bytes());
+        b[24..28].copy_from_slice(&4u32.to_le_bytes());
+        b[32..40].copy_from_slice(&heap.to_le_bytes());
+        b[48..52].copy_from_slice(&4u32.to_le_bytes());
+        b
+    };
+    assert_eq!(
+        request(&mut f, &memory, &service, 9, &req((1 << 21) | (1 << 22))).err(),
+        Some(NOT_IMPL)
+    );
+    assert_eq!(
+        request(&mut f, &memory, &service, 9, &req((7 << 1) | (1 << 22))).err(),
+        Some(NOT_IMPL)
+    );
+    assert!(request(&mut f, &memory, &service, 9, &req(1 << 22)).is_ok());
+}
+
+/// Query reports capacity-1 usable slots: the empty count is
+/// (capacity - 1) - queued, for both query shapes.
+#[cfg(test)]
+#[test]
+fn ds_query_reports_capacity_minus_one_usable_slots() {
+    let f = Factory::default();
+    let mut memory = GuestMemory::new();
+    let heap = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    let lane = Lane {
+        refs: 1,
+        identity: UNKNOWN,
+        capacity: 4,
+        memory_source: true,
+        priority: 0,
+        name: 0,
+        options: 1,
+        closed: false,
+        bytes: 0,
+        first_failure: 0,
+        commands: VecDeque::from([Command::Marker(2, 0)]),
+    };
+    let mut out = [0u8; 40];
+    assert_eq!(query(&f, &lane, &mut memory, heap, false), Ok(0));
+    memory.read_bytes(heap, &mut out).unwrap();
+    assert_eq!(u16::from_le_bytes(out[8..10].try_into().unwrap()), 4);
+    assert_eq!(u16::from_le_bytes(out[24..26].try_into().unwrap()), 2);
+    assert_eq!(u16::from_le_bytes(out[26..28].try_into().unwrap()), 0);
+    let lane = Lane { options: 0, ..lane };
+    assert_eq!(query(&f, &lane, &mut memory, heap, true), Ok(0));
+    memory.read_bytes(heap, &mut out).unwrap();
+    assert_eq!(u16::from_le_bytes(out[32..34].try_into().unwrap()), 2);
+    assert_eq!(u16::from_le_bytes(out[34..36].try_into().unwrap()), 3);
 }

@@ -836,7 +836,7 @@ impl Nonvolatile {
 }
 
 /// RVA and size of the import directory, if the image has one.
-pub(crate) fn find_import_directory(bytes: &[u8]) -> Option<(u32, u32)> {
+pub fn find_import_directory(bytes: &[u8]) -> Option<(u32, u32)> {
     let field = |offset: usize, len: usize| bytes.get(offset..offset.checked_add(len)?);
     let u32_at = |offset| Some(u32::from_le_bytes(field(offset, 4)?.try_into().ok()?));
     let coff = (u32_at(0x3C)? as usize).checked_add(4)?;

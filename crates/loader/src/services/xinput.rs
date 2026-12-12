@@ -19,7 +19,6 @@ const ERROR_EMPTY: u32 = 4306;
 const XUSER_MAX_COUNT: u32 = 4;
 const XUSER_INDEX_ANY: u32 = 0xff;
 const READING_HISTORY_PER_SLOT: usize = 128;
-const READING_HISTORY_MICROS: u64 = 500_000;
 const XINPUT_STATE_BYTES: usize = 16;
 const XINPUT_KEYSTROKE_BYTES: usize = 8;
 const XINPUT_CAPABILITIES_BYTES: usize = 20;
@@ -105,12 +104,18 @@ pub(super) struct XInputConnection {
     generation: u64,
 }
 
+impl XInputConnection {
+    pub(super) fn slot(self) -> usize {
+        self.slot
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct XInputPublication {
     pub connection: XInputConnection,
     pub timestamp: u64,
     pub gamepad: XInputControllerState,
-    ordinal: u64,
+    pub(super) ordinal: u64,
 }
 
 pub(super) enum XInputHistoryError {
@@ -147,13 +152,9 @@ impl Slots {
             .publication(index)
             .expect("a published slot is connected");
         let history = &mut self.history[index];
-        let cutoff = timestamp.saturating_sub(READING_HISTORY_MICROS);
-        while history
-            .front()
-            .is_some_and(|entry| entry.timestamp < cutoff)
-        {
-            history.pop_front();
-        }
+        // Count-bounded retention only (no time expiry): a guest that
+        // walks adjacent readings after minutes on an idle screen must
+        // still find its reference reading.
         if history.len() == READING_HISTORY_PER_SLOT {
             history.pop_front();
         }
@@ -198,6 +199,12 @@ impl Slot {
 impl ServicesState {
     /// Read a specific connection or the most recent connected publication.
     /// The connection and snapshot are checked under the same lock.
+    /// Current publication for a slot regardless of connection
+    /// generation (GameInput device identity is slot-stable).
+    pub(super) fn xinput_publication_slot(&self, slot: usize) -> Option<XInputPublication> {
+        self.xinput.lock().unwrap().publication(slot)
+    }
+
     pub(super) fn xinput_publication(
         &self,
         connection: Option<XInputConnection>,
@@ -211,6 +218,36 @@ impl ServicesState {
         (0..slots.controllers.len())
             .filter_map(|index| slots.publication(index))
             .max_by_key(|publication| publication.ordinal)
+    }
+
+    /// Latest publication at or before `time_us` for a connection (or
+    /// any connection when None), searching retained reading history.
+    /// GameInput timestamps are 100ns units; callers convert to µs.
+    pub(super) fn xinput_temporal_publication(
+        &self,
+        connection: Option<XInputConnection>,
+        time_us: u64,
+    ) -> Option<XInputPublication> {
+        let slots = self.xinput.lock().unwrap();
+        let mut best: Option<XInputPublication> = None;
+        for (index, history) in slots.history.iter().enumerate() {
+            if connection.is_some_and(|c| c.slot != index) {
+                continue;
+            }
+            for entry in history.iter().chain(slots.publication(index).iter()) {
+                if entry.timestamp > time_us {
+                    continue;
+                }
+                if connection.is_some_and(|c| entry.connection != c) {
+                    continue;
+                }
+                if best.is_none_or(|b| (entry.timestamp, entry.ordinal) > (b.timestamp, b.ordinal))
+                {
+                    best = Some(*entry);
+                }
+            }
+        }
+        best
     }
 
     pub(super) fn xinput_adjacent_publication(
@@ -228,19 +265,19 @@ impl ServicesState {
             return Err(XInputHistoryError::Disconnected);
         }
 
-        let cutoff = (self.clock.performance_count() / 10).saturating_sub(READING_HISTORY_MICROS);
-        if reference.timestamp < cutoff
-            || !slots.history[reference.connection.slot]
-                .iter()
-                .any(|entry| entry.ordinal == reference.ordinal)
+        if !slots.history[reference.connection.slot]
+            .iter()
+            .any(|entry| entry.ordinal == reference.ordinal)
         {
             return Err(XInputHistoryError::ReferenceTooOld);
         }
 
-        let candidates = slots.history.iter().flatten().copied().filter(|entry| {
-            entry.timestamp >= cutoff
-                && connection.is_none_or(|connection| entry.connection == connection)
-        });
+        let candidates = slots
+            .history
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|entry| connection.is_none_or(|connection| entry.connection == connection));
         Ok(if next {
             candidates
                 .filter(|entry| entry.ordinal > reference.ordinal)

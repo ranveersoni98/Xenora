@@ -259,6 +259,7 @@ pub(super) fn sync_all_fence_cells(
     let o = objects.lock().unwrap();
     let mut g = state.graphics.lock().unwrap();
     publish_scheduler_fence_cells(state, &o);
+    let mut written = Vec::new();
     for obj in o.0.values() {
         if obj.kind != Kind::Fence {
             continue;
@@ -266,8 +267,14 @@ pub(super) fn sync_all_fence_cells(
         if let Some(cell) = obj.fence_completed_cell {
             if let Ok(value) = g.fence_completed_value(obj.handle) {
                 sync_fence_completed_cell(Some(cell), m, value)?;
+                written.push(cell);
             }
         }
+    }
+    drop(g);
+    drop(o);
+    for cell in written {
+        state.wake_address(cell, true);
     }
     Ok(())
 }

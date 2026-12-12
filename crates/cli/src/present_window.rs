@@ -890,15 +890,27 @@ where
                     true,
                 )
             }) {
+                // Keys this loop handles itself are consumed here and
+                // never forwarded to AppKit: forwarding a key with no
+                // responder makes AppKit beep, even though we already
+                // recorded it for the guest virtual pad.
+                let mut consumed = false;
                 if event.r#type() == NSEventType::KeyDown
                     && let Some(chars) = event.charactersIgnoringModifiers()
                 {
                     match chars.to_string().as_str() {
-                        "1" => apply_preset_without_restart(PresentationPreset::P1080),
-                        "2" => apply_preset_without_restart(PresentationPreset::P1440),
+                        "1" => {
+                            apply_preset_without_restart(PresentationPreset::P1080);
+                            consumed = true;
+                        }
+                        "2" => {
+                            apply_preset_without_restart(PresentationPreset::P1440);
+                            consumed = true;
+                        }
                         "f" | "F" => {
                             app.activate();
                             window.toggleFullScreen(None);
+                            consumed = true;
                         }
                         _ => {}
                     }
@@ -910,12 +922,20 @@ where
                 // so Enter/Space/Tab never reached the guest.
                 if let Some(shared) = &controller {
                     match event.r#type() {
-                        NSEventType::KeyDown => shared.record_key(event.keyCode(), true),
-                        NSEventType::KeyUp => shared.record_key(event.keyCode(), false),
+                        NSEventType::KeyDown => {
+                            shared.record_key(event.keyCode(), true);
+                            consumed = true;
+                        }
+                        NSEventType::KeyUp => {
+                            shared.record_key(event.keyCode(), false);
+                            consumed = true;
+                        }
                         _ => {}
                     }
                 }
-                app.sendEvent(&event);
+                if !consumed {
+                    app.sendEvent(&event);
+                }
             }
 
             // Keyboard-mode controller edges queued by the poll thread:

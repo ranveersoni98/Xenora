@@ -329,9 +329,10 @@ pub(super) fn wait_for_single(
     if let Some(result) = resume_wait(state, teb) {
         return result.map(|value| value as u32);
     }
-    if extended && alertable != 0 {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
-    }
+    // Alertable waits use the ordinary object-wait path (queued APCs are
+    // not delivered by them yet; refusing outright would fail the guest
+    // call instead of blocking until signal/timeout).
+    let _ = (extended, alertable);
     run_pending_children_for_wait(state, &[handle], memory);
     if timeout != 0 {
         if let Err(error) = state
@@ -366,9 +367,7 @@ pub(super) fn signal_object_and_wait(
     if let Some(result) = resume_wait(state, teb) {
         return result.map(|value| value as u32);
     }
-    if alertable != 0 {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
-    }
+    let _ = alertable;
     signal_and_wait(state, teb, signal, wait, timeout).map(|value| value as u32)
 }
 
@@ -390,9 +389,7 @@ pub(super) fn wait_for_multiple(
     if let Some(result) = resume_wait(state, teb) {
         return result.map(|value| value as u32);
     }
-    if extended && alertable != 0 {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
-    }
+    let _ = (extended, alertable);
     if !(1..=64).contains(&count) || address == 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED as u32);
     }

@@ -12,6 +12,21 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_MORE_DATA: u32 = 234;
 const HKCU: u32 = 0x8000_0001;
+const HKLM: u32 = 0x8000_0002;
+/// Canonical (uppercase) path of the OEM key carrying the console device
+/// type. Title-linked code reads `ConsoleMode` here and takes a missing
+/// value for a PC, so Xenora must answer it: Series X `0x64`, Series S
+/// `0x60` (the same selection `XENORA_CONSOLE=series-s` drives elsewhere).
+const OEM_KEY_PATH: &str = "SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\OEM";
+const CONSOLE_MODE_VALUE: &str = "CONSOLEMODE";
+
+fn console_mode_value() -> u32 {
+    if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
+        0x60
+    } else {
+        0x64
+    }
+}
 const ROOTS: [u32; 5] = [
     0x8000_0000, // HKEY_CLASSES_ROOT
     HKCU,
@@ -138,6 +153,7 @@ fn relative_path(parent: &str, child: &str) -> RegistryResult<String> {
 }
 
 struct OpenKey {
+    root: u32,
     path: String,
     access: u32,
 }
@@ -170,7 +186,7 @@ impl GuestRegistry {
             return Ok((root, "", LEGACY_ACCESS));
         }
         let key = self.handles.get(&handle).ok_or(ERROR_INVALID_HANDLE)?;
-        Ok((HKCU, &key.path, key.access))
+        Ok((key.root, &key.path, key.access))
     }
 
     fn available_handle(&self) -> RegistryResult<u64> {
@@ -184,8 +200,8 @@ impl GuestRegistry {
         Ok(HANDLE_BASE + u64::from(next))
     }
 
-    fn insert_handle(&mut self, handle: u64, path: String, access: u32) {
-        self.handles.insert(handle, OpenKey { path, access });
+    fn insert_handle(&mut self, handle: u64, root: u32, path: String, access: u32) {
+        self.handles.insert(handle, OpenKey { root, path, access });
         self.next_handle = (handle - HANDLE_BASE) as u32;
     }
 
@@ -218,16 +234,27 @@ impl GuestRegistry {
             memory.write_u64(output, key)?;
             return Ok(());
         }
+        let path = relative_path(parent, &subkey)?;
+        if root == HKLM {
+            // The synthetic OEM key only; the title opens it in one call
+            // with the full path and has no subkeys.
+            if path != OEM_KEY_PATH {
+                return Err(ERROR_FILE_NOT_FOUND.into());
+            }
+            let handle = self.available_handle()?;
+            memory.write_u64(output, handle)?;
+            self.insert_handle(handle, HKLM, path, access);
+            return Ok(());
+        }
         if root != HKCU {
             return Err(ERROR_FILE_NOT_FOUND.into());
         }
-        let path = relative_path(parent, &subkey)?;
         if !self.keys.contains_key(&path) {
             return Err(ERROR_FILE_NOT_FOUND.into());
         }
         let handle = self.available_handle()?;
         memory.write_u64(output, handle)?;
-        self.insert_handle(handle, path, access);
+        self.insert_handle(handle, HKCU, path, access);
         Ok(())
     }
 
@@ -288,7 +315,7 @@ impl GuestRegistry {
         for key in missing {
             self.keys.insert(key.to_owned(), BTreeMap::new());
         }
-        self.insert_handle(handle, path, access);
+        self.insert_handle(handle, HKCU, path, access);
         Ok(())
     }
 
@@ -344,11 +371,23 @@ impl GuestRegistry {
             return Err(ERROR_ACCESS_DENIED.into());
         }
         let name = canonical_name(&read_name(memory, name_ptr, wide)?);
-        if root != HKCU {
+        let synthetic = root == HKLM && path == OEM_KEY_PATH;
+        if root != HKCU && !synthetic {
             return Err(ERROR_FILE_NOT_FOUND.into());
         }
-        let values = self.keys.get(path).expect("open registry key");
-        let value = *values.get(&name).ok_or(ERROR_FILE_NOT_FOUND)?;
+        let value = if synthetic {
+            if name != CONSOLE_MODE_VALUE {
+                return Err(ERROR_FILE_NOT_FOUND.into());
+            }
+            let value = console_mode_value();
+            if std::env::var_os("XENORA_SERVICE_TRACE").is_some_and(|v| v == "1") {
+                eprintln!("[registry] ConsoleMode -> {value:#x}");
+            }
+            value
+        } else {
+            let values = self.keys.get(path).expect("open registry key");
+            *values.get(&name).ok_or(ERROR_FILE_NOT_FOUND)?
+        };
 
         if reserved != 0 || data != 0 && size == 0 {
             return Err(ERROR_INVALID_PARAMETER.into());
@@ -770,7 +809,7 @@ pub(super) fn register_batch197(
                     let mut r = st.guest_registry().lock().expect("guest registry");
                     let h = r.available_handle()?;
                     m.write_u64(a.rdx, h)?;
-                    r.insert_handle(h, String::new(), access);
+                    r.insert_handle(h, HKCU, String::new(), access);
                     Ok(())
                 })();
                 status(&st, c.gs_base, result)

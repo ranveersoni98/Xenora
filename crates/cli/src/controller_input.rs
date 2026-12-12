@@ -319,10 +319,16 @@ impl SharedState {
     /// [`pressed_keys_to_xinput`] ignores them.
     pub fn record_key(&self, keycode: u16, down: bool) {
         let mut inner = self.lock();
-        if down {
-            inner.pressed_keys.insert(keycode);
+        let changed = if down {
+            inner.pressed_keys.insert(keycode)
         } else {
-            inner.pressed_keys.remove(&keycode);
+            inner.pressed_keys.remove(&keycode)
+        };
+        if changed && std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+            eprintln!(
+                "[event-trace] record_key keycode={keycode:#x} down={down} held={:?}",
+                inner.pressed_keys
+            );
         }
     }
 
@@ -471,7 +477,20 @@ fn poll_loop(
                 // an unchanged snapshot does not advance the guest packet
                 // number, so this costs nothing while idle.
                 if let Some(state) = guest.upgrade() {
-                    state.set_xinput_controller(0, Some(shared.keyboard_xinput_state()));
+                    let mut snapshot = shared.keyboard_xinput_state();
+                    if synth_press {
+                        synth_tick = synth_tick.wrapping_add(1);
+                        if synth_tick % 300 < 12 {
+                            snapshot.buttons |=
+                                xenora_input::buttons::A | xenora_input::buttons::START;
+                        }
+                        if synth_tick % 300 == 0 {
+                            eprintln!(
+                                "[controller] synthetic Start/A pulse (XENORA_SYNTH_START_PRESS=1)"
+                            );
+                        }
+                    }
+                    state.set_xinput_controller(0, Some(snapshot));
                 }
             }
             ControllerMode::Off => {}

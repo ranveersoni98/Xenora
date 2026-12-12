@@ -86,13 +86,6 @@ fn fault(error: MemoryError) -> ExitReason {
 }
 
 impl CrtArguments {
-    fn phoenix_private_snapshot(&self) -> Self {
-        Self {
-            supplied: self.supplied.clone(),
-            ..Self::default()
-        }
-    }
-
     pub(super) fn supply(&mut self, arguments: &[&str]) -> Result<(), ProgramArgumentsError> {
         if self.configured || self.command_line_read {
             return Err(ProgramArgumentsError::AlreadyConfigured);
@@ -129,8 +122,12 @@ impl CrtArguments {
     }
 
     /// Guest address of one of the three variables. They are allocated
-    /// together from the process heap on first use, as zeros: no arguments,
-    /// and null `__argv` and `_environ`.
+    /// together from the process heap on first use. When host arguments were
+    /// supplied, the block is pre-filled with them at allocation time (as
+    /// larpcity pre-fills its cells before the title runs): a guest that
+    /// reads `__p___argc`/`__p___argv` before ever calling
+    /// `_configure_narrow_argv` must still see the real invocation, not
+    /// zeros. A later `configure` call then changes nothing.
     pub(super) fn address(
         &mut self,
         memory: &mut GuestMemory,
@@ -143,6 +140,9 @@ impl CrtArguments {
                     .map_heap_allocation(PROCESS_HEAP, 24)
                     .map_err(fault)?;
                 self.variables = Some(base);
+                if self.supplied.is_some() && !self.configured {
+                    self.configure(memory, UNEXPANDED_ARGUMENTS)?;
+                }
                 base
             }
         };
@@ -185,6 +185,9 @@ impl CrtArguments {
             string += argument.len() as u64 + 1;
         }
         let count = arguments.len() as u32;
+        // Mark configured before the cell lookups below: `address` would
+        // otherwise pre-fill (building a second table) on this first use.
+        self.configured = true;
         let argc = self.address(memory, Variable::Argc)?;
         let argv = self.address(memory, Variable::Argv)?;
         memory.write_u32(argc, count).map_err(fault)?;
@@ -262,23 +265,23 @@ pub(super) fn register_phoenix_private_startup(
     state: &std::sync::Arc<super::ServicesState>,
 ) {
     use crate::imports::ServiceStatus;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     const P: &str = "api-ms-win-crt-private-l1-1-0.dll";
-    type PrivateStartup = (CrtArguments, Vec<(String, u64)>);
-    let slot = Arc::new(Mutex::new(None::<PrivateStartup>));
-    let configure = Arc::clone(&slot);
+    // The private spellings operate on the SAME state instance as the
+    // ucrtbase/api-ms-runtime spellings, so __argc/__argv cells written
+    // here are the ones __p___argc/__p___argv hand out (a guest comparing
+    // argv[1] early in main must see the supplied arguments either way).
     let st = Arc::clone(state);
     registry.register_with_status(
         P,
         "_o__configure_narrow_argv",
         ServiceStatus::Partial,
         move |a, _, m| {
-            let mut guard = configure.lock().expect("private startup");
-            let (args, _) = guard
-                .get_or_insert_with(|| (st.crt_arguments().phoenix_private_snapshot(), Vec::new()));
             // Wildcard expansion is not available in this runtime; preserve the
             // existing argument model's explicit bounded behavior.
-            args.configure(m, a.rcx as i32).map(|v| u64::from(v as u32))
+            st.crt_arguments()
+                .configure(m, a.rcx as i32)
+                .map(|v| u64::from(v as u32))
         },
     );
     let st = Arc::clone(state);
@@ -288,10 +291,10 @@ pub(super) fn register_phoenix_private_startup(
         ServiceStatus::Partial,
         move |_, _, m| {
             let entries = st.environment_block_entries();
-            let mut guard = slot.lock().expect("private startup");
-            let (args, env) = guard
-                .get_or_insert_with(|| (st.crt_arguments().phoenix_private_snapshot(), Vec::new()));
-            args.initialize_environment(m, &entries, env)
+            let mut arguments = st.crt_arguments();
+            let mut crt_environment = st.crt_environment.lock().expect("crt environment");
+            arguments
+                .initialize_environment(m, &entries, &mut crt_environment)
                 .map(|v| u64::from(v as u32))
         },
     );

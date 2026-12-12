@@ -54,6 +54,48 @@
         )
     }
 
+    /// CreateFile2(path, access, share, disposition, params) opens through
+    /// the shared core. `CREATEFILE2_EXTENDED_PARAMETERS` layout: dwSize
+    /// (u32 @0), dwFileAttributes (u32 @4, carries FILE_FLAG_OVERLAPPED),
+    /// dwSecurityQosFlags (u32 @8), hTemplateFile (handle @16). A null
+    /// params pointer means the plain defaults.
+    pub fn create_file2(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        params: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let (flags, template) = if params == 0 {
+            (0, 0)
+        } else {
+            let flags = context
+                .memory
+                .read_u32(params + 4)
+                .map_err(crate::cpu::ExitReason::MemoryFault)?;
+            let template = context
+                .memory
+                .read_u64(params + 16)
+                .map_err(crate::cpu::ExitReason::MemoryFault)?;
+            (flags, template)
+        };
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            0,
+            disposition,
+            flags,
+            template,
+            false,
+        )
+    }
+
     /// RegOpenKeyW answers the legacy wide open of the current-user hive.
     pub fn reg_open_key_w(
         context: &mut ServiceContext<'_>,

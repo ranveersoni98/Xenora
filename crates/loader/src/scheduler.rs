@@ -492,10 +492,25 @@ impl Scheduler {
         // frame-pending count. Remaining V33/V36 job progress is still
         // caught by the forced wake when no thread is ready, before
         // `idle` can declare deadlock.
-        if graphics.frame_pending_submissions() != frame_pending
-            || fence_values_changed(&before, &completed_values(&graphics))
-        {
+        let after = completed_values(&graphics);
+        let mut changed_cells: Vec<u64> = Vec::new();
+        for (i, (_, cell)) in cells.iter().enumerate() {
+            if before.get(i) != after.get(i) {
+                changed_cells.push(*cell);
+            }
+        }
+        let progress =
+            graphics.frame_pending_submissions() != frame_pending || !changed_cells.is_empty();
+        drop(graphics);
+        if progress {
             self.bump_wake_generation();
+        }
+        // Publication wakes address waiters on the changed cells (the
+        // reference model stores then WakeByAddressAll), so a thread
+        // parked in WaitOnAddress on a fence cell completes promptly
+        // even without a guest WakeByAddress call.
+        for cell in changed_cells {
+            self.state.wake_address(cell, true);
         }
         Ok(())
     }

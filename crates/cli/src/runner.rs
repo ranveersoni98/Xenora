@@ -1352,19 +1352,123 @@ fn check_module_counts(options: &Options) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-struct ModuleSnapshots<'a> {
-    companions: Vec<(&'a str, Vec<u8>)>,
+struct ModuleSnapshots {
+    companions: Vec<(String, Vec<u8>)>,
     provisioned: ProvisionedModuleStore,
 }
 
-fn read_modules<'a>(
-    options: &'a Options,
+/// Modules Xenora itself provides as host services, so a same-named file
+/// beside the executable is never auto-loaded as a title package module.
+/// Title-provided DLLs with no host service (the measured shape is the
+/// title's own `Bink2Scarlett.dll` movie decoder) are auto-detected.
+fn host_provided_module(module: &str) -> bool {
+    let name = module.to_ascii_lowercase();
+    const EXACT: [&str; 24] = [
+        "kernel32.dll",
+        "kernelbase.dll",
+        "advapi32.dll",
+        "user32.dll",
+        "gdi32.dll",
+        "ucrtbase.dll",
+        "msvcrt.dll",
+        "dxgi.dll",
+        "d3d12.dll",
+        "gameinput.dll",
+        "chad.dll",
+        "xapu.dll",
+        "acphal.dll",
+        "xmem.dll",
+        "xg_xs.dll",
+        "xcrdapi.dll",
+        "xgameruntime.dll",
+        "mfplat.dll",
+        "mfreadwrite.dll",
+        "libhttpclient.gdk.dll",
+        "xcurl.dll",
+        "xboxbvhbuilder.dll",
+        "concrt140.dll",
+        "vccorlib140.dll",
+    ];
+    EXACT.contains(&name.as_str())
+        || name.starts_with("api-ms-")
+        || name.starts_with("ext-ms-")
+        || name.starts_with("msvcp140")
+        || name.starts_with("vcruntime140")
+        || name.starts_with("vcomp140")
+        || name.starts_with("amd_fidelityfx")
+}
+
+/// Title DLLs sitting beside the executable that the exe imports and
+/// Xenora does not provide as a host service are loaded as package
+/// modules automatically (the reference emulator's title-DLL rule), so
+/// `--package` is never needed for them. `XENORA_NO_AUTO_PACKAGE=1`
+/// disables detection. Parse failures simply yield no auto modules.
+fn auto_package_paths(
+    options: &Options,
+    pe: &ParsedPe,
+    bytes: &[u8],
+    program_name: &str,
+) -> Vec<PathBuf> {
+    if std::env::var_os("XENORA_NO_AUTO_PACKAGE").is_some_and(|v| v == "1") {
+        return Vec::new();
+    }
+    let Some((rva, size)) = xenora_loader::imports::find_import_directory(bytes) else {
+        return Vec::new();
+    };
+    let (entries, _) = xenora_loader::import_table::parse_imports(bytes, rva, size, |rva| {
+        pe.rva_to_file_offset(rva)
+    });
+    let Some(dir) = options.path.parent() else {
+        return Vec::new();
+    };
+    let explicit: BTreeSet<String> = options
+        .package
+        .iter()
+        .filter_map(|path| path.file_name())
+        .filter_map(|name| name.to_str())
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut modules: Vec<String> = Vec::new();
+    for entry in &entries {
+        let lower = entry.module.to_ascii_lowercase();
+        if lower == program_name.to_ascii_lowercase()
+            || explicit.contains(&lower)
+            || modules
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(&entry.module))
+        {
+            continue;
+        }
+        modules.push(entry.module.clone());
+    }
+    let mut found = Vec::new();
+    for module in modules {
+        if host_provided_module(&module) {
+            continue;
+        }
+        let candidate = dir.join(&module);
+        if candidate.is_file() {
+            if options.trace {
+                eprintln!(
+                    "trace auto package module {module} from {}",
+                    candidate.display()
+                );
+            }
+            found.push(candidate);
+        }
+    }
+    found
+}
+
+fn read_modules(
+    options: &Options,
     program_name: &str,
     imports: &ImportRegistry,
-) -> Result<ModuleSnapshots<'a>, Box<dyn Error>> {
+    package_paths: &[PathBuf],
+) -> Result<ModuleSnapshots, Box<dyn Error>> {
     let mut names = BTreeSet::from([program_name.to_ascii_lowercase()]);
-    let mut companions = Vec::with_capacity(options.package.len());
-    for path in &options.package {
+    let mut companions = Vec::with_capacity(package_paths.len());
+    for path in package_paths {
         let file_name = path
             .file_name()
             .and_then(|file_name| file_name.to_str())
@@ -1372,7 +1476,7 @@ fn read_modules<'a>(
         if !names.insert(file_name.to_ascii_lowercase()) {
             return Err(format!("package module {file_name:?} is named more than once").into());
         }
-        companions.push((file_name, Vec::new()));
+        companions.push((file_name.to_owned(), Vec::new()));
     }
 
     // Provisioning retains the snapshots for later runtime lookup.
@@ -1400,7 +1504,7 @@ fn read_modules<'a>(
 
     // Explicit companions use the same raw-snapshot budget as the provisioned store.
     let mut remaining = MAX_PROVISIONED_TOTAL_BYTES;
-    for (path, (_, bytes)) in options.package.iter().zip(&mut companions) {
+    for (path, (_, bytes)) in package_paths.iter().zip(&mut companions) {
         *bytes = read_program(path, None, options.executable_budget.min(remaining))?;
         remaining -= bytes.len() as u64;
     }
@@ -1548,7 +1652,8 @@ fn run_program_inner(
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     // Leave parse errors to startup so they retain their existing failure
     // phase. A recognized DLL must never reach its initializer.
-    if ParsedPe::parse(&bytes).is_ok_and(|image| image.is_dll()) {
+    let parsed_pe = ParsedPe::parse(&bytes).ok();
+    if parsed_pe.as_ref().is_some_and(|image| image.is_dll()) {
         let error = "execution denied: program root must be a PE executable";
         reporter.failed(FailurePhase::Admission, error);
         return Err(error.into());
@@ -1572,7 +1677,11 @@ fn run_program_inner(
             wall.as_millis()
         );
     }
-    let mut arguments = vec![name];
+    // argv[0] is the full program path as invoked, matching what a real
+    // Windows loader puts there; guest code deriving its package directory
+    // from argv[0] must not see a bare file name.
+    let argv0 = options.path.to_string_lossy().into_owned();
+    let mut arguments = vec![argv0.as_str()];
     arguments.extend(options.arguments.iter().map(String::as_str));
     state.set_program_arguments(&arguments)?;
     options
@@ -1666,10 +1775,16 @@ fn run_program_inner(
         private.bind_interface_slots(&mut imports)?;
     }
 
+    // Explicit --package modules plus title DLLs auto-detected beside the
+    // executable (see auto_package_paths).
+    let mut package_paths = options.package.clone();
+    if let Some(pe) = &parsed_pe {
+        package_paths.extend(auto_package_paths(options, pe, &bytes, name));
+    }
     let ModuleSnapshots {
         companions,
         provisioned,
-    } = read_modules(options, name, &imports)
+    } = read_modules(options, name, &imports, &package_paths)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     let packaged_runtime = companions
         .iter()
@@ -1856,11 +1971,10 @@ fn run_program_inner(
             file_name: name,
             bytes: &bytes,
         });
-        package.extend(
-            companions
-                .iter()
-                .map(|(file_name, bytes)| PackageModule { file_name, bytes }),
-        );
+        package.extend(companions.iter().map(|(file_name, bytes)| PackageModule {
+            file_name: file_name.as_str(),
+            bytes,
+        }));
         if options.trace {
             eprintln!(
                 "trace package modules={} entry={name} entry_step_limit={} wall_limit_ms={}",

@@ -877,7 +877,7 @@ pub(super) fn wait_on_address(
     size: u64,
     timeout: u32,
 ) -> Result<bool, ExitReason> {
-    if let Some(result) = resume_address_wait(state, teb) {
+    if let Some(result) = resume_address_wait(state, memory, teb) {
         return result.map(|woken| woken == 1);
     }
     if !matches!(size, 1 | 2 | 4 | 8) {
@@ -910,6 +910,8 @@ pub(super) fn wait_on_address(
         deadline: state.deadline(timeout),
         ticket: table.ticket(),
         woken: false,
+        compare: comparing,
+        size: width as u8,
     };
     table.waits.insert(teb, Pending::Address(pending));
     Err(ExitReason::GuestBlocked)
@@ -921,26 +923,53 @@ pub(super) fn wake_by_address(state: &ServicesState, address: u64, all: bool) {
     state.wake_address(address, all);
 }
 
-fn resume_address_wait(state: &ServicesState, teb: u64) -> Option<Result<u64, ExitReason>> {
-    let mut table = state.threads.lock().expect("guest thread table");
-    let Some(Pending::Address(wait)) = table.waits.get(&teb) else {
-        return None;
+fn resume_address_wait(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    teb: u64,
+) -> Option<Result<u64, ExitReason>> {
+    let wait = {
+        let table = state.threads.lock().expect("guest thread table");
+        match table.waits.get(&teb) {
+            Some(Pending::Address(wait)) => *wait,
+            _ => return None,
+        }
     };
-    let woken = wait.woken;
-    if !woken
-        && wait
-            .deadline
-            .is_none_or(|deadline| state.clock.performance_count() < deadline)
+    // Re-read the watched word: a host-side publication (fence cell sync
+    // by the graphics pump) completes the wait even when no guest
+    // WakeByAddress call arrives. This mirrors the reference model
+    // (store-then-WakeByAddressAll at publication, re-read after wake).
+    let width = wait.size as usize;
+    let mut current = [0u8; 8];
+    if let Err(error) = memory.read_bytes(wait.address, &mut current[..width]) {
+        return Some(Err(fault(error)));
+    }
+    if current[..width] != wait.compare[..width] {
+        let mut table = state.threads.lock().expect("guest thread table");
+        table.waits.remove(&teb);
+        drop(table);
+        return Some(Ok(1));
+    }
+    if wait.woken {
+        // Woken but the word is unchanged: clear the flag and re-block
+        // (Windows re-checks the value on wake; the guest loop does too).
+        let mut table = state.threads.lock().expect("guest thread table");
+        if let Some(Pending::Address(pending)) = table.waits.get_mut(&teb) {
+            pending.woken = false;
+        }
+        drop(table);
+        return Some(Err(ExitReason::GuestBlocked));
+    }
+    if wait
+        .deadline
+        .is_none_or(|deadline| state.clock.performance_count() < deadline)
     {
         return Some(Err(ExitReason::GuestBlocked));
     }
+    let mut table = state.threads.lock().expect("guest thread table");
     table.waits.remove(&teb);
     drop(table);
-    Some(if woken {
-        Ok(1)
-    } else {
-        state.fail(teb, ERROR_TIMEOUT, 0)
-    })
+    Some(state.fail(teb, ERROR_TIMEOUT, 0))
 }
 
 /// Block until another thread's one-time initialization ends. Waiting for the

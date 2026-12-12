@@ -20,7 +20,12 @@ impl super::ObjectState {
                 return Err("invalid startup file path");
             }
             let folded = path.replace('/', "\\").to_lowercase();
-            let relative = folded.strip_prefix("c:\\").unwrap_or(&folded);
+            // Any drive letter names the one synthetic volume (`g:\...`
+            // included), not only `c:\`.
+            let relative = match folded.as_bytes() {
+                [letter, b':', ..] if letter.is_ascii_alphabetic() => &folded[2..],
+                _ => &folded,
+            };
             if relative.contains(':') {
                 return Err("invalid startup file drive");
             }
@@ -59,7 +64,8 @@ impl super::ObjectState {
     }
 
     /// A narrow file name as the drive stores it: UTF-8 of the process code
-    /// page, either slash, case-folded, with or without `C:\`. `None` for a
+    /// page, either slash, case-folded, with any drive letter (`g:\...`
+    /// included, as the kernel32 entrances already accept). `None` for a
     /// name the drive rejects. Folding is the Unicode lowercase, the drive's
     /// documented approximation of the case-insensitive comparison NTFS
     /// applies across the whole range rather than the ASCII letters alone.
@@ -67,7 +73,10 @@ impl super::ObjectState {
         let path = String::from_utf8_lossy(name)
             .replace('/', "\\")
             .to_lowercase();
-        let path = path.strip_prefix("c:\\").unwrap_or(&path);
+        let path = match path.as_bytes() {
+            [letter, b':', ..] if letter.is_ascii_alphabetic() => &path[2..],
+            _ => &path,
+        };
         // The empty string is no path at all, while a path of dot components
         // - or the root anchor itself - resolves to the root, which is valid.
         if path.is_empty() {

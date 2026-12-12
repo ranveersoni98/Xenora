@@ -20,10 +20,34 @@ const DXGI_ERROR_NOT_FOUND: u64 = 0x887a_0002;
 const DXGI_ERROR_UNSUPPORTED: u64 = 0x887a_0004;
 
 pub(super) const ADAPTER_LUID: u64 = 0x584e_0001;
-const APPLE_VENDOR_ID: u32 = 0x106b;
+/// AMD vendor id: the console adapter this surface models is the Xbox
+/// Series X/S RDNA2 GPU, and the title may size budgets from the adapter
+/// figures below.
+const APPLE_VENDOR_ID: u32 = 0x1002;
 const ADAPTER_DEVICE_ID: u32 = 0x0001;
-const DEDICATED_VRAM_BYTES: u64 = 512 * 1024 * 1024;
-const SHARED_SYSTEM_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn series_s() -> bool {
+    std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s")
+}
+
+/// Console adapter memory split: dedicated = GPU-optimal budget, shared =
+/// standard budget (Series X: 10 GiB / 3.5 GiB; Series S: 0 / 7,776 MiB).
+/// The same tuple `XMemGetWorkingSetStatistics` reports.
+fn dedicated_vram_bytes() -> u64 {
+    if series_s() {
+        0
+    } else {
+        10 * 1024 * 1024 * 1024
+    }
+}
+
+fn shared_system_bytes() -> u64 {
+    if series_s() {
+        7_776 * 1024 * 1024
+    } else {
+        3_584 * 1024 * 1024
+    }
+}
 
 const IID_DXGI_OBJECT: [u8; 16] = [
     0xb8, 0x2f, 0xc2, 0xae, 0xf3, 0x76, 0x39, 0x46, 0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e,
@@ -516,8 +540,8 @@ fn adapter_method(
             write_u32_le(&mut buf, 256, APPLE_VENDOR_ID);
             write_u32_le(&mut buf, 260, ADAPTER_DEVICE_ID);
             write_u32_le(&mut buf, 268, 1);
-            write_u64_le(&mut buf, 272, DEDICATED_VRAM_BYTES);
-            write_u64_le(&mut buf, 288, SHARED_SYSTEM_BYTES);
+            write_u64_le(&mut buf, 272, dedicated_vram_bytes());
+            write_u64_le(&mut buf, 288, shared_system_bytes());
             write_u64_le(&mut buf, 296, ADAPTER_LUID);
             m.write_bytes(a.rdx, &buf).map_err(fault)?;
             Ok(0)
@@ -536,9 +560,9 @@ fn adapter_method(
                 .unwrap()
                 .total_allocated_resource_bytes() as u64;
             let budget = if a.r8 as u32 == 0 {
-                DEDICATED_VRAM_BYTES
+                dedicated_vram_bytes()
             } else {
-                SHARED_SYSTEM_BYTES
+                shared_system_bytes()
             };
             let mut info = [0u8; 24];
             write_u64_le(&mut info, 0, budget);
@@ -1278,7 +1302,7 @@ mod tests {
         assert_eq!(m.read_u32(0x10200 + 256).unwrap(), APPLE_VENDOR_ID);
         assert_eq!(m.read_u64(0x10200 + 296).unwrap(), ADAPTER_LUID);
         assert_eq!(call_vtable(&r, &mut m, adapter0, 14, [0, 0, 0x10400]), 0);
-        assert_eq!(m.read_u64(0x10400).unwrap(), DEDICATED_VRAM_BYTES);
+        assert_eq!(m.read_u64(0x10400).unwrap(), dedicated_vram_bytes());
         assert_eq!(
             call_vtable(&r, &mut m, factory, 26, [ADAPTER_LUID, 0x10040, 0x10120]),
             0

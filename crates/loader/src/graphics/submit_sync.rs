@@ -1067,6 +1067,11 @@ impl GraphicsContext {
                     .get_mut(target)
                     .ok_or(GraphicsError::InvalidResourceHandle)?;
                 phoenix_v36_4_clear_pixels(resource, *color, scope, &mut ctx.memory_access)?;
+                // ClearRenderTargetView names its target independently of OM.
+                // Publish only after the whole list has completed successfully.
+                if !self.swapchains.is_empty() {
+                    st.explicit_clears.insert(*target);
+                }
                 // A clear of the bound target replaces the frame the
                 // execution reports, and it counts as the clear of that
                 // bind, so the bind does not clear the target again.
@@ -2514,6 +2519,13 @@ impl GraphicsContext {
         }
 
         let completed_ns = monotonic_nanos().max(submission_started_ns);
+        for handle in st.explicit_clears.drain() {
+            if let Some(resource) = self.resources.get_mut(&handle) {
+                resource.explicit_clear_since_present = true;
+                resource.last_submitted_ns = submission_started_ns;
+                resource.last_gpu_completed_ns = completed_ns;
+            }
+        }
         if st.draw_count > 0
             && has_rendered_output
             && let Some(th) = st.target_handle

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added separate counters for actual MetalFX spatial encodes and bypassed requests. The headless spatial comparison rejects bypasses, missing timestamps and incorrect color witnesses before reporting timings.
+
 - Added a bounded asynchronous Metal queue for independent retained color draws, with ordered shader fault reporting and rejection of in-flight target reuse. Guest paths requiring immediate results still wait for completion.
 
 - Merged adjacent compatible synthetic frame passes and folded matching color clears into their first encoder. Added optional frame pipeline preparation at creation with `XENORA_FRAME_PREWARM=1` and a two or three drawable window limit with `XENORA_PRESENT_FRAMES_IN_FLIGHT`.

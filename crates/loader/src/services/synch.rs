@@ -339,6 +339,41 @@ pub(super) fn leave_section(
     Ok(())
 }
 
+/// Recursion entries `teb` holds on the section, when it owns the section.
+fn section_recursion(state: &ServicesState, address: u64, teb: u64) -> Option<u32> {
+    let synch = state.synch.lock().expect("guest synchronization state");
+    synch
+        .sections
+        .get(&address)
+        .filter(|section| section.owner == Some(teb) && section.recursion > 0)
+        .map(|section| section.recursion)
+}
+
+/// Release every recursion entry `teb` holds on the section, returning how
+/// many entries were released: `SleepConditionVariableCS` releases the
+/// whole recursion count, not one entry.
+fn release_section_entries(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    teb: u64,
+) -> Result<u32, ExitReason> {
+    let thread_id = state.thread_id_of(teb);
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    let section = synch.section(address)?;
+    if section.owner != Some(teb) || section.recursion == 0 {
+        return unsupported();
+    }
+    preflight_section_mirror(memory, address)?;
+    let recursion = section.recursion;
+    section.owner = None;
+    section.recursion = 0;
+    mirror_section(memory, address, section, thread_id)?;
+    drop(synch);
+    state.wake_blocked();
+    Ok(recursion)
+}
+
 #[allow(dead_code)]
 pub(super) fn delete_section(state: &ServicesState, address: u64) -> Result<(), ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
@@ -746,9 +781,9 @@ pub(super) fn wake_condition_variable(
     Ok(())
 }
 
-/// `SleepConditionVariableCS`: sleep on the variable, releasing one entry of
-/// the caller's critical section. A doubly-held section would stay owned
-/// while its owner sleeps, the documented unsupported shape.
+/// `SleepConditionVariableCS`: sleep on the variable, releasing every
+/// recursion entry of the caller's critical section and reacquiring the
+/// same count before returning, as the Win32 contract requires.
 pub(super) fn sleep_condition_variable_cs(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -761,17 +796,7 @@ pub(super) fn sleep_condition_variable_cs(
         return result;
     }
     check_word(memory, variable)?;
-    let recursion = {
-        let synch = state.synch.lock().expect("guest synchronization state");
-        synch
-            .sections
-            .get(&section)
-            .filter(|section| section.owner == Some(teb))
-            .map(|section| section.recursion)
-    };
-    // A sleep releases one entry, so another one would keep the section
-    // owned while its owner sleeps.
-    if recursion.is_none_or(|count| timeout != 0 && count != 1) {
+    if section_recursion(state, section, teb).is_none() {
         return unsupported();
     }
     let lock = SleepLock::Section(section);
@@ -808,9 +833,11 @@ pub(super) fn sleep_condition_variable_srw(
     sleep_condition(state, memory, teb, variable, lock, timeout)
 }
 
-/// Release the lock and sleep on a condition variable. A zero timeout releases
-/// and reacquires the lock within one service call, so no other guest thread can
-/// observe it, then reports the timeout.
+/// Release the lock and sleep on a condition variable. Sleeping on a
+/// critical section releases every recursion entry; the stored count is
+/// reacquired on resume. A zero timeout releases and reacquires the lock
+/// within one service call, so no other guest thread can observe it, then
+/// reports the timeout.
 pub(super) fn sleep_condition(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -825,14 +852,18 @@ pub(super) fn sleep_condition(
     if !state.hooks.is_attached() {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
-    match lock {
-        SleepLock::Section(address) => leave_section(state, memory, address, teb)?,
-        SleepLock::Srw(address, mode) => release_srw(state, memory, address, teb, mode)?,
-    }
+    let recursion = match lock {
+        SleepLock::Section(address) => release_section_entries(state, memory, address, teb)?,
+        SleepLock::Srw(address, mode) => {
+            release_srw(state, memory, address, teb, mode)?;
+            1
+        }
+    };
     let mut table = state.threads.lock().expect("guest thread table");
     let sleep = ConditionSleep {
         variable,
         lock,
+        recursion,
         deadline: state.deadline(timeout),
         phase: SleepPhase::Asleep,
         ticket: table.ticket(),
@@ -865,7 +896,26 @@ pub(super) fn resume_sleep(
         sleep
     };
     let taken = match sleep.lock {
-        SleepLock::Section(address) => enter_section(state, memory, address, teb),
+        SleepLock::Section(address) => {
+            // Reacquire every entry the sleep released: the first entry
+            // waits for a free section, the rest are recursive reentries
+            // by the owner and succeed immediately.
+            let mut taken = Ok(true);
+            for _ in 0..sleep.recursion.max(1) {
+                match enter_section(state, memory, address, teb) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        taken = Ok(false);
+                        break;
+                    }
+                    Err(reason) => {
+                        taken = Err(reason);
+                        break;
+                    }
+                }
+            }
+            taken
+        }
         SleepLock::Srw(address, mode) => {
             take_srw(state, memory, address, teb, mode, Some(sleep.ticket))
         }
@@ -1471,6 +1521,53 @@ mod phoenix_xvii_batch02_synch_tests {
         assert!(!enter_section(&state, &mut memory, 0x10000, 1).unwrap());
         leave_section(&state, &mut memory, 0x10000, 2).unwrap();
         assert!(enter_section(&state, &mut memory, 0x10000, 1).unwrap());
+    }
+
+    #[test]
+    fn sleep_condition_variable_cs_releases_and_reacquires_all_recursion() {
+        use crate::cpu::CpuState;
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(initialize_section(&state, &mut memory, 0x10000, 0).unwrap());
+        let main = CpuState {
+            gs_base: 1,
+            ..CpuState::default()
+        };
+        state.attach_scheduler(&main, &memory).unwrap();
+        // Hold the section twice, then sleep: both entries must be
+        // released, so another thread can enter while this one sleeps.
+        assert!(enter_section(&state, &mut memory, 0x10000, 1).unwrap());
+        assert!(enter_section(&state, &mut memory, 0x10000, 1).unwrap());
+        assert_eq!(memory.read_u32(0x10000 + CS_RECURSION), Ok(2));
+        assert_eq!(
+            sleep_condition_variable_cs(&state, &mut memory, 1, 0x10100, 0x10000, u32::MAX),
+            Err(ExitReason::GuestBlocked)
+        );
+        assert_eq!(memory.read_u32(0x10000 + CS_RECURSION), Ok(0));
+        assert_eq!(memory.read_u64(0x10000 + CS_OWNER), Ok(0));
+        assert!(enter_section(&state, &mut memory, 0x10000, 2).unwrap());
+        leave_section(&state, &mut memory, 0x10000, 2).unwrap();
+        // The wake bumps the hooks generation directly: consuming the
+        // switch flag afterwards must not lose the bump.
+        let generation = state.hooks.wake_generation();
+        state.wake_condition(0x10100, false);
+        state.hooks.take_switch();
+        assert!(state.hooks.wake_generation() > generation);
+        // Resume reacquires both entries before returning success.
+        assert_eq!(
+            sleep_condition_variable_cs(&state, &mut memory, 1, 0x10100, 0x10000, u32::MAX),
+            Ok(1)
+        );
+        assert_eq!(memory.read_u32(0x10000 + CS_RECURSION), Ok(2));
+        assert_eq!(
+            memory.read_u64(0x10000 + CS_OWNER),
+            Ok(u64::from(state.thread_id_of(1)))
+        );
+        state.detach_scheduler(&mut memory, None);
     }
 
     #[test]

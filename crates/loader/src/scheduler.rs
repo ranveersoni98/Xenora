@@ -18,7 +18,6 @@ use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::ServicesState;
 use crate::services::threads::{RunState, THREAD_RETURN, ThreadNotification, prepare_worker_exit};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Default instructions a thread runs before the next one gets a turn.
@@ -70,12 +69,12 @@ pub struct Scheduler {
     cix_coalesce: bool,
     cix_steps: Mutex<std::collections::BTreeMap<u32, usize>>,
     interpreter_exit: Mutex<Option<u32>>,
-    // PHOENIX_WAKE_GATE: bumped whenever a slice or pump signals that an
-    // object blocked threads wait for changed (see `note_signal_if_requested`).
+    // PHOENIX_WAKE_GATE: the generation itself lives in the service hooks
+    // (`ServicesState::hooks.wake_generation`), bumped directly by
+    // condition/address/section wake sites and by this scheduler's pumps.
     // A blocked thread is re-dispatched from `wake` only when the generation
     // differs from the one at its last retry, a wait deadline is due, or no
     // thread can run (forced pass before `idle`, preserving deadlock checks).
-    wake_generation: AtomicU64,
     wake_last_tried: Mutex<std::collections::BTreeMap<u32, u64>>,
 }
 
@@ -195,7 +194,6 @@ impl Scheduler {
             cix_coalesce: std::env::var("XENORA_CIX_SLEEP_COALESCE").ok().as_deref() == Some("1"),
             cix_steps: Mutex::new(std::collections::BTreeMap::new()),
             interpreter_exit: Mutex::new(None),
-            wake_generation: AtomicU64::new(0),
             wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
@@ -512,6 +510,11 @@ impl Scheduler {
         for cell in changed_cells {
             self.state.wake_address(cell, true);
         }
+        // Fence-event registrations complete as the pumps above retire
+        // fence work: poll now so a thread waiting in WaitForSingleObject
+        // on a fence event wakes at pump time, not only when it next
+        // reaches a fence service boundary.
+        self.state.poll_ready_fence_events();
         Ok(())
     }
 
@@ -591,13 +594,14 @@ impl Scheduler {
     }
 
     fn bump_wake_generation(&self) {
-        self.wake_generation.fetch_add(1, Ordering::Relaxed);
+        self.state.hooks.bump_wake_generation();
     }
 
     /// Record a service signal made since the last sample: object releases,
-    /// condition/address wakes, thread ends and pump completions all set
-    /// the hooks switch flag, which the GuestYield path may consume, so
-    /// callers sample it immediately after a slice or pump.
+    /// thread ends and pump completions set the hooks switch flag, which
+    /// the GuestYield path may consume, so callers sample it immediately
+    /// after a slice or pump. Condition/address/section wakes bump the
+    /// generation counter directly at the wake site and need no sampling.
     fn note_signal_if_requested(&self) {
         if self.state.hooks.switch_requested() {
             self.bump_wake_generation();
@@ -605,7 +609,7 @@ impl Scheduler {
     }
 
     fn note_wake_tried(&self, id: u32) {
-        let generation = self.wake_generation.load(Ordering::Relaxed);
+        let generation = self.state.hooks.wake_generation();
         self.wake_last_tried
             .lock()
             .expect("wake generations")
@@ -692,7 +696,7 @@ impl Scheduler {
                 if report.instructions >= budget {
                     return None;
                 }
-                let generation = self.wake_generation.load(Ordering::Relaxed);
+                let generation = self.state.hooks.wake_generation();
                 // Stagger probes across turns: an unstaggered probe per
                 // candidate per turn measurably slows bulk execution
                 // (lock + guest-memory reads), while a satisfiable wait

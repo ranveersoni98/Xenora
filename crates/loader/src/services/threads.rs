@@ -18,7 +18,7 @@ use crate::cpu::{CpuState, ExitReason, Register};
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
 use crate::memory::{ALLOCATION_GRANULARITY, GuestMemory, MemoryError, MemoryPermissions};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Most guest threads alive at once, the main thread included.
@@ -97,6 +97,13 @@ const SWITCH_YIELD: u8 = 2;
 pub(crate) struct SchedulerHooks {
     attached: AtomicBool,
     switch: AtomicU8,
+    /// Wake generation, bumped directly by condition-variable, address and
+    /// critical-section wake sites. Unlike the switch flag above this
+    /// counter is never consumed (`take_switch` clears only the flag), so a
+    /// bump made at a wake site cannot be lost when the flag is sampled or
+    /// taken elsewhere. The scheduler reads this same counter to decide
+    /// whether a blocked thread's wait is worth re-dispatching.
+    generation: AtomicU64,
 }
 
 impl SchedulerHooks {
@@ -109,6 +116,20 @@ impl SchedulerHooks {
         if self.is_attached() {
             self.switch.fetch_max(SWITCH_SIGNAL, Ordering::SeqCst);
         }
+    }
+
+    /// Record a wake directly in the generation the scheduler samples.
+    /// Wake sites that complete another thread's wait call this alongside
+    /// `signal` so the retry survives any `take_switch` consumption.
+    pub(crate) fn bump_wake_generation(&self) {
+        if self.is_attached() {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Current wake generation.
+    pub(crate) fn wake_generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
     }
 
     pub(crate) fn yield_turn(&self) {
@@ -268,6 +289,9 @@ pub(super) enum SleepPhase {
 pub(super) struct ConditionSleep {
     pub(super) variable: u64,
     pub(super) lock: SleepLock,
+    /// Critical-section recursion entries the sleep released and resume
+    /// must reacquire (always 1 for an SRW lock).
+    pub(super) recursion: u32,
     pub(super) deadline: Option<u64>,
     pub(super) phase: SleepPhase,
     /// Place among the sleepers, and among the lock waiters once awake.
@@ -932,6 +956,7 @@ impl ServicesState {
         let table = self.threads.lock().expect("guest thread table");
         if table.threads.values().any(|t| t.run != RunState::Ready) {
             self.hooks.signal();
+            self.hooks.bump_wake_generation();
         }
     }
 
@@ -988,6 +1013,7 @@ impl ServicesState {
         for (_, teb) in asleep {
             table.end_sleep(teb, SleepPhase::Woken);
             self.hooks.signal();
+            self.hooks.bump_wake_generation();
         }
     }
 
@@ -1014,11 +1040,21 @@ impl ServicesState {
             for wait in eligible {
                 wait.woken = true;
                 self.hooks.signal();
+                self.hooks.bump_wake_generation();
             }
         } else if let Some(wait) = eligible.min_by_key(|wait| wait.ticket) {
             wait.woken = true;
             self.hooks.signal();
+            self.hooks.bump_wake_generation();
         }
+    }
+
+    /// Poll completed D3D12 fence-event registrations and signal the Win32
+    /// events that are ready. The scheduler calls this from its graphics
+    /// pump so a thread waiting on a fence event wakes at pump time instead
+    /// of only at its next service boundary.
+    pub(crate) fn poll_ready_fence_events(&self) {
+        super::events::poll_graphics_fence_events(self);
     }
 
     /// ID of the guest thread whose TEB is `teb`.

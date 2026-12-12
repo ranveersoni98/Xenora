@@ -349,7 +349,8 @@ fn collect_asset_streams(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn 
             if !file_type.is_file() {
                 continue;
             }
-            let Some(name) = entry.file_name().to_str() else {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
             let lower = name.to_ascii_lowercase();

@@ -282,11 +282,7 @@ const BINK_AUD_STEREO: u16 = 0x2000;
 /// Channels of a parsed Bink audio track: stereo only when the
 /// container stereo flag is set, otherwise mono.
 fn bink_audio_channels(flags: u16) -> u64 {
-    if flags & BINK_AUD_STEREO != 0 {
-        2
-    } else {
-        1
-    }
+    if flags & BINK_AUD_STEREO != 0 { 2 } else { 1 }
 }
 
 /// Buffer/format negotiation for one audio track of an opened movie:
@@ -425,7 +421,9 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
         "Close" => {
             let hbink = s.movies.get(&a.rcx).and_then(|p| p.hbink);
             let result = s.close(a.rcx);
-            if result.is_ok() && let Some(addr) = hbink {
+            if result.is_ok()
+                && let Some(addr) = hbink
+            {
                 m.release_heap_allocation(PROCESS_HEAP, addr);
             }
             result
@@ -510,8 +508,8 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
                 return Err(INVALID);
             };
             p.cursor.set_looping(a.rdx != 0);
-            p.open_flags = (p.open_flags & !W48_WILL_LOOP)
-                | if a.rdx != 0 { W48_WILL_LOOP } else { 0 };
+            p.open_flags =
+                (p.open_flags & !W48_WILL_LOOP) | if a.rdx != 0 { W48_WILL_LOOP } else { 0 };
             Ok(())
         }
         "Wait" | "ShouldSkip" => {
@@ -716,8 +714,8 @@ fn wave37_control(
                 return Err(INVALID);
             }
             p.cursor.set_looping(arg != 0);
-            p.open_flags = (p.open_flags & !W48_WILL_LOOP)
-                | if arg != 0 { W48_WILL_LOOP } else { 0 };
+            p.open_flags =
+                (p.open_flags & !W48_WILL_LOOP) | if arg != 0 { W48_WILL_LOOP } else { 0 };
             Ok(0)
         }
         "BinkWait" => Ok(u64::from(
@@ -1403,44 +1401,49 @@ fn wave48_register(
 ) {
     let shared = Arc::clone(shared);
     let runtime = Arc::clone(runtime);
-    registry.register_with_status(WAVE37_DLL, "BinkOpen", ServiceStatus::Partial, move |a, _, m| {
-        let Some(name) = wave48_read_name(m, a.rcx) else {
-            return Ok(0);
-        };
-        let Some(bytes) = runtime.file_contents(&name) else {
-            return Ok(0);
-        };
-        if bytes.is_empty() || bytes.len() > MAX_FILE {
-            return Ok(0);
-        }
-        let Ok(addr) = m.map_heap_allocation(PROCESS_HEAP, W48_HBINK_BYTES) else {
-            return Ok(0);
-        };
-        let mut s = match shared.lock() {
-            Ok(s) => s,
-            Err(_) => {
-                m.release_heap_allocation(PROCESS_HEAP, addr);
-                return Err(W48_LIMIT);
+    registry.register_with_status(
+        WAVE37_DLL,
+        "BinkOpen",
+        ServiceStatus::Partial,
+        move |a, _, m| {
+            let Some(name) = wave48_read_name(m, a.rcx) else {
+                return Ok(0);
+            };
+            let Some(bytes) = runtime.file_contents(&name) else {
+                return Ok(0);
+            };
+            if bytes.is_empty() || bytes.len() > MAX_FILE {
+                return Ok(0);
             }
-        };
-        let flags = a.rdx as u32;
-        match s.open_at(&bytes, runtime.clock.performance_count(), addr, flags, true) {
-            Ok(handle) => match wave48_sync_handle(&s, handle, m) {
-                Ok(()) => {
-                    wave48_log_sound_negotiations(&s, handle);
-                    Ok(handle)
-                }
+            let Ok(addr) = m.map_heap_allocation(PROCESS_HEAP, W48_HBINK_BYTES) else {
+                return Ok(0);
+            };
+            let mut s = match shared.lock() {
+                Ok(s) => s,
                 Err(_) => {
-                    wave48_rollback(&mut s, m, handle);
+                    m.release_heap_allocation(PROCESS_HEAP, addr);
+                    return Err(W48_LIMIT);
+                }
+            };
+            let flags = a.rdx as u32;
+            match s.open_at(&bytes, runtime.clock.performance_count(), addr, flags, true) {
+                Ok(handle) => match wave48_sync_handle(&s, handle, m) {
+                    Ok(()) => {
+                        wave48_log_sound_negotiations(&s, handle);
+                        Ok(handle)
+                    }
+                    Err(_) => {
+                        wave48_rollback(&mut s, m, handle);
+                        Ok(0)
+                    }
+                },
+                Err(_) => {
+                    m.release_heap_allocation(PROCESS_HEAP, addr);
                     Ok(0)
                 }
-            },
-            Err(_) => {
-                m.release_heap_allocation(PROCESS_HEAP, addr);
-                Ok(0)
             }
-        }
-    });
+        },
+    );
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<ServicesState>) {
@@ -1970,10 +1973,7 @@ mod tests {
         wave48_sync_handle(&s, h, &mut m).unwrap();
         assert_eq!(m.read_u32(0x10000 + 12).unwrap(), 1);
         assert_eq!(m.read_u32(0x10000 + 16).unwrap(), 3);
-        assert_eq!(
-            wave37_control(&mut s, "BinkSetWillLoop", h, 0, 0, 0),
-            Ok(0)
-        );
+        assert_eq!(wave37_control(&mut s, "BinkSetWillLoop", h, 0, 0, 0), Ok(0));
         wave48_sync_handle(&s, h, &mut m).unwrap();
         assert_eq!(m.read_u32(0x10000 + 32).unwrap(), 0x2000);
     }
@@ -2030,7 +2030,10 @@ mod tests {
             r9: 0,
             rsp: 0,
         };
-        assert_eq!(wave46_dispatch("BinkDoFrameAsync", &mut s, &a, &mut m, 0), Ok(1));
+        assert_eq!(
+            wave46_dispatch("BinkDoFrameAsync", &mut s, &a, &mut m, 0),
+            Ok(1)
+        );
         assert!(s.get(h).unwrap().job.is_some());
         assert_eq!(
             wave46_dispatch("BinkDoFrameAsync", &mut s, &a, &mut m, 0),

@@ -808,8 +808,7 @@ fn zero_texel_bit(object: u64, bit: u64, m: &mut crate::memory::GuestMemory) -> 
     if bit == 0 {
         return true;
     }
-    if !disjoint(object, OBJECT_BYTES as u64, bit, 4)
-        || m.validate_access(bit, 4, "write").is_err()
+    if !disjoint(object, OBJECT_BYTES as u64, bit, 4) || m.validate_access(bit, 4, "write").is_err()
     {
         return false;
     }
@@ -1623,11 +1622,7 @@ mod tests {
         };
         macro_rules! call {
             ($handler:expr, $args:expr) => {
-                ($handler)(
-                    &$args,
-                    &mut crate::cpu::CpuState::default(),
-                    &mut m,
-                )
+                ($handler)(&$args, &mut crate::cpu::CpuState::default(), &mut m)
             };
         }
         let create = handler(DLL, "XGCreateTextureComputer");
@@ -1647,7 +1642,10 @@ mod tests {
         m.write_u64(0x13000 + 40, 0x12300).unwrap();
         m.write_u64(0x13000 + 48, 0).unwrap();
         m.write_u64(0x13000 + 56, 0).unwrap();
-        assert_eq!(call!(tiling, args(object, 0x12000, 0x12100, 0x12200)), Ok(0));
+        assert_eq!(
+            call!(tiling, args(object, 0x12000, 0x12100, 0x12200)),
+            Ok(0)
+        );
         assert_eq!(m.read_u32(0x12000).unwrap(), 2);
         let mut packed = [0u8; 12];
         m.read_bytes(0x12100, &mut packed).unwrap();
@@ -1664,7 +1662,10 @@ mod tests {
         m.write_u32(0x12300, 1).unwrap();
         m.write_bytes(0x12400 + 12, &[0xaa; 12]).unwrap();
         m.write_u64(0x13000 + 56, 0x12400).unwrap();
-        assert_eq!(call!(tiling, args(object, 0x12000, 0x12100, 0x12200)), Ok(0));
+        assert_eq!(
+            call!(tiling, args(object, 0x12000, 0x12100, 0x12200)),
+            Ok(0)
+        );
         assert_eq!(m.read_u32(0x12300).unwrap(), 1);
         assert_eq!(m.read_u32(0x12400).unwrap(), 1);
         let mut whd = [0u8; 4];
@@ -1680,11 +1681,17 @@ mod tests {
         m.write_u32(0x12300, 999).unwrap();
         m.write_u64(0x13000 + 48, 1).unwrap();
         m.write_u64(0x13000 + 56, 0).unwrap();
-        assert_eq!(call!(tiling, args(object, 0x12000, 0x12100, 0x12200)), Ok(0));
+        assert_eq!(
+            call!(tiling, args(object, 0x12000, 0x12100, 0x12200)),
+            Ok(0)
+        );
         assert_eq!(m.read_u32(0x12300).unwrap(), 1);
         m.write_u32(0x12300, 999).unwrap();
         m.write_u64(0x13000 + 48, 99).unwrap();
-        assert_eq!(call!(tiling, args(object, 0x12000, 0x12100, 0x12200)), Ok(0));
+        assert_eq!(
+            call!(tiling, args(object, 0x12000, 0x12100, 0x12200)),
+            Ok(0)
+        );
         assert_eq!(m.read_u32(0x12300).unwrap(), 0);
         // Slot 6: stack args y/slice/sample/bit at rsp+40/48/56/64.
         // Slice 1 texel (16, 0) is 65536 (slice) + 512 (in-tile).

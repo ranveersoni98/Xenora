@@ -925,3 +925,49 @@ fn submissions_stay_ordered_on_the_timeline_and_poll_without_blocking() {
     }
     assert!(first.wait(Duration::ZERO).is_err(), "results once");
 }
+
+#[test]
+fn adjacent_passes_merge_but_readback_splits_the_encoder() {
+    let mut gpu = metal();
+    let mut reference = SoftwareBackend::default();
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let green = [0.0, 1.0, 0.0, 1.0];
+    let triangle = |color| {
+        draw(
+            16,
+            16,
+            &[
+                flat(-1.0, 1.0, color),
+                flat(1.0, 1.0, color),
+                flat(1.0, -1.0, color),
+            ],
+        )
+    };
+    let pass = |color| Op::RenderPass {
+        color: Some(TARGET),
+        depth: None,
+        draws: vec![triangle(color)],
+    };
+    let ops = [
+        Op::ClearColor {
+            id: TARGET,
+            color: [0.0, 0.0, 1.0, 1.0],
+        },
+        pass(red),
+        pass(green),
+        read_target(),
+        pass(red),
+        read_target(),
+    ];
+    gpu.set_pipeline_prewarming(true);
+    gpu.prepare_pipeline(triangle(red).pipeline).unwrap();
+    assert_eq!(gpu.pipeline_cache().misses, 1);
+    reference.create_texture(TARGET, target(16, 16)).unwrap();
+    gpu.create_texture(TARGET, target(16, 16)).unwrap();
+    let expected = run(&mut reference, &ops);
+    assert_ne!(expected[0], expected[1]);
+    assert_eq!(run(&mut gpu, &ops), expected);
+    assert_eq!(gpu.last_render_encoder_count(), 2);
+    assert_eq!(gpu.pipeline_cache().misses, 1);
+    assert_eq!(gpu.pipeline_cache().hits, 3);
+}

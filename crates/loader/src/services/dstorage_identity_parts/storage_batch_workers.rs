@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 const PENDING: u64 = 0x8000000a;
 const ABORT: u64 = 0x80004004;
+const NOT_IMPL: u64 = 0x80004001;
 const FAIL: u64 = 0x80004005;
 const STATUS_SPAN: usize = 48;
 const QUEUE_SPAN: usize = 120;
@@ -143,7 +144,16 @@ impl FileWorker {
             .spawn(move || {
                 apply_host_qos(QOS_CLASS_UTILITY);
                 while let Ok(job) = jobs.recv() {
-                    if send_results.send(job.run()).is_err() {
+                    // Return exactly one result even when a decoder unwinds. The
+                    // drain waits for this slot before publishing later markers.
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
+                            .unwrap_or_else(|_| FileResult {
+                                scratch: Vec::new(),
+                                data: Err(()),
+                                io: IoStats::default(),
+                            });
+                    if send_results.send(result).is_err() {
                         break;
                     }
                 }

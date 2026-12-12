@@ -62,6 +62,9 @@ enum Kind {
     Device,
     Client,
     Render,
+    Spatial,
+    Formats,
+    SpatialStream,
 }
 
 impl Kind {
@@ -71,6 +74,18 @@ impl Kind {
             Self::Device => DEVICE,
             Self::Client => CLIENT,
             Self::Render => RENDER,
+            Self::Spatial => [
+                0x66, 0xe0, 0xf8, 0xbb, 0xaa, 0xaa, 0xbe, 0x49, 0x9a, 0x4d, 0xfd, 0x2a, 0x85, 0x8e,
+                0xa2, 0x7f,
+            ],
+            Self::Formats => [
+                0x58, 0xa8, 0xda, 0xdc, 0x5a, 0x89, 0x22, 0x4a, 0xa5, 0xeb, 0x67, 0xbd, 0xa5, 6, 9,
+                0x6d,
+            ],
+            Self::SpatialStream => [
+                0x73, 0xf4, 0xb5, 0xba, 0x23, 0xb4, 0x7b, 0x47, 0x85, 0xf5, 0xb5, 0xa3, 0x32, 0xa0,
+                0x41, 0x53,
+            ],
         }
     }
 }
@@ -387,6 +402,51 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     for (kind, name, methods) in [
         (Kind::Enumerator, "IMMDeviceEnumerator", ENUMERATOR_METHODS),
         (Kind::Device, "IMMDevice", DEVICE_METHODS),
+        (
+            Kind::Spatial,
+            "ISpatialAudioClient",
+            &[
+                "QueryInterface",
+                "AddRef",
+                "Release",
+                "GetStaticObjectPosition",
+                "GetNativeStaticObjectTypeMask",
+                "GetMaxDynamicObjectCount",
+                "GetSupportedAudioObjectFormatEnumerator",
+                "GetMaxFrameCount",
+                "IsAudioObjectFormatSupported",
+                "IsSpatialAudioStreamAvailable",
+                "ActivateSpatialAudioStream",
+            ],
+        ),
+        (
+            Kind::Formats,
+            "IAudioFormatEnumerator",
+            &[
+                "QueryInterface",
+                "AddRef",
+                "Release",
+                "GetCount",
+                "GetFormat",
+            ],
+        ),
+        (
+            Kind::SpatialStream,
+            "ISpatialAudioObjectRenderStream",
+            &[
+                "QueryInterface",
+                "AddRef",
+                "Release",
+                "GetAvailableDynamicObjectCount",
+                "GetService",
+                "Start",
+                "Stop",
+                "Reset",
+                "BeginUpdatingAudioObjects",
+                "EndUpdatingAudioObjects",
+                "ActivateSpatialAudioObject",
+            ],
+        ),
         (Kind::Client, "IAudioClient", CLIENT_METHODS),
         (Kind::Render, "IAudioRenderClient", RENDER_METHODS),
     ] {
@@ -480,6 +540,9 @@ impl Wasapi {
                 let output = args.get(4, memory).map_err(|_| E_POINTER)?;
                 pointer(memory, output, 0)?;
                 let iid = guid(memory, args.rdx).ok_or(E_POINTER)?;
+                if iid == Kind::Spatial.iid() {
+                    return Ok(self.allocate(memory, Kind::Spatial, None, output));
+                }
                 if iid != CLIENT {
                     return Err(E_NOINTERFACE);
                 }
@@ -490,6 +553,33 @@ impl Wasapi {
                     return Err(E_INVALIDARG);
                 }
                 Ok(self.allocate(memory, Kind::Client, None, output))
+            }
+            // Setup only. A failed activation at title+0x4dcbc9d can strand the stream lock.
+            (Kind::Spatial, 6) => Ok(self.allocate(memory, Kind::Formats, Some(address), args.rdx)),
+            (Kind::Formats, 3) => number(memory, args.rdx, 1),
+            (Kind::Formats, 4) => {
+                if args.rdx as u32 != 0 {
+                    return Err(E_INVALIDARG);
+                }
+                pointer(memory, args.r8, 0)?;
+                let heap = com::task_heap(state, memory).ok_or(E_OUTOFMEMORY)?;
+                let format = memory
+                    .map_heap_allocation(heap, 18)
+                    .map_err(|_| E_OUTOFMEMORY)?;
+                // Mono 48 kHz IEEE float WAVEFORMATEX.
+                memory
+                    .write_bytes(
+                        format,
+                        &[
+                            3, 0, 1, 0, 0x80, 0xbb, 0, 0, 0, 0xee, 2, 0, 4, 0, 32, 0, 0, 0,
+                        ],
+                    )
+                    .map_err(|_| E_POINTER)?;
+                pointer(memory, args.r8, format)
+            }
+            (Kind::Spatial, 8 | 9) => Ok(S_OK),
+            (Kind::Spatial, 10) => {
+                Ok(self.allocate(memory, Kind::SpatialStream, Some(address), args.r9))
             }
             (Kind::Device, 6) => number(memory, args.rdx, 1),
             (Kind::Client, _) => self.client(state, memory, args, slot),

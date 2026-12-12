@@ -285,7 +285,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     bink_playback_fixture::register(registry, &state);
     apu_memory::register(registry);
     chad_dsp::register(registry);
-    xapu_queue::register(registry);
+    xapu_queue::register(registry, &state);
     audio_hal_fixture::register(registry);
     gameinput_v0::register(registry, &state);
     d3d_root_blob::register(registry);

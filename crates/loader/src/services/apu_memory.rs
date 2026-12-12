@@ -32,55 +32,19 @@ fn aligned(value: u64, alignment: u64) -> R<u64> {
 struct Block {
     size: usize,
     device: u64,
+    noncached: bool,
 }
 
-// Original Xenora fixture contract, not a native SHAPE structure definition.
-const SHAPE_TAG: u64 = 0x3150_4148_534f_4e58;
-const SHAPE_BYTES: usize = 64;
-const MAX_SHAPE_HAL: usize = 8;
-const MAX_SHAPE_CONTEXTS: usize = 128;
-const SHAPE_PRIVATE: &str = "xenora_shape_fixture.dll";
-struct ShapeHal {
-    limit: usize,
-    allocations: BTreeMap<u64, usize>,
-}
-impl ShapeHal {
-    fn new(limit: u64) -> R<Self> {
-        let limit = usize::try_from(limit).map_err(|_| INVALID)?;
-        if !(1..=MAX_SHAPE_CONTEXTS).contains(&limit) {
-            return Err(INVALID);
-        }
-        Ok(Self {
-            limit,
-            allocations: BTreeMap::new(),
-        })
-    }
-    fn plan(&self, count: u64) -> R<(usize, usize)> {
-        let count = usize::try_from(count).map_err(|_| INVALID)?;
-        if count == 0 || count > MAX_SHAPE_CONTEXTS {
-            return Err(INVALID);
-        }
-        let used: usize = self.allocations.values().sum();
-        if count > self.limit - used {
-            return Err(OOM);
-        }
-        Ok((count, count * SHAPE_BYTES))
-    }
-    fn check_release(&self, ptr: u64, count: u64) -> R<()> {
-        if ptr == 0 || self.allocations.get(&ptr).copied().map(|v| v as u64) != Some(count) {
-            return Err(INVALID);
-        }
-        Ok(())
-    }
-}
-
+mod acp;
+const FAIL: u64 = 0x80004005;
 struct Apu {
     configured: Option<(u32, u32)>,
     live: usize,
     next_device: u64,
     blocks: BTreeMap<u64, Block>,
-    hals: BTreeMap<u64, ShapeHal>,
-    next_hal: u64,
+    hals: BTreeMap<u64, acp::Acp>,
+    table: Vec<u64>,
+    contexts: Option<[u64; 6]>,
 }
 impl Default for Apu {
     fn default() -> Self {
@@ -90,7 +54,8 @@ impl Default for Apu {
             next_device: DEVICE_START,
             blocks: BTreeMap::new(),
             hals: BTreeMap::new(),
-            next_hal: 0,
+            table: vec![],
+            contexts: None,
         }
     }
 }
@@ -112,19 +77,26 @@ impl Apu {
         self.configured = Some((cached, noncached));
         Ok(0)
     }
-    fn plan(&self, size: usize, alignment: u64) -> R<(u64, u64)> {
-        let (cached, _) = self.configured.ok_or(INVALID)?;
+    fn plan(&self, size: usize, alignment: u64, noncached: bool) -> R<(u64, u64)> {
+        let (cached, uncached) = self.configured.ok_or(INVALID)?;
         if size == 0 || alignment < 4 {
             return Err(INVALID);
+        }
+        let budget = if noncached { uncached } else { cached };
+        let used: usize = self
+            .blocks
+            .values()
+            .filter(|b| b.noncached == noncached)
+            .map(|b| b.size)
+            .sum();
+        if used + size > budget as usize {
+            return Err(OOM);
         }
         let start = aligned(self.next_device, alignment)?;
         let next = start.checked_add(size as u64).ok_or(OOM)?;
         if self.blocks.len() >= MAX_BLOCKS
             || next > DEVICE_END
-            || self
-                .live
-                .checked_add(size)
-                .is_none_or(|v| v > MAX_LIVE.min(cached as usize))
+            || self.live.checked_add(size).is_none_or(|v| v > MAX_LIVE)
         {
             return Err(OOM);
         }
@@ -134,35 +106,44 @@ impl Apu {
         m.heap_allocation_size(PROCESS_HEAP, base) == Some(b.size)
             && m.validate_access(base, b.size, "read").is_ok()
     }
-    fn alloc(
+    fn allocate(
         &mut self,
         m: &mut GuestMemory,
-        out: u64,
-        physical_out: u64,
-        size: u64,
+        size: usize,
         alignment: u64,
-    ) -> R<u64> {
-        // The public DirectXTK12 caller passes a null physical output.
-        // Do not guess the width or ABI of that optional output.
-        if physical_out != 0 {
-            return Err(UNSUPPORTED);
-        }
-        if out == 0 || out.checked_add(8).is_none() || m.validate_access(out, 8, "write").is_err() {
-            return Err(INVALID);
-        }
-        let size = u32::try_from(size).map_err(|_| INVALID)? as usize;
-        let (device, next) = self.plan(size, alignment)?;
+        noncached: bool,
+    ) -> R<(u64, u32)> {
+        let (device, next) = self.plan(size, alignment, noncached)?;
         let base = m
             .map_heap_allocation_aligned(PROCESS_HEAP, size, alignment.max(65536))
             .map_err(|_| OOM)?;
-        if self.blocks.contains_key(&base) || m.write_u64(out, base).is_err() {
-            m.release_heap_allocation(PROCESS_HEAP, base);
-            return Err(INVALID);
-        }
-        self.blocks.insert(base, Block { size, device });
+        self.blocks.insert(
+            base,
+            Block {
+                size,
+                device,
+                noncached,
+            },
+        );
         self.live += size;
         self.next_device = next;
-        Ok(base)
+        Ok((base, device as u32))
+    }
+    fn alloc(&mut self, m: &mut GuestMemory, a: &Win64Args) -> R<u64> {
+        if a.rcx == 0
+            || m.validate_access(a.rcx, 8, "write").is_err()
+            || (a.rdx != 0 && m.validate_access(a.rdx, 4, "write").is_err())
+        {
+            return Err(INVALID);
+        }
+        let noncached = a.get(4, m).map_err(|_| INVALID)? as u32 & 2 != 0;
+        let (base, device) =
+            self.allocate(m, a.r8 as u32 as usize, a.r9 as u32 as u64, noncached)?;
+        m.write_u64(a.rcx, base).map_err(|_| INVALID)?;
+        if a.rdx != 0 {
+            m.write_u32(a.rdx, device).map_err(|_| INVALID)?;
+        }
+        Ok(0)
     }
     fn free(&mut self, m: &mut GuestMemory, ptr: u64) -> R<u64> {
         if ptr == 0 {
@@ -202,84 +183,79 @@ impl Apu {
         aligned(ptr, alignment) == Ok(ptr) && self.to_device(m, ptr) != 0
     }
 
-    fn shape_create(
-        &mut self,
-        m: &mut GuestMemory,
-        tag: u64,
-        limit: u64,
-        out: u64,
-        reserved: u64,
-    ) -> R<u64> {
-        if tag != SHAPE_TAG || reserved != 0 {
-            return Err(UNSUPPORTED);
+    fn shape_alloc(&mut self, m: &mut GuestMemory, p: u64) -> R<u64> {
+        if self.contexts.is_some() {
+            return Err(FAIL);
         }
-        if self.configured.is_none() {
+        if p == 0
+            || m.validate_access(p, 96, "read").is_err()
+            || m.validate_access(p, 96, "write").is_err()
+        {
             return Err(INVALID);
         }
-        let hal = ShapeHal::new(limit)?;
-        if self.hals.len() >= MAX_SHAPE_HAL {
-            return Err(OOM);
+        let mut arrays = [0; 6];
+        let mut output = [0; 72];
+        let saved = self.next_device;
+        for (i, stride) in [32, 256, 256, 16, 64, 256].into_iter().enumerate() {
+            let count = m.read_u32(p + i as u64 * 4).map_err(|_| INVALID)? as usize;
+            if count == 0 {
+                continue;
+            }
+            let Ok((base, device)) = self.allocate(m, count * stride, 256, false) else {
+                for ptr in arrays {
+                    self.free(m, ptr)?;
+                }
+                self.next_device = saved;
+                return Err(OOM);
+            };
+            arrays[i] = base;
+            output[i * 8..i * 8 + 8].copy_from_slice(&base.to_le_bytes());
+            output[48 + i * 4..52 + i * 4].copy_from_slice(&device.to_le_bytes());
         }
-        if out == 0 || out.checked_add(8).is_none() || m.validate_access(out, 8, "write").is_err() {
-            return Err(INVALID);
+        m.write_bytes(p + 24, &output).map_err(|_| INVALID)?;
+        self.contexts = Some(arrays);
+        Ok(0)
+    }
+    fn heap_state(&self, m: &mut GuestMemory, out: u64, flags: u32) -> R<u64> {
+        let (c, n) = self.configured.ok_or(0x8aca0002u64)?;
+        let size = match flags {
+            1 => c,
+            2 => n,
+            _ => return Err(INVALID),
+        };
+        let mut count = 0u32;
+        let mut used = 0u32;
+        for b in self.blocks.values().filter(|b| b.noncached == (flags == 2)) {
+            count += 1;
+            used += b.size as u32;
         }
-        let next = self.next_hal.checked_add(1).ok_or(OOM)?;
-        let handle = 0x5348_0000_0000u64.checked_add(next).ok_or(OOM)?;
-        m.write_u64(out, handle).map_err(|_| INVALID)?;
-        self.hals.insert(handle, hal);
-        self.next_hal = next;
+        let free = size.saturating_sub(used);
+        let bytes: Vec<_> = [free, used, 0, free, count]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        m.write_bytes(out, &bytes).map_err(|_| INVALID)?;
         Ok(0)
     }
-    fn shape_alloc(&mut self, m: &mut GuestMemory, handle: u64, count: u64, out: u64) -> R<u64> {
-        let (count, bytes) = self.hals.get(&handle).ok_or(INVALID)?.plan(count)?;
-        // Same quota, block table and virtual/device mapping as Wave 39.
-        let ptr = self.alloc(m, out, 0, bytes as u64, SHAPE_BYTES as u64)?;
-        self.hals
-            .get_mut(&handle)
-            .expect("validated HAL")
-            .allocations
-            .insert(ptr, count);
-        Ok(0)
-    }
-    fn shape_release(&mut self, m: &mut GuestMemory, handle: u64, ptr: u64, count: u64) -> R<u64> {
-        self.hals
-            .get(&handle)
-            .ok_or(INVALID)?
-            .check_release(ptr, count)?;
-        self.free(m, ptr)?;
-        self.hals
-            .get_mut(&handle)
-            .expect("validated HAL")
-            .allocations
-            .remove(&ptr);
-        Ok(0)
-    }
-    fn owns_shape(&self, ptr: u64) -> bool {
-        self.hals.values().any(|h| h.allocations.contains_key(&ptr))
-    }
-    fn shape_destroy(&mut self, handle: u64) -> R<u64> {
-        let h = self.hals.get(&handle).ok_or(INVALID)?;
-        if !h.allocations.is_empty() {
-            return Err(BUSY);
-        }
-        self.hals.remove(&handle);
-        Ok(0)
-    }
-
     fn invoke(&mut self, name: &str, a: &Win64Args, m: &mut GuestMemory) -> R<u64> {
         match name {
             "ApuCreateHeap" => self.configure(a.rcx, a.rdx),
-            "ApuAlloc" => self.alloc(m, a.rcx, a.rdx, a.r8, a.r9).map(|_| 0),
+            "ApuAlloc" => self.alloc(m, a),
             "ApuFree" => {
-                if self.owns_shape(a.rcx) {
+                if a.rcx != 0 && self.contexts.is_some_and(|v| v.contains(&a.rcx)) {
                     return Err(INVALID);
                 }
                 self.free(m, a.rcx)
             }
-            "AcpHalCreate" => self.shape_create(m, a.rcx, a.rdx, a.r8, a.r9),
-            "AcpHalAllocateShapeContexts" => self.shape_alloc(m, a.rcx, a.rdx, a.r8),
-            "AcpHalReleaseShapeContexts" => self.shape_release(m, a.rcx, a.rdx, a.r8),
-            "DestroyShapeHal" => self.shape_destroy(a.rcx),
+            "AcpHalCreate" => self.create(m, a.rcx),
+            "ApuHeapGetState" => self.heap_state(m, a.rcx, a.rdx as u32),
+            "AcpHalAllocateShapeContexts" => self.shape_alloc(m, a.rcx),
+            "AcpHalReleaseShapeContexts" => {
+                for ptr in self.contexts.take().ok_or(FAIL)? {
+                    self.free(m, ptr)?;
+                }
+                Ok(0)
+            }
             "ApuMapVirtualAddress" => Ok(self.to_device(m, a.rcx)),
             "ApuMapApuAddress" => Ok(self.to_virtual(m, a.rcx)),
             "ApuIsVirtualAddressValid" => Ok(u64::from(self.valid(m, a.rcx, a.rdx))),
@@ -290,6 +266,7 @@ impl Apu {
 
 pub(super) fn register(registry: &mut ImportRegistry) {
     let state = Arc::new(Mutex::new(Apu::default()));
+    acp::register(registry, &state);
     for name in [
         "ApuCreateHeap",
         "ApuAlloc",
@@ -300,15 +277,10 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         "AcpHalCreate",
         "AcpHalAllocateShapeContexts",
         "AcpHalReleaseShapeContexts",
-        "DestroyShapeHal",
+        "ApuHeapGetState",
     ] {
         let shared = Arc::clone(&state);
-        let module = if name == "DestroyShapeHal" {
-            SHAPE_PRIVATE
-        } else {
-            DLL
-        };
-        registry.register_with_status(module, name, ServiceStatus::Partial, move |a, _, m| {
+        registry.register_with_status(DLL, name, ServiceStatus::Partial, move |a, _, m| {
             let mut apu = shared
                 .lock()
                 .map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
@@ -327,56 +299,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wave44_shape_limits() {
-        assert!(matches!(ShapeHal::new(0), Err(INVALID)));
-        assert!(matches!(ShapeHal::new(129), Err(INVALID)));
-        let mut h = ShapeHal::new(3).unwrap();
-        assert_eq!(h.plan(3), Ok((3, 192)));
-        assert_eq!(h.plan(0), Err(INVALID));
-        h.allocations.insert(0x1000, 2);
-        assert_eq!(h.plan(2), Err(OOM));
-        assert_eq!(h.plan(1), Ok((1, 64)));
-    }
-    #[test]
-    fn wave44_shape_ownership() {
-        let mut a = Apu::default();
-        let mut h = ShapeHal::new(2).unwrap();
-        h.allocations.insert(0x1000, 2);
-        assert_eq!(h.check_release(0x1000, 1), Err(INVALID));
-        assert_eq!(h.check_release(0x1040, 2), Err(INVALID));
-        assert_eq!(h.check_release(0x1000, 2), Ok(()));
-        a.hals.insert(1, h);
-        a.hals.insert(2, ShapeHal::new(1).unwrap());
-        assert!(a.owns_shape(0x1000));
-        assert!(!a.owns_shape(0x1040));
-        assert_eq!(a.shape_destroy(1), Err(BUSY));
-        assert_eq!(a.shape_destroy(2), Ok(0));
-        assert_eq!(a.shape_destroy(2), Err(INVALID));
-    }
-
-    #[test]
     fn wave39_configuration() {
         let mut a = Apu::default();
-        assert_eq!(a.plan(8, 4), Err(INVALID));
+        assert_eq!(a.plan(8, 4, false), Err(INVALID));
         assert_eq!(a.configure(0, 0), Err(INVALID));
         assert_eq!(a.configure(1024, 256), Ok(0));
         assert_eq!(a.configure(1024, 256), Ok(0));
         assert_eq!(a.configure(2048, 256), Err(BUSY));
-        assert_eq!(a.plan(1025, 4), Err(OOM));
-        assert_eq!(a.plan(4, 3), Err(INVALID));
-        assert_eq!(a.plan(4, 6), Err(INVALID));
+        assert_eq!(a.plan(1025, 4, false), Err(OOM));
+        assert_eq!(a.plan(4, 3, false), Err(INVALID));
+        assert_eq!(a.plan(4, 6, false), Err(INVALID));
     }
     #[test]
     fn wave39_address_bounds() {
         let mut a = Apu::default();
         a.configure(4096, 0).unwrap();
-        let (start, end) = a.plan(128, 64).unwrap();
+        let (start, end) = a.plan(128, 64, false).unwrap();
         assert_eq!(start % 64, 0);
         a.blocks.insert(
             0x2000,
             Block {
                 size: 128,
                 device: start,
+                noncached: false,
             },
         );
         a.live = 128;
@@ -384,16 +329,16 @@ mod tests {
         assert_eq!(a.locate(0x207f).unwrap().2, 127);
         assert!(a.locate(0x2080).is_none());
         assert!(a.locate(0x1fff).is_none());
-        assert!(a.plan(128, 64).unwrap().0 >= end);
+        assert!(a.plan(128, 64, false).unwrap().0 >= end);
         assert_eq!(aligned(u64::MAX, 4), Err(INVALID));
     }
     #[test]
     fn wave39_limits() {
         let mut a = Apu::default();
         a.configure(u32::MAX as u64, 0).unwrap();
-        assert_eq!(a.plan(MAX_LIVE + 1, 4), Err(OOM));
+        assert_eq!(a.plan(MAX_LIVE + 1, 4, false), Err(OOM));
         a.next_device = DEVICE_END - 4;
-        assert_eq!(a.plan(8, 4), Err(OOM));
+        assert_eq!(a.plan(8, 4, false), Err(OOM));
         a.next_device = DEVICE_START;
         for i in 0..MAX_BLOCKS as u64 {
             a.blocks.insert(
@@ -401,9 +346,10 @@ mod tests {
                 Block {
                     size: 8,
                     device: DEVICE_START + i * 64,
+                    noncached: false,
                 },
             );
         }
-        assert_eq!(a.plan(8, 4), Err(OOM));
+        assert_eq!(a.plan(8, 4, false), Err(OOM));
     }
 }

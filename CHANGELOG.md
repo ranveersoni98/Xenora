@@ -6,6 +6,10 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Changed native graphics to draw into retained BGRA targets, bind small prepared streams inline, and check resource identity and generation before routing window textures. Plane composition avoids intermediate image clones.
+- Added rolling display interval percentiles and opt-in prepared draw timing with `XENORA_PROFILE_DRAWS=1`. Host completion includes GPU work.
+- Reduced repeated descriptor heap scans and guest code mapping lookups during ARM64 translation cache verification. Local synthetic coverage only. Independent acceptance and game FPS remain unverified.
+
 - Kept initial package images alive through package detach while retaining worker-thread notifications, and cleaned up package-owned catalog and TLS state after shutdown.
 
 - Fixed a barrier test fixture to map the guest memory containing its input record before writing it.

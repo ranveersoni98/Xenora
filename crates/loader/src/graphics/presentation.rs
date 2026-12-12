@@ -213,6 +213,17 @@ impl GraphicsContext {
     where
         F: Fn(&[u8], usize, usize, u64) -> Result<(), GraphicsError> + Send + Sync + 'static,
     {
+        self.set_resource_presenter(move |pixels, width, height, seq, _| {
+            presenter(pixels, width, height, seq)
+        });
+    }
+
+    /// Composited images have no single resource identity.
+    pub fn set_resource_presenter<F>(&mut self, presenter: F)
+    where
+        F: Fn(&[u8], usize, usize, u64, Option<GraphicsHandle>) -> Result<(), GraphicsError>
+            + Send + Sync + 'static,
+    {
         self.native_presenter = Some(Box::new(presenter));
     }
 
@@ -497,7 +508,6 @@ impl GraphicsContext {
             handle: GraphicsHandle,
             width: usize,
             height: usize,
-            pixels: Vec<u8>,
             draws: usize,
             rendered_epoch: u64,
             genuine_draw: bool,
@@ -548,7 +558,6 @@ impl GraphicsContext {
                 handle: plane.resource,
                 width: w,
                 height: h,
-                pixels: r.data.clone(),
                 draws: r.draw_count_since_present,
                 rendered_epoch: r.rendered_epoch,
                 genuine_draw: r.draw_count_since_present > 0
@@ -565,12 +574,12 @@ impl GraphicsContext {
             .iter()
             .enumerate()
             .filter(|(index, _)| *index != base_index)
-            .map(|(_, snapshot)| (snapshot.width, snapshot.height, snapshot.pixels.as_slice()))
+            .map(|(_, snapshot)| (snapshot.width, snapshot.height, self.resources[&snapshot.handle].data.as_slice()))
             .collect();
         let pixels = compose_present_planes(
             width,
             height,
-            &snapshots[base_index].pixels,
+            &self.resources[&snapshots[base_index].handle].data,
             &overlays,
         )?;
         let total_draws = snapshots
@@ -583,7 +592,10 @@ impl GraphicsContext {
             .ok_or(GraphicsError::SubmissionFailed)?;
         self.native_presenter
             .as_ref()
-            .ok_or(GraphicsError::NativeMetalRequired)?(&pixels, width, height, seq)?;
+            .ok_or(GraphicsError::NativeMetalRequired)?(
+                &pixels, width, height, seq,
+                (snapshots.len() == 1).then_some(snapshots[base_index].handle),
+            )?;
         self.phoenix_v36_5_presented_draw |= genuine_draw;
         if std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT").is_some_and(|v| v == "1") {
             let mut hash = 0xcbf29ce484222325u64;
@@ -698,7 +710,7 @@ impl GraphicsContext {
         };
         let next_seq = self.present_sequence.saturating_add(1);
         if let Some(native_presenter) = &self.native_presenter {
-            native_presenter(&pixels, width, height, next_seq)?;
+            native_presenter(&pixels, width, height, next_seq, Some(buf_handle))?;
         }
         let mut hasher = Sha256::new();
         hasher.update(&pixels);
@@ -952,6 +964,25 @@ mod multiplane_present_tests {
         // An empty plane is rejected, not silently dropped.
         memory.write_u32(0x10008, 0).unwrap();
         assert!(parse_guest_present_planes(&memory, 1, 0x10000).is_err());
+    }
+
+    #[test]
+    fn same_extent_planes_keep_identity_and_composites_have_none() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let a = presentable_plane(&mut g, device, 0x10000, 2, 2, &[0; 16], 1, 0, 1);
+        let b = presentable_plane(&mut g, device, 0x20000, 2, 2, &[255; 16], 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        g.set_resource_presenter(move |_, _, _, seq, resource| {
+            assert_eq!(resource, [Some(a), Some(b), None][seq as usize - 1]);
+            Ok(())
+        });
+        let plane = |resource| PresentPlane { resource, colour_space: 0 };
+        g.present_display_planes(queue, &[plane(a)]).unwrap();
+        g.present_display_planes(queue, &[plane(b)]).unwrap();
+        g.present_display_planes(queue, &[plane(a), plane(b)]).unwrap();
+        assert_eq!(g.present_sequence, 3);
     }
 
     #[test]

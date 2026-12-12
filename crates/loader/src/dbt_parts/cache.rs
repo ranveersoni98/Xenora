@@ -162,6 +162,9 @@ impl CodePages {
         let end = (start.saturating_add(last_byte) >> CODE_PAGE_SHIFT) + 1;
         // Runs that overlap or touch [first, end) merge into one.
         let from = self.runs.partition_point(|&(_, run_end)| run_end < first);
+        if self.runs.get(from).is_some_and(|&(lo, hi)| lo <= first && end <= hi) {
+            return;
+        }
         let to = from + self.runs[from..].partition_point(|&(run_start, _)| run_start <= end);
         let merged = self.runs[from..to]
             .iter()
@@ -228,21 +231,16 @@ struct SelectedBlock {
 
 impl CachedBlock {
     fn is_current(&self, memory: &GuestMemory) -> bool {
-        // Use the same first mapping that instruction fetch would select.
-        // If it covers the entire span, read_bytes checks the guard bit and
-        // copies directly from that mapping without allocating.
+        // Resolve permissions and copy in one lookup. Split spans and
+        // execute-only mappings still use the instruction fetch path.
         const MAX_SOURCE_LEN: usize = MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN;
         let len = self.source.len();
         if (1..=MAX_SOURCE_LEN).contains(&len)
-            && let Some(end) = self.start.checked_add(len as u64)
-            && let Some(region) = memory.committed_region_info(self.start)
-            && end <= region.end
-            && region.permissions.read
-            && region.permissions.execute
+            && self.start.checked_add(len as u64).is_some()
         {
             let mut bytes = [0; MAX_SOURCE_LEN];
             let bytes = &mut bytes[..len];
-            if memory.read_bytes(self.start, bytes).is_ok() {
+            if memory.read_contiguous_code(self.start, bytes) {
                 return bytes == self.source.as_ref();
             }
         }

@@ -313,6 +313,9 @@ pub struct PresentationStats {
     /// been recorded yet. Unlike `max_present_delta_ns`, a single startup
     /// stall cannot poison this value forever.
     pub mean_present_delta_ns: u64,
+    /// Nearest-rank p50, p95 and p99 of the most recent 512 valid display
+    /// intervals. Zeroes indicate that no interval has been observed.
+    pub recent_present_percentiles_ns: [u64; 3],
     /// Counts of on-glass present gaps by duration bucket, in nanoseconds:
     /// `[0]` < 20 ms, `[1]` 20–28 ms, `[2]` 28–38 ms, `[3]` 38–50 ms
     /// (50 ms inclusive), `[4]` > 50 ms. The entries sum to the number of
@@ -374,6 +377,7 @@ struct PresentedTiming {
     delta_sum_ns: AtomicU64,
     delta_count: AtomicU64,
     delta_buckets: [AtomicU64; 5],
+    recent_deltas: [AtomicU64; 512],
 }
 
 /// Bucket index for an on-glass present gap, in nanoseconds:
@@ -448,6 +452,7 @@ impl PresentedTiming {
             max_delta_ns: AtomicU64::new(0),
             delta_sum_ns: AtomicU64::new(0),
             delta_count: AtomicU64::new(0),
+            recent_deltas: [const { AtomicU64::new(0) }; 512],
             delta_buckets: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -490,11 +495,24 @@ impl PresentedTiming {
         self.min_delta_ns.fetch_min(delta_ns, Ordering::Relaxed);
         self.max_delta_ns.fetch_max(delta_ns, Ordering::Relaxed);
         self.delta_sum_ns.fetch_add(delta_ns, Ordering::Relaxed);
-        self.delta_count.fetch_add(1, Ordering::Relaxed);
+        let index = self.delta_count.fetch_add(1, Ordering::Relaxed) as usize;
+        self.recent_deltas[index % self.recent_deltas.len()].store(delta_ns, Ordering::Relaxed);
         self.delta_buckets[present_delta_bucket(delta_ns)].fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot_into(&self, stats: &mut PresentationStats) {
+        // Snapshotting is advisory while presented callbacks are active.
+        // Keep sorting and allocation off the drawable callback.
+        let mut samples = self.recent_deltas.each_ref().map(|n| n.load(Ordering::Relaxed));
+        samples.sort_unstable();
+        let valid = &samples[samples.partition_point(|&n| n == 0)..];
+        stats.recent_present_percentiles_ns = [50, 95, 99].map(|p| {
+            if valid.is_empty() {
+                0
+            } else {
+                valid[(valid.len() * p).div_ceil(100) - 1]
+            }
+        });
         stats.last_presented_time_secs =
             f64::from_bits(self.last_presented_time_bits.load(Ordering::Relaxed));
         stats.frames_presented_on_glass = self.frames_presented_on_glass.load(Ordering::Relaxed);
@@ -2301,6 +2319,29 @@ mod tests {
         assert_eq!(retina_drawable_extent(960.0, 540.0, 2.0), (1920, 1080));
         assert_eq!(retina_drawable_extent(1280.0, 720.0, 2.0), (2560, 1440));
         assert_eq!(retina_drawable_extent(2560.0, 1440.0, 2.0), (4096, 2304));
+    }
+
+    #[test]
+    fn recent_present_percentiles_expire_old_intervals() {
+        let timing = PresentedTiming::new();
+        let mut stats = PresentationStats::default();
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [0; 3]);
+        let mut time = 1.0;
+        timing.record(time);
+        for i in 1..=100 {
+            time += f64::from(i) / 1000.0;
+            timing.record(time);
+        }
+        timing.record(0.0);
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [50_000_000, 95_000_000, 99_000_000]);
+        for _ in 0..512 {
+            time += 1.0 / 120.0;
+            timing.record(time);
+        }
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [8_333_333; 3]);
     }
 
     #[test]

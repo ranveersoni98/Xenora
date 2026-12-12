@@ -1094,12 +1094,13 @@ where
             }
         };
         eprintln!(
-            "window presentation on-glass: frames_presented_on_glass={} frames_never_presented={} last_present_delta_ns={} min_present_delta_ns={} max_present_delta_ns={}",
+            "window presentation on-glass: frames_presented_on_glass={} frames_never_presented={} last_present_delta_ns={} min_present_delta_ns={} max_present_delta_ns={} recent_p50_p95_p99_ns={:?}",
             stats.frames_presented_on_glass,
             stats.frames_never_presented,
             delta_text(stats.last_present_delta_ns),
             delta_text(stats.min_present_delta_ns),
-            delta_text(stats.max_present_delta_ns)
+            delta_text(stats.max_present_delta_ns),
+            stats.recent_present_percentiles_ns
         );
 
         match join_result {

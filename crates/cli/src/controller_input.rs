@@ -3,10 +3,7 @@
 //! Physical Mac game controller input for `xenora run --present-window`.
 //!
 //! A dedicated polling thread reads connected `GCController` gamepads at
-//! about 125 Hz (8 ms polls) without blocking the guest or window threads.
-//! Short physical taps are kept published for a bounded window (see
-//! [`TapRetention`]) and, in `auto` mode with no pad connected, guest
-//! slot 0 is published as a neutral pad rather than disconnected. In `auto`
+//! about 60 Hz without blocking the guest or window threads. In `auto`
 //! mode (the bare `--controller` flag, also spelled `gamepad`) each pad is
 //! pushed into the guest's XInput slots through the loader's public
 //! `ServicesState::set_xinput_controller`, which is the same state the
@@ -268,187 +265,10 @@ fn pressed_keycodes(raw: &RawPad) -> BTreeSet<u16> {
         .collect()
 }
 
-/// Poll cadence: about 125 Hz.
-const POLL_PERIOD: Duration = Duration::from_millis(8);
+/// Poll cadence: about 60 Hz.
+const POLL_PERIOD: Duration = Duration::from_millis(16);
 /// Guest XInput slots this process fills.
 const MAX_PADS: usize = 4;
-
-/// Observed down duration (rising-edge sample to release sample) below
-/// which a press counts as a tap for retention purposes.
-const TAP_MAX_DOWN_MS: u64 = 150;
-/// How long a tap stays published down after the last physical down
-/// sample. The host cannot know when (or whether) the guest reads a
-/// tap, so this is a fixed host-side window, not a read acknowledgement.
-const TAP_HOLD_MS: u64 = 1_000;
-/// Length of the forced-up window published before a re-press that
-/// arrives while a tap is still being retained, so the guest samples
-/// an up before the new down edge.
-const LIFT_BEFORE_PRESS_MS: u64 = 16;
-
-/// Per-button tap-retention state for one published slot.
-#[derive(Clone, Copy, Debug, Default)]
-struct ButtonTap {
-    /// Timestamp of the current physical press's rising-edge sample.
-    down_since_ms: Option<u64>,
-    /// Timestamp of the most recent sample that saw the button down.
-    last_down_ms: Option<u64>,
-    /// The most recently released press was a tap eligible for retention.
-    retention_eligible: bool,
-    /// The last state published to the guest for this button.
-    published_down: bool,
-    /// Start of an in-progress lift-before-press window, if any.
-    lift_started_ms: Option<u64>,
-}
-
-/// Host-side tap retention over one slot's XInput button word.
-///
-/// A physical press that is released after an observed down duration
-/// under [`TAP_MAX_DOWN_MS`] stays published down while
-/// `now - last_down < TAP_HOLD_MS`; longer presses publish the physical
-/// state. If the button is physically pressed again while retention is
-/// still holding the guest-facing state down, one lift window of
-/// [`LIFT_BEFORE_PRESS_MS`] is published up first, so a guest polling
-/// for a fresh rising edge sees up-then-down instead of a held button.
-#[derive(Clone, Copy, Debug, Default)]
-struct TapRetention {
-    buttons: [ButtonTap; 16],
-}
-
-impl TapRetention {
-    fn apply_button(state: &mut ButtonTap, physical_down: bool, now_ms: u64) -> bool {
-        if physical_down {
-            state.last_down_ms = Some(now_ms);
-            if let Some(lift_start) = state.lift_started_ms {
-                if now_ms.saturating_sub(lift_start) < LIFT_BEFORE_PRESS_MS {
-                    state.published_down = false;
-                    return false;
-                }
-                state.lift_started_ms = None;
-                state.published_down = true;
-                return true;
-            }
-            if state.down_since_ms.is_none() {
-                // Rising edge. If the guest-facing state is still down,
-                // only tap retention can have held it there while the
-                // physical button was up, so lift before the new press.
-                state.down_since_ms = Some(now_ms);
-                state.retention_eligible = false;
-                if state.published_down {
-                    state.lift_started_ms = Some(now_ms);
-                    state.published_down = false;
-                    return false;
-                }
-            }
-            state.published_down = true;
-            true
-        } else {
-            state.lift_started_ms = None;
-            if let Some(since) = state.down_since_ms.take() {
-                // The press just ended. Observed duration is measured
-                // from its rising-edge sample to this release sample.
-                let duration = now_ms.saturating_sub(since);
-                if duration < TAP_MAX_DOWN_MS && state.last_down_ms.is_some() {
-                    state.retention_eligible = true;
-                    state.published_down = true;
-                    return true;
-                }
-                state.retention_eligible = false;
-                state.published_down = false;
-                return false;
-            }
-            let retained = state.retention_eligible
-                && state
-                    .last_down_ms
-                    .is_some_and(|last| now_ms.saturating_sub(last) < TAP_HOLD_MS);
-            if retained {
-                state.published_down = true;
-            } else {
-                state.retention_eligible = false;
-                state.published_down = false;
-            }
-            retained
-        }
-    }
-
-    /// Maps one physical button word to the guest-facing one at `now_ms`
-    /// (a monotonic millisecond clock owned by the poll loop).
-    fn apply(&mut self, physical_buttons: u16, now_ms: u64) -> u16 {
-        let mut out = 0u16;
-        for (index, state) in self.buttons.iter_mut().enumerate() {
-            let mask = 1u16 << index;
-            if Self::apply_button(state, physical_buttons & mask != 0, now_ms) {
-                out |= mask;
-            }
-        }
-        out
-    }
-}
-
-/// Rewrites a snapshot's button word through one slot's tap retention;
-/// sticks and triggers keep their physical values.
-fn retained_snapshot(
-    retention: &mut TapRetention,
-    mut state: XInputControllerState,
-    now_ms: u64,
-) -> XInputControllerState {
-    state.buttons = retention.apply(state.buttons, now_ms);
-    state
-}
-
-/// Snapshot `auto` mode publishes for one slot. Slot 0 with no physical
-/// pad publishes a neutral pad (`Some(default)`) every tick instead of
-/// `None`, so the fallback stand-in stays connected in exactly the
-/// state the loader publishes for it (the loader also ignores a `None`
-/// republication against an adopted stand-in; publishing the neutral
-/// state keeps slot 0 connected even before any adoption, and is
-/// byte-identical to the stand-in publication). When a physical pad
-/// is present its snapshot passes through unchanged — real pads only,
-/// no synthetic slot-0 pad alongside them. Slots 1..3 keep `None` when
-/// no pad is present.
-fn auto_slot_snapshot(
-    slot: usize,
-    physical: Option<XInputControllerState>,
-) -> Option<XInputControllerState> {
-    match (slot, physical) {
-        (0, None) => Some(XInputControllerState::default()),
-        (_, snapshot) => snapshot,
-    }
-}
-
-/// Length of one synthetic pulse, in 8 ms poll ticks (192 ms).
-const SYNTH_PULSE_TICKS: u64 = 24;
-/// One synthetic supercycle, in poll ticks (9.6 s). A-only pulses fire
-/// at phases 0 and 600 (every 4.8 s) and a MENU-only pulse at phase 300
-/// (every 9.6 s), so accept-shaped presses stay twice as frequent as
-/// Start presses and the two never form an A|START chord.
-const SYNTH_CYCLE_TICKS: u64 = 1_200;
-const SYNTH_MENU_PHASE: u64 = 300;
-const SYNTH_SECOND_A_PHASE: u64 = 600;
-
-/// Synthetic buttons for one poll tick of `XENORA_SYNTH_START_PRESS`
-/// pulses: A-only and MENU-only (Start), never both at once.
-fn synth_pulse_buttons(tick: u64) -> u16 {
-    let phase = tick % SYNTH_CYCLE_TICKS;
-    let in_a_pulse = phase < SYNTH_PULSE_TICKS
-        || (SYNTH_SECOND_A_PHASE..SYNTH_SECOND_A_PHASE + SYNTH_PULSE_TICKS).contains(&phase);
-    let in_menu_pulse = (SYNTH_MENU_PHASE..SYNTH_MENU_PHASE + SYNTH_PULSE_TICKS).contains(&phase);
-    if in_a_pulse {
-        xenora_input::buttons::A
-    } else if in_menu_pulse {
-        xenora_input::buttons::START
-    } else {
-        0
-    }
-}
-
-/// Log label for the tick a synthetic pulse starts on, if any.
-fn synth_pulse_started(tick: u64) -> Option<&'static str> {
-    match tick % SYNTH_CYCLE_TICKS {
-        0 | SYNTH_SECOND_A_PHASE => Some("A"),
-        SYNTH_MENU_PHASE => Some("Start"),
-        _ => None,
-    }
-}
 
 /// State shared between the poll thread and the present-window loop.
 pub struct SharedState {
@@ -572,7 +392,7 @@ pub fn start(
         );
     } else if mode.requested() {
         eprintln!(
-            "[controller] polling physical game controllers for guest XInput slots 0-3 at ~125 Hz"
+            "[controller] polling physical game controllers for guest XInput slots 0-3 at ~60 Hz"
         );
     }
     let thread_stop = Arc::clone(&stop);
@@ -593,20 +413,13 @@ fn poll_loop(
     let mut previous: Vec<RawPad> = Vec::new();
     let mut logged_empty = false;
     let mut logged_count: Option<usize> = None;
-    // Monotonic clock for tap retention timestamps.
-    let started = std::time::Instant::now();
-    // One tap-retention tracker per guest slot (auto pads), plus one for
-    // the keyboard virtual pad in keyboard mode.
-    let mut auto_tap_retention = [TapRetention::default(); MAX_PADS];
-    let mut keyboard_tap_retention = TapRetention::default();
-    // Opt-in synthetic A/Start pulses for titles whose idle/landing
+    // Opt-in synthetic Start/A pulses for titles whose idle/landing
     // screen waits for a first button press (measured GTA VI shape: the
     // idle screen waits for Start/A forever with no pad connected).
     let synth_press = std::env::var_os("XENORA_SYNTH_START_PRESS").is_some_and(|v| v == "1");
     let mut synth_tick: u64 = 0;
     while !stop.load(Ordering::Acquire) {
         let pads = poll_native();
-        let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if pads.is_empty() && !logged_empty {
             logged_empty = true;
             eprintln!("[controller] no controller found (polling continues for hotplug)");
@@ -623,23 +436,27 @@ fn poll_loop(
                     break;
                 };
                 for slot in 0..MAX_PADS {
-                    let snapshot = pads.get(slot).map(|raw| {
-                        retained_snapshot(&mut auto_tap_retention[slot], raw_to_xinput(raw), now_ms)
-                    });
-                    state.set_xinput_controller(slot as u32, auto_slot_snapshot(slot, snapshot));
+                    let snapshot = pads.get(slot).map(raw_to_xinput);
+                    state.set_xinput_controller(slot as u32, snapshot);
                 }
                 if synth_press && pads.is_empty() {
                     synth_tick = synth_tick.wrapping_add(1);
+                    let phase = synth_tick % 300;
+                    let buttons = if phase < 12 {
+                        xenora_input::buttons::A | xenora_input::buttons::START
+                    } else {
+                        0
+                    };
                     state.set_xinput_controller(
                         0,
                         Some(XInputControllerState {
-                            buttons: synth_pulse_buttons(synth_tick),
+                            buttons,
                             ..XInputControllerState::default()
                         }),
                     );
-                    if let Some(label) = synth_pulse_started(synth_tick) {
+                    if phase == 0 {
                         eprintln!(
-                            "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
+                            "[controller] synthetic Start/A pulse (XENORA_SYNTH_START_PRESS=1)"
                         );
                     }
                 }
@@ -660,18 +477,16 @@ fn poll_loop(
                 // an unchanged snapshot does not advance the guest packet
                 // number, so this costs nothing while idle.
                 if let Some(state) = guest.upgrade() {
-                    let snapshot = retained_snapshot(
-                        &mut keyboard_tap_retention,
-                        shared.keyboard_xinput_state(),
-                        now_ms,
-                    );
-                    let mut snapshot = snapshot;
+                    let mut snapshot = shared.keyboard_xinput_state();
                     if synth_press {
                         synth_tick = synth_tick.wrapping_add(1);
-                        snapshot.buttons |= synth_pulse_buttons(synth_tick);
-                        if let Some(label) = synth_pulse_started(synth_tick) {
+                        if synth_tick % 300 < 12 {
+                            snapshot.buttons |=
+                                xenora_input::buttons::A | xenora_input::buttons::START;
+                        }
+                        if synth_tick % 300 == 0 {
                             eprintln!(
-                                "[controller] synthetic {label} pulse (XENORA_SYNTH_START_PRESS=1)"
+                                "[controller] synthetic Start/A pulse (XENORA_SYNTH_START_PRESS=1)"
                             );
                         }
                     }
@@ -888,12 +703,10 @@ fn poll_native() -> Vec<RawPad> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ControllerMode, KeyEdge, RawPad, SharedState, TapRetention, auto_slot_snapshot, key_edges,
-        mode_from_env_value, pressed_keys_to_xinput, raw_to_xinput, synth_pulse_buttons,
-        synth_pulse_started,
+        ControllerMode, KeyEdge, RawPad, SharedState, key_edges, mode_from_env_value,
+        pressed_keys_to_xinput, raw_to_xinput,
     };
     use xenora_input::controller::element;
-    use xenora_loader::services::XInputControllerState;
 
     #[test]
     fn mode_parses_documented_values_and_the_gamepad_alias() {
@@ -1150,111 +963,5 @@ mod tests {
         shared.record_key(keycode::SPACE, false);
         assert_eq!(shared.pressed_keys(), vec![0x03]);
         assert_eq!(shared.keyboard_xinput_state().buttons, 0);
-    }
-
-    #[test]
-    fn tap_retention_keeps_a_short_tap_published_down_for_the_hold_window() {
-        use xenora_input::buttons;
-        let mut retention = TapRetention::default();
-        assert_eq!(retention.apply(buttons::A, 0), buttons::A);
-        assert_eq!(retention.apply(buttons::A, 8), buttons::A);
-        // Released after 100 ms of observed down time: a tap, so the
-        // guest-facing button stays down until 1 s after the last
-        // physical down sample (at 8 ms), not the release sample.
-        assert_eq!(retention.apply(0, 100), buttons::A);
-        assert_eq!(retention.apply(0, 500), buttons::A);
-        assert_eq!(retention.apply(0, 1_007), buttons::A);
-        assert_eq!(retention.apply(0, 1_008), 0);
-        assert_eq!(retention.apply(0, 2_000), 0);
-    }
-
-    #[test]
-    fn tap_retention_does_not_hold_a_long_press_or_the_boundary_duration() {
-        use xenora_input::buttons;
-        let mut long = TapRetention::default();
-        assert_eq!(long.apply(buttons::A, 0), buttons::A);
-        assert_eq!(long.apply(buttons::A, 144), buttons::A);
-        assert_eq!(long.apply(0, 152), 0);
-        assert_eq!(long.apply(0, 200), 0);
-
-        // Exactly 150 ms of observed down time is not under the tap bound.
-        let mut boundary = TapRetention::default();
-        assert_eq!(boundary.apply(buttons::A, 0), buttons::A);
-        assert_eq!(boundary.apply(0, 150), 0);
-
-        // 149 ms is still a tap.
-        let mut just_tap = TapRetention::default();
-        assert_eq!(just_tap.apply(buttons::A, 0), buttons::A);
-        assert_eq!(just_tap.apply(0, 149), buttons::A);
-    }
-
-    #[test]
-    fn tap_retention_lifts_before_a_repress_inside_the_hold_window() {
-        use xenora_input::buttons;
-        let mut retention = TapRetention::default();
-        assert_eq!(retention.apply(buttons::A, 0), buttons::A);
-        // Tap release: guest-facing A stays down.
-        assert_eq!(retention.apply(0, 100), buttons::A);
-        // Re-press inside the window: one 16 ms lift (up) first.
-        assert_eq!(retention.apply(buttons::A, 200), 0);
-        assert_eq!(retention.apply(buttons::A, 208), 0);
-        assert_eq!(retention.apply(buttons::A, 216), buttons::A);
-        assert_eq!(retention.apply(buttons::A, 224), buttons::A);
-        // The re-press itself lasted 200 ms, so its release is not held.
-        assert_eq!(retention.apply(0, 400), 0);
-    }
-
-    #[test]
-    fn tap_retention_is_independent_per_button() {
-        use xenora_input::buttons;
-        let mut retention = TapRetention::default();
-        assert_eq!(
-            retention.apply(buttons::A | buttons::B, 0),
-            buttons::A | buttons::B
-        );
-        assert_eq!(retention.apply(buttons::B, 100), buttons::A | buttons::B);
-        // B's full press reached 200 ms, so B lifts; A (a 100 ms tap)
-        // is still inside its hold window.
-        assert_eq!(retention.apply(0, 200), buttons::A);
-    }
-
-    #[test]
-    fn auto_slot_zero_falls_back_to_neutral_but_other_slots_disconnect() {
-        let pad = XInputControllerState {
-            buttons: 0x1000,
-            ..XInputControllerState::default()
-        };
-        assert_eq!(
-            auto_slot_snapshot(0, None),
-            Some(XInputControllerState::default())
-        );
-        assert_eq!(auto_slot_snapshot(0, Some(pad)), Some(pad));
-        // With a pad present, other slots publish their real snapshot
-        // too — never a synthetic neutral stand-in beside real pads.
-        assert_eq!(auto_slot_snapshot(1, Some(pad)), Some(pad));
-        assert_eq!(auto_slot_snapshot(1, None), None);
-        assert_eq!(auto_slot_snapshot(3, None), None);
-    }
-
-    #[test]
-    fn synth_pulses_alternate_a_only_and_menu_only_never_a_chord() {
-        use xenora_input::buttons;
-        assert_eq!(synth_pulse_buttons(0), buttons::A);
-        assert_eq!(synth_pulse_buttons(23), buttons::A);
-        assert_eq!(synth_pulse_buttons(24), 0);
-        assert_eq!(synth_pulse_buttons(300), buttons::START);
-        assert_eq!(synth_pulse_buttons(323), buttons::START);
-        assert_eq!(synth_pulse_buttons(324), 0);
-        assert_eq!(synth_pulse_buttons(600), buttons::A);
-        assert_eq!(synth_pulse_buttons(623), buttons::A);
-        assert_eq!(synth_pulse_buttons(624), 0);
-        assert_eq!(synth_pulse_buttons(1_200), buttons::A);
-        for tick in 0..1_200u64 {
-            assert_ne!(synth_pulse_buttons(tick), buttons::A | buttons::START);
-        }
-        assert_eq!(synth_pulse_started(0), Some("A"));
-        assert_eq!(synth_pulse_started(300), Some("Start"));
-        assert_eq!(synth_pulse_started(600), Some("A"));
-        assert_eq!(synth_pulse_started(1), None);
     }
 }

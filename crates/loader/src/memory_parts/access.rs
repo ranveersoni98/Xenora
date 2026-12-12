@@ -296,6 +296,20 @@ impl GuestMemory {
         self.read_checked(address, dst, Some("read"))
     }
 
+    /// Fast DBT verification only for one readable, executable mapping.
+    /// All other spans must use instruction fetch to preserve fault semantics.
+    pub(crate) fn read_contiguous_code(&self, address: u64, dst: &mut [u8]) -> bool {
+        let Some((index, range)) = self.contiguous_region(address, dst.len()) else {
+            return false;
+        };
+        let region = &self.regions[index];
+        if region.guard || !region.permissions.execute || !region.permissions.read {
+            return false;
+        }
+        region.data.read(range.start, dst);
+        true
+    }
+
     // Only the first eligible mapping may supply the whole span. Otherwise
     // the checked resolver must preserve split-access and overlap priority.
     fn contiguous_region(&self, address: u64, len: usize) -> Option<(usize, Range<usize>)> {

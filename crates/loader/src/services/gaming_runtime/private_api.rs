@@ -2149,6 +2149,7 @@ impl PrivateRuntimeApi {
                 | "XPackageChangeChunkInstallOrder"
                 | "XPackageUninstallChunks"
                 | "XPackageCloseMountHandle"
+                | "XPackageEnumeratePackages"
                 | "XPackageEnumerateFeatures" => {
                     registry.register_with_status(
                         PACKAGE_SLOTS,

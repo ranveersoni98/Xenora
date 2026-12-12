@@ -261,7 +261,10 @@ fn spatial_setup_returns_live_stream() {
     assert_eq!(g.method(client, 10, &[0, 0, DATA]), 0);
     let stream = g.object();
     assert_ne!(stream, 0);
+    assert_eq!(g.method(client, 2, &[]), 2);
+    assert_eq!(g.method(formats, 2, &[]), 0);
     assert_eq!(g.method(stream, 2, &[]), 0);
+    assert_eq!(g.method(device, 2, &[]), 0);
 }
 
 #[test]

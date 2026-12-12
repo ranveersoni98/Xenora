@@ -43,6 +43,7 @@ fn phoenix_v29_reset_x(
         let list = o.0.get_mut(&a.rcx).ok_or(FAULT)?;
         list.parent = Some(a.rdx);
         list.dxil_mode = false;
+        list.dxil_suppressed = false;
         (old != a.rdx).then_some(old)
     };
     // release acquires the object and graphics locks itself.

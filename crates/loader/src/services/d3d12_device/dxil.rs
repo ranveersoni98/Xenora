@@ -516,6 +516,7 @@ fn dxil_method(
             .ok_or(FAULT)?;
     let list_handle = list_obj.handle;
     let dxil_mode = list_obj.dxil_mode;
+    let dxil_suppressed = list_obj.dxil_suppressed;
     let device = list_device(&o, a.rcx).ok_or(FAULT)?;
     match name {
         "ListDxilPipeline" => {
@@ -531,7 +532,9 @@ fn dxil_method(
                 (p.kind, p.handle, p.dxil_pipeline)
             };
             if kind == Kind::Rdna2Pipeline {
-                o.0.get_mut(&a.rcx).unwrap().dxil_mode = false;
+                let list = o.0.get_mut(&a.rcx).unwrap();
+                list.dxil_mode = false;
+                list.dxil_suppressed = false;
                 state
                     .graphics
                     .lock()
@@ -552,10 +555,14 @@ fn dxil_method(
                         a.rcx, a.rdx
                     );
                 }
-                o.0.get_mut(&a.rcx).unwrap().dxil_mode = false;
+                let list = o.0.get_mut(&a.rcx).unwrap();
+                list.dxil_mode = false;
+                list.dxil_suppressed = true;
                 return Ok(0);
             };
-            o.0.get_mut(&a.rcx).unwrap().dxil_mode = true;
+            let list = o.0.get_mut(&a.rcx).unwrap();
+            list.dxil_mode = true;
+            list.dxil_suppressed = false;
             state
                 .graphics
                 .lock()
@@ -671,6 +678,12 @@ fn dxil_method(
         }
         "ListDxilDraw" => {
             let start_instance = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            if dxil_suppressed {
+                // Uncompiled pipeline bound earlier on this list: drop
+                // the draw rather than record it against whatever
+                // pipeline was bound before.
+                return Ok(0);
+            }
             let mut g = state.graphics.lock().unwrap();
             if dxil_mode {
                 if a.rdx != 3 || a.r8 != 1 || a.r9 != 0 || start_instance != 0 {

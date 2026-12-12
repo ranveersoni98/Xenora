@@ -934,6 +934,39 @@ impl StandardStreams {
         }
     }
 
+    pub(super) fn utime_wide(
+        &self,
+        memory: &GuestMemory,
+        drive: &mut ObjectState,
+        name: u64,
+        times: u64,
+        now: u64,
+    ) -> Outcome<i32> {
+        let Some(Some(path)) = self.drive_name_wide_resolved(memory, name)? else {
+            return Ok(Err(Failed(-1, EINVAL)));
+        };
+        let path = drive.drive_follow(&path, true).unwrap_or(path);
+        match drive.drive_entry(&path) {
+            DriveEntry::File if !drive.drive_is_readonly(&path) => {}
+            DriveEntry::File | DriveEntry::Directory => return Ok(Err(Failed(-1, EACCES))),
+            _ => return Ok(Err(Failed(-1, ENOENT))),
+        }
+        let mut stamps = [now; 2];
+        if times != 0 {
+            for (offset, stamp) in [0, 8].into_iter().zip(&mut stamps) {
+                let seconds = memory.read_u64(times + offset).map_err(fault)? as i64;
+                let ticks = (i128::from(seconds) + 11_644_473_600) * 10_000_000;
+                let Ok(value) = u64::try_from(ticks) else {
+                    return Ok(Err(Failed(-1, EINVAL)));
+                };
+                *stamp = value;
+            }
+        }
+        let key = drive.hardlinks.get(&path).cloned().unwrap_or(path);
+        drive.file_times.entry(key).or_insert([now; 3])[1..].copy_from_slice(&stamps);
+        Ok(Ok(0))
+    }
+
     /// `_wfopen`: the wide form of `open`; the name and the mode are
     /// UTF-16. Anything beyond ASCII in either is a name or mode the drive
     /// rejects, as a rejected narrow one is.

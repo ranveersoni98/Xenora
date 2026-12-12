@@ -1220,6 +1220,41 @@ service ucrtbase.dll _strdup(text: ptr) -> ptr
     ref string.h _strdup
     test legacy_strdup_and_ldexp_run
 
+service ucrtbase.dll _wopen(name: ptr, flags: i32, mode: i32) -> i32
+    handler _wopen
+    status partial
+    fails -1 with errno
+    ref io.h _wopen
+    test wide_descriptor_opens_on_guest_drive
+
+service ucrtbase.dll _wfopen_s(file: ptr, name: ptr, mode: ptr) -> i32
+    handler _wfopen_s
+    status partial
+    fails errno with null stream
+    ref stdio.h _wfopen_s
+    test wide_secure_open_clears_failed_output
+
+service ucrtbase.dll _wfsopen(name: ptr, mode: ptr, share: i32) -> ptr
+    handler _wfsopen
+    status partial
+    fails null with errno
+    ref stdio.h _wfsopen
+    test wide_shared_open_returns_stream
+
+service ucrtbase.dll _wutime64(name: ptr, times: ptr) -> i32
+    handler _wutime64
+    status partial
+    fails -1 with errno
+    ref sys/utime.h _wutime64
+    test wide_utime_sets_guest_file_times
+
+service kernel32.dll SetCurrentDirectoryA(path: ptr) -> bool32
+    handler set_current_directory_a
+    status partial
+    fails 0 with last error
+    ref winbase.h SetCurrentDirectoryA
+    test ansi_directory_changes_crt_resolution
+
 service ucrtbase.dll _wfopen(name: ptr, mode: ptr) -> ptr
     handler _wfopen
     status partial

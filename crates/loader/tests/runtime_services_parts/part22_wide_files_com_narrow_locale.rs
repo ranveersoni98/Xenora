@@ -656,3 +656,70 @@ fn narrow_decimal_parses_follow_the_c_contract() {
     let bits = math_call(&mut guest, "atof", &[], &[at]);
     assert_eq!(f64::from_bits(bits as u64), 6.25);
 }
+
+#[test]
+fn wide_descriptor_opens_on_guest_drive() {
+    let mut guest = stdio_guest().0;
+    let name = place_wide(&mut guest, NAME, "c:\\descriptor.txt");
+    let fd = guest.call("_wopen", &[name, 0x101, 0x180]);
+    assert!((3..i32::MAX as u64).contains(&fd));
+    assert_eq!(guest.call("_close", &[fd]), 0);
+    assert_eq!(guest.call("_wunlink", &[name]), 0);
+}
+
+#[test]
+fn wide_secure_open_clears_failed_output() {
+    let mut guest = stdio_guest().0;
+    let name = place_wide(&mut guest, NAME, "secure.txt");
+    let mode = place_wide(&mut guest, MODE, "r");
+    let out = TEXT + 0x3800;
+    guest.memory.write_u64(out, 123).unwrap();
+    assert_eq!(guest.call("_wfopen_s", &[out, name, mode]), 2);
+    assert_eq!(guest.memory.read_u64(out).unwrap(), 0);
+    let mode = place_wide(&mut guest, MODE, "w");
+    assert_eq!(guest.call("_wfopen_s", &[out, name, mode]), 0);
+    let stream = guest.memory.read_u64(out).unwrap();
+    assert_ne!(stream, 0);
+    close(&mut guest, stream);
+}
+
+#[test]
+fn wide_shared_open_returns_stream() {
+    let mut guest = stdio_guest().0;
+    let name = place_wide(&mut guest, NAME, "shared.txt");
+    let mode = place_wide(&mut guest, MODE, "wb");
+    let stream = guest.call("_wfsopen", &[name, mode, 0x40]);
+    assert_ne!(stream, 0);
+    write(&mut guest, stream, b"shared");
+    close(&mut guest, stream);
+}
+
+#[test]
+fn wide_utime_sets_guest_file_times() {
+    let mut guest = stdio_guest().0;
+    let name = place_wide(&mut guest, NAME, "times.txt");
+    let mode = place_wide(&mut guest, MODE, "w");
+    let stream = guest.call("_wfopen", &[name, mode]);
+    close(&mut guest, stream);
+    let out = TEXT + 0x3800;
+    guest.memory.write_u64(out, 1).unwrap();
+    guest.memory.write_u64(out + 8, 2).unwrap();
+    assert_eq!(guest.call("_wutime64", &[name, out]), 0);
+    assert_eq!(guest.call("GetFileAttributesExW", &[name, 0, out]), 1);
+    assert_eq!(guest.memory.read_u64(out + 12).unwrap(), 116_444_736_010_000_000);
+    assert_eq!(guest.memory.read_u64(out + 20).unwrap(), 116_444_736_020_000_000);
+}
+
+#[test]
+fn ansi_directory_changes_crt_resolution() {
+    let mut guest = stdio_guest().0;
+    let dir = place(&mut guest, NAME, b"sub");
+    assert_eq!(guest.call("_mkdir", &[dir]), 0);
+    assert_eq!(guest.call("SetCurrentDirectoryA", &[dir]), 1);
+    let name = place_wide(&mut guest, NAME, "relative.txt");
+    let mode = place_wide(&mut guest, MODE, "w");
+    let stream = guest.call("_wfopen", &[name, mode]);
+    close(&mut guest, stream);
+    let absolute = place_wide(&mut guest, NAME, "c:\\sub\\relative.txt");
+    assert_eq!(guest.call("_wunlink", &[absolute]), 0);
+}

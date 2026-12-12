@@ -2645,6 +2645,7 @@ pub struct GraphicsContext {
         Option<(u64, Arc<HashMap<GraphicsHandle, Rdna2PipelineEntry>>)>,
     swizzle_modes: HashMap<GraphicsHandle, xenora_texture::SwizzleMode>,
     address_r8_resources: Vec<GraphicsHandle>,
+    released_back_buffers: Vec<GraphicsHandle>,
     rdna2_compiler: Option<Rdna2PipelineCompiler>,
     rdna2_renderer: Option<Rdna2PipelineRenderer>,
     phoenix_v36_graphics_compiler: Option<PhoenixV366Compiler>,

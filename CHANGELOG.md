@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Kept released swapchain buffers alive while command lists still reference their contents. List reset and destruction retry reclamation.
+
 - Fixed descriptor binding validation so explicitly addressed console heaps retain their guest addressing while synthetic CPU handles cannot stand in for GPU handles. Authored texture tables now invalidate on root object changes without dropping equal console layouts.
 
 - Registered Metal fence completion handlers before committing their command buffers so deadline retries share the original wakeup.

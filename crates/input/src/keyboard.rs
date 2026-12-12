@@ -17,6 +17,10 @@ pub mod keycode {
     pub const ANSI_S: u16 = 0x01;
     /// `kVK_ANSI_D`.
     pub const ANSI_D: u16 = 0x02;
+    /// `kVK_ANSI_F`.
+    pub const ANSI_F: u16 = 0x03;
+    /// `kVK_ANSI_H`.
+    pub const ANSI_H: u16 = 0x04;
     /// `kVK_ANSI_Z`.
     pub const ANSI_Z: u16 = 0x06;
     /// `kVK_ANSI_X`.
@@ -33,6 +37,14 @@ pub mod keycode {
     pub const ANSI_E: u16 = 0x0E;
     /// `kVK_ANSI_Y`.
     pub const ANSI_Y: u16 = 0x10;
+    /// `kVK_ANSI_I`.
+    pub const ANSI_I: u16 = 0x22;
+    /// `kVK_ANSI_L`.
+    pub const ANSI_L: u16 = 0x25;
+    /// `kVK_ANSI_J`.
+    pub const ANSI_J: u16 = 0x26;
+    /// `kVK_ANSI_K`.
+    pub const ANSI_K: u16 = 0x28;
     /// `kVK_Return`.
     pub const RETURN: u16 = 0x24;
     /// `kVK_Tab`.
@@ -165,8 +177,10 @@ impl Default for KeyboardConfig {
                 target: Target::RightTrigger,
             },
             KeyBinding {
+                // Tab is the view/back key on the fallback pad layout
+                // (Esc stays Start); V also drives Back.
                 key: keycode::TAB,
-                target: Target::Button(buttons::START),
+                target: Target::Button(buttons::BACK),
             },
             KeyBinding {
                 key: keycode::ANSI_V,
@@ -179,6 +193,30 @@ impl Default for KeyboardConfig {
             KeyBinding {
                 key: keycode::RIGHT_SHIFT,
                 target: Target::Button(buttons::RIGHT_THUMB),
+            },
+            KeyBinding {
+                key: keycode::ANSI_F,
+                target: Target::Button(buttons::LEFT_THUMB),
+            },
+            KeyBinding {
+                key: keycode::ANSI_H,
+                target: Target::Button(buttons::RIGHT_THUMB),
+            },
+            KeyBinding {
+                key: keycode::ANSI_I,
+                target: Target::RightStick(Direction::Up),
+            },
+            KeyBinding {
+                key: keycode::ANSI_J,
+                target: Target::RightStick(Direction::Left),
+            },
+            KeyBinding {
+                key: keycode::ANSI_K,
+                target: Target::RightStick(Direction::Down),
+            },
+            KeyBinding {
+                key: keycode::ANSI_L,
+                target: Target::RightStick(Direction::Right),
             },
         ];
         Self {

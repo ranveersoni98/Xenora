@@ -20,6 +20,8 @@ fn macos_virtual_key_codes_match_carbon_events_h() {
     assert_eq!(keycode::ANSI_A, 0x00);
     assert_eq!(keycode::ANSI_S, 0x01);
     assert_eq!(keycode::ANSI_D, 0x02);
+    assert_eq!(keycode::ANSI_F, 0x03);
+    assert_eq!(keycode::ANSI_H, 0x04);
     assert_eq!(keycode::ANSI_Z, 0x06);
     assert_eq!(keycode::ANSI_X, 0x07);
     assert_eq!(keycode::ANSI_C, 0x08);
@@ -28,6 +30,10 @@ fn macos_virtual_key_codes_match_carbon_events_h() {
     assert_eq!(keycode::ANSI_W, 0x0D);
     assert_eq!(keycode::ANSI_E, 0x0E);
     assert_eq!(keycode::ANSI_Y, 0x10);
+    assert_eq!(keycode::ANSI_I, 0x22);
+    assert_eq!(keycode::ANSI_L, 0x25);
+    assert_eq!(keycode::ANSI_J, 0x26);
+    assert_eq!(keycode::ANSI_K, 0x28);
     assert_eq!(keycode::RETURN, 0x24);
     assert_eq!(keycode::TAB, 0x30);
     assert_eq!(keycode::SPACE, 0x31);
@@ -70,10 +76,11 @@ fn starts_neutral() {
 
 #[test]
 fn default_bindings_cover_the_campaign_table() {
-    let cases: [(u16, u16); 15] = [
+    let cases: [(u16, u16); 17] = [
         (keycode::RETURN, buttons::A),
         (keycode::SPACE, buttons::A),
-        (keycode::ESCAPE, buttons::B),
+        // Esc is Start (menu); Delete stays B.
+        (keycode::ESCAPE, buttons::START),
         (keycode::DELETE, buttons::B),
         (keycode::ANSI_X, buttons::X),
         (keycode::ANSI_Y, buttons::Y),
@@ -83,9 +90,12 @@ fn default_bindings_cover_the_campaign_table() {
         (keycode::RIGHT_ARROW, buttons::DPAD_RIGHT),
         (keycode::ANSI_Q, buttons::LEFT_SHOULDER),
         (keycode::ANSI_E, buttons::RIGHT_SHOULDER),
-        (keycode::TAB, buttons::START),
+        // Tab is Back (view); V also drives Back.
+        (keycode::TAB, buttons::BACK),
         (keycode::ANSI_V, buttons::BACK),
         (keycode::SHIFT, buttons::LEFT_THUMB),
+        (keycode::ANSI_F, buttons::LEFT_THUMB),
+        (keycode::ANSI_H, buttons::RIGHT_THUMB),
     ];
     for (key, bit) in cases {
         let mut keys = translator();
@@ -129,6 +139,23 @@ fn wasd_drives_the_left_stick_at_full_scale() {
     keys.key_down(keycode::ANSI_S, 0);
     assert_eq!((keys.state(0).left_x, keys.state(0).left_y), (0, -32768));
     assert_eq!((keys.state(0).right_x, keys.state(0).right_y), (0, 0));
+}
+
+#[test]
+fn ijkl_drives_the_right_stick_by_default() {
+    let mut keys = translator();
+    keys.key_down(keycode::ANSI_I, 0);
+    assert_eq!((keys.state(0).right_x, keys.state(0).right_y), (0, 32767));
+    keys.key_up(keycode::ANSI_I, 0);
+    keys.key_down(keycode::ANSI_K, 0);
+    assert_eq!((keys.state(0).right_x, keys.state(0).right_y), (0, -32768));
+    keys.key_up(keycode::ANSI_K, 0);
+    keys.key_down(keycode::ANSI_J, 0);
+    assert_eq!((keys.state(0).right_x, keys.state(0).right_y), (-32768, 0));
+    keys.key_up(keycode::ANSI_J, 0);
+    keys.key_down(keycode::ANSI_L, 0);
+    assert_eq!((keys.state(0).right_x, keys.state(0).right_y), (32767, 0));
+    assert_eq!((keys.state(0).left_x, keys.state(0).left_y), (0, 0));
 }
 
 #[test]
@@ -204,11 +231,11 @@ fn two_keys_on_one_button_hold_it_until_both_are_released() {
 #[test]
 fn unbound_keys_are_ignored() {
     let mut keys = translator();
-    // kVK_ANSI_K = 0x28 is not bound by default.
-    assert!(!keys.key_down(0x28, 0));
+    // kVK_ANSI_B = 0x0B is not bound by default.
+    assert!(!keys.key_down(0x0B, 0));
     assert!(!keys.is_active());
     assert_eq!(keys.state(0), PadState::default());
-    assert!(!keys.key_up(0x28, 0));
+    assert!(!keys.key_up(0x0B, 0));
 }
 
 #[test]

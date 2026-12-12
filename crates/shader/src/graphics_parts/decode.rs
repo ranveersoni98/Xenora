@@ -595,7 +595,7 @@ struct StageIr {
     values: Vec<(Option<usize>, Op)>,
     position: Option<Export>,
     parameters: [Option<Export>; 8],
-    colors: [Option<Export>; 4],
+    colors: [Option<Export>; 8],
     depth: Option<Export>,
 }
 
@@ -607,7 +607,7 @@ impl StageIr {
     }
 }
 
-/// Compiles a linked synthetic gfx1030 pipeline with one through four
+/// Compiles a linked synthetic gfx1030 pipeline with one through eight
 /// contiguous RGBA8 color attachments.
 ///
 /// Vertex VGPRs 0–3 receive one clip-space position from buffer 0 and VGPRs 4–7
@@ -675,8 +675,8 @@ pub fn compile_graphics_with_stage_abi(
 /// each present export is emitted at its guest target index
 /// (`[[color(N)]]` with N equal to the export index), an export whose
 /// target bit is clear in the mask is refused, and enabled targets with
-/// no export get no output field (direct subset mapping). A zero mask or
-/// bits above MRT3 are refused rather than guessed at. The mask is
+/// no export get no output field (direct subset mapping). A zero mask
+/// is refused. The mask is
 /// caller-supplied; this translator does not read any guest register, so
 /// plumbing an actual CB_SHADER_MASK snapshot into this argument is the
 /// caller's responsibility. [`compile_graphics_with_stage_abi_and_cb_shader_mask`]
@@ -705,7 +705,15 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
     }
     let synthetic = vertex_abi.is_synthetic() && pixel_abi.is_synthetic();
     let compile_stage = |stage: Stage, bytes: &[u8], abi: &GraphicsAbi| {
-        let result = decode_fixture(architecture, bytes).and_then(|decoded| {
+        // Native stages can exceed the synthetic fixture budget. Validate
+        // their instruction boundaries and lift only the executable prefix.
+        let stage_code = if !synthetic && bytes.len() > super::MAX_CODE_BYTES {
+            super::decode_native_graphics(architecture, bytes)
+                .map_err(|reason| CompileError::GraphicsAbi { reason })
+        } else {
+            decode_fixture(architecture, bytes).map(|decoded| (bytes, decoded))
+        };
+        let result = stage_code.and_then(|(bytes, decoded)| {
             let lifted = lift(stage, &decoded, bytes.len(), abi, synthetic)?;
             Ok((decoded, lifted))
         });
@@ -733,7 +741,7 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
                     reason: "pixel stage requires an MRT0 export",
                 });
             }
-            if color_mask & (color_mask + 1) != 0 {
+            if color_mask & (color_mask.wrapping_add(1)) != 0 {
                 return Err(CompileError::GraphicsLink {
                     reason: "pixel MRT exports must be contiguous from MRT0",
                 });
@@ -743,11 +751,6 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
             if mask == 0 {
                 return Err(CompileError::GraphicsLink {
                     reason: "enabled color target mask is empty; sparse MRT routing is ambiguous",
-                });
-            }
-            if mask & !0x0f != 0 {
-                return Err(CompileError::GraphicsLink {
-                    reason: "enabled color target mask exceeds MRT0-MRT3",
                 });
             }
             if color_mask == 0 {
@@ -1094,10 +1097,8 @@ pub const PS_STAGE_DATA_CB_SHADER_MASK_OFFSET: usize = 0x13c;
 ///
 /// The dword carries one four-bit channel mask per logical MRT row (rows
 /// 0-7, row 0 in the lowest nibble): a row with a nonzero nibble is an
-/// enabled color target, and the set bits name the exported channels. Only
-/// rows 0-3 are representable here (the stage IR holds four color exports);
-/// a nonzero nibble in rows 4-7 or an all-zero dword is refused rather than
-/// guessed at. A nonzero nibble below `0xf` enables its row (the same
+/// enabled color target, and the set bits name the exported channels.
+/// An all-zero dword is refused. A nonzero nibble below `0xf` enables its row (the same
 /// nonzero test the reference consumer applies for routing) but is also
 /// reported through `partial_channel_targets`: per-channel suppression is
 /// recorded, never applied, because no Metal color-attachment write mask is
@@ -1109,11 +1110,11 @@ pub struct CbShaderMask {
     /// Channel nibble per logical MRT row 0-7 (bit `c` set: channel `c` of
     /// that row's export reaches its color buffer).
     pub channel_masks: [u8; 8],
-    /// Bit N set when row N (MRT0-MRT3) has a nonzero nibble. This is the
+    /// Bit N set when row N (MRT0-MRT7) has a nonzero nibble. This is the
     /// `enabled_color_targets` argument of
     /// [`compile_graphics_with_stage_abi_and_enabled_color_targets`].
     pub enabled_color_targets: u8,
-    /// Bits of rows 0-3 whose nibble is nonzero but not `0xf`: the row is
+    /// Bits of rows 0-7 whose nibble is nonzero but not `0xf`: the row is
     /// routed, but its missing channels are not suppressed anywhere.
     pub partial_channel_targets: u8,
 }
@@ -1125,14 +1126,9 @@ impl CbShaderMask {
         for (row, nibble) in channel_masks.iter_mut().enumerate() {
             *nibble = ((raw >> (4 * row)) & 0xf) as u8;
         }
-        if channel_masks[4..].iter().any(|&nibble| nibble != 0) {
-            return Err(CompileError::GraphicsLink {
-                reason: "CB_SHADER_MASK enables MRT4-MRT7 above the supported MRT0-MRT3 range",
-            });
-        }
         let mut enabled_color_targets = 0u8;
         let mut partial_channel_targets = 0u8;
-        for (row, &nibble) in channel_masks[..4].iter().enumerate() {
+        for (row, &nibble) in channel_masks.iter().enumerate() {
             if nibble != 0 {
                 enabled_color_targets |= 1 << row;
                 if nibble != 0xf {
@@ -1373,7 +1369,7 @@ mod sparse_mrt_tests {
         assert!(empty.to_string().contains("mask is empty"), "{empty}");
 
         let wide = compile(&pixel(&sparse), Some(0b1_0000)).unwrap_err();
-        assert!(wide.to_string().contains("exceeds MRT0-MRT3"), "{wide}");
+        assert!(wide.to_string().contains("disabled by CB_SHADER_MASK"), "{wide}");
     }
 
     fn compile_cb(
@@ -1406,9 +1402,9 @@ mod sparse_mrt_tests {
         assert_eq!(partial.enabled_color_targets, 0b0011);
         assert_eq!(partial.partial_channel_targets, 0b0010);
 
-        let high = CbShaderMask::decode(0x000f_000f).unwrap_err();
-        assert!(matches!(high, CompileError::GraphicsLink { .. }), "{high}");
-        assert!(high.to_string().contains("MRT4-MRT7"), "{high}");
+        let high = CbShaderMask::decode(0x700f_000f).unwrap();
+        assert_eq!(high.enabled_color_targets, 0x91);
+        assert_eq!(high.partial_channel_targets, 0x80);
 
         let empty = CbShaderMask::decode(0).unwrap_err();
         assert!(
@@ -1490,7 +1486,7 @@ mod sparse_mrt_tests {
     }
 
     #[test]
-    fn cb_shader_mask_entry_refuses_disabled_and_high_rows() {
+    fn cb_shader_mask_entry_refuses_disabled_rows_even_with_high_targets() {
         let mut sparse = MRT0.to_vec();
         sparse.extend_from_slice(&MRT2_DONE);
         let ps = pixel(&sparse);
@@ -1503,7 +1499,7 @@ mod sparse_mrt_tests {
         );
 
         let high = compile_cb(&ps, 0x000f_000f).unwrap_err();
-        assert!(high.to_string().contains("MRT4-MRT7"), "{high}");
+        assert!(high.to_string().contains("disabled by CB_SHADER_MASK"), "{high}");
 
         let empty = compile_cb(&ps, 0).unwrap_err();
         assert!(

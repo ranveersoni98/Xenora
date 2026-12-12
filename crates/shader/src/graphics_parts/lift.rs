@@ -1442,7 +1442,7 @@ fn lift(
             Instruction::ScalarUnary {
                 op: xenora_decoder::ScalarUnaryOp::MovB32,
                 dst: 124,
-                src: xenora_decoder::ScalarSource::Register(12),
+                src: xenora_decoder::ScalarSource::Register(source @ (10 | 12 | 14)),
             } => {
                 // V77-D: guest programs re-issue this M0 setup after EXEC
                 // regions for later interpolation batches (maintainer PE
@@ -1458,13 +1458,14 @@ fn lift(
                     return Err(error("V63 M0 requires explicit pixel interpolation ABI"));
                 }
                 // Temporal overlap only: descriptor quads that merely share
-                // s12 in the ABI but materialize later (timed transfers)
+                // the source in the ABI but materialize later (timed transfers)
                 // do not conflict with reading the entry system register
                 // here; a currently-bound constant or pending load does.
-                if scalar_values[12].is_some()
-                    || scalar_immediate[12].is_some()
-                    || scalar_computed[12].is_some()
-                    || scalar_pending[12]
+                let source = usize::from(source);
+                if scalar_values[source].is_some()
+                    || scalar_immediate[source].is_some()
+                    || scalar_computed[source].is_some()
+                    || scalar_pending[source]
                 {
                     return Err(error("V63 M0 source overlaps explicit user data"));
                 }
@@ -1475,7 +1476,7 @@ fn lift(
                             phase: InterpolationPhase::First,
                             coordinate: 0,
                             ..
-                        }
+                        } | Instruction::InterpolateMove { parameter: 2, attribute: 0..=7, .. }
                     )
                 }) {
                     return Err(error("V63 M0 has no supported interpolation consumer"));
@@ -3719,7 +3720,7 @@ fn lift(
                         "V70 export inside a divergent EXEC region is unsupported",
                     ));
                 }
-                if stage != Stage::Pixel || target >= 4 || !valid_mask {
+                if stage != Stage::Pixel || usize::from(target) >= ir.colors.len() || !valid_mask {
                     return Err(error("invalid packed color export"));
                 }
                 if ir.colors[usize::from(target)].is_some() {

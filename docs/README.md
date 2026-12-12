@@ -134,6 +134,7 @@ retired prototype's fixture and coverage record is in
 - [Phoenix V78 GitHub audit](research/phoenix-v78-github-audit.md) and [issue ledger](research/phoenix-v78-github-issues.csv) — Eleven public repository dispositions, bounded engineering findings and explicit issue-coverage limits.
 - [Phoenix V78 Apple performance research](research/phoenix-v78-apple-performance.md) — Official platform guidance and queried host capabilities.
 - [Phoenix V78 master report](architecture/phoenix-v78-hypervelocity-master-report.md) and [work ledger](architecture/phoenix-v78-work-items.csv) — Synchronized baseline, reproduced failures, priorities and acceptance conditions.
+- [Phoenix V81 handoff](phoenix-v81-ascension-handoff.md) — Eight-output shader translation, five-target Metal readback and guest startup evidence.
 - [Phoenix V78 handoff](phoenix-v78-hypervelocity-handoff.md) — Integrated commits, actual validation and remaining blockers for the next campaign.
 - [Phoenix V79 First Light handoff](architecture/phoenix-v79-first-light-handoff.md) and [work ledger](architecture/phoenix-v79-work-items.csv) — DeepSeek takeover batches: P0-A oracle alignment, P0-B SMEM width contract, P0-C MUBUF load audit, P0-D descriptor blocker, and M0–M6 milestone evidence.
 - [IRONHEART V1 baseline](ironheart-v1-baseline.md) — Post-SKYFALL integration base determined by Git ancestry, the supporting-systems ownership ledger, the SKYFALL requirement matrix, and this campaign's verification evidence.

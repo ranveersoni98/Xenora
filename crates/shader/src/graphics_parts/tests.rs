@@ -31,7 +31,7 @@ mod tests {
         emit_values(&p,&mut ir,&mut msl);
         assert!(msl.contains(">> 16u"));
         assert!(msl.contains("as_type<half>(ushort("));
-        assert!(lift(Stage::Pixel,&make(4,true,true),28).is_err());
+        assert!(lift(Stage::Pixel,&make(8,true,true),28).is_err());
         assert!(lift(Stage::Pixel,&make(0,true,false),28).is_err());
         assert!(lift(Stage::Vertex,&program,28).is_err());
         let mut duplicate=program.to_vec();

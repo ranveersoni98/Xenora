@@ -66,9 +66,9 @@ fn rejects_truncated_export_and_each_invalid_operand_field() {
             },
         },
     );
-    // Flipping bit 4, 5 or 7 selects another bounded valid target (MRT1,
-    // MRT2 or MRTZ); flipping bit 11 only clears DONE on a valid MRT0 export.
-    for bit in (0..26).filter(|bit| ![4, 5, 7, 10, 11].contains(bit)) {
+    // Bits 4-6 select another color target and bit 7 selects MRTZ.
+    // Bit 10 enables compression and bit 11 clears DONE.
+    for bit in (0..26).filter(|bit| ![4, 5, 6, 7, 10, 11].contains(bit)) {
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&(valid ^ (1 << bit)).to_le_bytes());
         assert!(
@@ -105,4 +105,54 @@ fn phoenix_v36_compressed_export_regression() {
             },
         }]
     );
+}
+
+#[test]
+fn high_color_exports_preserve_target_sources_and_done() {
+    // llvm-mc -triple=amdgcn -mcpu=gfx1030 -show-encoding
+    for (index, done, full, packed) in [
+        (4, false, 0xf800_104fu32, 0xf800_144fu32),
+        (7, true, 0xf800_187f, 0xf800_1c7f),
+    ] {
+        let bytes = [full.to_le_bytes(), [1, 2, 3, 4]].concat();
+        assert_eq!(
+            decode(Architecture::Gfx1030, &bytes).unwrap()[0].instruction,
+            Instruction::Export {
+                target: ExportTarget::RenderTarget { index, done },
+                sources: [1, 2, 3, 4],
+            }
+        );
+        let bytes = [packed.to_le_bytes(), [5, 6, 0, 0]].concat();
+        assert_eq!(
+            decode(Architecture::Gfx1030, &bytes).unwrap()[0].instruction,
+            Instruction::NativeCompressedExport {
+                target: index,
+                sources: [5, 6],
+                done,
+                valid_mask: true,
+            }
+        );
+    }
+}
+
+#[test]
+fn compressed_color_rejects_missing_vm_depth_reserved_bits_and_extra_sources() {
+    for (word, sources) in [
+        (0xf800_0c7fu32, [5, 6, 0, 0]),
+        (0xf800_1c8f, [5, 6, 0, 0]),
+        (0xf800_3c7f, [5, 6, 0, 0]),
+        (0xf800_1c7f, [5, 6, 1, 0]),
+    ] {
+        let bytes = [word.to_le_bytes(), sources].concat();
+        assert!(matches!(
+            decode(Architecture::Gfx1030, &bytes),
+            Err(DecodeError {
+                kind: DecodeErrorKind::UnsupportedForm {
+                    mnemonic: "exp",
+                    ..
+                },
+                ..
+            })
+        ));
+    }
 }

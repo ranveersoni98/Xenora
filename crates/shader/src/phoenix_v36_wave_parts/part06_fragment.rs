@@ -2,8 +2,8 @@
 /// Evaluate a complete, explicitly ordered 64-lane fragment wave. The caller
 /// supplies already interpolated inputs. This does not invent coverage,
 /// helper lanes, derivatives, discard, implicit LOD or rasterization.
-/// Position output storage is reused internally as four float color words;
-/// this is a separate public ABI, never a vertex position or a presented frame.
+/// The single-color API returns four float words per invocation. Use the MRT
+/// compiler for a variable number of logical color targets.
 #[derive(Clone, Debug)]
 pub struct FragmentWaveAbi {
     pub runtime: RuntimeWaveAbi,
@@ -70,12 +70,14 @@ pub fn compile_fragment_runtime(code:&[u8],abi:&FragmentWaveAbi)->Result<String,
     compile_fragment_runtime_decoded(&nodes,abi)
 }
 pub fn compile_fragment_runtime_decoded(nodes:&[DecodedInstruction],abi:&FragmentWaveAbi)->Result<String,String>{
-    abi.validate()?;
-    if !nodes.iter().any(|d|matches!(d.instruction,Instruction::Export{target:ExportTarget::RenderTarget{index:0,done:true},..}|Instruction::NativeCompressedExport{target:0,done:true,valid_mask:true,..})){
-        return Err("V37.6 fragment MRT0 export missing".into());
+    let program = compile_fragment_mrt_runtime_decoded(nodes, abi)?;
+    if program.color_targets != 1 {
+        return Err("single-color fragment output requires exactly MRT0".into());
     }
-    compile_decoded_impl(nodes,&abi.runtime.base,Some(&abi.runtime),Some(abi))
+    Ok(program.msl)
 }
+
+include!("fragment_mrt.rs");
 
 #[cfg(test)]
 #[test]

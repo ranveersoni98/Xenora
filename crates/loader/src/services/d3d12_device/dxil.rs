@@ -610,7 +610,7 @@ fn dxil_method(
             let num_rtv = a.rdx as u32;
             let single_handle = a.r9 as u32;
             let dsv_ptr = a.get(4, m).map_err(ExitReason::MemoryFault)?;
-            if num_rtv > 1 || single_handle > 1 || (dxil_mode && num_rtv == 0) {
+            if num_rtv > 8 || single_handle > 1 || (dxil_mode && num_rtv != 1) {
                 // Multiple render targets (or none at all) have no translated
                 // output path yet. Suppress this list's draws instead of
                 // faulting the guest; nothing is recorded, so a previous
@@ -632,27 +632,36 @@ fn dxil_method(
             }
             // A single-target bind clears any earlier multi-target suppression.
             o.0.get_mut(&a.rcx).unwrap().multi_target = false;
-            let mut target_handle = None;
+            let target_handle;
             let mut depth_handle = None;
-            if num_rtv == 1 {
+            let mut colors = Vec::with_capacity(num_rtv as usize);
+            let mut first_heap = None;
+            for index in 0..u64::from(num_rtv) {
                 if a.r8 == 0 {
                     return Err(FAULT);
                 }
-                let token = m.read_u64(a.r8).map_err(ExitReason::MemoryFault)?;
+                let token = if single_handle == 1 {
+                    m.read_u64(a.r8).map_err(ExitReason::MemoryFault)?
+                        .checked_add(index * RTV_INCREMENT).ok_or(FAULT)?
+                } else {
+                    m.read_u64(a.r8.checked_add(index * 8).ok_or(FAULT)?)
+                        .map_err(ExitReason::MemoryFault)?
+                };
                 let (hp, i) = rtv_slot(&o, token).ok_or(FAULT)?;
-                let heap = o
-                    .0
-                    .get(&hp)
-                    .filter(|x| {
-                        x.parent == Some(device) && x.rtv.as_ref().is_some_and(|r| r.heap_type == 2)
-                    })
-                    .ok_or(FAULT)?;
-                let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
+                if single_handle == 1 && *first_heap.get_or_insert(hp) != hp {
+                    return Err(FAULT);
+                }
+                let heap = o.0.get(&hp).filter(|x| x.parent == Some(device))
+                    .and_then(|x| x.rtv.as_ref()).filter(|r| r.heap_type == 2).ok_or(FAULT)?;
+                let (ptr, handle) = heap.slots[i].ok_or(FAULT)?;
                 if ptr != 0 {
                     rtv_slot_resource_lifetime(&o, hp, i, ptr, handle, device)?;
-                    target_handle = Some(handle);
+                    colors.push(handle);
+                } else if num_rtv > 1 {
+                    return Err(FAULT);
                 }
             }
+            target_handle = colors.first().copied();
             if dsv_ptr != 0 {
                 let dsv_token = m.read_u64(dsv_ptr).map_err(ExitReason::MemoryFault)?;
                 let (hp, i) = rtv_slot(&o, dsv_token).ok_or(FAULT)?;
@@ -670,7 +679,12 @@ fn dxil_method(
                 }
             }
             let mut g = state.graphics.lock().unwrap();
-            if dxil_mode {
+            if colors.len() > 1 {
+                if let Err(error) = g.bind_color_targets(list_handle, &colors, depth_handle) {
+                    eprintln!("[PHOENIX-MRT-SUPPRESS] list={:#x} rtv={num_rtv} reason={error:?}", a.rcx);
+                    o.0.get_mut(&a.rcx).unwrap().multi_target = true;
+                }
+            } else if dxil_mode {
                 g.record_provisioned_dxil(
                     list_handle,
                     C::SetProvisionedDxilTarget {
@@ -698,6 +712,13 @@ fn dxil_method(
                 // Uncompiled pipeline or multi-target output bound earlier on
                 // this list: drop the draw rather than record it against
                 // whatever state was bound before.
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TRACE.get_or_init(|| std::env::var_os("XENORA_SLOT86_TRACE").is_some()) {
+                    eprintln!(
+                        "[PHOENIX-LIST-DRAW-DROP] list={:#x} pipeline_suppressed={dxil_suppressed} target_suppressed={multi_target}",
+                        a.rcx
+                    );
+                }
                 return Ok(0);
             }
             let mut g = state.graphics.lock().unwrap();

@@ -125,8 +125,8 @@ impl GraphicsContext {
             GraphicsCommand::UavBarrier {
                 resource: Some(named),
             } => *named == resource,
-            GraphicsCommand::SetRenderTargets { color_target, .. } => {
-                color_target == &Some(resource)
+            GraphicsCommand::SetRenderTargets { color_target, additional, .. } => {
+                color_target == &Some(resource) || additional.contains(&Some(resource))
             }
             GraphicsCommand::ClearRenderTarget { target, .. }
             | GraphicsCommand::PhoenixV18AttachmentClear { target, .. }
@@ -163,9 +163,11 @@ impl GraphicsContext {
                 resource: Some(resource),
             } => push(*resource),
             GraphicsCommand::SetRenderTargets {
-                color_target: Some(target),
-                ..
-            } => push(*target),
+                color_target: Some(target), additional, ..
+            } => {
+                push(*target);
+                out.extend(additional.iter().flatten().copied());
+            }
             GraphicsCommand::ClearRenderTarget { target, .. }
             | GraphicsCommand::PhoenixV18AttachmentClear { target, .. }
             | GraphicsCommand::PhoenixV366ColorClear { target, .. } => push(*target),
@@ -500,6 +502,7 @@ impl GraphicsContext {
                 resource: Option<GraphicsHandle>,
             },
             SetRenderTargets {
+                additional: [Option<GraphicsHandle>; 7],
                 color_target: Option<GraphicsHandle>,
                 clear_color: [u8; 4],
             },
@@ -580,9 +583,11 @@ impl GraphicsContext {
                     Some(CopyPayload::UavBarrier { resource: *resource })
                 }
                 GraphicsCommand::SetRenderTargets {
+                    additional,
                     color_target,
                     clear_color,
                 } => Some(CopyPayload::SetRenderTargets {
+                    additional: *additional,
                     color_target: *color_target,
                     clear_color: *clear_color,
                 }),
@@ -673,6 +678,7 @@ impl GraphicsContext {
                 }
                 CopyPayload::SetProvisionedDxilTarget { target } => {
                     st.dxil_target = Some(target);
+                    st.additional = [None; 7];
                     st.target_handle = Some(target);
                     st.pending_clear = false;
                 }
@@ -716,9 +722,11 @@ impl GraphicsContext {
                     }
                 }
                 CopyPayload::SetRenderTargets {
+                    additional,
                     color_target,
                     clear_color,
                 } => {
+                    st.additional = additional;
                     st.target_handle = color_target;
                     st.depth_target = None;
                     st.clear_color = clear_color;
@@ -1582,6 +1590,12 @@ impl GraphicsContext {
                     )?;
                     return Ok(true);
                 }
+                if st.additional[0].is_some() && !st.active_rdna2_pipeline
+                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                    .is_some_and(|e| e.phoenix_v36_graphics.is_some()) {
+                    eprintln!("[PHOENIX-MRT-DRAW-DROP] no matching native pipeline");
+                    return Ok(true);
+                }
                 if (st.depth_target.is_some()
                     || st
                         .target_handle
@@ -1994,6 +2008,12 @@ impl GraphicsContext {
                         *start_vertex_location,
                         None,
                     )?;
+                    return Ok(true);
+                }
+                if st.additional[0].is_some() && !st.active_rdna2_pipeline
+                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                    .is_some_and(|e| e.phoenix_v36_graphics.is_some()) {
+                    eprintln!("[PHOENIX-MRT-DRAW-DROP] no matching native pipeline");
                     return Ok(true);
                 }
                 if (st.depth_target.is_some()
@@ -2535,14 +2555,20 @@ impl GraphicsContext {
                 resource.last_gpu_completed_ns = completed_ns;
             }
         }
-        if st.draw_count > 0
+        // A later bind can change the current target. Retire every output
+        // against the handle it actually wrote, once per submitted list.
+        let single_draws = st.draw_count.saturating_sub(st.multi_draw_count);
+        if single_draws > 0
             && has_rendered_output
             && let Some(th) = st.target_handle
-            && let Some(res) = self.resources.get_mut(&th)
         {
+            *st.color_draws.entry(th).or_default() += single_draws;
+        }
+        for (handle, draws) in st.color_draws.drain() {
+            let Some(res) = self.resources.get_mut(&handle) else { continue };
             res.rendered_epoch = res.rendered_epoch.saturating_add(1);
             res.draw_count_since_present =
-                res.draw_count_since_present.saturating_add(st.draw_count);
+                res.draw_count_since_present.saturating_add(draws);
             res.last_submitted_ns = submission_started_ns;
             res.last_gpu_completed_ns = completed_ns;
         }

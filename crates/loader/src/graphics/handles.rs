@@ -1843,6 +1843,7 @@ struct PhoenixV36GraphicsPlan {
     register: u32,
     register_space: u32,
     color_format: u32,
+    additional_formats: Vec<u32>,
     depth_format: u32,
     depth_state: [u32; 2],
     stencil_state: [u32; 7],
@@ -1850,6 +1851,7 @@ struct PhoenixV36GraphicsPlan {
 
 /// Draw contract for the opt-in V36 vertex-pulling renderer.
 pub struct PhoenixV36GraphicsDraw<'a> {
+    pub additional: &'a [&'a [u8]],
     /// Includes the registry generation, so a reused slot cannot match a stale draw.
     pub target_handle: GraphicsHandle,
     pub prepared: &'a Arc<dyn std::any::Any + Send + Sync>,
@@ -1879,14 +1881,14 @@ pub struct PhoenixV36GraphicsDraw<'a> {
     pub initial_pixels: Option<&'a [u8]>,
 }
 type PhoenixV366Compiler = Arc<
-    dyn Fn(&[u8], &[u8], u32, u32, [u8; 8]) -> Result<CompiledRdna2Pipeline, GraphicsError>
+    dyn Fn(&[u8], &[u8], &[(u32, [u8; 8])], u32) -> Result<CompiledRdna2Pipeline, GraphicsError>
         + Send
         + Sync,
 >;
 type PhoenixV366ColorClear =
     Arc<dyn Fn(u32, [usize; 2], [f32; 4]) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
 type PhoenixV36GraphicsRenderer =
-    Arc<dyn Fn(&PhoenixV36GraphicsDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+    Arc<dyn Fn(&PhoenixV36GraphicsDraw<'_>) -> Result<Vec<Vec<u8>>, GraphicsError> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 struct Rdna2PipelineEntry {
@@ -1967,6 +1969,7 @@ pub enum GraphicsCommand {
         resource: Option<GraphicsHandle>,
     },
     SetRenderTargets {
+        additional: [Option<GraphicsHandle>; 7],
         color_target: Option<GraphicsHandle>,
         clear_color: [u8; 4],
     },
@@ -2144,6 +2147,7 @@ struct PhoenixV36ExecState {
     viewport: (usize, usize),
     scissor: Option<(i32, i32, i32, i32)>,
     clear_color: [u8; 4],
+    additional: [Option<GraphicsHandle>; 7],
     target_handle: Option<GraphicsHandle>,
     depth_target: Option<GraphicsHandle>,
     stencil_reference: u32,
@@ -2160,6 +2164,8 @@ struct PhoenixV36ExecState {
     index_buffer: Option<(GraphicsHandle, usize, IndexFormat)>,
     rendered_output: Option<((usize, usize), Vec<u8>)>,
     explicit_clears: std::collections::HashSet<GraphicsHandle>,
+    color_draws: std::collections::HashMap<GraphicsHandle, usize>,
+    multi_draw_count: usize,
     pending_clear: bool,
     draw_count: usize,
     phoenix_v18_attachment_work: bool,
@@ -2177,6 +2183,7 @@ impl PhoenixV36ExecState {
             viewport: (4, 3),
             scissor: None,
             clear_color: [0, 0, 0, 255],
+            additional: [None; 7],
             target_handle: None,
             depth_target: None,
             stencil_reference: 0,
@@ -2194,6 +2201,8 @@ impl PhoenixV36ExecState {
             index_buffer: None,
             rendered_output: None,
             explicit_clears: Default::default(),
+            color_draws: Default::default(),
+            multi_draw_count: 0,
             pending_clear: false,
             draw_count: 0,
             phoenix_v18_attachment_work: false,

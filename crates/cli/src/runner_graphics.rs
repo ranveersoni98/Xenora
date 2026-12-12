@@ -1080,7 +1080,7 @@ fn install_metal_backend(
     let v44_compile_cache: Arc<
         Mutex<std::collections::HashMap<Vec<u8>, Arc<xenora_shader::CompiledShader>>>,
     > = Arc::new(Mutex::new(std::collections::HashMap::new()));
-    graphics.set_phoenix_v44_backend(move |vs,ps,va,pa,color,depth,blend| {
+    graphics.set_phoenix_v44_attachment_backend(move |vs,ps,va,pa,attachments,depth| {
         let cache_key=phoenix_v44_compile_cache_key(vs,ps,va,pa);
         let cached=match v44_compile_cache.lock(){Ok(cache)=>cache.get(&cache_key).cloned(),Err(_)=>None};
         let compiled=if let Some(compiled)=cached{compiled}else{
@@ -1090,9 +1090,9 @@ fn install_metal_backend(
             compiled
         };
         let mut desc=PreparedPipelineDesc::single_rgba8(compiled.msl.clone(),VERTEX_ENTRY_POINT,PIXEL_ENTRY_POINT);
-        desc.color_formats[0]=phoenix_v44_render_target_format(color)?;
+        desc.color_formats = attachments.iter().map(|&(format, _)| phoenix_v44_render_target_format(format)).collect::<Result<_, _>>()?;
         desc.depth_format=xenora_metal::PreparedDepthFormat::from_dxgi(depth).ok_or(GraphicsError::InvalidDescriptor)?;
-        desc.attachments[0]=phoenix_v371_native_blend(blend)?;
+        desc.attachments = attachments.iter().map(|&(_, blend)| phoenix_v371_native_blend(blend)).collect::<Result<_, _>>()?;
         let prepared=v44_compile_gpu.prepare_render_pipeline(&desc).map_err(backend_error)?;
         let mut expected_t:Vec<_>=pa.texture_bindings.iter().map(|b|b.texture).collect();expected_t.sort_unstable();expected_t.dedup();
         // Metal reflection only retains sampler arguments the compiled
@@ -1148,8 +1148,12 @@ fn install_metal_backend(
         }
         let textures:Vec<_>=uploaded.iter().map(|(slot,texture)|xenora_metal::MetalTextureBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,texture}).collect();
         let samplers:Vec<_>=native_samplers.iter().map(|(slot,sampler)|xenora_metal::MetalSamplerBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,sampler}).collect();
-        v44_render_gpu.render_with_resource_bindings(prepared,&vertex,&constants,None,draw.vertex_count,1,
-            [draw.viewport.0,draw.viewport.1],draw.clear,draw.initial,&textures,&samplers,None,depth,stencil).map_err(backend_error)
+        let attachments: Vec<_> = std::iter::once(draw.initial)
+            .chain(draw.additional.iter().copied().map(Some))
+            .map(|initial| xenora_metal::PreparedColorAttachment { clear: draw.clear, initial, retained: None })
+            .collect();
+        v44_render_gpu.render_with_prepared_color_targets(prepared,&vertex,&constants,None,draw.vertex_count,1,
+            [draw.viewport.0,draw.viewport.1],&attachments,&textures,&samplers,None,depth,stencil).map_err(backend_error)
     });
 
     // V36: compile the exact shader pair and use the prepared native cache.
@@ -1162,8 +1166,8 @@ fn install_metal_backend(
     let pending_texture: PendingTextureSlot = Arc::new(Mutex::new(None));
     let observe_texture = frame_texture_observer.is_some();
     let v36_pending_texture = Arc::clone(&pending_texture);
-    graphics.set_phoenix_v36_graphics_backend(
-        move |vs, ps, color_format, depth_format, blend| {
+    graphics.set_phoenix_v36_attachment_backend(
+        move |vs, ps, attachments, depth_format| {
             use xenora_shader::phoenix_v36_graphics as v36;
             let compiled = v36::compile(vs, ps, &v36::Abi::new(0))
                 .map_err(|e| GraphicsError::BackendError(format!("V36 graphics compile: {e}")))?;
@@ -1172,12 +1176,14 @@ fn install_metal_backend(
                 v36::VERTEX_ENTRY,
                 v36::PIXEL_ENTRY,
             );
-            desc.color_formats[0] =
-                xenora_metal::PreparedRenderTargetFormat::from_dxgi(color_format)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
+            desc.color_formats = attachments.iter().map(|&(format, _)| {
+                xenora_metal::PreparedRenderTargetFormat::from_dxgi(format)
+                    .ok_or(GraphicsError::InvalidDescriptor)
+            }).collect::<Result<_, _>>()?;
             desc.depth_format = xenora_metal::PreparedDepthFormat::from_dxgi(depth_format)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
-            desc.attachments[0] = phoenix_v371_native_blend(blend)?;
+            desc.attachments = attachments.iter().map(|&(_, blend)| phoenix_v371_native_blend(blend))
+                .collect::<Result<_, _>>()?;
             let prepared = v36_compile_gpu
                 .prepare_render_pipeline(&desc)
                 .map_err(backend_error)?;
@@ -1205,6 +1211,20 @@ fn install_metal_backend(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
+            }
+            if !draw.additional.is_empty() {
+                let attachments: Vec<_> = std::iter::once(draw.initial_pixels)
+                    .chain(draw.additional.iter().copied().map(Some))
+                    .map(|initial| xenora_metal::PreparedColorAttachment {
+                        clear: draw.clear_color, initial, retained: None,
+                    }).collect();
+                let outputs = v36_render_gpu.render_with_prepared_color_targets(
+                    prepared, &[MetalBufferStream { slot: 0, bytes: draw.root_packet }], &[],
+                    draw.indices.map(|i| (i, draw.vertex_count)), draw.vertex_count, 1,
+                    [draw.viewport.0, draw.viewport.1], &attachments, &[], &[],
+                    Some(xenora_shader::phoenix_v36_graphics::FAULT_SLOT), None, None,
+                ).map_err(backend_error)?;
+                return Ok(outputs);
             }
             if let Some(target_token) = draw.retained_target {
                 // In-place render into the retained token texture: no
@@ -1268,7 +1288,7 @@ fn install_metal_backend(
                         height: draw.viewport.1,
                     });
                 }
-                return Ok(Vec::new());
+                return Ok(vec![Vec::new()]);
             }
             if let Some(token) = draw.depth {
                 use xenora_metal::{DepthCompare as C, DepthState};
@@ -1308,6 +1328,7 @@ fn install_metal_backend(
                         draw.stencil_reference,
                         draw.blend_factor,
                     )
+                    .map(|pixels| vec![pixels])
                     .map_err(backend_error);
             }
             if draw.color_format != 28 {
@@ -1327,6 +1348,7 @@ fn install_metal_backend(
                         xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
                         draw.blend_factor,
                     )
+                    .map(|pixels| vec![pixels])
                     .map_err(backend_error);
             }
             v36_render_gpu
@@ -1345,7 +1367,8 @@ fn install_metal_backend(
                     xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
                     draw.blend_factor,
                 )
-                .map_err(backend_error)
+                .map(|pixels| vec![pixels])
+                    .map_err(backend_error)
         },
     );
     let v366_clear_gpu = Arc::clone(&gpu);

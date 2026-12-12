@@ -12,7 +12,7 @@
 //!
 //! Anything that cannot be proven this way is left untouched. It is then
 //! rejected by the existing stages and never guessed: values loaded from
-//! memory, SCC-dependent operations, control flow, or derived table pointers.
+//! memory, SCC-dependent operations, conflicting reaching definitions, or derived pointers.
 
 use crate::{phoenix_v47_graphics_extent, phoenix_v65_scalar_op};
 use xenora_decoder::{
@@ -241,11 +241,12 @@ pub fn phoenix_v66_dynamic_table_loads(
     let code = phoenix_v47_graphics_extent(code)?;
     let decoded = xenora_decoder::decode(Architecture::Gfx1030, code).map_err(|_| "V66 decode")?;
     let mut out = Vec::new();
-    // PHOENIX_V70_EXEC_REGION: forward branches open structured regions.
-    // Provenance written inside a region is merged away at its target;
-    // transfers are recorded inside a region only when base and index
-    // definitions both predate it. Backward branches clear all tracking.
-    let mut regions: Vec<(usize, [bool; 256])> = Vec::new();
+    // Each forward edge carries the facts true at the branch. A load in
+    // either arm can use definitions local to that arm. At a join only
+    // facts common to every incoming path survive.
+    type Fact = (Option<PhoenixV66Index>, Option<u8>, bool);
+    let mut incoming = std::collections::HashMap::<usize, Vec<Fact>>::new();
+    let mut fallthrough = true;
     // V77-D loop support: index backward branches by header with the set
     // of SGPRs written in the body. At a backedge, provenance written in
     // the body merges conservatively against the header snapshot (the
@@ -291,28 +292,21 @@ pub fn phoenix_v66_dynamic_table_loads(
     let mut zero = [false; 256];
     let mut writer = [V66Writer::Entry; 256];
     for item in &decoded {
-        // PHOENIX_V70_EXEC_REGION merge at branch targets (before the read
-        // closure below borrows the value table).
-        while regions
-            .last()
-            .is_some_and(|(target, _)| *target == item.offset)
-        {
-            let (_, written) = regions.pop().unwrap();
-            for r in 0..256 {
-                if written[r] {
+        if let Some(saved) = incoming.remove(&item.offset) {
+            for (r, fact) in saved.into_iter().enumerate() {
+                if !fallthrough {
+                    (value[r], origin[r], zero[r]) = fact;
+                    writer[r] = V66Writer::Unknown;
+                } else if (value[r], origin[r], zero[r]) != fact {
                     value[r] = None;
                     origin[r] = None;
                     zero[r] = false;
                     writer[r] = V66Writer::Unknown;
                 }
             }
-            if let Some((_, parent_written)) = regions.last_mut() {
-                for r in 0..256 {
-                    if written[r] {
-                        parent_written[r] = true;
-                    }
-                }
-            }
+            fallthrough = true;
+        } else if !fallthrough {
+            continue;
         }
         if loop_written.contains_key(&item.offset) {
             loop_snapshots
@@ -321,7 +315,25 @@ pub fn phoenix_v66_dynamic_table_loads(
         }
         if let Some(target) = item.branch_target() {
             if target > item.offset {
-                regions.push((target, [false; 256]));
+                // Keep storage bounded for hostile streams with many
+                // distinct unresolved targets. Only s0..s105 carry facts.
+                if let Some(saved) = incoming.get_mut(&target) {
+                    for (r, fact) in saved.iter_mut().enumerate() {
+                        if *fact != (value[r], origin[r], zero[r]) {
+                            *fact = (None, None, false);
+                        }
+                    }
+                } else {
+                    if incoming.len() >= 128 {
+                        return Err("V66 forward branch snapshot limit exceeded");
+                    }
+                    incoming.insert(
+                        target,
+                        (0..=105).map(|r| (value[r], origin[r], zero[r])).collect(),
+                    );
+                }
+                fallthrough = !matches!(item.instruction, Instruction::Branch { .. });
+                continue;
             } else if let Some(written) = loop_written.get(&target) {
                 // V77-D loop support: merge against the header snapshot
                 // instead of clearing everything. Registers written in
@@ -358,7 +370,9 @@ pub fn phoenix_v66_dynamic_table_loads(
                 origin = [None; 256];
                 zero = [false; 256];
                 writer = [V66Writer::Unknown; 256];
-                regions.clear();
+                for saved in incoming.values_mut() {
+                    saved.fill((None, None, false));
+                }
             }
         }
         let read = |s: ScalarSource, value: &[Option<PhoenixV66Index>; 256]| match s {
@@ -425,12 +439,6 @@ pub fn phoenix_v66_dynamic_table_loads(
                         return Err("V66 descriptor index is not a function of user data");
                     }
                 };
-                // Inside a divergent region, record only when base and
-                // index definitions predate the region (not written inside
-                // it): skipped-path values must not be assumed.
-                let region_unproven = regions.last().is_some_and(|(_, written)| {
-                    written[lo] || written[lo + 1] || written[usize::from(soffset)]
-                });
                 // V77-D: a transfer recorded inside a loop body replays
                 // every iteration with the same bound slot; admit it only
                 // when the root pair and every entry leaf of the index
@@ -447,7 +455,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                             |st| matches!(st, PhoenixV66Step::Entry(r) if written[usize::from(*r)]),
                         )
                 });
-                if !region_unproven && loop_invariant {
+                if loop_invariant {
                     let mut original = [0u8; 8];
                     original.copy_from_slice(&code[item.offset..item.offset + 8]);
                     out.push(PhoenixV66DynamicTransfer {
@@ -466,11 +474,6 @@ pub fn phoenix_v66_dynamic_table_loads(
         let (prior, prior_origin, prior_zero) = (value, origin, zero);
         match crate::phoenix_v56_sgpr_effect(item.instruction) {
             Some(Some((dst, n))) => {
-                if let Some((_, written)) = regions.last_mut() {
-                    for r in usize::from(dst)..(usize::from(dst) + usize::from(n)).min(256) {
-                        written[r] = true;
-                    }
-                }
                 let tag = v66_writer_tag(item.instruction, item.offset);
                 for r in usize::from(dst)..(usize::from(dst) + usize::from(n)).min(256) {
                     value[r] = None;
@@ -532,11 +535,6 @@ pub fn phoenix_v66_dynamic_table_loads(
                     if cycles & 0xf000 == 0x8000 {
                         let dst = usize::from((cycles & 127) as u8);
                         let n = usize::from(((cycles >> 7) & 31) as u8);
-                        if let Some((_, written)) = regions.last_mut() {
-                            for r in dst..(dst + n).min(256) {
-                                written[r] = true;
-                            }
-                        }
                         let tag = v66_writer_tag(item.instruction, item.offset);
                         for r in dst..(dst + n).min(256) {
                             value[r] = None;
@@ -548,9 +546,6 @@ pub fn phoenix_v66_dynamic_table_loads(
                 }
             }
             None => {
-                if let Some((_, written)) = regions.last_mut() {
-                    *written = [true; 256];
-                }
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
@@ -691,6 +686,68 @@ mod tests {
         let t = phoenix_v66_dynamic_table_loads(&wide, &[16], &[]).unwrap();
         assert_eq!(t.len(), 1);
         assert_eq!((t[0].dst, t[0].dwords), (4, 8));
+    }
+
+    #[test]
+    fn local_compact_high_and_index_do_not_escape_the_branch() {
+        let code = raw(&[
+            0xbf86_0004, // s_cbranch_vccz skips the setup and first load
+            0xbe91_0380, // s_mov_b32 s17, 0
+            0x8f0e_8502, // s_lshl_b32 s14, s2, 5
+            0xf408_0108,
+            0x1c00_0020,
+            0xf408_0108,
+            0x1c00_0020, // high word unknown at join
+            0xbf81_0000,
+        ]);
+        let loads = phoenix_v66_dynamic_table_loads(&code, &[16], &[16]).unwrap();
+        assert_eq!(loads.len(), 1);
+        assert_eq!((loads[0].at, loads[0].root), (12, 16));
+        assert_eq!(loads[0].index.steps()[0], PhoenixV66Step::Entry(2));
+    }
+
+    #[test]
+    fn alternate_arm_uses_original_entry_even_when_first_load_overwrites_it() {
+        // llvm-mc gfx1030. Both arms use s2 << 4 and load into s[0:3].
+        let code = raw(&[
+            0xbf86_0004, // s_cbranch_vccz else
+            0x8f1e_8402,
+            0xf408_0008,
+            0x3c00_0000,
+            0xbf82_0003, // s_branch join
+            0x8f00_8402,
+            0xf408_0008,
+            0x0000_0000,
+            0xbf81_0000,
+        ]);
+        let loads = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(loads.len(), 2);
+        assert_eq!((loads[0].at, loads[1].at), (8, 24));
+        for load in loads {
+            assert_eq!(
+                load.index.steps(),
+                [
+                    PhoenixV66Step::Entry(2),
+                    PhoenixV66Step::Const(4),
+                    PhoenixV66Step::Alu(ScalarAluOp::LshlB32),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn differing_indices_at_join_are_unproven() {
+        let code = raw(&[
+            0xbf86_0001,
+            0x8f0e_8502,
+            0xf408_0108,
+            0x1c00_0020,
+            0xbf81_0000,
+        ]);
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
     }
 
     #[test]

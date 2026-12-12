@@ -11,8 +11,8 @@
 //! * uniform scalar arithmetic, compares and SCC branches;
 //! * affine dynamic buffer addresses of the form `base + stride * vertex_id`;
 //! * POS0 and PARAM0-7 exports;
-//! * fragment interpolation of those parameters, `v_cvt_pkrtz_f16_f32` and a
-//!   compressed two-source color export.
+//! * fragment interpolation of those parameters, `v_cvt_pkrtz_f16_f32` and
+//!   packed half or full float color exports to MRT0 through MRT7.
 //!
 //! Everything is emitted as Metal vertex/fragment functions, so the existing
 //! `Rdna2Draw` production path can execute the result. The existing V36
@@ -132,6 +132,10 @@ pub struct Stage {
     pub vertex_register: Option<u8>,
     /// Number of contiguous exported/interpolated PARAM slots.
     pub parameters: u8,
+    /// Bit i identifies an output to Metal color attachment i.
+    pub color_targets: u8,
+    /// Subset of color_targets exported as packed half pairs.
+    pub compressed_targets: u8,
 }
 
 /// A compiled vertex/fragment pair.
@@ -545,6 +549,8 @@ fn analyse_vertex(
             dynamic,
             vertex_register,
             parameters: parameters.count_ones() as u8,
+            color_targets: 0,
+            compressed_targets: 0,
         },
     })
 }
@@ -596,7 +602,9 @@ fn record_load(
 
 fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
     let mut parameters = 0u16;
-    let mut exported = None;
+    let mut color_targets = 0u8;
+    let mut compressed_targets = 0u8;
+    let mut done_seen = false;
     let mut components = [false; 4];
     for d in nodes {
         match d.instruction {
@@ -628,23 +636,26 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
                 ..
             } => {}
             Instruction::NativeCompressedExport {
-                target: 0,
+                target,
                 sources,
-                done: true,
+                done,
                 valid_mask: true,
             } => {
-                if sources[0] > 250 || sources[1] > 250 {
+                if sources.iter().any(|&src| src > 250) {
                     return Err("compressed export source exceeds the VGPR bank".into());
                 }
-                if exported.is_some() {
-                    return Err("pixel stage exports more than one color target".into());
-                }
-                exported = Some(parameters);
+                record_color(&mut color_targets, &mut done_seen, target, done)?;
+                compressed_targets |= 1 << target;
             }
+            Instruction::Export {
+                target: ExportTarget::RenderTarget { index, done },
+                ..
+            } => {
+                record_color(&mut color_targets, &mut done_seen, index, done)?;
+            }
+            Instruction::EndProgram if done_seen => {}
             Instruction::EndProgram => {
-                if exported.is_none() {
-                    return Err("pixel stage has no compressed MRT0 export".into());
-                }
+                return Err("pixel stage has no final DONE color export".into());
             }
             _ => {
                 return Err(format!(
@@ -654,9 +665,7 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
             }
         }
     }
-    let Some(attributes) = exported else {
-        return Err("pixel stage has no compressed MRT0 export".into());
-    };
+    let attributes = parameters;
     if attributes == 0
         || attributes & (attributes + 1) != 0
         || !components.iter().any(|written| *written)
@@ -668,10 +677,22 @@ fn analyse_pixel(nodes: &[DecodedInstruction]) -> Result<Stage, String> {
         dynamic: Vec::new(),
         vertex_register: None,
         parameters: attributes.count_ones() as u8,
+        color_targets,
+        compressed_targets,
     })
 }
 
-fn header(abi: &Abi, parameters: u8) -> String {
+fn record_color(mask: &mut u8, done_seen: &mut bool, index: u8, done: bool) -> Result<(), String> {
+    if *done_seen || index >= 8 || *mask & (1 << index) != 0 {
+        return Err("pixel export follows DONE, duplicates a target or exceeds MRT7".into());
+    }
+    *mask |= 1 << index;
+    *done_seen = done;
+    Ok(())
+}
+
+fn header(abi: &Abi, pixel: &Stage) -> String {
+    let parameters = pixel.parameters;
     let mut out = String::from("#include <metal_stdlib>\nusing namespace metal;\n\n");
     let mut fields = String::new();
     for slot in 0..parameters {
@@ -681,7 +702,18 @@ fn header(abi: &Abi, parameters: u8) -> String {
         out,
         "struct PhoenixV36Varying {{\n    float4 position [[position]];\n{fields}}};"
     );
-    out.push_str("struct PhoenixV36Color { half4 color [[color(0)]]; };\n\n");
+    out.push_str("struct PhoenixV36Color {\n");
+    for i in 0..8 {
+        if pixel.color_targets & (1 << i) != 0 {
+            let ty = if pixel.compressed_targets & (1 << i) != 0 {
+                "half4"
+            } else {
+                "float4"
+            };
+            let _ = writeln!(out, "    {ty} color{i} [[color({i})]];");
+        }
+    }
+    out.push_str("};\n\n");
     out.push_str(
         r#"// Read one dword of the root resource. The stream starts with a header:
 // [0] = byte extent, [1] = base vertex, [2:3] = guest VA, [4...] = resource words.
@@ -951,18 +983,25 @@ fn emit_pixel(nodes: &[DecodedInstruction]) -> Result<String, String> {
                 );
             }
             Instruction::NativeCompressedExport {
-                target: 0,
+                target,
                 sources,
-                done: true,
+                done: _,
                 valid_mask: true,
             } => {
                 let _ = writeln!(
                     body,
-                    "{{ uint p0=phoenix_vread(v,vvalid,{}u,fault); uint p1=phoenix_vread(v,vvalid,{}u,fault); out.color=half4(as_type<half>(ushort(p0&0xffffu)), as_type<half>(ushort(p0>>16u)), as_type<half>(ushort(p1&0xffffu)), as_type<half>(ushort(p1>>16u))); color_written=true; }}",
+                    "{{ uint p0=phoenix_vread(v,vvalid,{}u,fault); uint p1=phoenix_vread(v,vvalid,{}u,fault); out.color{target}=half4(as_type<half>(ushort(p0&0xffffu)), as_type<half>(ushort(p0>>16u)), as_type<half>(ushort(p1&0xffffu)), as_type<half>(ushort(p1>>16u))); color_written|=(1u<<{target}u); }}",
                     sources[0], sources[1]
                 );
-                let _ = writeln!(body, "finished=true; break;");
-                continue;
+            }
+            Instruction::Export {
+                target: ExportTarget::RenderTarget { index, .. },
+                sources: [r, g, b, a],
+            } => {
+                let _ = writeln!(
+                    body,
+                    "out.color{index}=as_type<float4>(uint4(phoenix_vread(v,vvalid,{r}u,fault),phoenix_vread(v,vvalid,{g}u,fault),phoenix_vread(v,vvalid,{b}u,fault),phoenix_vread(v,vvalid,{a}u,fault))); color_written|=(1u<<{index}u);"
+                );
             }
             Instruction::EndProgram => {
                 let _ = writeln!(body, "finished=true; break;");
@@ -1025,7 +1064,7 @@ pub fn compile_decoded(
     let pixel_body = emit_pixel(pixel_nodes)?;
     let helpers =
         crate::native_wave64::phoenix_v32_helpers(&format!("{vertex_body}\n{pixel_body}"));
-    let mut msl = header(abi, vertex_analysis.stage.parameters);
+    let mut msl = header(abi, &pixel);
     msl.push_str(&helpers);
     let initial_sgprs = if let Some(desc) = &vertex_analysis.stage.descriptor {
         if desc.high > 105 {
@@ -1056,12 +1095,14 @@ pub fn compile_decoded(
     );
     let _ = writeln!(
         msl,
-        "fragment PhoenixV36Color {PIXEL_ENTRY}(PhoenixV36Varying in [[stage_in]], device atomic_uint* status [[buffer({FAULT_SLOT})]]) {{\n    uint v[256]={{0u}}; bool vvalid[256]={{false}};\n    uint s[128]={{0u}}; bool svalid[128]={{false}};\n    bool finished=false,fault=false,color_written=false;\n    PhoenixV36Color out={{}};\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n"
+        "fragment PhoenixV36Color {PIXEL_ENTRY}(PhoenixV36Varying in [[stage_in]], device atomic_uint* status [[buffer({FAULT_SLOT})]]) {{\n    uint v[256]={{0u}}; bool vvalid[256]={{false}};\n    uint s[128]={{0u}}; bool svalid[128]={{false}};\n    bool finished=false,fault=false; uint color_written=0u;\n    PhoenixV36Color out={{}};\n    uint pc=0u;\n    for(uint fuel=0u;fuel<{MAX_STEPS}u&&!finished;fuel++) {{\n        switch(pc) {{\n"
     );
     msl.push_str(&pixel_body);
     msl.push_str("        default: fault=true;finished=true;break;\n        }\n    }\n");
-    msl.push_str(
-        "    if(!finished||fault||!color_written) { atomic_fetch_or_explicit(status,2u,memory_order_relaxed); discard_fragment(); }\n    return out;\n}\n",
+    let _ = writeln!(
+        msl,
+        "    if(!finished||fault||color_written!={}u) {{ atomic_fetch_or_explicit(status,2u,memory_order_relaxed); discard_fragment(); }}\n    return out;\n}}",
+        pixel.color_targets
     );
     Ok(Compiled {
         msl,
@@ -1355,6 +1396,33 @@ mod tests {
             root[offset..offset + 4].copy_from_slice(&tag.to_le_bytes());
         }
         root
+    }
+
+    #[test]
+    fn sparse_mixed_color_exports_preserve_attachment_indices() {
+        let mut words = OBSERVED_PIXEL_WORDS[..16].to_vec();
+        words.extend([0xf800144f, 0x00000100, 0xf800187f, 0x05040302, 0xbf810000]);
+        let vertex = bytes(OBSERVED_VERTEX_WORDS);
+        let compile_words = |words: &[u32]| compile(&vertex, &bytes(words), &Abi::new(0));
+        let compiled = compile_words(&words).unwrap();
+        assert_eq!(compiled.pixel.color_targets, 0x90);
+        assert_eq!(compiled.pixel.compressed_targets, 0x10);
+        assert!(compiled.msl.contains("half4 color4 [[color(4)]]"));
+        assert!(compiled.msl.contains("float4 color7 [[color(7)]]"));
+        assert!(!compiled.msl.contains("[[color(0)]]"));
+        assert!(compiled.msl.contains("out.color4=half4"));
+        assert!(compiled.msl.contains("out.color7=as_type<float4>"));
+        assert!(compiled.msl.contains("color_written!=144u"));
+        for (first, last) in [
+            (0xf8001c4f, 0xf800187f),
+            (0xf800144f, 0xf800184f),
+            (0xf800144f, 0xf800107f),
+            (0xf800044f, 0xf800187f),
+        ] {
+            words[16] = first;
+            words[18] = last;
+            assert!(compile_words(&words).is_err());
+        }
     }
 
     #[test]

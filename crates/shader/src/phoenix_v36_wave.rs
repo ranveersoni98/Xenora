@@ -17,7 +17,7 @@
 //!
 //! What this is not:
 //!
-//! * It is not a fragment-wave implementation. It does not model helper lanes,
+//! * Fragment waves require explicit interpolants. They do not model helper lanes,
 //!   derivatives, discard, or texture LOD.
 //! * It does not claim an Xbox ABI. The host binds the input/output buffers and
 //!   the immutable regions explicitly.
@@ -239,7 +239,7 @@ fn compile_decoded_impl(
     nodes: &[DecodedInstruction],
     abi: &Abi,
     runtime: Option<&RuntimeWaveAbi>,
-    fragment: Option<&FragmentWaveAbi>,
+    fragment: Option<(&FragmentWaveAbi, u8)>,
 ) -> Result<String, String> {
     abi.validate()?;
     check_nodes(nodes)?;
@@ -279,7 +279,13 @@ fn compile_decoded_impl(
             out.push_str("};\n");
         }
     }
+    let color_mask = fragment.map_or(0, |(_, mask)| mask);
+    let color_count = color_mask.count_ones();
     let parameter_declaration = match abi.output {
+        Output::Position if fragment.is_some() => format!(
+            "uint4 colors[{}]={{}}; uint written_colors=0u;",
+            color_count
+        ),
         Output::Vertex { parameters } => {
             format!(
                 "uint parameter[{}]={{0u}};",
@@ -393,6 +399,11 @@ fn compile_decoded_impl(
             )
             .unwrap();
         }
+        Output::Position if fragment.is_some() => {
+            let mask = color_mask;
+            writeln!(out, "if(!exported || written_colors!={mask}u) fault=true;").unwrap();
+            writeln!(out, "for(uint t=0u;t<{}u;t++) if(!all(isfinite(as_type<float4>(colors[t])))) fault=true;", mask.count_ones()).unwrap();
+        }
         Output::Position => {
             writeln!(
                 out,
@@ -421,6 +432,10 @@ fn compile_decoded_impl(
                 "output[gid*4u]=v[{r}]; output[gid*4u+1u]=failed?1u:0u; output[gid*4u+2u]=s[126];output[gid*4u+3u]=s[127];"
             )
             .unwrap();
+        }
+        Output::Position if fragment.is_some() => {
+            let count = color_count;
+            writeln!(out,"for(uint t=0u;t<{count}u;t++) for(uint j=0u;j<4u;j++) output[(gid*{count}u+t)*4u+j]=failed?0x7fc00000u:colors[t][j];").unwrap();
         }
         Output::Position => {
             out.push_str(

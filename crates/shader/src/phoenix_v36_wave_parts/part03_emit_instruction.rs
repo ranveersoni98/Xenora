@@ -8,7 +8,7 @@ fn emit_instruction(
     i: usize,
     abi: &Abi,
     runtime: Option<&RuntimeWaveAbi>,
-    fragment: Option<&FragmentWaveAbi>,
+    fragment: Option<(&FragmentWaveAbi, u8)>,
 ) -> Result<(), String> {
     use Instruction::*;
     let d = nodes[i];
@@ -555,19 +555,20 @@ fn emit_instruction(
         }
         WaitLoad | WaitStore | NativeWaitCounts { .. } => {}
         InterpolateMove {dst,parameter,attribute,component} => {
-            let f=fragment.ok_or("interpolation requires explicit fragment ABI")?;
+            let (f,_)=fragment.ok_or("interpolation requires explicit fragment ABI")?;
             if parameter!=2{return Err("V37.6 unsupported interpolation selector".into());}
             let i=f.interpolants.iter().position(|&x|x==(attribute,component)).ok_or("V37.6 missing interpolant")?;
             emit_vwrite(out,dst,&format!("input[{}u+gid*{}u+{i}u]",f.runtime.packet_words()?,f.interpolants.len()));
         }
-        NativeCompressedExport {target:0,sources,done:true,valid_mask:true} if fragment.is_some() => {
-            writeln!(out,"if(active) {{ if(exported) fault=true; uint p0={}; uint p1={}; position=as_type<uint4>(float4(float(as_type<half>(ushort(p0&65535u))),float(as_type<half>(ushort(p0>>16u))),float(as_type<half>(ushort(p1&65535u))),float(as_type<half>(ushort(p1>>16u))))); exported=true; }}",vread(sources[0]),vread(sources[1])).unwrap();
+        NativeCompressedExport {target,sources,done,valid_mask:true} if fragment.is_some() => {
+            let slot = begin_color_export(out, fragment, target, done)?;
+            writeln!(out,"uint p0={}; uint p1={}; colors[{slot}]=as_type<uint4>(float4(float(as_type<half>(ushort(p0&65535u))),float(as_type<half>(ushort(p0>>16u))),float(as_type<half>(ushort(p1&65535u))),float(as_type<half>(ushort(p1>>16u))))); }}",vread(sources[0]),vread(sources[1])).unwrap();
         }
         Export { target, sources } => match (target, abi.output) {
-            (ExportTarget::RenderTarget{index:0,done:true},Output::Position) if fragment.is_some()=>{
-                out.push_str("if(active) { if(exported) fault=true;\n");
-                for (k,r) in sources.into_iter().enumerate(){writeln!(out,"position[{k}]={};",vread(r)).unwrap();}
-                out.push_str("exported=true; }\n");
+            (ExportTarget::RenderTarget{index,done},Output::Position) if fragment.is_some()=>{
+                let slot = begin_color_export(out, fragment, index, done)?;
+                for (k,r) in sources.into_iter().enumerate(){writeln!(out,"colors[{slot}][{k}]={};",vread(r)).unwrap();}
+                out.push_str("}\n");
             }
 
             (ExportTarget::Position0, Output::Position) if fragment.is_none() => {

@@ -325,7 +325,13 @@ fn phoenix_v46_texture_plan(
             dynamic_samplers.iter().position(|d| d.dst == sampler)
         {
             let d = dynamic_samplers[di];
-            used_dynamic.insert(di);
+            // Mutually exclusive arms can load the same sampler into the
+            // same quad. Only identical bound expressions share a slot.
+            for (i, candidate) in dynamic_samplers.iter().enumerate() {
+                if candidate == &d {
+                    used_dynamic.insert(i);
+                }
+            }
             identities.insert(usize::MAX - di);
             PhoenixV46SamplerSource::DynamicTable {
                 parameter: d.parameter,

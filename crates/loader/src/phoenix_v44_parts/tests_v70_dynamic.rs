@@ -208,6 +208,16 @@ fn phoenix_v70_dynamic_sampler_plan_and_refusals() {
             ..
         }
     ));
+    let both_arms = [bound[0], bound[0]];
+    let (_, shared, _) = phoenix_v46_texture_plan(
+        &rrecord, layout, &pairs, &both_arms, &[], &[], &origins,
+    ).unwrap();
+    assert_eq!(shared, plan);
+    let mut conflicting = both_arms;
+    conflicting[1].offset += 16;
+    assert!(phoenix_v46_texture_plan(
+        &rrecord, layout, &pairs, &conflicting, &[], &[], &origins,
+    ).is_err());
     // An unclaimed dynamic sampler transfer is refused, never dropped.
     let mut extra = bound.clone();
     extra.push(PhoenixV70DynamicSampler {
@@ -614,6 +624,7 @@ fn phoenix_v66_dynamic_descriptor_resolves_live_slot() {
         ],
         textures: Vec::new(),
         color: 28,
+        additional_formats: Vec::new(),
         depth: 0,
         depth_state: [8, 0],
         stencil: [0; 7],

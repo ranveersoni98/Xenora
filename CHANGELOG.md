@@ -52,7 +52,7 @@ exact revision and known limitations.
 
 - Fixed `XENORA_ASSET_STREAM_ROOT` provisioning to walk the selected title tree recursively instead of only root-level `.rpf` files (32-file cap): regular `.rpf` and `.bik` files are now admitted under their root-relative guest keys (`data\*.rpf`, `movies\*.bik`), mirroring the reference runtime mounting the whole title directory at `G:`, with the count raised to the drive file limit (256), parents materialised as drive directories, symlinks not followed, and each file still bounded by the loader's logical-size limit. Root files keep their bare names, so existing flat setups are unchanged; this is Xenora synthetic-drive provisioning, not a live host mount, and no game-execution claim is made.
 
-- Changed the fallback keyboard layout so Esc sends Start (Delete remains B); Enter/Space (A) and Tab (Start) are unchanged.
+- Changed the fallback keyboard layout so Esc sends Start (Delete remains B) and Tab sends Back/View (`V` also sends Back); added `F`/`H` as left/right thumb-stick clicks alongside the Shift keys, and `I`/`J`/`K`/`L` as the right stick. WASD, `Z`/`C` triggers, arrows, `Q`/`E` shoulders, and `X`/`Y` face buttons are unchanged. The keyboard fallback state is not yet OR-ed onto physical pads in `auto` controller mode (see the report for that follow-up), so this affects the keyboard/virtual-pad path only; no game-execution claim is made.
 
 - Fixed a race between headless Metal fence signals and immediate guest completion reads. Headless verification waits for the actual shared event with a one-second deadline. Windowed signaling remains asynchronous.
 

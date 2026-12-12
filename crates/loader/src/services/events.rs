@@ -1126,7 +1126,7 @@ pub(super) fn note_fence_poll_error(key: &str, error: &crate::graphics::Graphics
     fence_stall_observe(key, false);
 }
 
-fn poll_graphics_fence_events(state: &ServicesState) {
+pub(super) fn poll_graphics_fence_events(state: &ServicesState) {
     let polled = {
         let mut graphics = state.graphics.lock().expect("guest graphics state");
         graphics.poll_ready_fence_events()

@@ -903,6 +903,18 @@ where
                         _ => {}
                     }
                 }
+                // Physical keyboard -> virtual pad (keyboard controller
+                // mode): record held keys so the poll thread publishes
+                // them as guest XInput/GameInput slot 0. This wiring was
+                // missing: record_key had no caller in the window loop,
+                // so Enter/Space/Tab never reached the guest.
+                if let Some(shared) = &controller {
+                    match event.r#type() {
+                        NSEventType::KeyDown => shared.record_key(event.keyCode(), true),
+                        NSEventType::KeyUp => shared.record_key(event.keyCode(), false),
+                        _ => {}
+                    }
+                }
                 app.sendEvent(&event);
             }
 

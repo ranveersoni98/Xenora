@@ -358,11 +358,19 @@ impl GraphicsContext {
                 format,
                 level,
             } => {
-                let texture = self
-                    .resources
-                    .get(&resource)
-                    .ok_or(GraphicsError::InvalidResourceHandle)?;
-                let state = texture.state.0;
+                // Placed/msaa-registry resources have no entry in the
+                // ordinary resource store; like the PhoenixV17MsaaSrv arms
+                // above, they skip the ordinary state check (lifetime is
+                // proven by registry presence + read_sampled_texture_level).
+                let state = if self.phoenix_v16_msaa.contains_key(&resource) {
+                    ResourceStates::COMMON.0
+                } else {
+                    self.resources
+                        .get(&resource)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?
+                        .state
+                        .0
+                };
                 if state != ResourceStates::COMMON.0
                     && (state & ResourceStates::PIXEL_SHADER_RESOURCE.0 == 0
                         || state & !READ_STATES != 0)
@@ -593,11 +601,7 @@ impl GraphicsContext {
         if target == Some(resource) {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        let texture = self
-            .resources
-            .get(&resource)
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
-        if texture.device != device {
+        if self.resource_device(resource)? != device {
             return Err(GraphicsError::Unsupported(
                 "sampled texture belongs to another device",
             ));
@@ -718,11 +722,19 @@ impl GraphicsContext {
                 format,
                 level,
             } => {
-                let texture = self
-                    .resources
-                    .get(&resource)
-                    .ok_or(GraphicsError::InvalidResourceHandle)?;
-                let state = texture.state.0;
+                // Placed/msaa-registry resources have no entry in the
+                // ordinary resource store; like the PhoenixV17MsaaSrv arms
+                // above, they skip the ordinary state check (lifetime is
+                // proven by registry presence + read_sampled_texture_level).
+                let state = if self.phoenix_v16_msaa.contains_key(&resource) {
+                    ResourceStates::COMMON.0
+                } else {
+                    self.resources
+                        .get(&resource)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?
+                        .state
+                        .0
+                };
                 if state != ResourceStates::COMMON.0
                     && (state & ResourceStates::PIXEL_SHADER_RESOURCE.0 == 0
                         || state & !READ_STATES != 0)

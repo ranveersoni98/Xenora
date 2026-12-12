@@ -259,11 +259,12 @@ where
     use xenora_metal::{NativeCompute, PresentationPreset, UpscaleFilter, retina_drawable_extent};
 
     // One queued guest frame: either the legacy CPU byte packet (one
-    // `pixels.to_vec()` copy in the observer, then a `replaceRegion`
-    // upload in the presenter) or a GPU texture packet (the producer's
-    // retained texture, zero CPU copies; the presenter samples/blits
-    // it in place). Both variants share the single latest-wins slot
-    // below, so the superseded-accounting is identical either way.
+    // `pixels.to_vec()` copy in the observer, made outside the
+    // mailbox lock, then a `replaceRegion` upload in the presenter)
+    // or a GPU texture packet (the producer's retained texture, zero
+    // CPU copies; the presenter samples/blits it in place). Both
+    // variants share the single latest-wins slot below, so the
+    // superseded-accounting is identical either way.
     enum FramePacket {
         Pixels {
             pixels: Vec<u8>,
@@ -438,11 +439,19 @@ where
         )));
         window.center();
         window.makeKeyAndOrderFront(None);
-        // Deliberately do NOT activate the app at startup: the window
-        // appears without stealing focus (the user switches to it from
-        // the Dock themselves). Fullscreen/key input work once focused;
-        // the 'f' handler activates explicitly because the user is
-        // already interacting with this window then.
+        // Opt-in activation for unattended/FPS runs: without it the window
+        // can sit fully occluded (NSWindowOcclusionStateVisible clear) and
+        // every guest frame is dropped before Metal encode. Default
+        // remains non-activating (no focus steal).
+        if std::env::var_os("XENORA_ACTIVATE_WINDOW").is_some_and(|v| v == "1") {
+            NSApplication::sharedApplication(mtm).activate();
+            eprintln!("[present-window] XENORA_ACTIVATE_WINDOW=1: app activated at startup");
+        }
+        // Deliberately do NOT activate the app at startup by default: the
+        // window appears without stealing focus (the user switches to it
+        // from the Dock themselves). Fullscreen/key input work once
+        // focused; the 'f' handler activates explicitly because the user
+        // is already interacting with this window then.
         // Defer the startup fullscreen toggle to the first loop turn:
         // toggling before the run loop services the window is ignored
         // by AppKit on some macOS versions.
@@ -483,57 +492,100 @@ where
         let worker_closed = Arc::clone(&window_closed);
         let guest_mailbox = Arc::clone(&mailbox);
 
+        // Serializes the guest observers across the owning copy in the
+        // pixel observer below: that copy must not happen under the
+        // mailbox lock (the window thread needs the mailbox lock to
+        // check, drain and fold supersessions), but concurrent guest
+        // calls must still queue in call order rather than in
+        // post-copy mailbox-lock order, as they did when the copy was
+        // under the mailbox lock. The window thread never takes this
+        // lock, so it cannot stall behind a frame copy; on the
+        // production path the loader present is single-threaded and
+        // this lock is uncontended.
+        let submit_lock = Arc::new(Mutex::new(()));
+        let observer_submit_lock = Arc::clone(&submit_lock);
+
         let observer: WindowFrameObserver = Arc::new(move |pixels, width, height, sequence| {
             if worker_closed.load(Ordering::Acquire) {
                 return;
             }
-            {
+            // The `&[u8]` observer contract (the loader presenter seam)
+            // makes this `to_vec` the single unavoidable owning copy:
+            // the queued packet must outlive the caller's borrowed
+            // frame. It runs under the submit lock only, never under
+            // the mailbox lock.
+            let _submit_guard = observer_submit_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let packet = FramePacket::Pixels {
+                pixels: pixels.to_vec(),
+                width,
+                height,
+                sequence,
+            };
+            // Brief mailbox-lock hold: move the packet into the slot
+            // (no clone) and fold a superseded queued packet into the
+            // dropped accounting here, under the lock, as before. The
+            // replaced packet is dropped after the lock is released,
+            // so freeing its frame buffer cannot stall the window
+            // thread either.
+            let replaced = {
                 let mut state = guest_mailbox
                     .0
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let replaced = state.packet.replace(FramePacket::Pixels {
-                    pixels: pixels.to_vec(),
-                    width,
-                    height,
-                    sequence,
-                });
+                let replaced = state.packet.replace(packet);
                 if replaced.is_some() {
                     state.superseded += 1;
                 }
-            }
+                replaced
+            };
+            drop(replaced);
             guest_mailbox.1.notify_all();
         });
 
         // Texture twin of the pixel observer above: same closed check,
-        // same latest-wins slot, same supersession accounting, and the
-        // same notify. The only difference is the payload -- a retained
-        // texture clone (a refcount bump, no texel copy) instead of a
-        // full-frame `to_vec`. Dropping this observer (the legacy
+        // same submit serialization, same latest-wins slot, same
+        // supersession accounting, and the same notify. The only
+        // difference is the payload -- a retained texture clone (a
+        // refcount bump, no texel copy) instead of a full-frame
+        // `to_vec`. Dropping this observer (the legacy
         // `run_with_window_config` wrapper does) simply means no
         // texture packets are ever queued.
         let texture_observer: WindowTextureFrameObserver = {
             let guest_mailbox = Arc::clone(&mailbox);
             let worker_closed = Arc::clone(&window_closed);
+            let texture_submit_lock = Arc::clone(&submit_lock);
             Arc::new(move |texture, width, height, sequence| {
                 if worker_closed.load(Ordering::Acquire) {
                     return;
                 }
-                {
+                // Shared with the pixel observer so a pixel and a
+                // texture packet racing for the single slot still queue
+                // in call order; the retained-texture clone and the
+                // replaced packet's release happen outside the mailbox
+                // lock (see the pixel observer).
+                let _submit_guard = texture_submit_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let packet = FramePacket::Texture {
+                    texture: texture.clone(),
+                    width,
+                    height,
+                    sequence,
+                };
+                let replaced = {
                     let mut state = guest_mailbox
                         .0
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let replaced = state.packet.replace(FramePacket::Texture {
-                        texture: texture.clone(),
-                        width,
-                        height,
-                        sequence,
-                    });
+                    let replaced = state.packet.replace(packet);
                     if replaced.is_some() {
                         state.superseded += 1;
                     }
-                }
+                    replaced
+                };
+                drop(replaced);
                 guest_mailbox.1.notify_all();
             })
         };

@@ -508,6 +508,7 @@ impl GraphicsContext {
             handle: GraphicsHandle,
             width: usize,
             height: usize,
+            pixels: Vec<u8>,
             draws: usize,
             rendered_epoch: u64,
             genuine_draw: bool,
@@ -558,6 +559,7 @@ impl GraphicsContext {
                 handle: plane.resource,
                 width: w,
                 height: h,
+                pixels: r.data.clone(),
                 draws: r.draw_count_since_present,
                 rendered_epoch: r.rendered_epoch,
                 genuine_draw: r.draw_count_since_present > 0
@@ -569,19 +571,115 @@ impl GraphicsContext {
         if self.backend_id != GraphicsBackendId::MetalNative {
             return Err(GraphicsError::NativeMetalRequired);
         }
+        // PHOENIX_V36.8_PRESENT_RESOLVE (experimental, opt-in): the measured
+        // guest shape clears the display plane (draws=0, clear_epoch>0) and
+        // draws the frame into a same-geometry retained target, issuing no
+        // copy/resolve call anywhere in the stream. Present the last
+        // successful in-place draw's pixels for that clear-only plane,
+        // consuming the association exactly once. Any validation failure
+        // falls back to presenting the plane as-is.
+        if std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE").is_some_and(|v| v == "1")
+            && planes.len() == 1
+        {
+            if let Some((src_handle, seq)) = self.phoenix_v36_8_present_source.take() {
+                let snapshot = &snapshots[base_index];
+                let dst = snapshot.handle;
+                let clear_only = snapshot.draws == 0
+                    && self
+                        .resources
+                        .get(&dst)
+                        .is_some_and(|r| r.phoenix_v36_4_clear_epoch > 0);
+                let mut reject: Option<String> = None;
+                let mut raw: Option<Vec<u8>> = None;
+                if !clear_only {
+                    reject = Some("plane not clear-only".to_string());
+                } else if src_handle == dst {
+                    reject = Some("source is the presented plane".to_string());
+                } else {
+                    let checked = self.phoenix_v16_msaa.get(&src_handle).and_then(|entry| {
+                        let fmt =
+                            u32::from_le_bytes(entry.desc.clear[..4].try_into().ok()?);
+                        (entry.phoenix_v36_8_draw_seq == seq
+                            && entry.device == device
+                            && !entry.desc.depth
+                            && fmt == 28
+                            && entry.desc.width == snapshot.width
+                            && entry.desc.height == snapshot.height
+                            && !self.phoenix_v16_msaa.iter().any(|(h, x)| {
+                                *h != src_handle
+                                    && x.device == device
+                                    && x.desc.base == entry.desc.base
+                            }))
+                        .then(|| (entry.token.clone(), entry.desc.samples))
+                    });
+                    match checked {
+                        None => reject = Some("source stale, foreign, or geometry/format mismatch".to_string()),
+                        Some((token, samples)) => {
+                            let callback = if samples > 1 {
+                                self.phoenix_v368_resolve.as_ref()
+                            } else {
+                                self.phoenix_v369_alpha_read.as_ref()
+                            };
+                            match callback {
+                                None => reject = Some("no token readback callback".to_string()),
+                                Some(cb) => match cb(&token) {
+                                    Ok(bytes) if bytes.len() == snapshot.pixels.len() => {
+                                        raw = Some(bytes);
+                                    }
+                                    Ok(bytes) => reject = Some(format!(
+                                        "readback {} bytes != plane {} bytes",
+                                        bytes.len(),
+                                        snapshot.pixels.len()
+                                    )),
+                                    Err(e) => reject = Some(format!("readback failed: {e:?}")),
+                                },
+                            }
+                        }
+                    }
+                }
+                match (raw, reject) {
+                    (Some(bytes), _) => {
+                        if let Some(r) = self.resources.get_mut(&dst) {
+                            r.data.copy_from_slice(&bytes);
+                        }
+                        let snapshot = &mut snapshots[base_index];
+                        snapshot.pixels = bytes.clone();
+                        snapshot.draws += 1;
+                        snapshot.genuine_draw = true;
+                        eprintln!(
+                            "[PHOENIX-V36.8-PRESENT-RESOLVE] dst={dst:?} src={src_handle:?} bytes={} genuine_draw=true; experimental present-time association, no guest copy/resolve call",
+                            bytes.len()
+                        );
+                    }
+                    (None, reject) => eprintln!(
+                        "[PHOENIX-V36.8-PRESENT-RESOLVE-REJECT] dst={dst:?} src={src_handle:?} reason={}; presenting plane as-is",
+                        reject.unwrap_or_else(|| "unknown".to_string())
+                    ),
+                }
+            }
+        }
         let (width, height) = (snapshots[base_index].width, snapshots[base_index].height);
-        let overlays: Vec<(usize, usize, &[u8])> = snapshots
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != base_index)
-            .map(|(_, snapshot)| (snapshot.width, snapshot.height, self.resources[&snapshot.handle].data.as_slice()))
-            .collect();
-        let pixels = compose_present_planes(
-            width,
-            height,
-            &self.resources[&snapshots[base_index].handle].data,
-            &overlays,
-        )?;
+        // Single-plane presents skip compose_present_planes' base.to_vec()
+        // clone (~33MB/frame at 4K): take the snapshot pixels directly.
+        // The snapshot is taken after the opt-in present-resolve above, so
+        // a resolved frame presents the resolved bytes; multi-plane
+        // composition reads the same snapshots.
+        let pixels = if snapshots.len() == 1 {
+            std::mem::take(&mut snapshots[base_index].pixels)
+        } else {
+            let overlays: Vec<(usize, usize, &[u8])> = snapshots
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != base_index)
+                .map(|(_, snapshot)| (snapshot.width, snapshot.height, snapshot.pixels.as_slice()))
+                .collect();
+            compose_present_planes(
+                width,
+                height,
+                &snapshots[base_index].pixels,
+                &overlays,
+            )?
+        };
         let total_draws = snapshots
             .iter()
             .fold(0usize, |acc, snapshot| acc.saturating_add(snapshot.draws));
@@ -598,19 +696,28 @@ impl GraphicsContext {
             )?;
         self.phoenix_v36_5_presented_draw |= genuine_draw;
         if std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT").is_some_and(|v| v == "1") {
-            let mut hash = 0xcbf29ce484222325u64;
-            let mut varied = false;
-            if let Some(first) = pixels.get(..4) {
-                for p in pixels.chunks_exact(4) {
-                    varied |= p != first;
-                    for &b in p {
-                        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            // Sampled: the serial FNV walk over a 4K frame costs tens of ms
+            // on the guest thread (measured in the traced maintainer run).
+            // Hash seq 1 and every 120th frame; skipped frames say so.
+            if seq == 1 || seq % 120 == 0 {
+                let mut hash = 0xcbf29ce484222325u64;
+                let mut varied = false;
+                if let Some(first) = pixels.get(..4) {
+                    for p in pixels.chunks_exact(4) {
+                        varied |= p != first;
+                        for &b in p {
+                            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                        }
                     }
                 }
+                eprintln!(
+                    "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws}"
+                );
+            } else {
+                eprintln!(
+                    "[PHOENIX-V36.8-FRAME-CONTENT] hash=sampled-skip varied_pixels=unknown draws={total_draws}"
+                );
             }
-            eprintln!(
-                "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws}"
-            );
         }
         eprintln!(
             "[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={total_draws}"

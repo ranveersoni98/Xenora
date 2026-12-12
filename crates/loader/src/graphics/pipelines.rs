@@ -47,6 +47,8 @@ impl GraphicsContext {
             phoenix_v369_alpha_read: None,
             phoenix_v370_bgra_write: None,
             phoenix_v368_resolve: None,
+            phoenix_v36_8_draw_seq: 0,
+            phoenix_v36_8_present_source: None,
             provisioned_dxil: None,
             rdna2_pipelines: HashMap::new(),
             rdna2_pipelines_version: 0,
@@ -221,7 +223,14 @@ impl GraphicsContext {
         if desc.base == 0
             || desc.bytes == 0
             || desc.bytes > 128 * 1024 * 1024
-            || desc.base % 65536 != 0
+            // PHOENIX_V79_PLACED_LINEAR0X100_SUBALIGN (factory side): single-
+            // sample placements only need the 0x100 alignment our Alloc2X
+            // service promised for linear layout word 0x100 (witness fmt41
+            // at base%64K=0x800); multisample placements keep 64 KiB. Guest
+            // VA alignment is accounting metadata here — alias/overlap and
+            // budget checks below are alignment-independent.
+            || (desc.samples == 1 && desc.base % 0x100 != 0)
+            || (desc.samples > 1 && desc.base % 65536 != 0)
             || !matches!(desc.samples, 1 | 2 | 4 | 8)
             || desc.mip_levels == 0
             || desc.mip_levels > 16
@@ -282,9 +291,45 @@ impl GraphicsContext {
                 token,
                 state: ResourceStates(0xc0),
                 phoenix_v368_clear_mask: 0,
+                phoenix_v36_8_draw_seq: 0,
             },
         );
         Ok(handle)
+    }
+    // PHOENIX_V79_PLACED_LINEAR0X100_SRVBASE: Slot70 RawSrvX views of
+    // placed linear textures carry base=0 in the view (the guest VA lives
+    // only in the placement registry). Resolve by exact (device, extent,
+    // format, mip_levels) match over single-sample placed entries. The
+    // guest re-registers identical textures at new VAs and views each
+    // immediately after placing it (run4 witness: second identical fmt41
+    // placement), so ambiguity resolves to the most recently created
+    // entry (highest handle id); absent matches resolve to None.
+    pub(crate) fn phoenix_v79_resolve_placed_texture_base(
+        &self,
+        device: GraphicsHandle,
+        width: u64,
+        height: u32,
+        format: u32,
+        mip_levels: u32,
+    ) -> Option<u64> {
+        let mut found: Option<(u32, u64)> = None;
+        for (handle, entry) in &self.phoenix_v16_msaa {
+            if entry.device != device
+                || entry.desc.depth
+                || entry.desc.samples != 1
+                || u32::from_le_bytes(entry.desc.clear[..4].try_into().unwrap()) != format
+                || entry.desc.width as u64 != width
+                || entry.desc.height != height as usize
+                || entry.desc.mip_levels != mip_levels
+            {
+                continue;
+            }
+            let id = handle.id;
+            if found.is_none_or(|(best, _)| id > best) {
+                found = Some((id, entry.desc.base));
+            }
+        }
+        found.map(|(_, base)| base)
     }
     /// Retain a typed view of an existing multisample allocation. The renderer
     /// must explicitly bind a multisample texture; ordinary sampling rejects it.
@@ -1855,6 +1900,18 @@ impl GraphicsContext {
             Ok(buf)
         };
         let mut bytes = read_extent(extent.min(ROOT_PREFIX_CAP))?;
+        if std::env::var_os("XENORA_DIAG_DRAW_PACKET").is_some_and(|v| v == "1") {
+            static DIAG_PKT_N: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let n = DIAG_PKT_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 3 || n == 300 {
+                eprintln!(
+                    "[PHOENIX-DIAG-DRAW-PACKET] n={n} address={address:#x} source={handle:?} offset={offset} extent={extent} read={} prefix={:02x?}",
+                    bytes.len(),
+                    &bytes[..bytes.len().min(128)]
+                );
+            }
+        }
         if v36::validate_extents_with_address(
             &plan.code,
             &plan.stage,
@@ -2001,9 +2058,59 @@ impl GraphicsContext {
             st.rendered_output = None;
             st.draw_count += 1;
             st.phoenix_v18_attachment_work = true;
+            // PHOENIX_V36.8_PRESENT_RESOLVE stamp: record this successful
+            // in-place draw for present-time association (presentation.rs).
+            // Only stamped after the renderer succeeded and the draw-time
+            // span/format validation above passed.
+            self.phoenix_v36_8_draw_seq = self.phoenix_v36_8_draw_seq.saturating_add(1);
+            let draw_seq = self.phoenix_v36_8_draw_seq;
+            if let Some(entry) = self.phoenix_v16_msaa.get_mut(&target_handle) {
+                entry.phoenix_v36_8_draw_seq = draw_seq;
+            }
+            self.phoenix_v36_8_present_source = Some((target_handle, draw_seq));
             eprintln!(
                 "[PHOENIX-V36.6-RGBA-DRAW] vertices={count} bytes={total} native=true in_place=true target={target_handle:?} base={base:#x}"
             );
+            if std::env::var_os("XENORA_DIAG_DRAW_CONTENT").is_some_and(|v| v == "1") {
+                static DIAG_N: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let n = DIAG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 4 {
+                    // Samples=1 retained tokens read back through the
+                    // phoenix_v370_read_color callback (alpha_read slot);
+                    // the V36.8 resolve callback demands samples > 1.
+                    match self.phoenix_v369_alpha_read.as_ref() {
+                        Some(cb) => match cb(&token) {
+                            Ok(raw) => {
+                                let mut hash = 0xcbf29ce484222325u64;
+                                let mut varied = false;
+                                let mut nonzero = 0usize;
+                                if let Some(first) = raw.get(..4) {
+                                    for p in raw.chunks_exact(4) {
+                                        varied |= p != first;
+                                        nonzero += usize::from(p.iter().any(|&b| b != 0));
+                                        for &b in p {
+                                            hash = (hash ^ u64::from(b))
+                                                .wrapping_mul(0x100000001b3);
+                                        }
+                                    }
+                                }
+                                eprintln!(
+                                    "[PHOENIX-DIAG-DRAW-CONTENT] n={n} target={target_handle:?} hash={hash:016x} varied={varied} nonzero_texels={nonzero} first_texel={first:?} bytes={}",
+                                    raw.len(),
+                                    first = raw.get(..4),
+                                );
+                            }
+                            Err(e) => eprintln!(
+                                "[PHOENIX-DIAG-DRAW-CONTENT] n={n} target={target_handle:?} readback rejected: {e:?}"
+                            ),
+                        },
+                        None => eprintln!(
+                            "[PHOENIX-DIAG-DRAW-CONTENT] n={n} target={target_handle:?} no resolve callback"
+                        ),
+                    }
+                }
+            }
             return Ok(());
         }
         // Preserve the native BGRA attachment and load it directly, without

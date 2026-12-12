@@ -543,17 +543,31 @@ fn cxxviii_create_placed_resource_x(
         && phoenix_v79_placed_linear_0x100_shape(&raw, a.r9)
     {
         let base56: &[u8; 56] = raw[..56].try_into().unwrap();
-        if let Some((size, align)) = phoenix_v11_shape(base56)
-            .filter(|(size, align)| *align == 65536 && *size > 0 && *size <= 128 * 1024 * 1024)
-        {
-            if a.rdx % 65536 != 0
+        if let Some((size, align)) = phoenix_v11_shape(base56).filter(|(size, align)| {
+            *size > 0
+                && *size <= 128 * 1024 * 1024
+                && align.is_power_of_two()
+                && *align <= 65536
+        }) {
+            // PHOENIX_V79_PLACED_LINEAR0X100_SUBALIGN: with XG experimental
+            // on, phoenix_v11_shape sizes this class through the linear
+            // surface computer, which returns alignment 0x100 — the same
+            // alignment our Alloc2X service promised the guest. The old
+            // align==65536 filter therefore never admitted the class and
+            // the guest worker trapped on the failure path with INT3
+            // (maintainer witness: fmt41 128x72/7mip at va%64K=0x800).
+            // Placement now requires only the shape-promised alignment;
+            // backing existence (physical span or sparse backing) and the
+            // out-overlap check are unchanged and still required.
+            if a.rdx % align != 0
                 || overlaps(a.rdx, size)
                 || (!m.cxxviii_is_physical_span(a.rdx, size)
                     && m.clxxvii_sparse_backing(a.rdx, size).is_none())
             {
                 eprintln!(
-                    "[sparse-contract] placed-linear0x100-reject base={:#x} bytes={size:#x} aligned64k={} overlaps_out={} physical={} sparse_backing={}",
+                    "[sparse-contract] placed-linear0x100-reject base={:#x} bytes={size:#x} align={align:#x} aligned_shape={} aligned64k={} overlaps_out={} physical={} sparse_backing={}",
                     a.rdx,
+                    a.rdx % align == 0,
                     a.rdx % 65536 == 0,
                     overlaps(a.rdx, size),
                     m.cxxviii_is_physical_span(a.rdx, size),

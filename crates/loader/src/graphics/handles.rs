@@ -922,6 +922,7 @@ struct RequiredTableBinding {
 /// COM root signatures may be empty or contain root constants / CBV / UAV tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootSignature {
+    preserve_equal_com_layout: bool,
     /// The device that created this root signature.
     device: GraphicsHandle,
     model: Rts0RootSignature,
@@ -1036,6 +1037,7 @@ impl RootSignature {
             // Codec validates structure; do not infer an executable binding
             // from the legacy t0/s0 authored path for static-sampler signatures.
             return Ok(Self {
+                preserve_equal_com_layout: !require_textured_pair,
                 device,
                 model,
                 srv: None,
@@ -1156,6 +1158,7 @@ impl RootSignature {
             sampler = None;
         }
         Ok(Self {
+            preserve_equal_com_layout: !require_textured_pair,
             device,
             model,
             srv,

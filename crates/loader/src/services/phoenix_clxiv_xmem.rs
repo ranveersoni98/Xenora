@@ -99,8 +99,20 @@ pub(super) fn hooks(m: &GuestMemory) -> Result<Option<(u64, u64)>, ExitReason> {
     }
 }
 
-// Same bounded synthetic fallback allocation model as the old plain handler.
-fn default_alloc(state: &ServicesState, m: &mut GuestMemory, size: u64) -> u64 {
+/// `XMemAlloc` attribute alignment: log2 in bits 24-28, with the
+/// allocator-default 16-byte floor for codes below 4 (the reference
+/// model's decode, also used by the plain handlers in registration.rs).
+fn xmem_hook_alignment(attributes: u64) -> u64 {
+    1u64 << ((attributes >> 24) & 0x1f).max(4)
+}
+
+/// Same bounded synthetic fallback allocation model as the old plain
+/// handler, plus the attribute placement the plain handlers honour:
+/// alignment above one page goes through the aligned arena search and
+/// bit 33 places the block below 4 GiB. Every failure returns null
+/// (0), never a trap, so the guest sees an allocation failure it can
+/// handle.
+fn default_alloc(state: &ServicesState, m: &mut GuestMemory, size: u64, attributes: u64) -> u64 {
     let Some(n) = usize::try_from(size)
         .ok()
         .and_then(|n| n.checked_add(4095))
@@ -109,6 +121,28 @@ fn default_alloc(state: &ServicesState, m: &mut GuestMemory, size: u64) -> u64 {
     else {
         return 0;
     };
+    if attributes & (1 << 33) != 0 {
+        let Ok(base) = m.find_free_span(
+            n as u64,
+            0x1_0000,
+            0x1_0000_0000,
+            xmem_hook_alignment(attributes),
+        ) else {
+            return 0;
+        };
+        return m
+            .map_xmem_allocation(base, n, MemoryPermissions::READ_WRITE)
+            .unwrap_or(0);
+    }
+    if xmem_hook_alignment(attributes) > 4096 {
+        return m
+            .map_xmem_allocation_aligned(
+                n,
+                MemoryPermissions::READ_WRITE,
+                xmem_hook_alignment(attributes),
+            )
+            .unwrap_or(0);
+    }
     let Ok(base) = state
         .next_alloc_addr
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |at| {
@@ -159,19 +193,32 @@ impl CallbackTask for Pending {
         if teb != self.teb {
             return Err(LIMIT);
         }
-        let mut s = self.shared.lock().map_err(|_| LIMIT)?;
+        // A poisoned bookkeeping lock or a hook result Xenora cannot
+        // record is an allocation failure the guest must see as null,
+        // not a trap of its thread. The same applies to a void free of
+        // an untracked pointer: the guest hook already ran, so only
+        // Xenora's bookkeeping missed it.
+        let Ok(mut s) = self.shared.lock() else {
+            return Ok(CallbackStep::Return(0));
+        };
         match self.action {
             Action::Alloc { bytes, free } => {
                 if value != 0 {
-                    m.validate_access(value, bytes, "write")
-                        .map_err(ExitReason::MemoryFault)?;
-                    let end = value.checked_add(bytes as u64).ok_or(LIMIT)?;
-                    if s.live.len() >= MAX_LIVE
-                        || s.live
-                            .iter()
-                            .any(|(&p, v)| p < end && value < p.saturating_add(v.bytes as u64))
-                    {
-                        return Err(LIMIT);
+                    let rejected = value
+                        .checked_add(bytes as u64)
+                        .map(|end| {
+                            m.validate_access(value, bytes, "write").is_err()
+                                || s.live.len() >= MAX_LIVE
+                                || s.live.iter().any(|(&p, v)| {
+                                    p < end && value < p.saturating_add(v.bytes as u64)
+                                })
+                        })
+                        .unwrap_or(true);
+                    if rejected {
+                        eprintln!(
+                            "[CLXIV] XMemAlloc hook result unusable value={value:#x} size={bytes:#x}; returning null"
+                        );
+                        return Ok(CallbackStep::Return(0));
                     }
                     s.live.insert(value, Live { bytes, free });
                 }
@@ -179,8 +226,11 @@ impl CallbackTask for Pending {
                 Ok(CallbackStep::Return(value))
             }
             Action::Free { ptr } => {
-                s.live.remove(&ptr).ok_or(LIMIT)?;
-                eprintln!("[CLXIV] XMemFree hook completed ptr={ptr:#x}");
+                if s.live.remove(&ptr).is_some() {
+                    eprintln!("[CLXIV] XMemFree hook completed ptr={ptr:#x}");
+                } else {
+                    eprintln!("[CLXIV] XMemFree hook untracked ptr={ptr:#x} ignored");
+                }
                 Ok(CallbackStep::Return(0))
             }
         }
@@ -202,12 +252,25 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return Ok(CallbackStart::Return(0));
         }
         let Some((entry, free)) = hooks(m)? else {
-            return Ok(CallbackStart::Return(default_alloc(&host, m, a.rcx)));
+            return Ok(CallbackStart::Return(default_alloc(
+                &host, m, a.rcx, a.rdx,
+            )));
         };
-        let bytes = usize::try_from(a.rcx).map_err(|_| LIMIT)?;
-        let mut st = s.lock().map_err(|_| LIMIT)?;
+        // Allocation failures (unrepresentable size, full live table, a
+        // callback already pending on this thread, a poisoned lock)
+        // return null rather than trapping the guest thread.
+        let Ok(bytes) = usize::try_from(a.rcx) else {
+            return Ok(CallbackStart::Return(0));
+        };
+        let Ok(mut st) = s.lock() else {
+            return Ok(CallbackStart::Return(0));
+        };
         if st.live.len() >= MAX_LIVE || !st.busy.insert(teb) {
-            return Err(LIMIT);
+            eprintln!(
+                "[CLXIV] XMemAlloc hook unavailable size={:#x} attr={:#x}; returning null",
+                a.rcx, a.rdx
+            );
+            return Ok(CallbackStart::Return(0));
         }
         eprintln!(
             "[CLXIV] XMemAlloc hook entry={entry:#x} size={:#x} attr={:#x} teb={teb:#x}",
@@ -225,17 +288,26 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     });
     registry.attach_phoenix_callback("xmem.dll", "XMemFree", move |a, teb, m, _| {
         let ptr = a.rcx;
-        let mut st = shared.lock().map_err(|_| LIMIT)?;
+        // Freeing null is a no-op, as in the reference model.
+        if ptr == 0 {
+            return Ok(CallbackStart::Return(0));
+        }
+        let Ok(mut st) = shared.lock() else {
+            return Ok(CallbackStart::Return(0));
+        };
         let Some(live) = st.live.get(&ptr).copied() else {
             // Direct Default allocations retain their original owner.
-            return if m.release_xmem_allocation(ptr) {
-                Ok(CallbackStart::Return(0))
-            } else {
-                Err(LIMIT)
-            };
+            // A pointer neither table owns is ignored (void return)
+            // instead of trapping the guest thread.
+            if m.release_xmem_allocation(ptr) {
+                return Ok(CallbackStart::Return(0));
+            }
+            eprintln!("[CLXIV] XMemFree untracked ptr={ptr:#x} ignored");
+            return Ok(CallbackStart::Return(0));
         };
         if !st.busy.insert(teb) {
-            return Err(LIMIT);
+            eprintln!("[CLXIV] XMemFree hook busy ptr={ptr:#x} ignored");
+            return Ok(CallbackStart::Return(0));
         }
         eprintln!(
             "[CLXIV] XMemFree hook entry={:#x} ptr={ptr:#x} attr={:#x}",
@@ -331,5 +403,88 @@ mod tests {
             CallbackStep::Return(0)
         ));
         assert!(shared.lock().unwrap().live.is_empty());
+    }
+
+    #[test]
+    fn phoenix_clxiv_hook_alignment_decodes_like_reference() {
+        assert_eq!(xmem_hook_alignment(0), 16);
+        assert_eq!(xmem_hook_alignment(4 << 24), 16);
+        assert_eq!(xmem_hook_alignment(12 << 24), 4096);
+        assert_eq!(xmem_hook_alignment(16 << 24), 65_536);
+        assert_eq!(xmem_hook_alignment(21 << 24), 2 * 1024 * 1024);
+        // Object-type and 32-bit fields do not leak into alignment.
+        assert_eq!(xmem_hook_alignment((7 << 29) | (1 << 33)), 16);
+    }
+
+    #[test]
+    fn phoenix_clxiv_default_alloc_honours_alignment_and_32bit() {
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::services::MockClock::new(0),
+        )));
+        let mut m = GuestMemory::new();
+        assert_eq!(default_alloc(&state, &mut m, 0, 0), 0);
+        assert_eq!(default_alloc(&state, &mut m, u64::MAX, 0), 0);
+        let aligned = default_alloc(&state, &mut m, 0x1000, 16 << 24);
+        assert!(aligned != 0 && aligned % 65_536 == 0, "{aligned:#x}");
+        let low = default_alloc(&state, &mut m, 0x1000, (16 << 24) | (1 << 33));
+        assert!(
+            low >= 0x1_0000 && low < 0x1_0000_0000 && low % 65_536 == 0,
+            "{low:#x}"
+        );
+        // Default alignment keeps the sequential bump placement.
+        assert_eq!(default_alloc(&state, &mut m, 0x1000, 0), 0x2_0000_0000);
+    }
+
+    #[test]
+    fn phoenix_clxiv_hook_failures_return_null_instead_of_trapping() {
+        let mut m = image();
+        let shared: Shared = Arc::default();
+        shared.lock().unwrap().live.insert(
+            0x12340800,
+            Live {
+                bytes: 4096,
+                free: 0x1000,
+            },
+        );
+        // A hook result overlapping a live block is an allocation
+        // failure (null), not a guest trap; the live table is unchanged.
+        let mut overlap = Pending {
+            shared: shared.clone(),
+            teb: 7,
+            action: Action::Alloc {
+                bytes: 64,
+                free: 0x1000,
+            },
+        };
+        assert!(matches!(
+            overlap.resume(0x12340800, 7, &mut m).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        assert_eq!(shared.lock().unwrap().live.len(), 1);
+        // A hook result outside guest memory is likewise null.
+        let mut bogus = Pending {
+            shared: shared.clone(),
+            teb: 7,
+            action: Action::Alloc {
+                bytes: 64,
+                free: 0x1000,
+            },
+        };
+        assert!(matches!(
+            bogus.resume(0x7777_0000, 7, &mut m).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        // Freeing an untracked pointer through the hook bookkeeping is
+        // a tolerated void no-op, and the live block survives it.
+        let mut untracked = Pending {
+            shared: shared.clone(),
+            teb: 7,
+            action: Action::Free { ptr: 0x12340900 },
+        };
+        assert!(matches!(
+            untracked.resume(0, 7, &mut m).unwrap(),
+            CallbackStep::Return(0)
+        ));
+        assert_eq!(shared.lock().unwrap().live.len(), 1);
     }
 }

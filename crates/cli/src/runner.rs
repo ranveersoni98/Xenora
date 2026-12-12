@@ -306,9 +306,13 @@ fn install_asset_snapshot(state: &ServicesState) -> Result<(), Box<dyn Error>> {
 // the reference runtime mounting the whole title tree at `G:` (its
 // `run.rs` mounts the title directory and resolves guest paths beneath
 // it). Xenora instead admits explicit host descriptors up front: every
-// regular `.rpf`/`.bik` beneath the selected root is keyed by its
+// regular `.rpf`/`.bik`/`.bk2` beneath the selected root is keyed by its
 // root-relative guest path (`data\levels.rpf`, `movies\intro.bik`; a root
-// file keeps its bare name). Symlinks and non-regular files are not
+// file keeps its bare name). The `.bk2` extension joins the Bink 1
+// `.bik` because the reference runtime's movie check recognises both
+// (`is_bink_video_wide` in its files module): Bink2 titles name their
+// movies `.bk2`, and skipping the extension would leave such a tree
+// with no admitted movie at all. Symlinks and non-regular files are not
 // followed, and no guest path is ever concatenated with a host path.
 // Descriptors are opened once, read-only; data is fetched by the existing
 // bounded ReadFile. The count mirrors the loader drive's file limit; the
@@ -326,6 +330,17 @@ fn asset_stream_guest_key(relative: &Path) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join("\\"))
+}
+
+/// The first key whose Unicode case fold was already seen, if any. Host
+/// keys keep their case (the loader folds them when admitting), so two
+/// host entries differing only by case — possible on a case-sensitive
+/// host filesystem — name one guest file. Detecting the collision at
+/// collection time fails the run before any descriptor is admitted,
+/// instead of aborting part-way through installation.
+fn case_folded_duplicate<'a>(keys: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = std::collections::BTreeSet::new();
+    keys.find(|key| !seen.insert(key.to_lowercase()))
 }
 
 fn collect_asset_streams(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
@@ -354,11 +369,11 @@ fn collect_asset_streams(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn 
                 continue;
             };
             let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(".rpf") && !lower.ends_with(".bik") {
+            if !lower.ends_with(".rpf") && !lower.ends_with(".bik") && !lower.ends_with(".bk2") {
                 continue;
             }
             if archives.len() >= MAX_ASSET_STREAMS {
-                return Err("too many recursive RPF/BIK archives".into());
+                return Err("too many recursive RPF/BIK/BK2 archives".into());
             }
             let Ok(relative) = path.strip_prefix(root) else {
                 continue;
@@ -370,6 +385,11 @@ fn collect_asset_streams(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn 
         }
     }
     archives.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(duplicate) = case_folded_duplicate(archives.iter().map(|(key, _)| key.as_str())) {
+        return Err(
+            format!("duplicate asset stream guest key after case folding: {duplicate:?}").into(),
+        );
+    }
     Ok(archives)
 }
 
@@ -388,7 +408,7 @@ fn install_asset_streams(state: &ServicesState) -> Result<(), Box<dyn Error>> {
     }
     let archives = collect_asset_streams(&root)?;
     if archives.is_empty() {
-        return Err("no regular RPF/BIK archives found at stream root".into());
+        return Err("no regular RPF/BIK/BK2 archives found at stream root".into());
     }
     let mut total = 0u64;
     for (name, path) in archives {
@@ -2927,6 +2947,8 @@ mod tests {
             "data/levels.rpf",
             "movies/intro.bik",
             "movies/nested/deep.BIK",
+            "movies/clip.bk2",
+            "movies/clip2.BK2",
             "data/ignored.txt",
         ] {
             std::fs::write(root.join(relative), b"x").unwrap();
@@ -2940,10 +2962,30 @@ mod tests {
             keys,
             [
                 "data\\levels.rpf",
+                "movies\\clip.bk2",
+                "movies\\clip2.BK2",
                 "movies\\intro.bik",
                 "movies\\nested\\deep.BIK",
                 "root.rpf",
             ]
+        );
+    }
+
+    #[test]
+    fn case_folded_duplicate_detects_keys_differing_only_by_case() {
+        use super::case_folded_duplicate;
+        assert_eq!(
+            case_folded_duplicate(["a\\b.rpf", "c.rpf"].into_iter()),
+            None
+        );
+        assert_eq!(
+            case_folded_duplicate(["Movies\\Intro.bik", "movies\\intro.BIK"].into_iter()),
+            Some("movies\\intro.BIK")
+        );
+        // The fold is the loader's Unicode lowercase, not ASCII-only.
+        assert_eq!(
+            case_folded_duplicate(["FÜNF.rpf", "fünf.rpf"].into_iter()),
+            Some("fünf.rpf")
         );
     }
 }

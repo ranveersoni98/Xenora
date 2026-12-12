@@ -13,7 +13,10 @@ struct RenderFenceState {
     failed: bool,
 }
 
-struct EventCommand(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
+struct EventCommand(
+    Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    std::sync::Arc<CompletionSignal>,
+);
 
 /// One-shot completion rendezvous for a single [`MetalRenderFence::finish`]
 /// wait. The Metal completion handler holds only a weak reference, so after a
@@ -171,19 +174,9 @@ impl MetalRenderFence {
     fn event_command(
         queue: &ProtocolObject<dyn MTLCommandQueue>,
     ) -> Result<EventCommand, MetalError> {
-        queue
+        let command = queue
             .commandBuffer()
-            .map(EventCommand)
-            .ok_or_else(|| MetalError::new("render fence commandBuffer", "allocation failed"))
-    }
-
-    fn finish(command: &EventCommand, timeout: Duration) -> Result<(), MetalError> {
-        let started = Instant::now();
-        let status = command.0.status();
-        if super::is_terminal(status) {
-            return check_command_status(&command.0, status);
-        }
-
+            .ok_or_else(|| MetalError::new("render fence commandBuffer", "allocation failed"))?;
         let signal = std::sync::Arc::new(CompletionSignal::new());
         let handler_signal = std::sync::Arc::downgrade(&signal);
         let handler =
@@ -192,23 +185,16 @@ impl MetalRenderFence {
                     signal.mark_completed();
                 }
             });
-        // SAFETY: `handler` matches `MTLCommandBufferHandler` exactly and
-        // captures only a `Weak<CompletionSignal>`. Metal copies and retains
-        // the block until completion (the same pattern as
-        // `addPresentedHandler` in presentation.rs). These buffers are
-        // created privately by `event_command` and already committed; no
-        // other code registers a completion handler on them, and the SDK
-        // documents this as *adding* a block, so a retry after a timeout
-        // adds a second handler whose predecessor holds a dead weak
-        // reference and is a no-op when invoked.
-        unsafe {
-            command
-                .0
-                .addCompletedHandler(block2::RcBlock::as_ptr(&handler))
-        };
+        // SAFETY: Metal copies this block before commit. Its weak reference
+        // cannot keep a retired command alive. All retries wait on the same
+        // one-shot signal, including if completion precedes the first wait.
+        unsafe { command.addCompletedHandler(block2::RcBlock::as_ptr(&handler)) };
+        Ok(EventCommand(command, signal))
+    }
 
-        // Close the lost-wakeup race: a completion between the status check
-        // above and handler registration may never invoke the new handler.
+    fn finish(command: &EventCommand, timeout: Duration) -> Result<(), MetalError> {
+        let started = Instant::now();
+        let signal = &command.1;
         let status = command.0.status();
         if super::is_terminal(status) {
             return check_command_status(&command.0, status);

@@ -3,10 +3,12 @@
 //! See microsoftconnect/GameInput include/v0/GameInput.h.
 use super::xinput::{XInputConnection, XInputHistoryError, XInputPublication};
 use super::{ServicesState, XInputControllerState};
-use crate::cpu::ExitReason;
-use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
+use crate::cpu::{CpuState, ExitReason};
+use crate::imports::{
+    CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args,
+};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const DLL: &str = "gameinput.dll";
@@ -217,6 +219,11 @@ struct CallbackReg {
     stopped: bool,
     /// Specific-device filter from registration (`rdx`): 0 = any device.
     device: u64,
+    /// Input-kind mask from registration (`r8`, slot 9 only; 0 for the
+    /// reading/guide/layout slots, which are never delivered).
+    kind: u32,
+    /// Desired-status mask from registration (`r9`, slot 9 only).
+    status: u32,
 }
 
 #[derive(Default)]
@@ -225,6 +232,18 @@ struct InputState {
     refs: u32,
     next: u64,
     callbacks: BTreeMap<u64, CallbackReg>,
+    /// Deliveries queued for lazy flush at the next GameInput service
+    /// entry: async/sync-extra enumeration events and connect/disconnect
+    /// transitions, in the order they were produced.
+    pending: VecDeque<DeviceDelivery>,
+    /// A slot-9 registration has adopted the fallback stand-in mode:
+    /// whenever no real pad publication exists, a neutral fallback pad
+    /// is kept published (unless slot 0 is host-driven; see
+    /// `xinput_ensure_fallback_publication`).
+    fallback_standin: bool,
+    /// Connected-set snapshot from the last transition poll:
+    /// key (real slot 0..4, fallback stand-in = key 4) -> device address.
+    known_connected: BTreeMap<usize, u64>,
     focus: u32,
     next_device_tag: u64,
     readings: BTreeMap<u64, Reading>,
@@ -503,6 +522,11 @@ fn register_devices(
                     }
                     Ok(device.info)
                 }
+                // DeviceGetDeviceStatus: a connected device reports
+                // Connected|InputEnabled (0x3), a disconnected one 0.
+                // Verified against the reference emulator's device
+                // status, which returns exactly those bits — it sets
+                // no input-synchronized bit, and neither do we.
                 4 => Ok(
                     match device.kind {
                         // The keyboard device is always connected.
@@ -561,7 +585,7 @@ fn keyboard_keys(host: &ServicesState) -> Vec<[u8; KEY_STATE_BYTES]> {
     const X: u16 = 0x4000;
     const Y: u16 = 0x8000;
     let mut keys = Vec::new();
-    let mut held = |bit: u16, scan: u32, vk: u8, keys: &mut Vec<[u8; KEY_STATE_BYTES]>| {
+    let held = |bit: u16, scan: u32, vk: u8, keys: &mut Vec<[u8; KEY_STATE_BYTES]>| {
         if pad.buttons & bit != 0 {
             keys.push(key_record(scan, vk));
         }
@@ -1011,23 +1035,266 @@ fn publish_keyboard_reading(
     Ok(0)
 }
 
-/// A device-connect delivery computed at callback registration: invoke
-/// the guest callback once with (token, context, device, timestamp,
-/// current=CONNECTED, previous=0) — the measured guest dereferences the
-/// device argument in r8 (see attach site).
+/// A device-callback delivery computed at registration or by a
+/// connect/disconnect transition poll: invoke the guest callback with
+/// (token, context, device, timestamp, current, previous) — the
+/// measured guest dereferences the device argument in r8.
 struct DeviceDelivery {
     callback: u64,
     token: u64,
     context: u64,
     device: u64,
     timestamp: u64,
+    current: u64,
+    previous: u64,
 }
 
-struct GameInputDeviceCallbackTask {
+const STATUS_CONNECTED_BOTH: u64 = 0x3;
+/// Snapshot key for the fallback stand-in pad, ordered after the real
+/// host pad slots 0..4 (the reference emulator's fallback device sits
+/// after its four host pads).
+const FALLBACK_KEY: usize = 4;
+
+/// How a slot-9 registration's enumeration mode is delivered, matching
+/// the reference emulator: 0 = none, 1 = async (the enumeration events
+/// are queued and delivered at the next service entry), any other
+/// nonzero value = synchronous on the registering thread (first event
+/// inline; in this loader the extra per-device events are queued for
+/// the next entry because one `CallbackStart::Call` carries one call).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnumerationMode {
+    None,
+    Async,
+    Sync,
+}
+
+fn enumeration_mode(mode: u32) -> EnumerationMode {
+    match mode {
+        0 => EnumerationMode::None,
+        1 => EnumerationMode::Async,
+        _ => EnumerationMode::Sync,
+    }
+}
+
+/// `(current, previous)` status pair for a connect/disconnect event.
+fn transition_status(connected: bool) -> (u64, u64) {
+    if connected {
+        (STATUS_CONNECTED_BOTH, 0)
+    } else {
+        (0, STATUS_CONNECTED_BOTH)
+    }
+}
+
+/// Ordered connect/disconnect diff between the last observed connected
+/// key set and the current one: `(key, connected)` ascending by key.
+fn transition_diff(known: &BTreeSet<usize>, current: &BTreeSet<usize>) -> Vec<(usize, bool)> {
+    known
+        .union(current)
+        .copied()
+        .filter(|key| known.contains(key) != current.contains(key))
+        .map(|key| (key, current.contains(&key)))
+        .collect()
+}
+
+/// Poll transition bookkeeping at a GameInput service entry: maintain
+/// the fallback stand-in lifecycle, diff the connected set against the
+/// last snapshot, and queue one delivery per connect/disconnect for
+/// every live slot-9 registration whose kind/device/status filters
+/// match. Background bookkeeping: a device allocation failure skips
+/// that slot for this poll (retried at the next entry) instead of
+/// failing the guest's unrelated service call.
+fn poll_transitions(
+    s: &mut InputState,
+    host: &ServicesState,
+    m: &mut GuestMemory,
+    vtables: &Vtables,
+) {
+    let mut publications = host.xinput_publications();
+    if s.fallback_standin {
+        if publications.iter().any(|p| !p.fallback) {
+            // A real pad supersedes the stand-in: withdraw it so the
+            // diff below reports its disconnect after the real connect.
+            if publications.iter().any(|p| p.fallback) {
+                host.xinput_clear_fallback_publication();
+                publications.retain(|p| !p.fallback);
+            }
+        } else if publications.is_empty() {
+            // The last real pad disconnected (or the stand-in was
+            // host-cleared): bring the stand-in back if slot 0 is not
+            // host-driven, mirroring "fallback iff no pad".
+            if host.xinput_ensure_fallback_publication().is_some() {
+                publications = host.xinput_publications();
+            }
+        }
+    }
+    let current: Vec<(usize, XInputConnection)> = publications
+        .iter()
+        .map(|p| {
+            (
+                if p.fallback {
+                    FALLBACK_KEY
+                } else {
+                    p.connection.slot()
+                },
+                p.connection,
+            )
+        })
+        .collect();
+    let current_keys: BTreeSet<usize> = current.iter().map(|&(key, _)| key).collect();
+    let known_keys: BTreeSet<usize> = s.known_connected.keys().copied().collect();
+    let changes = transition_diff(&known_keys, &current_keys);
+    if changes.is_empty() {
+        return;
+    }
+    let now = host.clock.performance_count() / 10;
+    let mut new_known: BTreeMap<usize, u64> = BTreeMap::new();
+    for (&key, &address) in &s.known_connected {
+        if current_keys.contains(&key) {
+            new_known.insert(key, address);
+        }
+    }
+    for (key, connected) in changes {
+        let device = if connected {
+            let Some(&(_, connection)) = current.iter().find(|&&(k, _)| k == key) else {
+                continue;
+            };
+            match s.retain_reading_device(m, connection, &vtables.device) {
+                Ok(Some(address)) => address,
+                _ => continue,
+            }
+        } else {
+            let Some(&address) = s.known_connected.get(&key) else {
+                continue;
+            };
+            address
+        };
+        if connected {
+            new_known.insert(key, device);
+        }
+        let targets: Vec<(u64, u64, u64)> = s
+            .callbacks
+            .iter()
+            .filter(|(_, reg)| {
+                !reg.stopped
+                    && reg.status & 0x3 != 0
+                    && reg.kind & GAMEPAD != 0
+                    && (reg.device == 0 || reg.device == device)
+            })
+            .map(|(&token, reg)| (token, reg.context, reg.callback))
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        if let Some(dev) = s.devices.get_mut(&device) {
+            dev.guest_refs = dev.guest_refs.saturating_add(targets.len() as u32);
+        }
+        let (current_status, previous_status) = transition_status(connected);
+        for (token, context, callback) in targets {
+            if std::env::var_os("XENORA_GAMEINPUT_TRACE").is_some_and(|v| v == "1") {
+                eprintln!(
+                    "[gameinput-trace] DeviceCallback transition key={key} connected={connected} token={token} device={device:#x}"
+                );
+            }
+            s.pending.push_back(DeviceDelivery {
+                callback,
+                token,
+                context,
+                device,
+                timestamp: now,
+                current: current_status,
+                previous: previous_status,
+            });
+        }
+    }
+    s.known_connected = new_known;
+}
+
+/// Adopt (slot-9 registration) or refresh the fallback stand-in: when
+/// no real pad publication exists, publish the neutral slot-0 stand-in
+/// unless slot 0 is host-driven, and record it in the known-connected
+/// snapshot without a transition event (the registration's enumeration
+/// delivery, when requested, is what reports it). When a real pad is
+/// present, withdraw any stand-in publication instead.
+fn ensure_fallback_standin(
+    s: &mut InputState,
+    host: &ServicesState,
+    m: &mut GuestMemory,
+    vtables: &Vtables,
+) {
+    s.fallback_standin = true;
+    let publications = host.xinput_publications();
+    if publications.iter().any(|p| !p.fallback) {
+        if publications.iter().any(|p| p.fallback) {
+            host.xinput_clear_fallback_publication();
+            s.known_connected.remove(&FALLBACK_KEY);
+        }
+        return;
+    }
+    if !publications.iter().any(|p| p.fallback)
+        && host.xinput_ensure_fallback_publication().is_none()
+    {
+        return;
+    }
+    if s.known_connected.contains_key(&FALLBACK_KEY) {
+        return;
+    }
+    if let Some(publication) = host.xinput_publication_slot(0)
+        && let Ok(Some(device)) =
+            s.retain_reading_device(m, publication.connection, &vtables.device)
+    {
+        s.known_connected.insert(FALLBACK_KEY, device);
+    }
+}
+
+/// Pop the next queued delivery whose registration is still live
+/// (present and not stopped), dropping deliveries for registrations
+/// that were stopped/unregistered since they were queued.
+fn next_live_delivery(
+    s: &InputState,
+    queue: &mut VecDeque<DeviceDelivery>,
+) -> Option<DeviceDelivery> {
+    while let Some(delivery) = queue.pop_front() {
+        if s.callbacks
+            .get(&delivery.token)
+            .is_some_and(|reg| !reg.stopped)
+        {
+            return Some(delivery);
+        }
+    }
+    None
+}
+
+/// Shared handler type for the main InputSlots. The phoenix flush task
+/// stores the slot's handler so the original service can execute after
+/// queued deliveries flush; the registered plain handler is the same
+/// closure (direct probes keep the pre-flush attach behavior).
+type InputHandler = Arc<
+    dyn Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason> + Send + Sync,
+>;
+
+/// What a flush task does once its queued deliveries are done.
+#[derive(Clone, Copy)]
+enum AfterFlush {
+    /// Execute the original service call, then return its result.
+    Service { args: Win64Args },
+    /// Execute a deferred slot-9 registration, then apply its
+    /// enumeration mode (inline first event or queued async events).
+    RegisterDevice { args: Win64Args },
+    /// Return a registration HRESULT already computed.
+    ReturnOnly { value: u64 },
+}
+
+struct GameInputFlushTask {
+    shared: Arc<Mutex<InputState>>,
+    host: Arc<ServicesState>,
+    vtables: Vtables,
+    handler: InputHandler,
+    queue: VecDeque<DeviceDelivery>,
+    after: AfterFlush,
     stack: [u64; 2],
 }
 
-impl CallbackTask for GameInputDeviceCallbackTask {
+impl CallbackTask for GameInputFlushTask {
     fn stack_arguments(&self) -> &[u64] {
         &self.stack
     }
@@ -1036,17 +1303,172 @@ impl CallbackTask for GameInputDeviceCallbackTask {
         &mut self,
         _result: u64,
         _teb: u64,
-        _memory: &mut GuestMemory,
+        memory: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
-        Ok(CallbackStep::Return(0))
+        loop {
+            let next = {
+                let s = self.shared.lock().expect("GameInput state");
+                next_live_delivery(&s, &mut self.queue)
+            };
+            let Some(delivery) = next else { break };
+            self.stack = [delivery.current, delivery.previous];
+            return Ok(CallbackStep::Call {
+                entry: delivery.callback,
+                args: [
+                    delivery.token,
+                    delivery.context,
+                    delivery.device,
+                    delivery.timestamp,
+                ],
+            });
+        }
+        match self.after {
+            AfterFlush::Service { args } => {
+                let mut cpu = CpuState::default();
+                Ok(CallbackStep::Return((self.handler)(
+                    &args, &mut cpu, memory,
+                )?))
+            }
+            AfterFlush::ReturnOnly { value } => Ok(CallbackStep::Return(value)),
+            AfterFlush::RegisterDevice { args } => {
+                let (hr, deliveries, enumeration) = {
+                    let mut s = self.shared.lock().expect("GameInput state");
+                    register_callback_inner(&mut s, &self.host, memory, 9, &args, &self.vtables)?
+                };
+                apply_enumeration_mode(self, hr, deliveries, enumeration)
+            }
+        }
     }
 }
 
-const STATUS_CONNECTED_BOTH: u64 = 0x3;
+/// Apply a just-completed registration's enumeration deliveries:
+/// async queues everything for the next entry, sync delivers the
+/// first event inline from the running flush task and queues the
+/// extras, none (or no connected matches) returns the HRESULT.
+fn apply_enumeration_mode(
+    task: &mut GameInputFlushTask,
+    hr: u64,
+    mut deliveries: Vec<DeviceDelivery>,
+    enumeration: u32,
+) -> Result<CallbackStep, ExitReason> {
+    match enumeration_mode(enumeration) {
+        EnumerationMode::Sync if !deliveries.is_empty() => {
+            let first = deliveries.remove(0);
+            if !deliveries.is_empty() {
+                let mut s = task.shared.lock().expect("GameInput state");
+                s.pending.extend(deliveries);
+            }
+            task.after = AfterFlush::ReturnOnly { value: hr };
+            task.stack = [first.current, first.previous];
+            Ok(CallbackStep::Call {
+                entry: first.callback,
+                args: [first.token, first.context, first.device, first.timestamp],
+            })
+        }
+        EnumerationMode::Async if !deliveries.is_empty() => {
+            let mut s = task.shared.lock().expect("GameInput state");
+            s.pending.extend(deliveries);
+            Ok(CallbackStep::Return(hr))
+        }
+        _ => Ok(CallbackStep::Return(hr)),
+    }
+}
+
+enum BeginOutcome {
+    Return(u64),
+    ExecuteHandler,
+    Call(Box<GameInputFlushTask>, DeviceDelivery),
+}
+
+/// Phoenix entry for a main Input slot: poll transitions, flush any
+/// queued deliveries (one guest call now, the rest chained through
+/// the task, registrations re-checked live before each call), and
+/// only then execute the original service. With nothing queued this
+/// is exactly the plain handler.
+fn begin_input_entry(
+    shared: &Arc<Mutex<InputState>>,
+    host: &Arc<ServicesState>,
+    vtables: &Vtables,
+    handler: &InputHandler,
+    slot: usize,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<CallbackStart, ExitReason> {
+    let outcome = {
+        let mut s = shared.lock().expect("GameInput state");
+        poll_transitions(&mut s, host, m, vtables);
+        let mut queued = std::mem::take(&mut s.pending);
+        match next_live_delivery(&s, &mut queued) {
+            Some(first) => {
+                let after = if slot == 9 {
+                    AfterFlush::RegisterDevice { args: *a }
+                } else {
+                    AfterFlush::Service { args: *a }
+                };
+                BeginOutcome::Call(
+                    Box::new(GameInputFlushTask {
+                        shared: Arc::clone(shared),
+                        host: Arc::clone(host),
+                        vtables: *vtables,
+                        handler: Arc::clone(handler),
+                        queue: queued,
+                        after,
+                        stack: [first.current, first.previous],
+                    }),
+                    first,
+                )
+            }
+            None if slot == 9 => {
+                let (hr, deliveries, enumeration) =
+                    register_callback_inner(&mut s, host, m, 9, a, vtables)?;
+                match enumeration_mode(enumeration) {
+                    EnumerationMode::Sync if !deliveries.is_empty() => {
+                        let mut deliveries = deliveries;
+                        let first = deliveries.remove(0);
+                        s.pending.extend(deliveries);
+                        BeginOutcome::Call(
+                            Box::new(GameInputFlushTask {
+                                shared: Arc::clone(shared),
+                                host: Arc::clone(host),
+                                vtables: *vtables,
+                                handler: Arc::clone(handler),
+                                queue: VecDeque::new(),
+                                after: AfterFlush::ReturnOnly { value: hr },
+                                stack: [first.current, first.previous],
+                            }),
+                            first,
+                        )
+                    }
+                    EnumerationMode::Async if !deliveries.is_empty() => {
+                        s.pending.extend(deliveries);
+                        BeginOutcome::Return(hr)
+                    }
+                    _ => BeginOutcome::Return(hr),
+                }
+            }
+            None => BeginOutcome::ExecuteHandler,
+        }
+    };
+    match outcome {
+        BeginOutcome::Return(value) => Ok(CallbackStart::Return(value)),
+        BeginOutcome::ExecuteHandler => {
+            let mut cpu = CpuState::default();
+            Ok(CallbackStart::Return(handler(a, &mut cpu, m)?))
+        }
+        BeginOutcome::Call(task, first) => Ok(CallbackStart::Call {
+            entry: first.callback,
+            task,
+            args: [first.token, first.context, first.device, first.timestamp],
+        }),
+    }
+}
 
 /// Shared registration logic for slots 8-11. Returns the HRESULT-shaped
-/// result plus, for device callbacks (slot 9) with enumeration requested
-/// and a matching connected publication, one enumeration delivery.
+/// result, the enumeration deliveries for a device callback (slot 9)
+/// with enumeration requested — one event per matching connected
+/// device, in slot order with the keyboard last — and the raw
+/// enumeration mode word, so the caller can apply
+/// `enumeration_mode` (first inline / extras queued / all deferred).
 /// Reading/guide/layout callbacks are stored but never delivered (the
 /// measured consumer pattern polls readings instead).
 fn register_callback_inner(
@@ -1054,9 +1476,9 @@ fn register_callback_inner(
     host: &ServicesState,
     m: &mut GuestMemory,
     slot: usize,
-    a: &crate::imports::Win64Args,
+    a: &Win64Args,
     vtables: &Vtables,
-) -> Result<(u64, Option<DeviceDelivery>), ExitReason> {
+) -> Result<(u64, Vec<DeviceDelivery>, u32), ExitReason> {
     let (callback, token) = match slot {
         8 => (a.get(5, m).map_err(fault)?, a.get(6, m).map_err(fault)?),
         9 => (a.get(6, m).map_err(fault)?, a.get(7, m).map_err(fault)?),
@@ -1085,20 +1507,18 @@ fn register_callback_inner(
     // reference model treats it exactly that way; failing here aborted
     // guest input init sequences that register per-device callbacks.
     if callback == 0 || m.fetch_instruction_byte(callback).is_err() {
-        return Ok((INVALID, None));
+        return Ok((INVALID, Vec::new(), 0));
     }
     if (slot == 8 || slot == 9) && a.r8 as u32 == 0 {
-        return Ok((INVALID, None));
+        return Ok((INVALID, Vec::new(), 0));
     }
     let enumeration = if slot == 9 {
         a.get(4, m).map_err(fault)? as u32
     } else {
         0
     };
-    // Enumeration modes: 0 = none, 1 = async, any other nonzero = call
-    // synchronously (all delivered synchronously here). No upper bound.
     if s.callbacks.len() >= 128 {
-        return Ok((OOM, None));
+        return Ok((OOM, Vec::new(), enumeration));
     }
     let next = s.next.checked_add(1).ok_or(LIMIT)?;
     if token != 0 {
@@ -1112,65 +1532,85 @@ fn register_callback_inner(
             context,
             stopped: false,
             device: a.rdx,
+            kind: if slot == 9 { a.r8 as u32 } else { 0 },
+            status: if slot == 9 { a.r9 as u32 } else { 0 },
         },
     );
-    let mut delivery = None;
-    // Enumeration delivery: one event for the first matching connected
-    // device — a gamepad if the kind filter admits one and a publication
-    // exists, else the always-connected keyboard device. A specific-device
+    let mut deliveries = Vec::new();
+    if slot == 9 {
+        // Adopt the fallback stand-in before enumerating so a
+        // GAMEPAD-kind enumeration always finds a device when no host
+        // publisher drives slot 0 (see `ensure_fallback_standin`).
+        ensure_fallback_standin(s, host, m, vtables);
+    }
+    // Enumeration delivery: one event per matching connected device —
+    // every connected gamepad publication (the fallback stand-in when
+    // active) whose kind the filter admits, then the always-connected
+    // keyboard device when the kind admits it. A specific-device
     // filter (`rdx`) restricts delivery to that exact device.
-    let enumerated_device = if slot == 9 && enumeration != 0 && (a.r9 as u32) & 0x3 != 0 {
+    if slot == 9 && enumeration != 0 && (a.r9 as u32) & 0x3 != 0 {
         let want_gamepad = (a.r8 as u32) & GAMEPAD != 0;
         let want_keyboard = (a.r8 as u32) & KEYBOARD != 0;
         let specified = a.rdx;
-        let mut found = None;
-        if want_gamepad
-            && let Some(publication) = host.xinput_publication(None)
-            && (specified == 0
-                || s.devices
-                    .get(&specified)
-                    .is_some_and(|d| matches!(d.kind, DeviceKind::Gamepad(c) if c.slot() == publication.connection.slot())))
-        {
-            found = s.retain_reading_device(m, publication.connection, &vtables.device)?;
-        }
-        if found.is_none() && want_keyboard {
-            let keyboard_ok = specified == 0
-                || s.devices
-                    .get(&specified)
-                    .is_some_and(|d| d.kind == DeviceKind::Keyboard);
-            if keyboard_ok {
-                found = s.retain_keyboard_device(m, &vtables.device)?;
+        let now = host.clock.performance_count() / 10;
+        if want_gamepad {
+            for publication in host.xinput_publications() {
+                let slot_matches = specified == 0
+                    || s.devices.get(&specified).is_some_and(|d| {
+                        matches!(d.kind, DeviceKind::Gamepad(c) if c.slot() == publication.connection.slot())
+                    });
+                if !slot_matches {
+                    continue;
+                }
+                if let Some(device) =
+                    s.retain_reading_device(m, publication.connection, &vtables.device)?
+                {
+                    // Delivery transfers one guest reference (the guest
+                    // releases it via DeviceRelease).
+                    if let Some(dev) = s.devices.get_mut(&device) {
+                        dev.guest_refs = dev.guest_refs.saturating_add(1);
+                    }
+                    deliveries.push(DeviceDelivery {
+                        callback,
+                        token: next,
+                        context,
+                        device,
+                        timestamp: now,
+                        current: STATUS_CONNECTED_BOTH,
+                        previous: 0,
+                    });
+                }
             }
         }
-        found
-    } else {
-        None
-    };
-    if slot == 9
-        && enumeration != 0
-        && (a.r9 as u32) & 0x3 != 0
-        && let Some(device) = enumerated_device
-    {
-        // Delivery transfers one guest reference (the guest releases it
-        // via DeviceRelease); without it the device gate rejects the
-        // guest's own AddRef call inside the callback.
-        if let Some(dev) = s.devices.get_mut(&device) {
-            dev.guest_refs = dev.guest_refs.saturating_add(1);
+        let keyboard_ok = specified == 0
+            || s.devices
+                .get(&specified)
+                .is_some_and(|d| d.kind == DeviceKind::Keyboard);
+        if want_keyboard
+            && keyboard_ok
+            && let Some(device) = s.retain_keyboard_device(m, &vtables.device)?
+        {
+            if let Some(dev) = s.devices.get_mut(&device) {
+                dev.guest_refs = dev.guest_refs.saturating_add(1);
+            }
+            deliveries.push(DeviceDelivery {
+                callback,
+                token: next,
+                context,
+                device,
+                timestamp: now,
+                current: STATUS_CONNECTED_BOTH,
+                previous: 0,
+            });
         }
-        delivery = Some(DeviceDelivery {
-            callback,
-            token: next,
-            context,
-            device,
-            timestamp: host.clock.performance_count() / 10,
-        });
         if std::env::var_os("XENORA_GAMEINPUT_TRACE").is_some_and(|v| v == "1") {
             eprintln!(
-                "[gameinput-trace] DeviceCallback enumeration delivery device={device:#x} callback={callback:#x}"
+                "[gameinput-trace] DeviceCallback enumeration deliveries={} callback={callback:#x}",
+                deliveries.len()
             );
         }
     }
-    Ok((0, delivery))
+    Ok((0, deliveries, enumeration))
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>) {
@@ -1179,11 +1619,12 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
         reading: register_readings(registry, &shared),
         device: register_devices(registry, &shared, host),
     };
+    let mut input_handlers: Vec<InputHandler> = Vec::with_capacity(NAMES.len());
     for (slot, name) in NAMES.iter().enumerate() {
         let shared = Arc::clone(&shared);
         let host = Arc::clone(host);
         let vtables = vtables;
-        registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
+        let handler: InputHandler = Arc::new(move |a, _, m| {
             if std::env::var_os("XENORA_GAMEINPUT_TRACE").is_some_and(|v| v == "1") {
                 static GI_ALL_N: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
@@ -1224,6 +1665,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     s.refs -= 1;
                     if s.refs == 0 {
                         s.callbacks.clear();
+                        s.pending.clear();
                         s.focus = 0;
                     }
                     Ok(u64::from(s.refs))
@@ -1256,8 +1698,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     if std::env::var_os("XENORA_GAMEINPUT_TRACE").is_some_and(|v| v == "1") {
                         static GI_TEMP_ENTRY_N: std::sync::atomic::AtomicU64 =
                             std::sync::atomic::AtomicU64::new(0);
-                        let n =
-                            GI_TEMP_ENTRY_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let n = GI_TEMP_ENTRY_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if n % 600 == 0 {
                             eprintln!(
                                 "[gameinput-trace] GetTemporalReading entry n={n} time={:#x} device={:#x} out={p:#x}",
@@ -1294,13 +1735,12 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     };
                     match host.xinput_temporal_publication(connection, time_us) {
                         Some(publication) => {
-                            if std::env::var_os("XENORA_GAMEINPUT_TRACE")
-                                .is_some_and(|v| v == "1")
+                            if std::env::var_os("XENORA_GAMEINPUT_TRACE").is_some_and(|v| v == "1")
                             {
                                 static GI_TEMP_N: std::sync::atomic::AtomicU64 =
                                     std::sync::atomic::AtomicU64::new(0);
-                                let n = GI_TEMP_N
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let n =
+                                    GI_TEMP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if publication.gamepad.buttons != 0 || n % 600 == 0 {
                                     eprintln!(
                                         "[gameinput-trace] GetTemporalReading n={n} device={:#x} time_us={time_us} buttons={:#x} ts={}",
@@ -1314,16 +1754,24 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                     }
                 }
                 8..=11 => {
-                    let (hr, _) = register_callback_inner(&mut s, &host, m, slot, a, &vtables)?;
+                    // Direct-probe path: the phoenix entry owns delivery
+                    // (inline/queued per enumeration mode); a plain
+                    // handler call only records the registration.
+                    let (hr, _, _) = register_callback_inner(&mut s, &host, m, slot, a, &vtables)?;
                     Ok(hr)
                 }
                 12 => {
                     if let Some(reg) = s.callbacks.get_mut(&a.rdx) {
                         reg.stopped = true;
                     }
+                    s.pending.retain(|delivery| delivery.token != a.rdx);
                     Ok(0)
                 }
-                13 => Ok(u64::from(s.callbacks.remove(&a.rdx).is_some())),
+                13 => {
+                    let removed = s.callbacks.remove(&a.rdx).is_some();
+                    s.pending.retain(|delivery| delivery.token != a.rdx);
+                    Ok(u64::from(removed))
+                }
                 14 => {
                     if std::env::var_os("XENORA_GAMEINPUT_TRACE").is_some_and(|v| v == "1") {
                         eprintln!(
@@ -1405,6 +1853,10 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                 _ => Err(LIMIT),
             }
         });
+        input_handlers.push(Arc::clone(&handler));
+        registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, c, m| {
+            handler(a, c, m)
+        });
     }
     let entries = NAMES.map(|name| {
         registry.dynamic_trampolines().expose(
@@ -1413,39 +1865,29 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                 .expect("GameInput slot"),
         )
     });
-    // Device callbacks: deliver the enumeration event synchronously at
-    // registration when a matching device is already published (the
-    // measured title registers after its virtual pad is connected and
-    // waits for this callback before polling readings). Enumeration
-    // mode 1 (async in the reference model) is delivered synchronously
-    // here as well; connect/disconnect transitions after registration
-    // are not yet delivered.
-    {
+    // Device-callback delivery model, mirroring the reference emulator:
+    // every main Input slot is a phoenix entry that first polls
+    // connect/disconnect transitions and flushes queued deliveries
+    // (async enumerations, sync-enumeration extras, transitions) —
+    // one guest call per delivery, in queue order, each re-checked
+    // against live registrations — and only then executes the service
+    // itself. Slot 9 additionally applies its enumeration mode at
+    // registration: mode 1 queues instead of delivering inline on the
+    // registering thread, other nonzero modes deliver the first event
+    // inline and queue the per-device extras, mode 0 delivers nothing.
+    // Callback argument order is the measured guest expectation
+    // (token, context, device, timestamp, current, previous) — device
+    // in r8, statuses on the stack. The fallback stand-in is adopted
+    // at the first slot-9 registration, not at GameInputCreate, so a
+    // title that only polls readings keeps the empty-device answers.
+    for slot in 0..NAMES.len() {
         let shared = Arc::clone(&shared);
         let host = Arc::clone(host);
-        registry.attach_phoenix_callback(
-            PRIVATE,
-            "InputRegisterDeviceCallback",
-            move |a, _teb, m, _scratch| {
-                let mut s = shared.lock().expect("GameInput state");
-                let (hr, delivery) = register_callback_inner(&mut s, &host, m, 9, a, &vtables)?;
-                match delivery {
-                    // Measured guest expectation (fault at the callback's
-                    // first device dereference when device was passed in
-                    // rdx): (token, context, device, timestamp,
-                    // current, previous) — device in r8, statuses on the
-                    // stack. Mirrors the reference emulator's delivery.
-                    Some(d) => Ok(CallbackStart::Call {
-                        task: Box::new(GameInputDeviceCallbackTask {
-                            stack: [STATUS_CONNECTED_BOTH, 0],
-                        }),
-                        entry: d.callback,
-                        args: [d.token, d.context, d.device, d.timestamp],
-                    }),
-                    None => Ok(CallbackStart::Return(hr)),
-                }
-            },
-        );
+        let vtables = vtables;
+        let handler = Arc::clone(&input_handlers[slot]);
+        registry.attach_phoenix_callback(PRIVATE, NAMES[slot], move |a, _teb, m, _scratch| {
+            begin_input_entry(&shared, &host, &vtables, &handler, slot, a, m)
+        });
     }
     registry.register_with_status(
         DLL,
@@ -1490,4 +1932,75 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
     registry
         .try_ordinal_alias(DLL, "GameInputCreate", 1)
         .expect("GameInput ordinal 1");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumeration_modes_match_the_reference_model() {
+        assert_eq!(enumeration_mode(0), EnumerationMode::None);
+        assert_eq!(enumeration_mode(1), EnumerationMode::Async);
+        assert_eq!(enumeration_mode(2), EnumerationMode::Sync);
+        assert_eq!(enumeration_mode(u32::MAX), EnumerationMode::Sync);
+    }
+
+    #[test]
+    fn transition_status_pairs_are_connected_both_and_zero() {
+        assert_eq!(transition_status(true), (0x3, 0));
+        assert_eq!(transition_status(false), (0, 0x3));
+        // DeviceGetDeviceStatus bits: connected reports the same pair's
+        // current value, with no synchronized bit.
+        assert_eq!(DEVICE_CONNECTED | DEVICE_INPUT_ENABLED, 0x3);
+        assert_eq!(STATUS_CONNECTED_BOTH, 0x3);
+    }
+
+    #[test]
+    fn transition_diff_orders_by_key_and_reports_direction() {
+        let known: BTreeSet<usize> = [0, FALLBACK_KEY].into_iter().collect();
+        let current: BTreeSet<usize> = [2].into_iter().collect();
+        assert_eq!(
+            transition_diff(&known, &current),
+            vec![(0, false), (2, true), (FALLBACK_KEY, false)]
+        );
+        assert!(transition_diff(&current, &current).is_empty());
+        assert_eq!(transition_diff(&BTreeSet::new(), &current), vec![(2, true)]);
+    }
+
+    fn delivery(token: u64) -> DeviceDelivery {
+        DeviceDelivery {
+            callback: 0x1000,
+            token,
+            context: 0,
+            device: 0x2000,
+            timestamp: 0,
+            current: STATUS_CONNECTED_BOTH,
+            previous: 0,
+        }
+    }
+
+    #[test]
+    fn queued_delivery_for_a_stopped_registration_is_dropped_at_flush() {
+        let mut s = InputState::default();
+        for (token, stopped) in [(1, true), (2, false)] {
+            s.callbacks.insert(
+                token,
+                CallbackReg {
+                    callback: 0x1000,
+                    context: 0,
+                    stopped,
+                    device: 0,
+                    kind: GAMEPAD,
+                    status: 0x3,
+                },
+            );
+        }
+        let mut queue: VecDeque<DeviceDelivery> = [delivery(1), delivery(99), delivery(2)]
+            .into_iter()
+            .collect();
+        let first = next_live_delivery(&s, &mut queue).expect("live delivery");
+        assert_eq!(first.token, 2, "stopped and unknown tokens are skipped");
+        assert!(next_live_delivery(&s, &mut queue).is_none());
+    }
 }

@@ -97,6 +97,18 @@ struct Slot {
     right_motor: u16,
 }
 
+/// Who is driving a slot publication, for fallback stand-in eligibility
+/// (see `Slots::explicitly_driven` / `Slots::fallback_active`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControllerDrive {
+    /// A public host setter call; marks the slot host-driven forever.
+    Explicit,
+    /// The GameInput fallback stand-in publication.
+    Fallback,
+    /// Withdraw a fallback publication without becoming host-driven.
+    ClearFallback,
+}
+
 /// Identity of one uninterrupted host publication to a controller slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct XInputConnection {
@@ -116,6 +128,10 @@ pub(super) struct XInputPublication {
     pub timestamp: u64,
     pub gamepad: XInputControllerState,
     pub(super) ordinal: u64,
+    /// True when this publication is the GameInput fallback stand-in
+    /// (a neutral slot-0 pad published by `xinput_ensure_fallback_publication`
+    /// rather than by a host controller publisher).
+    pub(super) fallback: bool,
 }
 
 pub(super) enum XInputHistoryError {
@@ -128,6 +144,16 @@ pub(crate) struct Slots {
     controllers: [Slot; 4],
     history: [VecDeque<XInputPublication>; 4],
     last_ordinal: u64,
+    /// Slot is currently driven by the GameInput fallback stand-in.
+    fallback_active: [bool; 4],
+    /// Slot has been driven through the public host setters (including a
+    /// `None` disconnect). Once set, the fallback stand-in never
+    /// republishes that slot: a host that asked to publish controllers
+    /// (for example the CLI controller thread in `auto` mode, which
+    /// republishes every slot every ~16 ms and uses `None` for "no
+    /// physical pad") is authoritative, and its `None` must read as
+    /// disconnected rather than being fought by a synthetic pad.
+    explicitly_driven: [bool; 4],
 }
 
 impl Slots {
@@ -141,6 +167,7 @@ impl Slots {
             timestamp: slot.published_at_us,
             gamepad: slot.state,
             ordinal: slot.publication_ordinal,
+            fallback: self.fallback_active[index],
         })
     }
 
@@ -218,6 +245,58 @@ impl ServicesState {
         (0..slots.controllers.len())
             .filter_map(|index| slots.publication(index))
             .max_by_key(|publication| publication.ordinal)
+    }
+
+    /// Every currently connected slot publication, in slot order.
+    /// GameInput device enumeration and connect/disconnect transition
+    /// diffs iterate this list; the fallback stand-in, when active, is
+    /// the slot-0 entry flagged `fallback`.
+    pub(super) fn xinput_publications(&self) -> Vec<XInputPublication> {
+        let slots = self.xinput.lock().unwrap();
+        (0..slots.controllers.len())
+            .filter_map(|index| slots.publication(index))
+            .collect()
+    }
+
+    /// Publish the neutral fallback stand-in gamepad on slot 0 when no
+    /// controller publication exists in any slot and slot 0 has never
+    /// been driven through the public host setters. Returns the slot-0
+    /// publication when the fallback is (now) the connected publication,
+    /// `None` when a real publication exists or a host publisher is
+    /// authoritative for slot 0. Mirrors the reference emulator's
+    /// "fallback connected iff no pad" rule, with one deliberate
+    /// difference: a host that requested controller publishing (the CLI
+    /// `auto` thread republishing `None` every ~16 ms, the keyboard-mode
+    /// thread, or an embedding host sending controller input) wins, so
+    /// the fallback is sticky only when no host publisher has driven
+    /// slot 0 — the default (`off`) run mode starts no publisher at all.
+    pub(super) fn xinput_ensure_fallback_publication(&self) -> Option<XInputPublication> {
+        {
+            let slots = self.xinput.lock().unwrap();
+            if slots.fallback_active[0] {
+                return slots.publication(0);
+            }
+            if slots.controllers.iter().any(|slot| slot.connected) || slots.explicitly_driven[0] {
+                return None;
+            }
+        }
+        self.set_xinput_controller_inner(
+            0,
+            Some(XInputControllerState::default()),
+            false,
+            None,
+            ControllerDrive::Fallback,
+        );
+        self.xinput.lock().unwrap().publication(0)
+    }
+
+    /// Withdraw the fallback stand-in publication without marking slot 0
+    /// host-driven, so the stand-in can return when the last real pad
+    /// disconnects. A no-op when slot 0 is not fallback-driven.
+    pub(super) fn xinput_clear_fallback_publication(&self) {
+        if self.xinput.lock().unwrap().fallback_active[0] {
+            self.set_xinput_controller_inner(0, None, false, None, ControllerDrive::ClearFallback);
+        }
     }
 
     /// Latest publication at or before `time_us` for a connection (or
@@ -337,6 +416,23 @@ impl ServicesState {
         vibration_supported: bool,
         battery: Option<XInputBatteryState>,
     ) -> bool {
+        self.set_xinput_controller_inner(
+            index,
+            state,
+            vibration_supported,
+            battery,
+            ControllerDrive::Explicit,
+        )
+    }
+
+    fn set_xinput_controller_inner(
+        &self,
+        index: u32,
+        state: Option<XInputControllerState>,
+        vibration_supported: bool,
+        battery: Option<XInputBatteryState>,
+        drive: ControllerDrive,
+    ) -> bool {
         if index >= XUSER_MAX_COUNT {
             return false;
         }
@@ -352,6 +448,18 @@ impl ServicesState {
         } else {
             slots.last_ordinal
         };
+        match drive {
+            ControllerDrive::Explicit => {
+                slots.explicitly_driven[index] = true;
+                slots.fallback_active[index] = false;
+            }
+            ControllerDrive::Fallback => {
+                slots.fallback_active[index] = true;
+            }
+            ControllerDrive::ClearFallback => {
+                slots.fallback_active[index] = false;
+            }
+        }
         let slot = &mut slots.controllers[index];
         if state.is_some() && !slot.connected {
             let Some(generation) = slot.connection_generation.checked_add(1) else {
@@ -1587,5 +1695,65 @@ mod tests {
             call(&registry, &mut memory, "xinputuap.dll", 0, 0x1ff0),
             u64::from(ERROR_BAD_ARGUMENTS)
         );
+    }
+
+    #[test]
+    fn fallback_publication_is_sticky_until_a_host_publisher_drives_the_slot() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        // Nothing published and slot 0 never host-driven: fall back.
+        let publication = state
+            .xinput_ensure_fallback_publication()
+            .expect("fallback publication");
+        assert!(publication.fallback);
+        assert_eq!(publication.connection.slot(), 0);
+        assert_eq!(publication.gamepad, XInputControllerState::default());
+        // Re-ensuring is idempotent and does not advance the ordinal.
+        let again = state.xinput_ensure_fallback_publication().unwrap();
+        assert_eq!(again.ordinal, publication.ordinal);
+        // Clearing withdraws it without becoming host-driven, so the
+        // stand-in can return (real pad disconnected again).
+        state.xinput_clear_fallback_publication();
+        assert!(state.xinput_publication_slot(0).is_none());
+        assert!(state.xinput_ensure_fallback_publication().is_some());
+        // An explicit host drive replaces the stand-in and retires it:
+        // a following explicit disconnect must stay disconnected.
+        assert!(state.set_xinput_controller(
+            0,
+            Some(XInputControllerState {
+                buttons: 0x1000,
+                ..XInputControllerState::default()
+            })
+        ));
+        let real = state.xinput_publication_slot(0).unwrap();
+        assert!(!real.fallback);
+        assert!(state.xinput_ensure_fallback_publication().is_none());
+        assert!(state.set_xinput_controller(0, None));
+        assert!(
+            state.xinput_ensure_fallback_publication().is_none(),
+            "host-driven slot 0 must not resurrect the fallback"
+        );
+    }
+
+    #[test]
+    fn fallback_is_suppressed_when_a_host_publisher_has_driven_slot_zero() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        // The CLI auto controller thread publishes `None` for every slot
+        // on each tick when no physical pad exists; that is an explicit
+        // drive, so no stand-in may appear.
+        assert!(state.set_xinput_controller(0, None));
+        assert!(state.xinput_ensure_fallback_publication().is_none());
+        assert!(state.xinput_publications().is_empty());
+    }
+
+    #[test]
+    fn fallback_is_not_published_while_any_real_pad_is_connected() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        assert!(state.set_xinput_controller(2, Some(XInputControllerState::default())));
+        assert!(state.xinput_ensure_fallback_publication().is_none());
+        assert!(state.xinput_publication_slot(0).is_none());
+        let publications = state.xinput_publications();
+        assert_eq!(publications.len(), 1);
+        assert_eq!(publications[0].connection.slot(), 2);
+        assert!(!publications[0].fallback);
     }
 }

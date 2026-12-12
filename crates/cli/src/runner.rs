@@ -338,7 +338,7 @@ fn asset_stream_guest_key(relative: &Path) -> Option<String> {
 /// host filesystem — name one guest file. Detecting the collision at
 /// collection time fails the run before any descriptor is admitted,
 /// instead of aborting part-way through installation.
-fn case_folded_duplicate<'a>(keys: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+fn case_folded_duplicate<'a>(mut keys: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let mut seen = std::collections::BTreeSet::new();
     keys.find(|key| !seen.insert(key.to_lowercase()))
 }

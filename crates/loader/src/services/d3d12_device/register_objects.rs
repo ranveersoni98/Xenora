@@ -2947,13 +2947,20 @@ pub(super) fn register_objects(
     device[24] = trampoline(registry, "CopyDescriptorsSimple");
     device[10] = trampoline(registry, "CreateDxilGraphicsPipeline");
     device[16] = trampoline(registry, "CreateEmptyRootSignature");
+    // Compute pipelines record deferred handles (see `pso.rs`): they carry
+    // the same nine-slot pipeline vtable as slot-86 pipelines.
+    let mut compute_pipeline_vt = vec![unsupported; 9];
+    compute_pipeline_vt[..3].copy_from_slice(&base);
+    compute_pipeline_vt[6] = set_name;
+    compute_pipeline_vt[7] = get_device;
     for (extended, name) in [
         (false, "CreateComputePipelineState"),
         (true, "CreateComputePipelineStateX"),
     ] {
         let compute_objects = Arc::clone(&objects);
+        let compute_vt = compute_pipeline_vt.clone();
         registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
-            phoenix_v8_compute_pso(&compute_objects, a, m, extended)
+            phoenix_v8_compute_pso(&compute_objects, &compute_vt, a, m, extended)
         });
     }
     device[11] = trampoline(registry, "CreateComputePipelineState");
@@ -3022,7 +3029,7 @@ pub(super) fn register_objects(
                 if m.check_write(a.r9, 8).is_err() { return Ok(0x8000_4003); }
                 m.write_u64(a.r9, 0).map_err(ExitReason::MemoryFault)?;
                 if a.rdx == 0 { return Ok(INVALID); }
-                if !matches!(read_iid(m, a.r8), Ok(Some(iid)) if iid == DXIL_PIPELINE) {
+                if !matches!(read_iid(m, a.r8), Ok(Some(iid)) if is_pipeline_iid(&iid)) {
                     return Ok(NO_INTERFACE);
                 }
                 let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);

@@ -1093,7 +1093,7 @@ const FALLBACK_KEY: usize = 4;
 /// nonzero value = synchronous on the registering thread (first event
 /// inline; in this loader the extra per-device events are queued for
 /// the next entry because one `CallbackStart::Call` carries one call).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnumerationMode {
     None,
     Async,

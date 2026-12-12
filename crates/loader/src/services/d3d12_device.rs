@@ -117,7 +117,7 @@ impl Kind {
             Self::Resource => *iid == RESOURCE,
             Self::RtvHeap | Self::ViewHeap => *iid == RTV_HEAP,
             Self::EmptyRoot | Self::RootSignature => *iid == EMPTY_ROOT,
-            Self::DxilPipeline | Self::Rdna2Pipeline => *iid == DXIL_PIPELINE,
+            Self::DxilPipeline | Self::Rdna2Pipeline => is_pipeline_iid(iid),
             Self::DxgiFactory => super::dxgi::is_factory_iid(iid),
             Self::DxgiAdapter => super::dxgi::is_adapter_iid(iid),
             Self::DxgiSwapChain => super::dxgi::is_swapchain_iid(iid),
@@ -191,6 +191,28 @@ const EMPTY_ROOT: [u8; 16] = [
 const DXIL_PIPELINE: [u8; 16] = [
     0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c, 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45,
 ];
+/// Every interface a pipeline object answers for, in memory order: the
+/// DXIL pipeline IID above plus the three pageable IIDs every device
+/// child also answers for (larp `pipeline.rs` `PIPELINE_IIDS` =
+/// the DXIL IID + `resource.rs` `PAGEABLE_IIDS`:
+/// 63ee58fb-1268-4835-86da-f008ce62f0d6,
+/// 905db94b-a00c-4140-9df5-2b64ca9ea357,
+/// c4fec28f-7966-4e95-9f94-f431cb56c3b8).
+pub(super) const PIPELINE_IIDS: [[u8; 16]; 4] = [
+    DXIL_PIPELINE,
+    [
+        0xfb, 0x58, 0xee, 0x63, 0x68, 0x12, 0x35, 0x48, 0x86, 0xda, 0xf0, 0x08, 0xce, 0x62, 0xf0, 0xd6,
+    ],
+    [
+        0x4b, 0xb9, 0x5d, 0x90, 0x0c, 0xa0, 0x40, 0x41, 0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57,
+    ],
+    [
+        0x8f, 0xc2, 0xfe, 0xc4, 0x66, 0x79, 0x95, 0x4e, 0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8,
+    ],
+];
+pub(super) fn is_pipeline_iid(iid: &[u8; 16]) -> bool {
+    PIPELINE_IIDS.contains(iid)
+}
 pub(super) struct Object {
     // Guest callback and opaque context, owned by the allocator lifetime.
     phoenix_v28_callback: Option<(u64, u64)>,

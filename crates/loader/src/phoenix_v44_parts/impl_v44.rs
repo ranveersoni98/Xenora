@@ -939,16 +939,17 @@ impl GraphicsContext {
             spec.render_targets.active()[0],
             28 | 87 | 10 | 24 | 29 | 61 | 91
         ) {
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                eprintln!(
+                    "[PHOENIX-V44-RT-REJECT] active={:?} count={} raw={:?}",
+                    spec.render_targets.active(),
+                    spec.render_targets.count,
+                    spec.render_targets.formats
+                );
+            }
             return Err(GraphicsError::Unsupported(
                 "V44 explicit render target format",
             ));
-        }
-        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-            eprintln!(
-                "[PHOENIX-V44-RT-FORMAT] active={:?} count={}",
-                spec.render_targets.active(),
-                spec.render_targets.count
-            );
         }
         if !matches!(spec.depth_format, 0 | 20) {
             return Err(GraphicsError::Unsupported("V44 explicit depth format"));

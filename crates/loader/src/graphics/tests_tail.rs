@@ -841,6 +841,33 @@ mod phoenix_batch4_presentation_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
+    fn explicit_clear_is_consumed_once_without_draw_evidence() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let alloc = g.create_command_allocator(device, CommandListType::Direct).unwrap();
+        let (id, buffers) = g.create_swapchain_resources(SwapChainDesc {
+            queue, device, hwnd: 1, width: 4, height: 4, format: 28,
+            buffer_count: 2, swap_effect: 3, flags: 0,
+        }).unwrap();
+        for (index, target) in buffers.into_iter().enumerate() {
+            let list = g.create_command_list(device, alloc, CommandListType::Direct).unwrap();
+            let color = [index as u8, 23, 91, 255];
+            g.cmd_resource_barrier(list, target, ResourceStates::PRESENT, ResourceStates::RENDER_TARGET).unwrap();
+            g.cmd_clear_render_target(list, target, color).unwrap();
+            g.cmd_resource_barrier(list, target, ResourceStates::RENDER_TARGET, ResourceStates::PRESENT).unwrap();
+            g.close_command_list(list).unwrap();
+            g.execute_command_list(queue, list, &GuestMemory::new()).unwrap();
+            assert!(g.present_swapchain(id, 0, 1).unwrap().is_none());
+            let frame = g.present_swapchain(id, 1, 0).unwrap().unwrap();
+            assert_eq!(frame.pixels, color.repeat(16));
+            assert_eq!(frame.draw_count, 0);
+            assert_eq!(g.resources[&target].rendered_epoch, 0);
+        }
+        assert_eq!(g.present_swapchain(id, 1, 0), Err(GraphicsError::ResourceLifetimeViolation));
+    }
+
+    #[test]
     fn phoenix_batch4_genuine_presentation_gates() {
         let mut g = GraphicsContext::new();
         let mem = GuestMemory::new();

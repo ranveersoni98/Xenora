@@ -558,12 +558,18 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     // ownership claim is a runtime-limit violation rather than a silent no-op
     // that could hide use-after-free corruption. Release is by exact base,
     // so the attribute word is not needed to find the owning allocation.
+    // A null pointer is the exception: freeing null is a no-op in the
+    // reference model (`XMemFreeDefault` returns immediately on null), so
+    // it must not trap the guest thread.
     let handler = move |args: &crate::imports::Win64Args,
                         _cpu: &mut crate::cpu::CpuState,
                         mem: &mut GuestMemory|
           -> Result<u64, ExitReason> {
         let addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
         let _attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
+        if addr == 0 {
+            return Ok(0);
+        }
         if !mem.release_xmem_allocation(addr) {
             return Err(ExitReason::IllegalInstruction(0xFE));
         }
@@ -632,6 +638,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         move |args, _cpu, mem| {
             let addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
             let _attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
+            // Freeing null is a no-op, as in the reference model.
+            if addr == 0 {
+                return Ok(0);
+            }
             if !mem.release_xmem_allocation(addr) {
                 return Err(ExitReason::IllegalInstruction(0xFE));
             }
@@ -791,10 +801,18 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             "XMemMapPhysicalPagesScatter",
             ServiceStatus::Partial,
             move |a, c, m| {
-                if std::env::var_os("XENORA_EXPERIMENTAL_SCATTER")
-                    .is_none_or(|v| v != "1")
-                {
-                    return Err(ExitReason::IllegalInstruction(0xFE));
+                // Always registered, like the other physical-page calls:
+                // failures report FALSE (0) with a named last error, never
+                // a trap. A zero count succeeds even with null arrays
+                // (reference-model shape); a null address array with a
+                // nonzero count fails. Unmap entries (null pages array or
+                // a zero token) remain unsupported by the memory layer and
+                // also report FALSE through the shared failure path below.
+                if a.rdx == 0 {
+                    return Ok(1);
+                }
+                if a.rcx == 0 {
+                    return shared.fail(c.gs_base, ERROR_INVALID_PARAMETER, 0);
                 }
 
                 eprintln!(
@@ -1654,6 +1672,35 @@ mod xmem_tests {
     use super::*;
     use crate::memory::GuestMemory;
 
+    fn xmem_registry() -> ImportRegistry {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+        registry
+    }
+
+    fn call_xmem(
+        registry: &ImportRegistry,
+        mem: &mut GuestMemory,
+        symbol: &str,
+        regs: [u64; 4],
+    ) -> Result<u64, ExitReason> {
+        use crate::cpu::{CpuState, Register};
+        use crate::import_table::ImportName;
+        use crate::imports::Win64Args;
+        let mut cpu = CpuState::default();
+        for (reg, val) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
+            .into_iter()
+            .zip(regs)
+        {
+            cpu.set(reg, val);
+        }
+        let descriptor = registry
+            .resolve("xmem.dll", &ImportName::Name(symbol.to_owned()))
+            .unwrap_or_else(|| panic!("missing xmem export {symbol}"));
+        (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, mem)
+    }
+
     #[test]
     fn xmem_alignment_decodes_log2_bits_24_to_28_with_16_byte_floor() {
         assert_eq!(xmem_alignment(0), 16);
@@ -1685,6 +1732,123 @@ mod xmem_tests {
             mem.xmem_working_set_bytes(),
             (0, 0x3000),
             "all three placements are XMem-owned exactly once"
+        );
+    }
+
+    #[test]
+    fn xmem_free_null_is_a_noop_not_a_trap() {
+        let registry = xmem_registry();
+        let mut mem = GuestMemory::new();
+        // The reference `XMemFreeDefault` returns immediately on a null
+        // pointer; the guest-visible result is the void success value.
+        assert_eq!(
+            call_xmem(&registry, &mut mem, "XMemFree", [0, 0, 0, 0]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_xmem(&registry, &mut mem, "XMemFreeDefault", [0, 0, 0, 0]).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn xmem_scatter_zero_count_succeeds_and_null_addresses_fail_false() {
+        let registry = xmem_registry();
+        let mut mem = GuestMemory::new();
+        // Zero count succeeds even with both arrays null (reference shape),
+        // without any opt-in environment gate trapping the guest.
+        assert_eq!(
+            call_xmem(
+                &registry,
+                &mut mem,
+                "XMemMapPhysicalPagesScatter",
+                [0, 0, 0, 0]
+            )
+            .unwrap(),
+            1
+        );
+        // A null address array with a nonzero count reports FALSE (0)
+        // through the last-error path, never a trap.
+        assert_eq!(
+            call_xmem(
+                &registry,
+                &mut mem,
+                "XMemMapPhysicalPagesScatter",
+                [0, 3, 0, 0]
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn xmem_working_set_and_transfer_report_modelled_figures() {
+        let registry = xmem_registry();
+        let mut mem = GuestMemory::new();
+        let (gpu_optimal, standard): (u64, u64) =
+            if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
+                (0, 7_776 << 20)
+            } else {
+                (10 * (1 << 30), 7 * (1 << 30) / 2)
+            };
+        // The output record lives in its own 100-byte XMem allocation,
+        // page-rounded to one page: the only guest region, so the
+        // reported title-used bytes are exactly that page.
+        let out = call_xmem(&registry, &mut mem, "XMemAlloc", [100, 0, 0, 0]).unwrap();
+        assert_ne!(out, 0);
+        // A null output pointer reports FALSE (0), matching the reference.
+        assert_eq!(
+            call_xmem(&registry, &mut mem, "XMemGetWorkingSetStatistics", [0, 0, 0, 0])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            call_xmem(
+                &registry,
+                &mut mem,
+                "XMemGetWorkingSetStatistics",
+                [0, out, 0, 0]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(mem.read_u64(out).unwrap(), gpu_optimal + standard);
+        assert_eq!(mem.read_u64(out + 8).unwrap(), 4096);
+        assert_eq!(mem.read_u64(out + 0x28).unwrap(), gpu_optimal);
+        // Sizes round up to 2 MiB pages; the title limit shrinks by the
+        // rounded transfer, and the other transfer kinds report FALSE.
+        assert_eq!(
+            call_xmem(&registry, &mut mem, "XMemTransferMemory", [0, (2 << 20) - 1, 0, 0])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            call_xmem(&registry, &mut mem, "XMemTransferMemory", [2, 1 << 20, 0, 0]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_xmem(
+                &registry,
+                &mut mem,
+                "XMemTransferMemory",
+                [0, u64::MAX, 0, 0]
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            call_xmem(
+                &registry,
+                &mut mem,
+                "XMemGetWorkingSetStatistics",
+                [0, out, 0, 0]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            mem.read_u64(out).unwrap(),
+            gpu_optimal + standard - (2 << 20)
         );
     }
 }

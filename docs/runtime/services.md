@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1177 |
+| Services with a declared ABI | 1182 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1162 |
-| Unique handler implementations | 1087 |
+| Generated adapters | 1167 |
+| Unique handler implementations | 1092 |
 | Implemented | 296 |
-| Partial | 876 |
+| Partial | 881 |
 | Stub | 5 |
-| Conformance-tested through guest dispatch | 1177 |
+| Conformance-tested through guest dispatch | 1182 |
 | API-set aliases (not services) | 975 |
 | Independently accepted | 0 |
 
@@ -153,6 +153,11 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_wcsnicmp` | `(first: ptr, second: ptr, count: u64) -> i32` | implemented | never; the folding is the ASCII one of the C locale, the only locale modelled, and the answer is -1, 0 or 1 as the sign-only contract permits |
 | `ucrtbase.dll!_wcsdup` | `(text: ptr) -> ptr` | implemented | null when the copy cannot be allocated |
 | `ucrtbase.dll!_strdup` | `(text: ptr) -> ptr` | partial | a string longer than 65536 bytes or an allocation failure answers null; errno is not set |
+| `ucrtbase.dll!_wopen` | `(name: ptr, flags: i32, mode: i32) -> i32` | partial | -1 with errno |
+| `ucrtbase.dll!_wfopen_s` | `(file: ptr, name: ptr, mode: ptr) -> i32` | partial | errno with null stream |
+| `ucrtbase.dll!_wfsopen` | `(name: ptr, mode: ptr, share: i32) -> ptr` | partial | null with errno |
+| `ucrtbase.dll!_wutime64` | `(name: ptr, times: ptr) -> i32` | partial | -1 with errno |
+| `kernel32.dll!SetCurrentDirectoryA` | `(path: ptr) -> bool32` | partial | 0 with last error |
 | `ucrtbase.dll!_wfopen` | `(name: ptr, mode: ptr) -> ptr` | partial | null with errno EINVAL, ENOENT, EACCES, EMFILE, ENOSPC or ENOMEM |
 | `msvcrt.dll!_wfopen` | `(name: ptr, mode: ptr) -> ptr` | partial | null with errno EINVAL or ENOENT |
 | `ucrtbase.dll!_unlink` | `(name: ptr) -> i32` | partial | -1 with errno EINVAL, ENOENT or EACCES for a directory or a read-only file |

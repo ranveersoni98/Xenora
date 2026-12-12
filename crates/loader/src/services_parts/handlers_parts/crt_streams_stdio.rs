@@ -633,7 +633,18 @@
         flags: i32,
         mode: i32,
     ) -> Outcome<i32> {
-        let _ = mode;
+        open_descriptor_path(context, name, flags, mode, false)
+    }
+
+    pub fn _wopen(
+        context: &mut ServiceContext<'_>, name: u64, flags: i32, mode: i32,
+    ) -> Outcome<i32> {
+        open_descriptor_path(context, name, flags, mode, true)
+    }
+
+    fn open_descriptor_path(
+        context: &mut ServiceContext<'_>, name: u64, flags: i32, _mode: i32, wide: bool,
+    ) -> Outcome<i32> {
         let default_binary = context
             .state
             .crt_startup()
@@ -647,6 +658,7 @@
                 name,
                 flags as u32,
                 default_binary,
+                wide,
             )
         };
         or_errno(context, outcome)
@@ -757,6 +769,54 @@
                 )
             });
         or_errno(context, outcome)
+    }
+
+    pub fn set_current_directory_a(context: &mut ServiceContext<'_>, path: u64) -> Outcome<bool> {
+        if path == 0 {
+            return context.state.fail(context.teb, 87, 0).map(|v| v != 0);
+        }
+        let bytes = crt_streams::c_string(context.memory, path, 32768)
+            .map_err(ExitReason::MemoryFault)?;
+        let input = bytes.into_iter().map(char::from).collect::<String>().replace('/', "\\");
+        super::win32_compat_batch196::setcwd_path(context.state, context.teb, input)
+            .map(|v| v != 0)
+    }
+
+    pub fn _wutime64(context: &mut ServiceContext<'_>, name: u64, times: u64) -> Outcome<i32> {
+        let outcome = {
+            let streams = context.state.crt_streams();
+            let mut drive = context.state.objects.lock().expect("guest object state");
+            streams.utime_wide(context.memory, &mut drive, name, times, context.state.clock.now_filetime())
+        };
+        or_errno(context, outcome)
+    }
+
+    pub fn _wfsopen(
+        context: &mut ServiceContext<'_>, name: u64, mode: u64, share: i32,
+    ) -> Outcome<u64> {
+        // The guest drive supports shared access without deny locks.
+        if share != 0x40 {
+            crt::set_errno(context.memory, context.teb, crt::EINVAL)?;
+            return Ok(0);
+        }
+        _wfopen(context, name, mode)
+    }
+
+    pub fn _wfopen_s(
+        context: &mut ServiceContext<'_>, file: u64, name: u64, mode: u64,
+    ) -> Outcome<i32> {
+        if file == 0 {
+            crt::set_errno(context.memory, context.teb, crt::EINVAL)?;
+            return Ok(crt::EINVAL as i32);
+        }
+        context.memory.write_u64(file, 0).map_err(ExitReason::MemoryFault)?;
+        let stream = _wfopen(context, name, mode)?;
+        if stream == 0 {
+            let address = context.memory.crt_errno_address(context.teb).map_err(ExitReason::MemoryFault)?;
+            return context.memory.read_u32(address).map(|e| e as i32).map_err(ExitReason::MemoryFault);
+        }
+        context.memory.write_u64(file, stream).map_err(ExitReason::MemoryFault)?;
+        Ok(0)
     }
 
     pub fn _wfopen(context: &mut ServiceContext<'_>, name: u64, mode: u64) -> Outcome<u64> {

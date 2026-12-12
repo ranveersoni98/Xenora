@@ -54,6 +54,10 @@ fn setcwd(s: &ServicesState, m: &GuestMemory, teb: u64, p: u64) -> Outcome<u64> 
         Ok(v) => v.replace('/', "\\"),
         Err(_) => return s.fail(teb, 123, 0),
     };
+    setcwd_path(s, teb, input)
+}
+
+pub(super) fn setcwd_path(s: &ServicesState, teb: u64, input: String) -> Outcome<u64> {
     if input.is_empty() {
         return s.fail(teb, 3, 0);
     }

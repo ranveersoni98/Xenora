@@ -2685,6 +2685,7 @@ impl GraphicsContext {
         for queue in self.queues.values_mut() {
             queue.in_flight.retain(|submission| submission.list != list);
         }
+        self.reap_released_back_buffers();
         Ok(())
     }
 

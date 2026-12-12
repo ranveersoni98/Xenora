@@ -53,6 +53,7 @@ impl GraphicsContext {
             rdna2_snapshot_cache: None,
             swizzle_modes: HashMap::new(),
             address_r8_resources: Vec::new(),
+            released_back_buffers: Vec::new(),
             rdna2_compiler: None,
             rdna2_renderer: None,
             phoenix_v36_graphics_compiler: None,

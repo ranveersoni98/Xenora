@@ -305,6 +305,51 @@ impl NativeCompute {
         )
     }
 
+    /// Draw into N color attachments with one prepared native pipeline.
+    ///
+    /// `attachments` must have exactly one entry per prepared color format, in
+    /// the same order, so pixel-shader output `[[color(i)]]` lands in
+    /// attachment `i`. Native-format bytes are returned per attachment; a
+    /// retained attachment returns an empty vector because its contents stay
+    /// in the caller's texture. The caller must prove buffer extents and
+    /// texture initialization before calling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_prepared_color_targets(
+        &self,
+        prepared: &PreparedRenderPipeline,
+        vertex_buffers: &[MetalBufferStream<'_>],
+        constant_buffers: &[MetalBufferStream<'_>],
+        indices: Option<(&[u32], u32)>,
+        vertex_count: u32,
+        instance_count: u32,
+        extent: [usize; 2],
+        attachments: &[PreparedColorAttachment<'_>],
+        textures: &[MetalTextureBinding<'_>],
+        samplers: &[MetalSamplerBinding<'_>],
+        fault_slot: Option<u8>,
+        depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
+        stencil: Option<([u32; 7], u32)>,
+    ) -> Result<Vec<Vec<u8>>, MetalError> {
+        self.render_prepared_color_impl(
+            prepared,
+            vertex_buffers,
+            constant_buffers,
+            indices,
+            vertex_count,
+            instance_count,
+            extent,
+            attachments,
+            textures,
+            samplers,
+            fault_slot,
+            true,
+            depth,
+            stencil,
+            [0.0; 4],
+            None,
+        )
+    }
+
     /// Checked draw rendered directly into a retained target texture
     /// (load action, no initial upload, no readback). The caller owns
     /// ordering: the token texture must not be read until this returns

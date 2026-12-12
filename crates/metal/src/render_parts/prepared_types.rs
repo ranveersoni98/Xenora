@@ -103,6 +103,34 @@ impl Default for PreparedBlendAttachment {
     }
 }
 
+/// One color attachment for a prepared-pipeline draw.
+///
+/// A draw supplies one of these per `prepared.color_formats` entry, in the
+/// same order: attachment `i` is written by the pixel shader's
+/// `[[color(i)]]` output. Each attachment is either a fresh texture (cleared
+/// or seeded with `initial` bytes and read back afterwards) or a retained
+/// target texture that is loaded, stored in place, and not read back.
+pub struct PreparedColorAttachment<'a> {
+    /// Clear color used when `initial` is absent and no retained target is bound.
+    pub clear: [u8; 4],
+    /// Prior contents, in the attachment's native pixel format.
+    pub initial: Option<&'a [u8]>,
+    /// In-place target texture; must match the pipeline's format and the draw extent.
+    pub retained: Option<&'a Retained<ProtocolObject<dyn MTLTexture>>>,
+}
+
+impl PreparedColorAttachment<'_> {
+    /// A freshly allocated attachment cleared to `clear` before the draw.
+    #[must_use]
+    pub const fn cleared(clear: [u8; 4]) -> Self {
+        Self {
+            clear,
+            initial: None,
+            retained: None,
+        }
+    }
+}
+
 /// Description used to compile, validate, and cache a native `MTLRenderPipelineState`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PreparedPipelineDesc {

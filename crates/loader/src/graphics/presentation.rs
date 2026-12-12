@@ -213,6 +213,17 @@ impl GraphicsContext {
     where
         F: Fn(&[u8], usize, usize, u64) -> Result<(), GraphicsError> + Send + Sync + 'static,
     {
+        self.set_resource_presenter(move |pixels, width, height, seq, _| {
+            presenter(pixels, width, height, seq)
+        });
+    }
+
+    /// Composited images have no single resource identity.
+    pub fn set_resource_presenter<F>(&mut self, presenter: F)
+    where
+        F: Fn(&[u8], usize, usize, u64, Option<GraphicsHandle>) -> Result<(), GraphicsError>
+            + Send + Sync + 'static,
+    {
         self.native_presenter = Some(Box::new(presenter));
     }
 
@@ -650,7 +661,9 @@ impl GraphicsContext {
         let (width, height) = (snapshots[base_index].width, snapshots[base_index].height);
         // Single-plane presents skip compose_present_planes' base.to_vec()
         // clone (~33MB/frame at 4K): take the snapshot pixels directly.
-        // Multi-plane composition is unchanged.
+        // The snapshot is taken after the opt-in present-resolve above, so
+        // a resolved frame presents the resolved bytes; multi-plane
+        // composition reads the same snapshots.
         let pixels = if snapshots.len() == 1 {
             std::mem::take(&mut snapshots[base_index].pixels)
         } else {
@@ -677,7 +690,10 @@ impl GraphicsContext {
             .ok_or(GraphicsError::SubmissionFailed)?;
         self.native_presenter
             .as_ref()
-            .ok_or(GraphicsError::NativeMetalRequired)?(&pixels, width, height, seq)?;
+            .ok_or(GraphicsError::NativeMetalRequired)?(
+                &pixels, width, height, seq,
+                (snapshots.len() == 1).then_some(snapshots[base_index].handle),
+            )?;
         self.phoenix_v36_5_presented_draw |= genuine_draw;
         if std::env::var_os("XENORA_PHOENIX_V36_8_FRAME_CONTENT").is_some_and(|v| v == "1") {
             // Sampled: the serial FNV walk over a 4K frame costs tens of ms
@@ -775,10 +791,9 @@ impl GraphicsContext {
             {
                 return Err(GraphicsError::ResourceLifetimeViolation);
             }
-            if res.rendered_epoch == 0
-                || res.rendered_epoch <= res.presented_epoch
-                || res.draw_count_since_present == 0
-            {
+            let fresh_draw = res.rendered_epoch > res.presented_epoch
+                && res.draw_count_since_present > 0;
+            if !fresh_draw && !res.explicit_clear_since_present {
                 return Err(GraphicsError::ResourceLifetimeViolation);
             }
             let w = res.desc.width as usize;
@@ -801,7 +816,7 @@ impl GraphicsContext {
         };
         let next_seq = self.present_sequence.saturating_add(1);
         if let Some(native_presenter) = &self.native_presenter {
-            native_presenter(&pixels, width, height, next_seq)?;
+            native_presenter(&pixels, width, height, next_seq, Some(buf_handle))?;
         }
         let mut hasher = Sha256::new();
         hasher.update(&pixels);
@@ -809,6 +824,7 @@ impl GraphicsContext {
         let presented_ns = monotonic_nanos().max(gpu_completed_ns);
         {
             let res = self.resources.get_mut(&buf_handle).unwrap();
+            res.explicit_clear_since_present = false;
             res.presented_epoch = res.rendered_epoch;
             res.draw_count_since_present = 0;
         }
@@ -1055,6 +1071,25 @@ mod multiplane_present_tests {
         // An empty plane is rejected, not silently dropped.
         memory.write_u32(0x10008, 0).unwrap();
         assert!(parse_guest_present_planes(&memory, 1, 0x10000).is_err());
+    }
+
+    #[test]
+    fn same_extent_planes_keep_identity_and_composites_have_none() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let a = presentable_plane(&mut g, device, 0x10000, 2, 2, &[0; 16], 1, 0, 1);
+        let b = presentable_plane(&mut g, device, 0x20000, 2, 2, &[255; 16], 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        g.set_resource_presenter(move |_, _, _, seq, resource| {
+            assert_eq!(resource, [Some(a), Some(b), None][seq as usize - 1]);
+            Ok(())
+        });
+        let plane = |resource| PresentPlane { resource, colour_space: 0 };
+        g.present_display_planes(queue, &[plane(a)]).unwrap();
+        g.present_display_planes(queue, &[plane(b)]).unwrap();
+        g.present_display_planes(queue, &[plane(a), plane(b)]).unwrap();
+        assert_eq!(g.present_sequence, 3);
     }
 
     #[test]

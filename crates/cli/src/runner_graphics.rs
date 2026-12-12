@@ -808,9 +808,17 @@ fn install_metal_backend(
         Ok(adapter)
     })?;
     let mut frames = MetalFrameBackend::new(&gpu)?;
-    frames.set_pipeline_prewarming(
-        std::env::var_os("XENORA_FRAME_PREWARM").is_some_and(|value| value == "1"),
-    );
+    match std::env::var("XENORA_FRAME_PREWARM").as_deref() {
+        Ok("1") => frames.set_pipeline_prewarming(true),
+        Ok("used") => {
+            let session = archive_session
+                .as_ref()
+                .ok_or("XENORA_FRAME_PREWARM=used requires an active binary archive directory")?;
+            frames.use_pipeline_history(session.summary_path.with_file_name("frame-used.bin"))?;
+        }
+        Ok("0") | Err(std::env::VarError::NotPresent) => {}
+        _ => return Err("XENORA_FRAME_PREWARM must be 0, 1 or used".into()),
+    }
     graphics.set_frame_backend(frames)?;
     let flat_gpu = Arc::clone(&gpu);
     let flat_profile = profile.clone();

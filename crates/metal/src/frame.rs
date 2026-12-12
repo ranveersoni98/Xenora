@@ -8,6 +8,8 @@
 //! programs are authored MSL, independent of the software reference in
 //! `xenora-frame`; nothing here translates console shaders.
 
+mod history;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -170,6 +172,7 @@ pub struct MetalFrameBackend {
     cache: PipelineCacheStats,
     last_render_encoders: usize,
     prewarm: bool,
+    history: Option<history::History>,
 }
 
 // SAFETY: The backend is used only through `&mut self`, so its textures,
@@ -280,6 +283,7 @@ impl MetalFrameBackend {
                 cache: PipelineCacheStats::default(),
                 last_render_encoders: 0,
                 prewarm: false,
+                history: None,
             })
         })
     }
@@ -320,6 +324,14 @@ impl MetalFrameBackend {
     /// Compile frame pipelines at explicit creation time instead of first use.
     pub fn set_pipeline_prewarming(&mut self, enabled: bool) {
         self.prewarm = enabled;
+    }
+
+    /// Warm only descriptors used in a previous run. The private cache file
+    /// contains bounded hints and never supplies executable shader content.
+    pub fn use_pipeline_history(&mut self, path: std::path::PathBuf) -> std::io::Result<()> {
+        self.history = Some(history::History::load(path)?);
+        self.prewarm = false;
+        Ok(())
     }
 
     fn encode_ops(
@@ -1120,7 +1132,13 @@ impl FrameBackend for MetalFrameBackend {
     }
 
     fn prepare_pipeline(&mut self, desc: PipelineDesc) -> Result<(), FrameError> {
-        if self.prewarm && !self.pipelines.contains_key(&desc) {
+        if !self.pipelines.contains_key(&desc)
+            && (self.prewarm
+                || self
+                    .history
+                    .as_ref()
+                    .is_some_and(|h| h.should_prepare(desc)))
+        {
             desc.validate()?;
             autoreleasepool(|_| self.pipeline(desc).map(|_| ()))?;
         }
@@ -1134,6 +1152,15 @@ impl FrameBackend for MetalFrameBackend {
         autoreleasepool(|_| {
             let ((readbacks, encoders), ticket) =
                 self.commit(|backend, command| backend.encode_ops(command, ops))?;
+            if let Some(history) = &mut self.history {
+                for op in ops {
+                    if let Op::RenderPass { draws, .. } = op {
+                        for draw in draws {
+                            history.record(draw.pipeline);
+                        }
+                    }
+                }
+            }
             self.last_render_encoders = encoders;
             Ok(Box::new(MetalSubmission {
                 timeline: Arc::clone(&self.timeline),

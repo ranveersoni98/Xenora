@@ -545,4 +545,125 @@ mod phoenix_queue_completion_tests {
             CallbackStart::Return(0)
         ));
     }
+
+    #[test]
+    fn terminate_does_not_count_the_calling_pool_worker() {
+        let mut queues = QueueHandles::default();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        queues
+            .open(None, None, [MANUAL, MANUAL], 0x1000, &mut memory)
+            .unwrap();
+        let handle = memory.read_u64(0x1000).unwrap();
+        let owner = queues.queues[&handle].id;
+        queues.pool_workers.push(PoolWorker {
+            id: 7,
+            owner,
+            port: 0,
+            kind: CallbackKind::Standard,
+            object: Arc::new(Mutex::new(Waitable::Thread {
+                id: 7,
+                exit_code: None,
+            })),
+            finished: false,
+        });
+        // The calling worker (id 7) terminates its own queue: it must not be
+        // counted in the drain, or wait=true would wait on itself forever.
+        let (started, cancelled) = queues
+            .terminate(handle, 0, 0, Instant::now(), None, Some(7))
+            .unwrap();
+        assert!(started);
+        assert!(cancelled.is_empty());
+        assert_eq!(queues.terminations[&owner].work_remaining, 0);
+        assert!(queues.termination_complete(handle, Instant::now(), None));
+
+        // A different caller still waits for that worker.
+        let mut queues = QueueHandles::default();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        queues
+            .open(None, None, [MANUAL, MANUAL], 0x1000, &mut memory)
+            .unwrap();
+        let handle = memory.read_u64(0x1000).unwrap();
+        let owner = queues.queues[&handle].id;
+        queues.pool_workers.push(PoolWorker {
+            id: 7,
+            owner,
+            port: 0,
+            kind: CallbackKind::Standard,
+            object: Arc::new(Mutex::new(Waitable::Thread {
+                id: 7,
+                exit_code: None,
+            })),
+            finished: false,
+        });
+        let (started, cancelled) = queues
+            .terminate(handle, 0, 0, Instant::now(), None, Some(9))
+            .unwrap();
+        assert!(started);
+        assert_eq!(cancelled, vec![7]);
+        assert_eq!(queues.terminations[&owner].work_remaining, 1);
+        assert!(!queues.termination_complete(handle, Instant::now(), None));
+    }
+
+    #[test]
+    fn dispatch_on_non_manual_port_returns_false_without_waiting() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x3000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x1800);
+        let create = registry
+            .binding(MODULE, "XTaskQueueCreate")
+            .unwrap()
+            .handler
+            .clone();
+        assert_eq!(
+            create(
+                &Win64Args {
+                    rcx: u64::from(IMMEDIATE),
+                    rdx: u64::from(MANUAL),
+                    r8: 0x1000,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let queue = memory.read_u64(0x1000).unwrap();
+        // An Immediate port is not guest-dispatchable: false at once, even
+        // with an INFINITE timeout, instead of waiting or running inline.
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: queue,
+                        rdx: 0,
+                        r8: u64::from(u32::MAX),
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+    }
 }

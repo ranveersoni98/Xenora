@@ -205,9 +205,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 .hooks
                 .is_attached()
                 .then(|| terminate.clock.performance_count());
+            let caller_thread_id = terminate
+                .threads
+                .lock()
+                .expect("guest thread table")
+                .id_of(cpu.gs_base);
             let started = {
                 let mut queues = terminate.gdk_queues.lock().expect("GDK queue handle table");
-                queues.terminate(args.rcx, context, entry, now, now_ticks)
+                queues.terminate(args.rcx, context, entry, now, now_ticks, caller_thread_id)
             };
             let (started, pool_worker_ids) = match started {
                 Ok(started) => started,

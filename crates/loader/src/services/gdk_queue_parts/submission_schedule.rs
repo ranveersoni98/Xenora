@@ -106,7 +106,13 @@ pub(super) fn schedule_callback_plan(
             }));
         }
 
-        if mode == THREAD_POOL && delay_ms == 0 {
+        // Scheduled provider work stays queued even on a ThreadPool port so
+        // the pump can apply its generation/cancellation guard before any
+        // worker thread reaches the provider entry.
+        if mode == THREAD_POOL
+            && delay_ms == 0
+            && !matches!(kind, CallbackKind::XAsyncScheduleWork { .. })
+        {
             if !state.hooks.is_attached() {
                 return Ok(Err(guest_hresult(Err(ERROR_NOT_SUPPORTED))));
             }
@@ -166,11 +172,7 @@ pub(super) fn schedule_async_callback(
     args: [u64; 4],
     delay_ms: u32,
 ) -> Result<Result<SubmissionOutcome, u32>, ExitReason> {
-    let kind = if port == 0 {
-        CallbackKind::XAsyncProvider
-    } else {
-        CallbackKind::XAsyncCompletion
-    };
+    let kind = CallbackKind::XAsyncCompletion;
     let terminated_err = 995;
     match schedule_callback_plan(
         state,

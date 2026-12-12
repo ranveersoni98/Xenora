@@ -1,10 +1,25 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CallbackKind {
     Standard,
-    XAsyncProvider,
     XAsyncCompletion,
-    XAsyncRunWork { block: u64 },
-    Waiter { owner: u64, token: u64 },
+    XAsyncRunWork {
+        block: u64,
+    },
+    /// A scheduled provider DoWork invocation, tied to the exact operation
+    /// generation that scheduled it. The generation guard lets dispatch
+    /// drop work whose block has since been completed and reused for a new
+    /// call instead of invoking the old provider on the new operation
+    /// (the block-address-only tying the larp lineage PRs #4902/#4913
+    /// describe), and lets a terminated queue abort the operation instead
+    /// of running DoWork.
+    XAsyncScheduleWork {
+        block: u64,
+        generation: u64,
+    },
+    Waiter {
+        owner: u64,
+        token: u64,
+    },
 }
 
 #[derive(Clone, Copy)]

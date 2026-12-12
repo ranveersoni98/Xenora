@@ -98,6 +98,33 @@ fn dispatch_start(
     let Some(ready) = ready else {
         return Ok(CallbackStart::Return(0));
     };
+    if let CallbackKind::XAsyncScheduleWork { block, generation } = ready.kind {
+        let current = super::xasync::scheduled_work_is_current(state, block, generation);
+        if !current || ready.callback.cancelled {
+            let now = Instant::now();
+            let now_ticks = state
+                .hooks
+                .is_attached()
+                .then(|| state.clock.performance_count());
+            let changed = {
+                let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+                queues.callback_returned(ready, now, now_ticks)
+            };
+            if changed {
+                state.gdk_queue_changed.notify_all();
+                state.hooks.signal();
+            }
+            if !current {
+                // The operation that scheduled this DoWork is complete or its
+                // block now serves a different call: drop the item without
+                // invoking the provider on the wrong operation.
+                return Ok(CallbackStart::Return(1));
+            }
+            // Termination cancelled the scheduled work: the provider's DoWork
+            // does not run; the operation aborts through the completion path.
+            return super::xasync::abort_provider_start(state, teb, memory, block, E_ABORT, 1);
+        }
+    }
     if let CallbackKind::XAsyncRunWork { block } = ready.kind
         && ready.callback.cancelled
     {

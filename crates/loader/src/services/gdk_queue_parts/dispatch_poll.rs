@@ -23,6 +23,14 @@ fn poll_dispatch(
     let Some(&port) = queue.ports.get(selector as usize) else {
         return Ok(DispatchPoll::Done);
     };
+    // Only a Manual port is guest-dispatchable. ThreadPool, Serialized and
+    // Immediate ports deliver on their own delivery paths (pool workers and
+    // the serialized pump), so dispatch reports false at once instead of
+    // running one of their callbacks on the dispatching thread, matching
+    // the reference XTaskQueueDispatch mode check.
+    if queue.modes[selector as usize] != MANUAL {
+        return Ok(DispatchPoll::Done);
+    }
     let now = Instant::now();
     let _ = queues.refresh_pool_workers(now, clock_ticks);
     queues.poll_waiters(Some((queue.id, selector)), teb, now, clock_ticks);

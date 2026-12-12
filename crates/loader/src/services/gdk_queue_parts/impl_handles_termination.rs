@@ -109,13 +109,15 @@ impl QueueHandles {
     /// Begin termination. Subsequent calls are idempotent so a synchronous
     /// waiter can retry its blocked service call without queueing another
     /// termination sequence.
-    fn terminate(
+    #[allow(clippy::too_many_arguments)] // mirrors the terminate service's caller identity
+    pub(super) fn terminate(
         &mut self,
         handle: u64,
         context: u64,
         entry: u64,
         now: Instant,
         now_ticks: Option<u64>,
+        caller_thread_id: Option<u32>,
     ) -> Result<(bool, Vec<u32>), u32> {
         let queue = *self.queues.get(&handle).ok_or(ERROR_INVALID_HANDLE)?;
         if self.terminated.contains(&queue.id) {
@@ -146,6 +148,15 @@ impl QueueHandles {
         let mut pool_worker_ids = Vec::new();
         for worker in &self.pool_workers {
             if worker.owner != queue.id || worker.finished || pool_worker_finished(worker) {
+                continue;
+            }
+            // A task terminating its own queue must not wait on itself: the
+            // calling worker cannot return (and so cannot finish) until this
+            // wait releases it. Excluding the caller from the drain count is
+            // the larp #3693 shape; its return afterwards drops the count
+            // harmlessly through the saturating decrement in
+            // refresh_pool_workers.
+            if caller_thread_id == Some(worker.id) {
                 continue;
             }
             match worker.port {

@@ -25,6 +25,8 @@ const PRESENT_PLANE_RECORD_BYTES: u64 = 72;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PresentPlane {
     pub resource: GraphicsHandle,
+    pub count: u32,
+    pub resources_null: bool,
     pub colour_space: u32,
 }
 
@@ -34,6 +36,7 @@ pub(crate) struct PresentPlane {
 pub(crate) struct GuestPresentPlane {
     pub token: u64,
     pub count: u32,
+    pub resources_null: bool,
     pub first_resource: u64,
     pub colour_space: u32,
 }
@@ -46,20 +49,14 @@ pub(crate) struct GuestPresentPlane {
 pub(crate) fn present_base_plane_index(planes: &[PresentPlane]) -> Option<usize> {
     planes
         .iter()
-        .position(|plane| plane.colour_space == HDR10_COLOUR_SPACE)
+        .position(|plane| plane.colour_space == HDR10_COLOUR_SPACE && plane.count > 0 && !plane.resources_null)
         .or_else(|| (!planes.is_empty()).then_some(0))
 }
 
 /// Parse and validate every record of a guest `PresentX` planes array.
 ///
-/// Admission is fail-closed: the count must be in `1..=MAX_PRESENT_PLANES`,
-/// the array must be readable, and each plane must name at least one
-/// resource whose array is readable and whose first entry is a nonzero,
-/// aligned guest pointer. An empty plane is rejected rather than silently
-/// dropped, so a malformed array can never present a partial frame. Each
-/// admitted plane is logged by index with its token, resource count,
-/// resources array, first resource, and colour space. Only the first
-/// resource of each plane is recorded, as larp presents it.
+/// Read only the first resource of each nonempty list. A bad list cannot
+/// suppress other planes. The outer array is bounded before walking it.
 pub(crate) fn parse_guest_present_planes(
     memory: &GuestMemory,
     planes: u64,
@@ -74,7 +71,7 @@ pub(crate) fn parse_guest_present_planes(
     if planes == 0 || planes > MAX_PRESENT_PLANES as u64 {
         return Err(reject(planes, desc, "plane count out of range"));
     }
-    if desc == 0 || desc % 8 != 0 {
+    if desc == 0 || !desc.is_multiple_of(8) {
         return Err(reject(planes, desc, "plane array is null or unaligned"));
     }
     let bytes = planes
@@ -111,38 +108,21 @@ pub(crate) fn parse_guest_present_planes(
         let colour_space = memory
             .read_u32(colour_space_addr)
             .map_err(|_| reject(planes, desc, "unreadable plane colour space"))?;
-        if count == 0 {
-            eprintln!(
-                "[PHOENIX-MULTIPLANE-PARSE-REJECT] plane={index} token={token:#x} empty resource list"
-            );
-            return Err(GraphicsError::InvalidDescriptor);
+        if count == 0 || resources == 0 || !resources.is_multiple_of(8) {
+            continue;
         }
-        if resources == 0 || resources % 8 != 0 || !memory.can_read(resources, 8) {
-            eprintln!(
-                "[PHOENIX-MULTIPLANE-PARSE-REJECT] plane={index} token={token:#x} resources={resources:#x} unreadable"
-            );
-            return Err(GraphicsError::InvalidDescriptor);
+        let Ok(first_resource) = memory.read_u64(resources) else { continue };
+        if first_resource == 0 || !first_resource.is_multiple_of(8) {
+            continue;
         }
-        let first_resource = memory
-            .read_u64(resources)
-            .map_err(|_| reject(planes, desc, "unreadable first plane resource"))?;
-        if first_resource == 0 || first_resource % 8 != 0 {
-            eprintln!(
-                "[PHOENIX-MULTIPLANE-PARSE-REJECT] plane={index} token={token:#x} first_resource={first_resource:#x} invalid"
-            );
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        eprintln!(
-            "[PHOENIX-MULTIPLANE-PLANE] index={index} token={token:#x} count={count} resources={resources:#x} first_resource={first_resource:#x} colour_space={colour_space}"
-        );
         parsed.push(GuestPresentPlane {
             token,
             count,
+            resources_null: resources == 0,
             first_resource,
             colour_space,
         });
     }
-    eprintln!("[PHOENIX-MULTIPLANE-PARSED] planes={planes} desc={desc:#x}");
     Ok(parsed)
 }
 
@@ -420,15 +400,52 @@ impl GraphicsContext {
         Ok((old_buffers, new_buffers))
     }
 
-    /// Explicitly present the current back buffer after verifying GPU completion,
-    /// PRESENT resource state, genuine draw production, and pixel integrity.
-    // Explicit console presentation of a completed, live display resource.
-    // A real clear is allowed but is not counted as a draw. No implicit
-    // swapchain, forced wait, or synthesized frame is introduced.
-    // Sticky evidence of a completed native draw explicitly presented via
-    // console PresentX; a clear-only frame never sets this bit.
+    /// PresentX may advance either queue model. The pumps publish cells during
+    /// a pass, even on error. Restore the entry words and prior failure flags
+    /// on error without undoing completed jobs or inventing fence progress.
+    pub(crate) fn pump_present_fences(
+        &mut self, memory: &mut GuestMemory, cells: &[(GraphicsHandle, u64)],
+    ) -> Vec<u64> {
+        let mut before = Vec::with_capacity(cells.len());
+        for &(_, address) in cells {
+            let Ok(word) = memory.read_u64(address) else {
+                eprintln!("[PresentX] unreadable fence cell {address:#x}");
+                return Vec::new();
+            };
+            before.push((address, word));
+        }
+        let flags: Vec<_> = self.queues.iter()
+            .filter(|(_, q)| !q.phoenix_v33_jobs.is_empty() || !q.phoenix_v36_jobs.is_empty())
+            .map(|(&h, q)| (h, q.phoenix_v33_failed, q.phoenix_v36_failed)).collect();
+        let first = self.phoenix_v33_pump_with_cells(memory, cells);
+        let second = self.phoenix_v36_pump_with_cells(memory, cells);
+        if let Err(error) = first.and(second) {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("[PresentX] queue pump failed: {error:?}"));
+            for (handle, v33, v36) in flags {
+                if let Some(q) = self.queues.get_mut(&handle) {
+                    q.phoenix_v33_failed = v33;
+                    q.phoenix_v36_failed = v36;
+                }
+            }
+            for (address, word) in before {
+                if memory.read_u64(address) != Ok(word)
+                    && let Err(error) = memory.write_u64(address, word)
+                {
+                    eprintln!("[PresentX] cannot restore cell {address:#x}: {error:?}");
+                }
+            }
+            return Vec::new();
+        }
+        before.into_iter().filter_map(|(addr, old)| {
+            memory.read_u64(addr).is_ok_and(|value| value != old).then_some(addr)
+        }).collect()
+    }
+
+    /// Sticky evidence of a completed draw. A clear alone never sets it.
     pub fn phoenix_v36_5_native_draw_presented(&self)->bool {self.phoenix_v36_5_presented_draw}
 
+    #[cfg(test)]
     pub(crate) fn phoenix_v36_4_present_display(
         &mut self,
         queue: GraphicsHandle,
@@ -437,6 +454,8 @@ impl GraphicsContext {
         self.present_display_planes(
             queue,
             &[PresentPlane {
+                count: 1,
+                resources_null: false,
                 resource: target,
                 colour_space: 0,
             }],
@@ -446,13 +465,9 @@ impl GraphicsContext {
     /// Present one or more guest display planes through the native
     /// presenter, composing them into a single frame buffer first.
     ///
-    /// Every plane passes the same admission the single-plane path always
-    /// applied (direct queue with no pending or in-flight work, matching
-    /// device, guest-backed RGBA8 Texture2D at one mip/array level, an
-    /// allowed present state, and a rendered or cleared epoch); a plane
-    /// that fails rejects the whole present before the presenter runs, so
-    /// no plane is ever shown half-admitted. The base plane is the first
-    /// HDR10 plane when one is present, else plane 0; the remaining planes
+    /// Use the latest available guest-backed RGBA8 snapshots even if the
+    /// queue is suspended. Skip unusable planes. The first usable HDR10 plane
+    /// is the base, otherwise use the first usable plane. Remaining planes
     /// are blended over it in the order given (see
     /// [`compose_present_planes`]). The output size is the base plane's
     /// size. On success every plane's presented epoch advances to its
@@ -465,45 +480,23 @@ impl GraphicsContext {
         queue: GraphicsHandle,
         planes: &[PresentPlane],
     ) -> Result<(), GraphicsError> {
-        if planes.is_empty() || planes.len() > MAX_PRESENT_PLANES {
-            eprintln!(
-                "[PHOENIX-MULTIPLANE-PRESENT-REJECT] planes={} out of range",
-                planes.len()
-            );
+        if planes.len() > MAX_PRESENT_PLANES {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        if planes
-            .iter()
-            .enumerate()
-            .any(|(i, plane)| planes[..i].iter().any(|other| other.resource == plane.resource))
-        {
-            eprintln!("[PHOENIX-MULTIPLANE-PRESENT-REJECT] duplicate plane resource");
-            return Err(GraphicsError::InvalidDescriptor);
+        let q = self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
+        if q.list_type != CommandListType::Direct {
+            return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        let base_index = present_base_plane_index(planes).unwrap_or(0);
-        let device = {
-            let q = self
-                .queues
-                .get(&queue)
-                .ok_or(GraphicsError::InvalidQueueHandle)?;
-            if q.list_type != CommandListType::Direct
-                || q.phoenix_v36_failed
-                || q.phoenix_v33_failed
-                || self.phoenix_v36_pending(queue)
-                || self.phoenix_v33_pending(queue)
-                || self.frame.pending_on(queue)
-                || self.queues.values().any(|q| {
-                    q.in_flight.iter().any(|submission| {
-                        planes
-                            .iter()
-                            .any(|plane| submission.resources.contains(&plane.resource))
-                    })
-                })
-            {
-                return Err(GraphicsError::ResourceLifetimeViolation);
-            }
-            q.device
-        };
+        let device = q.device;
+        let busy = q.phoenix_v36_failed || q.phoenix_v33_failed
+            || self.phoenix_v36_pending(queue) || self.phoenix_v33_pending(queue)
+            || self.frame.pending_on(queue)
+            || self.queues.values().any(|q| q.in_flight.iter().any(|submission|
+                planes.iter().any(|plane| submission.resources.contains(&plane.resource))));
+        if busy {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("[PresentX] using available snapshots with suspended or in-flight work"));
+        }
         struct PlaneSnapshot {
             handle: GraphicsHandle,
             width: usize,
@@ -515,24 +508,14 @@ impl GraphicsContext {
         }
         let now = monotonic_nanos();
         let mut snapshots = Vec::with_capacity(planes.len());
-        for (index, plane) in planes.iter().enumerate() {
-            let r = self
-                .resources
-                .get(&plane.resource)
-                .ok_or(GraphicsError::InvalidResourceHandle)?;
-            eprintln!(
-                "[PHOENIX-V36.5-PRESENT-STATE] target={:?} state={:#x} backing={:?} clear_epoch={} draw_epoch={} presented_epoch={} draws={} bytes={} plane={index} base={} colour_space={}",
-                plane.resource,
-                r.state.0,
-                r.guest_backing_addr,
-                r.phoenix_v36_4_clear_epoch,
-                r.rendered_epoch,
-                r.presented_epoch,
-                r.draw_count_since_present,
-                r.data.len(),
-                index == base_index,
-                plane.colour_space,
-            );
+        let mut admitted = Vec::with_capacity(planes.len());
+        for plane in planes {
+            if plane.count == 0 || plane.resources_null
+                || admitted.iter().any(|other: &PresentPlane| other.resource == plane.resource)
+            {
+                continue;
+            }
+            let Some(r) = self.resources.get(&plane.resource) else { continue };
             let w = usize::try_from(r.desc.width).map_err(|_| GraphicsError::InvalidDescriptor)?;
             let h = r.desc.height as usize;
             if r.device != device
@@ -547,14 +530,11 @@ impl GraphicsContext {
                 || w > 4096
                 || h > 4096
                 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(r.data.len())
-                || (r.rendered_epoch == 0 && r.phoenix_v36_4_clear_epoch == 0)
+                || (!busy && r.rendered_epoch == 0 && r.phoenix_v36_4_clear_epoch == 0)
             {
-                eprintln!(
-                    "[PHOENIX-MULTIPLANE-PRESENT-REJECT] plane={index} target={:?} failed plane validation",
-                    plane.resource
-                );
-                return Err(GraphicsError::ResourceLifetimeViolation);
+                continue;
             }
+            admitted.push(*plane);
             snapshots.push(PlaneSnapshot {
                 handle: plane.resource,
                 width: w,
@@ -568,6 +548,8 @@ impl GraphicsContext {
                     && r.last_gpu_completed_ns <= now,
             });
         }
+        let planes = admitted.as_slice();
+        let Some(base_index) = present_base_plane_index(planes) else { return Ok(()) };
         if self.backend_id != GraphicsBackendId::MetalNative {
             return Err(GraphicsError::NativeMetalRequired);
         }
@@ -579,7 +561,7 @@ impl GraphicsContext {
         // consuming the association exactly once. Any validation failure
         // falls back to presenting the plane as-is.
         if std::env::var_os("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE").is_some_and(|v| v == "1")
-            && planes.len() == 1
+            && !busy && planes.len() == 1
         {
             if let Some((src_handle, seq)) = self.phoenix_v36_8_present_source.take() {
                 let snapshot = &snapshots[base_index];
@@ -1016,6 +998,8 @@ mod multiplane_present_tests {
     #[test]
     fn base_plane_is_the_first_hdr10_plane() {
         let plane = |colour_space| PresentPlane {
+            count: 1,
+            resources_null: false,
             resource: GraphicsHandle::NULL,
             colour_space,
         };
@@ -1053,12 +1037,14 @@ mod multiplane_present_tests {
                 GuestPresentPlane {
                     token: 0xaa,
                     count: 1,
+                    resources_null: false,
                     first_resource: 0x20000,
                     colour_space: 0,
                 },
                 GuestPresentPlane {
                     token: 0xbb,
                     count: 2,
+                    resources_null: false,
                     first_resource: 0x21000,
                     colour_space: HDR10_COLOUR_SPACE,
                 },
@@ -1068,9 +1054,10 @@ mod multiplane_present_tests {
         assert!(parse_guest_present_planes(&memory, 9, 0x10000).is_err());
         assert!(parse_guest_present_planes(&memory, 1, 0x10004).is_err());
         assert!(parse_guest_present_planes(&memory, 1, 0x30000).is_err());
-        // An empty plane is rejected, not silently dropped.
+        // An empty plane leaves later records intact.
         memory.write_u32(0x10008, 0).unwrap();
-        assert!(parse_guest_present_planes(&memory, 1, 0x10000).is_err());
+        assert!(parse_guest_present_planes(&memory, 1, 0x10000).unwrap().is_empty());
+        assert_eq!(parse_guest_present_planes(&memory, 2, 0x10000).unwrap()[0].first_resource, 0x21000);
     }
 
     #[test]
@@ -1085,7 +1072,7 @@ mod multiplane_present_tests {
             assert_eq!(resource, [Some(a), Some(b), None][seq as usize - 1]);
             Ok(())
         });
-        let plane = |resource| PresentPlane { resource, colour_space: 0 };
+        let plane = |resource| PresentPlane { resource, count: 1, resources_null: false, colour_space: 0 };
         g.present_display_planes(queue, &[plane(a)]).unwrap();
         g.present_display_planes(queue, &[plane(b)]).unwrap();
         g.present_display_planes(queue, &[plane(a), plane(b)]).unwrap();
@@ -1109,10 +1096,14 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    count: 1,
+                    resources_null: false,
                     resource: base,
                     colour_space: 0,
                 },
                 PresentPlane {
+                    count: 1,
+                    resources_null: false,
                     resource: hud,
                     colour_space: 0,
                 },
@@ -1151,10 +1142,14 @@ mod multiplane_present_tests {
             queue,
             &[
                 PresentPlane {
+                    count: 1,
+                    resources_null: false,
                     resource: ui,
                     colour_space: 0,
                 },
                 PresentPlane {
+                    count: 1,
+                    resources_null: false,
                     resource: scene,
                     colour_space: HDR10_COLOUR_SPACE,
                 },
@@ -1172,7 +1167,7 @@ mod multiplane_present_tests {
     }
 
     #[test]
-    fn present_rejects_empty_duplicate_unknown_and_unrendered_planes() {
+    fn present_skips_unusable_planes_and_snapshots_suspended_queues() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
         let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
@@ -1181,31 +1176,45 @@ mod multiplane_present_tests {
         g.backend_id = GraphicsBackendId::MetalNative;
         let seen = capturing_presenter(&mut g);
         let plane = |resource| PresentPlane {
+            count: 1,
+            resources_null: false,
             resource,
             colour_space: 0,
         };
 
-        assert_eq!(
-            g.present_display_planes(queue, &[]),
-            Err(GraphicsError::InvalidDescriptor)
-        );
-        assert_eq!(
-            g.present_display_planes(queue, &[plane(base), plane(base)]),
-            Err(GraphicsError::InvalidDescriptor)
-        );
-        assert_eq!(
-            g.present_display_planes(queue, &[plane(GraphicsHandle::NULL)]),
-            Err(GraphicsError::InvalidResourceHandle)
-        );
-        assert_eq!(
-            g.present_display_planes(queue, &[plane(base), plane(unrendered)]),
-            Err(GraphicsError::ResourceLifetimeViolation)
-        );
-        // A rejected present shows nothing and advances nothing.
+        g.present_display_planes(queue, &[]).unwrap();
+        g.present_display_planes(queue, &[plane(GraphicsHandle::NULL), plane(unrendered)]).unwrap();
         assert!(seen.lock().unwrap().is_empty());
         assert_eq!(g.present_sequence, 0);
-        assert_eq!(g.resources[&base].presented_epoch, 0);
-        assert_eq!(g.resources[&base].draw_count_since_present, 1);
-        assert!(!g.phoenix_v36_5_native_draw_presented());
+        g.present_display_planes(queue, &[plane(unrendered), plane(base), plane(base)]).unwrap();
+        assert_eq!(seen.lock().unwrap()[0].0, vec![9; 16]);
+        let q = g.queues.get_mut(&queue).unwrap();
+        q.phoenix_v33_failed = true;
+        q.phoenix_v36_jobs.push_back(PhoenixV36Job::Wait { fence: GraphicsHandle::NULL, value: 1 });
+        g.present_display_planes(queue, &[plane(base)]).unwrap();
+        assert_eq!(g.present_sequence, 2);
+        assert_eq!(seen.lock().unwrap()[1].0, vec![9; 16]);
+        assert!(g.phoenix_v36_pending(queue));
+    }
+
+    #[test]
+    fn present_pumps_publish_changes_and_restore_cells_on_failure() {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let fence = g.create_fence(d, 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+        let cells = [(fence, 0x10000)];
+        g.queues.get_mut(&q).unwrap().phoenix_v33_jobs.push_back(PhoenixV33Job::Signal { fence, value: 2 });
+        g.queues.get_mut(&q).unwrap().phoenix_v36_jobs.push_back(PhoenixV36Job::Signal { fence, value: 3 });
+        assert_eq!(g.pump_present_fences(&mut m, &cells), vec![0x10000]);
+        assert_eq!(m.read_u64(0x10000).unwrap(), 3);
+        assert!(g.pump_present_fences(&mut m, &cells).is_empty());
+        m.write_u64(0x10000, 1).unwrap();
+        g.queues.get_mut(&q).unwrap().phoenix_v36_jobs.push_back(PhoenixV36Job::Wait { fence: GraphicsHandle::NULL, value: 4 });
+        assert!(g.pump_present_fences(&mut m, &cells).is_empty());
+        assert_eq!(m.read_u64(0x10000).unwrap(), 1);
+        assert!(!g.queues[&q].phoenix_v36_failed);
     }
 }

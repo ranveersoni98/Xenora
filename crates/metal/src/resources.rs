@@ -576,6 +576,13 @@ impl HeapArena {
     }
 
     /// Place an RGBA8 2D `MTLTexture` on the heap bound to `guest_address`.
+    ///
+    /// Color contract (canonical statement in `presentation.rs`): this
+    /// is a non-sRGB `RGBA8Unorm` byte container. Upload, sampling and
+    /// read-back move bytes with no sRGB decode or encode, so it models
+    /// DXGI 28 content only; DXGI 29 (`_SRGB`) content placed through
+    /// this API would be sampled as if linear — use
+    /// `phoenix_v370_place_typed` for format-tagged placements.
     pub fn allocate_rgba8_texture(
         &self,
         guest_address: GuestGpuAddress,
@@ -1190,7 +1197,108 @@ pub struct PhoenixV16Msaa {
     heap: Arc<SendSync<Retained<ProtocolObject<dyn MTLHeap>>>>,
     _texture: SendSync<Retained<ProtocolObject<dyn MTLTexture>>>,
     bytes: usize,
+    // Idle standalone staging resources for the synchronous readback, upload
+    // and resolve paths on `NativeCompute` below. See `PhoenixStagingPool`.
+    staging_pool: Mutex<PhoenixStagingPool>,
 }
+
+/// Bounds on idle staging buffers retained by one [`PhoenixV16Msaa`]. A single
+/// entry can be 64 MiB (4096x4096 RGBA8), so the byte bound, not the count
+/// bound, is what limits large entries.
+const MAX_POOLED_STAGING_BUFFERS: usize = 4;
+const MAX_POOLED_STAGING_BYTES: usize = 128 * 1024 * 1024;
+/// Resolve textures are count-bounded only: at most two are retained, each
+/// already validated to at most 4096x4096 RGBA8 (64 MiB).
+const MAX_POOLED_STAGING_TEXTURES: usize = 2;
+
+struct PooledStagingBuffer {
+    device_id: u64,
+    buffer: SendSync<Retained<ProtocolObject<dyn MTLBuffer>>>,
+}
+
+struct PooledStagingTexture {
+    device_id: u64,
+    width: usize,
+    height: usize,
+    texture: SendSync<Retained<ProtocolObject<dyn MTLTexture>>>,
+}
+
+/// Idle standalone (`newBufferWithLength`/texture, non-heap) staging objects.
+///
+/// An object is returned to the pool only after the command buffer that used
+/// it completed (`complete_command`), so no pooled object is ever aliased by
+/// in-flight GPU work; every error path drops its checkout unpooled, exactly
+/// as before this pool existed. Reuse is keyed by creating device and exact
+/// size (buffers) or extent (textures): a `NativeCompute` on another device
+/// always misses. Contents are fully overwritten before reuse is read back:
+/// uploads rewrite every tight row byte, readbacks read only blit-written
+/// rows, and resolves overwrite every texel before `getBytes`.
+#[derive(Default)]
+struct PhoenixStagingPool {
+    buffers: Vec<PooledStagingBuffer>,
+    buffer_bytes: usize,
+    textures: Vec<PooledStagingTexture>,
+}
+
+impl PhoenixStagingPool {
+    fn take_buffer(
+        &mut self,
+        device_id: u64,
+        byte_len: usize,
+    ) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        let index = self.buffers.iter().position(|entry| {
+            entry.device_id == device_id && entry.buffer.0.length() == byte_len
+        })?;
+        let entry = self.buffers.swap_remove(index);
+        self.buffer_bytes -= byte_len;
+        Some(entry.buffer.0)
+    }
+
+    fn put_buffer(&mut self, device_id: u64, buffer: Retained<ProtocolObject<dyn MTLBuffer>>) {
+        let byte_len = buffer.length();
+        if self.buffers.len() >= MAX_POOLED_STAGING_BUFFERS
+            || byte_len > MAX_POOLED_STAGING_BYTES.saturating_sub(self.buffer_bytes)
+        {
+            return;
+        }
+        self.buffer_bytes += byte_len;
+        self.buffers.push(PooledStagingBuffer {
+            device_id,
+            buffer: SendSync(buffer),
+        });
+    }
+
+    fn take_texture(
+        &mut self,
+        device_id: u64,
+        width: usize,
+        height: usize,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let index = self.textures.iter().position(|entry| {
+            entry.device_id == device_id && entry.width == width && entry.height == height
+        })?;
+        Some(self.textures.swap_remove(index).texture.0)
+    }
+
+    fn put_texture(
+        &mut self,
+        device_id: u64,
+        width: usize,
+        height: usize,
+        texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    ) {
+        if self.textures.len() >= MAX_POOLED_STAGING_TEXTURES {
+            return;
+        }
+        self.textures.push(PooledStagingTexture {
+            device_id,
+            width,
+            height,
+            texture: SendSync(texture),
+        });
+    }
+}
+
 impl PhoenixV16Msaa {
     /// The retained native texture (for in-place rendering into it).
     pub fn texture(&self) -> &Retained<ProtocolObject<dyn MTLTexture>> {
@@ -1202,6 +1310,11 @@ impl PhoenixV16Msaa {
     }
     /// Direct retained color draws require exclusive heap ownership, just
     /// like the CPU upload and readback paths.
+    ///
+    /// Only the non-sRGB formats are accepted: the paired read-back and
+    /// upload paths (`phoenix_v370_read_color`, `phoenix_v370_write_bgra`)
+    /// are byte-exact containers, so a DXGI 29 `_sRGB` placement is
+    /// refused here rather than silently reinterpreted.
     pub fn checked_color_target(
         &self,
     ) -> Result<&Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
@@ -1218,6 +1331,51 @@ impl PhoenixV16Msaa {
             return Err(MetalError::new("retained color", "shape, format or alias"));
         }
         Ok(texture)
+    }
+
+    fn take_staging_buffer(
+        &self,
+        device_id: u64,
+        byte_len: usize,
+    ) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        self.staging_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_buffer(device_id, byte_len)
+    }
+
+    /// Return a staging buffer whose command buffer has completed. The pool
+    /// lock is held only for the push, never across GPU work or completion.
+    fn put_staging_buffer(&self, device_id: u64, buffer: Retained<ProtocolObject<dyn MTLBuffer>>) {
+        self.staging_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put_buffer(device_id, buffer);
+    }
+
+    fn take_staging_texture(
+        &self,
+        device_id: u64,
+        width: usize,
+        height: usize,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        self.staging_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_texture(device_id, width, height)
+    }
+
+    fn put_staging_texture(
+        &self,
+        device_id: u64,
+        width: usize,
+        height: usize,
+        texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    ) {
+        self.staging_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put_texture(device_id, width, height, texture);
     }
 
     pub(crate) fn phoenix_v368_depth_texture(
@@ -1283,6 +1441,17 @@ impl NativeCompute {
         // equivalent. The guest creates a 256x256 single-sample RT of this
         // format during warmup and traps on the resulting DXGI_ERROR_-
         // INVALID_CALL if placement refuses it (run 49 witness).
+        // COLOR CONTRACT (canonical statement in presentation.rs): the
+        // 8-bit color mappings below keep DXGI semantics and are
+        // sampler-visible, so they are documented here and not changed:
+        // DXGI 28 (the `_` fallback) -> RGBA8Unorm linear identity;
+        // DXGI 29 -> RGBA8Unorm_sRGB (hardware decodes on sample,
+        // encodes on write); DXGI 87 -> BGRA8Unorm linear; DXGI 91 is
+        // not placeable here at all (refused by the match below).
+        // DXGI 65 (A8_UNORM) is special-cased to R8Unorm storage further
+        // down: the byte is identical, but it reads back through the R
+        // channel (`phoenix_v369_read_alpha`), not alpha — a classified
+        // storage reinterpretation, unlike the 28/29 distinction.
         if !matches!(
             (depth, samples, format),
             (true, _, 20)
@@ -1486,6 +1655,7 @@ impl NativeCompute {
             heap,
             _texture: SendSync(texture),
             bytes,
+            staging_pool: Mutex::new(PhoenixStagingPool::default()),
         })
     }
 }
@@ -1593,21 +1763,29 @@ impl NativeCompute {
             return Err(MetalError::new("V36.8 resolve", "invalid MSAA source"));
         }
         autoreleasepool(|_| {
-            let desc = unsafe {
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    MTLPixelFormat::RGBA8Unorm,
-                    w,
-                    h,
-                    false,
-                )
+            let device_id = self.device().registryID();
+            // A pooled texture is reused only on its creating device at the
+            // same extent; it is returned below only after the resolve
+            // completed and its pixels were read out.
+            let dst = match source.take_staging_texture(device_id, w, h) {
+                Some(texture) => texture,
+                None => {
+                    let desc = unsafe {
+                        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                            MTLPixelFormat::RGBA8Unorm,
+                            w,
+                            h,
+                            false,
+                        )
+                    };
+                    desc.setTextureType(MTLTextureType::Type2D);
+                    desc.setStorageMode(MTLStorageMode::Shared);
+                    desc.setUsage(MTLTextureUsage::RenderTarget);
+                    self.device()
+                        .newTextureWithDescriptor(&desc)
+                        .ok_or_else(|| MetalError::new("V36.8 resolve", "destination allocation"))?
+                }
             };
-            desc.setTextureType(MTLTextureType::Type2D);
-            desc.setStorageMode(MTLStorageMode::Shared);
-            desc.setUsage(MTLTextureUsage::RenderTarget);
-            let dst = self
-                .device()
-                .newTextureWithDescriptor(&desc)
-                .ok_or_else(|| MetalError::new("V36.8 resolve", "destination allocation"))?;
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
             let c = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             c.setTexture(Some(src));
@@ -1640,6 +1818,7 @@ impl NativeCompute {
                     0,
                 );
             }
+            source.put_staging_texture(device_id, w, h, dst);
             Ok(pixels)
         })
     }
@@ -1684,10 +1863,16 @@ impl NativeCompute {
             .checked_mul(h)
             .ok_or_else(|| MetalError::new("V36.9 A8", "length overflow"))?;
         autoreleasepool(|_| {
-            let dst = self
-                .device()
-                .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
-                .ok_or_else(|| MetalError::new("V36.9 A8", "staging allocation"))?;
+            let device_id = self.device().registryID();
+            // Pooled only after `complete_command` below succeeds and the
+            // written rows are copied out; error paths drop the checkout.
+            let dst = match r.take_staging_buffer(device_id, len) {
+                Some(buffer) => buffer,
+                None => self
+                    .device()
+                    .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| MetalError::new("V36.9 A8", "staging allocation"))?,
+            };
             let cmd = self
                 .queue()
                 .commandBuffer()
@@ -1712,6 +1897,7 @@ impl NativeCompute {
                     ));
                 }
             }
+            r.put_staging_buffer(device_id, dst);
             Ok(pixels)
         })
     }
@@ -1747,10 +1933,16 @@ impl NativeCompute {
         let row = (tight + 255) & !255;
         let len = row * h;
         autoreleasepool(|_| {
-            let src = self
-                .device()
-                .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
-                .ok_or_else(|| MetalError::new("V37.0 BGRA upload", "staging"))?;
+            let device_id = self.device().registryID();
+            // Pooled only after `complete_command` below succeeds; error
+            // paths drop the checkout, as a fresh buffer did before.
+            let src = match r.take_staging_buffer(device_id, len) {
+                Some(buffer) => buffer,
+                None => self
+                    .device()
+                    .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| MetalError::new("V37.0 BGRA upload", "staging"))?,
+            };
             for y in 0..h {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -1771,7 +1963,9 @@ impl NativeCompute {
                 blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(&src,0,row,len,MTLSize{width:w,height:h,depth:1},dst,0,0,MTLOrigin{x:0,y:0,z:0});
             }
             blit.endEncoding();
-            crate::compute::complete_command(&cmd)
+            crate::compute::complete_command(&cmd)?;
+            r.put_staging_buffer(device_id, src);
+            Ok(())
         })
     }
 }

@@ -9,7 +9,8 @@ fn vector_compare(
 ) -> Result<(Instruction, u8), DecodeErrorKind> {
     let src1 = ((first >> 9) & 0xff) as u8;
     let mnemonic = op.assembly_name();
-    if op.semantics().width == 64 {
+    let semantics = op.semantics();
+    if semantics.width == 64 {
         // Guide §3.6.3 requires even SGPR bases. Reject invalid selectors
         // before reading a literal word or considering the execution mask.
         let source = first & 0x1ff;
@@ -20,10 +21,10 @@ fn vector_compare(
             return Err(unsupported(mnemonic, "invalid 64-bit compare source"));
         }
     }
-    if op.semantics().width == 16 && first & 0x1ff == 255 {
+    if semantics.width == 16 && first & 0x1ff == 255 {
         return Err(unsupported(mnemonic, "literal in 16-bit compare"));
     }
-    if op.semantics().operands != OperandRule::VopcVccF32
+    if semantics.operands != OperandRule::VopcVccF32
         && matches!(first & 0x1ff, 240..=248)
     {
         return Err(unsupported(mnemonic, "floating inline constant in integer compare"));
@@ -32,13 +33,13 @@ fn vector_compare(
     // operation reads an integer inline constant (selectors 128-208).
     // PHOENIX_V59_LANE_MASK: inline zero has the same bit representation
     // in the integer and floating domains. Floating selectors preserve IEEE bits.
-    if op.semantics().operands==OperandRule::VopcVccF32 {
+    if semantics.operands==OperandRule::VopcVccF32 {
         let selector=first&511;
         if let Some(bits)=if selector==128{Some(0)}else{phoenix_v13_fp32_inline(selector)}{
             return Ok((Instruction::VectorCompare{op,src0:VectorSource::Immediate(bits),src1},4));
         }
     }
-    if op.semantics().operands == OperandRule::VopcVccF32 && matches!(first & 0x1ff, 128..=208) {
+    if semantics.operands == OperandRule::VopcVccF32 && matches!(first & 0x1ff, 128..=208) {
         return Err(unsupported(
             mnemonic,
             "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
@@ -85,7 +86,7 @@ fn vector_src0(
             let len = base_len + 4;
             (VectorSource::Immediate(word(bytes, len)?), len)
         }
-        SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16 => dpp_source(bytes, source, mnemonic)?,
+        SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16 => dpp_source(first, bytes, source, mnemonic)?,
         256..=511 => (VectorSource::Register(source as u8), base_len),
         _ => {
             return Err(unsupported(
@@ -96,6 +97,136 @@ fn vector_src0(
     })
 }
 
+/// One row of the pruned DPP metadata table: the identifying pattern of a
+/// `xenora_isa::meta::Form` plus its index into `FORMS`.
+struct DppFormRow {
+    mask: u64,
+    bits: u64,
+    bytes: u8,
+    index: u32,
+}
+
+/// `FORMS` rows whose low-dword pattern can match a first word with bit 31
+/// clear (every word that reaches [`dpp_source`] is VOP1/VOP2/VOPC-shaped).
+/// Rows requiring bit 31 set can never match such a word, so scanning this
+/// table in `FORMS` order finds the same row `identify` would. Built once;
+/// 318 of the 1465 rows qualify.
+fn dpp_form_rows() -> &'static [DppFormRow] {
+    static ROWS: std::sync::OnceLock<Vec<DppFormRow>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        xenora_isa::meta::FORMS
+            .iter()
+            .enumerate()
+            .filter(|(_, form)| {
+                form.mask as u32 & 0x8000_0000 == 0 || form.bits as u32 & 0x8000_0000 == 0
+            })
+            .map(|(index, form)| DppFormRow {
+                mask: form.mask,
+                bits: form.bits,
+                bytes: form.bytes,
+                index: index as u32,
+            })
+            .collect()
+    })
+}
+
+/// Mirrors `xenora_isa::meta::identify(..).is_ok()` for the case
+/// [`dpp_source`] needs: the second dword (the DPP control word) is
+/// present and `available` is the remaining stream length. The form
+/// search scans [`dpp_form_rows`]; the trailer, extension and length
+/// decisions then follow `identify` step for step. The unit test below
+/// pins the equivalence against `identify` itself.
+fn meta_form_accepts_dpp(first: u32, control: u32, available: usize) -> bool {
+    use xenora_isa::meta::{EncodingFamily, Extensions, VectorControl, SRC_LITERAL, FORMS};
+    let rows = dpp_form_rows();
+    let raw_guess = u64::from(first) | (u64::from(control) << 32);
+    // identify()'s first scan: (bytes == 4 || second.is_some()) && match.
+    // The second dword is present here, so the first clause is always true.
+    let found = rows
+        .iter()
+        .find(|row| raw_guess & row.mask == row.bits)
+        .or_else(|| {
+            rows.iter().find(|row| {
+                row.bytes == 8
+                    && u64::from(first) & row.mask & 0xffff_ffff == row.bits & 0xffff_ffff
+            })
+        });
+    let Some(row) = found else {
+        return false;
+    };
+    let form = &FORMS[row.index as usize];
+    let raw = if form.bytes == 4 {
+        u64::from(first)
+    } else {
+        raw_guess
+    };
+    let mut literal = false;
+    let mut vector_control = None;
+    let mut nsa_dwords = 0u8;
+    let source = |name: &str| form.field(name).map(|field| field.extract(raw));
+    match form.family {
+        EncodingFamily::Sop1 | EncodingFamily::Sop2 | EncodingFamily::Sopc => {
+            literal = [source("SSRC0"), source("SSRC1")]
+                .into_iter()
+                .flatten()
+                .any(|value| value == SRC_LITERAL);
+        }
+        EncodingFamily::Vop1 | EncodingFamily::Vop2 | EncodingFamily::Vopc => {
+            match source("SRC0") {
+                Some(SRC_LITERAL) => literal = true,
+                Some(xenora_isa::meta::SRC_SDWA) => vector_control = Some(VectorControl::Sdwa),
+                Some(SRC_DPP16) => vector_control = Some(VectorControl::Dpp16),
+                Some(SRC_DPP8) => {
+                    vector_control = Some(VectorControl::Dpp8 { fetch_inactive: false })
+                }
+                Some(SRC_DPP8_FI) => {
+                    vector_control = Some(VectorControl::Dpp8 { fetch_inactive: true })
+                }
+                _ => {}
+            }
+        }
+        EncodingFamily::Vop3 | EncodingFamily::Vop3Sdst | EncodingFamily::Vop3p => {
+            literal = ["SRC0", "SRC1", "SRC2"]
+                .into_iter()
+                .filter(|name| {
+                    !form
+                        .operands
+                        .iter()
+                        .any(|operand| operand.field == *name && operand.kind == "OPR_ATTR")
+                })
+                .filter_map(source)
+                .any(|value| value == SRC_LITERAL);
+        }
+        EncodingFamily::Mimg => {
+            nsa_dwords = source("NSA").unwrap_or(0) as u8;
+        }
+        _ => {}
+    }
+    if form.extensions.contains(Extensions::ALWAYS_LITERAL) {
+        literal = true;
+    } else if literal && !form.extensions.contains(Extensions::LITERAL) {
+        return false;
+    }
+    match vector_control {
+        Some(VectorControl::Sdwa) if !form.extensions.contains(Extensions::SDWA) => return false,
+        Some(VectorControl::Dpp8 { .. }) if !form.extensions.contains(Extensions::DPP8) => {
+            return false;
+        }
+        Some(VectorControl::Dpp16) if !form.extensions.contains(Extensions::DPP16) => {
+            return false;
+        }
+        _ => {}
+    }
+    if nsa_dwords > 0 && !form.extensions.contains(Extensions::NSA) {
+        return false;
+    }
+    let len = usize::from(form.bytes)
+        + 4 * usize::from(literal)
+        + 4 * usize::from(vector_control.is_some())
+        + 4 * usize::from(nsa_dwords);
+    available >= len
+}
+
 /// A DPP-modified SRC0. Selectors 233, 234 and 250 replace SRC0 and add a
 /// second dword in its place (AMD RDNA 2 ISA guide Table 77), whose layout is
 /// Table 90 for DPP16 and Table 92 for DPP8.
@@ -103,6 +234,7 @@ fn vector_src0(
 /// The DPP16 dword also carries four source-modifier bits, which have no home
 /// on a VOP1 or VOP2 source; they are refused rather than dropped.
 fn dpp_source(
+    first: u32,
     bytes: &[u8],
     selector: u32,
     mnemonic: &'static str,
@@ -112,7 +244,7 @@ fn dpp_source(
     let control = word(bytes, len)?;
     // The public XML identifies DPP extensions per form. A family being
     // compatible with DPP does not imply every operation allows it.
-    if xenora_isa::meta::identify(bytes).is_err() {
+    if !meta_form_accepts_dpp(first, control, bytes.len()) {
         return Err(unsupported(mnemonic, "DPP is not available on this form"));
     }
     let kind = if selector == SRC_DPP16 {
@@ -180,7 +312,7 @@ fn move_b32(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), DecodeErrorKi
         ),
         // AMD RDNA 2 ISA Table 77: VOP1 source selector 242 supplies +1.0f.
         242 => (VectorSource::Immediate(0x3f80_0000), base_len),
-        SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16 => dpp_source(bytes, source, "v_mov_b32_e32")?,
+        SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16 => dpp_source(first, bytes, source, "v_mov_b32_e32")?,
         255 => {
             let len = base_len + 4;
             (VectorSource::Immediate(word(bytes, len)?), len)
@@ -510,3 +642,51 @@ fn vop3_vgpr2_sources(
     Ok((src0 as u8, src1 as u8))
 }
 
+#[cfg(test)]
+mod dpp_meta_tests {
+    use super::*;
+
+    /// `meta_form_accepts_dpp` must agree with `identify(..).is_ok()`
+    /// whenever a second dword is present (the `dpp_source` case).
+    #[test]
+    fn pruned_dpp_search_matches_identify() {
+        let check = |first: u32, control: u32, extra: usize| {
+            let mut bytes = Vec::with_capacity(8 + extra);
+            bytes.extend_from_slice(&first.to_le_bytes());
+            bytes.extend_from_slice(&control.to_le_bytes());
+            bytes.resize(8 + extra, 0);
+            assert_eq!(
+                meta_form_accepts_dpp(first, control, bytes.len()),
+                xenora_isa::meta::identify(&bytes).is_ok(),
+                "first={first:#010x} control={control:#010x} len={}",
+                bytes.len()
+            );
+        };
+        // VOP1: every opcode x DPP/SDWA/literal selectors x control shapes.
+        for opcode in 0..256u32 {
+            for selector in [233u32, 234, 249, 250, 255] {
+                let first = 0x7e00_0000 | (opcode << 9) | (3 << 17) | selector;
+                for control in [0u32, 1, 1 << 17, 0x00f0_0000, 0x1ff << 8, u32::MAX] {
+                    for extra in [0usize, 4, 8] {
+                        check(first, control, extra);
+                    }
+                }
+            }
+        }
+        // VOP2 and VOPC samples.
+        for opcode in 0..64u32 {
+            for selector in [233u32, 250, 255] {
+                let first = (opcode << 25) | (5 << 17) | (7 << 9) | selector;
+                for control in [0u32, 0x00f0_0000, u32::MAX] {
+                    check(first, control, 0);
+                    check(first, control, 4);
+                }
+            }
+        }
+        for opcode in (0..256u32).step_by(7) {
+            let first = 0x7c00_0000 | (opcode << 17) | (9 << 9) | 250;
+            check(first, 0x1234_5678, 0);
+            check(first, 0x1234_5678, 8);
+        }
+    }
+}

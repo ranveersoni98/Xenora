@@ -813,6 +813,43 @@ fn decodes_image_sample_lz_and_rejects_malformed_variants() {
         }
     );
 
+    // PHOENIX_V47_3D_LZ: dim:SQ_RSRC_IMG_3D (DIM bits 3-5 = 2, low byte
+    // 0x10) image_sample_lz carries (u, v, w) in three address VGPRs.
+    // Encodings verified byte-for-byte with llvm-mc gfx1030:
+    //   image_sample_lz v[2:4], v[2:4], s[4:11], s[36:39] dmask:0x7 dim:SQ_RSRC_IMG_3D
+    //   image_sample_lz v[0:2], v[0:2], s[0:7], s[44:47] dmask:0x7 dim:SQ_RSRC_IMG_3D
+    // These exact words were rejected at V47 extent decode in two guest
+    // pixel shaders ("V47 PS decode: V47 graphics instruction decode").
+    for (words, expected) in [
+        (
+            [0xf09c_0710_u32, 0x0121_0202_u32],
+            Instruction::ImageSampleLz {
+                dst: 2,
+                coord: 2,
+                resource: 4,
+                sampler: 36,
+                dmask: 0x7,
+            },
+        ),
+        (
+            [0xf09c_0710_u32, 0x0160_0000_u32],
+            Instruction::ImageSampleLz {
+                dst: 0,
+                coord: 0,
+                resource: 0,
+                sampler: 44,
+                dmask: 0x7,
+            },
+        ),
+    ] {
+        let volume_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let decoded =
+            decode(Architecture::Gfx1030, &volume_bytes).expect("decode image_sample_lz 3D");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].instruction, expected);
+        assert_eq!(decoded[0].byte_len, 8);
+    }
+
     // image_sample_l carries an explicit LOD in a third address VGPR.
     let sample_l = [0xf090_0f08_u32, 0x0040_0402_u32];
     let sample_l_bytes: Vec<u8> = sample_l.iter().flat_map(|w| w.to_le_bytes()).collect();

@@ -9,7 +9,8 @@ use xenora_decoder::{
 
 use super::{
     Architecture, Binary, CompileError, CompiledShader, Value, VectorBinary, VectorLowering,
-    VectorUnary, decode_fixture, unary_expression, vector_expression,
+    VectorUnary, cached_translation, decode_fixture, push_translation_cache_env, unary_expression,
+    vector_expression,
 };
 
 include!("graphics_parts/decode.rs");

@@ -363,6 +363,37 @@ impl GuestMemory {
         Ok(byte[0])
     }
 
+    /// Remaining bytes of the dense region [`Self::fetch_instruction_byte`]
+    /// would select at `address`, when at least one whole maximum-length
+    /// instruction fits: the 15 bytes a decode may fetch (see
+    /// [`crate::x86_decode::MAX_INSTRUCTION_LEN`]) are then all in the slice,
+    /// so a slice-indexing fetch closure observes exactly the bytes the
+    /// per-byte fetch would return. Every other shape — no region, a guard
+    /// or non-executable region, non-dense backing, or fewer bytes left
+    /// before the region ends (an instruction may then continue into a
+    /// following region) — returns `None` and the caller fetches bytewise
+    /// through [`Self::fetch_instruction_byte`], preserving its region
+    /// selection and faults exactly.
+    pub(crate) fn instruction_bytes(&self, address: u64) -> Option<&[u8]> {
+        address.checked_add(1)?;
+        let region = self
+            .regions
+            .iter()
+            .find(|region| region.base + region.data.len() as u64 > address)
+            .filter(|region| region.base <= address)?;
+        if region.guard || !region.permissions.execute {
+            return None;
+        }
+        let RegionData::Dense(bytes) = &region.data else {
+            return None;
+        };
+        let start = (address - region.base) as usize;
+        if bytes.len().checked_sub(start)? < crate::x86_decode::MAX_INSTRUCTION_LEN {
+            return None;
+        }
+        Some(&bytes[start..])
+    }
+
     /// Read a 64-bit integer (little endian) from guest memory.
     pub fn read_u64(&self, address: u64) -> Result<u64, MemoryError> {
         let mut buf = [0u8; 8];
@@ -433,6 +464,25 @@ impl GuestMemory {
         address: u64,
         dst: &mut [u8],
     ) -> Result<(), MemoryError> {
+        // Dense readable span: copy straight from its backing, as the
+        // `read_bytes` fast path then `RegionData::read` would. Any other
+        // shape falls through to that path unchanged (guard consumption,
+        // split spans and faults included).
+        if !dst.is_empty()
+            && let Some((host_base, guest_base, _)) =
+                self.dense_read_span(address, dst.len() as u64)
+        {
+            // SAFETY: dense_read_span proved the span lies inside the
+            // region's dense allocation.
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    host_base.add((address - guest_base) as usize),
+                    dst.len(),
+                )
+            };
+            dst.copy_from_slice(src);
+            return Ok(());
+        }
         match self.read_bytes(address, dst) {
             Err(MemoryError::PermissionViolation {
                 address: fault,
@@ -453,6 +503,20 @@ impl GuestMemory {
         address: u64,
         src: &[u8],
     ) -> Result<(), MemoryError> {
+        // Dense writable span: copy in place, as the `write_bytes` fast
+        // path would (its new-page preflight is zero for dense backing).
+        // Any other shape falls through to that path unchanged.
+        if !src.is_empty()
+            && let Some((index, range)) = self.contiguous_region(address, src.len())
+        {
+            let region = &mut self.regions[index];
+            if region.permissions.write && !region.guard
+                && let RegionData::Dense(bytes) = &mut region.data
+            {
+                bytes[range].copy_from_slice(src);
+                return Ok(());
+            }
+        }
         match self.write_bytes(address, src) {
             Err(MemoryError::PermissionViolation {
                 address: fault,

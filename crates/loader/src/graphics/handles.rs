@@ -2241,6 +2241,11 @@ pub struct GraphicsCommandQueue {
     pub list_type: CommandListType,
     pub submitted_lists: Vec<GraphicsHandle>,
     fence_waits: Vec<(GraphicsHandle, u64)>,
+    /// Ordinary-path queue signals recorded behind unmet fence waits, in
+    /// submission order. A signal behind a wait is legal queueing, not an
+    /// error: it is held here and applied once the waits ahead of it are
+    /// satisfied (checked on later signals, executes and presents).
+    pending_signals: std::collections::VecDeque<(GraphicsHandle, u64)>,
     phoenix_v33_jobs: std::collections::VecDeque<PhoenixV33Job>,
     phoenix_v33_failed: bool,
     /// V36 mixed-command cooperative jobs. Enabled with

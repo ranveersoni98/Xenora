@@ -4090,12 +4090,13 @@ mod phoenix_iv_tests {
             0
         );
 
-        // Cross-queue wait on q2 for f1==2 before signaling q1 makes q2 signal fail;
-        // once q1 signals 2, q2 consumes wait and signals f2==5; then f1==3 wakes ev_pending.
+        // Cross-queue wait on q2 for f1==2 before signaling q1: q2's signal is
+        // held in order behind the unmet wait (legal queueing, not an error)
+        // and drains once q1 signals 2; then f1==3 wakes ev_pending.
         assert_eq!(call(&r, PRIVATE, "QueueWait", &mut m, [q2, f1, 2, 0]), 0);
-        assert_ne!(call(&r, PRIVATE, "QueueSignal", &mut m, [q2, f2, 5, 0]), 0);
-        assert_eq!(call(&r, PRIVATE, "QueueSignal", &mut m, [q1, f1, 2, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "QueueSignal", &mut m, [q2, f2, 5, 0]), 0);
+        assert_eq!(call(&r, PRIVATE, "FenceCompleted", &mut m, [f2, 0, 0, 0]), 0);
+        assert_eq!(call(&r, PRIVATE, "QueueSignal", &mut m, [q1, f1, 2, 0]), 0);
         assert_eq!(
             call(&r, PRIVATE, "FenceCompleted", &mut m, [f2, 0, 0, 0]),
             5

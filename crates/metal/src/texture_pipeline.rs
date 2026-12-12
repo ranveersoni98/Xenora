@@ -9,7 +9,8 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::sel;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResource,
@@ -96,6 +97,23 @@ impl Rgba8TextureDesc {
     }
 }
 
+/// Sampled-only texture usage: shader reads, never shader writes.
+///
+/// Declaring `ShaderWrite` for a texture that is only sampled (the previous
+/// single behaviour at allocation) makes Metal keep the texture writable by
+/// compute/fragment in its hazard and residency decisions and blocks GPU
+/// lossless-compression layouts, for no benefit. Sampled-only textures use
+/// this; compute read-write textures use [`compute_rw_usage`].
+fn sampled_usage() -> MTLTextureUsage {
+    MTLTextureUsage::ShaderRead
+}
+
+/// Compute read-write texture usage, for typed image stores
+/// (`access::read_write`) followed by CPU readback.
+fn compute_rw_usage() -> MTLTextureUsage {
+    MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite
+}
+
 /// Safe wrapper owning a native Metal RGBA8 2D texture.
 #[derive(Debug, Clone)]
 pub struct MetalRgba8Texture {
@@ -103,22 +121,82 @@ pub struct MetalRgba8Texture {
     desc: Rgba8TextureDesc,
     /// Whether `replaceRegion` can write the texture directly.
     cpu_writable: bool,
+    /// Set when [`Self::upload_sampled`] finished its contents with an
+    /// `optimizeContentsForGPUAccess` blit. It is a plain flag, not cleared
+    /// by [`Self::upload_mip`] (which takes `&self`): a later `upload_mip`
+    /// re-optimizes for CPU access first, which is idempotent, so keeping
+    /// the flag set is correct at the cost of one redundant blit there.
+    gpu_optimized: bool,
 }
 
 impl MetalRgba8Texture {
-    /// Allocate an empty native Metal RGBA8 2D texture with storage mode Shared and ShaderRead usage.
+    /// Allocate an empty Shared texture for sampled-only use: `ShaderRead`
+    /// usage and GPU-optimized contents allowed.
+    ///
+    /// This is the sampled constructor of the sampled/compute-RW split. A
+    /// texture that will only be sampled should prefer this (or
+    /// [`Self::upload_sampled`]) over the legacy [`Self::allocate`], which
+    /// declares `ShaderWrite` for compute compatibility.
+    pub fn allocate_sampled(
+        device: &ProtocolObject<dyn MTLDevice>,
+        desc: Rgba8TextureDesc,
+    ) -> Result<Self, MetalError> {
+        let desc = Rgba8TextureDesc::new(desc.width, desc.height, desc.mips)?;
+        Self::allocate_with_storage(device, desc, MTLStorageMode::Shared, sampled_usage(), true)
+    }
+
+    /// Allocate an empty Shared texture for compute read-write use:
+    /// `ShaderRead | ShaderWrite` usage, GPU-optimized contents refused.
+    ///
+    /// The refusal is deliberate: the canonical lifecycle of a compute-RW
+    /// texture here is a typed image store followed by CPU readback
+    /// ([`Self::read_back`]), and a GPU-optimized (losslessly compressed)
+    /// layout makes that CPU-side access pay decompression. It also keeps
+    /// `replaceRegion` re-uploads on the plain layout. Sampled-only
+    /// textures, which are never read back, keep the default allowed.
+    pub fn allocate_compute_rw(
+        device: &ProtocolObject<dyn MTLDevice>,
+        desc: Rgba8TextureDesc,
+    ) -> Result<Self, MetalError> {
+        let desc = Rgba8TextureDesc::new(desc.width, desc.height, desc.mips)?;
+        Self::allocate_with_storage(
+            device,
+            desc,
+            MTLStorageMode::Shared,
+            compute_rw_usage(),
+            false,
+        )
+    }
+
+    /// Allocate an empty native Metal RGBA8 2D texture with storage mode Shared.
+    ///
+    /// Legacy general-purpose constructor, kept unchanged in behaviour for
+    /// existing callers: it declares `ShaderRead | ShaderWrite` (so it is
+    /// safe for typed image stores) and refuses GPU-optimized contents (so
+    /// the `replaceRegion`/`read_back` cycles of those callers stay on the
+    /// plain layout). New sampled-only code should use
+    /// [`Self::allocate_sampled`]; new compute read-write code should use
+    /// [`Self::allocate_compute_rw`].
     pub fn allocate(
         device: &ProtocolObject<dyn MTLDevice>,
         desc: Rgba8TextureDesc,
     ) -> Result<Self, MetalError> {
         let desc = Rgba8TextureDesc::new(desc.width, desc.height, desc.mips)?;
-        Self::allocate_with_storage(device, desc, MTLStorageMode::Shared)
+        Self::allocate_with_storage(
+            device,
+            desc,
+            MTLStorageMode::Shared,
+            compute_rw_usage(),
+            false,
+        )
     }
 
     fn allocate_with_storage(
         device: &ProtocolObject<dyn MTLDevice>,
         desc: Rgba8TextureDesc,
         storage: MTLStorageMode,
+        usage: MTLTextureUsage,
+        allow_gpu_optimized_contents: bool,
     ) -> Result<Self, MetalError> {
         let options = if storage == MTLStorageMode::Private {
             MTLResourceOptions::StorageModePrivate
@@ -143,7 +221,12 @@ impl MetalRgba8Texture {
             }
             descriptor.setStorageMode(storage);
             descriptor.setResourceOptions(options);
-            descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+            descriptor.setUsage(usage);
+            // Explicit in both directions: sampled-only textures allow the
+            // GPU-optimized (losslessly compressed) layout; compute-RW and
+            // legacy textures opt out because they are read back or
+            // re-uploaded from the CPU. See the constructors above.
+            descriptor.setAllowGPUOptimizedContents(allow_gpu_optimized_contents);
 
             let texture = device
                 .newTextureWithDescriptor(&descriptor)
@@ -158,6 +241,7 @@ impl MetalRgba8Texture {
                 texture,
                 desc,
                 cpu_writable: storage == MTLStorageMode::Shared,
+                gpu_optimized: false,
             })
         })
     }
@@ -173,6 +257,24 @@ impl MetalRgba8Texture {
             ));
         }
         validate_mip(&self.desc, mip)?;
+
+        // A texture finished by `upload_sampled` holds its contents in a
+        // GPU-optimized layout, which is the wrong layout for a CPU
+        // `replaceRegion`. Re-optimize for CPU access first (one completed
+        // blit on a throwaway queue; this path is the exception, not the
+        // upload hot path, which never sets the flag). The flag is left
+        // set because this method takes `&self`; re-optimizing an already
+        // CPU-optimized texture is a no-op in Metal.
+        if self.gpu_optimized {
+            let device = self.texture.device();
+            let queue = device.newCommandQueue().ok_or_else(|| {
+                MetalError::new(
+                    "newCommandQueue",
+                    "queue for CPU re-optimization unavailable",
+                )
+            })?;
+            self.encode_optimize_blit(&queue, false)?;
+        }
 
         autoreleasepool(|_| {
             let region = MTLRegion {
@@ -206,6 +308,11 @@ impl MetalRgba8Texture {
     }
 
     /// Allocate and populate an RGBA8 2D texture from a set of mip levels.
+    ///
+    /// Legacy constructor: compute-RW usage, no GPU optimization. Kept for
+    /// callers that typed-store into the texture or re-upload/read it back
+    /// from the CPU. Sampled-only one-shot uploads should use
+    /// [`Self::upload_sampled`].
     pub fn upload(
         device: &ProtocolObject<dyn MTLDevice>,
         desc: Rgba8TextureDesc,
@@ -216,6 +323,99 @@ impl MetalRgba8Texture {
             texture.upload_mip(mip)?;
         }
         Ok(texture)
+    }
+
+    /// Allocate a sampled-only texture, fill it with `replaceRegion`, then
+    /// encode exactly one `optimizeContentsForGPUAccess` blit.
+    ///
+    /// The one-shot shape matters: optimization is worthwhile only once no
+    /// further CPU writes are expected, so individual `upload_mip` calls do
+    /// not optimize, and a later `upload_mip` on the returned texture first
+    /// re-optimizes for CPU access (see there). The blit runs on a
+    /// throwaway queue from `device` and is waited to completion, matching
+    /// the synchronous contract of the other upload paths; on a runtime
+    /// without the selector the optimization is skipped and the texture
+    /// simply stays in the plain layout. Lossless compression only: texel
+    /// values are unchanged, so sampled results and `read_back` bytes are
+    /// bit-identical, only CPU access gets slower.
+    pub fn upload_sampled(
+        device: &ProtocolObject<dyn MTLDevice>,
+        desc: Rgba8TextureDesc,
+        mips: &[Rgba8MipLevel<'_>],
+    ) -> Result<Self, MetalError> {
+        let mut texture = Self::allocate_sampled(device, desc)?;
+        for mip in mips {
+            texture.upload_mip(mip)?;
+        }
+        let queue = device.newCommandQueue().ok_or_else(|| {
+            MetalError::new("newCommandQueue", "queue for GPU optimization unavailable")
+        })?;
+        // `&mut` is available here, so the flag is exact: it is set only
+        // when the optimize blit actually encoded and completed.
+        texture.gpu_optimized = texture.encode_optimize_blit(&queue, true)?;
+        Ok(texture)
+    }
+
+    /// Allocate a compute read-write texture and populate it from mip
+    /// levels, with no GPU optimization (see [`Self::allocate_compute_rw`]
+    /// for why readback textures opt out).
+    pub fn upload_compute_rw(
+        device: &ProtocolObject<dyn MTLDevice>,
+        desc: Rgba8TextureDesc,
+        mips: &[Rgba8MipLevel<'_>],
+    ) -> Result<Self, MetalError> {
+        let texture = Self::allocate_compute_rw(device, desc)?;
+        for mip in mips {
+            texture.upload_mip(mip)?;
+        }
+        Ok(texture)
+    }
+
+    /// Encode one optimize-contents blit and wait for it to complete.
+    ///
+    /// Returns whether the blit was encoded. A runtime that lacks the
+    /// selector is not an error: optimization is a layout hint and the
+    /// contents are valid either way, so the caller keeps the plain layout.
+    fn encode_optimize_blit(
+        &self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        for_gpu_access: bool,
+    ) -> Result<bool, MetalError> {
+        let selector = if for_gpu_access {
+            sel!(optimizeContentsForGPUAccess:)
+        } else {
+            sel!(optimizeContentsForCPUAccess:)
+        };
+        autoreleasepool(|_| {
+            let command = queue.commandBuffer().ok_or_else(|| {
+                MetalError::new("commandBuffer", "optimize command buffer creation failed")
+            })?;
+            if !command.respondsToSelector(sel!(blitCommandEncoder)) {
+                return Ok(false);
+            }
+            let blit = command.blitCommandEncoder().ok_or_else(|| {
+                MetalError::new(
+                    "blitCommandEncoder",
+                    "optimize blit encoder creation failed",
+                )
+            })?;
+            if !blit.respondsToSelector(selector) {
+                return Ok(false);
+            }
+            if for_gpu_access {
+                blit.optimizeContentsForGPUAccess(&self.texture);
+            } else {
+                // SAFETY: The command buffer retains the texture, no other
+                // access is encoded in this command buffer, and the caller
+                // waits for completion below before touching the texture.
+                unsafe { blit.optimizeContentsForCPUAccess(&self.texture) };
+            }
+            blit.endEncoding();
+            command.commit();
+            command.waitUntilCompleted();
+            check_completed(&command)?;
+            Ok(true)
+        })
     }
 
     /// Allocate a Private-storage RGBA8 texture and fill every mip level through
@@ -235,7 +435,19 @@ impl MetalRgba8Texture {
     ) -> Result<(Self, StagedUploadReport), MetalError> {
         let plan = plan_staged_upload(&desc, mips, budget)?;
         Self::check_staging_device(device, queue)?;
-        let texture = Self::allocate_with_storage(device, desc, MTLStorageMode::Private)?;
+        // Staged textures deliberately stay on the compute-RW usage with
+        // GPU-optimized contents allowed (the previous defaults): their
+        // lifecycle includes `update_staged` re-uploads and blit readback
+        // in existing callers, so they are not provably sampled-only, and
+        // optimizing them here would need the same re-optimization dance
+        // as `upload_mip` for no proven gain on a Private texture.
+        let texture = Self::allocate_with_storage(
+            device,
+            desc,
+            MTLStorageMode::Private,
+            compute_rw_usage(),
+            true,
+        )?;
         let report = texture.execute_staged(device, queue, mips, &plan)?;
         Ok((texture, report))
     }
@@ -753,6 +965,18 @@ mod tests {
         plan_staged_upload(&desc, mips, StagingBudget::new(budget).unwrap())
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn sampled_usage_never_declares_shader_write() {
+        // The sampled/compute-RW split: sampled-only textures must not pay
+        // for ShaderWrite, compute-RW textures must declare both.
+        let sampled = sampled_usage();
+        assert!(sampled.contains(MTLTextureUsage::ShaderRead));
+        assert!(!sampled.contains(MTLTextureUsage::ShaderWrite));
+        let rw = compute_rw_usage();
+        assert!(rw.contains(MTLTextureUsage::ShaderRead));
+        assert!(rw.contains(MTLTextureUsage::ShaderWrite));
     }
 
     #[test]

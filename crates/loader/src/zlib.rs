@@ -267,6 +267,24 @@ pub fn decompress_zlib_exact(
     expected_len: usize,
     max_len: usize,
 ) -> Result<Vec<u8>, ZlibError> {
+    decompress_zlib_inner(input, expected_len, max_len, true)
+}
+
+/// Decompress a bounded RFC 1950 zlib stream whose output may end short
+/// of `max_len`: a stream that reaches its end (verified Adler-32
+/// included) with at most `max_len` bytes written is a success, and the
+/// returned vector holds exactly the bytes written. Producing more than
+/// `max_len` bytes is `OutputExceedsLimit`.
+pub fn decompress_zlib_at_most(input: &[u8], max_len: usize) -> Result<Vec<u8>, ZlibError> {
+    decompress_zlib_inner(input, max_len, max_len, false)
+}
+
+fn decompress_zlib_inner(
+    input: &[u8],
+    expected_len: usize,
+    max_len: usize,
+    exact: bool,
+) -> Result<Vec<u8>, ZlibError> {
     if expected_len > max_len {
         return Err(ZlibError::OutputExceedsLimit);
     }
@@ -371,7 +389,7 @@ pub fn decompress_zlib_exact(
         }
     }
 
-    if out.len() != expected_len {
+    if exact && out.len() != expected_len {
         return Err(ZlibError::OutputSizeMismatch);
     }
 
@@ -481,5 +499,25 @@ mod tests {
             decompress_zlib_exact(&trailing, 20, 1024),
             Err(ZlibError::TrailingBytes)
         );
+    }
+
+    #[test]
+    fn short_stream_is_success_at_most_but_mismatch_exact() {
+        let packed = compress_zlib_stored(b"abc");
+        // StreamEnd with fewer bytes than the allowance: success, and
+        // the tail is simply not produced.
+        assert_eq!(decompress_zlib_at_most(&packed, 16).unwrap(), b"abc");
+        assert_eq!(
+            decompress_zlib_exact(&packed, 16, 1024),
+            Err(ZlibError::OutputSizeMismatch)
+        );
+        // More bytes than the allowance is still a limit failure.
+        assert_eq!(
+            decompress_zlib_at_most(&packed, 2),
+            Err(ZlibError::OutputExceedsLimit)
+        );
+        // An empty stream at a zero allowance is a success.
+        let empty = compress_zlib_stored(b"");
+        assert_eq!(decompress_zlib_at_most(&empty, 0).unwrap(), b"");
     }
 }

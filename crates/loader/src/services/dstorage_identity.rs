@@ -576,6 +576,7 @@ mod phoenix_civ_tests {
 mod phoenix_storage_batch {
     include!("dstorage_identity_parts/storage_batch_workers.rs");
 
+    include!("dstorage_identity_parts/bcpack_decoder.rs");
     include!("dstorage_identity_parts/storage_batch_create.rs");
     include!("dstorage_identity_parts/storage_batch_drain.rs");
     include!("dstorage_identity_parts/storage_batch_register.rs");

@@ -470,6 +470,36 @@ fn new_dxil_pipeline(
     m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
     Ok(0)
 }
+/// Per-draw/per-list drop tracing is opt-in via the existing
+/// `XENORA_SLOT86_TRACE` flag, parsed once (cached) so hot paths pay one
+/// atomic load instead of an environment lookup per call. Counters always
+/// advance; a detailed line is emitted only for the first occurrence and
+/// every 1024th occurrence while tracing is on, so a traced run cannot
+/// flood the log with one line per dropped draw or suppressed bind.
+fn dxil_drop_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_SLOT86_TRACE").is_some())
+}
+
+/// Count one dropped draw/bind/suppress event; emit the formatted `line`
+/// for the first occurrence and every 1024th, but only when tracing is on.
+fn dxil_drop_trace(counter: &std::sync::atomic::AtomicUsize, line: impl FnOnce(usize) -> String) {
+    use std::sync::atomic::Ordering;
+    let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if dxil_drop_trace_enabled() && (total == 1 || total % 1024 == 0) {
+        eprintln!("{}", line(total));
+    }
+}
+
+static DXIL_DEFERRED_BIND_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_MRT_SUPPRESSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_MRT_BIND_ERRORS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DXIL_DRAW_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Re-verify an RTV/DSV slot's source resource at `OMSetRenderTargets`
 /// time (larp F16/#4810: staged views outliving their textures caused GPU
 /// faults). The slot records the source resource's COM pointer and
@@ -550,12 +580,12 @@ fn dxil_method(
             // draws against uncompiled pipelines the same way) and
             // the guest keeps running.
             let Some(id) = dxil_pipeline else {
-                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                    eprintln!(
-                        "[SLOT86-DEFERRED-BIND] list={:#x} pipeline={:#x} dropped",
+                dxil_drop_trace(&DXIL_DEFERRED_BIND_DROPS, |total| {
+                    format!(
+                        "[SLOT86-DEFERRED-BIND] list={:#x} pipeline={:#x} dropped total={total}",
                         a.rcx, a.rdx
-                    );
-                }
+                    )
+                });
                 let list = o.0.get_mut(&a.rcx).unwrap();
                 list.dxil_mode = false;
                 list.dxil_suppressed = true;
@@ -610,25 +640,32 @@ fn dxil_method(
             let num_rtv = a.rdx as u32;
             let single_handle = a.r9 as u32;
             let dsv_ptr = a.get(4, m).map_err(ExitReason::MemoryFault)?;
-            if num_rtv > 8 || single_handle > 1 || (dxil_mode && num_rtv != 1) {
-                // Multiple render targets (or none at all) have no translated
-                // output path yet. Suppress this list's draws instead of
-                // faulting the guest; nothing is recorded, so a previous
-                // single-target binding cannot leak into the frame.
-                eprintln!(
-                    "[PHOENIX-MRT-SUPPRESS] list={:#x} rtv={num_rtv} mode={}",
-                    a.rcx,
-                    if dxil_mode { "dxil" } else { "state" }
-                );
+            if num_rtv > 8 || single_handle > 1 || (dxil_mode && num_rtv == 0) {
+                // More than eight targets (or an unsupported descriptor-array
+                // shape) has no recording path, and a zero-target DXIL bind
+                // fits neither the single-target provisioned recording nor
+                // the 2..=8 colour bind below. Suppress this list's draws
+                // instead of faulting the guest; nothing is recorded, so a
+                // previous single-target binding cannot leak into the frame.
+                // Two to eight targets resolve through the shared path
+                // below in both modes (see the bind at the end).
+                dxil_drop_trace(&DXIL_MRT_SUPPRESSES, |total| {
+                    format!(
+                        "[PHOENIX-MRT-SUPPRESS] list={:#x} rtv={num_rtv} mode={} total={total}",
+                        a.rcx,
+                        if dxil_mode { "dxil" } else { "state" }
+                    )
+                });
                 let list = o.0.get_mut(&a.rcx).unwrap();
                 list.dxil_suppressed = false;
                 list.multi_target = true;
                 return Ok(0);
             }
-            if dxil_mode {
-                if a.r8 == 0 || dsv_ptr != 0 {
-                    return Err(FAULT);
-                }
+            if dxil_mode && num_rtv == 1 && (a.r8 == 0 || dsv_ptr != 0) {
+                // The single-target DXIL recording carries no depth target.
+                // Multi-target DXIL binds resolve depth below and pass it
+                // to bind_color_targets exactly like the state path.
+                return Err(FAULT);
             }
             // A single-target bind clears any earlier multi-target suppression.
             o.0.get_mut(&a.rcx).unwrap().multi_target = false;
@@ -681,7 +718,12 @@ fn dxil_method(
             let mut g = state.graphics.lock().unwrap();
             if colors.len() > 1 {
                 if let Err(error) = g.bind_color_targets(list_handle, &colors, depth_handle) {
-                    eprintln!("[PHOENIX-MRT-SUPPRESS] list={:#x} rtv={num_rtv} reason={error:?}", a.rcx);
+                    dxil_drop_trace(&DXIL_MRT_BIND_ERRORS, |total| {
+                        format!(
+                            "[PHOENIX-MRT-SUPPRESS] list={:#x} rtv={num_rtv} reason={error:?} total={total}",
+                            a.rcx
+                        )
+                    });
                     o.0.get_mut(&a.rcx).unwrap().multi_target = true;
                 }
             } else if dxil_mode {
@@ -712,13 +754,12 @@ fn dxil_method(
                 // Uncompiled pipeline or multi-target output bound earlier on
                 // this list: drop the draw rather than record it against
                 // whatever state was bound before.
-                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *TRACE.get_or_init(|| std::env::var_os("XENORA_SLOT86_TRACE").is_some()) {
-                    eprintln!(
-                        "[PHOENIX-LIST-DRAW-DROP] list={:#x} pipeline_suppressed={dxil_suppressed} target_suppressed={multi_target}",
+                dxil_drop_trace(&DXIL_DRAW_DROPS, |total| {
+                    format!(
+                        "[PHOENIX-LIST-DRAW-DROP] list={:#x} pipeline_suppressed={dxil_suppressed} target_suppressed={multi_target} total={total}",
                         a.rcx
-                    );
-                }
+                    )
+                });
                 return Ok(0);
             }
             let mut g = state.graphics.lock().unwrap();

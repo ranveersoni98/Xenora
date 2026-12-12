@@ -54,7 +54,11 @@ impl Inflater {
         let result = self.run(out);
         // Drop fully consumed bytes, keeping the partial byte.
         let consumed = self.position / 8;
-        self.input.drain(..consumed);
+        if consumed == self.input.len() {
+            self.input.clear();
+        } else {
+            self.input.drain(..consumed);
+        }
         self.position -= consumed * 8;
         match result {
             Ok(()) | Err(Stop::NeedInput) => Ok(()),

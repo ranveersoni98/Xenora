@@ -349,8 +349,15 @@ pub(super) enum Pending {
 /// scheduler needs to decide a retry without holding the thread table.
 pub(crate) enum WaitProbe {
     Ready,
-    Section { lock: u64, teb: u64 },
-    Address { address: u64, compare: [u8; 8], size: u8 },
+    Section {
+        lock: u64,
+        teb: u64,
+    },
+    Address {
+        address: u64,
+        compare: [u8; 8],
+        size: u8,
+    },
     NotReady,
 }
 
@@ -434,9 +441,7 @@ impl ThreadTable {
         match self.waits.get(&teb) {
             Some(Pending::Objects(wait)) => {
                 let ready = |object: &Arc<Mutex<Waitable>>| {
-                    object
-                        .try_lock()
-                        .is_ok_and(|guard| guard.is_ready(teb))
+                    object.try_lock().is_ok_and(|guard| guard.is_ready(teb))
                 };
                 let satisfied = if wait.all {
                     !wait.objects.is_empty() && wait.objects.iter().all(ready)
@@ -502,9 +507,9 @@ impl ThreadTable {
                                 super::events::Waitable::Event { signaled, .. } => {
                                     format!("event(sig={signaled})")
                                 }
-                                super::events::Waitable::Semaphore {
-                                    count, maximum, ..
-                                } => format!("sem({count}/{maximum})"),
+                                super::events::Waitable::Semaphore { count, maximum, .. } => {
+                                    format!("sem({count}/{maximum})")
+                                }
                                 super::events::Waitable::Mutex { owner, .. } => {
                                     format!("mutex(owner={owner:?})")
                                 }

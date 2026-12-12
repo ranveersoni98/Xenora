@@ -23,13 +23,11 @@
 
 use super::rgb565;
 
-/// Reads texel `n` of a packed little-endian 48-bit array of 3-bit indices.
-fn index3(bytes: &[u8; 6], n: usize) -> usize {
-    let mut bits = 0u64;
-    for (i, b) in bytes.iter().enumerate() {
-        bits |= u64::from(*b) << (8 * i);
-    }
-    ((bits >> (3 * n)) & 7) as usize
+/// Loads the 48-bit little-endian index field of an 8-byte BC4/BC5 channel
+/// block (bytes 2..8) once, so every texel is a shift and mask on a register
+/// instead of a rebuild of the packed bits.
+fn index_bits(block: &[u8; 8]) -> u64 {
+    u64::from_le_bytes(*block) >> 16
 }
 
 fn unorm_palette(a0: u8, a1: u8) -> [u8; 8] {
@@ -66,16 +64,16 @@ fn snorm_palette(a0: i8, a1: i8) -> [i8; 8] {
     p
 }
 
-fn unorm_block(block: &[u8]) -> [u8; 16] {
+fn unorm_block(block: &[u8; 8]) -> [u8; 16] {
     let p = unorm_palette(block[0], block[1]);
-    let idx: [u8; 6] = block[2..8].try_into().unwrap();
-    std::array::from_fn(|t| p[index3(&idx, t)])
+    let bits = index_bits(block);
+    std::array::from_fn(|t| p[((bits >> (3 * t)) & 7) as usize])
 }
 
-fn snorm_block(block: &[u8]) -> [i8; 16] {
+fn snorm_block(block: &[u8; 8]) -> [i8; 16] {
     let p = snorm_palette(block[0] as i8, block[1] as i8);
-    let idx: [u8; 6] = block[2..8].try_into().unwrap();
-    std::array::from_fn(|t| p[index3(&idx, t)])
+    let bits = index_bits(block);
+    std::array::from_fn(|t| p[((bits >> (3 * t)) & 7) as usize])
 }
 
 /// Decodes a BC4 UNORM block to 16 row-major red values.
@@ -90,20 +88,22 @@ pub fn decode_bc4_snorm(block: [u8; 8]) -> [i8; 16] {
 
 /// Decodes a BC5 UNORM block; each texel is `[red, green]` (first 8 bytes red).
 pub fn decode_bc5_unorm(block: [u8; 16]) -> [[u8; 2]; 16] {
-    let r = unorm_block(&block[..8]);
-    let g = unorm_block(&block[8..]);
+    let (r, g) = block.split_at(8);
+    let r = unorm_block(r.try_into().unwrap());
+    let g = unorm_block(g.try_into().unwrap());
     std::array::from_fn(|t| [r[t], g[t]])
 }
 
 /// Decodes a BC5 SNORM block; each texel is `[red, green]`.
 pub fn decode_bc5_snorm(block: [u8; 16]) -> [[i8; 2]; 16] {
-    let r = snorm_block(&block[..8]);
-    let g = snorm_block(&block[8..]);
+    let (r, g) = block.split_at(8);
+    let r = snorm_block(r.try_into().unwrap());
+    let g = snorm_block(g.try_into().unwrap());
     std::array::from_fn(|t| [r[t], g[t]])
 }
 
 /// Four-colour BC1-style palette, forced regardless of endpoint order.
-fn colour_block(block: &[u8]) -> [[u8; 4]; 16] {
+fn colour_block(block: &[u8; 8]) -> [[u8; 4]; 16] {
     let first = u16::from_le_bytes([block[0], block[1]]);
     let second = u16::from_le_bytes([block[2], block[3]]);
     let mut p = [rgb565(first), rgb565(second), [255; 4], [255; 4]];
@@ -119,18 +119,19 @@ fn colour_block(block: &[u8]) -> [[u8; 4]; 16] {
 
 /// Decodes a BC2 block to 16 row-major RGBA8 texels (explicit 4-bit alpha).
 pub fn decode_bc2(block: [u8; 16]) -> [[u8; 4]; 16] {
-    let mut out = colour_block(&block[8..]);
-    for (t, px) in out.iter_mut().enumerate() {
-        // Two texels per byte, low nibble first.
-        px[3] = ((block[t / 2] >> (4 * (t % 2))) & 15) * 17;
+    let mut out = colour_block(block[8..].try_into().unwrap());
+    // Two texels per byte, low nibble first (`b >> 4` is already within 0..16).
+    for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(block[..8].iter()) {
+        pair[0][3] = (byte & 15) * 17;
+        pair[1][3] = (byte >> 4) * 17;
     }
     out
 }
 
 /// Decodes a BC3 block to 16 row-major RGBA8 texels (interpolated alpha).
 pub fn decode_bc3(block: [u8; 16]) -> [[u8; 4]; 16] {
-    let mut out = colour_block(&block[8..]);
-    let alpha = unorm_block(&block[..8]);
+    let mut out = colour_block(block[8..].try_into().unwrap());
+    let alpha = unorm_block(block[..8].try_into().unwrap());
     for (px, a) in out.iter_mut().zip(alpha) {
         px[3] = a;
     }

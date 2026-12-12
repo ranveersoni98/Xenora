@@ -75,17 +75,18 @@ impl GraphicsContext {
             .rdna2_pipelines
             .get(&pipeline)
             .ok_or(GraphicsError::InvalidDescriptor)?;
-        let list_device = self
+        let cl = self
             .command_lists
-            .get(&list)
-            .ok_or(GraphicsError::InvalidCommandListHandle)?
-            .device;
-        if entry.device != list_device {
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if entry.device != cl.device {
             return Err(GraphicsError::Unsupported(
                 "pipeline belongs to another device",
             ));
         }
-        let cl = self.recording_list(list)?;
+        if !cl.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
         if cl.list_type != CommandListType::Direct {
             return Err(GraphicsError::Unsupported(
                 "graphics pipeline requires direct list",
@@ -125,12 +126,11 @@ impl GraphicsContext {
                 "pipeline has no compiled program",
             ));
         }
-        let list_device = self
+        let cl = self
             .command_lists
-            .get(&list)
-            .ok_or(GraphicsError::InvalidCommandListHandle)?
-            .device;
-        if entry.device != list_device {
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if entry.device != cl.device {
             return Err(GraphicsError::Unsupported(
                 "pipeline belongs to another device",
             ));
@@ -186,7 +186,9 @@ impl GraphicsContext {
                 "explicit-ABI draw bound an undeclared constant buffer",
             ));
         }
-        let cl = self.recording_list(list)?;
+        if !cl.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
         if cl.list_type != CommandListType::Direct {
             return Err(GraphicsError::Unsupported(
                 "explicit-ABI draw requires a direct list",

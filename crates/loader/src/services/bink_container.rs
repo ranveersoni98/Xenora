@@ -6,7 +6,7 @@
 //! Frame indices and timestamps in this module are zero-based internally.
 #![allow(dead_code)]
 
-use std::ops::Range;
+use std::ops::{Deref, Range};
 
 const MAX_FILE: usize = 16 * 1024 * 1024;
 const MAX_FRAMES: usize = 262_144;
@@ -73,17 +73,65 @@ pub(crate) struct Movie {
     pub flags: u32,
     pub tracks: Vec<Track>,
     frames: Vec<Frame>,
+    /// Frame indices (`u32`: frame counts are capped well below that)
+    /// whose frame is a keyframe, in order, built once at parse so key
+    /// lookups are binary searches instead of linear rescans of every
+    /// frame descriptor on each seek / `BinkGetKeyFrame` call.
+    keys: Vec<u32>,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AudioPacket<'a> {
     pub track_id: u32,
     // The first word of a nonempty audio packet describes decoded bytes.
     pub decoded_bytes: u32,
     pub payload: &'a [u8],
 }
+
+/// Inline, allocation-free list of one frame's audio packets. A frame
+/// has at most one packet per track and the container admits at most
+/// [`MAX_TRACKS`] tracks, so a fixed array replaces the previous
+/// per-call `Vec` allocation on every demux (once per frame in playback
+/// and once per frame again when a movie is opened and validated).
+/// Dereferences to the populated slice in track order, exactly like the
+/// `Vec` it replaces; unused trailing slots hold a zero sentinel and
+/// are never exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AudioPacketList<'a> {
+    items: [AudioPacket<'a>; MAX_TRACKS],
+    len: usize,
+}
+
+impl<'a> AudioPacketList<'a> {
+    fn new() -> Self {
+        Self {
+            items: [AudioPacket {
+                track_id: 0,
+                decoded_bytes: 0,
+                payload: &[],
+            }; MAX_TRACKS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, packet: AudioPacket<'a>) {
+        // The demux loop visits each admitted track once, so `len` can
+        // never reach the array bound.
+        self.items[self.len] = packet;
+        self.len += 1;
+    }
+}
+
+impl<'a> Deref for AudioPacketList<'a> {
+    type Target = [AudioPacket<'a>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items[..self.len]
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Packets<'a> {
-    pub audio: Vec<AudioPacket<'a>>,
+    pub audio: AudioPacketList<'a>,
     pub video: &'a [u8],
 }
 
@@ -177,6 +225,12 @@ impl Movie {
         if frames.last().map(|f| f.data.end) != Some(declared) {
             return Err(Error::Offset);
         }
+        let keys = frames
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.key)
+            .map(|(i, _)| i as u32)
+            .collect::<Vec<u32>>();
         let movie = Self {
             data: data.to_vec(),
             family,
@@ -188,6 +242,7 @@ impl Movie {
             flags,
             tracks,
             frames,
+            keys,
         };
         // Validate packet framing up front. No compressed bytes are decoded.
         for i in 0..movie.frame_count() {
@@ -205,16 +260,22 @@ impl Movie {
         if frame >= self.frame_count() {
             return Err(Error::Frame);
         }
-        (0..=frame)
-            .rev()
-            .find(|&i| self.frames[i].key)
+        let index = self.keys.partition_point(|&k| (k as usize) <= frame);
+        index
+            .checked_sub(1)
+            .map(|i| self.keys[i] as usize)
             .ok_or(Error::Frame)
     }
     pub(crate) fn next_key(&self, frame: usize) -> Result<Option<usize>> {
         if frame >= self.frame_count() {
             return Err(Error::Frame);
         }
-        Ok((frame..self.frame_count()).find(|&i| self.frames[i].key))
+        let index = self.keys.partition_point(|&k| (k as usize) < frame);
+        Ok(self.keys.get(index).map(|&k| k as usize))
+    }
+    /// Keyframe frame indices in order (see the `keys` field).
+    pub(crate) fn keyframes(&self) -> &[u32] {
+        &self.keys
     }
     pub(crate) fn nearest_key(&self, frame: usize) -> Result<usize> {
         let before = self.previous_key(frame)?;
@@ -227,6 +288,16 @@ impl Movie {
         // Allow frame_count for the exclusive end timestamp.
         if frame > self.frame_count() {
             return Err(Error::Frame);
+        }
+        // `frame * fps_den * 10^7 / fps_num`, in u64 when the product
+        // fits (the usual small rates and frame counts) and in u128
+        // otherwise; both truncate identically and overflow of the
+        // final ticks value is still `Error::Time`.
+        if let Some(product) = (frame as u64)
+            .checked_mul(u64::from(self.fps_den))
+            .and_then(|v| v.checked_mul(10_000_000))
+        {
+            return Ok(product / u64::from(self.fps_num));
         }
         let ticks =
             (frame as u128) * u128::from(self.fps_den) * 10_000_000 / u128::from(self.fps_num);
@@ -256,9 +327,29 @@ impl Movie {
         self.data.get(f.data.clone()).ok_or(Error::Offset)
     }
     pub(crate) fn packets(&self, frame: usize) -> Result<Packets<'_>> {
+        let mut audio = AudioPacketList::new();
+        let video = self.demux(frame, Some(&mut audio))?;
+        Ok(Packets { audio, video })
+    }
+
+    /// The frame's video packet, with exactly the validation
+    /// [`Movie::packets`] performs (every audio track header is still
+    /// walked and bounds/decoded-size checked, in the same order, so
+    /// the same malformed frames fail the same way) but without
+    /// building the audio packet list. Playback paths that only copy
+    /// video, or only validate a frame, use this instead of demuxing
+    /// the audio list and discarding it.
+    pub(crate) fn video_packet(&self, frame: usize) -> Result<&[u8]> {
+        self.demux(frame, None)
+    }
+
+    fn demux<'a>(
+        &'a self,
+        frame: usize,
+        mut audio: Option<&mut AudioPacketList<'a>>,
+    ) -> Result<&'a [u8]> {
         let data = self.frame_bytes(frame)?;
         let mut pos = 0usize;
-        let mut audio = Vec::with_capacity(self.tracks.len());
         for track in &self.tracks {
             let size = u32_at(data, pos).map_err(|_| Error::Packet)? as usize;
             pos += 4;
@@ -272,11 +363,13 @@ impl Movie {
                 if decoded_bytes > track.max_decoded_bytes {
                     return Err(Error::Packet);
                 }
-                audio.push(AudioPacket {
-                    track_id: track.id,
-                    decoded_bytes,
-                    payload: &packet[4..],
-                });
+                if let Some(list) = audio.as_mut() {
+                    list.push(AudioPacket {
+                        track_id: track.id,
+                        decoded_bytes,
+                        payload: &packet[4..],
+                    });
+                }
             }
             pos = end;
         }
@@ -284,7 +377,7 @@ impl Movie {
         if video.is_empty() {
             return Err(Error::Packet);
         }
-        Ok(Packets { audio, video })
+        Ok(video)
     }
 }
 

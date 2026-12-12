@@ -329,12 +329,19 @@ impl NativeCompute {
             | ComputeInput::WordsSampled { words, .. } => Some(pool.acquire(&self.device, words)?),
             ComputeInput::Texture(..) => None,
         };
-        let words = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
-            vec![0; output_word_count]
+        // `words` becomes the profile's readback destination, which the
+        // retire path overwrites in full before it can be observed (and
+        // drops unread on error), so it need not be initialized here. The
+        // GPU-side buffer is filled directly in shared storage: one write
+        // pass, no throwaway host vector and no host->device copy of the
+        // poison/zero pattern (a pool miss also skips newBufferWithBytes).
+        let words = uninitialized_words(output_word_count);
+        let fill = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
+            0
         } else {
-            vec![0xA5A5_A5A5; input.len()]
+            0xA5A5_A5A5
         };
-        let output_buffer = match pool.acquire(&self.device, &words) {
+        let output_buffer = match pool.acquire_filled(&self.device, byte_len, fill) {
             Ok(buffer) => buffer,
             Err(error) => {
                 if let Some(input) = input_buffer.take() {
@@ -900,11 +907,20 @@ impl NativeCompute {
             .max(1);
 
         autoreleasepool(|_| {
+            // Unretained references: the borrowed input/output buffers and
+            // residency set stay alive for this call and complete_command
+            // waits before returning, so no references need retaining.
             let command = self
                 .queue
-                .commandBuffer()
+                .commandBufferWithUnretainedReferences()
                 .ok_or_else(|| MetalError::new("commandBuffer", "failed to create buffer"))?;
-            if !command.respondsToSelector(sel!(useResidencySet:)) {
+            // Selector availability is a property of the Metal runtime, not
+            // of this command buffer; resolve it once per process instead
+            // of an respondsToSelector: round trip per dispatch.
+            static SUPPORTS_RESIDENCY_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let supports_residency_set = *SUPPORTS_RESIDENCY_SET
+                .get_or_init(|| command.respondsToSelector(sel!(useResidencySet:)));
+            if !supports_residency_set {
                 return Err(MetalError::new(
                     MetalError::RESIDENCY_UNAVAILABLE,
                     "MTLCommandBuffer lacks useResidencySet:",

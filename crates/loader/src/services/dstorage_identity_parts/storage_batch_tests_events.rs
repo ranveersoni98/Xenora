@@ -160,12 +160,18 @@
         for method in ["QueueErrorEvent", "QueueErrorRecord"] {
             assert_eq!(invoke(&mut m,PRIVATE,method,q,0,0,0),Ok(0x80004001));
         }
-        // Distinguish unsupported compression/page layouts from invalid lengths.
+        // Distinguish unsupported page layouts from invalid lengths.
+        // A BCPack request now enqueues and fails at execute when its
+        // data is not a BCPack stream (here: 4 output bytes is not a
+        // whole BC1 block), so it reports FAIL, not NOT_IMPL. A plain
+        // copy shorter than its destination succeeds, writing only the
+        // source bytes, and a stray intermediate_size on a single-stage
+        // request is ignored.
         for (at, value, expected) in [
-            (0, (1<<22)|2, 0x80004001),
+            (0, (1<<22)|2, 0x80004005),
             (0, (1<<22)|(1<<21), 0x80004001),
-            (52, 4, 0x80004001),
-            (24, 5, CIV_INVALIDARG),
+            (52, 4, 0),
+            (24, 5, 0),
             (48, 0x1000001, CIV_INVALIDARG),
             (40, 1, CIV_INVALIDARG),
         ] {

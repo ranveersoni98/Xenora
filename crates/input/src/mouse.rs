@@ -169,6 +169,21 @@ pub struct MouseTranslator {
     current_y: f64,
     last_motion: Option<u64>,
     held: u32,
+    /// Buttons that have a binding, as a bitmask over button numbers.
+    bound_mask: u32,
+    /// The combined effect of every binding of one button, indexed by
+    /// button number. Repeated bindings of one button OR their button
+    /// bits and set-each trigger, so aggregating them once at build
+    /// time gives the same snapshot as applying them per poll.
+    effects: [MouseEffect; 32],
+}
+
+/// The combined snapshot effect of one mouse button's bindings.
+#[derive(Clone, Copy, Debug, Default)]
+struct MouseEffect {
+    buttons: u16,
+    left_trigger: bool,
+    right_trigger: bool,
 }
 
 impl MouseTranslator {
@@ -180,12 +195,25 @@ impl MouseTranslator {
     /// [MouseConfig::validate].
     pub fn try_new(config: MouseConfig) -> Result<Self, ConfigError> {
         config.validate()?;
+        let mut bound_mask = 0_u32;
+        let mut effects = [MouseEffect::default(); 32];
+        for binding in &config.bindings {
+            bound_mask |= 1_u32 << u32::from(binding.button);
+            let effect = &mut effects[binding.button as usize];
+            match binding.target {
+                MouseTarget::Button(bit) => effect.buttons |= bit,
+                MouseTarget::LeftTrigger => effect.left_trigger = true,
+                MouseTarget::RightTrigger => effect.right_trigger = true,
+            }
+        }
         Ok(Self {
             config,
             current_x: 0.0,
             current_y: 0.0,
             last_motion: None,
             held: 0,
+            bound_mask,
+            effects,
         })
     }
 
@@ -270,15 +298,18 @@ impl MouseTranslator {
     /// The gamepad snapshot for the given time, in milliseconds.
     pub fn state(&self, now_ms: u64) -> PadState {
         let mut state = PadState::default();
-        for binding in &self.config.bindings {
-            if self.held & (1_u32 << u32::from(binding.button)) == 0 {
-                continue;
+        // Only buttons actually held contribute; usually none.
+        let mut held = self.held;
+        while held != 0 {
+            let effect = &self.effects[held.trailing_zeros() as usize];
+            state.buttons |= effect.buttons;
+            if effect.left_trigger {
+                state.left_trigger = u8::MAX;
             }
-            match binding.target {
-                MouseTarget::Button(bit) => state.buttons |= bit,
-                MouseTarget::LeftTrigger => state.left_trigger = u8::MAX,
-                MouseTarget::RightTrigger => state.right_trigger = u8::MAX,
+            if effect.right_trigger {
+                state.right_trigger = u8::MAX;
             }
+            held &= held - 1;
         }
         let (right_x, right_y) = self.right_stick(now_ms);
         state.right_x = right_x;
@@ -309,9 +340,6 @@ impl MouseTranslator {
 
     /// True when the button has a binding.
     fn is_bound(&self, button: u8) -> bool {
-        self.config
-            .bindings
-            .iter()
-            .any(|binding| binding.button == button)
+        button < 32 && self.bound_mask & (1_u32 << u32::from(button)) != 0
     }
 }

@@ -13,18 +13,24 @@
 // `group_base_x = part * 65_535`, which the translated shader adds to
 // its group id (`USER_GROUP_BASE` in larp-shader's lowering).
 //
-// Xenora has no compute execution to split *for* yet: there is no
-// executor arm for `GraphicsCommand::Dispatch` (the variant and
-// `cmd_dispatch` recording now exist), compute PSO creation returns
-// `E_NOTIMPL`, and `ExecuteIndirect` is unsupported (see the
-// investigation report). Metal itself does not impose the 65,535 cap,
-// so the split below is *not* a claim that Metal needs it: it
-// preserves the exact argument arithmetic a future executor must
-// apply if it honours the D3D12/console 65,535-per-dispatch limit.
+// Xenora has no compute execution to split *for* yet: the execution
+// arm for `GraphicsCommand::Dispatch` exists in `submit_sync.rs`
+// (`phoenix_v36_apply_dispatch`), but no compute program exists for it
+// to run — compute PSO creation in the service layer records a
+// deferred pipeline wrapping a null graphics handle and compiles
+// nothing, and the guest `ListDispatch` slot does not call
+// `cmd_dispatch` at all today (it logs `[dispatch-unrecorded]` and
+// faults) — so the arm counted-drops the dispatch with a per-drop
+// diagnostic instead of running it. `ExecuteIndirect` is likewise
+// unsupported. Metal itself does not impose the 65,535 cap, so the
+// split below is *not* a claim that Metal needs it: it preserves the
+// exact argument arithmetic a future executor must apply if it
+// honours the D3D12/console 65,535-per-dispatch limit.
 // `cmd_dispatch` records the guest's counts verbatim, unsplit; the
-// split is applied by whoever executes the recorded dispatch. It does
-// not fix the shader-side idle-LDS-read handling, which lives in the
-// shader compiler (`crates/shader`), outside this region.
+// split is computed by the execution arm (currently only to report
+// the parts in its drop diagnostic). It does not fix the shader-side
+// idle-LDS-read handling, which lives in the shader compiler
+// (`crates/shader`), outside this region.
 
 /// Most groups in x one dispatch part may ask for (larp `PART`).
 pub const COMPUTE_DISPATCH_PART_MAX_GROUPS_X: u32 = 65_535;
@@ -717,11 +723,17 @@ impl GraphicsContext {
     /// dispatch into parts with a group base is the executor's step;
     /// [`split_compute_dispatch`] preserves that arithmetic.
     ///
-    /// Recording only for now: no execution arm consumes `Dispatch` yet, so
-    /// a submitted list containing one fails at execution with
-    /// `GraphicsError::Unsupported` rather than dropping the work. Root
-    /// state is not captured: like `DrawInstanced`, the preceding `Set*`
-    /// commands' bound state is read at execution.
+    /// Recorded for now, counted-dropped at execution: no compute
+    /// executor exists yet (a service-layer compute PSO is deferred
+    /// and never becomes a compiled pipeline entry), so the execution
+    /// arm in `submit_sync.rs` logs one `[compute-dispatch-dropped]`
+    /// diagnostic per dispatch and increments the process-wide
+    /// dropped-dispatch/group counters
+    /// (`GraphicsContext::dropped_compute_dispatch_count`) instead of
+    /// running the work — never a silent drop, and the rest of the
+    /// list still executes. Root state is not captured: like
+    /// `DrawInstanced`, the preceding `Set*` commands' bound state is
+    /// read at execution.
     pub fn cmd_dispatch(
         &mut self,
         list: GraphicsHandle,
@@ -735,17 +747,19 @@ impl GraphicsContext {
             .get(&pipeline)
             .ok_or(GraphicsError::InvalidDescriptor)?;
         let pipeline_device = entry.device;
-        let list_device = self
+        let cl = self
             .command_lists
-            .get(&list)
-            .ok_or(GraphicsError::InvalidCommandListHandle)?
-            .device;
-        if pipeline_device != list_device {
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if pipeline_device != cl.device {
             return Err(GraphicsError::Unsupported(
                 "pipeline belongs to another device",
             ));
         }
-        self.recording_list(list)?.commands.push(GraphicsCommand::Dispatch {
+        if !cl.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        cl.commands.push(GraphicsCommand::Dispatch {
             pipeline,
             group_count_x,
             group_count_y,
@@ -1019,11 +1033,9 @@ impl GraphicsContext {
         &self,
         heap: GraphicsHandle,
     ) -> Result<CpuDescriptorHandle, GraphicsError> {
-        self.descriptor_heap(heap)?;
+        let found = self.descriptor_heap(heap)?;
         Ok(CpuDescriptorHandle(
-            self.descriptor_heap(heap)?
-                .cpu_base
-                .unwrap_or(u64::from(heap.id) << 32),
+            found.cpu_base.unwrap_or(u64::from(heap.id) << 32),
         ))
     }
 
@@ -1097,12 +1109,23 @@ impl GraphicsContext {
         let source_device = source.device;
         let source_range = Self::checked_descriptor_range(src_index, count, source_len)?;
         let source_count = source_range.len();
-        let mut copied = Vec::new();
-        copied
-            .try_reserve_exact(source_count)
-            .map_err(|_| GraphicsError::Unsupported("descriptor copy allocation failed"))?;
-        for index in source_range {
-            copied.push(source.slots.get(index));
+        // Snapshot the source before any destination write (overlapping
+        // same-heap copies must not observe partial writes). Small copies
+        // — the common case — snapshot into a stack array instead of
+        // allocating; only large ranges take the heap Vec.
+        let mut copied_small = [None; 8];
+        let mut copied: Vec<Option<Descriptor>> = Vec::new();
+        if source_count <= copied_small.len() {
+            for (slot, index) in copied_small.iter_mut().zip(source_range.clone()) {
+                *slot = source.slots.get(index);
+            }
+        } else {
+            copied
+                .try_reserve_exact(source_count)
+                .map_err(|_| GraphicsError::Unsupported("descriptor copy allocation failed"))?;
+            for index in source_range {
+                copied.push(source.slots.get(index));
+            }
         }
 
         let destination = self
@@ -1115,11 +1138,17 @@ impl GraphicsContext {
         }
         let destination_range =
             Self::checked_descriptor_range(dst_index, count, destination.slots.len())?;
-        if copied.is_empty() {
+        if source_count == 0 {
             return Ok(());
         }
-        for (index, value) in destination_range.zip(copied) {
-            destination.slots.set(index, value)?;
+        if source_count <= copied_small.len() {
+            for (index, value) in destination_range.zip(copied_small) {
+                destination.slots.set(index, value)?;
+            }
+        } else {
+            for (index, value) in destination_range.zip(copied) {
+                destination.slots.set(index, value)?;
+            }
         }
         destination.revision = destination.revision.saturating_add(1);
         Ok(())
@@ -1487,7 +1516,7 @@ impl GraphicsContext {
         let root=self.root_signatures.get(&signature.ok_or("root signature not set")?).ok_or("root signature not live")?;
         if root.device!=cl.device||!root.model.static_samplers.is_empty(){return Err("root signature ownership or static samplers");}
         let visibility=match record.slot{"VS"=>1,"PS"=>5,_=>return Err("unsupported graphics stage")};
-        let mut values=Vec::new();
+        let mut values=Vec::with_capacity(record.roots.len());
         for r in &record.roots{
             let i=u32::from(r.root_slot);let p=root.model.parameters.get(i as usize).ok_or("root slot outside signature")?;
             if p.visibility!=0&&p.visibility!=visibility{return Err("root visibility");}
@@ -1533,7 +1562,7 @@ impl GraphicsContext {
             }
             _=>{}
         }}
-        let mut spans=Vec::new();
+        let mut spans=Vec::with_capacity(record.roots.len());
         for r in record.roots.iter().filter(|r|r.kind==1){
             let mut extents=required.iter().filter(|e|e.0==r.root_slot&&e.1==r.register);
             let &(_,_,bytes)=extents.next().ok_or("V26 missing shader-required extent")?;
@@ -2453,15 +2482,24 @@ impl GraphicsContext {
         list: GraphicsHandle,
         heaps: &[GraphicsHandle],
     ) -> Result<(), GraphicsError> {
-        let list_device = self
+        let cl = self
             .command_lists
-            .get(&list)
-            .ok_or(GraphicsError::InvalidCommandListHandle)?
-            .device;
-        let mut types = Vec::with_capacity(heaps.len());
-        for &heap in heaps {
-            let heap = self.descriptor_heap(heap)?;
-            if heap.device != list_device {
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        // Duplicate-type tracking by bitmask instead of a heap Vec:
+        // DescriptorHeapType has exactly two variants, and the exhaustive
+        // match keeps this correct if a third is ever added. Heap lookup is
+        // inlined field access (the same get/filter as `descriptor_heap`)
+        // because `cl` already holds a mutable borrow of `command_lists`;
+        // the disjoint `descriptor_heaps` field may still be read.
+        let mut seen_types: u8 = 0;
+        for &heap_handle in heaps {
+            let heap = self
+                .descriptor_heaps
+                .get(&heap_handle.id)
+                .filter(|found| found.handle == heap_handle)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            if heap.device != cl.device {
                 return Err(GraphicsError::Unsupported(
                     "descriptor heap belongs to another device",
                 ));
@@ -2469,14 +2507,19 @@ impl GraphicsContext {
             if !heap.shader_visible {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let heap_type = heap.heap_type;
-            if types.contains(&heap_type) {
+            let type_bit = match heap.heap_type {
+                DescriptorHeapType::CbvSrvUav => 0b01,
+                DescriptorHeapType::Sampler => 0b10,
+            };
+            if seen_types & type_bit != 0 {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            types.push(heap_type);
+            seen_types |= type_bit;
         }
-        self.recording_list(list)?
-            .commands
+        if !cl.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        cl.commands
             .push(GraphicsCommand::SetDescriptorHeaps {
                 heaps: heaps.to_vec(),
             });
@@ -2489,23 +2532,25 @@ impl GraphicsContext {
         list: GraphicsHandle,
         root_signature: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
-        let signature = self
+        let signature_device = self
             .root_signatures
             .get(&root_signature)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-
-        let list_device = self
-            .command_lists
-            .get(&list)
-            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .ok_or(GraphicsError::InvalidDescriptor)?
             .device;
-        if signature.device != list_device {
+
+        let cl = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if signature_device != cl.device {
             return Err(GraphicsError::Unsupported(
                 "root signature belongs to another device",
             ));
         }
-        self.recording_list(list)?
-            .commands
+        if !cl.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        cl.commands
             .push(GraphicsCommand::SetGraphicsRootSignature { root_signature });
         Ok(())
     }
@@ -2591,7 +2636,14 @@ impl GraphicsContext {
         src_offset: u64,
         row_pitch: u32,
     ) -> Result<(), GraphicsError> {
-        let list_device = self.recording_list(list)?.device;
+        let cl = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cl.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let list_device = cl.device;
         let dst_res = self
             .resources
             .get(&dst)
@@ -2613,8 +2665,7 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::Unsupported("invalid copy texture region"));
         }
-        self.recording_list(list)?
-            .commands
+        cl.commands
             .push(GraphicsCommand::CopyBufferToTextureMip {
                 dst,
                 dst_mip,
@@ -2870,7 +2921,8 @@ mod dispatch_recording_tests {
         ));
 
         // Zero counts are recorded verbatim, like the draws' unchecked
-        // counts; the (future) execution arm defines the empty dispatch.
+        // counts; the execution arm treats a zero-group dispatch as a
+        // no-op (not a counted drop).
         g.cmd_dispatch(list, pipeline, 0, 1, 1).unwrap();
         assert_eq!(g.command_lists[&list].commands.len(), 2);
         assert!(matches!(

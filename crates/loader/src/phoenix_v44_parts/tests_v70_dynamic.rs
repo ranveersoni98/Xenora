@@ -241,10 +241,31 @@ fn phoenix_v70_dynamic_sampler_plan_and_refusals() {
         xenora_shader::phoenix_v66_stage_pointers(&bad_relocated, true, true).unwrap_err(),
         "V66 dynamic SMEM base is a derived pointer, not an entry root"
     );
-    // A transfer whose root is neither kind-3 nor kind-6 is refused.
+    // PHOENIX_V70_KIND5_HEAP_ROOT: a kind-5 resource-heap root partitions
+    // exactly like a kind-3 table root (4 dwords stay CBV, 8 become a
+    // dynamic SRV); every other root kind is still refused.
     let mut kind5 = record.clone();
     kind5.roots[2].kind = 5;
-    assert!(phoenix_v70_partition_dynamic(&kind5, &dynamic).is_err());
+    let (cbv, samplers, srvs) = phoenix_v70_partition_dynamic(&kind5, &dynamic).unwrap();
+    assert_eq!(cbv, dynamic);
+    assert!(samplers.is_empty() && srvs.is_empty());
+    let mut wide5 = dynamic[0];
+    wide5.dwords = 8;
+    let (cbv, samplers, srvs) = phoenix_v70_partition_dynamic(&kind5, &[wide5]).unwrap();
+    assert!(cbv.is_empty() && samplers.is_empty());
+    assert_eq!(srvs.len(), 1);
+    assert_eq!(
+        (srvs[0].dst, srvs[0].parameter, srvs[0].offset),
+        (wide5.dst, 2, wide5.offset)
+    );
+    let mut bad_width = wide5;
+    bad_width.dwords = 16;
+    assert!(phoenix_v70_partition_dynamic(&kind5, &[bad_width]).is_err());
+    // A transfer whose root is neither kind-3/5 nor kind-6 is refused
+    // (kind 4 is an immediate sampler, never a dynamic descriptor root).
+    let mut kind4 = record.clone();
+    kind4.roots[2].kind = 4;
+    assert!(phoenix_v70_partition_dynamic(&kind4, &dynamic).is_err());
     PHOENIX_V64_TEST_ENABLED.with(|c| c.set(false));
 }
 
@@ -597,6 +618,7 @@ fn phoenix_v66_dynamic_descriptor_resolves_live_slot() {
         .bind_entries(|r| (r == 2).then_some((1, 0)))
         .unwrap();
     let plan = PhoenixV44Plan {
+        topology: crate::pipeline_stream::PrimitiveTopology::Triangle,
         root,
         bindings: vec![
             PhoenixV44Binding {

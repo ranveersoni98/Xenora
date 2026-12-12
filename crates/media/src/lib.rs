@@ -9,7 +9,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -123,7 +122,7 @@ impl SyncConfig {
 
 /// One decoded video frame in presentation order. `id` is opaque caller data
 /// used to correlate the decision with decoder-owned storage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct TimestampedFrame {
     /// Caller-owned frame identifier.
     pub id: u64,
@@ -174,30 +173,67 @@ struct Clock {
     base_units: u64,
     samples_since_base: u64,
     sample_rate: u32,
+    /// Cached [`Clock::media_time`] for the current sample position. The
+    /// rational position is recomputed here (on advance/reset) so the
+    /// per-frame polling and decision paths read a plain field instead of
+    /// repeating the multiply/divide. It is maintained with exactly the
+    /// same integer formula as the uncached computation, so the value is
+    /// bit-identical.
+    cached_units: u64,
+    /// Greatest sample count from the current base that keeps the media
+    /// time at or below the stream end this clock was reset against.
+    /// Recomputed only on reset (seek / loop restart / creation), where
+    /// the base changes, instead of on every audio advance.
+    sample_cap: u64,
 }
 
 impl Clock {
-    fn media_time(&self) -> u64 {
-        let elapsed = (u128::from(self.samples_since_base) * u128::from(MEDIA_UNITS_PER_SECOND)
-            / u128::from(self.sample_rate)) as u64;
-        self.base_units.saturating_add(elapsed)
+    fn new(sample_rate: u32, base_units: u64, end_units: u64) -> Self {
+        Self {
+            base_units,
+            samples_since_base: 0,
+            sample_rate,
+            cached_units: base_units,
+            sample_cap: Self::sample_cap_for(base_units, end_units, sample_rate),
+        }
     }
 
-    fn reset(&mut self, units: u64) {
+    fn media_time(&self) -> u64 {
+        self.cached_units
+    }
+
+    fn reset(&mut self, units: u64, end_units: u64) {
         self.base_units = units;
         self.samples_since_base = 0;
+        self.cached_units = units;
+        self.sample_cap = Self::sample_cap_for(units, end_units, self.sample_rate);
     }
 
-    fn sample_cap_for(&self, end_units: u64) -> u64 {
-        if self.base_units >= end_units {
+    /// Exact elapsed media units for `samples` at `sample_rate`: the
+    /// integer-truncated floor(samples * UNITS / rate), computed in u64
+    /// when the product fits and in u128 otherwise. Both paths truncate
+    /// identically; the u128 path also preserves the previous saturating
+    /// cast to u64 for out-of-range products.
+    fn elapsed_units(samples: u64, sample_rate: u32) -> u64 {
+        match samples.checked_mul(MEDIA_UNITS_PER_SECOND) {
+            Some(product) => product / u64::from(sample_rate),
+            None => {
+                (u128::from(samples) * u128::from(MEDIA_UNITS_PER_SECOND) / u128::from(sample_rate))
+                    as u64
+            }
+        }
+    }
+
+    fn sample_cap_for(base_units: u64, end_units: u64, sample_rate: u32) -> u64 {
+        if base_units >= end_units {
             return 0;
         }
         // Find the greatest n satisfying
         // base + floor(n * UNITS / rate) <= end. Because the left side is
         // integral truncation, n must be strictly below
         // (end - base + 1) * rate / UNITS.
-        let remaining_plus_one = u128::from(end_units - self.base_units) + 1;
-        let numerator = remaining_plus_one * u128::from(self.sample_rate);
+        let remaining_plus_one = u128::from(end_units - base_units) + 1;
+        let numerator = remaining_plus_one * u128::from(sample_rate);
         let divisor = u128::from(MEDIA_UNITS_PER_SECOND);
         let ceiling = numerator.div_ceil(divisor);
         ceiling.saturating_sub(1).min(u128::from(u64::MAX)) as u64
@@ -208,7 +244,14 @@ struct State {
     clock: Clock,
     duration_units: u64,
     config: SyncConfig,
-    queue: VecDeque<TimestampedFrame>,
+    /// Fixed ring of queued frames: `queue_len` entries starting at
+    /// `queue_head`, wrapping at [`MAX_QUEUE_DEPTH`] (a power of two, so
+    /// indexing is a mask). Replaces a heap `VecDeque` whose capacity is
+    /// bounded by the same constant; the observable queue order and the
+    /// capacity check against `config.queue_capacity` are unchanged.
+    queue_slots: [TimestampedFrame; MAX_QUEUE_DEPTH],
+    queue_head: usize,
+    queue_len: usize,
     last_frame_end: Option<u64>,
     input_finished: bool,
     paused: bool,
@@ -256,14 +299,12 @@ impl AvSynchronizer {
         Ok(Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
-                    clock: Clock {
-                        base_units: 0,
-                        samples_since_base: 0,
-                        sample_rate,
-                    },
+                    clock: Clock::new(sample_rate, 0, duration_units),
                     duration_units,
                     config,
-                    queue: VecDeque::with_capacity(config.queue_capacity),
+                    queue_slots: [TimestampedFrame::default(); MAX_QUEUE_DEPTH],
+                    queue_head: 0,
+                    queue_len: 0,
                     last_frame_end: None,
                     input_finished: false,
                     paused: false,
@@ -302,12 +343,20 @@ impl AvSynchronizer {
             ));
         }
         if !state.paused {
-            let cap = state.clock.sample_cap_for(state.duration_units);
-            let accepted = samples.min(cap.saturating_sub(state.clock.samples_since_base));
+            let accepted = samples.min(
+                state
+                    .clock
+                    .sample_cap
+                    .saturating_sub(state.clock.samples_since_base),
+            );
             state.clock.samples_since_base =
                 state.clock.samples_since_base.checked_add(accepted).ok_or(
                     MediaError::InvalidConfig("audio sample position overflowed"),
                 )?;
+            state.clock.cached_units = state.clock.base_units.saturating_add(Clock::elapsed_units(
+                state.clock.samples_since_base,
+                state.clock.sample_rate,
+            ));
         }
         Ok(())
     }
@@ -354,11 +403,13 @@ impl AvSynchronizer {
                 "frame timestamps regressed or overlap",
             ));
         }
-        if state.queue.len() >= state.config.queue_capacity {
+        if state.queue_len >= state.config.queue_capacity {
             return Err(MediaError::QueueFull);
         }
         state.last_frame_end = Some(end);
-        state.queue.push_back(frame);
+        let slot = (state.queue_head + state.queue_len) & (MAX_QUEUE_DEPTH - 1);
+        state.queue_slots[slot] = frame;
+        state.queue_len += 1;
         Ok(())
     }
 
@@ -381,8 +432,10 @@ impl AvSynchronizer {
         if position_units > state.duration_units {
             return Err(MediaError::SeekOutOfRange);
         }
-        state.clock.reset(position_units);
-        state.queue.clear();
+        let duration = state.duration_units;
+        state.clock.reset(position_units, duration);
+        state.queue_head = 0;
+        state.queue_len = 0;
         state.last_frame_end = None;
         state.input_finished = false;
         state.last_presented = None;
@@ -397,7 +450,7 @@ impl AvSynchronizer {
         if state.paused {
             return Ok(SyncAction::Paused);
         }
-        let Some(frame) = state.queue.front().copied() else {
+        let Some(frame) = (state.queue_len > 0).then(|| state.queue_slots[state.queue_head]) else {
             let now = state.clock.media_time();
             if let Some((frame_id, end)) = state.last_presented
                 && now < end
@@ -418,7 +471,8 @@ impl AvSynchronizer {
                 };
                 if should_restart {
                     state.completed_loops = state.completed_loops.saturating_add(1);
-                    state.clock.reset(0);
+                    let duration = state.duration_units;
+                    state.clock.reset(0, duration);
                     state.input_finished = false;
                     state.last_frame_end = None;
                     state.last_presented = None;
@@ -439,7 +493,8 @@ impl AvSynchronizer {
         }
         let end = frame.pts_units + frame.duration_units;
         let late_by = now - frame.pts_units;
-        let superseded = state.queue.get(1).is_some_and(|next| next.pts_units <= now);
+        let superseded = state.queue_len > 1
+            && state.queue_slots[(state.queue_head + 1) & (MAX_QUEUE_DEPTH - 1)].pts_units <= now;
         let presenting =
             !superseded && now <= end.saturating_add(state.config.late_tolerance_units);
         let action = if presenting {
@@ -453,7 +508,8 @@ impl AvSynchronizer {
                 late_by_units: late_by,
             }
         };
-        state.queue.pop_front();
+        state.queue_head = (state.queue_head + 1) & (MAX_QUEUE_DEPTH - 1);
+        state.queue_len -= 1;
         if presenting {
             state.last_presented = Some((frame.id, end));
         }

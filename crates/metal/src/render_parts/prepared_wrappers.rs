@@ -33,7 +33,51 @@ impl NativeCompute {
             None,
             None,
             [0.0; 4],
+            None,
         )
+    }
+
+    /// Draw into a retained target texture in place (load action, no
+    /// initial upload, no readback); the result stays in `target`. The
+    /// draw completes synchronously before this returns, so the caller
+    /// may read the texture immediately afterwards. This is the general
+    /// bindings counterpart of `render_prepared_pipeline_into_texture_checked`;
+    /// its pixels are never copied to or from CPU memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_prepared_pipeline_into_texture(
+        &self,
+        prepared: &PreparedRenderPipeline,
+        vertex_buffers: &[MetalBufferStream<'_>],
+        constant_buffers: &[MetalBufferStream<'_>],
+        index_buffer: Option<(&[u32], u32)>,
+        vertex_count: u32,
+        instance_count: u32,
+        [width, height]: [usize; 2],
+        sampled: Option<(
+            &crate::texture_pipeline::MetalRgba8Texture,
+            &crate::sampler::MetalSampler,
+        )>,
+        target: &Retained<ProtocolObject<dyn MTLTexture>>,
+    ) -> Result<(), MetalError> {
+        self.render_prepared_impl(
+            prepared,
+            vertex_buffers,
+            constant_buffers,
+            index_buffer,
+            vertex_count,
+            instance_count,
+            [width, height],
+            [0, 0, 0, 255],
+            None,
+            sampled,
+            None,
+            false,
+            None,
+            None,
+            [0.0; 4],
+            Some(target),
+        )?;
+        Ok(())
     }
 
     /// Checked draw path for translated V36 shaders; the fault word is
@@ -80,6 +124,7 @@ impl NativeCompute {
             None,
             None,
             blend_color,
+            None,
         )
     }
 
@@ -122,6 +167,7 @@ impl NativeCompute {
             None,
             None,
             blend_color,
+            None,
         )
     }
 
@@ -162,6 +208,7 @@ impl NativeCompute {
             Some((depth, state)),
             None,
             [0.0; 4],
+            None,
         )
     }
 
@@ -206,6 +253,7 @@ impl NativeCompute {
             Some((depth, state)),
             Some((stencil, reference)),
             blend_color,
+            None,
         )
     }
     fn phoenix_v371_depth_state(

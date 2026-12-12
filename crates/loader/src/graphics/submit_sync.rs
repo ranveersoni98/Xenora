@@ -1,4 +1,31 @@
+/// Compute dispatches dropped at execution because no compute program
+/// exists to run them (see `phoenix_v36_apply_dispatch`). Process-wide,
+/// like larp's `DROPPED` counter in `State::dispatch`: the drop is
+/// counted here and logged per dispatch, never silent.
+static DROPPED_COMPUTE_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Sum of the requested group counts of those dropped dispatches,
+/// saturating at `u64::MAX`.
+static DROPPED_COMPUTE_GROUPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl GraphicsContext {
+    /// How many recorded compute dispatches execution has counted-dropped
+    /// so far in this process (no compute executor exists yet; see
+    /// `phoenix_v36_apply_dispatch`).
+    #[allow(dead_code)] // reporting/test API; no production caller yet
+    pub(crate) fn dropped_compute_dispatch_count() -> u64 {
+        DROPPED_COMPUTE_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Total requested groups across those counted-dropped dispatches,
+    /// saturating at `u64::MAX`.
+    #[allow(dead_code)] // reporting/test API; no production caller yet
+    pub(crate) fn dropped_compute_group_count() -> u64 {
+        DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Source resource a filled descriptor views, if any. Null, sampler and
     /// address-backed descriptors own no resource handle.
     fn descriptor_view_resource(descriptor: Descriptor) -> Option<GraphicsHandle> {
@@ -363,11 +390,12 @@ impl GraphicsContext {
             .unwrap()
             .submitted_lists
             .push(list);
-        let mut in_flight_resources = Vec::new();
-        for command_index in 0..command_count {
-            // Borrowed in place: nothing here needs `&mut self`, so the
-            // historical clone only copied each command to walk it.
-            let cmd = &self.command_lists.get(&list).unwrap().commands[command_index];
+        // One map lookup for the whole scan instead of one per command.
+        // Borrowed in place: nothing here needs `&mut self`, so the
+        // historical clone only copied each command to walk it.
+        let mut in_flight_resources = Vec::with_capacity(command_count.min(32));
+        let cmd_list = self.command_lists.get(&list).unwrap();
+        for cmd in &cmd_list.commands {
             Self::collect_command_resources(cmd, &mut in_flight_resources);
         }
         in_flight_resources.sort_by_key(|handle| handle.id);
@@ -472,7 +500,13 @@ impl GraphicsContext {
         list: GraphicsHandle,
         command_index: usize,
     ) -> Result<bool, GraphicsError> {
-        if std::env::var_os("XENORA_CMD_CENSUS").is_some_and(|v| v == "1") {
+        // Cached: a per-command `var_os` locks the process environment and
+        // allocates on every command. The census is a launch-time
+        // diagnostic toggle, so reading it once per process is equivalent.
+        static CMD_CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cmd_census = *CMD_CENSUS
+            .get_or_init(|| std::env::var_os("XENORA_CMD_CENSUS").is_some_and(|v| v == "1"));
+        if cmd_census {
             if let Some(cmd0) = self
                 .command_lists
                 .get(&list)
@@ -552,6 +586,9 @@ impl GraphicsContext {
                 buffer_location: u64,
             },
         }
+        // One lookup for the length the payload arms and the tail checks
+        // below consult on every command.
+        let command_count = self.command_lists.get(&list).unwrap().commands.len();
         let payload = {
             let cmd = &self.command_lists.get(&list).unwrap().commands[command_index];
             match cmd {
@@ -698,9 +735,7 @@ impl GraphicsContext {
                         st.phoenix_v18_attachment_work = true;
                         // Timestamp deferral: an MSAA barrier can be a
                         // list's last command; flush before this exit too.
-                        if command_index + 1
-                            == self.command_lists.get(&list).unwrap().commands.len()
-                        {
+                        if command_index + 1 == command_count {
                             self.phoenix_v36_flush_pending_timestamps(ctx, list)?;
                         }
                         return Ok(true);
@@ -820,7 +855,7 @@ impl GraphicsContext {
             }
             // Timestamp deferral: a state-bind can be the last command
             // after a deferred timestamp; flush on completion here.
-            if command_index + 1 == self.command_lists.get(&list).unwrap().commands.len() {
+            if command_index + 1 == command_count {
                 self.phoenix_v36_flush_pending_timestamps(ctx, list)?;
             }
             return Ok(true);
@@ -829,7 +864,7 @@ impl GraphicsContext {
         let applied = self.phoenix_v36_apply_command(ctx, st, &cmd, command_index)?;
         // Timestamp deferral: only a fully applied last command completes
         // the flight; an unmet wait (`applied == false`) never flushes.
-        if applied && command_index + 1 == self.command_lists.get(&list).unwrap().commands.len() {
+        if applied && command_index + 1 == command_count {
             self.phoenix_v36_flush_pending_timestamps(ctx, list)?;
         }
         Ok(applied)
@@ -853,15 +888,19 @@ impl GraphicsContext {
         ctx: &mut PhoenixV36ExecCtx<'_>,
         list: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
-        let mut addresses = Vec::new();
-        if let Some(recorded) = self.command_lists.get(&list) {
-            for command in &recorded.commands {
-                if let GraphicsCommand::PhoenixV33bTimestamp { address } = command {
-                    addresses.push(*address);
-                }
-            }
-        }
-        if addresses.is_empty() {
+        let Some(recorded) = self.command_lists.get(&list) else {
+            return Ok(());
+        };
+        // Store in place rather than staging every address in a fresh
+        // Vec: `recorded` borrows `command_lists` while the store mutates
+        // the disjoint `resources` field. The pre-scan keeps the
+        // live-memory demand (and its error) conditional on a timestamp
+        // actually being recorded, exactly as the staging version did.
+        if !recorded
+            .commands
+            .iter()
+            .any(|command| matches!(command, GraphicsCommand::PhoenixV33bTimestamp { .. }))
+        {
             return Ok(());
         }
         let PhoenixV27Memory::Live(m) = &mut ctx.memory_access else {
@@ -869,15 +908,107 @@ impl GraphicsContext {
                 "V33B timestamp requires live memory",
             ));
         };
-        for address in addresses {
-            Self::phoenix_v33_store(
-                &mut self.resources,
-                m,
-                address,
-                8,
-                monotonic_nanos() / 10,
-            )?;
+        for command in &recorded.commands {
+            if let GraphicsCommand::PhoenixV33bTimestamp { address } = command {
+                Self::phoenix_v33_store(
+                    &mut self.resources,
+                    m,
+                    *address,
+                    8,
+                    monotonic_nanos() / 10,
+                )?;
+            }
         }
+        Ok(())
+    }
+
+    /// Execution arm for a recorded `GraphicsCommand::Dispatch`.
+    ///
+    /// There is still no compute executor to run: a compute PSO created
+    /// through the service layer is deferred there (a pipeline object
+    /// wrapping a null graphics handle, its shader bytes never compiled
+    /// into an `Rdna2PipelineEntry`), `Rdna2PipelineEntry.compiled` is a
+    /// graphics VS/PS program with no stage field, and the Wave64 kernel
+    /// (`crates/shader/src/phoenix_v36_wave.rs`) takes an explicit
+    /// register/position/vertex ABI (at most 65,536 invocations, no
+    /// UAV/SRV roots, no `SV_GroupID`) — none of that is a guest compute
+    /// program. So instead of the wildcard arm's misleading
+    /// "state-bind command reached clone apply path" error, a dispatch
+    /// here is an explicit *counted drop*: the process counters above
+    /// are incremented, one `[compute-dispatch-dropped]` line is logged
+    /// with the pipeline, the verbatim group counts and the
+    /// `split_compute_dispatch` parts a future executor would run, and
+    /// execution continues with the rest of the list (later commands,
+    /// timestamps and fence work are not poisoned by an un-runnable
+    /// dispatch). This mirrors larp's `State::dispatch`, which counts
+    /// and logs every drop (`DROPPED`, `0x… dispatch: dropped, …`)
+    /// instead of running the work.
+    ///
+    /// The pipeline must still exist and belong to the executing device:
+    /// unknown or foreign pipelines fail closed exactly as a state-bind
+    /// would, and are not counted as drops. A dispatch requesting zero
+    /// groups in any dimension asks for no work, so it is a true no-op
+    /// and is not counted either.
+    ///
+    /// Contract for the future executor (Apple SDK, `MTLComputeCommandEncoder.h`
+    /// / `MTLComputePipeline.h`; recorded here because this arm is where a
+    /// dispatch first meets execution, the Metal-side changes themselves
+    /// live in `crates/metal`): encode with `dispatchThreads` so grids
+    /// that are not multiples of the threadgroup size still run their
+    /// tail groups (`dispatchThreadgroups` would need exact multiples
+    /// plus bounds guards); choose threadgroup widths that are multiples
+    /// of `threadExecutionWidth`, except the exact-64 Wave64 kernels;
+    /// assert `staticThreadgroupMemoryLength <= maxThreadgroupMemoryLength`
+    /// when a pipeline is prepared (Wave64 kernels allocate roughly
+    /// 10–20 KB of static threadgroup memory, `lds_stamp` dominating);
+    /// do not encode `memoryBarrierWithScope` between dispatches on a
+    /// serial encoder (a documented no-op there — barriers belong to the
+    /// concurrent-dispatch/`MTLDispatchTypeConcurrent` design, and only
+    /// for aliasing slots); batch dispatches into as few command buffers
+    /// as possible instead of waiting per dispatch; and set
+    /// `MTLComputePipelineDescriptor.maxTotalThreadsPerThreadgroup = 64`
+    /// for Wave64 pipelines.
+    fn phoenix_v36_apply_dispatch(
+        ctx: &PhoenixV36ExecCtx<'_>,
+        pipeline: GraphicsHandle,
+        group_counts: [u32; 3],
+    ) -> Result<(), GraphicsError> {
+        let entry = ctx
+            .rdna2_pipelines_snapshot
+            .get(&pipeline)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if entry.device != ctx.device {
+            return Err(GraphicsError::Unsupported(
+                "pipeline belongs to another device",
+            ));
+        }
+        let requested_groups = group_counts.iter().map(|&n| u128::from(n)).product::<u128>();
+        if requested_groups == 0 {
+            return Ok(());
+        }
+        let parts = split_compute_dispatch(group_counts[0], group_counts[1], group_counts[2]);
+        let runnable_parts = parts
+            .iter()
+            .filter(|part| part.groups.iter().all(|&n| n != 0))
+            .count();
+        let reason = if entry.compiled.is_none() {
+            "no-compiled-program"
+        } else {
+            "pipeline-has-no-compute-program"
+        };
+        let total_dropped =
+            DROPPED_COMPUTE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let groups_added = u64::try_from(requested_groups).unwrap_or(u64::MAX);
+        let _ = DROPPED_COMPUTE_GROUPS.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |current| Some(current.saturating_add(groups_added)),
+        );
+        eprintln!(
+            "[compute-dispatch-dropped] list={:?} pipeline={pipeline:?} groups={group_counts:?} requested_groups={requested_groups} split_parts={runnable_parts} parts={parts:?} total_dropped={total_dropped} total_groups_dropped={} reason={reason}; no compute executor exists yet, work not run",
+            ctx.list,
+            DROPPED_COMPUTE_GROUPS.load(std::sync::atomic::Ordering::Relaxed),
+        );
         Ok(())
     }
 
@@ -957,6 +1088,18 @@ impl GraphicsContext {
                 eprintln!(
                     "[PHOENIX-V30-WRITE] address={address:#x} width={width} value={value:#x}"
                 );
+            }
+            GraphicsCommand::Dispatch {
+                pipeline,
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            } => {
+                Self::phoenix_v36_apply_dispatch(
+                    ctx,
+                    *pipeline,
+                    [*group_count_x, *group_count_y, *group_count_z],
+                )?;
             }
             GraphicsCommand::DrawProvisionedDxilTriangle => {
                 if !st.dxil_root
@@ -1411,8 +1554,7 @@ impl GraphicsContext {
                     sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                 })?;
                 st.draw_count += 1;
-                let coverage = vec![true; st.viewport.0 * st.viewport.1];
-                Self::phoenix_v36_commit_draw(
+                Self::phoenix_v36_commit_draw_full(
                     &mut self.resources,
                     st.viewport,
                     st.scissor,
@@ -1421,7 +1563,6 @@ impl GraphicsContext {
                     &mut st.rendered_output,
                     &mut st.pending_clear,
                     &pixels,
-                    &coverage,
                 )?;
             }
             GraphicsCommand::SetDescriptorHeaps { heaps } => {
@@ -1802,8 +1943,7 @@ impl GraphicsContext {
                         sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                     })?;
                     st.draw_count += 1;
-                    let coverage = vec![true; st.viewport.0 * st.viewport.1];
-                    Self::phoenix_v36_commit_draw(
+                    Self::phoenix_v36_commit_draw_full(
                         &mut self.resources,
                         st.viewport,
                         st.scissor,
@@ -1812,7 +1952,6 @@ impl GraphicsContext {
                         &mut st.rendered_output,
                         &mut st.pending_clear,
                         &pixels,
-                        &coverage,
                     )?;
                     return Ok(true);
                 }
@@ -2273,8 +2412,7 @@ impl GraphicsContext {
                         sampler: sampled.as_ref().map(|(_, _, _, _, s)| *s),
                     })?;
                     st.draw_count += 1;
-                    let coverage = vec![true; st.viewport.0 * st.viewport.1];
-                    Self::phoenix_v36_commit_draw(
+                    Self::phoenix_v36_commit_draw_full(
                         &mut self.resources,
                         st.viewport,
                         st.scissor,
@@ -2283,7 +2421,6 @@ impl GraphicsContext {
                         &mut st.rendered_output,
                         &mut st.pending_clear,
                         &pixels,
-                        &coverage,
                     )?;
                     return Ok(true);
                 }
@@ -2450,20 +2587,69 @@ impl GraphicsContext {
         pixels: &[u8],
         coverage: &[bool],
     ) -> Result<(), GraphicsError> {
+        Self::phoenix_v36_commit_draw_inner(
+            resources,
+            viewport,
+            scissor,
+            clear_color,
+            target_handle,
+            rendered_output,
+            pending_clear,
+            pixels,
+            Some(coverage),
+        )
+    }
+
+    /// `phoenix_v36_commit_draw` for backend draws that covered the whole
+    /// viewport. Taking no mask spares the caller a viewport-sized
+    /// all-true `Vec<bool>` per draw; coverage is conceptually all-true,
+    /// so extent validation and the scissor filter are unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn phoenix_v36_commit_draw_full(
+        resources: &mut HashMap<GraphicsHandle, GraphicsResource>,
+        viewport: (usize, usize),
+        scissor: Option<(i32, i32, i32, i32)>,
+        clear_color: [u8; 4],
+        target_handle: Option<GraphicsHandle>,
+        rendered_output: &mut Option<((usize, usize), Vec<u8>)>,
+        pending_clear: &mut bool,
+        pixels: &[u8],
+    ) -> Result<(), GraphicsError> {
+        Self::phoenix_v36_commit_draw_inner(
+            resources,
+            viewport,
+            scissor,
+            clear_color,
+            target_handle,
+            rendered_output,
+            pending_clear,
+            pixels,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn phoenix_v36_commit_draw_inner(
+        resources: &mut HashMap<GraphicsHandle, GraphicsResource>,
+        viewport: (usize, usize),
+        scissor: Option<(i32, i32, i32, i32)>,
+        clear_color: [u8; 4],
+        target_handle: Option<GraphicsHandle>,
+        rendered_output: &mut Option<((usize, usize), Vec<u8>)>,
+        pending_clear: &mut bool,
+        pixels: &[u8],
+        coverage: Option<&[bool]>,
+    ) -> Result<(), GraphicsError> {
         let total = viewport
             .0
             .checked_mul(viewport.1)
             .and_then(|count| count.checked_mul(4))
             .ok_or(GraphicsError::InvalidViewport)?;
-        if pixels.len() < total || coverage.len() != viewport.0 * viewport.1 {
+        if pixels.len() < total || coverage.is_some_and(|c| c.len() != viewport.0 * viewport.1) {
             return Err(GraphicsError::BackendError(
                 "backend returned a frame with the wrong extent".to_string(),
             ));
         }
-        let mut frame = match rendered_output.take() {
-            Some((extent, frame)) if !*pending_clear && extent == viewport => frame,
-            _ => clear_color.repeat(viewport.0 * viewport.1),
-        };
         let mut target = target_handle.and_then(|handle| resources.get_mut(&handle));
         let target_width = target.as_ref().and_then(|resource| {
             let width = resource.desc.width as usize;
@@ -2472,6 +2658,47 @@ impl GraphicsContext {
                 && resource.desc.height != 0)
                 .then_some(width)
         });
+        // Fast path: when the effective scissor admits the whole viewport
+        // and every texel is covered, the seeded frame contents are dead
+        // — every texel is overwritten by `pixels` — so skip the seed
+        // copy/fill and the per-texel loop. The one case that must keep
+        // the seed is a pending clear with a live target: texels outside
+        // the writeback intersection still have to become the clear color.
+        let scissor_covers_viewport = match scissor {
+            None => true,
+            Some((left, top, right, bottom)) => {
+                left <= 0
+                    && top <= 0
+                    && i64::from(right) >= viewport.0 as i64
+                    && i64::from(bottom) >= viewport.1 as i64
+            }
+        };
+        let all_covered = scissor_covers_viewport
+            && (!*pending_clear || target.is_none())
+            && coverage.is_none_or(|c| c.iter().all(|covered| *covered));
+        if all_covered {
+            let frame = match rendered_output.take() {
+                Some((extent, mut frame)) if extent == viewport && frame.len() == total => {
+                    frame.copy_from_slice(&pixels[..total]);
+                    frame
+                }
+                _ => pixels[..total].to_vec(),
+            };
+            *pending_clear = false;
+            if let Some(resource) = target {
+                if let Some(width) = target_width {
+                    Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+                } else if resource.data.len() >= total {
+                    resource.data[..total].copy_from_slice(&frame);
+                }
+            }
+            *rendered_output = Some((viewport, frame));
+            return Ok(());
+        }
+        let mut frame = match rendered_output.take() {
+            Some((extent, frame)) if !*pending_clear && extent == viewport => frame,
+            _ => clear_color.repeat(viewport.0 * viewport.1),
+        };
         if let Some(resource) = &mut target {
             if let Some(width) = target_width {
                 if *pending_clear {
@@ -2486,21 +2713,33 @@ impl GraphicsContext {
             }
         }
         *pending_clear = false;
-        for (index, covered) in coverage.iter().enumerate() {
-            if !*covered {
-                continue;
-            }
+        // Row-major walk with running coordinates: the same texels the
+        // historical per-texel `%`/`/` decomposition selected, without
+        // two divisions per covered texel when a scissor is bound.
+        let mut x: i64 = 0;
+        let mut y: i64 = 0;
+        for index in 0..viewport.0 * viewport.1 {
+            let covered = coverage.is_none_or(|c| c[index]);
             // A pixel is written only when it is covered and inside
             // the scissor rectangle, when the list set one.
-            if let Some((left, top, right, bottom)) = scissor {
-                let x = (index % viewport.0) as i64;
-                let y = (index / viewport.0) as i64;
-                if x < left as i64 || x >= right as i64 || y < top as i64 || y >= bottom as i64 {
-                    continue;
+            let in_scissor = match scissor {
+                None => true,
+                Some((left, top, right, bottom)) => {
+                    x >= i64::from(left)
+                        && x < i64::from(right)
+                        && y >= i64::from(top)
+                        && y < i64::from(bottom)
                 }
+            };
+            if covered && in_scissor {
+                let offset = index * 4;
+                frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
             }
-            let offset = index * 4;
-            frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
+            x += 1;
+            if x as usize == viewport.0 {
+                x = 0;
+                y += 1;
+            }
         }
         if let Some(resource) = target {
             if let Some(width) = target_width {
@@ -2534,17 +2773,25 @@ impl GraphicsContext {
 
         // Store into last presentation only for offscreen/non-swapchain contexts;
         // swapchain contexts publish explicitly on SwapChain::Present/Present1.
-        if self.swapchains.is_empty()
+        let publish_presentation = self.swapchains.is_empty()
             && (!live_memory || has_rendered_output)
-            && (!st.phoenix_v18_attachment_work || has_rendered_output)
-            && let Ok(mut pres) = self.last_presentation.lock()
-        {
-            pres.width = width;
-            pres.height = height;
-            pres.pixels = out.clone();
-            pres.frame_index += 1;
-            pres.draw_count = st.draw_count;
-            pres.backend = Some(backend_id);
+            && (!st.phoenix_v18_attachment_work || has_rendered_output);
+        if publish_presentation {
+            // Clone before taking the lock: the full-frame copy (and its
+            // allocation) must not stretch the presentation lock hold to
+            // a frame memcpy. Under the lock this is only field updates.
+            // `out` itself still moves into the returned outcome below;
+            // on a poisoned lock the clone is simply discarded, leaving
+            // the presentation untouched exactly as before.
+            let pixels = out.clone();
+            if let Ok(mut pres) = self.last_presentation.lock() {
+                pres.width = width;
+                pres.height = height;
+                pres.pixels = pixels;
+                pres.frame_index += 1;
+                pres.draw_count = st.draw_count;
+                pres.backend = Some(backend_id);
+            }
         }
 
         let completed_ns = monotonic_nanos().max(submission_started_ns);
@@ -2739,6 +2986,112 @@ mod root_binding_tests {
         assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &sig_c, 0).unwrap());
         assert_eq!(st.bindings.tables[0], None);
         assert!(st.bindings.root_constants.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dispatch_counted_drop_tests {
+    use super::*;
+
+    fn dispatch_fixture() -> (GraphicsContext, PhoenixV36ExecCtx<'static>, GraphicsHandle) {
+        // The ctx borrows nothing from `g` (snapshot is an Arc, memory is
+        // leaked for the fixture's lifetime), so a 'static ctx is sound here.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let pipeline = g.allocate_handle();
+        g.rdna2_pipelines.insert(
+            pipeline,
+            Rdna2PipelineEntry {
+                phoenix_v44: None,
+                phoenix_v36_graphics: None,
+                phoenix_v27_roots: None,
+                device,
+                compiled: None,
+                abi: None,
+            },
+        );
+        g.bump_rdna2_pipelines_version();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let memory: &'static GuestMemory = Box::leak(Box::new(GuestMemory::new()));
+        let ctx = PhoenixV36ExecCtx {
+            queue,
+            list,
+            device,
+            list_type: CommandListType::Direct,
+            memory_access: PhoenixV27Memory::ReadOnly(memory),
+            backend_renderer: None,
+            textured_renderer: None,
+            backend_id: GraphicsBackendId::SoftwareReference,
+            rdna2_backend: None,
+            rdna2_geometry_backend: None,
+            rdna2_pipelines_snapshot: g.rdna2_pipelines_snapshot_arc(),
+        };
+        (g, ctx, pipeline)
+    }
+
+    #[test]
+    fn dispatch_is_counted_drop_not_wildcard_error_and_zero_is_noop() {
+        let (mut g, mut ctx, pipeline) = dispatch_fixture();
+        let mut st = PhoenixV36ExecState::new();
+        let cmd = GraphicsCommand::Dispatch {
+            pipeline,
+            group_count_x: 129_600,
+            group_count_y: 1,
+            group_count_z: 1,
+        };
+        let before = GraphicsContext::dropped_compute_dispatch_count();
+        let groups_before = GraphicsContext::dropped_compute_group_count();
+        // Applied (Ok(true)): counted + logged, list continues — not the
+        // wildcard "state-bind command reached clone apply path" error.
+        assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &cmd, 0).unwrap());
+        assert_eq!(
+            GraphicsContext::dropped_compute_dispatch_count(),
+            before + 1
+        );
+        assert_eq!(
+            GraphicsContext::dropped_compute_group_count(),
+            groups_before + 129_600
+        );
+
+        // Zero groups in any dimension: no work requested, not a drop.
+        let empty = GraphicsCommand::Dispatch {
+            pipeline,
+            group_count_x: 0,
+            group_count_y: 4,
+            group_count_z: 1,
+        };
+        assert!(g.phoenix_v36_apply_command(&mut ctx, &mut st, &empty, 0).unwrap());
+        assert_eq!(
+            GraphicsContext::dropped_compute_dispatch_count(),
+            before + 1
+        );
+
+        // Unknown pipeline: fails closed, and is not counted as a drop.
+        let unknown = GraphicsCommand::Dispatch {
+            pipeline: GraphicsHandle {
+                id: 1 << 30,
+                generation: 7,
+            },
+            group_count_x: 1,
+            group_count_y: 1,
+            group_count_z: 1,
+        };
+        assert_eq!(
+            g.phoenix_v36_apply_command(&mut ctx, &mut st, &unknown, 0),
+            Err(GraphicsError::InvalidDescriptor)
+        );
+        assert_eq!(
+            GraphicsContext::dropped_compute_dispatch_count(),
+            before + 1
+        );
     }
 }
 

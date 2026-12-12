@@ -1220,3 +1220,199 @@ fn phoenix_v77d_dead_interp_first_phase_scratch() {
     let branched = [n(0, p1), n(4, Instruction::Branch { target: 8 }), n(8, mov8), n(12, exp8), n(16, end)];
     assert!(lift(Stage::Pixel, &branched, 20, &GraphicsAbi::default(), false).is_err());
 }
+
+#[test]
+fn phoenix_v77d_forward_diamond_lifts_and_rejects() {
+    use xenora_decoder::{ScalarSource, ScalarUnaryOp, VectorAluOp, VectorCompareOp};
+    // This test sits at module level like the dead-interp test above it,
+    // so it calls the 5-argument lifter directly.
+    let instruction = |offset: usize, instruction: Instruction| DecodedInstruction {
+        offset,
+        byte_len: 4,
+        instruction,
+    };
+    let run = |stage: Stage, prog: &[DecodedInstruction], len: usize| {
+        lift(stage, prog, len, &GraphicsAbi::synthetic(), true)
+    };
+    let mov = |offset: usize, dst: u8, bits: u32| {
+        instruction(
+            offset,
+            Instruction::MoveB32 {
+                dst,
+                src: VectorSource::Immediate(bits),
+            },
+        )
+    };
+    let smov = |offset: usize, dst: u8, bits: u32| {
+        instruction(
+            offset,
+            Instruction::ScalarUnary {
+                op: ScalarUnaryOp::MovB32,
+                dst,
+                src: ScalarSource::Immediate(bits),
+            },
+        )
+    };
+    let cmp89 = instruction(
+        12,
+        Instruction::VectorCompare {
+            op: VectorCompareOp::CmpLtF32,
+            src0: VectorSource::Register(8),
+            src1: 9,
+        },
+    );
+    let export = |offset: usize, sources: [u8; 4]| {
+        instruction(
+            offset,
+            Instruction::Export {
+                target: ExportTarget::RenderTarget { index: 0, done: true },
+                sources,
+            },
+        )
+    };
+
+    // Forward diamond (the guest shape blocking 204 pixel pipelines:
+    // BranchVccZero over the then arm to the alternate arm, then arm
+    // ends in s_branch to the join). Then writes v8 and s30; alternate
+    // writes v8, v9 and s30 differently. Join must select per lane.
+    let diamond = vec![
+        mov(0, 8, 0x3f80_0000),
+        mov(4, 9, 0x4000_0000),
+        mov(8, 10, 0),
+        cmp89,
+        instruction(16, Instruction::BranchVccZero { target: 32 }),
+        mov(20, 8, 0x4120_0000),
+        smov(24, 30, 7),
+        instruction(28, Instruction::Branch { target: 44 }),
+        mov(32, 8, 0x41a0_0000),
+        mov(36, 9, 0x41f0_0000),
+        smov(40, 30, 9),
+        mov(44, 11, 0),
+        instruction(
+            48,
+            Instruction::MoveB32 {
+                dst: 11,
+                src: VectorSource::Scalar(30),
+            },
+        ),
+        export(52, [8, 9, 11, 11]),
+        instruction(56, Instruction::EndProgram),
+    ];
+    let ir = run(Stage::Pixel, &diamond, 60).expect("forward diamond lifts");
+    let selects = ir
+        .values
+        .iter()
+        .filter(|(_, op)| matches!(op, Op::LaneSelect(..)))
+        .count();
+    assert!(selects >= 3, "then/alternate/join selects present: {selects}");
+
+    // Diamond with a loop inside the alternate arm (as in the guest
+    // shader, whose alternate arm carries the accumulation loop).
+    let diamond_loop = vec![
+        mov(0, 8, 0),
+        instruction(
+            4,
+            Instruction::MoveB32 {
+                dst: 9,
+                src: VectorSource::Immediate(0x3f80_0000),
+            },
+        ),
+        instruction(
+            8,
+            Instruction::MoveB32 {
+                dst: 10,
+                src: VectorSource::Immediate(0x4040_0000),
+            },
+        ),
+        instruction(
+            12,
+            Instruction::VectorCompare {
+                op: VectorCompareOp::CmpLtF32,
+                src0: VectorSource::Register(8),
+                src1: 10,
+            },
+        ),
+        instruction(16, Instruction::BranchVccZero { target: 32 }),
+        mov(20, 8, 0x40e0_0000),
+        smov(24, 30, 7),
+        instruction(28, Instruction::Branch { target: 60 }),
+        mov(32, 12, 0),
+        instruction(
+            36,
+            Instruction::VectorAlu {
+                op: VectorAluOp::AddF32,
+                dst: 12,
+                src0: VectorSource::Register(12),
+                src1: 9,
+            },
+        ),
+        instruction(
+            40,
+            Instruction::VectorAlu {
+                op: VectorAluOp::AddF32,
+                dst: 8,
+                src0: VectorSource::Register(8),
+                src1: 9,
+            },
+        ),
+        instruction(
+            44,
+            Instruction::VectorCompare {
+                op: VectorCompareOp::CmpLtF32,
+                src0: VectorSource::Register(12),
+                src1: 10,
+            },
+        ),
+        instruction(48, Instruction::BranchVccNonzero { target: 36 }),
+        instruction(52, Instruction::ScalarNop { cycles: 0 }),
+        instruction(56, Instruction::VectorNop),
+        instruction(60, Instruction::EndProgram),
+    ];
+    let ir = run(Stage::Vertex, &diamond_loop, 64).expect("diamond with alternate-arm loop lifts");
+    assert!(ir.values.iter().any(|(_, v)| matches!(v, Op::LoopBegin)));
+    assert!(ir
+        .values
+        .iter()
+        .any(|(_, v)| matches!(v, Op::LoopBackedge { continue_when_nonzero: true, .. })));
+
+    // Refusal preserved: diamond join target is not an instruction
+    // boundary (46 is not a decoded offset).
+    let mut bad_boundary = diamond.clone();
+    bad_boundary[7].instruction = Instruction::Branch { target: 46 };
+    assert!(run(Stage::Pixel, &bad_boundary, 60).is_err());
+
+    // Refusal preserved: an unconditional branch inside a divergent
+    // region to past the frame target when the alternate arm does not
+    // start at the next instruction still crosses the region.
+    let crossing = vec![
+        mov(0, 8, 0x3f80_0000),
+        mov(4, 9, 0x4000_0000),
+        cmp89.clone(),
+        instruction(16, Instruction::BranchVccZero { target: 40 }),
+        mov(20, 8, 0x4120_0000),
+        instruction(24, Instruction::Branch { target: 44 }),
+        mov(28, 8, 0x41a0_0000),
+        mov(32, 9, 0x41f0_0000),
+        mov(36, 10, 0x4200_0000),
+        mov(40, 10, 0x4210_0000),
+        export(44, [8, 9, 10, 10]),
+        instruction(48, Instruction::EndProgram),
+    ];
+    assert!(run(Stage::Pixel, &crossing, 52).is_err());
+
+    // Branch to the immediately following instruction inside a
+    // divergent region is a no-op and lifts.
+    let next_block = vec![
+        mov(0, 8, 0x3f80_0000),
+        mov(4, 9, 0x4000_0000),
+        cmp89,
+        instruction(16, Instruction::BranchVccZero { target: 36 }),
+        instruction(20, Instruction::Branch { target: 24 }),
+        mov(24, 8, 0x4120_0000),
+        instruction(28, Instruction::ScalarNop { cycles: 0 }),
+        instruction(32, Instruction::VectorNop),
+        export(36, [8, 9, 8, 8]),
+        instruction(40, Instruction::EndProgram),
+    ];
+    run(Stage::Pixel, &next_block, 44).expect("branch to next instruction inside a region lifts");
+}

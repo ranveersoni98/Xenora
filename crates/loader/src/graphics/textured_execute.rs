@@ -212,9 +212,17 @@ impl GraphicsContext {
             swizzle, &shadow,
         )?;
 
-        self.resources.get_mut(&handle)
-            .expect("new texture")
-            .guest_backing_addr = Some(base);
+        // The validated borrowed span above (4096-aligned base, readable
+        // guest range, no overlap with live guest backing) is the proof;
+        // route the binding through the shared proof gate so aliasing a
+        // placed span or binding a render-produced resource fails closed.
+        // The fresh texture cannot be render-produced, so only an alias
+        // against a placed span can reject here; destroy on rejection so no
+        // unbound shadow is left behind.
+        if let Err(error) = self.bind_proven_guest_backing(handle, base, 4096) {
+            let _ = self.destroy_resource(handle);
+            return Err(error);
+        }
 
         Ok(handle)
     }
@@ -260,6 +268,18 @@ impl GraphicsContext {
             .map_err(|_| GraphicsError::InvalidDescriptor)?;
         let full_height = texture.desc.height;
         let (width, height) = TextureFormat::level_extent(full_width, full_height, level);
+        // CPU-written textures (the Bink movie planes are the canonical
+        // case) keep changing in guest memory after creation, so a sampled
+        // read must observe the current guest bytes, not the creation-time
+        // shadow. A bound backing (borrowed-standard, CLXVI, or placed via
+        // creation) already live-reads through `read_resource`. The
+        // remaining provable source is an explicit whole-resource
+        // GPU-address mapping: `proven_mapped_guest_backing` resolves only
+        // for an unbound, never-render-produced texture, so contents a
+        // render target produced stay on the host shadow.
+        let backing = texture
+            .guest_backing_addr
+            .or_else(|| self.proven_mapped_guest_backing(resource));
         if let Some(&swizzle) = self.swizzle_modes.get(&resource) {
             if level != 0 || texture.desc.mip_levels != 1 || !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm) {
                 return Err(GraphicsError::Unsupported("unverified tiled subresource layout"));
@@ -278,7 +298,7 @@ impl GraphicsContext {
             tiled.try_reserve_exact(layout.tiled_byte_len())
                 .map_err(|_| GraphicsError::Unsupported("tiled sample allocation"))?;
             tiled.resize(layout.tiled_byte_len(), 0);
-            Self::read_resource(texture, memory, 0, &mut tiled)?;
+            Self::read_resource_with_backing(texture, memory, 0, &mut tiled, backing)?;
             let linear = layout.detile_to_linear(&tiled)
                 .map_err(|_| GraphicsError::Unsupported("detile texture"))?;
             return Ok((format, width, height, linear));
@@ -292,7 +312,7 @@ impl GraphicsContext {
         bytes.try_reserve_exact(size)
             .map_err(|_| GraphicsError::Unsupported("sample allocation"))?;
         bytes.resize(size, 0);
-        Self::read_resource(texture, memory, offset, &mut bytes)?;
+        Self::read_resource_with_backing(texture, memory, offset, &mut bytes, backing)?;
         Ok((format, width, height, bytes))
     }
 
@@ -992,11 +1012,24 @@ impl GraphicsContext {
         offset: usize,
         out: &mut [u8],
     ) -> Result<(), GraphicsError> {
+        Self::read_resource_with_backing(res, memory, offset, out, res.guest_backing_addr)
+    }
+
+    /// As `read_resource`, but the caller supplies the effective backing:
+    /// the resource's bound guest address, or a proven whole-resource
+    /// mapping resolved at the sampled-read site. `None` copies the shadow.
+    fn read_resource_with_backing(
+        res: &GraphicsResource,
+        memory: &GuestMemory,
+        offset: usize,
+        out: &mut [u8],
+        backing: Option<u64>,
+    ) -> Result<(), GraphicsError> {
         let end = offset
             .checked_add(out.len())
             .filter(|&end| end <= res.data.len())
             .ok_or(GraphicsError::IndexOutOfRange)?;
-        match res.guest_backing_addr {
+        match backing {
             Some(guest_addr) => {
                 let address = guest_addr
                     .checked_add(offset as u64)
@@ -1123,5 +1156,107 @@ impl GraphicsContext {
         }
 
         Ok(pixels)
+    }
+}
+
+#[cfg(test)]
+mod proven_guest_backing_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    fn rgba8_texture(g: &mut GraphicsContext) -> (GraphicsHandle, GraphicsHandle) {
+        let device = g.create_device().unwrap();
+        let desc = ResourceDesc {
+            dimension: ResourceDimension::Texture2D,
+            width: 2,
+            height: 2,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: true,
+        };
+        let h = g
+            .create_committed_resource(device, desc, ResourceStates::COMMON, None)
+            .unwrap();
+        (device, h)
+    }
+
+    #[test]
+    fn proven_binder_rejects_unaligned_rebind_and_render_produced() {
+        let mut g = GraphicsContext::new();
+        let (_device, h) = rgba8_texture(&mut g);
+        assert!(g.bind_proven_guest_backing(h, 0x10004, 4096).is_err());
+        g.bind_proven_guest_backing(h, 0x10000, 4096).unwrap();
+        assert_eq!(g.resources[&h].guest_backing_addr, Some(0x10000));
+        // Already bound: a second proof and the CLXVI wrapper both fail.
+        assert!(g.bind_proven_guest_backing(h, 0x20000, 4096).is_err());
+        assert!(g.clxvi_bind_guest_backing(h, 0x30000).is_err());
+
+        let (_d2, rendered) = rgba8_texture(&mut g);
+        g.resources.get_mut(&rendered).unwrap().rendered_epoch = 1;
+        assert!(g.bind_proven_guest_backing(rendered, 0x40000, 4096).is_err());
+        assert_eq!(g.resources[&rendered].guest_backing_addr, None);
+    }
+
+    #[test]
+    fn proven_binder_rejects_aliasing_span() {
+        let mut g = GraphicsContext::new();
+        let (_device, a) = rgba8_texture(&mut g);
+        let (_d, b) = rgba8_texture(&mut g);
+        g.bind_proven_guest_backing(a, 0x10000, 4096).unwrap();
+        // `b` is 16 bytes; a 16-byte-aligned span at 0x10008 overlaps `a`.
+        assert!(g.bind_proven_guest_backing(b, 0x10008, 16).is_err());
+        assert_eq!(g.resources[&b].guest_backing_addr, None);
+    }
+
+    #[test]
+    fn mapped_committed_texture_live_reads_until_render_produced() {
+        let mut g = GraphicsContext::new();
+        let (device, h) = rgba8_texture(&mut g);
+        let len = g.resources[&h].data.len() as u64;
+        g.reserve_gpu_address(device, 0x80000, len).unwrap();
+        g.map_gpu_address(device, 0x80000, len, h, 0).unwrap();
+        assert_eq!(g.proven_mapped_guest_backing(h), Some(0x80000));
+
+        let mut m = GuestMemory::new();
+        m.map_region(0x80000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let frame1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        m.write_bytes(0x80000, &frame1).unwrap();
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame1
+        );
+        // A CPU rewrite (the next movie plane) is observed at the next read.
+        let frame2 = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+        m.write_bytes(0x80000, &frame2).unwrap();
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            frame2
+        );
+
+        // Once GPU work has produced the contents, the shadow wins again:
+        // the resource is render-produced and must not live-read.
+        g.resources.get_mut(&h).unwrap().data.copy_from_slice(&[9u8; 16]);
+        g.resources.get_mut(&h).unwrap().rendered_epoch = 1;
+        assert_eq!(g.proven_mapped_guest_backing(h), None);
+        assert_eq!(
+            g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+                .unwrap()
+                .3,
+            vec![9u8; 16]
+        );
+    }
+
+    #[test]
+    fn partial_mapping_is_not_proven() {
+        let mut g = GraphicsContext::new();
+        let (device, h) = rgba8_texture(&mut g);
+        g.reserve_gpu_address(device, 0x80000, 4).unwrap();
+        g.map_gpu_address(device, 0x80000, 4, h, 0).unwrap();
+        assert_eq!(g.proven_mapped_guest_backing(h), None);
     }
 }

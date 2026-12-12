@@ -13,14 +13,22 @@
 //! Anything that cannot be proven this way is left untouched. It is then
 //! rejected by the existing stages and never guessed: values loaded from
 //! memory, SCC-dependent operations, conflicting reaching definitions, or derived pointers.
+//!
+//! The admitted copy forms match the reference copy propagation: `s_mov_b32`,
+//! `s_mov_b64` pair copies, `s_movk`/`s_addk`/`s_mulk` immediates, the SCC-free
+//! SOP2 set, `s_not_b32` and `s_sext_i32_i8/i16` folded to SOP2 steps, and a
+//! `v_mov_b32` from a proven scalar read back on lane 0 (`v_readfirstlane_b32`
+//! / lane-0 `v_readlane_b32`). Each is a value identity a host program can
+//! reproduce exactly; nothing else feeds the index.
 
 use crate::{phoenix_v47_graphics_extent, phoenix_v65_scalar_op};
 use xenora_decoder::{
     Architecture, Instruction, ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp,
+    VectorSource,
 };
 
 /// Maximum number of postfix steps in one index program.
-pub const PHOENIX_V66_MAX_STEPS: usize = 16;
+pub const PHOENIX_V66_MAX_STEPS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhoenixV66Step {
@@ -142,6 +150,24 @@ pub fn phoenix_v66_scalar_alu(op: ScalarAluOp, a: u32, b: u32) -> Option<u32> {
         Lshl4AddU32 => (a << 4).wrapping_add(b),
         _ => return None,
     })
+}
+
+/// `s_not_b32` of a proven value, as `x ^ 0xffff_ffff` (SOP2 xor is in the
+/// admitted set; the result bits are identical).
+fn v66_not(index: &PhoenixV66Index) -> Option<PhoenixV66Index> {
+    PhoenixV66Index::combine(
+        ScalarAluOp::XorB32,
+        index,
+        &PhoenixV66Index::leaf(PhoenixV66Step::Const(u32::MAX)),
+    )
+}
+
+/// Sign-extension of the low `bits` of a proven value, as a left/right
+/// shift pair with the admitted SOP2 ops (identical 32-bit result).
+fn v66_sext(index: &PhoenixV66Index, bits: u32) -> Option<PhoenixV66Index> {
+    let shift = PhoenixV66Index::leaf(PhoenixV66Step::Const(32 - bits));
+    let shifted = PhoenixV66Index::combine(ScalarAluOp::LshlB32, index, &shift)?;
+    PhoenixV66Index::combine(ScalarAluOp::AshrI32, &shifted, &shift)
 }
 
 /// One proven dynamic descriptor transfer.
@@ -291,6 +317,12 @@ pub fn phoenix_v66_dynamic_table_loads(
     let mut origin: [Option<u8>; 256] = std::array::from_fn(|r| (r <= 105).then_some(r as u8));
     let mut zero = [false; 256];
     let mut writer = [V66Writer::Entry; 256];
+    // Provenance of VGPRs written by a plain `v_mov_b32` from a proven
+    // scalar (or another such VGPR), consumed only by lane-0/lane-0 reads
+    // (`v_readfirstlane_b32`, `v_readlane_b32` lane 0). Any other vector
+    // writer, join, or loop merge clears it conservatively: a VGPR proven
+    // here holds the same value in every lane by construction.
+    let mut vgpr: [Option<PhoenixV66Index>; 256] = [None; 256];
     for item in &decoded {
         if let Some(saved) = incoming.remove(&item.offset) {
             for (r, fact) in saved.into_iter().enumerate() {
@@ -305,6 +337,9 @@ pub fn phoenix_v66_dynamic_table_loads(
                 }
             }
             fallthrough = true;
+            // VGPR provenance is not part of branch snapshots; a join (or
+            // an adopted arm entry) drops it rather than guessing.
+            vgpr = [None; 256];
         } else if !fallthrough {
             continue;
         }
@@ -365,11 +400,13 @@ pub fn phoenix_v66_dynamic_table_loads(
                         }
                     }
                 }
+                vgpr = [None; 256];
             } else {
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
                 writer = [V66Writer::Unknown; 256];
+                vgpr = [None; 256];
                 for saved in incoming.values_mut() {
                     saved.fill((None, None, false));
                 }
@@ -471,7 +508,7 @@ pub fn phoenix_v66_dynamic_table_loads(
             }
         }
         // Apply this instruction's SGPR effect. Capture sources first.
-        let (prior, prior_origin, prior_zero) = (value, origin, zero);
+        let (prior, prior_origin, prior_zero, prior_vgpr) = (value, origin, zero, vgpr);
         match crate::phoenix_v56_sgpr_effect(item.instruction) {
             Some(Some((dst, n))) => {
                 let tag = v66_writer_tag(item.instruction, item.offset);
@@ -498,6 +535,57 @@ pub fn phoenix_v66_dynamic_table_loads(
                         if src == ScalarSource::Immediate(0) {
                             zero[d] = true;
                         }
+                    }
+                    // `s_mov_b64` (non-WQM) copies both dwords; a proven
+                    // source pair stays proven in the destination pair.
+                    Instruction::NativeMaskPair {
+                        dst,
+                        src,
+                        wqm: false,
+                    } if dst <= 104 && src <= 104 => {
+                        for k in 0..2usize {
+                            let d = usize::from(dst) + k;
+                            let s = usize::from(src) + k;
+                            value[d] = prior[s];
+                            origin[d] = prior_origin[s];
+                            zero[d] = prior_zero[s];
+                        }
+                    }
+                    Instruction::ScalarUnary {
+                        op: ScalarUnaryOp::NotB32,
+                        dst,
+                        src,
+                    } if dst <= 105 => {
+                        value[usize::from(dst)] = read(src, &prior).and_then(|a| v66_not(&a));
+                    }
+                    Instruction::ScalarUnary {
+                        op: ScalarUnaryOp::SextI32I8,
+                        dst,
+                        src,
+                    } if dst <= 105 => {
+                        value[usize::from(dst)] = read(src, &prior).and_then(|a| v66_sext(&a, 8));
+                    }
+                    Instruction::ScalarUnary {
+                        op: ScalarUnaryOp::SextI32I16,
+                        dst,
+                        src,
+                    } if dst <= 105 => {
+                        value[usize::from(dst)] = read(src, &prior).and_then(|a| v66_sext(&a, 16));
+                    }
+                    // Lane-0 reads of a VGPR proven uniform by `v_mov_b32`
+                    // (see `vgpr` above) copy that proven value.
+                    Instruction::NativeReadFirstLane { dst, src } if dst <= 105 => {
+                        value[usize::from(dst)] = match src {
+                            VectorSource::Register(v) => prior_vgpr[usize::from(v)],
+                            VectorSource::Scalar(s) if s <= 105 => prior[usize::from(s)],
+                            VectorSource::Immediate(bits) => {
+                                Some(PhoenixV66Index::leaf(PhoenixV66Step::Const(bits)))
+                            }
+                            _ => None,
+                        };
+                    }
+                    Instruction::NativeReadLane { dst, src, lane: 0 } if dst <= 105 => {
+                        value[usize::from(dst)] = prior_vgpr[usize::from(src)];
                     }
                     Instruction::ScalarAlu {
                         op,
@@ -544,12 +632,56 @@ pub fn phoenix_v66_dynamic_table_loads(
                         }
                     }
                 }
+                match item.instruction {
+                    // `v_mov_b32` from a proven scalar/immediate (or a
+                    // VGPR already proven uniform) proves that VGPR.
+                    Instruction::MoveB32 { dst, src } => {
+                        vgpr[usize::from(dst)] = match src {
+                            VectorSource::Scalar(s) if s <= 105 => prior[usize::from(s)],
+                            VectorSource::Register(v) => prior_vgpr[usize::from(v)],
+                            VectorSource::Immediate(bits) => {
+                                Some(PhoenixV66Index::leaf(PhoenixV66Step::Const(bits)))
+                            }
+                            _ => None,
+                        };
+                    }
+                    // Forms with no VGPR write keep VGPR provenance; every
+                    // other vector-writing form drops it conservatively.
+                    Instruction::ScalarNop { .. }
+                    | Instruction::VectorNop
+                    | Instruction::InstructionPrefetch { .. }
+                    | Instruction::EndProgram
+                    | Instruction::WaitLoad
+                    | Instruction::WaitStore
+                    | Instruction::WaitScalarLoad
+                    | Instruction::NativeWaitCounts { .. }
+                    | Instruction::ScalarCompare { .. }
+                    | Instruction::ScalarBitTest { .. }
+                    | Instruction::ScalarImmediateCompare { .. }
+                    | Instruction::NativeScalarAddF32 { .. }
+                    | Instruction::NativeCndmaskImmediate { .. }
+                    | Instruction::NativeCmpxEqU32 { .. }
+                    | Instruction::NativeCmpxEqU32Mixed { .. }
+                    | Instruction::Branch { .. }
+                    | Instruction::BranchSccZero { .. }
+                    | Instruction::BranchSccNonzero { .. }
+                    | Instruction::BranchExecZero { .. }
+                    | Instruction::BranchExecNonzero { .. }
+                    | Instruction::BranchVccZero { .. }
+                    | Instruction::BranchVccNonzero { .. }
+                    | Instruction::Barrier
+                    | Instruction::NativeNullMove => {}
+                    _ => {
+                        vgpr = [None; 256];
+                    }
+                }
             }
             None => {
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
                 writer = [v66_writer_tag(item.instruction, item.offset); 256];
+                vgpr = [None; 256];
             }
         }
     }
@@ -645,22 +777,18 @@ mod tests {
         let kept = phoenix_v66_apply_dynamic_transfers(&mut code, &t).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(&code[4..12], &raw(&[0xbf808204, 0xbf800008])[..]); // second word: 8 + per-dst seq 0 (dynamic code space)
-        // A second application sees changed bytes and keeps nothing.
-        assert!(
-            phoenix_v66_apply_dynamic_transfers(&mut code, &t)
-                .unwrap()
-                .is_empty()
-        );
+                                                                       // A second application sees changed bytes and keeps nothing.
+        assert!(phoenix_v66_apply_dynamic_transfers(&mut code, &t)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn rejects_unproven_indices_and_pointers() {
         // Not a table root: left to the root-pointer path.
-        assert!(
-            phoenix_v66_dynamic_table_loads(&raw(&PROGRAM), &[24], &[])
-                .unwrap()
-                .is_empty()
-        );
+        assert!(phoenix_v66_dynamic_table_loads(&raw(&PROGRAM), &[24], &[])
+            .unwrap()
+            .is_empty());
         // Index loaded from memory: s_load_dword s14, s[0:1], 0 first.
         let loaded = raw(&[
             0xf4000380, 0xfa000000, 0xbf8cc07f, 0xf4080108, 0x1c000020, 0xbf8cc07f, 0xbf810000,
@@ -810,6 +938,132 @@ mod tests {
             phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap_err(),
             "V66 descriptor index is not a function of user data"
         );
+    }
+
+    #[test]
+    fn pair_copy_and_unary_folds_feed_the_index() {
+        // s_mov_b64 s[28:29], s[8:9] ; s_lshl_b32 s1, s28, 5 ;
+        // s_load_dwordx4 s[4:7], s[16:17], s1 offset:0x20
+        let code = raw(&[
+            0xbe9c_0408,
+            0x8f01_851c,
+            0xf408_0108,
+            0x0200_0020,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t[0].index.steps(),
+            [
+                PhoenixV66Step::Entry(8),
+                PhoenixV66Step::Const(5),
+                PhoenixV66Step::Alu(ScalarAluOp::LshlB32),
+            ]
+        );
+        let bound = t[0]
+            .index
+            .bind_entries(|r| (r == 8).then_some((1, 0)))
+            .unwrap();
+        assert_eq!(bound.eval(|_, _| Some(3)).unwrap(), 3 << 5);
+        // The WQM pair form is not a plain copy proof: still rejected.
+        let code = raw(&[
+            0xbe9c_0a08,
+            0x8f01_851c,
+            0xf408_0108,
+            0x0200_0020,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+        // s_not_b32 s14, s2 ; load via s14
+        let code = raw(&[
+            0xbe8e_0702,
+            0xf408_0108,
+            0x1c00_0020,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(
+            t[0].index.steps(),
+            [
+                PhoenixV66Step::Entry(2),
+                PhoenixV66Step::Const(u32::MAX),
+                PhoenixV66Step::Alu(ScalarAluOp::XorB32),
+            ]
+        );
+        // s_sext_i32_i16 s14, s2 ; load via s14
+        let code = raw(&[
+            0xbe8e_1a02,
+            0xf408_0108,
+            0x1c00_0020,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(
+            t[0].index.steps(),
+            [
+                PhoenixV66Step::Entry(2),
+                PhoenixV66Step::Const(16),
+                PhoenixV66Step::Alu(ScalarAluOp::LshlB32),
+                PhoenixV66Step::Const(16),
+                PhoenixV66Step::Alu(ScalarAluOp::AshrI32),
+            ]
+        );
+        let bound = t[0]
+            .index
+            .bind_entries(|r| (r == 2).then_some((1, 0)))
+            .unwrap();
+        assert_eq!(bound.eval(|_, _| Some(0x7fff)).unwrap(), 0x7fff);
+        assert_eq!(bound.eval(|_, _| Some(0xffff)).unwrap(), u32::MAX);
+    }
+
+    #[test]
+    fn lane0_round_trip_feeds_the_index() {
+        // v_mov_b32 v3, s2 ; v_readfirstlane_b32 s14, v3 ; load via s14
+        let code = raw(&[
+            0x7e06_0202,
+            0x7e1c_0503,
+            0xf408_0108,
+            0x1c00_0020,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        let t = phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].index.steps(), [PhoenixV66Step::Entry(2)]);
+        // A readfirstlane of a VGPR never proven uniform stays unproven.
+        let code = raw(&[
+            0x7e1c_0503,
+            0xf408_0108,
+            0x1c00_0020,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ]);
+        assert_eq!(
+            phoenix_v66_dynamic_table_loads(&code, &[16], &[]).unwrap_err(),
+            "V66 descriptor index is not a function of user data"
+        );
+    }
+
+    #[test]
+    fn long_affine_chain_fits_the_program_bound() {
+        // s_movk_i32 s14, 1 then eight s_addk_i32 s14, 1: 17 postfix steps.
+        let mut words = vec![0xb000_0000 | (14 << 16) | 1];
+        for _ in 0..8 {
+            words.push(0xb000_0000 | (15 << 23) | (14 << 16) | 1);
+        }
+        words.extend_from_slice(&[0xf408_0108, 0x1c00_0020, 0xbf8c_c07f, 0xbf81_0000]);
+        let t = phoenix_v66_dynamic_table_loads(&raw(&words), &[16], &[]).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].index.steps().len(), 17);
+        assert_eq!(t[0].index.eval(|_, _| Some(0)).unwrap(), 9);
     }
 
     #[test]

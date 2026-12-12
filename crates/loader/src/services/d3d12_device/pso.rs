@@ -138,6 +138,260 @@ fn slot86_extract_numeric_cached(
     result
 }
 
+// SLOT86_PIPELINE_CACHE: exact-content dedup of successfully created
+// native pipelines. A guest creating the same (vertex, pixel, state)
+// pipeline repeatedly re-ran the full synchronous native compile per
+// attempt (tens of thousands of times in the PE boot). The create below
+// is a pure function of the content key -- device, final vertex/pixel
+// code, the derived `PipelineSpec`, the numeric census records, and the
+// root/depth/stencil inputs of the selected backend path -- so an
+// identical repeat can reuse the already-created pipeline instead of
+// recompiling. Reuse is by COM AddRef on the existing pipeline object
+// (same guest pointer returned, reference count incremented under the
+// Objects lock), never by handing out a second COM object over the same
+// graphics handle: the latter would let the first duplicate's final
+// Release destroy the shared pipeline under the second. Sharing one
+// COM object keeps Release/destroy exactly-once. Only pipelines whose
+// COM allocation succeeded are inserted, and failures are never
+// memoized (a backend installed later must be able to turn an earlier
+// unsupported attempt into a success, as with the numeric cache above).
+// A stale entry (its object was finally released and destroyed) is
+// detected at lookup by kind/handle/parent verification under the
+// Objects lock and falls through to a fresh native creation. Bounded:
+// at the entry cap the cache stops inserting new keys (no eviction),
+// following the numeric-cache precedent.
+const SLOT86_PIPELINE_CACHE_MAX: usize = 4096;
+
+#[derive(Clone)]
+struct Slot86PipelineCacheEntry {
+    pointer: u64,
+    handle: GraphicsHandle,
+}
+
+static SLOT86_PIPELINE_CACHE: Mutex<BTreeMap<Vec<u8>, Slot86PipelineCacheEntry>> =
+    Mutex::new(BTreeMap::new());
+
+fn slot86_pipeline_cache_get(key: &[u8]) -> Option<Slot86PipelineCacheEntry> {
+    match SLOT86_PIPELINE_CACHE.lock() {
+        Ok(cache) => cache.get(key).cloned(),
+        Err(_) => None,
+    }
+}
+
+fn slot86_pipeline_cache_put(key: Vec<u8>, entry: Slot86PipelineCacheEntry) {
+    if let Ok(mut cache) = SLOT86_PIPELINE_CACHE.lock() {
+        if cache.contains_key(&key) || cache.len() < SLOT86_PIPELINE_CACHE_MAX {
+            cache.insert(key, entry);
+        }
+    }
+}
+
+fn slot86_pso_cache_u32(key: &mut Vec<u8>, value: u32) {
+    key.extend_from_slice(&value.to_le_bytes());
+}
+
+fn slot86_pso_cache_usize(key: &mut Vec<u8>, value: usize) {
+    key.extend_from_slice(&(value as u64).to_le_bytes());
+}
+
+fn slot86_pso_cache_bytes(key: &mut Vec<u8>, bytes: &[u8]) {
+    slot86_pso_cache_usize(key, bytes.len());
+    key.extend_from_slice(bytes);
+}
+
+fn slot86_pso_cache_bool(key: &mut Vec<u8>, value: bool) {
+    key.push(u8::from(value));
+}
+
+// Record encoding mirrors `phoenix_v44_cache_record` in
+// `phoenix_v44_parts/plan_cache.rs` field-for-field.
+fn slot86_pso_cache_record(key: &mut Vec<u8>, record: &crate::cci::NativeRecordCensus) {
+    slot86_pso_cache_bytes(key, record.slot.as_bytes());
+    slot86_pso_cache_usize(key, record.code_offset);
+    slot86_pso_cache_usize(key, record.code_size);
+    slot86_pso_cache_bool(key, record.wave32);
+    slot86_pso_cache_u32(key, record.root_count);
+    slot86_pso_cache_u32(key, record.resource_count);
+    slot86_pso_cache_usize(key, record.roots.len());
+    for r in &record.roots {
+        slot86_pso_cache_u32(key, r.kind);
+        slot86_pso_cache_u32(key, r.table_offset_dwords);
+        slot86_pso_cache_u32(key, r.words);
+        slot86_pso_cache_u32(key, r.register);
+        key.push(r.user_data);
+        key.push(r.root_slot);
+    }
+    slot86_pso_cache_usize(key, record.used.len());
+    for u in &record.used {
+        key.push(u.kind);
+        key.push(u.root_kind);
+        slot86_pso_cache_u32(key, u.table_offset_dwords);
+        slot86_pso_cache_u32(key, u.register);
+        slot86_pso_cache_u32(key, u.stride);
+        key.push(u.descriptor_words);
+        key.push(u.user_data);
+        key.push(u.root_slot);
+    }
+    slot86_pso_cache_u32(key, record.vgprs);
+}
+
+// ABI encoding mirrors `phoenix_v44_cache_abi` in
+// `phoenix_v44_parts/plan_cache.rs`; the derived `Debug` form is also
+// appended so a future `GraphicsAbi` field cannot silently collide.
+fn slot86_pso_cache_abi(key: &mut Vec<u8>, abi: &xenora_shader::GraphicsAbi) {
+    use xenora_shader::{InputRate, VertexFormat};
+    slot86_pso_cache_usize(key, abi.vertex_buffers.len());
+    for b in &abi.vertex_buffers {
+        key.push(b.slot);
+        slot86_pso_cache_u32(key, b.stride);
+        key.push(match b.step_rate {
+            InputRate::PerVertex => 0,
+            InputRate::PerInstance => 1,
+        });
+    }
+    slot86_pso_cache_usize(key, abi.vertex_attributes.len());
+    for a in &abi.vertex_attributes {
+        key.push(a.vgpr);
+        key.push(a.buffer);
+        slot86_pso_cache_u32(key, a.offset);
+        key.push(match a.format {
+            VertexFormat::Float32 => 0,
+            VertexFormat::Float32x2 => 1,
+            VertexFormat::Float32x3 => 2,
+            VertexFormat::Float32x4 => 3,
+            VertexFormat::Uint32 => 4,
+            VertexFormat::Uint32x2 => 5,
+            VertexFormat::Uint32x3 => 6,
+            VertexFormat::Uint32x4 => 7,
+            VertexFormat::Unorm8x4 => 8,
+            VertexFormat::Uint8x4 => 9,
+            VertexFormat::Snorm8x4 => 10,
+            VertexFormat::Sint8x4 => 11,
+        });
+    }
+    slot86_pso_cache_usize(key, abi.constant_buffers.len());
+    for c in &abi.constant_buffers {
+        key.push(c.slot);
+        slot86_pso_cache_u32(key, c.size);
+    }
+    slot86_pso_cache_usize(key, abi.scalar_constants.len());
+    for c in &abi.scalar_constants {
+        key.push(c.sgpr);
+        key.push(c.slot);
+        slot86_pso_cache_u32(key, c.word);
+    }
+    slot86_pso_cache_usize(key, abi.scalar_buffers.len());
+    for b in &abi.scalar_buffers {
+        key.push(b.sgpr);
+        key.push(b.slot);
+    }
+    slot86_pso_cache_bytes(key, &abi.indexed_cbvs);
+    slot86_pso_cache_usize(key, abi.texture_bindings.len());
+    for t in &abi.texture_bindings {
+        key.push(t.resource);
+        key.push(t.sampler);
+        key.push(t.texture);
+        key.push(t.sampler_index);
+    }
+    slot86_pso_cache_usize(key, abi.descriptor_origin_slots.len());
+    for &(a, b, c) in &abi.descriptor_origin_slots {
+        key.push(a);
+        key.push(b);
+        key.push(c);
+    }
+    slot86_pso_cache_bytes(key, format!("{abi:?}").as_bytes());
+}
+
+fn slot86_pso_cache_spec(key: &mut Vec<u8>, spec: &crate::graphics_pipeline::PipelineSpec) {
+    slot86_pso_cache_abi(key, &spec.abi);
+    key.push(spec.render_targets.count);
+    for format in spec.render_targets.formats {
+        slot86_pso_cache_u32(key, format);
+    }
+    slot86_pso_cache_u32(key, spec.sample.count);
+    slot86_pso_cache_u32(key, spec.sample.quality);
+    slot86_pso_cache_u32(key, spec.sample_mask);
+    slot86_pso_cache_u32(key, spec.topology.raw());
+    let r = &spec.rasterizer;
+    key.push(r.fill_mode);
+    key.push(r.cull_mode);
+    slot86_pso_cache_bool(key, r.front_counter_clockwise);
+    slot86_pso_cache_u32(key, r.depth_bias.cast_unsigned());
+    slot86_pso_cache_u32(key, r.depth_bias_clamp.to_bits());
+    slot86_pso_cache_u32(key, r.slope_scaled_depth_bias.to_bits());
+    slot86_pso_cache_bool(key, r.depth_clip_enable);
+    slot86_pso_cache_bool(key, r.multisample_enable);
+    slot86_pso_cache_bool(key, r.antialiased_line_enable);
+    slot86_pso_cache_u32(key, r.forced_sample_count);
+    key.push(r.conservative_raster);
+    let b = &spec.blend;
+    slot86_pso_cache_bool(key, b.alpha_to_coverage);
+    slot86_pso_cache_bool(key, b.independent_blend);
+    for t in &b.targets {
+        slot86_pso_cache_bool(key, t.blend_enable);
+        slot86_pso_cache_bool(key, t.logic_op_enable);
+        key.push(t.src_blend);
+        key.push(t.dest_blend);
+        key.push(t.blend_op);
+        key.push(t.blend_op_alpha);
+        key.push(t.logic_op);
+        key.push(t.write_mask);
+    }
+    slot86_pso_cache_u32(key, spec.depth_format);
+}
+
+/// Exact content key for the native creation selected below, or `None`
+/// when that selection would not create a pipeline at all (the V36
+/// branch's env/root/depth gates), so a cache hit can never turn an
+/// attempt that fails today into a success. The branch conditions
+/// mirror the `native_outcome` selection in
+/// `slot86_create_pipeline_state` exactly.
+fn slot86_pipeline_cache_key(
+    state_token: usize,
+    device: GraphicsHandle,
+    vertex_code: &[u8],
+    pixel_code: &[u8],
+    spec: &crate::graphics_pipeline::PipelineSpec,
+    numeric: &[crate::cci::PhoenixV3Program],
+    v36_root: Option<GraphicsHandle>,
+    depth_stencil: Option<([u32; 2], [u32; 7])>,
+) -> Option<Vec<u8>> {
+    let path: u8 = if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
+        if std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v| v == "1")
+            && numeric.iter().all(|p| !p.record.wave32)
+            && v36_root.is_some()
+            && depth_stencil.is_some()
+        {
+            2
+        } else {
+            return None;
+        }
+    } else if numeric.len() == 2 && numeric.iter().any(|p| !p.record.roots.is_empty()) {
+        1
+    } else {
+        0
+    };
+    let mut key = Vec::new();
+    slot86_pso_cache_usize(&mut key, state_token);
+    key.extend_from_slice(&device.to_u64().to_le_bytes());
+    slot86_pso_cache_bytes(&mut key, vertex_code);
+    slot86_pso_cache_bytes(&mut key, pixel_code);
+    slot86_pso_cache_spec(&mut key, spec);
+    key.push(path);
+    slot86_pso_cache_usize(&mut key, numeric.len());
+    for program in numeric {
+        slot86_pso_cache_record(&mut key, &program.record);
+    }
+    if path == 2 {
+        key.extend_from_slice(&v36_root.unwrap().to_u64().to_le_bytes());
+        let (depth, stencil) = depth_stencil.unwrap();
+        for value in depth.iter().chain(stencil.iter()) {
+            slot86_pso_cache_u32(&mut key, *value);
+        }
+    }
+    Some(key)
+}
+
 fn phoenix_v8_compute_pso(
     objects: &Mutex<Objects>,
     vt: &[u64],
@@ -733,12 +987,13 @@ fn slot86_create_pipeline_state(
             if trace || std::env::var_os("XENORA_PHOENIX_V36_6_FORMATS").is_some_and(|v| v == "1") {
                 eprintln!("[PHOENIX-V36.7-PSO-ROUTE] v36_pair={v36_pair}");
                 eprintln!(
-                    "[PHOENIX-V36.6-PSO-CENSUS] rt={:?} depth={:?} samples={:?} blend={:?} rasterizer={:?}",
+                    "[PHOENIX-V36.6-PSO-CENSUS] rt={:?} depth={:?} samples={:?} blend={:?} rasterizer={:?} topology={:?}",
                     parsed.render_target_formats(),
                     parsed.depth_stencil_format(),
                     parsed.sample_desc(),
                     parsed.blend(),
-                    parsed.rasterizer()
+                    parsed.rasterizer(),
+                    parsed.primitive_topology()
                 );
                 for kind in [
                     crate::pipeline_stream::SubobjectKind::DepthStencil,
@@ -877,6 +1132,71 @@ fn slot86_create_pipeline_state(
         }
         d.handle
     };
+    // SLOT86_PIPELINE_CACHE: an exact-content repeat reuses the pipeline
+    // object created for the identical attempt (AddRef under the Objects
+    // lock; see the cache section above) instead of recompiling. The
+    // cache lock is dropped before the Objects lock is taken, and no
+    // graphics lock is taken on this path, so lock ordering is unchanged.
+    // A stale entry, an exhausted reference count, or a full object
+    // table falls through to the native creation below exactly as an
+    // uncached attempt would.
+    let pipeline_cache_key = {
+        let depth_stencil = match (
+            crate::graphics_pipeline::phoenix_v368_depth_state(&parsed),
+            crate::graphics_pipeline::phoenix_v371_stencil_state(&parsed),
+        ) {
+            (Some(depth), Some(stencil)) => Some((depth, stencil)),
+            _ => None,
+        };
+        slot86_pipeline_cache_key(
+            std::ptr::addr_of!(*state) as usize,
+            dev_handle,
+            vertex_code,
+            pixel_code,
+            &spec,
+            &numeric,
+            v36_root_signature,
+            depth_stencil,
+        )
+    };
+    if let Some(key) = &pipeline_cache_key {
+        if let Some(entry) = slot86_pipeline_cache_get(key) {
+            let reused = {
+                let mut o = objects.lock().map_err(|_| FAULT)?;
+                let bumped =
+                    o.0.len() < PHOENIX_CXXIII_MAX_COM_OBJECTS && match o.0.get_mut(&entry.pointer)
+                    {
+                        Some(obj)
+                            if obj.kind == Kind::Rdna2Pipeline
+                                && obj.handle == entry.handle
+                                && obj.parent == Some(a.rcx) =>
+                        {
+                            match obj.references.checked_add(1) {
+                                Some(next) => {
+                                    obj.references = next;
+                                    true
+                                }
+                                None => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                bumped
+            };
+            if reused {
+                if trace {
+                    eprintln!(
+                        "[SLOT86-CACHE] identical pipeline reused pointer={:#x} handle={}",
+                        entry.pointer,
+                        entry.handle.to_u64()
+                    );
+                }
+                m.write_u64(a.r9, entry.pointer)
+                    .map_err(ExitReason::MemoryFault)?;
+                return Ok(0);
+            }
+        }
+    }
     let native_outcome = {
         let mut g = state.graphics.lock().map_err(|_| FAULT)?;
         let native_result = if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
@@ -1001,6 +1321,17 @@ fn slot86_create_pipeline_state(
         Ok(Some(pointer)) => {
             m.write_u64(a.r9, pointer)
                 .map_err(ExitReason::MemoryFault)?;
+            // SLOT86_PIPELINE_CACHE: only a pipeline whose COM object
+            // allocation and guest write both succeeded is memoized.
+            if let Some(key) = &pipeline_cache_key {
+                slot86_pipeline_cache_put(
+                    key.clone(),
+                    Slot86PipelineCacheEntry {
+                        pointer,
+                        handle: pipeline_handle,
+                    },
+                );
+            }
             Ok(0)
         }
         result => {
@@ -1288,6 +1619,151 @@ mod pso_tests {
             .unwrap()
             .destroy_rdna2_pipeline(handle)
             .expect("the pipeline was executable");
+    }
+
+    #[test]
+    fn pso_identical_create_reuses_cached_pipeline() {
+        let (state, registry, objects, mut m, device) = device_setup();
+        m.write_bytes(0x20900, &DXIL_PIPELINE).unwrap();
+        m.write_bytes(0x20400, &input_elements()).unwrap();
+        let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let compiles_probe = Arc::clone(&compiles);
+        state.graphics.lock().unwrap().set_rdna2_abi_pipeline_backend(
+            move |vs, ps, abi: &GraphicsAbi| {
+                compiles_probe.fetch_add(1, Ordering::SeqCst);
+                let compiled =
+                    xenora_shader::compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
+                        .map_err(|error: CompileError| {
+                            GraphicsError::BackendError(error.to_string())
+                        })?;
+                Ok(CompiledRdna2Pipeline {
+                    uses_textures: false,
+                    msl: compiled.msl,
+                    prepared: None,
+                })
+            },
+            |_| Err(GraphicsError::Unsupported("test renderer")),
+        );
+        let vs =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Vertex, 6, VERTEX_CODE, 0, 0);
+        let ps =
+            crate::cci::build_console_shader(crate::cci::ShaderStage::Pixel, 6, PIXEL_CODE, 0, 0);
+        let ps_at = (0x20000 + vs.len() as u64 + 3) & !3;
+        m.write_bytes(0x20000, &vs).unwrap();
+        m.write_bytes(ps_at, &ps).unwrap();
+        let stream = pipeline_stream(
+            (0x20000, vs.len() as u64),
+            (ps_at, ps.len() as u64),
+            0x20400,
+            2,
+        );
+        m.write_bytes(0x21000, &stream).unwrap();
+        m.write_u64(0x20800, stream.len() as u64).unwrap();
+        m.write_u64(0x20808, 0x21000).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20920]
+            ),
+            0
+        );
+        let first = m.read_u64(0x20920).unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+
+        // An identical repeat returns the same COM object with an
+        // incremented reference count and does not recompile.
+        m.write_u64(0x20928, 0xdead_beef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20928]
+            ),
+            0
+        );
+        assert_eq!(m.read_u64(0x20928).unwrap(), first);
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        {
+            let objects = objects.lock().unwrap();
+            let object = objects.0.get(&first).expect("the reused pipeline object");
+            assert_eq!(object.kind, Kind::Rdna2Pipeline);
+            assert_eq!(object.references, 2);
+        }
+
+        // Different fixed-function state (front face wound the other
+        // way) is a different key: it compiles again and returns a
+        // distinct object.
+        let line_stream = crate::pipeline_stream::PipelineStreamBuilder::new()
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::RootSignature,
+                &crate::pipeline_stream::root_signature_payload(0),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::VertexShader,
+                &crate::pipeline_stream::shader_payload(0x20000, vs.len() as u64),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::PixelShader,
+                &crate::pipeline_stream::shader_payload(ps_at, ps.len() as u64),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::Blend,
+                &crate::pipeline_stream::blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::SampleMask,
+                &u32::MAX.to_le_bytes(),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::Rasterizer,
+                &crate::pipeline_stream::rasterizer_payload(3, 1, false),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::SampleDesc,
+                &crate::pipeline_stream::sample_desc_payload(1, 0),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::InputLayout,
+                &crate::pipeline_stream::input_layout_payload(0x20400, 2),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::PrimitiveTopology,
+                &3u32.to_le_bytes(),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::RenderTargetFormats,
+                &crate::pipeline_stream::render_target_formats_payload(&[28]),
+            )
+            .subobject(
+                crate::pipeline_stream::SubobjectKind::DepthStencilFormat,
+                &0u32.to_le_bytes(),
+            )
+            .build();
+        m.write_bytes(0x21800, &line_stream).unwrap();
+        m.write_u64(0x20800, line_stream.len() as u64).unwrap();
+        m.write_u64(0x20808, 0x21800).unwrap();
+        m.write_u64(0x20930, 0xdead_beef).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                PRIVATE,
+                "CreatePipelineStateX",
+                &mut m,
+                [device, 0x20800, 0x20900, 0x20930]
+            ),
+            0
+        );
+        let third = m.read_u64(0x20930).unwrap();
+        assert_ne!(third, 0);
+        assert_ne!(third, first);
+        assert_eq!(compiles.load(Ordering::SeqCst), 2);
     }
 
     fn guid_text(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {

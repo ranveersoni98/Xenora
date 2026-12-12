@@ -78,6 +78,9 @@ const MAX_RAMP_MS: u32 = 10_000;
 /// The largest macOS virtual key code.
 const MAX_KEY_CODE: u16 = 0x7F;
 
+/// The number of key-code slots in the by-key binding index.
+const KEY_SLOTS: usize = MAX_KEY_CODE as usize + 1;
+
 /// One binding: a physical macOS key and the gamepad target it drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct KeyBinding {
@@ -295,7 +298,7 @@ impl KeyboardConfig {
 }
 
 /// One held key and the time it was pressed, in milliseconds.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Held {
     key: u16,
     pressed_at: u64,
@@ -308,7 +311,17 @@ struct Held {
 /// snapshot.
 pub struct KeyboardTranslator {
     config: KeyboardConfig,
-    held: Vec<Held>,
+    /// Held keys, in no significant order: every snapshot rule (button
+    /// OR, trigger set, per-direction maximum) is order-independent.
+    /// At most one entry per bound key, and there are at most
+    /// `MAX_BINDINGS` bound keys, so the fixed array cannot fill.
+    held: [Held; MAX_BINDINGS],
+    held_count: usize,
+    /// The bindings grouped by key code, preserving configuration order
+    /// within each key.
+    grouped: [Option<KeyBinding>; MAX_BINDINGS],
+    /// `(start, count)` of each key code's bindings in `grouped`.
+    spans: [(u8, u8); KEY_SLOTS],
 }
 
 impl KeyboardTranslator {
@@ -320,9 +333,34 @@ impl KeyboardTranslator {
     /// [KeyboardConfig::validate].
     pub fn try_new(config: KeyboardConfig) -> Result<Self, ConfigError> {
         config.validate()?;
+        // Group the bindings by key code once, here, so the per-poll
+        // snapshot reads only the bindings of keys actually held
+        // instead of scanning every binding for every held key.
+        let mut spans = [(0_u8, 0_u8); KEY_SLOTS];
+        for binding in &config.bindings {
+            spans[binding.key as usize].1 += 1;
+        }
+        let mut start = 0_u16;
+        for span in &mut spans {
+            span.0 = start as u8;
+            start += u16::from(span.1);
+        }
+        let mut grouped = [None; MAX_BINDINGS];
+        let mut cursors = [0_usize; KEY_SLOTS];
+        for (index, span) in spans.iter().enumerate() {
+            cursors[index] = usize::from(span.0);
+        }
+        for binding in &config.bindings {
+            let at = &mut cursors[binding.key as usize];
+            grouped[*at] = Some(*binding);
+            *at += 1;
+        }
         Ok(Self {
             config,
-            held: Vec::new(),
+            held: [Held::default(); MAX_BINDINGS],
+            held_count: 0,
+            grouped,
+            spans,
         })
     }
 
@@ -345,15 +383,23 @@ impl KeyboardTranslator {
 
     /// True when the key has a binding.
     pub(crate) fn is_bound(&self, key: u16) -> bool {
-        self.config
-            .bindings
-            .iter()
-            .any(|binding| binding.key == key)
+        (key as usize) < KEY_SLOTS && self.spans[key as usize].1 > 0
+    }
+
+    /// The bindings of one key, in configuration order.
+    fn bindings_of(&self, key: u16) -> &[Option<KeyBinding>] {
+        if (key as usize) >= KEY_SLOTS {
+            return &[];
+        }
+        let (start, count) = self.spans[key as usize];
+        &self.grouped[start as usize..start as usize + count as usize]
     }
 
     /// True when the key is currently held.
     pub(crate) fn is_held(&self, key: u16) -> bool {
-        self.held.iter().any(|held| held.key == key)
+        self.held[..self.held_count]
+            .iter()
+            .any(|held| held.key == key)
     }
 
     /// Records a key-down event.
@@ -368,10 +414,16 @@ impl KeyboardTranslator {
         if self.is_held(key) {
             return true;
         }
-        self.held.push(Held {
-            key,
-            pressed_at: now_ms,
-        });
+        // Cannot be full: held keys are distinct bound keys, and there
+        // are at most MAX_BINDINGS of those.
+        debug_assert!(self.held_count < MAX_BINDINGS);
+        if self.held_count < MAX_BINDINGS {
+            self.held[self.held_count] = Held {
+                key,
+                pressed_at: now_ms,
+            };
+            self.held_count += 1;
+        }
         true
     }
 
@@ -384,20 +436,25 @@ impl KeyboardTranslator {
         if !self.is_bound(key) {
             return false;
         }
-        if let Some(index) = self.held.iter().position(|held| held.key == key) {
-            self.held.remove(index);
+        if let Some(index) = self.held[..self.held_count]
+            .iter()
+            .position(|held| held.key == key)
+        {
+            self.held_count -= 1;
+            let last = self.held_count;
+            self.held[index] = self.held[last];
         }
         true
     }
 
     /// Releases every held key.
     pub fn release_all(&mut self) {
-        self.held.clear();
+        self.held_count = 0;
     }
 
     /// True when at least one bound key is held.
     pub fn is_active(&self) -> bool {
-        !self.held.is_empty()
+        self.held_count > 0
     }
 
     /// The gamepad snapshot for the given time, in milliseconds.
@@ -406,9 +463,9 @@ impl KeyboardTranslator {
         let mut left = [0.0_f64; 4];
         let mut right = [0.0_f64; 4];
 
-        for held in &self.held {
+        for held in &self.held[..self.held_count] {
             let factor = self.ramp_factor(now_ms, held.pressed_at);
-            for binding in self.config.bindings.iter().filter(|b| b.key == held.key) {
+            for binding in self.bindings_of(held.key).iter().flatten() {
                 match binding.target {
                     Target::Button(bit) => state.buttons |= bit,
                     Target::LeftTrigger => state.left_trigger = u8::MAX,
@@ -461,10 +518,15 @@ fn direction_index(direction: Direction) -> usize {
 fn stick_vector(factors: &[f64; 4], magnitude: f64) -> (i16, i16) {
     let mut x = factors[3] - factors[2];
     let mut y = factors[0] - factors[1];
-    let length = x.hypot(y);
-    if length > 1.0 {
-        x /= length;
-        y /= length;
+    // Factors lie in 0..=1 (see `ramp_factor`), so an axis-aligned
+    // vector has length at most 1 and never normalizes; skipping the
+    // `hypot` there gives the identical result.
+    if x != 0.0 && y != 0.0 {
+        let length = x.hypot(y);
+        if length > 1.0 {
+            x /= length;
+            y /= length;
+        }
     }
     (axis(x * magnitude), axis(y * magnitude))
 }

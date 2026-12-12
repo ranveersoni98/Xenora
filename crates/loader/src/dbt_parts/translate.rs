@@ -18,14 +18,35 @@ fn decode_block(
     let mut fetched_len = 0;
     let mut rip = start_rip;
     while decoded.len() < block_limit {
-        let insn = decode(rip, |address| {
-            let byte = memory.fetch_instruction_byte(address)?;
-            if let Some(slot) = fetched.get_mut(fetched_len) {
-                *slot = byte;
-            }
-            fetched_len += 1;
-            Ok(byte)
-        })
+        // Dense executable regions with a maximum-length instruction at
+        // this RIP decode from their slice (one region scan per
+        // instruction instead of per byte); every other shape keeps the
+        // per-byte fetch. Both closures record the fetched bytes in order,
+        // so the source slice below is unaffected.
+        let insn = if let Some(code) = memory.instruction_bytes(rip) {
+            let start = rip;
+            decode(rip, |address| {
+                let index = address.wrapping_sub(start) as usize;
+                let byte = code
+                    .get(index)
+                    .copied()
+                    .ok_or(MemoryError::UnmappedAddress(address))?;
+                if let Some(slot) = fetched.get_mut(fetched_len) {
+                    *slot = byte;
+                }
+                fetched_len += 1;
+                Ok(byte)
+            })
+        } else {
+            decode(rip, |address| {
+                let byte = memory.fetch_instruction_byte(address)?;
+                if let Some(slot) = fetched.get_mut(fetched_len) {
+                    *slot = byte;
+                }
+                fetched_len += 1;
+                Ok(byte)
+            })
+        }
         .map_err(ExitReason::from)?;
         if !is_translatable(&insn) {
             return Err(ExitReason::IllegalInstruction(0x05));

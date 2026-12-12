@@ -736,9 +736,13 @@ impl GraphicsContext {
                 );
             }
         }
-        eprintln!(
-            "[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={total_draws}"
-        );
+        // Per-present stderr line: sampled like FRAME-CONTENT above so
+        // untraced steady-state presenting pays no formatting/IO cost.
+        if seq == 1 || seq % 120 == 0 {
+            eprintln!(
+                "[PHOENIX-V36.5-FRAME-EVIDENCE] sequence={seq} genuine_draw={genuine_draw} draws={total_draws}"
+            );
+        }
         for snapshot in &snapshots {
             let r = self
                 .resources

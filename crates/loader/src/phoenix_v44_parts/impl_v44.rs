@@ -441,6 +441,109 @@ impl GraphicsContext {
                     }
                     continue;
                 }
+                (3, 0) if u.descriptor_words == 8 => continue,
+                (3, 0) if u.descriptor_words == 4 => {
+                    // Buffer (structured/raw) SRV read by s_buffer_load: the
+                    // used record's 4 descriptor dwords distinguish it from
+                    // the 8-dword sampled-texture SRVs the texture plan
+                    // consumes. Provenance is the matching table root plus
+                    // a kind-0 range in the bound root signature declaring
+                    // this register; the quad is bound as a scalar-buffer
+                    // snapshot like a table CBV, and draw-time resolution
+                    // checks the actual heap descriptor kind at this slot
+                    // (a texture SRV there rejects).
+                    if indexed.contains(&u.user_data) {
+                        return Err(phoenix_v44_unsupported(&format!(
+                            "V46 indexed buffer SRV load is unproven sgpr={} register={} stride={}",
+                            u.user_data, u.register, u.stride
+                        )));
+                    }
+                    let scalar_extent = descriptor_loads.remove(&u.user_data);
+                    let is_dynamic_scalar = dynamic_cbvs.remove(&u.user_data);
+                    if scalar_extent.is_none() && !is_dynamic_scalar {
+                        return Err(phoenix_v44_unsupported(&format!(
+                            "V46 buffer SRV used without s_buffer_load sgpr={} register={} stride={}",
+                            u.user_data, u.register, u.stride
+                        )));
+                    }
+                    if !phoenix_v64_enabled() {
+                        return Err(phoenix_v44_unsupported(&format!(
+                            "V46 buffer SRV scalar load requires native table path sgpr={} register={}",
+                            u.user_data, u.register
+                        )));
+                    }
+                    let parameter = usize::from(u.root_slot);
+                    let p = layout
+                        .model
+                        .parameters
+                        .get(parameter)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let Binding::Table(ranges) = &p.binding else {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    };
+                    let r = phoenix_v46_matching_root(record, u)?;
+                    if !matches!(r.words, 1 | 2) {
+                        return Err(phoenix_v61_invalid());
+                    }
+                    if !ranges.iter().any(|range| {
+                        range.kind == 0
+                            && matches!(range.flags, 0 | 1)
+                            && u.register >= range.register
+                            && u.register - range.register < range.count
+                    }) {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
+                    let offset = phoenix_v64_native_slot(
+                        layout,
+                        parameter,
+                        u.table_offset_dwords,
+                        visibility,
+                        false,
+                    )?;
+                    phoenix_v64_trace(record.slot, u, offset);
+                    if is_dynamic_scalar {
+                        Self::phoenix_v44_push_binding(
+                            layout,
+                            &mut abi,
+                            bindings,
+                            next,
+                            visibility,
+                            65536,
+                            u.user_data,
+                            4,
+                            PhoenixV44Source::NativeTableCbvIndexed {
+                                parameter,
+                                offset,
+                                required_bytes: scalar_extent.unwrap_or(0),
+                            },
+                        )?;
+                    } else {
+                        Self::phoenix_v44_push_binding(
+                            layout,
+                            &mut abi,
+                            bindings,
+                            next,
+                            visibility,
+                            scalar_extent.unwrap(),
+                            u.user_data,
+                            4,
+                            PhoenixV44Source::NativeTableCbv { parameter, offset },
+                        )?;
+                    }
+                    if let Some(Some(oi)) = origin_of_used.get(ui) {
+                        if let Some(b) = bindings.last() {
+                            abi.descriptor_origin_slots
+                                .push((u.user_data, *oi, b.metal));
+                        }
+                    }
+                    continue;
+                }
+                (3, 0) => {
+                    return Err(phoenix_v44_unsupported(&format!(
+                        "V46 SRV descriptor_words={} sgpr={} register={}",
+                        u.descriptor_words, u.user_data, u.register
+                    )));
+                }
                 (3 | 5, 0 | 1) | (4, 1) => continue, // separately resolved by V46 sample plan
                 (3, k) => {
                     return Err(phoenix_v44_unsupported(&format!(
@@ -507,9 +610,10 @@ impl GraphicsContext {
                 // An 8-dword transfer is a dynamically selected SRV descriptor,
                 // not a CBV: it binds through the texture plan/sampled path,
                 // never as a constant-buffer binding here. Root identity and
-                // width were validated above; a non-kind-3 root or unaligned
+                // width were validated above; a root outside the admitted
+                // table kinds (3|5, filtered above) or an unaligned
                 // destination remains a hard reject.
-                if r.kind != 3 || t.dst % 4 != 0 {
+                if !matches!(r.kind, 3 | 5) || t.dst % 4 != 0 {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
                 if indexed.contains(&t.dst) {
@@ -580,9 +684,10 @@ impl GraphicsContext {
             return Err(GraphicsError::Unsupported("V44 unbound scalar pointer"));
         }
         if !descriptor_loads.is_empty() {
-            return Err(GraphicsError::Unsupported(
-                "V46 unbound scalar descriptor load",
-            ));
+            return Err(phoenix_v44_unsupported(&format!(
+                "V46 unbound scalar descriptor load stage={} sgprs={descriptor_loads:?}",
+                record.slot
+            )));
         }
         if !indexed.is_empty() {
             return Err(phoenix_v44_unsupported(&format!(
@@ -810,24 +915,52 @@ impl GraphicsContext {
             .map_err(GraphicsError::Unsupported)?;
         let ploads =
             xenora_shader::phoenix_v70_load_resources(pixel).map_err(GraphicsError::Unsupported)?;
+        // 4-dword buffer SRVs bound by the stage as scalar buffers are not
+        // sampled resources: remove exactly those used entries (with their
+        // origin indices remapped) from the record handed to the texture
+        // plan, whose sampled-SRV consumption check covers 8-dword SRVs.
+        let without_bound_buffer_srvs = |record: &crate::cci::NativeRecordCensus,
+                                         abi: &GraphicsAbi,
+                                         origins: &[Option<u8>]|
+         -> (crate::cci::NativeRecordCensus, Vec<Option<u8>>) {
+            let mut used = Vec::with_capacity(record.used.len());
+            let mut filtered_origins = Vec::with_capacity(record.used.len());
+            for (index, entry) in record.used.iter().enumerate() {
+                let bound_buffer_srv = entry.kind == 0
+                    && entry.root_kind == 3
+                    && entry.descriptor_words == 4
+                    && abi.scalar_buffers.iter().any(|b| b.sgpr == entry.user_data);
+                if !bound_buffer_srv {
+                    used.push(entry.clone());
+                    filtered_origins.push(origins.get(index).copied().flatten());
+                }
+            }
+            let mut filtered = record.clone();
+            filtered.used = used;
+            (filtered, filtered_origins)
+        };
+        let (vs_texture_record, vs_texture_origins) =
+            without_bound_buffer_srvs(vs, &v, &vorigins);
         phoenix_v46_texture_plan(
-            vs,
+            &vs_texture_record,
             layout,
             &vpairs,
             &vdynamic_samplers,
             &vdynamic_srvs,
             &vloads,
-            &vorigins,
+            &vs_texture_origins,
         )
         .map_err(|e| phoenix_v61_context("VS texture plan", vs, layout, e))?;
+        let (ps_texture_record, ps_texture_origins) =
+            without_bound_buffer_srvs(ps, &p, &porigins);
         let (texture_abi, textures, texture_origin_slots) = phoenix_v46_texture_plan(
-            ps,
+            &ps_texture_record,
             layout,
             &pairs,
             &pdynamic_samplers,
             &pdynamic_srvs,
             &ploads,
-            &porigins,
+            &ps_texture_origins,
         )
         .map_err(|e| phoenix_v61_context("PS texture plan", ps, layout, e))?;
         p.descriptor_origin_slots.extend(texture_origin_slots);
@@ -970,7 +1103,11 @@ impl GraphicsContext {
         if spec.sample.count != 1 || spec.sample_mask != u32::MAX {
             return Err(GraphicsError::Unsupported("V44 explicit sample state"));
         }
-        if spec.topology != crate::pipeline_stream::PrimitiveTopology::Triangle {
+        if !matches!(
+            spec.topology,
+            crate::pipeline_stream::PrimitiveTopology::Triangle
+                | crate::pipeline_stream::PrimitiveTopology::RectList
+        ) {
             return Err(GraphicsError::Unsupported("V44 explicit topology"));
         }
         if spec.rasterizer.fill_mode != 3
@@ -1073,6 +1210,7 @@ impl GraphicsContext {
             return Err(GraphicsError::NativeMetalRequired);
         }
         let plan = PhoenixV44Plan {
+            topology: spec.topology,
             root,
             bindings,
             textures,
@@ -1111,6 +1249,31 @@ impl GraphicsContext {
         bytes: u32,
         required: u32,
     ) -> Result<Vec<u8>, GraphicsError> {
+        self.phoenix_v44_buffer_window(
+            memory,
+            device,
+            handle,
+            offset,
+            bytes,
+            required,
+            bytes as usize,
+        )
+    }
+
+    /// Like [`Self::phoenix_v44_buffer`] but the result is zero-padded to
+    /// `window` bytes in its single allocation (the copied bytes occupy
+    /// the prefix), instead of allocating `bytes` and then reallocating
+    /// and copying again via `resize(window, 0)`.
+    fn phoenix_v44_buffer_window(
+        &self,
+        memory: &GuestMemory,
+        device: GraphicsHandle,
+        handle: GraphicsHandle,
+        offset: usize,
+        bytes: u32,
+        required: u32,
+        window: usize,
+    ) -> Result<Vec<u8>, GraphicsError> {
         let r = self
             .resources
             .get(&handle)
@@ -1121,8 +1284,11 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        let mut out = vec![0; bytes as usize];
-        Self::read_resource(r, memory, offset, &mut out)?;
+        if bytes as usize > window {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let mut out = vec![0; window];
+        Self::read_resource(r, memory, offset, &mut out[..bytes as usize])?;
         Ok(out)
     }
     fn phoenix_v44_constants(
@@ -1140,8 +1306,55 @@ impl GraphicsContext {
         if *root != plan.root || layout.device != device {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        let mut streams = Vec::new();
-        let mut deferred = Vec::new();
+        // Resource-backed buffer-SRV heap descriptors a scalar-load snapshot
+        // may read through: (resource, byte offset in it, view bytes).
+        // Texture SRVs and every other descriptor kind return None.
+        let srv_buffer_view = |d: &Descriptor| -> Option<(GraphicsHandle, u64, u64)> {
+            let (resource, offset, bytes) = match d {
+                Descriptor::StructuredBufferSrv {
+                    resource,
+                    first,
+                    count,
+                    stride,
+                } => (
+                    *resource,
+                    first.checked_mul(u64::from(*stride))?,
+                    u64::from(*count).checked_mul(u64::from(*stride))?,
+                ),
+                Descriptor::RawBufferSrv {
+                    resource,
+                    _offset,
+                    _element_count,
+                }
+                | Descriptor::R32UintBufferSrv {
+                    resource,
+                    _offset,
+                    _element_count,
+                } => (
+                    *resource,
+                    *_offset,
+                    u64::from(*_element_count).checked_mul(4)?,
+                ),
+                Descriptor::R16UintBufferSrv {
+                    resource,
+                    _offset,
+                    _element_count,
+                } => (
+                    *resource,
+                    *_offset,
+                    u64::from(*_element_count).checked_mul(2)?,
+                ),
+                Descriptor::R8UintBufferSrv {
+                    resource,
+                    _offset,
+                    _element_count,
+                } => (*resource, *_offset, u64::from(*_element_count)),
+                _ => return None,
+            };
+            Some((resource, offset, bytes))
+        };
+        let mut streams = Vec::with_capacity(plan.bindings.len());
+        let mut deferred = Vec::with_capacity(plan.bindings.len());
         for b in &plan.bindings {
             let table_offset = phoenix_v44_check_binding(layout, b)?;
             let bytes = match b.source {
@@ -1169,12 +1382,14 @@ impl GraphicsContext {
                     if !(first..end).all(|i| written.contains(&i)) {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
-                    words
+                    let slice = words
                         .get(first as usize..end as usize)
-                        .ok_or(GraphicsError::InvalidDescriptor)?
-                        .iter()
-                        .flat_map(|w| w.to_le_bytes())
-                        .collect()
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let mut bytes = Vec::with_capacity(slice.len() * 4);
+                    for w in slice {
+                        bytes.extend_from_slice(&w.to_le_bytes());
+                    }
+                    bytes
                 }
                 PhoenixV44Source::Direct {
                     parameter,
@@ -1220,10 +1435,9 @@ impl GraphicsContext {
                         if available == 0 || b.bytes != 65536 {
                             return Err(GraphicsError::InvalidDescriptor);
                         }
-                        let mut window = self
-                            .phoenix_v44_buffer(memory, device, handle, off, available, required)?;
-                        window.resize(65536, 0);
-                        window
+                        self.phoenix_v44_buffer_window(
+                            memory, device, handle, off, available, required, 65536,
+                        )?
                     } else {
                         let (handle, off) =
                             self.translate_gpu_address(device, addr, u64::from(b.bytes))?;
@@ -1260,33 +1474,64 @@ impl GraphicsContext {
                         },
                         Some(heap_id),
                     )?;
-                    let Descriptor::Cbv {
-                        resource,
-                        offset,
-                        size,
-                    } = d
-                    else {
-                        return Err(GraphicsError::InvalidDescriptor);
-                    };
-                    if size == 0
-                        || size % 16 != 0
-                        || size > 65536
-                        || size < required_bytes
-                        || b.bytes != 65536
-                    {
-                        return Err(GraphicsError::InvalidDescriptor);
+                    match d {
+                        Descriptor::Cbv {
+                            resource,
+                            offset,
+                            size,
+                        } => {
+                            if size == 0
+                                || size % 16 != 0
+                                || size > 65536
+                                || size < required_bytes
+                                || b.bytes != 65536
+                            {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            // Snapshot only actual view bytes, never read neighboring memory.
+                            self.phoenix_v44_buffer_window(
+                                memory,
+                                device,
+                                resource,
+                                usize::try_from(offset)
+                                    .map_err(|_| GraphicsError::InvalidDescriptor)?,
+                                size,
+                                ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
+                                65536,
+                            )?
+                        }
+                        srv if srv_buffer_view(&srv).is_some() => {
+                            // Dynamic-offset scalar load through a buffer SRV
+                            // (bound above reusing this indexed source): the
+                            // same 64 KiB window snapshot as a dynamic CBV,
+                            // admitted only when the whole view fits it.
+                            let (resource, view_offset, view_bytes) =
+                                srv_buffer_view(&srv).unwrap();
+                            if view_bytes == 0
+                                || view_bytes > 65536
+                                || view_bytes < u64::from(required_bytes)
+                                || b.bytes != 65536
+                            {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            self.phoenix_v44_buffer_window(
+                                memory,
+                                device,
+                                resource,
+                                usize::try_from(view_offset)
+                                    .map_err(|_| GraphicsError::InvalidDescriptor)?,
+                                u32::try_from(view_bytes)
+                                    .map_err(|_| GraphicsError::InvalidDescriptor)?,
+                                if b.visibility == 1 {
+                                    ResourceStates::NON_PIXEL_SHADER_RESOURCE.0
+                                } else {
+                                    ResourceStates::PIXEL_SHADER_RESOURCE.0
+                                },
+                                65536,
+                            )?
+                        }
+                        _ => return Err(GraphicsError::InvalidDescriptor),
                     }
-                    let mut snapshot = self.phoenix_v44_buffer(
-                        memory,
-                        device,
-                        resource,
-                        usize::try_from(offset).map_err(|_| GraphicsError::InvalidDescriptor)?,
-                        size,
-                        ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
-                    )?;
-                    // Snapshot only actual view bytes, never read neighboring memory.
-                    snapshot.resize(65536, 0);
-                    snapshot
                 }
                 PhoenixV44Source::TableCbv { parameter, .. }
                 | PhoenixV44Source::NativeTableCbv { parameter, .. } => {
@@ -1310,25 +1555,51 @@ impl GraphicsContext {
                         },
                         Some(heap_id),
                     )?;
-                    let Descriptor::Cbv {
-                        resource,
-                        offset,
-                        size,
-                    } = d
-                    else {
-                        return Err(GraphicsError::InvalidDescriptor);
-                    };
-                    if size < b.bytes {
-                        return Err(GraphicsError::InvalidDescriptor);
+                    match d {
+                        Descriptor::Cbv {
+                            resource,
+                            offset,
+                            size,
+                        } => {
+                            if size < b.bytes {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            self.phoenix_v44_buffer(
+                                memory,
+                                device,
+                                resource,
+                                usize::try_from(offset)
+                                    .map_err(|_| GraphicsError::InvalidDescriptor)?,
+                                b.bytes,
+                                ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
+                            )?
+                        }
+                        srv if srv_buffer_view(&srv).is_some() => {
+                            // Static scalar load through a buffer SRV bound
+                            // by the stage (see the V46 buffer-SRV arm):
+                            // snapshot exactly the proven load extent from
+                            // the view start, in shader-resource state.
+                            let (resource, view_offset, view_bytes) =
+                                srv_buffer_view(&srv).unwrap();
+                            if view_bytes < u64::from(b.bytes) {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            self.phoenix_v44_buffer(
+                                memory,
+                                device,
+                                resource,
+                                usize::try_from(view_offset)
+                                    .map_err(|_| GraphicsError::InvalidDescriptor)?,
+                                b.bytes,
+                                if b.visibility == 1 {
+                                    ResourceStates::NON_PIXEL_SHADER_RESOURCE.0
+                                } else {
+                                    ResourceStates::PIXEL_SHADER_RESOURCE.0
+                                },
+                            )?
+                        }
+                        _ => return Err(GraphicsError::InvalidDescriptor),
                     }
-                    self.phoenix_v44_buffer(
-                        memory,
-                        device,
-                        resource,
-                        usize::try_from(offset).map_err(|_| GraphicsError::InvalidDescriptor)?,
-                        b.bytes,
-                        ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
-                    )?
                 }
                 PhoenixV44Source::TableSrv { .. }
                 | PhoenixV44Source::NativeTableSrv { .. }
@@ -1402,16 +1673,16 @@ impl GraphicsContext {
             if size == 0 || size > 65536 || size < required_bytes || b.bytes != 65536 {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let mut window = self.phoenix_v44_buffer(
+            // Only actual view bytes; the shader bounds-checks the window.
+            let window = self.phoenix_v44_buffer_window(
                 memory,
                 device,
                 resource,
                 usize::try_from(view).map_err(|_| GraphicsError::InvalidDescriptor)?,
                 size,
                 ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0,
+                65536,
             )?;
-            // Only actual view bytes; the shader bounds-checks the window.
-            window.resize(65536, 0);
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 static COUNT: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(0);
@@ -1424,6 +1695,151 @@ impl GraphicsContext {
             streams[i].bytes = window;
         }
         Ok(streams)
+    }
+
+    /// Complete rectangle-list vertices to a triangle list, input space.
+    ///
+    /// `staged` holds `3 * rects` stride-sized vertices. Each rectangle
+    /// emits `(v0, v1, v2, v0, v2, v3)` where `v3` is the corner opposite
+    /// the rectangle corner vertex: the vertex sharing x with one other
+    /// and y with the remaining one, detected on the first float x/y
+    /// attribute when present (defaulting to v1, the corner between the
+    /// other two). `v3 = p + q - corner` per attribute component; bytes no
+    /// known attribute covers keep v0's value.
+    fn expand_rect_vertices(
+        staged: &[u8],
+        stride: usize,
+        attributes: &[xenora_shader::VertexAttribute],
+    ) -> Option<Vec<u8>> {
+        use xenora_shader::VertexFormat;
+        if stride == 0 || staged.len() % (3 * stride) != 0 {
+            return None;
+        }
+        let rect = |r: usize| &staged[r * 3 * stride..(r + 1) * 3 * stride];
+        fn v(bytes: &[u8], stride: usize, i: usize) -> &[u8] {
+            &bytes[i * stride..(i + 1) * stride]
+        }
+        // Corner detection on the first float attribute with >= 2 components.
+        let position = attributes.iter().find(|a| {
+            a.buffer == 0
+                && matches!(
+                    a.format,
+                    VertexFormat::Float32x2 | VertexFormat::Float32x3 | VertexFormat::Float32x4
+                )
+                && (a.offset as usize) + 8 <= stride
+        });
+        let corner_of = |bytes: &[u8]| -> usize {
+            let Some(attr) = position else { return 1 };
+            let at = attr.offset as usize;
+            let xy = |i: usize| {
+                let b = &v(bytes, stride, i)[at..];
+                (
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                )
+            };
+            let p = [xy(0), xy(1), xy(2)];
+            // Stack form of the former candidates Vec: same predicate per
+            // vertex, with the other two indices in increasing order.
+            let is_corner = |i: usize| {
+                let (x, y) = p[i];
+                let (a, b) = match i {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    _ => (0, 1),
+                };
+                (x == p[a].0 && y == p[b].1) || (x == p[b].0 && y == p[a].1)
+            };
+            let mut found = 1usize;
+            let mut count = 0usize;
+            for i in 0..3 {
+                if is_corner(i) {
+                    count += 1;
+                    found = i;
+                }
+            }
+            if count == 1 { found } else { 1 }
+        };
+        let rect_count = staged.len() / (3 * stride);
+        let mut out = Vec::with_capacity(rect_count * 6 * stride);
+        // Reused across rectangles instead of one `to_vec` per rectangle.
+        let mut fourth = Vec::with_capacity(stride);
+        for r in 0..rect_count {
+            let bytes = rect(r);
+            let corner = corner_of(bytes);
+            let (pi, qi) = match corner {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            let (p, q) = (v(bytes, stride, pi), v(bytes, stride, qi));
+            let c = v(bytes, stride, corner);
+            fourth.clear();
+            fourth.extend_from_slice(v(bytes, stride, 0));
+            for attr in attributes.iter().filter(|a| a.buffer == 0) {
+                let at = attr.offset as usize;
+                let width = attr.format.byte_width() as usize;
+                if at + width > stride {
+                    continue;
+                }
+                match attr.format {
+                    VertexFormat::Float32
+                    | VertexFormat::Float32x2
+                    | VertexFormat::Float32x3
+                    | VertexFormat::Float32x4 => {
+                        for comp in 0..attr.format.components() as usize {
+                            let o = at + comp * 4;
+                            let rd = |b: &[u8]| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+                            let value = rd(p) + rd(q) - rd(c);
+                            fourth[o..o + 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    VertexFormat::Uint32
+                    | VertexFormat::Uint32x2
+                    | VertexFormat::Uint32x3
+                    | VertexFormat::Uint32x4 => {
+                        for comp in 0..attr.format.components() as usize {
+                            let o = at + comp * 4;
+                            let rd = |b: &[u8]| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+                            let value = rd(p).wrapping_add(rd(q)).wrapping_sub(rd(c));
+                            fourth[o..o + 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    VertexFormat::Unorm8x4 | VertexFormat::Uint8x4 | VertexFormat::Snorm8x4 | VertexFormat::Sint8x4 => {
+                        for comp in 0..4 {
+                            let o = at + comp;
+                            let value = match attr.format {
+                                VertexFormat::Unorm8x4 => {
+                                    (i32::from(p[o]) + i32::from(q[o]) - i32::from(c[o]))
+                                        .clamp(0, 255) as u8
+                                }
+                                VertexFormat::Snorm8x4 => {
+                                    let s = |b: u8| if b >= 128 { i32::from(b) - 256 } else { i32::from(b) };
+                                    let r = (s(p[o]) + s(q[o]) - s(c[o])).clamp(-128, 127);
+                                    r as u8
+                                }
+                                _ => p[o].wrapping_add(q[o]).wrapping_sub(c[o]),
+                            };
+                            fourth[o] = value;
+                        }
+                    }
+                }
+            }
+            for slot in 0..6 {
+                let src = match slot {
+                    0 | 3 => 0,
+                    1 => 1,
+                    2 | 4 => 2,
+                    _ => usize::MAX,
+                };
+                if src == usize::MAX {
+                    out.extend_from_slice(&fourth);
+                } else {
+                    out.extend_from_slice(v(bytes, stride, src));
+                }
+            }
+        }
+        Some(out)
     }
 
     fn phoenix_v44_draw_explicit(
@@ -1468,8 +1884,12 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        let mut ids = Vec::with_capacity(count as usize);
-        if let Some((start, base)) = indexed {
+        // Gather into the exact-sized staging buffer. The non-indexed path
+        // streams the id range directly instead of materialising an `ids`
+        // Vec (same reads, same order, same checked end); the indexed path
+        // still resolves every index before copying any vertex, so its
+        // error order is unchanged.
+        let vertices = if let Some((start, base)) = indexed {
             let (ih, offset, format) = st
                 .index_buffer
                 .ok_or(GraphicsError::InvalidResourceHandle)?;
@@ -1486,6 +1906,7 @@ impl GraphicsContext {
             {
                 return Err(GraphicsError::ResourceLifetimeViolation);
             }
+            let mut ids = Vec::with_capacity(count as usize);
             for t in 0..count / 3 {
                 ids.extend(Self::resolve_triangle_indices(
                     memory,
@@ -1498,24 +1919,57 @@ impl GraphicsContext {
                     ),
                 )?);
             }
+            let n = (count as usize)
+                .checked_mul(stride)
+                .filter(|n| *n <= 64 * 1024 * 1024)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            let mut vertices = vec![0; n];
+            for (id, dest) in ids.into_iter().zip(vertices.chunks_exact_mut(stride)) {
+                let off = id
+                    .checked_mul(st.vertex_stride)
+                    .and_then(|n| n.checked_add(st.vertex_offset))
+                    .ok_or(GraphicsError::IndexOutOfRange)?;
+                Self::read_resource(vr, memory, off, dest)?;
+            }
+            vertices
         } else {
             let end = first
                 .checked_add(count)
                 .ok_or(GraphicsError::IndexOutOfRange)?;
-            ids.extend((first..end).map(|i| i as usize));
-        }
-        let n = (count as usize)
-            .checked_mul(stride)
-            .filter(|n| *n <= 64 * 1024 * 1024)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-        let mut vertices = vec![0; n];
-        for (id, dest) in ids.into_iter().zip(vertices.chunks_exact_mut(stride)) {
-            let off = id
-                .checked_mul(st.vertex_stride)
-                .and_then(|n| n.checked_add(st.vertex_offset))
-                .ok_or(GraphicsError::IndexOutOfRange)?;
-            Self::read_resource(vr, memory, off, dest)?;
-        }
+            let n = (count as usize)
+                .checked_mul(stride)
+                .filter(|n| *n <= 64 * 1024 * 1024)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            let mut vertices = vec![0; n];
+            for (i, dest) in (first..end).zip(vertices.chunks_exact_mut(stride)) {
+                let off = (i as usize)
+                    .checked_mul(st.vertex_stride)
+                    .and_then(|n| n.checked_add(st.vertex_offset))
+                    .ok_or(GraphicsError::IndexOutOfRange)?;
+                Self::read_resource(vr, memory, off, dest)?;
+            }
+            vertices
+        };
+        // Rectangle lists: complete each three-vertex rectangle to two
+        // triangles in the staged (input-space) bytes. The hardware
+        // completes the fourth corner from vertex-shader outputs; input
+        // space is the same for shaders linear in their inputs (the
+        // full-screen and tiled-lighting rectangles this pipeline shape
+        // is used for). Unknown attribute components keep vertex 0's bytes.
+        let mut draw_count = count;
+        let vertices = if plan.topology == crate::pipeline_stream::PrimitiveTopology::RectList {
+            let expanded = Self::expand_rect_vertices(&vertices, stride, &abi.vertex_attributes)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            draw_count = count
+                .checked_mul(2)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            eprintln!(
+                "[PHOENIX-RECT] expanded {count} rectangle vertices into {draw_count} triangle-list vertices"
+            );
+            expanded
+        } else {
+            vertices
+        };
         let vertices = [AbiBufferStream {
             slot: 0,
             bytes: vertices,
@@ -1526,25 +1980,23 @@ impl GraphicsContext {
         let sampled = self
             .phoenix_v46_sampled(st, plan, device, memory, &constants)
             .map_err(|e| phoenix_v64_draw_error("live sampled views", e))?;
-        let textures: Vec<_> = sampled
-            .iter()
-            .map(|(t, _, format, w, h, bytes, _)| PhoenixV44ResolvedTexture {
+        let mut textures = Vec::with_capacity(sampled.len());
+        let mut samplers = Vec::with_capacity(sampled.len());
+        for (t, s, format, w, h, bytes, desc) in &sampled {
+            textures.push(PhoenixV44ResolvedTexture {
                 visibility: 5,
                 slot: *t,
                 format: *format,
                 width: *w,
                 height: *h,
                 bytes,
-            })
-            .collect();
-        let samplers: Vec<_> = sampled
-            .iter()
-            .map(|(_, s, _, _, _, _, desc)| PhoenixV44ResolvedSampler {
+            });
+            samplers.push(PhoenixV44ResolvedSampler {
                 visibility: 5,
                 slot: *s,
                 desc,
-            })
-            .collect();
+            });
+        }
         let (w, h) = st.viewport;
         let color_bpp = crate::graphics_pipeline::phoenix_v36_6_color_bpp(plan.color)
             .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -1591,7 +2043,7 @@ impl GraphicsContext {
                 constant_buffers: &constants,
                 textures: &textures,
                 samplers: &samplers,
-                vertex_count: count,
+                vertex_count: draw_count,
                 viewport: st.viewport,
                 initial,
                 additional,
@@ -1616,7 +2068,7 @@ impl GraphicsContext {
             return self.render_color_set(st, device, target, plan.color, &plan.additional_formats, |seeds| {
                 renderer(&PhoenixV44Draw {
                     prepared, vertex_buffers: &vertices, constant_buffers: &constants,
-                    textures: &textures, samplers: &samplers, vertex_count: count, viewport,
+                    textures: &textures, samplers: &samplers, vertex_count: draw_count, viewport,
                     initial: Some(seeds[0]), additional: &seeds[1..], clear, depth: depth.as_ref(),
                     depth_state: plan.depth_state, stencil: plan.stencil, stencil_reference,
                 })

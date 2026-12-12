@@ -484,8 +484,13 @@ fn cxliii_create_raw_srv_x(
         // the same Descriptor::Srv the resource-pointer CreateSrv path
         // installs for placed resources. Fail closed on zero/ambiguous
         // matches (falls through to the existing rejects below).
-        if super::xg_linear_computer::experimental_xg_enabled()
-            && read32(&resource_desc, 0) == 3
+        // No environment gate: admission below requires an exact
+        // placed-object identity match (same device, dimension, format,
+        // extent and descriptor bytes) inside the placement registry, and
+        // the sampled read then live-reads that placed guest span. Without
+        // a match this branch falls through to the existing rejects, so
+        // the placed identity itself is the proof.
+        if read32(&resource_desc, 0) == 3
             && read64(&view_desc, 40) == 0
             && read32(&view_desc, 0) == read32(&resource_desc, 32)
             && read32(&view_desc, 4) == 4
@@ -555,9 +560,14 @@ fn cxliii_create_raw_srv_x(
         // PHOENIX_GRAPHICS_BATCH_V6: bounded R8/RGBA8 borrowed texture admission.
         // Do not interpret Texture2D union members as buffer fields.
         if matches!(read32(&resource_desc, 0), 3 | 4) {
-            if !super::xg_linear_computer::experimental_xg_enabled() {
-                return Err("experimental texture SRV disabled");
-            }
+            // Borrowed-standard proof, no environment gate: the
+            // mode/format/view shape checks below, a nonzero base (from
+            // the view or the placed registry) at the surface alignment,
+            // and a verified live guest span must all hold before the
+            // borrowed resource is bound to that base and live-read at
+            // draw. The typed-format sub-path, which records a descriptor
+            // over the span but binds no sampled backing, stays gated.
+            let experimental = super::xg_linear_computer::experimental_xg_enabled();
 
             let mut raw = [0u8; 56];
             raw[..52].copy_from_slice(&resource_desc);
@@ -647,6 +657,9 @@ fn cxliii_create_raw_srv_x(
                 .ok_or("invalid texture SRV destination")?;
 
             if format.is_none() {
+                if !experimental {
+                    return Err("experimental typed texture SRV disabled");
+                }
                 state
                     .graphics
                     .lock()

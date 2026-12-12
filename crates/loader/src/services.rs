@@ -112,6 +112,7 @@ mod registry;
 mod startup_info;
 mod static_cxx;
 mod synch;
+pub(crate) use synch::section_owner_is_free;
 pub mod sysinfo;
 mod task_fixture;
 mod texture_layout_fixture;

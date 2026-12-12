@@ -42,12 +42,14 @@
         assert_eq!(m.read_u64(out).unwrap(),0);
     }
     #[test]
-    fn civ_staging_sizes_and_rejections() {
+    fn civ_staging_clamps_nonzero_sizes() {
         let mut f = Factory::default();
         assert_eq!(civ_staging(&mut f, CIV_DEFAULT as u32),0);
         assert_eq!(f.staging.len(),CIV_DEFAULT);
-        assert_eq!(civ_staging(&mut f, 1), CIV_INVALIDARG);
-        assert_eq!(f.staging.len(),CIV_DEFAULT);
+        assert_eq!(civ_staging(&mut f, 1), 0);
+        assert_eq!(f.staging.len(),16*CIV_MIB);
+        assert_eq!(civ_staging(&mut f, (17*CIV_MIB+3) as u32),0);
+        assert_eq!(f.staging.len(),17*CIV_MIB+3);
         assert_eq!(civ_staging(&mut f, (16*CIV_MIB) as u32),0);
         assert_eq!(f.staging.len(),16*CIV_MIB);
         assert_eq!(civ_staging(&mut f,0),0);

@@ -185,6 +185,7 @@ pub(super) fn create_xbox_device_object(
             fence_completed_cell: None,
             dxil_pipeline: None,
             dxil_mode: false,
+            dxil_suppressed: false,
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,

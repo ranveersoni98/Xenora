@@ -229,6 +229,7 @@ fn present_x_pumps_fence_cells_when_queue_unresolved() {
             fence_completed_cell: Some(0x10000),
             dxil_pipeline: None,
             dxil_mode: false,
+            dxil_suppressed: false,
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,

@@ -46,6 +46,7 @@ fn command_method(
                 if g.reset_command_list(list_handle, alloc_handle).is_ok() {
                     if let Some(list_obj) = o.0.get_mut(&a.rcx) {
                         list_obj.dxil_mode = false;
+                        list_obj.dxil_suppressed = false;
                     }
                     Ok(0)
                 } else {

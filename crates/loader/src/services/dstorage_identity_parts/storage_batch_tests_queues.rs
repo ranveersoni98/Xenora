@@ -63,6 +63,8 @@
         let info = p + 256;
         assert_eq!(invoke(&mut m,PRIVATE,"QueueQuery1",queues[0],info,0,0),Ok(0));
         assert_eq!(m.read_u16(info+8).unwrap(),8192);
+        // Empty count is usable capacity-1 at depth 0.
+        assert_eq!(m.read_u16(info+32).unwrap(),8191);
         assert_eq!(m.read_u16(info+10).unwrap(),2);
         assert_eq!(m.read_u64(info+24).unwrap(),0x80);
         assert_eq!(m.read_u16(info+34).unwrap(),8192);

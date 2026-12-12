@@ -63,18 +63,53 @@ impl DrainStats {
     }
 }
 
-fn drain(
+fn drain_lane(
     f: &mut Factory,
     m: &mut GuestMemory,
     p: u64,
     abort: bool,
     service: &ServicesState,
-) -> Result<(), ExitReason> {
-    let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
-    let file_lane = !lane.memory_source;
-    let mut cmds = std::mem::take(&mut lane.commands);
-    lane.bytes = 0;
-    let mut hr = std::mem::take(&mut lane.first_failure);
+    through: Option<(u64, usize)>,
+) -> Result<usize, ExitReason> {
+    let (file_lane, mut cmds) = {
+        let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
+        let file_lane = !lane.memory_source;
+        let cmds = match through {
+            None => {
+                let cmds = std::mem::take(&mut lane.commands);
+                lane.bytes = 0;
+                cmds
+            }
+            Some((status, index)) => {
+                // Stop after the polled marker: every earlier command on
+                // this queue runs first, in order, so the marker can never
+                // complete past a failed or still-held earlier request,
+                // and later commands stay queued behind it.
+                let Some(position) = lane.commands.iter().position(|command| {
+                    matches!(command, Command::Marker(array, entry)
+                        if *array == status && *entry == index)
+                }) else {
+                    return Ok(0);
+                };
+                let prefix: VecDeque<Command> = lane.commands.drain(..=position).collect();
+                let copies = prefix
+                    .iter()
+                    .filter(|command| matches!(command, Command::Copy(_)))
+                    .count();
+                lane.bytes = lane.bytes.saturating_sub(copies * PENDING_REQUEST_BYTES);
+                prefix
+            }
+        };
+        (file_lane, cmds)
+    };
+    let executed = cmds.len();
+    let mut hr = std::mem::take(
+        &mut f.storage_batch
+            .queues
+            .get_mut(&p)
+            .ok_or(LIMIT)?
+            .first_failure,
+    );
     let mut input = Vec::new();
     let mut stats = DrainStats::default();
     let start = Instant::now();
@@ -219,7 +254,52 @@ fn drain(
             .ok_or(LIMIT)?
             .first_failure = hr;
     }
+    Ok(executed)
+}
+
+fn drain(
+    f: &mut Factory,
+    m: &mut GuestMemory,
+    p: u64,
+    abort: bool,
+    service: &ServicesState,
+) -> Result<(), ExitReason> {
+    drain_lane(f, m, p, abort, service, None)?;
     Ok(())
+}
+
+/// Poll-triggered late release for a batch held on an explicit-submit
+/// queue: drains every queue holding the polled status entry, but only
+/// through that entry's marker and strictly in queue order. Returns
+/// whether anything was released. A status whose marker is not queued
+/// stays pending; it is never completed past commands still held ahead
+/// of it, and commands queued after the marker are left for their own
+/// submit or poll.
+#[allow(dead_code)]
+pub(super) fn drain_held_through_status(
+    f: &mut Factory,
+    m: &mut GuestMemory,
+    status: u64,
+    index: usize,
+    service: &ServicesState,
+) -> Result<bool, ExitReason> {
+    let queues: Vec<u64> = f
+        .storage_batch
+        .queues
+        .iter()
+        .filter(|(_, lane)| {
+            lane.commands.iter().any(|command| {
+                matches!(command, Command::Marker(array, entry)
+                    if *array == status && *entry == index)
+            })
+        })
+        .map(|(queue, _)| *queue)
+        .collect();
+    let mut released = false;
+    for queue in queues {
+        released |= drain_lane(f, m, queue, false, service, Some((status, index)))? > 0;
+    }
+    Ok(released)
 }
 
 #[cfg(test)]
@@ -271,4 +351,81 @@ fn missing_marker_does_not_strand_following_status_or_event() {
         *event.lock().unwrap(),
         Waitable::Event { signaled: true, .. }
     ));
+}
+
+#[test]
+fn held_batch_releases_through_polled_marker_in_order() {
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let mut f = Factory::default();
+    let mut memory = GuestMemory::new();
+    let heap = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    memory.write_bytes(heap + 0x200, b"abcd").unwrap();
+    let copy = |destination: u64| Transfer {
+        source: Source::Memory(heap + 0x200),
+        destination,
+        input: 4,
+        output: 4,
+        zlib: false,
+        tag: 0,
+    };
+    f.storage_batch.statuses.insert(
+        2,
+        Status {
+            refs: 3,
+            identity: UNKNOWN,
+            values: vec![PENDING, PENDING],
+        },
+    );
+    f.storage_batch.queues.insert(
+        3,
+        Lane {
+            refs: 1,
+            identity: UNKNOWN,
+            capacity: 8,
+            memory_source: true,
+            priority: 0,
+            name: 0,
+            options: 1,
+            closed: false,
+            bytes: 2 * PENDING_REQUEST_BYTES,
+            first_failure: 0,
+            commands: VecDeque::from([
+                Command::Copy(copy(0xdead_0000)),
+                Command::Marker(2, 0),
+                Command::Copy(copy(heap + 0x300)),
+                Command::Marker(2, 1),
+            ]),
+        },
+    );
+    // Polling an entry nobody queued releases nothing and completes nothing.
+    assert_eq!(
+        drain_held_through_status(&mut f, &mut memory, 2, 7, &service),
+        Ok(false)
+    );
+    assert_eq!(f.storage_batch.statuses[&2].values, [PENDING, PENDING]);
+    assert_eq!(f.storage_batch.queues[&3].commands.len(), 4);
+    // Releasing through the first marker runs the earlier failed copy
+    // first: the marker reports that failure, the later copy has not run,
+    // and its marker stays pending behind it.
+    assert_eq!(
+        drain_held_through_status(&mut f, &mut memory, 2, 0, &service),
+        Ok(true)
+    );
+    assert_eq!(f.storage_batch.statuses[&2].values, [FAIL, PENDING]);
+    assert_eq!(memory.read_bytes(heap + 0x300, &mut [0u8; 4]), Ok(()));
+    assert_eq!(f.storage_batch.queues[&3].commands.len(), 2);
+    assert_eq!(f.storage_batch.queues[&3].bytes, PENDING_REQUEST_BYTES);
+    assert_eq!(f.storage_batch.queues[&3].first_failure, 0);
+    // Releasing through the second marker now runs its copy, cleanly.
+    assert_eq!(
+        drain_held_through_status(&mut f, &mut memory, 2, 1, &service),
+        Ok(true)
+    );
+    let mut written = [0u8; 4];
+    memory.read_bytes(heap + 0x300, &mut written).unwrap();
+    assert_eq!(&written, b"abcd");
+    assert_eq!(f.storage_batch.statuses[&2].values, [FAIL, 0]);
+    assert_eq!(f.storage_batch.statuses[&2].refs, 1);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+    assert_eq!(f.storage_batch.queues[&3].bytes, 0);
 }

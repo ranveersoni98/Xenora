@@ -476,6 +476,82 @@ fn cxliii_create_raw_srv_x(
             return Ok(());
         }
 
+        // PHOENIX_V79_RAW_SRV_PLACED_LINEAR0X100: placed linear-layout
+        // (0x100) texture created via CreatePlacedResourceX, viewed through
+        // the address-less Xbox RawSrvX ABI (view base word 0, dimension
+        // TEXTURE2D, explicit mip range — witness fmt41 128x72, 7 mips).
+        // Resolve the object by resource-description equality and install
+        // the same Descriptor::Srv the resource-pointer CreateSrv path
+        // installs for placed resources. Fail closed on zero/ambiguous
+        // matches (falls through to the existing rejects below).
+        if super::xg_linear_computer::experimental_xg_enabled()
+            && read32(&resource_desc, 0) == 3
+            && read64(&view_desc, 40) == 0
+            && read32(&view_desc, 0) == read32(&resource_desc, 32)
+            && read32(&view_desc, 4) == 4
+            && read32(&view_desc, 8) == 5768
+            && read32(&view_desc, 24) == 0
+            && read32(&view_desc, 28) == 0
+            && read32(&view_desc, 32) == 0
+            && read32(&view_desc, 36) == 0
+        {
+            let mut raw = [0u8; 56];
+            raw[..52].copy_from_slice(&resource_desc);
+            if super::xg_linear_computer::phoenix_v4_surface_mode(&raw) == Some(0x100) {
+                let o = objects.lock().unwrap();
+                // Placed descs are stored with [4..8] and [52..56] zeroed;
+                // compare the remaining bytes and cross-check ResourceInfo.
+                // The guest re-registers identical textures at new VAs and
+                // views each immediately after placing it (run4 witness),
+                // so ambiguity resolves to the most recently created
+                // matching object (highest handle id).
+                let mut matches = o.0.values().filter_map(|obj| {
+                    let info = obj.resource.as_ref()?;
+                    let placed = obj.cxxviii_placed_desc.as_ref()?;
+                    if info.device_ptr != a.rcx
+                        || info.dimension != ResourceDimension::Texture2D
+                        || info.format != read32(&view_desc, 0)
+                        || info.width != read64(&resource_desc, 16)
+                        || info.height != read32(&resource_desc, 24)
+                        || placed[0] != raw[0]
+                        || placed[8..52] != raw[8..52]
+                    {
+                        return None;
+                    }
+                    Some(obj.handle)
+                });
+                let handle = matches.max_by_key(|h| h.id);
+                if let Some(handle) = handle {
+                    let slot = decode_view_heap_slot(&o, state, a.rcx, a.r9)
+                        .ok_or("V79 placed RawSrvX destination")?;
+                    drop(o);
+                    state
+                        .graphics
+                        .lock()
+                        .unwrap()
+                        .create_shader_resource_view(
+                            handle,
+                            &ShaderResourceViewDesc {
+                                format: read32(&view_desc, 0),
+                                view_dimension: SrvDimension::Texture2D,
+                                most_detailed_mip: read32(&view_desc, 16),
+                                mip_levels: read32(&view_desc, 20),
+                            },
+                            CpuDescriptorHandle(a.r9),
+                        )
+                        .map_err(|_| "V79 placed RawSrvX descriptor rejected")?;
+                    eprintln!(
+                        "[PHOENIX-V79-RAW-SRV-PLACED] format={} first_mip={} mip_levels={} handle={handle:?} slot={slot:?}",
+                        read32(&view_desc, 0),
+                        read32(&view_desc, 16),
+                        read32(&view_desc, 20)
+                    );
+                    return Ok(());
+                }
+                // Zero or ambiguous matches: fall through to existing rejects.
+            }
+        }
+
         // PHOENIX_GRAPHICS_BATCH_V6: bounded R8/RGBA8 borrowed texture admission.
         // Do not interpret Texture2D union members as buffer fields.
         if matches!(read32(&resource_desc, 0), 3 | 4) {
@@ -498,12 +574,18 @@ fn cxliii_create_raw_srv_x(
                 29 | 30 | 41 | 42 | 43 | 87 | 91 => None, // PHOENIX_NATIVE_BATCH_V9: distinct typed metadata
                 _ => return Err("unsupported address texture format"),
             };
-            if mode != 0x105
+            // PHOENIX_V79_SLOT70_LINEAR0X100: phoenix_v4_surface_mode
+            // returns 0x100 for the placed linear class (fmt41 128x72/7mip
+            // witness in xg_linear_computer.rs) and the guest's Texture2D
+            // view carries MipLevels=7 at +20, not 1. Both are the measured
+            // shape; the previous 0x105/MipLevels==1 gate rejected the only
+            // placed texture this guest registers, faulting its worker.
+            if !matches!(mode, 0x100 | 0x105)
                 || read32(&view_desc, 0) != read32(&raw, 32)
                 || read32(&view_desc, 4) != if volume { 8 } else { 4 }
                 || read32(&view_desc, 8) != 5768
                 || read32(&view_desc, 16) != 0
-                || read32(&view_desc, 20) != 1
+                || !matches!(read32(&view_desc, 20), 1..=16)
                 || read32(&view_desc, 24) != 0
                 || read32(&view_desc, 28) != 0
                 || read32(&view_desc, 32) != 0
@@ -512,10 +594,36 @@ fn cxliii_create_raw_srv_x(
                 return Err("unsupported sampled texture view description");
             }
 
-            let base = read64(&view_desc, 40);
+            let mut base = read64(&view_desc, 40);
 
             let (bytes, alignment) = super::xg_linear_computer::phoenix_v4_surface_allocation(&raw)
                 .ok_or("invalid address texture allocation")?;
+
+            // PHOENIX_V79_SLOT70_LINEAR0X100_SRVBASE: placed linear views
+            // carry base=0; the guest VA is the placement registry entry
+            // for this exact (device, extent, format, mips) shape.
+            if base == 0 {
+                let device = {
+                    let o = objects.lock().unwrap();
+                    o.0.get(&a.rcx)
+                        .filter(|x| x.kind == Kind::Device)
+                        .map(|x| x.handle)
+                };
+                if let Some(device) = device {
+                    base = state
+                        .graphics
+                        .lock()
+                        .unwrap()
+                        .phoenix_v79_resolve_placed_texture_base(
+                            device,
+                            read64(&raw, 16),
+                            read32(&raw, 24),
+                            read32(&raw, 32),
+                            u32::from(read16(&raw, 30)),
+                        )
+                        .unwrap_or(0);
+                }
+            }
 
             if base == 0 || base % alignment != 0 || base.checked_add(bytes).is_none() {
                 return Err("invalid address texture backing");

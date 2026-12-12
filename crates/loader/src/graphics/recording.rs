@@ -1804,8 +1804,12 @@ impl GraphicsContext {
         address:u64, bytes:u64, width:u32, height:u32, format:u32, dimension:u32, dest:CpuDescriptorHandle,
     ) -> Result<(),GraphicsError> {
         if !self.devices.contains_key(&device) { return Err(GraphicsError::InvalidDeviceHandle); }
-        // Candidate host layout only: one 4 KiB tile, exact observed UINT shape.
-        if !matches!(dimension,3|4) || !(matches!(format,29|30|41|42|43|87|91) || (dimension==4 && format==28)) || address == 0 || address % 4096 != 0 || bytes != 4096 || width != 1 || height != 1
+        // PHOENIX_V79_TYPED_SRV_LINEAR: originally locked to the 1x1x4096
+        // singleton witness. The placed linear0x100 class (fmt41 128x72/7mip,
+        // bytes from the surface allocation, base at the Alloc2X-promised
+        // 0x100 alignment) uses the same descriptor kind; backing existence
+        // below still gates admission. The original 1x1 cases still pass.
+        if !matches!(dimension,3|4) || !(matches!(format,29|30|41|42|43|87|91) || (dimension==4 && format==28)) || address == 0 || address % 0x100 != 0 || bytes == 0 || bytes > 128*1024*1024 || width == 0 || width > 16384 || height == 0 || height > 16384
             || address.checked_add(bytes).is_none() { return Err(GraphicsError::InvalidDescriptor); }
         if !memory.cxxviii_is_physical_span(address,bytes) && memory.clxxvii_sparse_backing(address,bytes).is_none() {
             return Err(GraphicsError::InvalidDescriptor);

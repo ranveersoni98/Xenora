@@ -289,6 +289,68 @@ fn emit_fault_diagnostics(phase: &str, reason: &ExitReason, cpu: &CpuState, memo
         cpu.rip
     );
     eprintln!("{}", guest_fault_context(cpu, memory));
+    // Known crash-offset classifier (semantics ported from larp's
+    // KNOWN_ENDS table, wording adapted to Xenora): only for the main
+    // image, only for the boot-relevant RVAs below. Unknown offsets
+    // print nothing extra.
+    if let Some(main) = memory.main_image
+        && let Some(rva) = cpu.rip.checked_sub(main.base)
+        && (main.size == 0 || rva < u64::from(main.size))
+    {
+        let known: Option<(&str, &str)> = match rva {
+            0x247af2d => Some((
+                "UI render-target pool check failed after `resolution` was set to an output size this build has no pool for",
+                "remove the custom `resolution` setting (delete the resolution line from data\\7952987A\\settings.ini if present) or use the console preset's native output size for the selected profile",
+            )),
+            0x2219650 => {
+                // Gate the DLAA claim on the documented register
+                // signature; this RVA is also reached with other
+                // signatures whose cause is not established.
+                if cpu.get(Register::Rdx) == 0x882000
+                    && cpu.get(Register::Rdi) == 0x882000
+                    && cpu.get(Register::R8) == 0x10000
+                    && cpu.get(Register::Rsi) == 0x10000
+                {
+                    Some((
+                        "Series S profile has no room for native 1920x1080 DLAA (`upscaler_mode = native`): rdx=rdi=0x882000 and r8=rsi=0x10000",
+                        "lower the upscaler mode (e.g. quality/performance instead of native) or run with the Series X profile",
+                    ))
+                } else {
+                    Some((
+                        "boot-screen end reached without the DLAA register signature (rdx=rdi=0x882000, r8=rsi=0x10000), so the native-DLAA cause does not apply; cause for this signature is not established",
+                        "use the registers and caller in the guest-context line above as the report witness; do not change the upscaler mode on this address alone",
+                    ))
+                }
+            }
+            0x2237178 | 0x2237320 => Some((
+                "package mount failed: appdata0.rpf is missing, damaged or renamed, or the main executable is not in the folder of the .rpf files",
+                "keep the main executable in the same folder as appdata0.rpf and the other .rpf files and verify the package folder is complete",
+            )),
+            0x2215c35 | 0x23cf683 => Some((
+                "the title's 30-second watchdog ended the run because its main loop stood still (usually first-time pipeline compilation, stalled I/O, or a parked subsystem)",
+                "rerun (work already compiled may be reused) and compare the scheduler/thread snapshot lines around this fault to see which thread stood still",
+            )),
+            0x2279daa => Some((
+                "streaming deadlock check: paused for a scripted prestream while the stream pool was full, because the pool budget is far below what the title is sized for",
+                "restore the stream budget to the automatic/title value (never below it), or lower texture/streaming demand; check earlier budget diagnostics for a lowered budget",
+            )),
+            0x4dcbc9d => Some((
+                "default audio playback device setup failed, the title continued without an audio output, and its audio stream lock was held while an audio command buffer filled",
+                "provide a usable guest audio output device and retry; check the earlier audio setup diagnostics for the failed device activation",
+            )),
+            0x1ce6e13 | 0x29defb1 => Some((
+                "handle/resource registration/lookup sentinel: a lookup reached a handle that was not registered (its mount/registration/loading did not complete); this address alone does not prove a truncated .rpf (larp #3163 found that mapping misleading)",
+                "trace the earlier mount/registration failures in the service provenance and preceding log lines, and verify the package files needed for this lookup are present alongside the executable; do not assume file truncation from this address alone",
+            )),
+            // Unknown offset: keep existing behavior unchanged.
+            _ => None,
+        };
+        if let Some((cause, what_helps)) = known {
+            eprintln!(
+                "[guest-fault-known-end] rva={rva:#x} cause={cause} what-helps={what_helps}"
+            );
+        }
+    }
     if cpu.rip == 0 { for line in phoenix_v26_null_call(cpu, memory) { eprintln!("{line}"); } }
     let ring = crate::imports::dump_service_provenance();
     eprintln!("[service-provenance] count={}", ring.len());

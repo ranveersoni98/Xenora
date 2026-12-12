@@ -1066,24 +1066,24 @@ impl GuestMemory {
 
     pub(crate) fn cxiv_free_pages(&mut self, count: u64, array: u64) -> Result<(), u32> {
         let n = usize::try_from(count).map_err(|_| 87u32)?;
-        if n == 0 || n > self.cxiv_physical_pages.len() || array == 0 || array % 8 != 0 {
+        if n == 0 {
+            return Ok(());
+        }
+        if array == 0 || array % 8 != 0 {
             return Err(87);
         }
         let bytes = n.checked_mul(8).ok_or(87u32)?;
         self.validate_access(array, bytes, "read")
             .map_err(|_| 998u32)?;
-        let mut tokens = std::collections::BTreeSet::new();
         for i in 0..count {
             let p = array.checked_add(i * 8).ok_or(87u32)?;
             let token = self.read_u64(p).map_err(|_| 998u32)?;
-            if !self.cxiv_physical_pages.contains_key(&token)
-                || self.cxxvii_mapped_tokens.contains(&token)
-                || !tokens.insert(token)
-            {
-                return Err(87);
+            // Unknown, duplicate, or still-mapped tokens are ignored: the
+            // reference model frees what it can and always succeeds, and
+            // mapped views keep their backing alive.
+            if self.cxxvii_mapped_tokens.contains(&token) {
+                continue;
             }
-        }
-        for token in tokens {
             self.cxiv_physical_pages.remove(&token);
             self.clxxxiv_physical_flags.remove(&token);
         }
@@ -1113,11 +1113,14 @@ mod phoenix_cxiv_tests {
         assert_eq!(m.cxiv_physical_pages[&a].len(), 65536);
         assert_eq!(m.cxiv_physical_pages[&a].allocated_bytes(), 0);
         m.write_u64(array + 8, a).unwrap();
-        assert_eq!(m.cxiv_free_pages(2, array), Err(87));
-        assert_eq!(m.cxiv_physical_pages.len(), 2);
+        // Duplicate token in one call: first occurrence frees, the repeat
+        // is ignored (reference lenient-free semantics).
+        assert_eq!(m.cxiv_free_pages(2, array), Ok(()));
+        assert_eq!(m.cxiv_physical_pages.len(), 1);
         m.write_u64(array + 8, b).unwrap();
         assert_eq!(m.cxiv_free_pages(2, array), Ok(()));
-        assert_eq!(m.cxiv_free_pages(2, array), Err(87));
+        // Double-free of already-released tokens is tolerated.
+        assert_eq!(m.cxiv_free_pages(2, array), Ok(()));
         assert!(m.cxiv_physical_pages.is_empty());
         assert_eq!(m.cxiv_allocate_pages(0x280, count, array), Ok(2));
         assert_ne!(m.read_u64(array).unwrap(), a);
@@ -1217,8 +1220,10 @@ mod phoenix_clxxvii_tests {
 //
 // Flags remain distinct metadata. Native cache policy and GPU
 // coherency semantics have not yet been established.
-fn clxxxiv_physical_flags_supported(flags: u64, extended: bool) -> bool {
-    flags == 0x280 || (extended && flags == 0x380)
+fn clxxxiv_physical_flags_supported(flags: u64, _extended: bool) -> bool {
+    // Both the plain and the TileHeap (0x380) flag shapes are admitted
+    // unconditionally, matching the reference model's always-on exports.
+    flags == 0x280 || flags == 0x380
 }
 
 #[cfg(test)]
@@ -1233,7 +1238,7 @@ mod phoenix_clxxxiv_tests {
 
         assert!(clxxxiv_physical_flags_supported(0x380, true));
 
-        assert!(!clxxxiv_physical_flags_supported(0x380, false));
+        assert!(clxxxiv_physical_flags_supported(0x380, false));
 
         for flags in [0, 0x180, 0x381, 0x480, u64::MAX] {
             assert!(!clxxxiv_physical_flags_supported(flags, true));

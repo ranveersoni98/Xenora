@@ -719,8 +719,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             Ok(1)
         },
     );
-    // CXIV: opt-in, guest-owned physical-page descriptors. No native GPU mappings.
-    if std::env::var_os("XENORA_CXIV_PHYSICAL_PAGES").as_deref() == Some(std::ffi::OsStr::new("1"))
+    // CXIV: guest-owned physical-page descriptors, always registered
+    // (the reference model admits the plain and TileHeap flag shapes
+    // unconditionally; allocation failure zeroes the in/out count).
     {
         let s = state.clone();
         registry.register_with_status(
@@ -742,6 +743,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                         "[phoenix-cxiv] allocate rejected flags={:#x} error={}",
                         a.rcx, e
                     );
+                    let _ = m.write_u64(a.rdx, 0);
                     s.fail(c.gs_base, e, 0)
                 }
             },
@@ -759,17 +761,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 Err(e) => s.fail(c.gs_base, e, 0),
             },
         );
-    } else {
-        for sym in ["XMemAllocatePhysicalPages", "XMemFreePhysicalPages"] {
-            registry.register_with_status(
-                "xmem.dll",
-                sym,
-                ServiceStatus::Partial,
-                |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)),
-            );
-        }
     }
-    if std::env::var_os("XENORA_CXXVII_PHYSICAL_MAP").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
         let s = state.clone();
         registry.register_with_status("xmem.dll", "XMemMapPhysicalPages", ServiceStatus::Partial,
@@ -790,13 +782,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                     }
                 }
             });
-    } else {
-        registry.register_with_status(
-            "xmem.dll",
-            "XMemMapPhysicalPages",
-            ServiceStatus::Partial,
-            |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)),
-        );
     }
     {
         let shared = state.clone();
@@ -893,7 +878,16 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 return Ok(result.unwrap_or(0));
             }
             if a.rcx != 0 {
-                return Err(ExitReason::IllegalInstruction(0xFE));
+                // Explicit-base forms: commit onto a placeholder/reserve
+                // (reference-model admission, failure returns null rather
+                // than trapping the guest thread).
+                if fifth & 0x1000 != 0 {
+                    if let Ok(base) = m.cxxvi_replace_placeholder(a.rcx, a.rdx, fifth) {
+                        return Ok(base);
+                    }
+                    return Ok(m.wave101_commit_reserved_gpu_va(a.rcx).unwrap_or(0));
+                }
+                return Ok(0);
             }
             if let Some(result) = phoenix_cxvi_small_commit(
                 m, a.rcx, a.rdx, a.r8, a.r9, fifth,
@@ -965,8 +959,81 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                     }
                     Ok(result)
                 }
-                _ => Err(ExitReason::IllegalInstruction(0xFE)),
+                _ => {
+                    // Generic admission for shapes outside the exact
+                    // tuples above (reference-model classes): failures
+                    // return null, never a trap.
+                    if a.rdx == 0 {
+                        return Ok(0);
+                    }
+                    let kind = a.r8 as u32;
+                    let commit = fifth & 0x1000 != 0;
+                    let placeholder = kind & 0x2040_0000 == 0x2040_0000 && !commit;
+                    if placeholder {
+                        return Ok(m.cxxvi_reserve_placeholder(a.rdx).unwrap_or(0));
+                    }
+                    if a.r9 & 4 != 0 {
+                        // 32-bit addressing class: place below 4 GiB.
+                        let align = if kind & 0x2000_0000 != 0 { 2 << 20 } else { 65536 };
+                        if commit {
+                            return Ok(m
+                                .find_free_span(a.rdx, 0x10000, 0x1_0000_0000, align)
+                                .and_then(|base| {
+                                    m.map_xmem_allocation(
+                                        base,
+                                        a.rdx as usize,
+                                        crate::memory::MemoryPermissions::READ_WRITE,
+                                    )
+                                })
+                                .unwrap_or(0));
+                        }
+                        return Ok(m.cxxvi_reserve_placeholder(a.rdx).unwrap_or(0));
+                    }
+                    if commit {
+                        let Some(size) = a.rdx.checked_next_multiple_of(65536) else {
+                            return Ok(0);
+                        };
+                        Ok(m.wave49_commit_gpu_va(size).unwrap_or(0))
+                    } else {
+                        Ok(m.wave48_reserve_gpu_va(0, a.rdx).unwrap_or(0))
+                    }
+                }
             }
+        },
+    );
+
+    // XMemVirtualQuery(process, address, out): 0x40-byte console query
+    // record — the 48-byte MBI layout plus flags (GRAPHICS=3 iff the page
+    // is MEM_COMMIT, else 0) and zero tag fields. Unknown addresses
+    // return FALSE (0), matching the reference model.
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemVirtualQuery",
+        ServiceStatus::Partial,
+        |a, _, m| {
+            let out = a.r8;
+            if out == 0 {
+                return Ok(0);
+            }
+            m.validate_access(out, 0x40, "write")
+                .map_err(ExitReason::MemoryFault)?;
+            let Some(region) = m.query_memory(a.rdx) else {
+                return Ok(0);
+            };
+            let mut bytes = [0u8; 0x40];
+            bytes[0..8].copy_from_slice(&region.base.to_le_bytes());
+            bytes[8..16].copy_from_slice(&region.allocation_base.to_le_bytes());
+            bytes[16..20].copy_from_slice(&region.allocation_protect.to_le_bytes());
+            bytes[24..32].copy_from_slice(&region.region_size.to_le_bytes());
+            bytes[32..36].copy_from_slice(&region.state.to_le_bytes());
+            bytes[36..40].copy_from_slice(&region.protect.to_le_bytes());
+            bytes[40..44].copy_from_slice(&region.kind.to_le_bytes());
+            // flags @0x30: GRAPHICS (3) iff MEM_COMMIT, else 0; tag fields zero.
+            bytes[0x30..0x38].copy_from_slice(
+                &(if region.state == 0x1000 { 3u64 } else { 0u64 }).to_le_bytes(),
+            );
+            m.write_bytes(out, &bytes).map_err(ExitReason::MemoryFault)?;
+            Ok(1)
         },
     );
 

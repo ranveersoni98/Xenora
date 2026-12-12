@@ -519,15 +519,18 @@ fn dxil_method(
     let device = list_device(&o, a.rcx).ok_or(FAULT)?;
     match name {
         "ListDxilPipeline" => {
-            let p =
-                o.0.get(&a.rdx)
+            let (kind, handle, dxil_pipeline) = {
+                let p = o
+                    .0
+                    .get(&a.rdx)
                     .filter(|x| {
                         matches!(x.kind, Kind::DxilPipeline | Kind::Rdna2Pipeline)
                             && x.parent == Some(device)
                     })
                     .ok_or(FAULT)?;
-            if p.kind == Kind::Rdna2Pipeline {
-                let handle = p.handle;
+                (p.kind, p.handle, p.dxil_pipeline)
+            };
+            if kind == Kind::Rdna2Pipeline {
                 o.0.get_mut(&a.rcx).unwrap().dxil_mode = false;
                 state
                     .graphics
@@ -537,7 +540,21 @@ fn dxil_method(
                     .map_err(|_| FAULT)?;
                 return Ok(0);
             }
-            let id = p.dxil_pipeline.ok_or(FAULT)?;
+            // Deferred (recorded, uncompiled) pipeline: drop the bind
+            // instead of trapping the guest. Nothing is recorded for
+            // this list, so its draws drop this frame (larp drops
+            // draws against uncompiled pipelines the same way) and
+            // the guest keeps running.
+            let Some(id) = dxil_pipeline else {
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                    eprintln!(
+                        "[SLOT86-DEFERRED-BIND] list={:#x} pipeline={:#x} dropped",
+                        a.rcx, a.rdx
+                    );
+                }
+                o.0.get_mut(&a.rcx).unwrap().dxil_mode = false;
+                return Ok(0);
+            };
             o.0.get_mut(&a.rcx).unwrap().dxil_mode = true;
             state
                 .graphics

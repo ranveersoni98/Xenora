@@ -2268,27 +2268,25 @@ mod sampler_tests {
 // PHOENIX_FIRST_LIGHT_V18
 
 // PHOENIX_V44_FORMATS: render-target formats the V44 explicit closure may
-// prepare. `PreparedRenderTargetFormat::from_dxgi` also admits 26 and 65,
-// which are excluded here: 65 (A8_UNORM) stores the alpha component in
-// D3D12, but the Metal R8Unorm storage it maps to selects the red
-// component for both fragment output and clear; 26 (R11G11B10_FLOAT) has
-// alpha-less blending semantics that are not yet verified against guest
-// blend state. The loader gate in phoenix_v44_graphics.rs admits this
-// same set; this rejection is the runner-side contract if that gate
-// widens further. Draw and readback for the admitted formats need no
-// other runner change: the closure already prepares the exact format
-// and `render_with_resource_bindings` returns native-format bytes.
+// prepare. `PreparedRenderTargetFormat::from_dxgi` also admits 26, which is
+// excluded here: 26 (R11G11B10_FLOAT) has alpha-less blending semantics that
+// are not yet verified against guest blend state. 65 (A8_UNORM) is admitted
+// because Metal has an exact A8Unorm format (alpha-only, one byte per texel),
+// so the guest's alpha masks/coverage targets keep their D3D12 meaning rather
+// than being redirected into a red channel.
+// The loader gate in phoenix_v44_parts/impl_v44.rs admits this same set; this
+// rejection is the runner-side contract if that gate widens further. Draw and
+// readback for the admitted formats need no other runner change: the closure
+// already prepares the exact format and `render_with_resource_bindings`
+// returns native-format bytes.
 fn phoenix_v44_render_target_format(
     color: u32,
 ) -> Result<xenora_metal::PreparedRenderTargetFormat, GraphicsError> {
     match color {
-        28 | 87 | 10 | 24 | 29 | 61 | 91 => {
+        28 | 87 | 10 | 24 | 29 | 61 | 65 | 91 => {
             xenora_metal::PreparedRenderTargetFormat::from_dxgi(color)
                 .ok_or(GraphicsError::InvalidDescriptor)
         }
-        65 => Err(GraphicsError::Unsupported(
-            "V44 A8_UNORM render target: Metal R8 storage selects red, not alpha",
-        )),
         26 => Err(GraphicsError::Unsupported(
             "V44 R11G11B10_FLOAT render target: alpha-less blend semantics unverified",
         )),
@@ -2382,6 +2380,7 @@ fn phoenix_v44_render_target_format_subset() {
         (24, F::Rgb10A2Unorm),
         (29, F::Rgba8Srgb),
         (61, F::R8Unorm),
+        (65, F::A8Unorm),
         (91, F::Bgra8Srgb),
     ] {
         assert_eq!(
@@ -2390,7 +2389,7 @@ fn phoenix_v44_render_target_format_subset() {
             "dxgi {dxgi}"
         );
     }
-    for dxgi in [65, 26] {
+    for dxgi in [26] {
         assert!(
             matches!(
                 phoenix_v44_render_target_format(dxgi),

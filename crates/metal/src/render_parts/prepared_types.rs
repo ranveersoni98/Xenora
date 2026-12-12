@@ -5,6 +5,10 @@ pub enum PreparedRenderTargetFormat {
     Bgra8Unorm,
     Rgba16Float,
     R8Unorm,
+    /// `DXGI_FORMAT_A8_UNORM`: one channel, and D3D12 render-target writes
+    /// land in **alpha**. Metal's `A8Unorm` has the identical layout, so the
+    /// guest's alpha-only masks/coverage targets keep their meaning.
+    A8Unorm,
     Rgba8Srgb,
     Bgra8Srgb,
     Rgb10A2Unorm,
@@ -15,7 +19,7 @@ impl PreparedRenderTargetFormat {
     pub const fn phoenix_v366_bpp(self) -> usize {
         match self {
             Self::Rgba16Float => 8,
-            Self::R8Unorm => 1,
+            Self::R8Unorm | Self::A8Unorm => 1,
             _ => 4,
         }
     }
@@ -26,7 +30,8 @@ impl PreparedRenderTargetFormat {
             28 => Some(Self::Rgba8Unorm),
             87 => Some(Self::Bgra8Unorm),
             10 => Some(Self::Rgba16Float),
-            61 | 65 => Some(Self::R8Unorm),
+            61 => Some(Self::R8Unorm),
+            65 => Some(Self::A8Unorm),
             29 => Some(Self::Rgba8Srgb),
             91 => Some(Self::Bgra8Srgb),
             24 => Some(Self::Rgb10A2Unorm),
@@ -41,6 +46,7 @@ impl PreparedRenderTargetFormat {
             Self::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
             Self::Rgba16Float => MTLPixelFormat::RGBA16Float,
             Self::R8Unorm => MTLPixelFormat::R8Unorm,
+            Self::A8Unorm => MTLPixelFormat::A8Unorm,
             Self::Rgba8Srgb => MTLPixelFormat::RGBA8Unorm_sRGB,
             Self::Bgra8Srgb => MTLPixelFormat::BGRA8Unorm_sRGB,
             Self::Rgb10A2Unorm => MTLPixelFormat::RGB10A2Unorm,

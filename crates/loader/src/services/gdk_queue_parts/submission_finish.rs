@@ -35,6 +35,13 @@ impl CallbackTask for ChainTask {
                 }
             }
         }
+        while let Some((_, _, kind)) = self.remaining.front()
+            && kind
+                .as_ref()
+                .is_some_and(|kind| schedule_work_stale(&self.state, kind))
+        {
+            self.remaining.pop_front();
+        }
         if let Some((entry, args, kind)) = self.remaining.pop_front() {
             self.current_kind = kind;
             return Ok(CallbackStep::Call { entry, args });
@@ -45,6 +52,18 @@ impl CallbackTask for ChainTask {
         }
         Ok(CallbackStep::Return(self.return_value))
     }
+}
+
+/// A scheduled DoWork item is stale when its operation generation no longer
+/// matches the operation now living at the block address (or the operation
+/// is already complete). Stale items are dropped without invoking the
+/// provider, as a scheduled-work closure that finds its call gone does.
+fn schedule_work_stale(state: &ServicesState, kind: &CallbackKind) -> bool {
+    matches!(
+        kind,
+        CallbackKind::XAsyncScheduleWork { block, generation }
+            if !super::xasync::scheduled_work_is_current(state, *block, *generation)
+    )
 }
 
 pub(super) fn finish_submission(
@@ -60,6 +79,13 @@ pub(super) fn finish_submission(
         .collect();
     if let Some((entry, args, kind)) = outcome.immediate {
         remaining.push_back((entry, args, Some(kind)));
+    }
+    while let Some((_, _, kind)) = remaining.front()
+        && kind
+            .as_ref()
+            .is_some_and(|kind| schedule_work_stale(state, kind))
+    {
+        remaining.pop_front();
     }
     if let Some((entry, args, kind)) = remaining.pop_front() {
         return Ok(CallbackStart::Call {
@@ -154,6 +180,52 @@ pub(crate) fn pump_serialized_callback(
     let Some((owner, port, callback)) = item else {
         return Ok(());
     };
+    if let CallbackKind::XAsyncScheduleWork { block, generation } = callback.kind {
+        let current = super::xasync::scheduled_work_is_current(state, block, generation);
+        if !current || callback.callback.cancelled {
+            let now_ticks = state.clock.performance_count();
+            {
+                let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+                queues.callback_returned(
+                    ReadyCallback {
+                        owner,
+                        port,
+                        termination: callback.termination,
+                        kind: callback.kind,
+                        callback: callback.callback,
+                        invoke_args: callback.invoke_args,
+                    },
+                    Instant::now(),
+                    Some(now_ticks),
+                );
+            }
+            if current
+                && let Some(outcome) =
+                    super::xasync::complete_from_run(state, parent_teb, memory, block, E_ABORT)?
+                && let Some((entry, args, kind)) = outcome.immediate
+            {
+                let _ = spawn_pool_worker(state, parent_teb, memory, 0, 1, entry, args, kind)?;
+            }
+            if current
+                && let Some((entry, args)) =
+                    super::xasync::provider_cleanup_call(state, memory, block)?
+            {
+                let _ = spawn_pool_worker(
+                    state,
+                    parent_teb,
+                    memory,
+                    0,
+                    1,
+                    entry,
+                    args,
+                    CallbackKind::Standard,
+                )?;
+            }
+            state.gdk_queue_changed.notify_all();
+            state.hooks.signal();
+            return Ok(());
+        }
+    }
     if let CallbackKind::XAsyncRunWork { block } = callback.kind
         && callback.callback.cancelled
     {

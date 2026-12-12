@@ -101,17 +101,20 @@ impl QueueHandles {
 
     /// XAsync queues the completion callback on the completion port with
     /// the async block as its argument, as XAsyncCompletionRoutine takes it.
+    /// Every port mode accepts the submission; the mode then decides how it
+    /// runs (guest dispatch for Manual, a pool worker for ThreadPool and
+    /// Serialized through the pump), exactly as a submission through one of
+    /// those ports would. Refusing non-Manual ports here made native
+    /// completions fail outright on the default ThreadPool process queue
+    /// whenever the block named a completion routine.
     pub(super) fn schedule_completion(
         &mut self,
         block: u64,
         handle: u64,
         entry: u64,
     ) -> Result<(), u32> {
-        let Some(queue) = self.queues.get(&handle) else {
+        if !self.queues.contains_key(&handle) {
             return Err(ERROR_INVALID_HANDLE);
-        };
-        if queue.modes[1] != MANUAL {
-            return Err(ERROR_NOT_SUPPORTED);
         }
         let callback = ScheduledCallback {
             owner: 0,

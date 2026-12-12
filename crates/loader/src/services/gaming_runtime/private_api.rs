@@ -23,7 +23,7 @@
 //!
 //! `QueryApiImpl` is a class factory. `xgameruntime.lib`'s thunks pass the
 //! class id as the interface id too, then call one vtable slot with the
-//! function's own arguments after `this`. This module serves two classes:
+//! function's own arguments after `this`. This module serves six classes:
 //! `XThreadingImpl`, because Xenora already implements the documented
 //! `XAsync` and `XTaskQueue` functions that class declares, and the user
 //! class, whose implemented slots alias the named `XUser*` exports Xenora
@@ -32,7 +32,15 @@
 //! matters even though only part of it is implemented: slots without a named
 //! export answer `E_NOTIMPL` (error-complete) except the pure compare,
 //! change-event registration, and a state-validated `XUserGetState`, which
-//! are answered locally from Xenora's own user state. Every other class is
+//! are answered locally from Xenora's own user state. The storage class
+//! answers its folder (the synthetic guest drive root), space info (the
+//! synthetic offline quota, all free) and prompt-for-space (granted at
+//! once); the package class reports the running package installed
+//! (progress launchable+completed, chunk availability Ready, chunk
+//! installation completing immediately); the networking class answers
+//! offline (preferred UDP port, unreachable security service, fixed
+//! connectivity hint); the display HDR class answers SDR-disabled.
+//! Every other class is
 //! refused with `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`, which is what the
 //! measured compatible implementation answers, and no interface version,
 //! platform identity, account or entitlement is invented.
@@ -77,6 +85,82 @@ const MAX_MESSAGE: usize = 1024;
 const MAX_REPORTS: usize = 64;
 const THREADING_VTABLE_SLOTS: usize = 31;
 const USER_VTABLE_SLOTS: usize = 35;
+const STORAGE_VTABLE_SLOTS: usize = 9;
+const PACKAGE_VTABLE_SLOTS: usize = 42;
+const E_NOT_SUFFICIENT_BUFFER: u64 = 0x8007_007A;
+
+/// Persistent-local-storage provider class and its interface ids (main and
+/// the older v1 the guest may still ask for). Public GDK thunk-table facts.
+const STORAGE_CLASS: [u8; 16] = [
+    0xd4, 0xf4, 0xfa, 0xf4, 0x04, 0x2d, 0xce, 0x4f, 0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84,
+];
+const STORAGE_IID: [u8; 16] = [
+    0x0c, 0xe1, 0xa4, 0x41, 0x7e, 0x5a, 0xd9, 0x41, 0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6,
+];
+const STORAGE_IID_V1: [u8; 16] = [
+    0xdf, 0x11, 0x94, 0xd2, 0x94, 0x07, 0x53, 0x45, 0x8b, 0x27, 0x95, 0xfc, 0x02, 0xd0, 0xf7, 0x5d,
+];
+
+/// Package provider class and the interface current titles ask for.
+const PACKAGE_CLASS: [u8; 16] = [
+    0x16, 0x60, 0x40, 0xaf, 0x50, 0xe8, 0xa8, 0x4a, 0xa8, 0x8d, 0x2f, 0x3d, 0xcb, 0x9d, 0xac, 0x7e,
+];
+const PACKAGE_IID: [u8; 16] = [
+    0x6e, 0x55, 0x9d, 0x0b, 0x70, 0xab, 0xf4, 0x43, 0xba, 0xa0, 0x99, 0x99, 0xac, 0x4c, 0xb0, 0x40,
+];
+
+/// Registration keys for the storage/package slot services; same rule as
+/// `SLOTS`: internal only, never a loadable guest module.
+const STORAGE_SLOTS: &str = "xenora-gdk-storage-interface-slots.dll";
+const PACKAGE_SLOTS: &str = "xenora-gdk-package-interface-slots.dll";
+
+/// Synthetic offline folder for persistent local storage and the package
+/// mount: the root of Xenora's synthetic guest drive. Titles keep only the
+/// drive name from this path and build their own subpaths under it.
+const GUEST_DRIVE_ROOT: &str = "C:\\";
+/// Offline persistent-local-storage quota cap reported to the guest. This
+/// is Xenora's synthetic session model, not a console hardware figure.
+const PLS_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Installed size reported for the running package: the title is running,
+/// so it is by construction fully installed. Large constant, not a census.
+const PACKAGE_INSTALLED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// The one synthetic installation-monitor handle this session hands out.
+const MONITOR_TOKEN: u64 = 1;
+/// Stable synthetic package identifier for the running session ("XENO" as
+/// eight hex digits). Xenora has no package manifest title id; this value
+/// is our own session identifier and round-trips consistently through this
+/// surface only. It is not a real title id.
+const SYNTHETIC_PACKAGE_IDENTIFIER: &str = "58454e4f";
+
+/// Networking provider class and the interface current titles ask for.
+/// Measured in the title's startup queries; the offline model below
+/// follows the documented shapes (stack up, nothing reachable).
+const NETWORKING_CLASS: [u8; 16] = [
+    0x07, 0x69, 0xe5, 0x37, 0x10, 0x2f, 0xe8, 0x41, 0xb7, 0x2f, 0x36, 0xed, 0xb1, 0x85, 0x33, 0x1a,
+];
+const NETWORKING_IID: [u8; 16] = [
+    0xb2, 0x46, 0x23, 0xbf, 0xaf, 0x39, 0x58, 0x46, 0xb5, 0xea, 0x44, 0x71, 0x3c, 0x7e, 0x83, 0xb3,
+];
+const NETWORKING_VTABLE_SLOTS: usize = 18;
+/// `HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE)`: what needs the service.
+const NET_UNREACHABLE: u64 = 0x8007_04cf;
+/// The documented default preferred local UDP multiplayer port.
+const NET_UDP_PORT: u16 = 3074;
+
+/// Display HDR provider class and its interface id (measured startup
+/// query). Xenora presents SDR, so the HDR slot answers "disabled".
+const DISPLAY_HDR_CLASS: [u8; 16] = [
+    0x74, 0xfe, 0xf0, 0x03, 0xd9, 0xfd, 0x5c, 0x4e, 0xb6, 0x30, 0xf9, 0x33, 0x9c, 0x47, 0xac, 0xc5,
+];
+const DISPLAY_HDR_IID: [u8; 16] = [
+    0x70, 0x76, 0xf0, 0x35, 0x6e, 0x70, 0xfb, 0x4b, 0x94, 0x76, 0x09, 0x07, 0x98, 0xc5, 0xeb, 0xf3,
+];
+const DISPLAY_VTABLE_SLOTS: usize = 5;
+
+/// Registration keys for the networking/display slot services; same rule
+/// as `SLOTS`: internal only, never a loadable guest module.
+const NETWORKING_SLOTS: &str = "xenora-gdk-networking-interface-slots.dll";
+const DISPLAY_SLOTS: &str = "xenora-gdk-display-interface-slots.dll";
 
 /// The user provider's class id and its main interface id. The thunks pass
 /// the class id as the interface id too (as with `XThreadingImpl`); the main
@@ -219,7 +303,7 @@ const USER_ALIASES: [(&str, u8); 7] = [
 /// User slots that alias a same-named export only when a session registration
 /// provides one (their state belongs to the user services); absent the
 /// export they are error-complete stubs.
-const USER_OPTIONAL_ALIASES: [(&str, u8); 7] = [
+const USER_OPTIONAL_ALIASES: [(&str, u8); 9] = [
     ("XUserGetMaxUsers", 1),
     ("XUserFindUserByLocalId", 2),
     ("XUserFindUserById", 2),
@@ -227,6 +311,8 @@ const USER_OPTIONAL_ALIASES: [(&str, u8); 7] = [
     ("XUserGetState", 2),
     ("XUserGetAgeGroup", 2),
     ("XUserCheckPrivilege", 5),
+    ("XUserResolvePrivilegeWithUiAsync", 4),
+    ("XUserResolvePrivilegeWithUiResult", 1),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,16 +337,35 @@ struct VtableState {
     address: Option<u64>,
 }
 
+/// The interface classes `QueryApiImpl` serves in this module.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InterfaceClass {
+    Threading,
+    User,
+    Storage,
+    Package,
+    Networking,
+    Display,
+}
+
 #[derive(Default)]
 struct Inner {
     refs: u32,
     request: Option<InitRequest>,
     objects: BTreeSet<u64>,
     user_objects: BTreeSet<u64>,
+    storage_objects: BTreeSet<u64>,
+    package_objects: BTreeSet<u64>,
+    networking_objects: BTreeSet<u64>,
+    display_objects: BTreeSet<u64>,
     heap: Option<u64>,
     next_serial: u32,
     threading: VtableState,
     user: VtableState,
+    storage: VtableState,
+    package: VtableState,
+    networking: VtableState,
+    display: VtableState,
     reports: VecDeque<ErrorRecord>,
     // Weak so a state-validated user slot (XUserGetState) can read the live
     // user table without a strong cycle back into this provider.
@@ -284,17 +389,23 @@ impl Inner {
     fn allocate(
         &mut self,
         memory: &mut GuestMemory,
-        user_class: bool,
+        class: InterfaceClass,
     ) -> Result<Option<u64>, ExitReason> {
-        let live = if user_class {
-            self.user_objects.len()
-        } else {
-            self.objects.len()
+        let live = match class {
+            InterfaceClass::Threading => self.objects.len(),
+            InterfaceClass::User => self.user_objects.len(),
+            InterfaceClass::Storage => self.storage_objects.len(),
+            InterfaceClass::Package => self.package_objects.len(),
+            InterfaceClass::Networking => self.networking_objects.len(),
+            InterfaceClass::Display => self.display_objects.len(),
         };
-        let bound = if user_class {
-            self.user.vtable.len() == USER_VTABLE_SLOTS
-        } else {
-            self.threading.vtable.len() == THREADING_VTABLE_SLOTS
+        let bound = match class {
+            InterfaceClass::Threading => self.threading.vtable.len() == THREADING_VTABLE_SLOTS,
+            InterfaceClass::User => self.user.vtable.len() == USER_VTABLE_SLOTS,
+            InterfaceClass::Storage => self.storage.vtable.len() == STORAGE_VTABLE_SLOTS,
+            InterfaceClass::Package => self.package.vtable.len() == PACKAGE_VTABLE_SLOTS,
+            InterfaceClass::Networking => self.networking.vtable.len() == NETWORKING_VTABLE_SLOTS,
+            InterfaceClass::Display => self.display.vtable.len() == DISPLAY_VTABLE_SLOTS,
         };
         if live >= OBJECT_LIMIT || !bound {
             return Ok(None);
@@ -302,10 +413,13 @@ impl Inner {
         let Some(heap) = self.heap(memory) else {
             return Ok(None);
         };
-        let state = if user_class {
-            &mut self.user
-        } else {
-            &mut self.threading
+        let state = match class {
+            InterfaceClass::Threading => &mut self.threading,
+            InterfaceClass::User => &mut self.user,
+            InterfaceClass::Storage => &mut self.storage,
+            InterfaceClass::Package => &mut self.package,
+            InterfaceClass::Networking => &mut self.networking,
+            InterfaceClass::Display => &mut self.display,
         };
         if state.address.is_none() {
             let size = state.vtable.len() * 8;
@@ -337,10 +451,25 @@ impl Inner {
             return Err(ExitReason::MemoryFault(error));
         }
         self.next_serial = self.next_serial.wrapping_add(1);
-        if user_class {
-            self.user_objects.insert(address);
-        } else {
-            self.objects.insert(address);
+        match class {
+            InterfaceClass::Threading => {
+                self.objects.insert(address);
+            }
+            InterfaceClass::User => {
+                self.user_objects.insert(address);
+            }
+            InterfaceClass::Storage => {
+                self.storage_objects.insert(address);
+            }
+            InterfaceClass::Package => {
+                self.package_objects.insert(address);
+            }
+            InterfaceClass::Networking => {
+                self.networking_objects.insert(address);
+            }
+            InterfaceClass::Display => {
+                self.display_objects.insert(address);
+            }
         }
         Ok(Some(address))
     }
@@ -380,16 +509,27 @@ fn write_reference_count(
 }
 
 fn owned(inner: &Arc<Mutex<Inner>>, object: u64) -> bool {
-    let inner = inner.lock().expect("private runtime objects");
-    inner.objects.contains(&object) || inner.user_objects.contains(&object)
+    class_of(inner, object).is_some()
 }
 
-fn is_user_object(inner: &Arc<Mutex<Inner>>, object: u64) -> bool {
-    inner
-        .lock()
-        .expect("private runtime objects")
-        .user_objects
-        .contains(&object)
+/// Which served class an object belongs to, if this module allocated it.
+fn class_of(inner: &Arc<Mutex<Inner>>, object: u64) -> Option<InterfaceClass> {
+    let inner = inner.lock().expect("private runtime objects");
+    if inner.objects.contains(&object) {
+        Some(InterfaceClass::Threading)
+    } else if inner.user_objects.contains(&object) {
+        Some(InterfaceClass::User)
+    } else if inner.storage_objects.contains(&object) {
+        Some(InterfaceClass::Storage)
+    } else if inner.package_objects.contains(&object) {
+        Some(InterfaceClass::Package)
+    } else if inner.networking_objects.contains(&object) {
+        Some(InterfaceClass::Networking)
+    } else if inner.display_objects.contains(&object) {
+        Some(InterfaceClass::Display)
+    } else {
+        None
+    }
 }
 
 /// Validate the interface object before a shared named-export handler runs.
@@ -513,7 +653,14 @@ fn uninitialize(inner: &Arc<Mutex<Inner>>) -> u64 {
 
 fn dll_can_unload(inner: &Arc<Mutex<Inner>>) -> u64 {
     let inner = inner.lock().expect("private runtime state");
-    if inner.refs == 0 && inner.objects.is_empty() {
+    if inner.refs == 0
+        && inner.objects.is_empty()
+        && inner.user_objects.is_empty()
+        && inner.storage_objects.is_empty()
+        && inner.package_objects.is_empty()
+        && inner.networking_objects.is_empty()
+        && inner.display_objects.is_empty()
+    {
         S_OK
     } else {
         S_FALSE
@@ -585,20 +732,40 @@ fn query_api_impl(
         read_guid(memory, args.rdx)?
     };
     memory.write_u64(output, 0).map_err(fault)?;
-    let (user_class, served_name) = if class == THREADING_CLASS {
-        (false, "XThreadingImpl")
+    let (served_class, served_name) = if class == THREADING_CLASS {
+        (InterfaceClass::Threading, "XThreadingImpl")
     } else if class == USER_CLASS {
-        (true, "XUserImpl")
+        (InterfaceClass::User, "XUserImpl")
+    } else if class == STORAGE_CLASS {
+        (InterfaceClass::Storage, "XPersistentLocalStorageImpl")
+    } else if class == PACKAGE_CLASS {
+        (InterfaceClass::Package, "XPackageImpl")
+    } else if class == NETWORKING_CLASS {
+        (InterfaceClass::Networking, "XNetworkingImpl")
+    } else if class == DISPLAY_HDR_CLASS {
+        (InterfaceClass::Display, "XDisplayHdrImpl")
     } else {
         trace(format_args!(
             "api=QueryApiImpl class={class:02x?} iid={iid:02x?} result=not-supported"
         ));
         return Ok(ERROR_NOT_SUPPORTED);
     };
-    let known_iid = if user_class {
-        iid == USER_CLASS || iid == USER_IID || iid == IID_UNKNOWN
-    } else {
-        iid == THREADING_CLASS || iid == IID_UNKNOWN
+    let known_iid = match served_class {
+        InterfaceClass::Threading => iid == THREADING_CLASS || iid == IID_UNKNOWN,
+        InterfaceClass::User => iid == USER_CLASS || iid == USER_IID || iid == IID_UNKNOWN,
+        InterfaceClass::Storage => {
+            iid == STORAGE_CLASS
+                || iid == STORAGE_IID
+                || iid == STORAGE_IID_V1
+                || iid == IID_UNKNOWN
+        }
+        InterfaceClass::Package => iid == PACKAGE_CLASS || iid == PACKAGE_IID || iid == IID_UNKNOWN,
+        InterfaceClass::Networking => {
+            iid == NETWORKING_CLASS || iid == NETWORKING_IID || iid == IID_UNKNOWN
+        }
+        InterfaceClass::Display => {
+            iid == DISPLAY_HDR_CLASS || iid == DISPLAY_HDR_IID || iid == IID_UNKNOWN
+        }
     };
     if !known_iid {
         trace(format_args!(
@@ -607,7 +774,7 @@ fn query_api_impl(
         return Ok(E_NOINTERFACE);
     }
     let mut inner = inner.lock().expect("private runtime state");
-    match inner.allocate(memory, user_class)? {
+    match inner.allocate(memory, served_class)? {
         Some(object) => {
             memory.write_u64(output, object).map_err(fault)?;
             trace(format_args!(
@@ -640,10 +807,24 @@ fn query_interface(
     if !owned(inner, object) {
         return Ok(E_INVALIDARG);
     }
-    let known_iid = if is_user_object(inner, object) {
-        iid == USER_CLASS || iid == USER_IID || iid == IID_UNKNOWN
-    } else {
-        iid == THREADING_CLASS || iid == IID_UNKNOWN
+    let known_iid = match class_of(inner, object) {
+        Some(InterfaceClass::User) => iid == USER_CLASS || iid == USER_IID || iid == IID_UNKNOWN,
+        Some(InterfaceClass::Storage) => {
+            iid == STORAGE_CLASS
+                || iid == STORAGE_IID
+                || iid == STORAGE_IID_V1
+                || iid == IID_UNKNOWN
+        }
+        Some(InterfaceClass::Package) => {
+            iid == PACKAGE_CLASS || iid == PACKAGE_IID || iid == IID_UNKNOWN
+        }
+        Some(InterfaceClass::Networking) => {
+            iid == NETWORKING_CLASS || iid == NETWORKING_IID || iid == IID_UNKNOWN
+        }
+        Some(InterfaceClass::Display) => {
+            iid == DISPLAY_HDR_CLASS || iid == DISPLAY_HDR_IID || iid == IID_UNKNOWN
+        }
+        _ => iid == THREADING_CLASS || iid == IID_UNKNOWN,
     };
     if !known_iid {
         return Ok(E_NOINTERFACE);
@@ -681,7 +862,13 @@ fn release(
 ) -> Result<u64, ExitReason> {
     let object = args.rcx;
     let mut inner = inner.lock().expect("private runtime objects");
-    if !inner.objects.contains(&object) && !inner.user_objects.contains(&object) {
+    if !inner.objects.contains(&object)
+        && !inner.user_objects.contains(&object)
+        && !inner.storage_objects.contains(&object)
+        && !inner.package_objects.contains(&object)
+        && !inner.networking_objects.contains(&object)
+        && !inner.display_objects.contains(&object)
+    {
         return Ok(E_INVALIDARG);
     }
     let refs = reference_count(memory, object)?;
@@ -693,6 +880,10 @@ fn release(
     if remaining == 0 {
         inner.objects.remove(&object);
         inner.user_objects.remove(&object);
+        inner.storage_objects.remove(&object);
+        inner.package_objects.remove(&object);
+        inner.networking_objects.remove(&object);
+        inner.display_objects.remove(&object);
         if let Some(heap) = inner.heap.filter(|heap| memory.has_heap(*heap)) {
             memory.release_heap_allocation(heap, object);
         }
@@ -777,6 +968,542 @@ fn user_get_state(
         return Ok(E_HANDLE);
     }
     memory.write_u32(output, 0).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// Write a NUL-terminated string the way the runtime's path getters do:
+/// report the required size through `used` when supplied, and fail with
+/// `E_NOT_SUFFICIENT_BUFFER` when the buffer cannot hold text plus NUL.
+fn write_guest_cstr(
+    memory: &mut GuestMemory,
+    size: u64,
+    buffer: u64,
+    used: u64,
+    text: &str,
+) -> Result<u64, ExitReason> {
+    let required = text.len() as u64 + 1;
+    if used != 0 {
+        memory.check_write(used, 8).map_err(fault)?;
+        memory.write_u64(used, required).map_err(fault)?;
+    }
+    if buffer == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    if size < required {
+        return Ok(E_NOT_SUFFICIENT_BUFFER);
+    }
+    memory
+        .check_write(buffer, required as usize)
+        .map_err(fault)?;
+    memory
+        .write_bytes(buffer, text.as_bytes())
+        .and_then(|_| memory.write_bytes(buffer + text.len() as u64, &[0]))
+        .map_err(fault)?;
+    Ok(S_OK)
+}
+
+fn async_complete(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+    block: u64,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let Some(state) = state_ref.upgrade() else {
+        return Ok(E_HANDLE);
+    };
+    super::super::xasync::complete_native_offline(&state, memory, block, 0)
+}
+
+fn async_status(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    block: u64,
+) -> u64 {
+    if !owned(inner, args.rcx) {
+        return E_INVALIDARG;
+    }
+    let Some(state) = state_ref.upgrade() else {
+        return E_HANDLE;
+    };
+    super::super::xasync::native_offline_status(&state, block)
+}
+
+/// Complete an async slot with a specific result (the offline helpers
+/// above complete with `S_OK` only).
+fn async_complete_with(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+    block: u64,
+    result: u64,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let Some(state) = state_ref.upgrade() else {
+        return Ok(E_HANDLE);
+    };
+    super::super::xasync::complete_native_offline(&state, memory, block, result)
+}
+
+/// `XNetworkingGetPreferredUdpPort(&port)`: the documented default.
+fn net_udp_port(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    if args.rdx == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.rdx, 2).map_err(fault)?;
+    memory.write_u16(args.rdx, NET_UDP_PORT).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XNetworkingGetPreferredUdpPortAsync(block)`: done at once.
+fn net_udp_port_async(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    async_complete(inner, state_ref, args, memory, args.rdx)
+}
+
+/// `XNetworkingGetPreferredUdpPortResult(block, &port)`.
+fn net_udp_port_result(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let status = async_status(inner, state_ref, args, args.rdx);
+    if status != 0 {
+        return Ok(status);
+    }
+    if args.r8 == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.r8, 2).map_err(fault)?;
+    memory.write_u16(args.r8, NET_UDP_PORT).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XNetworkingSecurityInformationAsync(url, block)`: the allow list
+/// comes from the service, which is unreachable offline — the block
+/// completes with `ERROR_NETWORK_UNREACHABLE` instead of parking.
+fn net_security_async(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    async_complete_with(inner, state_ref, args, memory, args.r8, NET_UNREACHABLE)
+}
+
+/// `XNetworkingSecurityInformationResultSize(block, &size)`: the failed
+/// operation reports its error here rather than a size.
+fn net_security_size(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let status = async_status(inner, state_ref, args, args.rdx);
+    if status != 0 {
+        return Ok(status);
+    }
+    if args.r8 == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.r8, 8).map_err(fault)?;
+    memory.write_u64(args.r8, 0).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XNetworkingSecurityInformationResult(block, ...)`: the failed
+/// operation's error, nothing written.
+fn net_security_result(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+) -> u64 {
+    async_status(inner, state_ref, args, args.rdx)
+}
+
+/// `XNetworkingVerifyCertificate(...)`: no security information can
+/// exist offline, so no certificate passes.
+fn net_verify_certificate(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if !owned(inner, args.rcx) {
+        return E_INVALIDARG;
+    }
+    NET_UNREACHABLE
+}
+
+/// `XNetworkingGetConnectivityHint(&hint)`: initialized, no
+/// connectivity (level 1), cost unknown (0), interface type 0, all
+/// limit flags clear. The hint never changes in this session.
+fn net_connectivity_hint(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    if args.rdx == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.rdx, 16).map_err(fault)?;
+    let mut hint = [0u8; 16];
+    hint[0..4].copy_from_slice(&1_u32.to_le_bytes());
+    hint[12] = 1;
+    memory.write_bytes(args.rdx, &hint).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XNetworkingRegisterConnectivityHintChanged(queue, ctx, cb, &token)`:
+/// hands back a token; the callback never fires (the hint is fixed).
+fn net_register_hint_changed(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let output = args.get(4, memory).map_err(fault)?;
+    if output == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(output, 8).map_err(fault)?;
+    let token = {
+        let mut inner = inner.lock().expect("private runtime state");
+        let token = inner.next_token;
+        inner.next_token = token.wrapping_add(1).max(1);
+        token
+    };
+    memory.write_u64(output, token).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XNetworkingUnregisterConnectivityHintChanged(token, wait)`.
+fn net_unregister_hint_changed(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if owned(inner, args.rcx) { 1 } else { 0 }
+}
+
+/// `XDisplayTryEnableHdr(preference, info)`: Xenora presents SDR, so
+/// HDR is disabled (2) and the info record is left untouched.
+fn display_try_enable_hdr(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if !owned(inner, args.rcx) {
+        return E_INVALIDARG;
+    }
+    2
+}
+
+/// `XPersistentLocalStorageGetPathSize(&size)`.
+fn pls_path_size(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    if args.rdx == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.rdx, 8).map_err(fault)?;
+    memory
+        .write_u64(args.rdx, GUEST_DRIVE_ROOT.len() as u64 + 1)
+        .map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XPersistentLocalStorageGetPath(size, buffer, &used)`.
+fn pls_path(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    write_guest_cstr(memory, args.rdx, args.r8, args.r9, GUEST_DRIVE_ROOT)
+}
+
+/// `XPersistentLocalStorageGetSpaceInfo(&info)`: the whole synthetic quota
+/// is free and nothing is used; the guest drive holds no PLS bytes here.
+fn pls_space_info(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    if args.rdx == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.rdx, 32).map_err(fault)?;
+    for (index, value) in [PLS_QUOTA_BYTES, PLS_QUOTA_BYTES, 0, PLS_QUOTA_BYTES]
+        .into_iter()
+        .enumerate()
+    {
+        memory
+            .write_u64(args.rdx + index as u64 * 8, value)
+            .map_err(fault)?;
+    }
+    Ok(S_OK)
+}
+
+/// `XPackageGetInstallationProgress(monitor, &progress)`: the running
+/// package is fully installed — total, installed and launch bytes all read
+/// the installed constant, and both flags are set.
+fn pkg_progress(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    // (this, monitor, out): the progress record is the third argument.
+    let output = args.r8;
+    if output == 0 {
+        return Ok(S_OK);
+    }
+    memory.check_write(output, 26).map_err(fault)?;
+    for index in 0..3_u64 {
+        memory
+            .write_u64(output + index * 8, PACKAGE_INSTALLED_BYTES)
+            .map_err(fault)?;
+    }
+    memory.write_bytes(output + 24, &[1, 1]).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XPackageFindChunkAvailability(id, count, selectors, &availability)`:
+/// every chunk is Ready (0), as for a fully installed package.
+fn pkg_find_chunk_availability(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let output = args.get(4, memory).map_err(fault)?;
+    if output == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    memory.check_write(output, 4).map_err(fault)?;
+    memory.write_u32(output, 0).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// Shared monitor-out shape of `XPackageCreateInstallationMonitor` and
+/// `XPackageInstallChunks`: hand back the session monitor token.
+fn pkg_monitor_out(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    // (this, id, selector_count, selectors, interval_ms, queue, out):
+    // the monitor out-pointer is overall argument 6.
+    let output = args.get(6, memory).map_err(fault)?;
+    if output != 0 {
+        memory.check_write(output, 8).map_err(fault)?;
+        memory.write_u64(output, MONITOR_TOKEN).map_err(fault)?;
+    }
+    Ok(S_OK)
+}
+
+/// `XPackageInstallChunksAsync(..., block)`: completes at once; the result
+/// carries the session monitor token.
+fn pkg_install_chunks_async(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let block = args.get(6, memory).map_err(fault)?;
+    async_complete(inner, state_ref, args, memory, block)
+}
+
+/// `XPackageInstallChunksResult(block, &monitor)`.
+fn pkg_install_chunks_result(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let status = async_status(inner, state_ref, args, args.rdx);
+    if status != 0 {
+        return Ok(status);
+    }
+    if args.r8 == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.r8, 8).map_err(fault)?;
+    memory.write_u64(args.r8, MONITOR_TOKEN).map_err(fault)?;
+    Ok(S_OK)
+}
+
+fn pkg_ok(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if !owned(inner, args.rcx) {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+
+fn pkg_false(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if !owned(inner, args.rcx) {
+        return E_INVALIDARG;
+    }
+    0
+}
+
+fn pkg_true(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if !owned(inner, args.rcx) {
+        return E_INVALIDARG;
+    }
+    1
+}
+
+/// `XPackageGetMountPathSize(handle, &size)`: the mount is the guest drive
+/// root, the same synthetic folder as persistent local storage.
+fn pkg_mount_path_size(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    if args.r8 == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(args.r8, 8).map_err(fault)?;
+    memory
+        .write_u64(args.r8, GUEST_DRIVE_ROOT.len() as u64 + 1)
+        .map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XPackageGetMountPath(handle, size, buffer, &used)`.
+fn pkg_mount_path(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let used = args.get(4, memory).map_err(fault)?;
+    write_guest_cstr(memory, args.r8, args.r9, used, GUEST_DRIVE_ROOT)
+}
+
+/// `XPackageRegisterInstallationProgressChanged(monitor, ctx, cb, &token)`:
+/// progress never changes in this session, so the callback never fires.
+fn pkg_register_progress(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let output = args.get(4, memory).map_err(fault)?;
+    if output != 0 {
+        memory.check_write(output, 8).map_err(fault)?;
+        memory.write_u64(output, 1).map_err(fault)?;
+    }
+    Ok(S_OK)
+}
+
+/// `XPackageGetWriteStats(&stats)`: nothing is measured here.
+fn pkg_write_stats(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    if args.rdx == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    memory.check_write(args.rdx, 32).map_err(fault)?;
+    for index in 0..4_u64 {
+        memory.write_u64(args.rdx + index * 8, 0).map_err(fault)?;
+    }
+    Ok(S_OK)
+}
+
+/// `XPackageEstimateDownloadSize(id, count, sel, &size, &needs_confirm)`:
+/// nothing to download for an installed package.
+fn pkg_estimate_download_size(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let size = args.get(4, memory).map_err(fault)?;
+    if size != 0 {
+        memory.check_write(size, 8).map_err(fault)?;
+        memory.write_u64(size, 0).map_err(fault)?;
+    }
+    let confirm = args.get(5, memory).map_err(fault)?;
+    if confirm != 0 {
+        memory.check_write(confirm, 1).map_err(fault)?;
+        memory.write_bytes(confirm, &[0]).map_err(fault)?;
+    }
+    Ok(S_OK)
+}
+
+/// `XPackageGetCurrentProcessPackageIdentifier(size, buffer, &used)`:
+/// the synthetic session identifier, with the usual size-probe shape — a
+/// too-small or null buffer still reports the required size through `used`
+/// (when supplied) and fails with `E_NOT_SUFFICIENT_BUFFER`.
+fn pkg_current_identifier(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let text = SYNTHETIC_PACKAGE_IDENTIFIER;
+    let required = text.len() as u64 + 1;
+    if args.r9 != 0 {
+        memory.check_write(args.r9, 8).map_err(fault)?;
+        memory.write_u64(args.r9, required).map_err(fault)?;
+    }
+    if args.r8 == 0 || args.rdx < required {
+        return Ok(E_NOT_SUFFICIENT_BUFFER);
+    }
+    memory
+        .check_write(args.r8, required as usize)
+        .map_err(fault)?;
+    memory
+        .write_bytes(args.r8, text.as_bytes())
+        .and_then(|_| memory.write_bytes(args.r8 + text.len() as u64, &[0]))
+        .map_err(fault)?;
     Ok(S_OK)
 }
 
@@ -888,6 +1615,46 @@ impl PrivateRuntimeApi {
             .is_empty()
         {
             self.bind_user_slots(registry)?;
+        }
+        if self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?
+            .storage
+            .vtable
+            .is_empty()
+        {
+            self.bind_storage_slots(registry)?;
+        }
+        if self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?
+            .package
+            .vtable
+            .is_empty()
+        {
+            self.bind_package_slots(registry)?;
+        }
+        if self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?
+            .networking
+            .vtable
+            .is_empty()
+        {
+            self.bind_networking_slots(registry)?;
+        }
+        if self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?
+            .display
+            .vtable
+            .is_empty()
+        {
+            self.bind_display_slots(registry)?;
         }
         Ok(())
     }
@@ -1102,6 +1869,520 @@ impl PrivateRuntimeApi {
             .lock()
             .map_err(|_| "private runtime state poisoned")?;
         inner.user.vtable = vtable;
+        Ok(())
+    }
+
+    /// Bind the storage class's 9 slots: folder size/path, space info, and
+    /// the prompt-for-space async pair (granted at once, no prompt shown).
+    /// `MountForPackage` has no local model and stays an error stub.
+    fn bind_storage_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
+        const NAMES: [&str; 6] = [
+            "XPersistentLocalStorageGetPathSize",
+            "XPersistentLocalStorageGetPath",
+            "XPersistentLocalStorageGetSpaceInfo",
+            "XPersistentLocalStoragePromptUserForSpaceAsync",
+            "XPersistentLocalStoragePromptUserForSpaceResult",
+            "XPersistentLocalStorageMountForPackage",
+        ];
+        if registry.is_image_provider(STORAGE_SLOTS) {
+            return Err("interface slot ownership conflict");
+        }
+        for name in ["QueryInterface", "AddRef", "Release"]
+            .into_iter()
+            .chain(NAMES)
+        {
+            if registry.has_binding(STORAGE_SLOTS, name) {
+                return Err("interface slot ownership conflict");
+            }
+        }
+        let mut vtable = Vec::with_capacity(STORAGE_VTABLE_SLOTS);
+        self.register_iunknown_slots(registry, STORAGE_SLOTS, &mut vtable)?;
+        let state_ref = || {
+            self.inner
+                .lock()
+                .map_err(|_| "private runtime state poisoned")
+                .map(|inner| inner.state.clone())
+        };
+        for name in NAMES {
+            let shared = Arc::clone(&self.inner);
+            match name {
+                "XPersistentLocalStorageGetPathSize" => registry.register_with_status(
+                    STORAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pls_path_size(&shared, args, memory),
+                ),
+                "XPersistentLocalStorageGetPath" => registry.register_with_status(
+                    STORAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pls_path(&shared, args, memory),
+                ),
+                "XPersistentLocalStorageGetSpaceInfo" => registry.register_with_status(
+                    STORAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pls_space_info(&shared, args, memory),
+                ),
+                "XPersistentLocalStoragePromptUserForSpaceAsync" => {
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        STORAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            async_complete(&shared, &state_ref, args, memory, args.r8)
+                        },
+                    );
+                }
+                "XPersistentLocalStoragePromptUserForSpaceResult" => {
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        STORAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(async_status(&shared, &state_ref, args, args.rdx)),
+                    );
+                }
+                _ => registry.register_with_status(
+                    STORAGE_SLOTS,
+                    name,
+                    ServiceStatus::Stub,
+                    move |args, _, _| Ok(not_implemented(&shared, args)),
+                ),
+            }
+            vtable.push(expose(registry, STORAGE_SLOTS, name)?);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?;
+        inner.storage.vtable = vtable;
+        Ok(())
+    }
+
+    /// Bind the package class's 42 slots. The running package is installed:
+    /// progress reports launchable+completed, chunk availability reads
+    /// Ready, and chunk installation completes immediately with the session
+    /// monitor. Slots without a local model are error stubs.
+    fn bind_package_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
+        const NAMES: [&str; 39] = [
+            "XPackageGetCurrentProcessPackageIdentifier",    // 3
+            "XPackageIsPackagedProcess",                     // 4
+            "XPackageCreateInstallationMonitor",             // 5
+            "XPackageCloseInstallationMonitorHandle",        // 6
+            "XPackageGetInstallationProgress",               // 7
+            "XPackageUpdateInstallationMonitor",             // 8
+            "XPackageRegisterInstallationProgressChanged",   // 9
+            "XPackageUnregisterInstallationProgressChanged", // 10
+            "XPackageGetUserLocale",                         // 11
+            "XPackageFindChunkAvailability",                 // 12
+            "XPackageEnumerateChunkAvailability",            // 13
+            "XPackageChangeChunkInstallOrder",               // 14
+            "XPackageInstallChunks",                         // 15
+            "XPackageInstallChunksAsync",                    // 16
+            "XPackageInstallChunksResult",                   // 17
+            "XPackageEstimateDownloadSize",                  // 18
+            "XPackageUninstallChunks",                       // 19
+            "XPackageSlot20",                                // 20 (gap)
+            "XPackageSlot21",                                // 21 (gap)
+            "XPackageUnregisterPackageInstalled",            // 22
+            "XPackageSlot23",                                // 23 (gap)
+            "XPackageGetMountPathSize",                      // 24
+            "XPackageGetMountPath",                          // 25
+            "XPackageCloseMountHandle",                      // 26
+            "XPackageGetIdentifier",                         // 27
+            "XPackageSlot28",                                // 28 (gap)
+            "XPackageSlot29",                                // 29 (gap)
+            "XPackageGetWriteStats",                         // 30
+            "XPackageSlot31",                                // 31 (gap)
+            "XPackageUninstallUWPInstance",                  // 32
+            "XPackageEnumerateFeatures",                     // 33
+            "XPackageUninstallPackage",                      // 34
+            "XPackageSlot35",                                // 35 (gap)
+            "XPackageSlot36",                                // 36 (gap)
+            "XPackageMountWithUiAsync",                      // 37
+            "XPackageMountWithUiResult",                     // 38
+            "XPackageEnumeratePackages",                     // 39
+            "XPackageRegisterPackageInstalled",              // 40
+            "XPackageGetPackageKind",                        // 41
+        ];
+        if registry.is_image_provider(PACKAGE_SLOTS) {
+            return Err("interface slot ownership conflict");
+        }
+        for name in ["QueryInterface", "AddRef", "Release"]
+            .into_iter()
+            .chain(NAMES)
+        {
+            if registry.has_binding(PACKAGE_SLOTS, name) {
+                return Err("interface slot ownership conflict");
+            }
+        }
+        let mut vtable = Vec::with_capacity(PACKAGE_VTABLE_SLOTS);
+        self.register_iunknown_slots(registry, PACKAGE_SLOTS, &mut vtable)?;
+        for name in NAMES {
+            let shared = Arc::clone(&self.inner);
+            let stub = |registry: &mut ImportRegistry, shared: Arc<Mutex<Inner>>| {
+                registry.register_with_status(
+                    PACKAGE_SLOTS,
+                    name,
+                    ServiceStatus::Stub,
+                    move |args, _, _| Ok(not_implemented(&shared, args)),
+                );
+            };
+            match name {
+                "XPackageGetCurrentProcessPackageIdentifier" => {
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| pkg_current_identifier(&shared, args, memory),
+                    );
+                }
+                "XPackageIsPackagedProcess" => registry.register_with_status(
+                    PACKAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, _| Ok(pkg_true(&shared, args)),
+                ),
+                "XPackageCreateInstallationMonitor" | "XPackageInstallChunks" => {
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| pkg_monitor_out(&shared, args, memory),
+                    );
+                }
+                "XPackageGetInstallationProgress" => registry.register_with_status(
+                    PACKAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pkg_progress(&shared, args, memory),
+                ),
+                "XPackageFindChunkAvailability" => registry.register_with_status(
+                    PACKAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pkg_find_chunk_availability(&shared, args, memory),
+                ),
+                "XPackageInstallChunksAsync" => {
+                    let state_ref = self
+                        .inner
+                        .lock()
+                        .map_err(|_| "private runtime state poisoned")?
+                        .state
+                        .clone();
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            pkg_install_chunks_async(&shared, &state_ref, args, memory)
+                        },
+                    );
+                }
+                "XPackageInstallChunksResult" => {
+                    let state_ref = self
+                        .inner
+                        .lock()
+                        .map_err(|_| "private runtime state poisoned")?
+                        .state
+                        .clone();
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| {
+                            pkg_install_chunks_result(&shared, &state_ref, args, memory)
+                        },
+                    );
+                }
+                "XPackageGetMountPathSize" => registry.register_with_status(
+                    PACKAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pkg_mount_path_size(&shared, args, memory),
+                ),
+                "XPackageGetMountPath" => registry.register_with_status(
+                    PACKAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pkg_mount_path(&shared, args, memory),
+                ),
+                "XPackageRegisterInstallationProgressChanged" => {
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| pkg_register_progress(&shared, args, memory),
+                    );
+                }
+                "XPackageGetWriteStats" => registry.register_with_status(
+                    PACKAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pkg_write_stats(&shared, args, memory),
+                ),
+                "XPackageEstimateDownloadSize" => registry.register_with_status(
+                    PACKAGE_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| pkg_estimate_download_size(&shared, args, memory),
+                ),
+                "XPackageUpdateInstallationMonitor" | "XPackageUninstallPackage" => {
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(pkg_false(&shared, args)),
+                    );
+                }
+                "XPackageUnregisterInstallationProgressChanged"
+                | "XPackageUnregisterPackageInstalled" => {
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(pkg_true(&shared, args)),
+                    );
+                }
+                "XPackageCloseInstallationMonitorHandle"
+                | "XPackageEnumerateChunkAvailability"
+                | "XPackageChangeChunkInstallOrder"
+                | "XPackageUninstallChunks"
+                | "XPackageCloseMountHandle"
+                | "XPackageEnumerateFeatures" => {
+                    registry.register_with_status(
+                        PACKAGE_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(pkg_ok(&shared, args)),
+                    );
+                }
+                _ => stub(registry, shared),
+            }
+            vtable.push(expose(registry, PACKAGE_SLOTS, name)?);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?;
+        inner.package.vtable = vtable;
+        Ok(())
+    }
+
+    /// Bind the networking class's 18 slots: preferred UDP port (sync and
+    /// async pair), the offline security-information async trio (block
+    /// completes `ERROR_NETWORK_UNREACHABLE`), certificate verification
+    /// (unreachable), the fixed offline connectivity hint, and its
+    /// register/unregister pair. Remaining slots are error stubs.
+    fn bind_networking_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
+        const NAMES: [&str; 15] = [
+            "XNetworkingGetPreferredUdpPort",          // 3
+            "XNetworkingGetPreferredUdpPortAsync",     // 4
+            "XNetworkingGetPreferredUdpPortResult",    // 5
+            "XNetworkingSlot6",                        // 6
+            "XNetworkingSlot7",                        // 7
+            "XNetworkingSecurityInformationAsync",     // 8
+            "XNetworkingSecurityInformationResultSize", // 9
+            "XNetworkingSecurityInformationResult",     // 10
+            "XNetworkingSlot11",                       // 11
+            "XNetworkingSlot12",                       // 12
+            "XNetworkingSlot13",                       // 13
+            "XNetworkingVerifyCertificate",            // 14
+            "XNetworkingGetConnectivityHint",          // 15
+            "XNetworkingRegisterConnectivityHintChanged", // 16
+            "XNetworkingUnregisterConnectivityHintChanged", // 17
+        ];
+        if registry.is_image_provider(NETWORKING_SLOTS) {
+            return Err("interface slot ownership conflict");
+        }
+        for name in ["QueryInterface", "AddRef", "Release"]
+            .into_iter()
+            .chain(NAMES)
+        {
+            if registry.has_binding(NETWORKING_SLOTS, name) {
+                return Err("interface slot ownership conflict");
+            }
+        }
+        let mut vtable = Vec::with_capacity(NETWORKING_VTABLE_SLOTS);
+        self.register_iunknown_slots(registry, NETWORKING_SLOTS, &mut vtable)?;
+        let state_ref = || {
+            self.inner
+                .lock()
+                .map_err(|_| "private runtime state poisoned")
+                .map(|inner| inner.state.clone())
+        };
+        for name in NAMES {
+            let shared = Arc::clone(&self.inner);
+            match name {
+                "XNetworkingGetPreferredUdpPort" => registry.register_with_status(
+                    NETWORKING_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| net_udp_port(&shared, args, memory),
+                ),
+                "XNetworkingGetPreferredUdpPortAsync" => {
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        NETWORKING_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| net_udp_port_async(&shared, &state_ref, args, memory),
+                    );
+                }
+                "XNetworkingGetPreferredUdpPortResult" => {
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        NETWORKING_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| net_udp_port_result(&shared, &state_ref, args, memory),
+                    );
+                }
+                "XNetworkingSecurityInformationAsync" => {
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        NETWORKING_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| net_security_async(&shared, &state_ref, args, memory),
+                    );
+                }
+                "XNetworkingSecurityInformationResultSize" => {
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        NETWORKING_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| net_security_size(&shared, &state_ref, args, memory),
+                    );
+                }
+                "XNetworkingSecurityInformationResult" => {
+                    let state_ref = state_ref()?;
+                    registry.register_with_status(
+                        NETWORKING_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(net_security_result(&shared, &state_ref, args)),
+                    );
+                }
+                "XNetworkingVerifyCertificate" => registry.register_with_status(
+                    NETWORKING_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, _| Ok(net_verify_certificate(&shared, args)),
+                ),
+                "XNetworkingGetConnectivityHint" => registry.register_with_status(
+                    NETWORKING_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| net_connectivity_hint(&shared, args, memory),
+                ),
+                "XNetworkingRegisterConnectivityHintChanged" => registry.register_with_status(
+                    NETWORKING_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, memory| net_register_hint_changed(&shared, args, memory),
+                ),
+                "XNetworkingUnregisterConnectivityHintChanged" => registry.register_with_status(
+                    NETWORKING_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, _| Ok(net_unregister_hint_changed(&shared, args)),
+                ),
+                _ => registry.register_with_status(
+                    NETWORKING_SLOTS,
+                    name,
+                    ServiceStatus::Stub,
+                    move |args, _, _| Ok(not_implemented(&shared, args)),
+                ),
+            };
+            vtable.push(expose(registry, NETWORKING_SLOTS, name)?);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?;
+        inner.networking.vtable = vtable;
+        Ok(())
+    }
+
+    /// Bind the display HDR class's 5 slots: slot 4 answers SDR-disabled
+    /// (2); slot 3 has no local model and stays an error stub.
+    fn bind_display_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
+        const NAMES: [&str; 2] = ["XDisplaySlot3", "XDisplayTryEnableHdr"];
+        if registry.is_image_provider(DISPLAY_SLOTS) {
+            return Err("interface slot ownership conflict");
+        }
+        for name in ["QueryInterface", "AddRef", "Release"]
+            .into_iter()
+            .chain(NAMES)
+        {
+            if registry.has_binding(DISPLAY_SLOTS, name) {
+                return Err("interface slot ownership conflict");
+            }
+        }
+        let mut vtable = Vec::with_capacity(DISPLAY_VTABLE_SLOTS);
+        self.register_iunknown_slots(registry, DISPLAY_SLOTS, &mut vtable)?;
+        for name in NAMES {
+            let shared = Arc::clone(&self.inner);
+            match name {
+                "XDisplayTryEnableHdr" => registry.register_with_status(
+                    DISPLAY_SLOTS,
+                    name,
+                    ServiceStatus::Partial,
+                    move |args, _, _| Ok(display_try_enable_hdr(&shared, args)),
+                ),
+                _ => registry.register_with_status(
+                    DISPLAY_SLOTS,
+                    name,
+                    ServiceStatus::Stub,
+                    move |args, _, _| Ok(not_implemented(&shared, args)),
+                ),
+            };
+            vtable.push(expose(registry, DISPLAY_SLOTS, name)?);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?;
+        inner.display.vtable = vtable;
+        Ok(())
+    }
+
+    /// Register the shared `QueryInterface`/`AddRef`/`Release` slots under a
+    /// class's slot module and append their trampolines to its vtable.
+    fn register_iunknown_slots(
+        &self,
+        registry: &mut ImportRegistry,
+        module: &str,
+        vtable: &mut Vec<u64>,
+    ) -> Result<(), &'static str> {
+        let shared = Arc::clone(&self.inner);
+        registry.register_with_status(
+            module,
+            "QueryInterface",
+            ServiceStatus::Partial,
+            move |args, _, memory| query_interface(&shared, args, memory),
+        );
+        vtable.push(expose(registry, module, "QueryInterface")?);
+        let shared = Arc::clone(&self.inner);
+        registry.register_with_status(
+            module,
+            "AddRef",
+            ServiceStatus::Partial,
+            move |args, _, memory| add_ref(&shared, args, memory),
+        );
+        vtable.push(expose(registry, module, "AddRef")?);
+        let shared = Arc::clone(&self.inner);
+        registry.register_with_status(
+            module,
+            "Release",
+            ServiceStatus::Partial,
+            move |args, _, memory| release(&shared, args, memory),
+        );
+        vtable.push(expose(registry, module, "Release")?);
         Ok(())
     }
 

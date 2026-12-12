@@ -902,10 +902,12 @@ mod tests {
         );
 
         let next = state.xusers.lock().unwrap().next_handle;
+        // 0x3000 is mapped READ_EXECUTE by the completion-routine fixture
+        // above, so use an address nothing mapped for the fault case.
         assert!(matches!(
-            call("XUserDuplicateHandle", user, unmapped, &mut memory),
+            call("XUserDuplicateHandle", user, 0x7000_0000, &mut memory),
             Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(address)))
-                if address == unmapped
+                if address == 0x7000_0000
         ));
         assert_eq!(open(), 1);
         assert_eq!(state.xusers.lock().unwrap().next_handle, next);

@@ -1124,8 +1124,11 @@ fn phoenix_named_mutex_keeps_unsupported_requests_bounded() {
         0
     );
     assert_eq!(guest.error(), ERROR_NOT_SUPPORTED);
-    assert_eq!(guest.call("CreateMutexExW", &[1, 0, 0, 0x001f_0001]), 0);
-    assert_eq!(guest.error(), ERROR_NOT_SUPPORTED);
+    // A non-null SECURITY_ATTRIBUTES must be readable; address 1 faults.
+    assert!(matches!(
+        guest.fails("CreateMutexExW", &[1, 0, 0, 0x001f_0001]),
+        ExitReason::MemoryFault(_)
+    ));
     assert_eq!(guest.call("CreateMutexExW", &[0, 0, 2, 0x001f_0001]), 0);
     assert_eq!(guest.error(), ERROR_INVALID_PARAMETER);
 }

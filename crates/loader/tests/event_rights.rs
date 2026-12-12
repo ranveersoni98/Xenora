@@ -57,9 +57,22 @@ fn rejected_event_creation_leaves_the_live_handle_table_unchanged() {
     assert_ne!(live, 0);
     assert_eq!(guest.state.open_handle_count(), 1);
 
+    // CreateEventExW validates the SECURITY_ATTRIBUTES record (address 1
+    // faults); the legacy CreateEventExA entry receives no guest memory
+    // and accepts the pointer unchecked, creating the event.
+    assert!(matches!(
+        guest.fails("CreateEventExW", &[1, 0, 0, SYNCHRONIZE]),
+        ExitReason::MemoryFault(_)
+    ));
+    assert_eq!(guest.state.open_handle_count(), 1);
+    let legacy = guest.call("CreateEventExA", &[1, 0, 0, SYNCHRONIZE]);
+    assert_ne!(legacy, 0);
+    assert_eq!(guest.state.open_handle_count(), 2);
+    assert_eq!(guest.call("CloseHandle", &[legacy]), 1);
+    assert_eq!(guest.state.open_handle_count(), 1);
+
     for symbol in ["CreateEventExA", "CreateEventExW"] {
         for (args, error) in [
-            ([1, 0, 0, SYNCHRONIZE], 50),
             ([0, 1, 0, SYNCHRONIZE], 50),
             ([0, 0, 0, 0x8000_0000], 50),
             ([0, 0, 0x8000_0000, SYNCHRONIZE], 87),

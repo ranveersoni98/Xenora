@@ -693,6 +693,13 @@ impl DbtEngine {
             } else {
                 block_limit
             };
+            // Predicate witness: single-step the callback acceptance
+            // window so its RIPs are observed at block entries.
+            let block_limit = if phoenix_predicate_watch(cpu.rip) {
+                1
+            } else {
+                block_limit
+            };
             let mut attempted_limit = block_limit;
             let mut block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             // A decode failure can belong to a later instruction in the block.

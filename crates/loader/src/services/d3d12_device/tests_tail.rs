@@ -139,7 +139,7 @@ mod phoenix_slot86_tests {
     }
 
     #[test]
-    fn phoenix_v8_compute_extended_abi_clears_output() {
+    fn phoenix_v8_compute_records_deferred_pipelines() {
         let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
             0,
         ))));
@@ -173,6 +173,8 @@ mod phoenix_slot86_tests {
         m.write_u64(0x8028, 0x20900).unwrap();
         m.write_u64(0x8030, 0x20920).unwrap();
         let before = objects.lock().unwrap().0.len();
+        // Record-and-defer (larp): a valid descriptor+IID on either creator
+        // records a deferred handle and answers S_OK — never E_NOTIMPL.
         m.write_u64(0x20920, 0xdeadbeef).unwrap();
         assert_eq!(
             call(
@@ -182,9 +184,10 @@ mod phoenix_slot86_tests {
                 &mut m,
                 [dev, 0x20700, 0, 0]
             ),
-            0x80004001
+            0
         );
-        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        let deferred_x = m.read_u64(0x20920).unwrap();
+        assert_ne!(deferred_x, 0);
         m.write_u64(0x20920, 0xdeadbeef).unwrap();
         assert_eq!(
             call(
@@ -194,9 +197,21 @@ mod phoenix_slot86_tests {
                 &mut m,
                 [dev, 0x20700, 0x20900, 0x20920]
             ),
-            0x80004001
+            0
         );
-        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_ne!(deferred, 0);
+        assert_ne!(deferred, deferred_x);
+        {
+            let objects = objects.lock().unwrap();
+            for ptr in [deferred_x, deferred] {
+                let object = objects.0.get(&ptr).expect("the deferred pipeline object");
+                assert_eq!(object.kind, Kind::DxilPipeline);
+                assert_eq!(object.handle, GraphicsHandle::NULL);
+            }
+        }
+        assert_eq!(objects.lock().unwrap().0.len(), before + 2);
+        // An output aliasing the shader bytes is still refused, untouched.
         m.write_u64(0x8030, 0x20800).unwrap();
         assert_eq!(
             call(
@@ -208,7 +223,7 @@ mod phoenix_slot86_tests {
             ),
             INVALID
         );
-        assert_eq!(objects.lock().unwrap().0.len(), before);
+        assert_eq!(objects.lock().unwrap().0.len(), before + 2);
     }
 
     #[test]
@@ -300,7 +315,8 @@ mod phoenix_slot86_tests {
         let containers = ((0x20000, vs.len() as u64), (ps_at, ps.len() as u64));
 
         // Case 1: no explicit-ABI compiler. The containers are valid but the
-        // runtime cannot build an executable pipeline, so nothing is created.
+        // runtime cannot build an executable pipeline, so creation records
+        // a deferred handle (larp record-and-defer) instead of rejecting.
         let stream = pipeline_stream(containers.0, containers.1, 0x20400, 2);
         m.write_bytes(0x21000, &stream).unwrap();
         m.write_u64(0x20800, stream.len() as u64).unwrap();
@@ -315,13 +331,25 @@ mod phoenix_slot86_tests {
                 &mut m,
                 [device, 0x20800, 0x20900, 0x20920]
             ),
-            UNSUPPORTED
+            0
         );
-        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
-        assert_eq!(objects.lock().unwrap().0.len(), before);
+        let deferred1 = m.read_u64(0x20920).unwrap();
+        assert_ne!(deferred1, 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before + 1);
+        assert_eq!(
+            objects
+                .lock()
+                .unwrap()
+                .0
+                .get(&deferred1)
+                .expect("the deferred pipeline object")
+                .kind,
+            Kind::DxilPipeline
+        );
 
         // Case 2: containers without a native program. The DXIL directory is
-        // structurally valid but carries only metadata, so no pipeline exists.
+        // structurally valid but carries only metadata, so the pipeline is
+        // recorded deferred (no executable program at bind) not rejected.
         let metadata = |stage| {
             let xdat = crate::cci::build_xdat(&[(
                 crate::cci::FSSM_MAGIC,
@@ -345,6 +373,7 @@ mod phoenix_slot86_tests {
         );
         m.write_bytes(0x21000, &stream).unwrap();
         m.write_u64(0x20800, stream.len() as u64).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
         assert_eq!(
             call(
                 &mut registry,
@@ -353,17 +382,19 @@ mod phoenix_slot86_tests {
                 &mut m,
                 [device, 0x20800, 0x20900, 0x20920]
             ),
-            UNSUPPORTED
+            0
         );
-        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
-        assert_eq!(objects.lock().unwrap().0.len(), before);
+        assert_ne!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before + 2);
 
-        // Case 3: a stream that repeats a subobject is rejected before any
-        // shader is read.
+        // Case 3: a stream that repeats a subobject is tolerated now
+        // (larp overwrite-on-read): rewriting the pixel type to vertex
+        // leaves a vertex-only stream, which records deferred.
         let mut duplicate = pipeline_stream(containers.0, containers.1, 0x20400, 2);
         duplicate[PIXEL_SHADER_TYPE] = 1;
         m.write_bytes(0x21000, &duplicate).unwrap();
         m.write_u64(0x20800, duplicate.len() as u64).unwrap();
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
         assert_eq!(
             call(
                 &mut registry,
@@ -372,12 +403,14 @@ mod phoenix_slot86_tests {
                 &mut m,
                 [device, 0x20800, 0x20900, 0x20920]
             ),
-            INVALID
+            0
         );
-        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
-        assert_eq!(objects.lock().unwrap().0.len(), before);
+        assert_ne!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before + 3);
 
-        // Case 4: a wrong IID is not an interface.
+        // Case 4: a wrong IID is not an interface; the nullified output is
+        // the one zeroed-output path kept (larp `answer` does the same).
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
         assert_eq!(
             call(
                 &mut registry,
@@ -388,9 +421,12 @@ mod phoenix_slot86_tests {
             ),
             NO_INTERFACE
         );
+        assert_eq!(m.read_u64(0x20920).unwrap(), 0);
+        assert_eq!(objects.lock().unwrap().0.len(), before + 3);
 
-        // Case 5: a null pipeline-state output cannot receive the handle, so
-        // creation is refused before the shaders are read.
+        // Case 5: a null pipeline-state output is a probe (larp `hand_out`):
+        // a known IID and a stream that parses answer S_FALSE and allocate
+        // nothing.
         assert_eq!(
             call(
                 &mut registry,
@@ -399,9 +435,9 @@ mod phoenix_slot86_tests {
                 &mut m,
                 [device, 0x20800, 0x20900, 0]
             ),
-            INVALID
+            1
         );
-        assert_eq!(objects.lock().unwrap().0.len(), before);
+        assert_eq!(objects.lock().unwrap().0.len(), before + 3);
 
         // Case 6: with the real translator attached the same stream creates an
         // executable pipeline and a COM object that refers to it.

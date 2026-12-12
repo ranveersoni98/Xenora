@@ -260,7 +260,7 @@ fn new_dxil_pipeline(
         m.check_write(a.r9, 8).map_err(ExitReason::MemoryFault)?;
         m.write_u64(a.r9, 0).map_err(ExitReason::MemoryFault)?;
     }
-    if read_iid(m, a.r8)? != Some(DXIL_PIPELINE) {
+    if !matches!(read_iid(m, a.r8)?, Some(v) if is_pipeline_iid(&v)) {
         return Ok(NO_INTERFACE);
     }
     if a.rdx == 0 {

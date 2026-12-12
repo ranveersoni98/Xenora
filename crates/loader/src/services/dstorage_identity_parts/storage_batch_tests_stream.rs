@@ -168,9 +168,11 @@
                 run(&mut m, PRIVATE, "QueueEnqueueStatus", [queue, status, index, 0]),
                 Ok(0)
             );
+            // Poll-triggered late release: each poll completes its
+            // marker (and the requests before it) without a submit.
             assert_eq!(
                 run(&mut m, PRIVATE, "StatusIsComplete", [status, index, 0, 0]),
-                Ok(0)
+                Ok(1)
             );
         }
         assert_eq!(run(&mut m, PRIVATE, "QueueSubmit", [queue, 0, 0, 0]), Ok(0));

@@ -2587,6 +2587,9 @@ struct PhoenixV16MsaaEntry {
     token: PhoenixV16MsaaToken,
     state: ResourceStates,
     phoenix_v368_clear_mask: u32,
+    // PHOENIX_V36.8_PRESENT_RESOLVE: context draw sequence of the last
+    // successful in-place (retained-token) draw into this entry; 0 = never.
+    phoenix_v36_8_draw_seq: u64,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum PhoenixV18Clear {
@@ -2620,6 +2623,12 @@ pub struct GraphicsContext {
         Option<Arc<dyn Fn(&PhoenixV16MsaaToken, &[u8]) -> Result<(), GraphicsError> + Send + Sync>>,
     phoenix_v368_resolve:
         Option<Arc<dyn Fn(&PhoenixV16MsaaToken) -> Result<Vec<u8>, GraphicsError> + Send + Sync>>,
+    // PHOENIX_V36.8_PRESENT_RESOLVE: monotonic in-place draw sequence and
+    // the (source handle, seq) of the last successful in-place draw, for
+    // present-time association with a clear-only display plane. See
+    // presentation.rs present_display_planes.
+    phoenix_v36_8_draw_seq: u64,
+    phoenix_v36_8_present_source: Option<(GraphicsHandle, u64)>,
     provisioned_dxil: Option<ProvisionedDxil>,
     rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
     /// Bumped on every rdna2_pipelines insert/remove; the snapshot cache

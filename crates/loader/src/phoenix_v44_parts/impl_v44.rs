@@ -937,7 +937,7 @@ impl GraphicsContext {
         }
         if !matches!(
             spec.render_targets.active()[0],
-            28 | 87 | 10 | 24 | 29 | 61 | 91
+            28 | 87 | 10 | 24 | 29 | 61 | 65 | 91
         ) {
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(

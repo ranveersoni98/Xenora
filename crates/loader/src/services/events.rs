@@ -586,9 +586,10 @@ fn wait_for_resolved_objects(
     Err(ExitReason::GuestBlocked)
 }
 
-/// Continue the wait this thread is blocked in, if any. Waiters are retried
-/// directly after a signal, so an object found signaled once the deadline has
-/// passed was signaled too late and is left alone.
+/// Continue the wait this thread is blocked in, if any. A signaled object
+/// is consumed even when this retry runs after the deadline (it arrived
+/// in time; the retry was merely scheduled late); the timeout is only
+/// reported when nothing is ready.
 pub(super) fn resume_wait(state: &ServicesState, teb: u64) -> Option<Result<u64, ExitReason>> {
     poll_graphics_fence_events(state);
     let mut table = state.threads.lock().expect("guest thread table");
@@ -598,12 +599,12 @@ pub(super) fn resume_wait(state: &ServicesState, teb: u64) -> Option<Result<u64,
     let expired = pending
         .deadline
         .is_some_and(|deadline| state.clock.performance_count() >= deadline);
-    let result = if expired {
-        Some(Ok(WAIT_TIMEOUT))
-    } else {
-        let objects: Vec<&Arc<Mutex<Waitable>>> = pending.objects.iter().collect();
-        try_satisfy(&objects, pending.all, teb)
-    };
+    // A signal that arrived before the deadline counts even when this
+    // retry runs after it: consume a satisfied wait first, and only
+    // report the timeout when nothing is ready.
+    let objects: Vec<&Arc<Mutex<Waitable>>> = pending.objects.iter().collect();
+    let satisfied = try_satisfy(&objects, pending.all, teb);
+    let result = satisfied.or_else(|| expired.then_some(Ok(WAIT_TIMEOUT)));
     if result.is_some() {
         table.waits.remove(&teb);
     }

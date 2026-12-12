@@ -421,6 +421,11 @@ impl ThreadTable {
     /// needed to decide a retry without holding the thread table.
     /// Contended waitables report not-ready (retried next pass); the full
     /// resume predicates still run on the retry slice.
+    /// TEB addresses of all live threads (TLS mirror clearing).
+    pub(super) fn thread_tebs(&self) -> Vec<u64> {
+        self.threads.values().map(|thread| thread.teb).collect()
+    }
+
     pub(crate) fn wait_probe_snapshot(&self, id: u32, now: u64) -> WaitProbe {
         let Some(thread) = self.threads.get(&id) else {
             return WaitProbe::NotReady;

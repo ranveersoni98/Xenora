@@ -153,6 +153,7 @@ pub(super) fn register(
     ];
     for (slot, name) in sn.into_iter().enumerate() {
         let shared = Arc::clone(shared);
+        let service = Arc::clone(state);
         reg.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
             let mut f = shared.lock().expect("storage factory");
             let st = f.storage_batch.statuses.get_mut(&a.rcx).ok_or(LIMIT)?;
@@ -167,7 +168,19 @@ pub(super) fn register(
                 }
                 2 => drop_status(&mut f, m, a.rcx),
                 3 | 4 => {
-                    let hr = *st.values.get(a.rdx as usize).ok_or(LIMIT)?;
+                    let index = a.rdx as usize;
+                    let mut hr = *st.values.get(index).ok_or(LIMIT)?;
+                    if hr == PENDING {
+                        // Poll-triggered late release: a held batch whose
+                        // status the title is actively polling drains
+                        // through this marker, in queue order, before the
+                        // poll reads the entry (mirrors the reference
+                        // model's poll-point release).
+                        drop(st);
+                        let _ = drain_held_through_status(&mut f, m, a.rcx, index, &service);
+                        let st = f.storage_batch.statuses.get(&a.rcx).ok_or(LIMIT)?;
+                        hr = *st.values.get(index).ok_or(LIMIT)?;
+                    }
                     Ok(if slot == 3 {
                         u64::from(hr != PENDING)
                     } else {

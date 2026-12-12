@@ -15,6 +15,7 @@ fn command_method(
         return list_resource_barrier(state, objects, a, m);
     }
     let mut ready_events = Vec::new();
+    let mut wake_cells: Vec<u64> = Vec::new();
     let result = {
         let mut o = objects.lock().unwrap();
         let Some(obj) = o.0.get(&a.rcx) else {
@@ -148,6 +149,9 @@ fn command_method(
                         })?;
                         let value = g.fence_completed_value(fence_handle).map_err(|_| FAULT)?;
                         sync_fence_completed_cell(fence_cell, m, value)?;
+                        if let Some(cell) = fence_cell {
+                            wake_cells.push(cell);
+                        }
                         let poll_key = format!(
                             "QueueSignal queue={:#x} fence={:#x} value={:#x}",
                             obj.handle.to_u64(),
@@ -181,6 +185,9 @@ fn command_method(
                 })?;
                 let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                 sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
+                if let Some(cell) = obj.fence_completed_cell {
+                    wake_cells.push(cell);
+                }
                 let poll_key = format!("FenceCompleted fence={:#x}", obj.handle.to_u64());
                 match g.poll_ready_fence_events() {
                     Ok(mut ready) => {
@@ -204,6 +211,9 @@ fn command_method(
                     })?;
                     let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
                     sync_fence_completed_cell(obj.fence_completed_cell, m, value)?;
+                    if let Some(cell) = obj.fence_completed_cell {
+                        wake_cells.push(cell);
+                    }
                     let poll_key = format!(
                         "FenceSignal fence={:#x} value={:#x}",
                         obj.handle.to_u64(),
@@ -225,6 +235,9 @@ fn command_method(
     }?;
     for ev in ready_events {
         super::events::signal_event_handle(state, ev);
+    }
+    for cell in wake_cells {
+        state.wake_address(cell, true);
     }
     Ok(result)
 }

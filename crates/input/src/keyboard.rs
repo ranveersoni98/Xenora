@@ -115,8 +115,10 @@ impl Default for KeyboardConfig {
                 target: Target::Button(buttons::A),
             },
             KeyBinding {
+                // Esc is the start/menu key on the fallback pad layout
+                // (Delete stays B).
                 key: keycode::ESCAPE,
-                target: Target::Button(buttons::B),
+                target: Target::Button(buttons::START),
             },
             KeyBinding {
                 key: keycode::DELETE,

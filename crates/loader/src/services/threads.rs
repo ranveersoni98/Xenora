@@ -281,6 +281,12 @@ pub(super) struct AddressWait {
     pub(super) deadline: Option<u64>,
     pub(super) ticket: u64,
     pub(super) woken: bool,
+    /// Comparator snapshot (bytes at the compare address when the wait
+    /// parked) and width, re-read against guest memory on resume: a
+    /// host-published word change completes the wait even when no guest
+    /// WakeByAddress call ever arrives.
+    pub(super) compare: [u8; 8],
+    pub(super) size: u8,
 }
 
 /// What the call a thread is blocked in has to remember between retries.
@@ -892,7 +898,7 @@ impl ServicesState {
 
     /// Mark the oldest eligible address waiter, or all eligible waiters.
     /// An expired or suspended waiter does not consume a wake.
-    pub(super) fn wake_address(&self, address: u64, all: bool) {
+    pub(crate) fn wake_address(&self, address: u64, all: bool) {
         let now = self.clock.performance_count();
         let mut table = self.threads.lock().expect("guest thread table");
         let table = &mut *table;
@@ -1507,6 +1513,8 @@ mod phoenix_cix_tests {
                 deadline: Some(10_000),
                 ticket: 1,
                 woken: false,
+                compare: [0; 8],
+                size: 8,
             })),
             0
         ));

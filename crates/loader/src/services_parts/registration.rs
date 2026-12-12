@@ -1221,6 +1221,11 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry
         .try_ordinal_alias("oleaut32.dll", "VariantClear", 9)
         .expect("OLE ordinal 9");
+    // The title's Bink2Scarlett.dll imports XAudio2_9 by ordinal 1 only;
+    // that ordinal is XAudio2Create in the XAudio2_9 export list.
+    registry
+        .try_ordinal_alias("xaudio2_9.dll", "XAudio2Create", 1)
+        .expect("XAudio2 ordinal 1");
     // PHOENIX: Wave 113 bounded scalar SAFEARRAY support.
     com_fixture::register_standard_arrays(registry);
     #[cfg(feature = "native-xsd")]

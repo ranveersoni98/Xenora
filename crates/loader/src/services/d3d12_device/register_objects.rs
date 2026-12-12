@@ -1617,7 +1617,14 @@ pub(super) fn register_objects(
                     if args.rdx == 0 || args.r8 == 0 {
                         return Ok(INVALID);
                     }
-                    let ticks = crate::graphics::monotonic_nanos() / 10;
+                    // Two distinct domains: GPU timestamp (100 MHz,
+                    // monotonic nanos/10) and CPU QPC (10 MHz,
+                    // performance_count). Writing one value to both
+                    // claimed a zero GPU/CPU offset and let guests
+                    // converting domains inherit an arbitrary skew
+                    // between the two clocks' different anchors.
+                    let gpu_ticks = crate::graphics::monotonic_nanos() / 10;
+                    let cpu_ticks = state.clock.performance_count();
                     memory
                         .check_write(args.rdx, 8)
                         .map_err(ExitReason::MemoryFault)?;
@@ -1625,10 +1632,10 @@ pub(super) fn register_objects(
                         .check_write(args.r8, 8)
                         .map_err(ExitReason::MemoryFault)?;
                     memory
-                        .write_u64(args.rdx, ticks)
+                        .write_u64(args.rdx, gpu_ticks)
                         .map_err(ExitReason::MemoryFault)?;
                     memory
-                        .write_u64(args.r8, ticks)
+                        .write_u64(args.r8, cpu_ticks)
                         .map_err(ExitReason::MemoryFault)?;
                     Ok(0)
                 }
@@ -1762,10 +1769,10 @@ pub(super) fn register_objects(
                     // tokens. No statistics are kept here, and present
                     // counters are not a substitute for GPU-completion
                     // and display-flip timestamps, so no records are
-                    // fabricated: count = 0, `out` untouched, and the
-                    // GDK availability status for unavailable records,
-                    // S_FALSE (1), instead of S_OK with an empty list
-                    // (larp PR #747).
+                    // fabricated: count = 0, `out` untouched. Return
+                    // S_OK with the empty list (current larpcity
+                    // behavior); S_FALSE may be read by the guest as
+                    // "no frame token yet" and stall its frame loop.
                     if !objects
                         .lock()
                         .unwrap()
@@ -1780,7 +1787,7 @@ pub(super) fn register_objects(
                             .write_u32(args.r9, 0)
                             .map_err(ExitReason::MemoryFault)?;
                     }
-                    Ok(1)
+                    Ok(0)
                 }
                 "Unsupported" => {
                     if std::env::var_os("XENORA_CLXXVIII_TRACE")

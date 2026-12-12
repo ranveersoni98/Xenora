@@ -10,6 +10,20 @@ exact revision and known limitations.
 
 - Changed guest audio setup to use packed XDsp, ACP and XApu records. DSP tickets, registered ACP messages and XApu results complete synchronously. XApu supports guest result events and PCM pitch conversion. Spatial audio setup returns a live stream object. Opus outputs silence, DSP uses dry audio or silence, and SHAPE graphs and spatial rendering are not executed.
 
+- Fixed guest console identification, which had left the title believing it ran on a PC: the synthetic `HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM` key now answers `ConsoleMode` with the Series X device type `0x64` (`0x60` under `XENORA_CONSOLE=series-s`) instead of file-not-found, DXGI adapter memory now reports the console split (dedicated = GPU-optimal budget, shared = standard budget, AMD vendor) instead of 512 MiB/1 GiB, and `QueueGetClockCalibration` writes the distinct GPU-timestamp and CPU-QPC domains instead of one value twice. Semantics cross-checked against the reference emulator's documented behavior; no Xbox hardware verification is claimed.
+
+- Pre-filled the CRT `__argc`/`__argv` cells when the guest first reads them and supplied the full invoked program path as argv[0], so a guest comparing `argv[1]` before `_configure_narrow_argv` runs (the measured title's `-skipToIIS` shape) sees the real invocation instead of zeros.
+
+- GameInput v0: added the always-connected keyboard device (kind `0x10`) with `KeyState` readings from a bounded 32-entry history derived from the pad publication (scan codes and virtual keys, Enter/Space and Esc/Tab both readable through the stand-in mapping); specific-device callback registrations are now accepted and the device filter stored instead of failing with `DEVICE_DISCONNECTED`; enumeration delivery can fall back to the keyboard device; `InputCreateAggregateDevice` returns the existing device for the requested kind; `InputEnableOemDeviceSupport` returns `S_OK`; device `SetRumbleState` is a void no-op. Reading callbacks still do not fire (titles poll), and the dispatcher remains unimplemented.
+
+- Fixed `WaitOnAddress` resume to re-read the watched word against the stored comparator (a host-published fence cell now completes the wait even without a guest wake call), wake address waiters when the graphics pump publishes fence cells, let alertable waits block instead of being refused, and return `S_OK` with an empty record list from `FrameStatisticsX` instead of `S_FALSE`.
+
+- Added the `CreateFile2` service on the shared CreateFile core (extended-parameters `dwFileAttributes`, including overlapped, and template handle honored), and made CRT drive paths strip any drive letter (`g:\...` names the same synthetic volume as `c:\...`) instead of only `c:\`.
+
+- Auto-detect title DLLs beside the executable: DLLs the exe imports that Xenora does not provide as a host service (measured shape: the title's own `Bink2Scarlett.dll`, whose real exports now bind instead of the playback fixture) load as package modules without `--package`. Host-provided modules (system DLLs, VC runtimes, DXGI/D3D12/GameInput, the ACP audio fixtures, FidelityFX loader) are never auto-loaded; `XENORA_NO_AUTO_PACKAGE=1` disables detection.
+
+- Changed the fallback keyboard layout so Esc sends Start (Delete remains B); Enter/Space (A) and Tab (Start) are unchanged.
+
 - Fixed a race between headless Metal fence signals and immediate guest completion reads. Headless verification waits for the actual shared event with a one-second deadline. Windowed signaling remains asynchronous.
 
 - Kept released swapchain buffers alive while command lists still reference their contents. List reset and destruction retry reclamation.

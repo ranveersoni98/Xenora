@@ -372,7 +372,19 @@ impl fmt::Display for PackageStartupError {
                     f,
                     "{} required imports are unresolved ({counts})",
                     diagnostics.unresolved_imports().count()
-                )
+                )?;
+                for import in diagnostics.unresolved_imports().take(64) {
+                    let failure = match &import.disposition {
+                        ImportDisposition::Unresolved(failure) => failure.to_string(),
+                        _ => String::new(),
+                    };
+                    write!(
+                        f,
+                        "\n  {} imports {}!{}: {failure}",
+                        import.file_name, import.requested_module, import.symbol
+                    )?;
+                }
+                Ok(())
             }
             Self::ImportBinding { detail, .. } => write!(f, "import binding failed: {detail}"),
             Self::Initialization { detail, .. } => {
@@ -810,7 +822,15 @@ pub fn run_package_startup_with_entry_observer(
             // The entry image has a process entry, not a DllMain. Its attach
             // phase is the process entry itself and it never detaches.
             attached.push(order_index);
-            if let Err(detail) = register_initial_image(&engine, metadata, &reservations) {
+            if let Err(detail) = register_initial_image(
+                &engine,
+                metadata,
+                &reservations,
+                graph
+                    .modules()
+                    .get(metadata.package_index)
+                    .and_then(|node| node.exports.clone()),
+            ) {
                 let rollback = run_detach(
                     &mut engine,
                     &mut memory,
@@ -867,7 +887,15 @@ pub fn run_package_startup_with_entry_observer(
                     });
                 }
                 attached.push(order_index);
-                if let Err(detail) = register_initial_image(&engine, metadata, &reservations) {
+                if let Err(detail) = register_initial_image(
+                    &engine,
+                    metadata,
+                    &reservations,
+                    graph
+                        .modules()
+                        .get(metadata.package_index)
+                        .and_then(|node| node.exports.clone()),
+                ) {
                     let rollback = run_detach(
                         &mut engine,
                         &mut memory,
@@ -1353,6 +1381,7 @@ fn register_initial_image(
     engine: &DbtEngine,
     metadata: &ModuleInitializationMetadata,
     reservations: &[ModuleReservation],
+    exports: Option<crate::export_table::ExportTable>,
 ) -> Result<(), String> {
     let Some(registry) = engine.import_registry.as_ref() else {
         return Err("package image registration has no import registry".into());
@@ -1368,7 +1397,7 @@ fn register_initial_image(
         name: metadata.file_name.clone(),
         base: reservation.base,
         size,
-        exports: None,
+        exports,
         detach: Some(crate::services::modules::DetachInit {
             tls_callbacks: metadata.tls_callbacks.clone(),
             dll_main,

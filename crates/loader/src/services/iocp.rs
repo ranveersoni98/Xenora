@@ -323,7 +323,8 @@ fn get_packets_ex(
                 .map_err(ExitReason::MemoryFault)?;
             return state.fail(teb, ERROR_WAIT_TIMEOUT, 0);
         }
-        if alertable != 0 || !state.hooks.is_attached() {
+        let _ = alertable;
+        if !state.hooks.is_attached() {
             return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
         }
         if port.waiters.len() == MAX_WAITERS {

@@ -541,7 +541,7 @@ impl ServicesState {
         self.crt_arguments().supply(arguments)
     }
 
-    fn crt_arguments(&self) -> std::sync::MutexGuard<'_, crt_arguments::CrtArguments> {
+    pub(crate) fn crt_arguments(&self) -> std::sync::MutexGuard<'_, crt_arguments::CrtArguments> {
         self.crt_arguments.lock().expect("program arguments")
     }
 

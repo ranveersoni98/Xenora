@@ -450,7 +450,10 @@ pub(super) fn release(
             }
             .map_err(|error| {
                 if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
-                    eprintln!("[graphics-release] handle={:?} error={error:?}", object.handle);
+                    eprintln!(
+                        "[graphics-release] handle={:?} error={error:?}",
+                        object.handle
+                    );
                 }
                 FAULT
             })?;

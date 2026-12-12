@@ -793,12 +793,31 @@ fn install_metal_backend(
             .phoenix_v370_write_bgra(native, bytes)
             .map_err(backend_error)
     });
+    // The headless verification backend publishes completed frame evidence
+    // synchronously. A window instead consumes asynchronous submissions and
+    // must not stall the guest on each queue signal.
+    let synchronous_fences = frame_observer.is_none() && frame_texture_observer.is_none();
     let fence_gpu = Arc::clone(&gpu);
     graphics.set_native_fence_factory(move |initial| {
         let fence = fence_gpu.new_render_fence(initial).map_err(backend_error)?;
         let adapter: NativeFence = Box::new(move |operation| {
             match operation {
                 FenceOperation::CompletedValue => fence.completed_value(),
+                FenceOperation::Signal(value) if synchronous_fences => {
+                    let observed = fence.signal(value).map_err(backend_error)?;
+                    if observed >= value {
+                        return Ok(observed);
+                    }
+                    let completed = fence
+                        .host_wait(value, Duration::from_secs(1))
+                        .map_err(backend_error)?;
+                    if completed < value {
+                        return Err(backend_error(format!(
+                            "headless Metal fence timed out at {completed}, expected {value}"
+                        )));
+                    }
+                    return Ok(completed);
+                }
                 FenceOperation::Signal(value) => fence.signal(value),
                 FenceOperation::QueueWait { value, timeout } => fence.queue_wait(value, timeout),
                 FenceOperation::HostWait { value, timeout } => fence.host_wait(value, timeout),

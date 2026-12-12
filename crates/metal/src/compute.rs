@@ -42,7 +42,7 @@ pub use render::{
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
     IndexedPass, MetalBufferStream, MetalRenderFence, MetalResourceStage, MetalSamplerBinding,
     MetalTextureBinding, PhoenixV366DepthDraw, PreparedBlendAttachment, PreparedDepthFormat,
-    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat,
+    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, RetainedDrawQueue,
 };
 
 const MAX_THREADS_PER_GROUP: usize = 64;

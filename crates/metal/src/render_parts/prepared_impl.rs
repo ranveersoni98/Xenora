@@ -97,6 +97,7 @@ impl NativeCompute {
             stencil,
             blend_color,
             None,
+            None,
         )
     }
 
@@ -120,6 +121,7 @@ impl NativeCompute {
         stencil_state: Option<([u32; 7], u32)>,
         blend_color: [f32; 4],
         target_texture: Option<&Retained<ProtocolObject<dyn MTLTexture>>>,
+        pending: Option<&mut std::collections::VecDeque<PendingDraw>>,
     ) -> Result<Vec<u8>, MetalError> {
         validate_geometry_streams(vertex_buffers, constant_buffers)?;
         if let Some(slot) = fault_slot {
@@ -267,23 +269,23 @@ impl NativeCompute {
         self.record_drawn_pipeline(prepared.key_hash());
 
         autoreleasepool(|_| {
-            // SAFETY: dimensions are validated nonzero/bounded above and `format` is a prepared-pipeline render-target format.
-            let texture_descriptor = unsafe {
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    format.metal(),
-                    width,
-                    height,
-                    false,
-                )
-            };
-            texture_descriptor.setStorageMode(MTLStorageMode::Shared);
-            texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
             // Retained target: format/extent/samples were matched against
             // `format` and the draw extent before encoding (above), so the
             // texture is used as-is — no fresh allocation, upload, or copy.
             let texture = if let Some(target) = target_texture {
                 target.clone()
             } else {
+                // SAFETY: dimensions are validated nonzero/bounded above and `format` is a prepared-pipeline render-target format.
+                let texture_descriptor = unsafe {
+                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                        format.metal(),
+                        width,
+                        height,
+                        false,
+                    )
+                };
+                texture_descriptor.setStorageMode(MTLStorageMode::Shared);
+                texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
                 self.device
                     .newTextureWithDescriptor(&texture_descriptor)
                     .ok_or_else(|| {
@@ -516,29 +518,21 @@ impl NativeCompute {
             let start = PROFILE
                 .get_or_init(|| std::env::var_os("XENORA_PROFILE_DRAWS").is_some_and(|v| v == "1"))
                 .then(Instant::now);
-            let result = complete_command(&command);
-            if let Some(start) = start {
-                let host_ns = start.elapsed().as_nanos();
-                let gpu_seconds = command.GPUEndTime() - command.GPUStartTime();
-                let gpu_ns = (command.GPUStartTime() > 0.0 && gpu_seconds.is_finite() && gpu_seconds >= 0.0)
-                    .then(|| (gpu_seconds * 1e9).round() as u64);
-                eprintln!(
-                    "[prepared-draw] extent={width}x{height} retained={} commit_to_completion_ns={host_ns} gpu_ns={gpu_ns:?} command_ok={}",
-                    target_texture.is_some(), result.is_ok()
-                );
+            // commandBuffer() retains all bound resources through GPU
+            // completion. Keep the fault word separately for host inspection.
+            command.commit();
+            let draw = PendingDraw {
+                command,
+                fault: fault_buffer,
+                started: start,
+                extent: [width, height],
+                target: target_texture.cloned(),
+            };
+            if let Some(queue) = pending {
+                queue.push_back(draw);
+                return Ok(Vec::new());
             }
-            result?;
-            if let Some(buffer) = fault_buffer {
-                // SAFETY: the renderer allocated one shared u32, initialized it,
-                // and waited for the command buffer to complete before reading.
-                let status = unsafe { buffer.contents().cast::<u32>().as_ptr().read() };
-                if status != 0 {
-                    return Err(MetalError::new(
-                        "V36 shader execution",
-                        format!("translated graphics fault bits {status:#x}"),
-                    ));
-                }
-            }
+            draw.finish()?;
             drop(retained_buffers);
 
             // In-place retained target: the completed draw already lives

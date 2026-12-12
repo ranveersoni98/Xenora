@@ -30,7 +30,8 @@ pub use compute::{
     MetalComputeBufferLayout, MetalError, MetalRenderFence, MetalResourceStage,
     MetalSamplerBinding, MetalTextureBinding, NativeCompute, PhoenixV366DepthDraw,
     PreparedBlendAttachment, PreparedComputeBindings, PreparedDepthFormat, PreparedPipelineDesc,
-    PreparedRenderPipeline, PreparedRenderTargetFormat, RunProfile, Submission, SubmissionGate,
+    PreparedRenderPipeline, PreparedRenderTargetFormat, RetainedDrawQueue, RunProfile, Submission,
+    SubmissionGate,
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

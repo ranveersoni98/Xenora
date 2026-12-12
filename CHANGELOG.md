@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added a bounded asynchronous Metal queue for independent retained color draws, with ordered shader fault reporting and rejection of in-flight target reuse. Guest paths requiring immediate results still wait for completion.
+
 - Merged adjacent compatible synthetic frame passes and folded matching color clears into their first encoder. Added optional frame pipeline preparation at creation with `XENORA_FRAME_PREWARM=1` and a two or three drawable window limit with `XENORA_PRESENT_FRAMES_IN_FLIGHT`.
 
 - Changed native graphics to draw into retained BGRA targets, bind small prepared streams inline, and check resource identity and generation before routing window textures. Plane composition avoids intermediate image clones.

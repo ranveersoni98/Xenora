@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added guest-drive support for `_wopen`, `_wfopen_s`, `_wfsopen` (shared access), `_wutime64` and `SetCurrentDirectoryA`. The narrow and wide directory calls share the same working directory.
+
 - Fixed PresentX guest traps on pending graphics work and unusable planes. PresentX now pumps both queues with guest fence cells, snapshots available RGBA8 planes and skips invalid entries.
 
 - Added guest MONITORX, MWAITX, RDPRU, RDPID and both immediate and register forms of SSE4a EXTRQ and INSERTQ to the interpreter and ARM64 translator. MONITORX is a hint. PAUSE and MWAITX end scheduled translation slices early. RDPRU approximates counters with host monotonic time and RDPID returns processor zero. Guest CPUID feature bits remain unchanged.

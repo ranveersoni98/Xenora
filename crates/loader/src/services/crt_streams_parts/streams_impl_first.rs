@@ -679,6 +679,7 @@ impl StandardStreams {
         name: u64,
         flags: u32,
         default_binary: bool,
+        wide: bool,
     ) -> Outcome<i32> {
         if name == 0 {
             return Ok(Err(Failed(-1, EINVAL)));
@@ -686,11 +687,12 @@ impl StandardStreams {
         if flags & 0x7_0000 != 0 {
             return Err(RUNTIME_LIMIT);
         }
-        let bytes = c_string(memory, name, MAX_NAME + 1).map_err(fault)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_NAME {
-            return Ok(Err(Failed(-1, EINVAL)));
-        }
-        let Some(resolved) = self.resolve_path(&bytes) else {
+        let path = if wide {
+            self.drive_name_wide_resolved(memory, name)?
+        } else {
+            self.drive_name_resolved(memory, name)?
+        };
+        let Some(Some(resolved)) = path else {
             return Ok(Err(Failed(-1, EINVAL)));
         };
         Ok(self
@@ -930,7 +932,7 @@ impl StandardStreams {
         name: u64,
         default_binary: bool,
     ) -> Outcome<i32> {
-        self.open_descriptor(memory, drive, name, 1 | 0x100 | 0x200, default_binary)
+        self.open_descriptor(memory, drive, name, 1 | 0x100 | 0x200, default_binary, false)
     }
 
     /// `_mktemp` rewrites the trailing `X` characters of its template into a

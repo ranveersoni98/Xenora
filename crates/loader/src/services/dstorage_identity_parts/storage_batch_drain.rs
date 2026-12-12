@@ -63,6 +63,106 @@ impl DrainStats {
     }
 }
 
+/// Lane counts captured at drain extraction, reported on the
+/// `[DS-DRAIN]` summary line. `running` is the number of commands
+/// extracted into this drain (through a polled marker, or the whole
+/// lane for a submit/abort drain); `held` is what remains queued on
+/// this lane after extraction (behind the polled marker, untouched);
+/// `unsubmitted` is what remains queued on every lane after
+/// extraction, this lane's `held` plus other lanes' untouched
+/// batches. Invariant: `running + unsubmitted` equals the total
+/// queued across all lanes at drain entry.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaneCounts {
+    held: usize,
+    unsubmitted: usize,
+    running: usize,
+}
+
+fn lane_counts(f: &Factory, queue: u64, running: usize) -> LaneCounts {
+    let held = f
+        .storage_batch
+        .queues
+        .get(&queue)
+        .map_or(0, |lane| lane.commands.len());
+    let unsubmitted = f
+        .storage_batch
+        .queues
+        .values()
+        .map(|lane| lane.commands.len())
+        .sum();
+    LaneCounts {
+        held,
+        unsubmitted,
+        running,
+    }
+}
+
+/// A guest still polling `PENDING` while commands sit held should be
+/// visible without flooding the log: held polls are counted per queue
+/// and reported at most once per `HELD_POLL_REPORT_INTERVAL` window.
+const HELD_POLL_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_TRACKED_HELD_QUEUES: usize = 256;
+
+#[derive(Debug)]
+struct HeldPollWindow {
+    polls: u64,
+    window_start: Instant,
+}
+
+impl HeldPollWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            polls: 0,
+            window_start: now,
+        }
+    }
+
+    /// Counts one held poll. When the window has reached the report
+    /// interval, returns the count to report and starts a fresh
+    /// window at `now`; otherwise returns `None`.
+    fn note(&mut self, now: Instant) -> Option<u64> {
+        self.polls = self.polls.saturating_add(1);
+        let elapsed = now.checked_duration_since(self.window_start)?;
+        if elapsed >= HELD_POLL_REPORT_INTERVAL {
+            let polls = self.polls;
+            self.polls = 0;
+            self.window_start = now;
+            Some(polls)
+        } else {
+            None
+        }
+    }
+}
+
+/// Records a poll that found its marker missing or held while
+/// commands remain queued, per holding queue, and emits one
+/// `[DS-HELD-POLL]` line per queue per report interval. Tracking is
+/// bounded; queues beyond the bound are simply not diagnosed.
+fn note_held_poll(queue: u64, status: u64, index: usize, held_commands: usize) {
+    static HELD_POLLS: std::sync::OnceLock<Mutex<BTreeMap<u64, HeldPollWindow>>> =
+        std::sync::OnceLock::new();
+    let windows = HELD_POLLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let now = Instant::now();
+    let reported = {
+        let mut windows = windows.lock().expect("DS held-poll diagnostics");
+        if !windows.contains_key(&queue) && windows.len() >= MAX_TRACKED_HELD_QUEUES {
+            return;
+        }
+        windows
+            .entry(queue)
+            .or_insert_with(|| HeldPollWindow::new(now))
+            .note(now)
+    };
+    if let Some(polls) = reported {
+        eprintln!(
+            "[DS-HELD-POLL] queue={queue:#x} status={status:#x} index={index} \
+             held_polls={polls} held_commands={held_commands} interval_secs={}",
+            HELD_POLL_REPORT_INTERVAL.as_secs()
+        );
+    }
+}
+
 fn drain_lane(
     f: &mut Factory,
     m: &mut GuestMemory,
@@ -102,6 +202,7 @@ fn drain_lane(
         };
         (file_lane, cmds)
     };
+    let counts = lane_counts(f, p, cmds.len());
     let executed = cmds.len();
     let mut hr = std::mem::take(
         &mut f.storage_batch
@@ -229,7 +330,8 @@ fn drain_lane(
         eprintln!(
             "[DS-DRAIN] queue={p:#x} completed={} failed={} cancelled={} fence_signaled={} fence_failed={} output_bytes={} \
                  worker_jobs={} worker_batch={} worker_read_bytes={} worker_decoded_bytes={} \
-                 worker_input_growths={} worker_read_ns={} worker_decode_ns={} drain_ns={} pending_hr={hr:#x}",
+                 worker_input_growths={} worker_read_ns={} worker_decode_ns={} drain_ns={} pending_hr={hr:#x} \
+                 lane_held={} lane_unsubmitted={} lane_running={}",
             stats.completed,
             stats.failed,
             stats.cancelled,
@@ -243,7 +345,10 @@ fn drain_lane(
             stats.io.input_growths,
             stats.io.read_time.as_nanos(),
             stats.io.decode_time.as_nanos(),
-            start.elapsed().as_nanos()
+            start.elapsed().as_nanos(),
+            counts.held,
+            counts.unsubmitted,
+            counts.running
         );
     }
     // Preserve failures across submits until a status marker consumes them.
@@ -298,6 +403,25 @@ pub(super) fn drain_held_through_status(
     let mut released = false;
     for queue in queues {
         released |= drain_lane(f, m, queue, false, service, Some((status, index)))? > 0;
+    }
+    if !released {
+        // The guest is still polling PENDING for an entry this poll
+        // could not release (its marker is missing from every lane, or
+        // held on a lane whose through-drain released nothing) while
+        // commands remain queued. Count the poll on each holding lane;
+        // `note_held_poll` reports at most once per queue per interval.
+        // A poll that did release through its marker is not held, even
+        // when commands behind the marker stay queued for later.
+        let held: Vec<(u64, usize)> = f
+            .storage_batch
+            .queues
+            .iter()
+            .filter(|(_, lane)| !lane.commands.is_empty())
+            .map(|(queue, lane)| (*queue, lane.commands.len()))
+            .collect();
+        for (queue, held_commands) in held {
+            note_held_poll(queue, status, index, held_commands);
+        }
     }
     Ok(released)
 }
@@ -428,4 +552,253 @@ fn held_batch_releases_through_polled_marker_in_order() {
     assert_eq!(f.storage_batch.statuses[&2].refs, 1);
     assert!(f.storage_batch.queues[&3].commands.is_empty());
     assert_eq!(f.storage_batch.queues[&3].bytes, 0);
+}
+
+#[cfg(test)]
+fn drain_test_memory() -> (GuestMemory, u64) {
+    let mut memory = GuestMemory::new();
+    let heap = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    memory.write_bytes(heap + 0x200, b"abcd").unwrap();
+    (memory, heap)
+}
+
+#[cfg(test)]
+fn drain_test_copy(heap: u64, destination: u64) -> Transfer {
+    Transfer {
+        source: Source::Memory(heap + 0x200),
+        destination,
+        input: 4,
+        output: 4,
+        zlib: false,
+        tag: 0,
+    }
+}
+
+#[cfg(test)]
+fn drain_test_lane(commands: VecDeque<Command>, first_failure: u64) -> Lane {
+    let bytes = commands
+        .iter()
+        .filter(|command| matches!(command, Command::Copy(_)))
+        .count()
+        * PENDING_REQUEST_BYTES;
+    Lane {
+        refs: 1,
+        identity: UNKNOWN,
+        capacity: 8,
+        memory_source: true,
+        priority: 0,
+        name: 0,
+        options: 1,
+        closed: false,
+        bytes,
+        first_failure,
+        commands,
+    }
+}
+
+#[cfg(test)]
+fn drain_test_factory(
+    build: impl FnOnce(u64) -> VecDeque<Command>,
+    first_failure: u64,
+) -> (Factory, GuestMemory, u64) {
+    let (memory, heap) = drain_test_memory();
+    let commands = build(heap);
+    let mut f = Factory::default();
+    f.storage_batch.statuses.insert(
+        2,
+        Status {
+            refs: 8,
+            identity: UNKNOWN,
+            values: vec![PENDING; 3],
+        },
+    );
+    f.storage_batch
+        .queues
+        .insert(3, drain_test_lane(commands, first_failure));
+    (f, memory, heap)
+}
+
+#[test]
+fn lane_counts_partition_queued_commands_by_lane() {
+    let mut f = Factory::default();
+    // Lane 3 as it stands after a through-marker extraction removed
+    // two commands to run; lane 4 still holds its whole batch.
+    f.storage_batch.queues.insert(
+        3,
+        drain_test_lane(
+            VecDeque::from([Command::Marker(2, 1), Command::Marker(2, 2)]),
+            0,
+        ),
+    );
+    f.storage_batch.queues.insert(
+        4,
+        drain_test_lane(
+            VecDeque::from([
+                Command::Marker(2, 0),
+                Command::Failed {
+                    hr: NOT_IMPL,
+                    tag: 1,
+                },
+                Command::Marker(2, 1),
+            ]),
+            0,
+        ),
+    );
+    assert_eq!(
+        lane_counts(&f, 3, 2),
+        LaneCounts {
+            held: 2,
+            unsubmitted: 5,
+            running: 2,
+        }
+    );
+    // An unknown lane holds nothing itself; other lanes still count
+    // as unsubmitted.
+    assert_eq!(
+        lane_counts(&f, 99, 0),
+        LaneCounts {
+            held: 0,
+            unsubmitted: 5,
+            running: 0,
+        }
+    );
+}
+
+#[test]
+fn held_poll_window_reports_at_most_once_per_interval() {
+    let start = Instant::now();
+    let mut window = HeldPollWindow::new(start);
+    assert_eq!(window.note(start), None);
+    assert_eq!(window.note(start + Duration::from_secs(59)), None);
+    assert_eq!(window.note(start + Duration::from_secs(60)), Some(3));
+    // The reporting poll closes the window; the next polls count
+    // into a fresh one anchored at the report.
+    assert_eq!(window.note(start + Duration::from_secs(60)), None);
+    assert_eq!(window.note(start + Duration::from_secs(119)), None);
+    assert_eq!(window.note(start + Duration::from_secs(120)), Some(3));
+}
+
+#[test]
+fn submit_drains_all_while_poll_releases_through_marker_only() {
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    fn batch(heap: u64) -> VecDeque<Command> {
+        VecDeque::from([
+            Command::Copy(drain_test_copy(heap, heap + 0x300)),
+            Command::Marker(2, 0),
+            Command::Copy(drain_test_copy(heap, heap + 0x310)),
+            Command::Marker(2, 1),
+        ])
+    }
+    // Submit ordering: a full drain runs every queued command and
+    // completes both markers at once.
+    let (mut f, mut memory, heap) = drain_test_factory(batch, 0);
+    assert_eq!(drain(&mut f, &mut memory, 3, false, &service), Ok(()));
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, 0, PENDING]);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+    assert_eq!(f.storage_batch.queues[&3].bytes, 0);
+    for destination in [heap + 0x300, heap + 0x310] {
+        let mut written = [0u8; 4];
+        memory.read_bytes(destination, &mut written).unwrap();
+        assert_eq!(&written, b"abcd");
+    }
+    // Poll ordering on an identical lane: polling the first marker
+    // runs only through it; the later copy and marker stay queued
+    // and pending until their own poll (or a submit).
+    let (mut f, mut memory, heap) = drain_test_factory(batch, 0);
+    assert_eq!(
+        drain_held_through_status(&mut f, &mut memory, 2, 0, &service),
+        Ok(true)
+    );
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, PENDING, PENDING]);
+    let mut written = [0u8; 4];
+    memory.read_bytes(heap + 0x300, &mut written).unwrap();
+    assert_eq!(&written, b"abcd");
+    assert_eq!(memory.read_bytes(heap + 0x310, &mut written), Ok(()));
+    assert_eq!(&written, &[0u8; 4]);
+    assert_eq!(f.storage_batch.queues[&3].commands.len(), 2);
+    assert_eq!(f.storage_batch.queues[&3].bytes, PENDING_REQUEST_BYTES);
+    assert_eq!(
+        lane_counts(&f, 3, 0),
+        LaneCounts {
+            held: 2,
+            unsubmitted: 2,
+            running: 0,
+        }
+    );
+    // A submit now drains the remainder all at once.
+    assert_eq!(drain(&mut f, &mut memory, 3, false, &service), Ok(()));
+    assert_eq!(f.storage_batch.statuses[&2].values, [0, 0, PENDING]);
+    memory.read_bytes(heap + 0x310, &mut written).unwrap();
+    assert_eq!(&written, b"abcd");
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
+}
+
+#[test]
+fn through_marker_preserves_failure_after_marker() {
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    const PRESET: u64 = 0x8000_0999;
+    let (mut f, mut memory, heap) = drain_test_factory(
+        |heap| {
+            VecDeque::from([
+                Command::Copy(drain_test_copy(heap, heap + 0x300)),
+                Command::Marker(2, 0),
+                Command::Failed {
+                    hr: NOT_IMPL,
+                    tag: 1,
+                },
+                Command::Marker(2, 1),
+            ])
+        },
+        PRESET,
+    );
+    // Polling an entry nobody queued releases nothing: the preset
+    // failure and every queued command survive untouched.
+    assert_eq!(
+        drain_held_through_status(&mut f, &mut memory, 2, 7, &service),
+        Ok(false)
+    );
+    assert_eq!(
+        f.storage_batch.statuses[&2].values,
+        [PENDING, PENDING, PENDING]
+    );
+    assert_eq!(f.storage_batch.queues[&3].commands.len(), 4);
+    assert_eq!(f.storage_batch.queues[&3].first_failure, PRESET);
+    assert_eq!(memory.read_bytes(heap + 0x300, &mut [0u8; 4]), Ok(()));
+    // Releasing through the first marker consumes the preset failure
+    // at that marker (the copy itself succeeded); the failure queued
+    // after the marker is neither run nor folded into first_failure.
+    assert_eq!(
+        drain_held_through_status(&mut f, &mut memory, 2, 0, &service),
+        Ok(true)
+    );
+    assert_eq!(
+        f.storage_batch.statuses[&2].values,
+        [PRESET, PENDING, PENDING]
+    );
+    let mut written = [0u8; 4];
+    memory.read_bytes(heap + 0x300, &mut written).unwrap();
+    assert_eq!(&written, b"abcd");
+    assert_eq!(f.storage_batch.queues[&3].commands.len(), 2);
+    assert!(matches!(
+        f.storage_batch.queues[&3].commands.front(),
+        Some(Command::Failed { hr: NOT_IMPL, tag: 1 })
+    ));
+    assert!(matches!(
+        f.storage_batch.queues[&3].commands.back(),
+        Some(Command::Marker(2, 1))
+    ));
+    assert_eq!(f.storage_batch.queues[&3].first_failure, 0);
+    assert_eq!(f.storage_batch.queues[&3].bytes, 0);
+    // Releasing through the second marker now runs the queued
+    // failure and reports it there.
+    assert_eq!(
+        drain_held_through_status(&mut f, &mut memory, 2, 1, &service),
+        Ok(true)
+    );
+    assert_eq!(
+        f.storage_batch.statuses[&2].values,
+        [PRESET, NOT_IMPL, PENDING]
+    );
+    assert_eq!(f.storage_batch.queues[&3].first_failure, 0);
+    assert!(f.storage_batch.queues[&3].commands.is_empty());
 }

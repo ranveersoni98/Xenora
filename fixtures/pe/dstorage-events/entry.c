@@ -254,20 +254,26 @@ void query_entry(void) {
     void (*cancel)(Object *, u64, u64) = (void *)automatic->vtable[7];
     u32 (*release)(Object *) = (void *)automatic->vtable[2];
 
-    check_query(automatic, &auto_desc, 4, 3, 64);
+    // Usable capacity is capacity-1: empty = 4 - depth. Nothing runs
+    // before Submit (no auto-submit at any count); the enqueue that
+    // would overflow depth 4 drains the pending queue first.
+    // until_auto reports capacity - depth for this queue.
+    check_query(automatic, &auto_desc, 4, 5, 64);
     enqueue(automatic, &tagged);
     enqueue(automatic, &copy);
-    check_query(automatic, &auto_desc, 2, 1, 66);
+    check_query(automatic, &auto_desc, 2, 3, 66);
     cancel(automatic, ~(u64)0, tagged.tag);
-    check_query(automatic, &auto_desc, 3, 2, 68);
+    check_query(automatic, &auto_desc, 3, 4, 68);
     enqueue(automatic, &copy);
     CHECK(matches(copy_output, zero), 70);
     enqueue(automatic, &copy);
-    CHECK(matches(copy_output, payload), 71);
-    check_query(automatic, &auto_desc, 4, 3, 72);
     enqueue(automatic, &copy);
+    CHECK(matches(copy_output, zero), 71);
+    check_query(automatic, &auto_desc, 0, 1, 72);
+    enqueue(automatic, &copy);
+    CHECK(matches(copy_output, payload), 88);
     submit(automatic);
-    check_query(automatic, &auto_desc, 4, 3, 74);
+    check_query(automatic, &auto_desc, 4, 5, 74);
 
     check_query(manual, &manual_desc, 1, 0, 76);
     enqueue(manual, &tagged);

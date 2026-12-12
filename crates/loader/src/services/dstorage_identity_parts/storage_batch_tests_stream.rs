@@ -27,7 +27,9 @@
         req[48..52].copy_from_slice(&65536u32.to_le_bytes());
         m.write_bytes(p+0x180,&req).unwrap();
         m.write_u32(p+0x10000,0x12345678).unwrap();
-        for _ in 0..4159 {
+        // Usable capacity is capacity-1 (4158 of 4159): the next enqueue
+        // below drains the pending queue before accepting its command.
+        for _ in 0..4158 {
             assert_eq!(run(&mut m,PRIVATE,"QueueEnqueueRequest",[queue,p+0x180,0,0]),Ok(0));
         }
         assert_eq!(m.read_u32(p+0x20000).unwrap(),0);

@@ -1412,8 +1412,9 @@ fn pkg_mount_path(
     if !owned(inner, args.rcx) {
         return Ok(E_INVALIDARG);
     }
-    let used = args.get(4, memory).map_err(fault)?;
-    write_guest_cstr(memory, args.r8, args.r9, used, GUEST_DRIVE_ROOT)
+    // (this, handle, size, buffer): no used-out argument; the next
+    // stack slot is caller data and must not be written through.
+    write_guest_cstr(memory, args.r8, args.r9, 0, GUEST_DRIVE_ROOT)
 }
 
 /// `XPackageRegisterInstallationProgressChanged(monitor, ctx, cb, &token)`:
@@ -1476,10 +1477,9 @@ fn pkg_estimate_download_size(
     Ok(S_OK)
 }
 
-/// `XPackageGetCurrentProcessPackageIdentifier(size, buffer, &used)`:
-/// the synthetic session identifier, with the usual size-probe shape — a
-/// too-small or null buffer still reports the required size through `used`
-/// (when supplied) and fails with `E_NOT_SUFFICIENT_BUFFER`.
+/// `XPackageGetCurrentProcessPackageIdentifier(size, buffer)`:
+/// the synthetic session identifier; a too-small or null buffer fails
+/// with `E_NOT_SUFFICIENT_BUFFER` (no used-out argument exists).
 fn pkg_current_identifier(
     inner: &Arc<Mutex<Inner>>,
     args: &Win64Args,
@@ -1490,10 +1490,8 @@ fn pkg_current_identifier(
     }
     let text = SYNTHETIC_PACKAGE_IDENTIFIER;
     let required = text.len() as u64 + 1;
-    if args.r9 != 0 {
-        memory.check_write(args.r9, 8).map_err(fault)?;
-        memory.write_u64(args.r9, required).map_err(fault)?;
-    }
+    // Only (size, buffer) follow `this`: there is no used-out pointer,
+    // and r9 is caller garbage here (writing it faulted the guest).
     if args.r8 == 0 || args.rdx < required {
         return Ok(E_NOT_SUFFICIENT_BUFFER);
     }

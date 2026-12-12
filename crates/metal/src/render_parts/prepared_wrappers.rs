@@ -301,6 +301,7 @@ impl NativeCompute {
             stencil,
             [0.0; 4],
             None,
+            None,
         )
     }
 
@@ -342,6 +343,27 @@ impl NativeCompute {
         stencil: Option<([u32; 7], u32)>,
         target: &Retained<ProtocolObject<dyn MTLTexture>>,
     ) -> Result<(), MetalError> {
+        self.encode_retained_checked(
+            prepared, root, index_buffer, vertex_count, extent, fault_slot,
+            blend_color, depth, stencil, target, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_retained_checked(
+        &self,
+        prepared: &PreparedRenderPipeline,
+        root: MetalBufferStream<'_>,
+        index_buffer: Option<(&[u32], u32)>,
+        vertex_count: u32,
+        extent: [usize; 2],
+        fault_slot: u8,
+        blend_color: [f32; 4],
+        depth: Option<(&crate::resources::PhoenixV16Msaa, DepthState)>,
+        stencil: Option<([u32; 7], u32)>,
+        target: &Retained<ProtocolObject<dyn MTLTexture>>,
+        pending: Option<&mut std::collections::VecDeque<PendingDraw>>,
+    ) -> Result<(), MetalError> {
         if root.bytes.len() < 16 || root.bytes.len() % 4 != 0 {
             return Err(MetalError::new("V36 into-texture root ABI", "short or unaligned packet"));
         }
@@ -372,6 +394,7 @@ impl NativeCompute {
             stencil,
             blend_color,
             Some(target),
+            pending,
         )?;
         Ok(())
     }

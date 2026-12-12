@@ -15,8 +15,8 @@ use xenora_loader::graphics::{
     AbiGeometryDraw, CompiledRdna2Pipeline, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
     D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
-    GraphicsBackendId, GraphicsError, GraphicsHandle, NativeFence, Rdna2Draw, SamplerDesc as GuestSamplerDesc,
-    TextureFormat, TexturedDraw,
+    GraphicsBackendId, GraphicsError, GraphicsHandle, NativeFence, Rdna2Draw,
+    SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
 };
 use xenora_loader::memory_ledger::{self, MetalMemoryReading};
 use xenora_metal::frame::MetalFrameBackend;
@@ -1174,7 +1174,10 @@ fn install_metal_backend(
                 .ok_or(GraphicsError::NativeMetalRequired)?;
             if observe_texture {
                 // Even a rejected draw invalidates the previous candidate.
-                v36_pending_texture.lock().unwrap_or_else(PoisonError::into_inner).take();
+                v36_pending_texture
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
             }
             if let Some(target_token) = draw.retained_target {
                 // In-place render into the retained token texture: no
@@ -1220,22 +1223,23 @@ fn install_metal_backend(
                         xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
                         draw.blend_factor,
                         depth_arg,
-                        draw.depth.map(|_| (draw.stencil_state, draw.stencil_reference)),
+                        draw.depth
+                            .map(|_| (draw.stencil_state, draw.stencil_reference)),
                         native.checked_color_target().map_err(backend_error)?,
-
                     )
                     .map_err(backend_error)?;
                 // Only RGBA textures are eligible for the window observer.
                 if draw.color_format == 28 && observe_texture {
-                    *v36_pending_texture.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(PendingTextureFrame {
-                            handle: draw.target_handle,
-                            source: xenora_metal::presentation::TextureFrameSource(
-                                native.texture().clone(),
-                            ),
-                            width: draw.viewport.0,
-                            height: draw.viewport.1,
-                        });
+                    *v36_pending_texture
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(PendingTextureFrame {
+                        handle: draw.target_handle,
+                        source: xenora_metal::presentation::TextureFrameSource(
+                            native.texture().clone(),
+                        ),
+                        width: draw.viewport.0,
+                        height: draw.viewport.1,
+                    });
                 }
                 return Ok(Vec::new());
             }
@@ -1769,8 +1773,14 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
     // No pending texture (the loader seam's usual state): the pixel
     // path, byte for byte, whenever any window observer is installed.
     assert_eq!(present_route(true, true, None, frame), PresentRoute::Pixels);
-    assert_eq!(present_route(true, false, None, frame), PresentRoute::Pixels);
-    assert_eq!(present_route(false, true, None, frame), PresentRoute::Pixels);
+    assert_eq!(
+        present_route(true, false, None, frame),
+        PresentRoute::Pixels
+    );
+    assert_eq!(
+        present_route(false, true, None, frame),
+        PresentRoute::Pixels
+    );
     // A pending texture is never used without a texture observer, and
     // never on an extent mismatch -- no guessing across frames/sizes.
     assert_eq!(
@@ -1790,7 +1800,10 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
         present_route(false, false, Some(frame), frame),
         PresentRoute::HeadlessVerify
     );
-    assert_eq!(present_route(false, false, None, frame), PresentRoute::HeadlessVerify);
+    assert_eq!(
+        present_route(false, false, None, frame),
+        PresentRoute::HeadlessVerify
+    );
 }
 
 // PHOENIX_V40_WAVE_RUNNER

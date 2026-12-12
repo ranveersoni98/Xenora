@@ -379,7 +379,10 @@ impl NativeCompute {
         bytes: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, MetalError> {
         if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-            return Err(MetalError::new("stream buffer", "empty or unaligned stream"));
+            return Err(MetalError::new(
+                "stream buffer",
+                "empty or unaligned stream",
+            ));
         }
         // SAFETY: Metal copies the entire initialized slice synchronously.
         // Native ARM64 and the guest both use little-endian stream bytes.
@@ -656,6 +659,7 @@ include!("render_parts/blend.rs");
 include!("render_parts/prepared_types.rs");
 
 include!("render_parts/prepared_prepare.rs");
+include!("render_parts/retained_queue.rs");
 include!("render_parts/prepared_wrappers.rs");
 include!("render_parts/prepared_impl.rs");
 

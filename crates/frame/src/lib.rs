@@ -732,6 +732,15 @@ pub trait FrameBackend: Send {
     /// Release a texture. Submissions already made keep their own reference.
     fn destroy_texture(&mut self, id: u64);
 
+    /// Give backends an opportunity to compile a validated pipeline at creation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a native compilation error if eager preparation is enabled.
+    fn prepare_pipeline(&mut self, _desc: PipelineDesc) -> Result<(), FrameError> {
+        Ok(())
+    }
+
     /// Execute `ops` after every earlier submission. Nothing executes if the
     /// ops do not validate.
     ///

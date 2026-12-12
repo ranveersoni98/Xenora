@@ -568,6 +568,7 @@ fn register_presented_handler(
 /// successful finish encodes the frame number into one `MTLSharedEvent`, so
 /// the same ordering rule applies to layer-backed and headless frames.
 pub struct MetalPresenter {
+    flight_limit: usize,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
@@ -752,7 +753,7 @@ impl NativeCompute {
         validate_present_extent(width, height)?;
         autoreleasepool(|_| {
             let ring = new_present_textures(self.device(), width, height)?;
-            self.new_presenter(PresentTarget::Headless { ring }, width, height)
+            self.new_presenter(PresentTarget::Headless { ring }, width, height, MAX_PRESENT_FRAMES_IN_FLIGHT)
         })
     }
 
@@ -767,6 +768,14 @@ impl NativeCompute {
         width: usize,
         height: usize,
     ) -> Result<MetalPresenter, MetalError> {
+        let limit = match std::env::var_os("XENORA_PRESENT_FRAMES_IN_FLIGHT") {
+            None => MAX_PRESENT_FRAMES_IN_FLIGHT,
+            Some(value) if value == "2" => 2,
+            Some(value) if value == "3" => 3,
+            Some(_) => return Err(MetalError::new(
+                "XENORA_PRESENT_FRAMES_IN_FLIGHT", "expected 2 or 3",
+            )),
+        };
         validate_present_extent(width, height)?;
         autoreleasepool(|_| {
             let layer = CAMetalLayer::new();
@@ -780,7 +789,7 @@ impl NativeCompute {
             // that helper rejects framebuffer-only textures), so the
             // headless path is unaffected.
             layer.setFramebufferOnly(true);
-            layer.setMaximumDrawableCount(MAX_PRESENT_FRAMES_IN_FLIGHT);
+            layer.setMaximumDrawableCount(limit);
             layer.setAllowsNextDrawableTimeout(true);
             layer.setPresentsWithTransaction(false);
             // Explicit display sync (already the CAMetalLayer default):
@@ -804,7 +813,7 @@ impl NativeCompute {
                 // `AnyObject` generics the binding expects; the property copies on set.
                 unsafe { layer.setDeveloperHUDProperties(Some(hud_properties.cast_unchecked())) };
             }
-            self.new_presenter(PresentTarget::Layer { layer }, width, height)
+            self.new_presenter(PresentTarget::Layer { layer }, width, height, limit)
         })
     }
 
@@ -813,6 +822,7 @@ impl NativeCompute {
         target: PresentTarget,
         width: usize,
         height: usize,
+        flight_limit: usize,
     ) -> Result<MetalPresenter, MetalError> {
         let event = self
             .device()
@@ -820,6 +830,7 @@ impl NativeCompute {
             .ok_or_else(|| MetalError::new("newSharedEvent", "presentation event unavailable"))?;
         event.setSignaledValue(0);
         Ok(MetalPresenter {
+            flight_limit,
             device: Message::retain(self.device()),
             queue: Message::retain(self.queue()),
             event,
@@ -829,7 +840,7 @@ impl NativeCompute {
             next_sequence: 1,
             retired_sequence: 0,
             gpu_sampled_sequence: 0,
-            submitted: VecDeque::with_capacity(MAX_PRESENT_FRAMES_IN_FLIGHT),
+            submitted: VecDeque::with_capacity(flight_limit),
             source_ring: [None, None, None],
             staging_buffers: RefCell::new(StagingBufferRing::new()),
             pipelines: None,
@@ -1085,8 +1096,8 @@ impl MetalPresenter {
     pub fn acquire_frame(&mut self) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
             let sequence = self.next_sequence;
-            if sequence > MAX_PRESENT_FRAMES_IN_FLIGHT as u64 {
-                let required = sequence - MAX_PRESENT_FRAMES_IN_FLIGHT as u64;
+            if sequence > self.flight_limit as u64 {
+                let required = sequence - self.flight_limit as u64;
                 self.retire_through(required)?;
             }
             if self.width == 0 || self.height == 0 {
@@ -1188,8 +1199,8 @@ impl MetalPresenter {
     ) -> Result<PresentFrame<'_>, MetalError> {
         autoreleasepool(|_| {
             let sequence = self.next_sequence;
-            if sequence > MAX_PRESENT_FRAMES_IN_FLIGHT as u64 {
-                let required = sequence - MAX_PRESENT_FRAMES_IN_FLIGHT as u64;
+            if sequence > self.flight_limit as u64 {
+                let required = sequence - self.flight_limit as u64;
                 self.retire_through(required)?;
             }
             if self.width == 0 || self.height == 0 {
@@ -2084,7 +2095,7 @@ impl PresentFrame<'_> {
                 self.presenter.next_sequence.checked_add(1).ok_or_else(|| {
                     MetalError::new("presentation sequence", "sequence overflowed")
                 })?;
-            debug_assert!(self.presenter.submitted.len() < MAX_PRESENT_FRAMES_IN_FLIGHT);
+            debug_assert!(self.presenter.submitted.len() < self.presenter.flight_limit);
             self.presenter.submitted.push_back(SubmittedFrame {
                 sequence: self.sequence,
                 command: self.command.clone(),

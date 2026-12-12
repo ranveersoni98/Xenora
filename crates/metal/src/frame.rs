@@ -4,7 +4,7 @@
 //!
 //! Textures live in private storage and keep their contents between
 //! submissions. Each submission is one command buffer: texture uploads and
-//! readbacks are blits, and each render pass is one render encoder. The
+//! readbacks are blits, and compatible adjacent passes share an encoder. The
 //! programs are authored MSL, independent of the software reference in
 //! `xenora-frame`; nothing here translates console shaders.
 
@@ -168,6 +168,8 @@ pub struct MetalFrameBackend {
     buffers: HashMap<u64, (u64, Buffer)>,
     samplers: Vec<MetalSampler>,
     cache: PipelineCacheStats,
+    last_render_encoders: usize,
+    prewarm: bool,
 }
 
 // SAFETY: The backend is used only through `&mut self`, so its textures,
@@ -276,6 +278,8 @@ impl MetalFrameBackend {
                 buffers: HashMap::new(),
                 samplers: Vec::new(),
                 cache: PipelineCacheStats::default(),
+                last_render_encoders: 0,
+                prewarm: false,
             })
         })
     }
@@ -308,34 +312,85 @@ impl MetalFrameBackend {
         }
     }
 
+    /// Number of render encoders in the most recent successful submission.
+    pub fn last_render_encoder_count(&self) -> usize {
+        self.last_render_encoders
+    }
+
+    /// Compile frame pipelines at explicit creation time instead of first use.
+    pub fn set_pipeline_prewarming(&mut self, enabled: bool) {
+        self.prewarm = enabled;
+    }
+
     fn encode_ops(
         &mut self,
         command: &ProtocolObject<dyn MTLCommandBuffer>,
-        ops: &[Op],
-    ) -> Result<Vec<Pending>, FrameError> {
+        mut ops: &[Op],
+    ) -> Result<(Vec<Pending>, usize), FrameError> {
         let mut readbacks = Vec::new();
-        for op in ops {
+        let mut encoders = 0;
+        while let Some((op, tail)) = ops.split_first() {
+            // Validation forbids sampling a bound attachment. There are no
+            // guest fences inside a submission, and an upload, clear, readback
+            // or attachment change always ends a run. Never clone draw packets.
+            let clear = match (op, tail.first()) {
+                (
+                    Op::ClearColor { id, color },
+                    Some(Op::RenderPass {
+                        color: Some(next), ..
+                    }),
+                ) if id == next => Some(*color),
+                _ => None,
+            };
+            if clear.is_some() {
+                ops = tail;
+            }
+            if let Op::RenderPass { color, depth, .. } = &ops[0] {
+                let mut count = 0;
+                let mut end = 0;
+                for candidate in ops {
+                    let Op::RenderPass {
+                        color: c,
+                        depth: d,
+                        draws,
+                    } = candidate
+                    else {
+                        break;
+                    };
+                    if c != color
+                        || d != depth
+                        || count + draws.len() > xenora_frame::MAX_PASS_DRAWS
+                    {
+                        break;
+                    }
+                    count += draws.len();
+                    end += 1;
+                }
+                self.encode_pass(command, *color, *depth, &ops[..end], clear)?;
+                encoders += 1;
+                ops = &ops[end..];
+                continue;
+            }
             match op {
                 Op::UploadTexture { id, region, bytes } => {
                     self.encode_upload(command, *id, *region, bytes)?;
                 }
                 Op::ClearColor { id, color } => {
                     Self::encode_clear(command, &self.texture(*id)?.texture, *color)?;
+                    encoders += 1;
                 }
                 Op::ClearDepthStencil { id, depth, stencil } => {
                     Self::encode_clear_depth(command, self.texture(*id)?, *depth, *stencil)?;
+                    encoders += 1;
                 }
-                Op::RenderPass {
-                    color,
-                    depth,
-                    draws,
-                } => self.encode_pass(command, *color, *depth, draws)?,
                 Op::ReadTexture { id, level } => {
                     readbacks.push(self.encode_readback(command, *id, *level)?);
                 }
+                Op::RenderPass { .. } => return Err(FrameError::Invalid("unbatched render pass")),
             }
+            ops = tail;
         }
-        Ok(readbacks)
+        Ok((readbacks, encoders))
     }
 
     fn new_buffer(&self, bytes: &[u8]) -> Result<Buffer, FrameError> {
@@ -675,7 +730,8 @@ impl MetalFrameBackend {
         command: &ProtocolObject<dyn MTLCommandBuffer>,
         color: Option<u64>,
         depth: Option<u64>,
-        draws: &[Draw],
+        passes: &[Op],
+        clear: Option<[f32; 4]>,
     ) -> Result<(), FrameError> {
         let target = |backend: &Self, id: Option<u64>| {
             id.map(|id| {
@@ -695,7 +751,18 @@ impl MetalFrameBackend {
             // SAFETY: Attachment slot zero exists on every render pass.
             let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             attachment.setTexture(Some(texture));
-            attachment.setLoadAction(MTLLoadAction::Load);
+            if let Some(clear) = clear {
+                let [red, green, blue, alpha] = clear.map(f64::from);
+                attachment.setClearColor(MTLClearColor {
+                    red,
+                    green,
+                    blue,
+                    alpha,
+                });
+                attachment.setLoadAction(MTLLoadAction::Clear);
+            } else {
+                attachment.setLoadAction(MTLLoadAction::Load);
+            }
             attachment.setStoreAction(MTLStoreAction::Store);
         }
         if let Some((desc, texture)) = &depth {
@@ -713,9 +780,14 @@ impl MetalFrameBackend {
         let encoder = command
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(|| failed("renderCommandEncoderWithDescriptor"))?;
-        let result = draws
-            .iter()
-            .try_for_each(|draw| self.encode_draw(&encoder, extent, draw));
+        let result = passes.iter().try_for_each(|op| {
+            let Op::RenderPass { draws, .. } = op else {
+                return Err(FrameError::Invalid("non-render operation in render pass"));
+            };
+            draws
+                .iter()
+                .try_for_each(|draw| self.encode_draw(&encoder, extent, draw))
+        });
         // An encoder must end even when a draw failed.
         encoder.endEncoding();
         result
@@ -749,11 +821,15 @@ impl MetalFrameBackend {
         let indices = match &draw.elements {
             Elements::Range { .. } => None,
             Elements::Indexed { indices, .. } => {
-                let bytes: Vec<u8> = indices
-                    .iter()
-                    .flat_map(|index| index.to_le_bytes())
-                    .collect();
-                Some(self.new_buffer(&bytes)?)
+                // SAFETY: u32 has no padding. All words are initialized
+                // and native ARM64 byte order matches Metal UInt32.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        indices.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(indices.as_slice()),
+                    )
+                };
+                Some(self.new_buffer(bytes)?)
             }
         };
         let sampled = match (draw.texture, draw.sampler) {
@@ -789,10 +865,9 @@ impl MetalFrameBackend {
         });
         encoder.setScissorRect(rect);
         let instance_stride = instances.as_ref().map_or(0, |(_, stride)| *stride);
-        let parameters: Vec<u8> = [draw.vertices.stride, instance_stride]
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
+        let mut parameters = [0u8; 8];
+        parameters[..4].copy_from_slice(&draw.vertices.stride.to_le_bytes());
+        parameters[4..].copy_from_slice(&instance_stride.to_le_bytes());
         // SAFETY: Validation bounded every vertex and instance record the
         // draw fetches inside its slice and sized both constant buffers to at
         // least 256 bytes, more than the programs read. Metal copies inline
@@ -1044,13 +1119,22 @@ impl FrameBackend for MetalFrameBackend {
         self.textures.remove(&id);
     }
 
+    fn prepare_pipeline(&mut self, desc: PipelineDesc) -> Result<(), FrameError> {
+        if self.prewarm && !self.pipelines.contains_key(&desc) {
+            desc.validate()?;
+            autoreleasepool(|_| self.pipeline(desc).map(|_| ()))?;
+        }
+        Ok(())
+    }
+
     fn submit(&mut self, ops: &[Op]) -> Result<Box<dyn Submission>, FrameError> {
         for op in ops {
             validate_op(op, |id| self.textures.get(&id).map(|texture| texture.desc))?;
         }
         autoreleasepool(|_| {
-            let (readbacks, ticket) =
+            let ((readbacks, encoders), ticket) =
                 self.commit(|backend, command| backend.encode_ops(command, ops))?;
+            self.last_render_encoders = encoders;
             Ok(Box::new(MetalSubmission {
                 timeline: Arc::clone(&self.timeline),
                 ticket: Some(ticket),

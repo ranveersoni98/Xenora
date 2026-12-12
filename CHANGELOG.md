@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Fixed PresentX guest traps on pending graphics work and unusable planes. PresentX now pumps both queues with guest fence cells, snapshots available RGBA8 planes and skips invalid entries.
+
 - Added guest MONITORX, MWAITX, RDPRU, RDPID and both immediate and register forms of SSE4a EXTRQ and INSERTQ to the interpreter and ARM64 translator. MONITORX is a hint. PAUSE and MWAITX end scheduled translation slices early. RDPRU approximates counters with host monotonic time and RDPID returns processor zero. Guest CPUID feature bits remain unchanged.
 
 - Fixed guest DirectStorage queues so unsupported or invalid requests report failure through status markers. Full queues drain to make room, repeated status indices are accepted, and unavailable fences or missing markers no longer stop later work. Queue settings and nonzero staging sizes are clamped. File worker panics become failed requests.

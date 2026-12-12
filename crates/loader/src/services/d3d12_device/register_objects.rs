@@ -2157,32 +2157,15 @@ pub(super) fn register_objects(
     {
         let st = Arc::clone(state);
         let obs = Arc::clone(&objects);
-        registry.register_with_status(PRIVATE,"PhoenixV364PresentX",ServiceStatus::Partial,move |a,_,m|{
-            eprintln!("[PHOENIX-V36.4-PRESENT-X] queue={:#x} planes={} desc={:#x} options={:#x}",a.rcx,a.rdx as u32,a.r8,a.r9);
-            phoenix_v36_9_log_planes(m,a.rdx,a.r8);
-            let enabled=std::env::var_os("XENORA_PHOENIX_V36_5_PRESENT_OPTIONS").is_some_and(|v|v=="1");
-            let (token,ptr)=phoenix_v36_5_present_prefix(m,a.rdx,a.r8,a.r9,enabled)?;
-            let (qh,rh)={
-                let o=obs.lock().map_err(|_|FAULT)?;
-                let queue=o.0.get(&a.rcx).filter(|v|v.kind==Kind::Queue).ok_or_else(||{
-                    eprintln!("[PHOENIX-V36.5-PRESENT-REJECT] invalid queue {:#x}",a.rcx);FAULT})?;
-                let candidate=o.0.get(&ptr);
-                if let Some(v)=candidate {
-                    eprintln!("[PHOENIX-V36.5-PRESENT-RESOURCE] object={ptr:#x} handle={:?} parent={:?} backing={:?} info={:?}",v.handle,v.parent,v.clxvi_backing,v.resource.as_ref().map(|i|(i.width,i.height,i.format,i.flags,i.initial_state)));
-                }
-                let res=candidate.filter(|v|v.kind==Kind::Resource && v.clxvi_backing.is_some()
-                    && v.parent==queue.parent && v.resource.as_ref().is_some_and(|i|i.flags==0x00300005 && i.format==28)).ok_or_else(||{
-                        eprintln!("[PHOENIX-V36.5-PRESENT-REJECT] unsupported or unknown display object {ptr:#x}");FAULT})?;
-                (queue.handle,res.handle)
-            };
-            let mut g=st.graphics.lock().map_err(|_|FAULT)?;
-            // Poll only executable work. A blocked wait is still blocked;
-            // the existing present gate rejects in-flight ownership.
-            g.phoenix_v36_pump(m).map_err(|e|{eprintln!("[PHOENIX-V36.5-PRESENT-PUMP-REJECT] {e:?}");FAULT})?;
-            g.phoenix_v36_4_present_display(qh,rh)
-                .map_err(|e|{eprintln!("[PHOENIX-V36.4-PRESENT-REJECT] token={token:#x} {e:?}");FAULT})?;
-            Ok(0)
-        });
+        registry.register_with_status(
+            PRIVATE,
+            "PhoenixV364PresentX",
+            ServiceStatus::Partial,
+            move |a, _, m| {
+                present_x(&st, &obs, a, m);
+                Ok(0)
+            },
+        );
         queue[32] = trampoline(registry, "PhoenixV364PresentX");
     }
     if queue.len() == 44

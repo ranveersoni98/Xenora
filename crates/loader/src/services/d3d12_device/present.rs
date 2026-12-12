@@ -1,14 +1,9 @@
-// V36.9 Phase 1 (observability only): when XENORA_PHOENIX_V36_9_PLANE_LOG=1,
-// log the 72-byte plane records at desc (colour_space dword at +0x28,
-// first nine u64 words each), once per distinct (planes, colour_spaces,
-// plane0 words) up to 64 lines. Never admits planes>1; the V36.5 prefix
-// below still rejects planes!=1 exactly as before, and with the env unset
-// this returns before touching guest memory.
+// Optional diagnostics for bounded 72-byte PresentX records.
 fn phoenix_v36_9_log_planes(m: &GuestMemory, planes: u64, desc: u64) {
     if !std::env::var_os("XENORA_PHOENIX_V36_9_PLANE_LOG").is_some_and(|v| v == "1") {
         return;
     }
-    if planes == 0 || desc == 0 {
+    if planes == 0 || planes > crate::graphics::MAX_PRESENT_PLANES as u64 || desc == 0 {
         return;
     }
     let Some(bytes64) = planes.checked_mul(72) else {
@@ -79,98 +74,103 @@ fn phoenix_v36_9_log_planes(m: &GuestMemory, planes: u64, desc: u64) {
             )
         })
         .collect();
-    if planes > 1 {
-        eprintln!(
-            "[PHOENIX-V36.9-PLANES] planes={planes} desc={desc:#x} colour_spaces={colour_spaces:?} {} multiplane-observed (still rejected by V36.5 prefix)",
-            detail.join(" ")
-        );
-    } else {
-        eprintln!(
-            "[PHOENIX-V36.9-PLANES] planes={planes} desc={desc:#x} colour_spaces={colour_spaces:?} {}",
-            detail.join(" ")
-        );
+    eprintln!(
+        "[PresentX] planes={planes} desc={desc:#x} {}",
+        detail.join(" ")
+    );
+}
+
+// Options and frame tokens are opaque. Never dereference the options pointer.
+fn phoenix_v36_5_present_prefix(
+    memory: &GuestMemory,
+    planes: u64,
+    desc: u64,
+    _options: u64,
+) -> Vec<crate::graphics::GuestPresentPlane> {
+    phoenix_v36_9_log_planes(memory, planes, desc);
+    crate::graphics::parse_guest_present_planes(memory, planes, desc).unwrap_or_default()
+}
+
+fn present_x(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) {
+    let records =
+        phoenix_v36_5_present_prefix(memory, u64::from(args.rdx as u32), args.r8, args.r9);
+    let Ok(objects) = objects.lock() else {
+        eprintln!("[PresentX] unavailable object table");
+        return;
+    };
+    let Some(queue) = objects.0.get(&args.rcx).filter(|o| o.kind == Kind::Queue) else {
+        return;
+    };
+    let handle = queue.handle;
+    let planes: Vec<_> = records
+        .iter()
+        .filter_map(|record| {
+            let obj = objects.0.get(&record.first_resource)?;
+            let info = obj.resource.as_ref()?;
+            // Keep admission in sync with the RGBA8 snapshot decoder.
+            (obj.kind == Kind::Resource
+                && obj.parent == queue.parent
+                && obj.clxvi_backing.is_some()
+                && info.flags == 0x00300005
+                && info.format == 28)
+                .then_some(crate::graphics::PresentPlane {
+                    resource: obj.handle,
+                    colour_space: record.colour_space,
+                    count: record.count,
+                    resources_null: record.resources_null,
+                })
+        })
+        .collect();
+    // Hold objects through the cell writes, then release both locks before waking waiters.
+    let cells = fence_cell_snapshot(&objects);
+    let Ok(mut graphics) = state.graphics.lock() else {
+        eprintln!("[PresentX] unavailable graphics context");
+        return;
+    };
+    let changed = graphics.pump_present_fences(memory, &cells);
+    drop(objects);
+    if !planes.is_empty()
+        && let Err(error) = graphics.present_display_planes(handle, &planes)
+    {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| eprintln!("[PresentX] skipped frame: {error:?}"));
+    }
+    drop(graphics);
+    for cell in changed {
+        state.wake_address(cell, true);
     }
 }
 
-// V36.5: XCL and ReVIctory agree on the one-plane prefix and
-// accept an opaque present-parameters pointer. No verified option layout
-// exists here. The opt-in only admits a readable, aligned pointer and
-// presents the entire actual surface; no crop/HDR/flip flag semantics claimed.
-fn phoenix_v36_5_present_prefix(
-    m: &GuestMemory,
-    planes: u64,
-    desc: u64,
-    options: u64,
-    enabled: bool,
-) -> Result<(u64, u64), ExitReason> {
-    if planes != 1 || desc == 0 || desc % 8 != 0 || !m.can_read(desc, 24) {
-        eprintln!(
-            "[PHOENIX-V36.5-PRESENT-REJECT] invalid plane count/address count={planes} desc={desc:#x}"
-        );
-        return Err(FAULT);
-    }
-    if options != 0 {
-        if !enabled || options % 4 != 0 || !m.can_read(options, 4) {
-            eprintln!(
-                "[PHOENIX-V36.5-PRESENT-REJECT] invalid or disabled parameter block {options:#x}"
-            );
-            return Err(FAULT);
-        }
-        // Read at most eight independently validated words for diagnostics;
-        // do not assume the unknown struct has a fixed size or follow pointers.
-        let words: Vec<_> = (0..8u64)
-            .map(|i| options.checked_add(i * 4).and_then(|p| m.read_u32(p).ok()))
-            .collect();
-        eprintln!(
-            "[PHOENIX-V36.5-PRESENT-OPTIONS] address={options:#x} words={words:08x?}; experimental opaque options, full-surface output"
-        );
-    }
-    let mut raw = [0u8; 24];
-    m.read_bytes(desc, &mut raw)
-        .map_err(ExitReason::MemoryFault)?;
-    let token = read64(&raw, 0);
-    let count = read32(&raw, 8);
-    let resources = read64(&raw, 16);
-    eprintln!("[PHOENIX-V36.5-PLANE] token={token:#x} resources={count} array={resources:#x}");
-    if token == 0 || count != 1 || resources == 0 || resources % 8 != 0 || !m.can_read(resources, 8)
-    {
-        eprintln!("[PHOENIX-V36.5-PRESENT-REJECT] unsupported plane prefix");
-        return Err(FAULT);
-    }
-    let ptr = m.read_u64(resources).map_err(ExitReason::MemoryFault)?;
-    if ptr == 0 || ptr % 8 != 0 {
-        return Err(FAULT);
-    }
-    Ok((token, ptr))
-}
 #[cfg(test)]
 #[test]
 fn phoenix_v36_5_present_prefix_validation() {
     let mut m = GuestMemory::new();
     m.map_region(0x10000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
         .unwrap();
-    m.write_u64(0x10000, 7).unwrap();
-    m.write_u32(0x10008, 1).unwrap();
+    m.write_u32(0x10008, 2).unwrap();
     m.write_u64(0x10010, 0x10100).unwrap();
     m.write_u64(0x10100, 0x20000).unwrap();
-    m.write_u32(0x10200, 3).unwrap();
+    // Zero token, an unreadable options pointer, and an empty second plane.
+    let parsed = phoenix_v36_5_present_prefix(&m, 2, 0x10000, u64::MAX);
+    assert_eq!(parsed.len(), 1);
     assert_eq!(
-        phoenix_v36_5_present_prefix(&m, 1, 0x10000, 0, false).unwrap(),
-        (7, 0x20000)
+        (parsed[0].token, parsed[0].count, parsed[0].first_resource),
+        (0, 2, 0x20000)
     );
-    assert!(phoenix_v36_5_present_prefix(&m, 1, 0x10000, 0x10200, false).is_err());
-    assert_eq!(
-        phoenix_v36_5_present_prefix(&m, 1, 0x10000, 0x10200, true).unwrap(),
-        (7, 0x20000)
-    );
-    assert!(phoenix_v36_5_present_prefix(&m, 1, 0x10000, 0x10201, true).is_err());
-    assert!(phoenix_v36_5_present_prefix(&m, 1, 0x10000, 0x30000, true).is_err());
-    assert!(phoenix_v36_5_present_prefix(&m, 2, 0x10000, 0, true).is_err());
-    assert!(phoenix_v36_5_present_prefix(&m, 1, u64::MAX, 0, true).is_err());
-    m.write_u32(0x10008, 2).unwrap();
-    assert!(phoenix_v36_5_present_prefix(&m, 1, 0x10000, 0, true).is_err());
-    m.write_u32(0x10008, 1).unwrap();
-    m.write_u64(0x10100, 0).unwrap();
-    assert!(phoenix_v36_5_present_prefix(&m, 1, 0x10000, 0, true).is_err());
+    m.write_u32(0x10050, 1).unwrap();
+    m.write_u64(0x10058, 0x10108).unwrap();
+    m.write_u64(0x10108, 0x21000).unwrap();
+    assert_eq!(phoenix_v36_5_present_prefix(&m, 2, 0x10000, 1).len(), 2);
+    for ptr in [0, 1, 0x30000, u64::MAX] {
+        m.write_u64(0x10010, ptr).unwrap();
+        let parsed = phoenix_v36_5_present_prefix(&m, 2, 0x10000, 0);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].first_resource, 0x21000);
+    }
+    assert!(phoenix_v36_5_present_prefix(&m, 1, u64::MAX, 0).is_empty());
 }
-

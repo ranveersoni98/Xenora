@@ -627,9 +627,28 @@ pub(super) fn enter_critical_section(
     address: u64,
 ) -> Result<(), ExitReason> {
     if !enter_section(state, memory, address, teb)? {
+        // Record the park so the scheduler can probe ownership instead of
+        // relying solely on generation bumps from LeaveCriticalSection.
+        let mut table = state.threads.lock().expect("guest thread table");
+        table.waits.insert(teb, Pending::Section { lock: address });
+        drop(table);
         return blocked(state);
     }
+    let mut table = state.threads.lock().expect("guest thread table");
+    if matches!(table.waits.get(&teb), Some(Pending::Section { lock }) if *lock == address) {
+        table.waits.remove(&teb);
+    }
     Ok(())
+}
+
+/// Whether `teb` could acquire the section at `address` right now (free, or
+/// already owned by `teb` recursively). Unknown sections report not-ready.
+pub(crate) fn section_owner_is_free(state: &ServicesState, address: u64, teb: u64) -> bool {
+    let synch = state.synch.lock().expect("guest synchronization state");
+    match synch.sections.get(&address) {
+        Some(section) => section.owner.is_none() || section.owner == Some(teb),
+        None => false,
+    }
 }
 
 /// `TryEnterCriticalSection`: the non-blocking Boolean twin.

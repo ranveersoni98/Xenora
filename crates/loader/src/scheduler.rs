@@ -535,7 +535,14 @@ impl Scheduler {
                 && let Ok(value) = memory.read_u64(heartbeat)
             {
                 let quit = memory.read_u8(heartbeat + 8).unwrap_or(0);
-                eprintln!("[phoenix-cix] heartbeat={value} quit_byte={quit}");
+                // Outstanding-job counter the main load loop drains
+                // (decremented per completed job at RVA 0x7c21ba4 in this
+                // build): stuck >0 at steady state means a job never
+                // completes upstream of the menu/movie stages.
+                let jobs = memory
+                    .read_u32(main.base.saturating_add(0x7c21ba4))
+                    .unwrap_or(u32::MAX);
+                eprintln!("[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs}");
             }
         }
         eprintln!(
@@ -632,8 +639,28 @@ impl Scheduler {
     /// equivalent of the reference model's poll-before-block: the retry
     /// itself (1 instruction) re-evaluates the full resume predicate.
     fn probe_wait_ready(&self, memory: &GuestMemory, id: u32) -> bool {
-        let table = self.state.threads.lock().expect("guest thread table");
-        table.wait_probe_ready(memory, id)
+        let now = self.state.clock.performance_count();
+        let snapshot = {
+            let table = self.state.threads.lock().expect("guest thread table");
+            table.wait_probe_snapshot(id, now)
+        };
+        match snapshot {
+            crate::services::threads::WaitProbe::Ready => true,
+            crate::services::threads::WaitProbe::Section { lock, teb } => {
+                crate::services::section_owner_is_free(&self.state, lock, teb)
+            }
+            crate::services::threads::WaitProbe::Address {
+                address,
+                compare,
+                size,
+            } => {
+                let width = size as usize;
+                let mut current = [0u8; 8];
+                memory.read_bytes(address, &mut current[..width]).is_ok()
+                    && current[..width] != compare[..width]
+            }
+            crate::services::threads::WaitProbe::NotReady => false,
+        }
     }
 
     fn wake(
@@ -660,8 +687,13 @@ impl Scheduler {
                     return None;
                 }
                 let generation = self.wake_generation.load(Ordering::Relaxed);
+                // Stagger probes across turns: an unstaggered probe per
+                // candidate per turn measurably slows bulk execution
+                // (lock + guest-memory reads), while a satisfiable wait
+                // stays satisfiable until probed within a few turns.
+                let probe_turn = report.turns.wrapping_add(id as usize) % 32 == 0;
                 if !wake_retry_due(self.wake_tried(id), generation, forced_pass)
-                    && !self.probe_wait_ready(memory, id)
+                    && !(probe_turn && self.probe_wait_ready(memory, id))
                 {
                     continue;
                 }

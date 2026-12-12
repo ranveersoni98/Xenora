@@ -888,6 +888,14 @@ fn wave46_dispatch(
 ) -> R<u64> {
     match name {
         "BinkOpenWithOptions" => {
+            eprintln!(
+                "[bink] BinkOpenWithOptions rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} tag_match={}",
+                a.rcx,
+                a.rdx,
+                a.r8,
+                a.r9,
+                a.r8 as u32 == W46_OPEN_TAG
+            );
             // Explicit fixture flag distinguishes this from native file-name calls.
             if a.r8 as u32 != W46_OPEN_TAG {
                 return Err(NOT_IMPL);
@@ -1407,11 +1415,14 @@ fn wave48_register(
         ServiceStatus::Partial,
         move |a, _, m| {
             let Some(name) = wave48_read_name(m, a.rcx) else {
+                eprintln!("[bink] BinkOpen unreadable name rcx={:#x} flags={:#x}", a.rcx, a.rdx);
                 return Ok(0);
             };
             let Some(bytes) = runtime.file_contents(&name) else {
+                eprintln!("[bink] BinkOpen name={name:?} flags={:#x} NOT-FOUND in synthetic drive -> null", a.rdx);
                 return Ok(0);
             };
+            eprintln!("[bink] BinkOpen name={name:?} flags={:#x} bytes={}", a.rdx, bytes.len());
             if bytes.is_empty() || bytes.len() > MAX_FILE {
                 return Ok(0);
             }

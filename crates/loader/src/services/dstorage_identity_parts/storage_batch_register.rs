@@ -1,79 +1,145 @@
-    fn query(
-        f: &Factory,
-        lane: &Lane,
-        memory: &mut GuestMemory,
-        output: u64,
-        extended: bool,
-    ) -> Result<u64, ExitReason> {
-        let mut info = [0u8; 40];
-        info[0] = u8::from(lane.memory_source);
-        info[8..10].copy_from_slice(&(lane.capacity as u16).to_le_bytes());
-        info[10] = lane.priority as u8;
-        info[16..24].copy_from_slice(&lane.name.to_le_bytes());
-        let counts = if extended {
-            info[24..32].copy_from_slice(&lane.options.to_le_bytes());
-            32
-        } else {
-            24
-        };
-        let depth = lane.commands.len();
-        let empty = (lane.capacity - 1).saturating_sub(depth) as u16;
-        let until_auto = lane.auto_threshold().unwrap_or(0).saturating_sub(depth) as u16;
-        info[counts..counts + 2].copy_from_slice(&empty.to_le_bytes());
-        info[counts + 2..counts + 4].copy_from_slice(&until_auto.to_le_bytes());
-        let info = &info[..counts + 8];
-        if !range_free(f, output, info.len() as u64) {
-            return Err(LIMIT);
-        }
-        memory.validate_access(output, info.len(), "write")
-            .map_err(ExitReason::MemoryFault)?;
-        memory.write_bytes(output, info).map_err(ExitReason::MemoryFault)?;
-        Ok(0)
+fn query(
+    f: &Factory,
+    lane: &Lane,
+    memory: &mut GuestMemory,
+    output: u64,
+    extended: bool,
+) -> Result<u64, ExitReason> {
+    let mut info = [0u8; 40];
+    info[0] = u8::from(lane.memory_source);
+    info[8..10].copy_from_slice(&(lane.capacity as u16).to_le_bytes());
+    info[10] = lane.priority as u8;
+    info[16..24].copy_from_slice(&lane.name.to_le_bytes());
+    let counts = if extended {
+        info[24..32].copy_from_slice(&lane.options.to_le_bytes());
+        32
+    } else {
+        24
+    };
+    let depth = lane.commands.len();
+    let empty = (lane.capacity - 1).saturating_sub(depth) as u16;
+    let until_auto = lane.auto_threshold().unwrap_or(0).saturating_sub(depth) as u16;
+    info[counts..counts + 2].copy_from_slice(&empty.to_le_bytes());
+    info[counts + 2..counts + 4].copy_from_slice(&until_auto.to_le_bytes());
+    let info = &info[..counts + 8];
+    if !range_free(f, output, info.len() as u64) {
+        return Err(LIMIT);
     }
+    memory
+        .validate_access(output, info.len(), "write")
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_bytes(output, info)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
 
-    fn auto(
-        f: &mut Factory,
-        m: &mut GuestMemory,
-        p: u64,
-        service: &ServicesState,
-    ) -> Result<(), ExitReason> {
-        let lane = f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
-        if lane.auto_threshold().is_some_and(|threshold| lane.commands.len() >= threshold) {
-            drain(f, m, p, false, service)?;
-        }
-        Ok(())
+fn auto(
+    f: &mut Factory,
+    m: &mut GuestMemory,
+    p: u64,
+    service: &ServicesState,
+) -> Result<(), ExitReason> {
+    let lane = f.storage_batch.queues.get(&p).ok_or(LIMIT)?;
+    if lane
+        .auto_threshold()
+        .is_some_and(|threshold| lane.commands.len() >= threshold)
+    {
+        drain(f, m, p, false, service)?;
     }
-    fn query_identity(f:&mut Factory,a:&Win64Args,m:&mut GuestMemory,identity:[u8;16],status:bool)->Result<u64,ExitReason>{
-        if a.r8==0{return Ok(E_POINTER)}
-        let requested=if a.rdx==0{None}else{Some(iid(m,a.rdx)?)};
-        output(m,a.r8,f)?;m.write_u64(a.r8,0).map_err(ExitReason::MemoryFault)?;
-        let Some(id)=requested else{return Ok(E_POINTER)};
-        if id!=UNKNOWN && id!=identity{return Ok(E_NOINTERFACE)}
-        let refs=if status{&mut f.storage_batch.statuses.get_mut(&a.rcx).ok_or(LIMIT)?.refs}else{&mut f.storage_batch.queues.get_mut(&a.rcx).ok_or(LIMIT)?.refs};
-        *refs=refs.checked_add(1).ok_or(LIMIT)?;
-        m.write_u64(a.r8,a.rcx).map_err(ExitReason::MemoryFault)?;Ok(0)
+    Ok(())
+}
+fn query_identity(
+    f: &mut Factory,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+    identity: [u8; 16],
+    status: bool,
+) -> Result<u64, ExitReason> {
+    if a.r8 == 0 {
+        return Ok(E_POINTER);
     }
-    pub(super) fn register(reg:&mut ImportRegistry,shared:&Arc<Mutex<Factory>>, state:&Arc<super::super::ServicesState>)->([u64;5],[u64;14]){
-        let sn=["StatusQI","StatusAddRef","StatusRelease","StatusIsComplete","StatusGetHResult"];
-        for (slot,name) in sn.into_iter().enumerate(){
-            let shared=Arc::clone(shared);
-            reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
-                let mut f=shared.lock().expect("storage factory");
-                let st=f.storage_batch.statuses.get_mut(&a.rcx).ok_or(LIMIT)?;
-                match slot {
-                    0=>{let id=st.identity;query_identity(&mut f,a,m,id,true)},
-                    1=>{st.refs=st.refs.checked_add(1).ok_or(LIMIT)?;Ok(st.refs as u64)},
-                    2=>drop_status(&mut f,m,a.rcx),
-                    3|4=>{let hr=*st.values.get(a.rdx as usize).ok_or(LIMIT)?;Ok(if slot==3{u64::from(hr!=PENDING)}else{hr})},
-                    _=>Err(LIMIT)
+    let requested = if a.rdx == 0 {
+        None
+    } else {
+        Some(iid(m, a.rdx)?)
+    };
+    output(m, a.r8, f)?;
+    m.write_u64(a.r8, 0).map_err(ExitReason::MemoryFault)?;
+    let Some(id) = requested else {
+        return Ok(E_POINTER);
+    };
+    if id != UNKNOWN && id != identity {
+        return Ok(E_NOINTERFACE);
+    }
+    let refs = if status {
+        &mut f.storage_batch.statuses.get_mut(&a.rcx).ok_or(LIMIT)?.refs
+    } else {
+        &mut f.storage_batch.queues.get_mut(&a.rcx).ok_or(LIMIT)?.refs
+    };
+    *refs = refs.checked_add(1).ok_or(LIMIT)?;
+    m.write_u64(a.r8, a.rcx).map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
+pub(super) fn register(
+    reg: &mut ImportRegistry,
+    shared: &Arc<Mutex<Factory>>,
+    state: &Arc<super::super::ServicesState>,
+) -> ([u64; 5], [u64; 14]) {
+    let sn = [
+        "StatusQI",
+        "StatusAddRef",
+        "StatusRelease",
+        "StatusIsComplete",
+        "StatusGetHResult",
+    ];
+    for (slot, name) in sn.into_iter().enumerate() {
+        let shared = Arc::clone(shared);
+        reg.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
+            let mut f = shared.lock().expect("storage factory");
+            let st = f.storage_batch.statuses.get_mut(&a.rcx).ok_or(LIMIT)?;
+            match slot {
+                0 => {
+                    let id = st.identity;
+                    query_identity(&mut f, a, m, id, true)
                 }
-            });
-        }
-        let qn=["QueueQI","QueueAddRef","QueueRelease","QueueEnqueueRequest","QueueEnqueueStatus","QueueSignal","QueueSubmit","QueueCancel","QueueClose","QueueErrorEvent","QueueErrorRecord","QueueQuery","QueueSetEvent","QueueQuery1"];
-        for (slot,name) in qn.into_iter().enumerate(){
-            let shared=Arc::clone(shared);
-            let service=Arc::clone(state);
-            reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
+                1 => {
+                    st.refs = st.refs.checked_add(1).ok_or(LIMIT)?;
+                    Ok(st.refs as u64)
+                }
+                2 => drop_status(&mut f, m, a.rcx),
+                3 | 4 => {
+                    let hr = *st.values.get(a.rdx as usize).ok_or(LIMIT)?;
+                    Ok(if slot == 3 {
+                        u64::from(hr != PENDING)
+                    } else {
+                        hr
+                    })
+                }
+                _ => Err(LIMIT),
+            }
+        });
+    }
+    let qn = [
+        "QueueQI",
+        "QueueAddRef",
+        "QueueRelease",
+        "QueueEnqueueRequest",
+        "QueueEnqueueStatus",
+        "QueueSignal",
+        "QueueSubmit",
+        "QueueCancel",
+        "QueueClose",
+        "QueueErrorEvent",
+        "QueueErrorRecord",
+        "QueueQuery",
+        "QueueSetEvent",
+        "QueueQuery1",
+    ];
+    for (slot, name) in qn.into_iter().enumerate() {
+        let shared = Arc::clone(shared);
+        let service = Arc::clone(state);
+        reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
                 let mut f=shared.lock().expect("storage factory");
                 if matches!(slot, 11 | 13) {
                     let lane = f.storage_batch.queues.get(&a.rcx).ok_or(LIMIT)?;
@@ -183,6 +249,9 @@
                             return Err(LIMIT);
                         }
                         let event = retain_event(&service, a.rdx)?;
+                        if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+                            eprintln!("[event-trace] DS QueueSetEvent queue={p:#x} handle={:#x} event_ptr={:p}", a.rdx, event);
+                        }
                         lane.commands.push_back(Command::SetEvent(event));
                         auto(&mut f, m, p, &service)?;
                         Ok(0)
@@ -190,7 +259,10 @@
                     _=>{eprintln!("[DS-BATCH] unsupported queue slot={slot}");Err(LIMIT)}
                 }
             });
-        }
-        let expose=|name:&str|reg.dynamic_trampolines().expose(reg.service_index(PRIVATE,name).expect("storage method"));
-        (sn.map(expose),qn.map(expose))
     }
+    let expose = |name: &str| {
+        reg.dynamic_trampolines()
+            .expose(reg.service_index(PRIVATE, name).expect("storage method"))
+    };
+    (sn.map(expose), qn.map(expose))
+}

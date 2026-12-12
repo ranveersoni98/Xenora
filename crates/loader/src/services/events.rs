@@ -136,10 +136,24 @@ fn insert_waitable_handle(
     objects.insert_handle(
         handle,
         GuestObject::Waitable {
-            state: object,
+            state: Arc::clone(&object),
             access,
         },
     );
+    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+        let kind = match &*object.lock().expect("guest waitable state") {
+            Waitable::Event {
+                manual_reset,
+                signaled,
+            } => format!("Event(manual={manual_reset},signaled={signaled})"),
+            Waitable::Semaphore { count, maximum, .. } => {
+                format!("Semaphore(count={count},max={maximum})")
+            }
+            Waitable::Mutex { .. } => "Mutex".to_string(),
+            Waitable::Thread { id, .. } => format!("Thread(id={id})"),
+        };
+        eprintln!("[event-trace] insert_waitable handle={handle:#x} kind={kind} teb={teb:#x}");
+    }
     Ok(handle)
 }
 
@@ -892,6 +906,11 @@ pub(super) fn release_semaphore_typed(
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
     *count += amount;
+    if std::env::var_os("XENORA_EVENT_TRACE").is_some_and(|v| v == "1") {
+        eprintln!(
+            "[event-trace] ReleaseSemaphore handle={handle:#x} teb={teb:#x} amount={amount} count_now={count}"
+        );
+    }
     state.hooks.signal();
     Ok(1)
 }

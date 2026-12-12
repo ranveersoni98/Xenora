@@ -272,6 +272,10 @@ pub trait PresentationPostProcessor: Send + Sync {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PresentationStats {
     pub frames_submitted: u64,
+    /// Submitted frames that actually encoded a MetalFX spatial pass.
+    pub spatial_encoded_frames: u64,
+    /// Submitted spatial requests handled by conventional scaling.
+    pub spatial_bypassed_frames: u64,
     /// Frames encoded from a caller-supplied GPU texture via
     /// `PresentFrame::encode_present_texture` (zero CPU frame copies:
     /// no readback, no mailbox clone, no `replaceRegion` upload).
@@ -708,6 +712,8 @@ enum PresentTarget {
 #[must_use]
 pub struct PresentFrame<'a> {
     presenter: &'a mut MetalPresenter,
+    spatial_requested: bool,
+    spatial_encoded: bool,
     sequence: u64,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
@@ -1170,6 +1176,8 @@ impl MetalPresenter {
             };
 
             Ok(PresentFrame {
+                spatial_requested: false,
+                spatial_encoded: false,
                 presenter: self,
                 sequence,
                 texture,
@@ -1273,6 +1281,8 @@ impl MetalPresenter {
             };
 
             Ok(PresentFrame {
+                spatial_requested: false,
+                spatial_encoded: false,
                 presenter: self,
                 sequence,
                 texture,
@@ -1693,6 +1703,7 @@ impl PresentFrame<'_> {
         // rectangle the quad draws into (the full target for the 16:9
         // presets), matching the Swift stage's aspect-fitted output.
         let spatial_prepared = if self.presenter.metalfx_mode == MetalFxMode::Spatial {
+            self.spatial_requested = true;
             let config = MetalFxSpatialConfig::new(
                 (src_width, src_height),
                 (viewport_rect.2, viewport_rect.3),
@@ -1748,6 +1759,7 @@ impl PresentFrame<'_> {
                 .spatial_stage
                 .encode(&self.command, &src_texture)
         {
+            self.spatial_encoded = true;
             sampled_texture = prepared.output_texture.clone();
         }
 
@@ -1932,6 +1944,7 @@ impl PresentFrame<'_> {
         // the bytes path.
         let mut sampled_texture: Retained<ProtocolObject<dyn MTLTexture>> = Message::retain(source);
         if self.presenter.metalfx_mode == MetalFxMode::Spatial {
+            self.spatial_requested = true;
             let config = MetalFxSpatialConfig::new(
                 (src_width, src_height),
                 (viewport_rect.2, viewport_rect.3),
@@ -1943,6 +1956,7 @@ impl PresentFrame<'_> {
                 && source.usage().contains(prepared.required_color_usage)
                 && self.presenter.spatial_stage.encode(&self.command, source)
             {
+                self.spatial_encoded = true;
                 sampled_texture = prepared.output_texture.clone();
             }
         }
@@ -2114,6 +2128,11 @@ impl PresentFrame<'_> {
             self.command.commit();
             self.presenter.next_sequence = next_sequence;
             self.presenter.stats.frames_submitted += 1;
+            if self.spatial_encoded {
+                self.presenter.stats.spatial_encoded_frames += 1;
+            } else if self.spatial_requested {
+                self.presenter.stats.spatial_bypassed_frames += 1;
+            }
             if wait {
                 self.presenter.retire_through(self.sequence)?;
             }

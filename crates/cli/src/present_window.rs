@@ -1051,6 +1051,12 @@ where
 
         presenter.flush().map_err(|e| e.to_string())?;
         let stats = presenter.stats();
+        if stats.spatial_encoded_frames + stats.spatial_bypassed_frames > 0 {
+            eprintln!(
+                "window spatial scaling encoded={} bypassed={}",
+                stats.spatial_encoded_frames, stats.spatial_bypassed_frames
+            );
+        }
         let output_extent = presenter.extent();
         window.close();
         let join_result = worker.join();

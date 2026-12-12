@@ -148,6 +148,13 @@ fn raise_exception(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
+    // MS_VC_EXCEPTION (0x406d1388) is the Visual Studio thread-naming
+    // signal: libraries raise it purely for a debugger's benefit, and
+    // Windows resumes the caller when no debugger consumes it. The
+    // title's Bink threads name themselves this way at startup.
+    if args.rcx as u32 == 0x406d_1388 {
+        return Ok(());
+    }
     // The documented argument count is ignored when the array is null.
     let count = if args.r9 == 0 {
         0

@@ -479,7 +479,12 @@ impl GraphicsContext {
     /// ScarlettMac PRs #22/#23 traced to showing the wrong plane, while
     /// here the first plane is the scene and the next is the UI. Structural
     /// gates (device, guest backing, Texture2D, RGBA8, one array/mip,
-    /// bounded extent, exact data length) still apply.
+    /// bounded extent, exact data length) still apply. Exception: an
+    /// HDR10-selected base plane that is inadmissible presents nothing
+    /// rather than promoting another plane to base (larp computes its
+    /// base on every guest plane and shows nothing when that plane's
+    /// resource is unknown); the SDR first-known-plane shape above is
+    /// unchanged.
     /// On success every plane's presented epoch advances to its
     /// rendered epoch and its draw count since present resets, the total
     /// draw count is recorded, and a genuine draw on any plane (including
@@ -517,6 +522,19 @@ impl GraphicsContext {
             genuine_draw: bool,
         }
         let now = monotonic_nanos();
+        // larp selects the base on every guest plane, then shows nothing
+        // when that plane's resource is not host-known (`queue::present`).
+        // Record an HDR10-selected base here so the admission loop below
+        // cannot silently promote another plane (the UI plane, in the
+        // HDR guest order) when the HDR10 plane itself is inadmissible.
+        let hdr10_base_resource = present_base_plane_index(planes)
+            .and_then(|index| planes.get(index))
+            .filter(|plane| {
+                plane.colour_space == HDR10_COLOUR_SPACE
+                    && plane.count > 0
+                    && !plane.resources_null
+            })
+            .map(|plane| plane.resource);
         let mut snapshots = Vec::with_capacity(planes.len());
         let mut admitted = Vec::with_capacity(planes.len());
         for plane in planes {
@@ -555,6 +573,15 @@ impl GraphicsContext {
                     && r.last_submitted_ns <= r.last_gpu_completed_ns
                     && r.last_gpu_completed_ns <= now,
             });
+        }
+        if let Some(resource) = hdr10_base_resource
+            && !admitted.iter().any(|plane| plane.resource == resource)
+        {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                eprintln!("[PresentX] HDR10 base plane inadmissible; not promoting another plane")
+            });
+            return Ok(());
         }
         let planes = admitted.as_slice();
         let Some(base_index) = present_base_plane_index(planes) else { return Ok(()) };
@@ -1195,6 +1222,73 @@ mod multiplane_present_tests {
         assert_eq!(g.resources[&ui].presented_epoch, 1);
         assert_eq!(g.resources[&scene].draw_count_since_present, 0);
         assert_eq!(g.resources[&ui].draw_count_since_present, 0);
+    }
+
+    #[test]
+    fn present_does_not_promote_ui_when_hdr10_scene_plane_inadmissible() {
+        // HDR guest order (larp `queue::base_plane`): interface plane
+        // first (sRGB), HDR10 scene second. If the HDR10 scene plane is
+        // not admitted here, larp shows nothing; promoting the admitted
+        // interface plane would present black with only the UI on it
+        // (the ScarlettMac PR #22/#23 failure shape) and would consume
+        // its presented epoch as if a real frame had been shown.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let ui = presentable_plane(&mut g, device, 0x20000, 2, 2, &[0; 16], 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+
+        g.present_display_planes(
+            queue,
+            &[
+                PresentPlane {
+                    count: 1,
+                    resources_null: false,
+                    resource: ui,
+                    colour_space: 0,
+                },
+                PresentPlane {
+                    count: 1,
+                    resources_null: false,
+                    resource: GraphicsHandle::NULL,
+                    colour_space: HDR10_COLOUR_SPACE,
+                },
+            ],
+        )
+        .unwrap();
+
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(g.present_sequence, 0);
+        assert_eq!(g.resources[&ui].presented_epoch, 0);
+        assert_eq!(g.resources[&ui].draw_count_since_present, 1);
+        assert!(!g.phoenix_v36_5_native_draw_presented());
+    }
+
+    #[test]
+    fn present_still_shows_first_known_plane_in_sdr_when_first_is_unknown() {
+        // SDR counterpart (ScarlettMac PR #23, "the first plane with a
+        // known resource"): no HDR10 plane is selected, so an unknown
+        // first plane does not block the known scene plane behind it.
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let scene_pixels: Vec<u8> = [10, 20, 30, 255].repeat(4);
+        let scene = presentable_plane(&mut g, device, 0x10000, 2, 2, &scene_pixels, 1, 0, 1);
+        g.backend_id = GraphicsBackendId::MetalNative;
+        let seen = capturing_presenter(&mut g);
+        let plane = |resource| PresentPlane {
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+
+        g.present_display_planes(queue, &[plane(GraphicsHandle::NULL), plane(scene)])
+            .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), vec![(scene_pixels, 2, 2, 1)]);
+        assert_eq!(g.present_sequence, 1);
     }
 
     #[test]

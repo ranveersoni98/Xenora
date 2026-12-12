@@ -149,6 +149,49 @@ fn links_contiguous_mrt0_to_mrt2_exports_and_requires_final_done() {
 }
 
 #[test]
+fn preserves_eight_distinct_pixel_exports_through_msl() {
+    // llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1030 -show-encoding.
+    // RGB selects v9 for each set bit of the target number, v8 otherwise.
+    let exports: [(u32, u32); 8] = [
+        (0xf800_100f, 0x0808_0808),
+        (0xf800_101f, 0x0808_0809),
+        (0xf800_102f, 0x0808_0908),
+        (0xf800_103f, 0x0808_0909),
+        (0xf800_104f, 0x0809_0808),
+        (0xf800_105f, 0x0809_0809),
+        (0xf800_106f, 0x0809_0908),
+        (0xf800_187f, 0x0809_0909),
+    ];
+    let fixture = include_bytes!("../../../fixtures/rdna2/x9-mrt-ps.bin");
+    let mut pixel = fixture[..8].to_vec(); // Initialize v8 and v9.
+    for (control, sources) in exports {
+        pixel.extend(control.to_le_bytes());
+        pixel.extend(sources.to_le_bytes());
+    }
+    pixel.extend(0xbf81_0000u32.to_le_bytes()); // s_endpgm
+
+    let compiled = compile_graphics(Gfx1030, CONSTANT_VS, &pixel).unwrap();
+    for i in 0..8 {
+        let rgba = format!("t{}, t{}, t{}, t0", i & 1, (i >> 1) & 1, i >> 2);
+        assert!(
+            compiled
+                .ir
+                .contains(&format!("export.f32x4 mrt{i}, {rgba}"))
+        );
+        assert!(
+            compiled
+                .msl
+                .contains(&format!("float4 color{i} [[color({i})]]"))
+        );
+        assert!(
+            compiled
+                .msl
+                .contains(&format!("output.color{i} = float4({rgba});"))
+        );
+    }
+}
+
+#[test]
 fn links_depth_export_and_requires_final_done() {
     let pixel = include_bytes!("../../../fixtures/rdna2/x9-depth-ps.bin");
     let compiled = compile_graphics(Gfx1030, CONSTANT_VS, pixel).expect("compile depth fixture");
@@ -392,6 +435,7 @@ fn compiles_flat_p0_parameter_reads_and_refuses_delta_and_mixed_reads() {
         0xbf810000,
     ];
     let ps: Vec<u8> = flat_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(xenora_shader::phoenix_v33b_graphics_code(&ps, false).unwrap(), ps);
     let compiled = compile_graphics(Gfx1030, VARYING_VS, &ps)
         .expect("single-phase P0 parameter reads compile as flat interpolation");
     assert!(
@@ -845,4 +889,26 @@ fn assert_stage_error(error: &CompileError, stage: &str, offset: usize, message:
         matches!(cause.as_ref(), CompileError::Verify { offset: actual, reason } if *actual == offset && reason.contains(message)),
         "{error}"
     );
+}
+
+#[test]
+fn native_graphics_uses_executable_extent_beyond_fixture_limit() {
+    use xenora_shader::{GraphicsAbi, compile_graphics_with_stage_abi, phoenix_v33b_graphics_code};
+
+    let mut abi = GraphicsAbi::synthetic();
+    abi.texture_bindings.clear();
+    for size in [4224, 4284] {
+        let mut ps = 0xbf80_0000u32
+            .to_le_bytes()
+            .repeat((size - CONSTANT_PS.len()) / 4);
+        ps.extend_from_slice(CONSTANT_PS);
+        assert_eq!(ps.len(), size);
+        assert!(compile_graphics(Gfx1030, CONSTANT_VS, &ps).is_err());
+        assert_eq!(phoenix_v33b_graphics_code(&ps, false).unwrap(), ps);
+        compile_graphics_with_stage_abi(Gfx1030, CONSTANT_VS, &ps, &abi, &abi).unwrap();
+        ps.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert!(phoenix_v33b_graphics_code(&ps, true).is_err());
+        assert!(compile_graphics_with_stage_abi(Gfx1030, CONSTANT_VS, &ps, &abi, &abi).is_err());
+    }
+    assert!(phoenix_v33b_graphics_code(&vec![0; 1024 * 1024 + 4], true).is_err());
 }

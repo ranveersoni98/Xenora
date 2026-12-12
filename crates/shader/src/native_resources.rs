@@ -215,7 +215,7 @@ pub fn unpack_export_msl(ins: Instruction) -> Result<String, &'static str> {
     else {
         return Err("not compressed export");
     };
-    if target > 3 || !done || !valid_mask {
+    if target > 7 || !done || !valid_mask {
         return Err("unsupported compressed export state");
     }
     Ok(format!(
@@ -297,5 +297,15 @@ mod tests {
         })
         .unwrap();
         assert!(s.contains("half2"));
+        let unpack = |target| {
+            unpack_export_msl(Instruction::NativeCompressedExport {
+                target,
+                sources: [0, 1],
+                done: true,
+                valid_mask: true,
+            })
+        };
+        assert_eq!(unpack(7).unwrap(), s);
+        assert!(unpack(8).is_err());
     }
 }

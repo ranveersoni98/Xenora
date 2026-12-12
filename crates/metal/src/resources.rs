@@ -2503,7 +2503,12 @@ mod sampler_tests {
         let mut negative_zero = TextureSamplerDesc::nearest_clamp();
         negative_zero.min_lod = -0.0;
         negative_zero.max_lod = -0.0;
-        assert_eq!(
+        let mut positive_zero = TextureSamplerDesc::nearest_clamp();
+        positive_zero.min_lod = 0.0;
+        positive_zero.max_lod = 0.0;
+        assert_eq!(key_for(&negative_zero), key_for(&positive_zero));
+        // The default upper bound allows higher mip levels.
+        assert_ne!(
             key_for(&negative_zero),
             key_for(&TextureSamplerDesc::nearest_clamp())
         );

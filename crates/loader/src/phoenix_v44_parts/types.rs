@@ -101,6 +101,7 @@ struct PhoenixV44Plan {
     bindings: Vec<PhoenixV44Binding>,
     textures: Vec<PhoenixV44Texture>,
     color: u32,
+    additional_formats: Vec<u32>,
     depth: u32,
     depth_state: [u32; 2],
     stencil: [u32; 7],
@@ -116,6 +117,7 @@ pub struct PhoenixV44Draw<'a> {
     pub vertex_count: u32,
     pub viewport: (usize, usize),
     pub initial: Option<&'a [u8]>,
+    pub additional: &'a [&'a [u8]],
     pub clear: [u8; 4],
     pub depth: Option<&'a PhoenixV16MsaaToken>,
     pub depth_state: [u32; 2],
@@ -143,15 +145,14 @@ type PhoenixV44Compiler = Arc<
             &[u8],
             &GraphicsAbi,
             &GraphicsAbi,
+            &[(u32, [u8; 8])],
             u32,
-            u32,
-            [u8; 8],
         ) -> Result<CompiledRdna2Pipeline, GraphicsError>
         + Send
         + Sync,
 >;
 type PhoenixV44Renderer =
-    Arc<dyn Fn(&PhoenixV44Draw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+    Arc<dyn Fn(&PhoenixV44Draw<'_>) -> Result<Vec<Vec<u8>>, GraphicsError> + Send + Sync>;
 
 /// One D3D12 descriptor occupies eight dwords. The numeric record states table
 /// positions in descriptor dwords, so this is the only conversion used when a

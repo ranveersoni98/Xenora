@@ -39,6 +39,55 @@ fn phoenix_cv_string(memory: &GuestMemory, ptr: u64) -> String {
     format!("{} <bounded>", String::from_utf8_lossy(&data))
 }
 
+std::thread_local! {
+    static PHOENIX_PREDICATE_CTX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Witness for the GameInput device-callback acceptance predicate at
+/// guest RVA 0x6aec70: it ORs four manager sub-objects' vtable+0x18
+/// results from the callback context (offsets 0x28/0xc8/0x168/0x208).
+/// Logs each manager pointer, its slot-3 method address, and the
+/// method result so a discarded device can be attributed.
+fn phoenix_predicate_witness(cpu: &CpuState, memory: &GuestMemory) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("XENORA_PREDICATE_TRACE").is_some()) {
+        return;
+    }
+    let rip = cpu.rip;
+    let rcx = cpu.get(Register::Rcx);
+    let rax = cpu.get(Register::Rax);
+    let teb = cpu.gs_base;
+    let word = |address: u64| memory.read_u64(address).ok();
+    PHOENIX_PREDICATE_CTX.with(|slot| {
+        match rip {
+            0x1506aec70 => {
+                slot.set(Some(rcx));
+                eprintln!("[predicate] enter teb={teb:#x} ctx={rcx:#x}");
+            }
+            0x1506aec84 | 0x1506aeca5 | 0x1506aecba | 0x1506aecd2 => {
+                let Some(ctx) = slot.get() else { return };
+                let offset = match rip {
+                    0x1506aec84 => 0x28,
+                    0x1506aeca5 => 0xc8,
+                    0x1506aecba => 0x168,
+                    _ => 0x208,
+                };
+                let mgr = word(ctx + offset).unwrap_or(0);
+                let vtable = word(mgr).unwrap_or(0);
+                let method = word(vtable + 0x18).unwrap_or(0);
+                eprintln!(
+                    "[predicate] mgr+{offset:#x} ptr={mgr:#x} vtable={vtable:#x} method={method:#x} result={}",
+                    rax as u8
+                );
+                if rip == 0x1506aecd2 {
+                    slot.set(None);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 fn phoenix_cv_lookup(cpu: &CpuState, memory: &GuestMemory) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var_os("XENORA_CV_LOOKUP_TRACE").is_some()) { return; }
@@ -169,6 +218,7 @@ fn phoenix_v77d_int3_witness(cpu: &CpuState, memory: &GuestMemory) {
 
 fn phoenix_xciii_record(cpu: &CpuState, memory: &GuestMemory) {
     phoenix_cv_lookup(cpu, memory);
+    phoenix_predicate_witness(cpu, memory);
     phoenix_v77d_int3_witness(cpu, memory);
     let rip = cpu.rip;
     let insn = decode(rip, |address| memory.fetch_instruction_byte(address));

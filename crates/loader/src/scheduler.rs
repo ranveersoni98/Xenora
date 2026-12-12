@@ -542,7 +542,13 @@ impl Scheduler {
                 let jobs = memory
                     .read_u32(main.base.saturating_add(0x7c21ba4))
                     .unwrap_or(u32::MAX);
-                eprintln!("[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs}");
+                let jobs_word = memory
+                    .read_u32(main.base.saturating_add(0x7c21ba8))
+                    .unwrap_or(u32::MAX);
+                let jobs_flag = memory
+                    .read_u8(main.base.saturating_add(0x7c21bac))
+                    .unwrap_or(u8::MAX);
+                eprintln!("[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag}");
             }
         }
         eprintln!(

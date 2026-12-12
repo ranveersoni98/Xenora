@@ -670,6 +670,9 @@ impl DbtEngine {
                 continue;
             }
 
+            // Predicate witness (env-gated inside; cheap OnceLock check).
+            phoenix_predicate_witness(cpu, memory);
+
             // Look up or translate block at cpu.rip
             let block_limit = if exact {
                 (max_instructions - instructions_count).min(MAX_BLOCK_INSTRUCTIONS)

@@ -23,10 +23,17 @@
 //!
 //! `QueryApiImpl` is a class factory. `xgameruntime.lib`'s thunks pass the
 //! class id as the interface id too, then call one vtable slot with the
-//! function's own arguments after `this`. This module serves one class,
+//! function's own arguments after `this`. This module serves two classes:
 //! `XThreadingImpl`, because Xenora already implements the documented
-//! `XAsync` and `XTaskQueue` functions that class declares. Every other class
-//! is refused with `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`, which is what the
+//! `XAsync` and `XTaskQueue` functions that class declares, and the user
+//! class, whose implemented slots alias the named `XUser*` exports Xenora
+//! already registers. A title that can add no user through the thunk path
+//! waits indefinitely for a sign-in that never arrives, so the user class
+//! matters even though only part of it is implemented: slots without a named
+//! export answer `E_NOTIMPL` (error-complete) except the pure compare,
+//! change-event registration, and a state-validated `XUserGetState`, which
+//! are answered locally from Xenora's own user state. Every other class is
+//! refused with `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`, which is what the
 //! measured compatible implementation answers, and no interface version,
 //! platform identity, account or entitlement is invented.
 //!
@@ -46,12 +53,15 @@ const DLL: &str = "xgameruntime.dll";
 /// Registration key for interface-slot services. It is never a loadable guest
 /// module: no `LoadLibrary` or `GetProcAddress` path names it.
 const SLOTS: &str = "xenora-gdk-interface-slots.dll";
+/// Registration key for the user class's interface slots; same rule as `SLOTS`.
+const USER_SLOTS: &str = "xenora-gdk-user-interface-slots.dll";
 
 const S_OK: u64 = 0;
 const S_FALSE: u64 = 1;
 const E_NOTIMPL: u64 = 0x8000_4001;
 const E_NOINTERFACE: u64 = 0x8000_4002;
 const E_POINTER: u64 = 0x8000_4003;
+const E_HANDLE: u64 = 0x8007_0006;
 const E_UNEXPECTED: u64 = 0x8000_FFFF;
 const E_INVALIDARG: u64 = 0x8007_0057;
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`, the measured answer for a class
@@ -66,6 +76,19 @@ const OBJECT_LIMIT: usize = 64;
 const MAX_MESSAGE: usize = 1024;
 const MAX_REPORTS: usize = 64;
 const THREADING_VTABLE_SLOTS: usize = 31;
+const USER_VTABLE_SLOTS: usize = 35;
+
+/// The user provider's class id and its main interface id. The thunks pass
+/// the class id as the interface id too (as with `XThreadingImpl`); the main
+/// interface id is the one current titles ask for alongside it. Both
+/// references (xcl-mac, larp) serve the same class and slot layout; the
+/// identities are facts from the public GDK thunk table, not copied code.
+const USER_CLASS: [u8; 16] = [
+    0x77, 0xd1, 0xac, 0x01, 0xf9, 0x91, 0x63, 0x47, 0xa3, 0x8e, 0xcc, 0xbb, 0x55, 0xce, 0x32, 0xe0,
+];
+const USER_IID: [u8; 16] = [
+    0x48, 0xf9, 0x9b, 0xeb, 0xdc, 0x18, 0x82, 0x4d, 0xbb, 0xcc, 0x40, 0xe0, 0xa8, 0x09, 0xc4, 0xc0,
+];
 
 /// `XThreadingImpl`'s class id and `IXThreadingImpl`'s interface id. The two
 /// are the same 16 bytes; the class id is what the thunks pass to
@@ -141,6 +164,71 @@ const ALIAS_ARITY: [(&str, u8); 27] = [
     ("XThreadIsTimeSensitive", 0),
 ];
 
+/// The user class's slots (after `QueryInterface`/`AddRef`/`Release`) that
+/// alias a same-named export, with the arguments that export consumes after
+/// `this`. Slot order is the public GDK thunk table's; a slot whose export
+/// is absent at bind time falls back to a local handler instead.
+const USER_SLOTS_NAMES: [&str; 32] = [
+    "XUserDuplicateHandle",
+    "XUserCloseHandle",
+    "XUserCompare",
+    "XUserGetMaxUsers",
+    "XUserAddAsync",
+    "XUserAddResult",
+    "XUserGetLocalId",
+    "XUserFindUserByLocalId",
+    "XUserGetId",
+    "XUserFindUserById",
+    "XUserGetIsGuest",
+    "XUserGetState",
+    "XUserGetGamertag",
+    "XUserGetGamerPictureAsync",
+    "XUserGetGamerPictureResultSize",
+    "XUserGetGamerPictureResult",
+    "XUserGetAgeGroup",
+    "XUserCheckPrivilege",
+    "XUserResolvePrivilegeWithUiAsync",
+    "XUserResolvePrivilegeWithUiResult",
+    "XUserGetTokenAndSignatureAsync",
+    "XUserGetTokenAndSignatureResultSize",
+    "XUserGetTokenAndSignatureResult",
+    "XUserGetTokenAndSignatureUtf16Async",
+    "XUserGetTokenAndSignatureUtf16ResultSize",
+    "XUserGetTokenAndSignatureUtf16Result",
+    "XUserResolveIssueWithUiAsync",
+    "XUserResolveIssueWithUiResult",
+    "XUserResolveIssueWithUiUtf16Async",
+    "XUserResolveIssueWithUiUtf16Result",
+    "XUserRegisterForChangeEvent",
+    "XUserUnregisterForChangeEvent",
+];
+
+/// User slots with a same-named export Xenora registers today. The remaining
+/// slots alias only if a later session registration provides the export;
+/// otherwise they use the local fallbacks in `bind_user_slots`.
+const USER_ALIASES: [(&str, u8); 7] = [
+    ("XUserDuplicateHandle", 2),
+    ("XUserCloseHandle", 1),
+    ("XUserAddAsync", 2),
+    ("XUserAddResult", 2),
+    ("XUserGetLocalId", 2),
+    ("XUserGetId", 2),
+    ("XUserGetGamertag", 5),
+];
+
+/// User slots that alias a same-named export only when a session registration
+/// provides one (their state belongs to the user services); absent the
+/// export they are error-complete stubs.
+const USER_OPTIONAL_ALIASES: [(&str, u8); 7] = [
+    ("XUserGetMaxUsers", 1),
+    ("XUserFindUserByLocalId", 2),
+    ("XUserFindUserById", 2),
+    ("XUserGetIsGuest", 2),
+    ("XUserGetState", 2),
+    ("XUserGetAgeGroup", 2),
+    ("XUserCheckPrivilege", 5),
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct InitRequest {
     generation: u8,
@@ -158,15 +246,26 @@ struct ErrorRecord {
 }
 
 #[derive(Default)]
+struct VtableState {
+    vtable: Vec<u64>,
+    address: Option<u64>,
+}
+
+#[derive(Default)]
 struct Inner {
     refs: u32,
     request: Option<InitRequest>,
     objects: BTreeSet<u64>,
+    user_objects: BTreeSet<u64>,
     heap: Option<u64>,
     next_serial: u32,
-    vtable: Vec<u64>,
-    vtable_address: Option<u64>,
+    threading: VtableState,
+    user: VtableState,
     reports: VecDeque<ErrorRecord>,
+    // Weak so a state-validated user slot (XUserGetState) can read the live
+    // user table without a strong cycle back into this provider.
+    state: std::sync::Weak<ServicesState>,
+    next_token: u64,
 }
 
 impl Inner {
@@ -179,31 +278,51 @@ impl Inner {
         Some(heap)
     }
 
-    /// Allocate one interface object. `None` means the object table is full or
-    /// the vtable has not been bound yet; the caller answers with a refusal.
-    fn allocate(&mut self, memory: &mut GuestMemory) -> Result<Option<u64>, ExitReason> {
-        if self.objects.len() >= OBJECT_LIMIT || self.vtable.len() != THREADING_VTABLE_SLOTS {
+    /// Allocate one interface object of the requested class. `None` means the
+    /// object table is full or that class's vtable has not been bound yet;
+    /// the caller answers with a refusal.
+    fn allocate(
+        &mut self,
+        memory: &mut GuestMemory,
+        user_class: bool,
+    ) -> Result<Option<u64>, ExitReason> {
+        let live = if user_class {
+            self.user_objects.len()
+        } else {
+            self.objects.len()
+        };
+        let bound = if user_class {
+            self.user.vtable.len() == USER_VTABLE_SLOTS
+        } else {
+            self.threading.vtable.len() == THREADING_VTABLE_SLOTS
+        };
+        if live >= OBJECT_LIMIT || !bound {
             return Ok(None);
         }
         let Some(heap) = self.heap(memory) else {
             return Ok(None);
         };
-        if self.vtable_address.is_none() {
-            let size = self.vtable.len() * 8;
+        let state = if user_class {
+            &mut self.user
+        } else {
+            &mut self.threading
+        };
+        if state.address.is_none() {
+            let size = state.vtable.len() * 8;
             let address = memory
                 .map_heap_allocation(heap, size)
                 .map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
             let mut data = Vec::with_capacity(size);
-            for method in &self.vtable {
+            for method in &state.vtable {
                 data.extend_from_slice(&method.to_le_bytes());
             }
             if let Err(error) = memory.write_bytes(address, &data) {
                 memory.release_heap_allocation(heap, address);
                 return Err(ExitReason::MemoryFault(error));
             }
-            self.vtable_address = Some(address);
+            state.address = Some(address);
         }
-        let Some(vtable) = self.vtable_address else {
+        let Some(vtable) = state.address else {
             return Ok(None);
         };
         let address = memory
@@ -218,7 +337,11 @@ impl Inner {
             return Err(ExitReason::MemoryFault(error));
         }
         self.next_serial = self.next_serial.wrapping_add(1);
-        self.objects.insert(address);
+        if user_class {
+            self.user_objects.insert(address);
+        } else {
+            self.objects.insert(address);
+        }
         Ok(Some(address))
     }
 }
@@ -257,10 +380,15 @@ fn write_reference_count(
 }
 
 fn owned(inner: &Arc<Mutex<Inner>>, object: u64) -> bool {
+    let inner = inner.lock().expect("private runtime objects");
+    inner.objects.contains(&object) || inner.user_objects.contains(&object)
+}
+
+fn is_user_object(inner: &Arc<Mutex<Inner>>, object: u64) -> bool {
     inner
         .lock()
         .expect("private runtime objects")
-        .objects
+        .user_objects
         .contains(&object)
 }
 
@@ -457,27 +585,40 @@ fn query_api_impl(
         read_guid(memory, args.rdx)?
     };
     memory.write_u64(output, 0).map_err(fault)?;
-    if class != THREADING_CLASS {
+    let (user_class, served_name) = if class == THREADING_CLASS {
+        (false, "XThreadingImpl")
+    } else if class == USER_CLASS {
+        (true, "XUserImpl")
+    } else {
         trace(format_args!(
             "api=QueryApiImpl class={class:02x?} iid={iid:02x?} result=not-supported"
         ));
         return Ok(ERROR_NOT_SUPPORTED);
-    }
-    if iid != THREADING_CLASS && iid != IID_UNKNOWN {
-        trace("api=QueryApiImpl class=XThreadingImpl result=no-interface");
+    };
+    let known_iid = if user_class {
+        iid == USER_CLASS || iid == USER_IID || iid == IID_UNKNOWN
+    } else {
+        iid == THREADING_CLASS || iid == IID_UNKNOWN
+    };
+    if !known_iid {
+        trace(format_args!(
+            "api=QueryApiImpl class={served_name} result=no-interface"
+        ));
         return Ok(E_NOINTERFACE);
     }
     let mut inner = inner.lock().expect("private runtime state");
-    match inner.allocate(memory)? {
+    match inner.allocate(memory, user_class)? {
         Some(object) => {
             memory.write_u64(output, object).map_err(fault)?;
             trace(format_args!(
-                "api=QueryApiImpl class=XThreadingImpl result=served object={object:#x}"
+                "api=QueryApiImpl class={served_name} result=served object={object:#x}"
             ));
             Ok(S_OK)
         }
         None => {
-            trace("api=QueryApiImpl class=XThreadingImpl result=vtable-unbound");
+            trace(format_args!(
+                "api=QueryApiImpl class={served_name} result=vtable-unbound"
+            ));
             Ok(ERROR_NOT_SUPPORTED)
         }
     }
@@ -499,7 +640,12 @@ fn query_interface(
     if !owned(inner, object) {
         return Ok(E_INVALIDARG);
     }
-    if iid != THREADING_CLASS && iid != IID_UNKNOWN {
+    let known_iid = if is_user_object(inner, object) {
+        iid == USER_CLASS || iid == USER_IID || iid == IID_UNKNOWN
+    } else {
+        iid == THREADING_CLASS || iid == IID_UNKNOWN
+    };
+    if !known_iid {
         return Ok(E_NOINTERFACE);
     }
     let refs = reference_count(memory, object)?;
@@ -535,7 +681,7 @@ fn release(
 ) -> Result<u64, ExitReason> {
     let object = args.rcx;
     let mut inner = inner.lock().expect("private runtime objects");
-    if !inner.objects.contains(&object) {
+    if !inner.objects.contains(&object) && !inner.user_objects.contains(&object) {
         return Ok(E_INVALIDARG);
     }
     let refs = reference_count(memory, object)?;
@@ -546,6 +692,7 @@ fn release(
     write_reference_count(memory, object, remaining)?;
     if remaining == 0 {
         inner.objects.remove(&object);
+        inner.user_objects.remove(&object);
         if let Some(heap) = inner.heap.filter(|heap| memory.has_heap(*heap)) {
             memory.release_heap_allocation(heap, object);
         }
@@ -560,9 +707,82 @@ fn not_implemented(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
     E_NOTIMPL
 }
 
-fn expose(registry: &ImportRegistry, symbol: &str) -> Result<u64, &'static str> {
+/// `XUserCompare(user_a, user_b)`: -1/0/1 handle ordering, as the public API
+/// returns. Pure ordering of the two handle values; no user state is read.
+fn user_compare(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if !owned(inner, args.rcx) {
+        return E_INVALIDARG;
+    }
+    match args.rdx.cmp(&args.r8) {
+        std::cmp::Ordering::Less => u64::MAX,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+/// `XUserRegisterForChangeEvent(queue, context, callback, &token)`: hands
+/// back a token. Xenora never changes its local user set underneath a title,
+/// so the callback is never invoked, matching the references' offline rule.
+fn register_change_event(
+    inner: &Arc<Mutex<Inner>>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let output = args.get(4, memory).map_err(fault)?;
+    if output == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(output, 8).map_err(fault)?;
+    let token = {
+        let mut inner = inner.lock().expect("private runtime state");
+        let token = inner.next_token;
+        inner.next_token = token.wrapping_add(1).max(1);
+        token
+    };
+    memory.write_u64(output, token).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// `XUserGetState(user, &state)`: 0 (signed in) only for a handle Xenora's
+/// user table currently holds. The handle check goes through Xenora's own
+/// `XUsers` state; an unknown handle answers the same handle error the named
+/// user services return, and no profile fact beyond presence is claimed.
+fn user_get_state(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let output = args.r8;
+    if output == 0 {
+        return Ok(E_POINTER);
+    }
+    memory.check_write(output, 4).map_err(fault)?;
+    let Some(state) = state_ref.upgrade() else {
+        return Ok(E_HANDLE);
+    };
+    let valid = state
+        .xusers
+        .lock()
+        .expect("XUser state")
+        .user(args.rdx)
+        .is_ok();
+    if !valid {
+        return Ok(E_HANDLE);
+    }
+    memory.write_u32(output, 0).map_err(fault)?;
+    Ok(S_OK)
+}
+
+fn expose(registry: &ImportRegistry, module: &str, symbol: &str) -> Result<u64, &'static str> {
     let index = registry
-        .service_index(SLOTS, symbol)
+        .service_index(module, symbol)
         .ok_or("interface slot registration missing")?;
     Ok(registry.dynamic_trampolines().expose(index))
 }
@@ -586,7 +806,11 @@ pub fn register_private_runtime_exports(
     {
         return Err("runtime export ownership conflict");
     }
-    let inner = Arc::new(Mutex::new(Inner::default()));
+    let inner = Arc::new(Mutex::new(Inner {
+        state: Arc::downgrade(state),
+        next_token: 1,
+        ..Inner::default()
+    }));
 
     for (generation, name) in [
         "InitializeApiImpl",
@@ -635,25 +859,40 @@ pub fn register_private_runtime_exports(
             .try_ordinal_alias(DLL, name, ordinal)
             .map_err(|_| "runtime export ordinal conflict")?;
     }
-    let _ = state;
     Ok(PrivateRuntimeApi { inner })
 }
 
 impl PrivateRuntimeApi {
-    /// Bind the 31 `IXThreadingImpl` slots and expose their trampolines.
+    /// Bind the 31 `IXThreadingImpl` slots, the 35 user-class slots, and
+    /// expose their trampolines.
     ///
     /// Call after the standard services registered the named exports this
     /// forwards to, and before guest execution starts.
     pub fn bind_interface_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
-        if !self
+        if self
             .inner
             .lock()
             .map_err(|_| "private runtime state poisoned")?
+            .threading
             .vtable
             .is_empty()
         {
-            return Ok(());
+            self.bind_threading_slots(registry)?;
         }
+        if self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?
+            .user
+            .vtable
+            .is_empty()
+        {
+            self.bind_user_slots(registry)?;
+        }
+        Ok(())
+    }
+
+    fn bind_threading_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
         if registry.is_image_provider(SLOTS) {
             return Err("interface slot ownership conflict");
         }
@@ -675,7 +914,7 @@ impl PrivateRuntimeApi {
                 ServiceStatus::Partial,
                 move |args, _, memory| query_interface(&shared, args, memory),
             );
-            vtable.push(expose(registry, "QueryInterface")?);
+            vtable.push(expose(registry, SLOTS, "QueryInterface")?);
         }
         {
             let shared = Arc::clone(&self.inner);
@@ -685,7 +924,7 @@ impl PrivateRuntimeApi {
                 ServiceStatus::Partial,
                 move |args, _, memory| add_ref(&shared, args, memory),
             );
-            vtable.push(expose(registry, "AddRef")?);
+            vtable.push(expose(registry, SLOTS, "AddRef")?);
         }
         {
             let shared = Arc::clone(&self.inner);
@@ -695,7 +934,7 @@ impl PrivateRuntimeApi {
                 ServiceStatus::Partial,
                 move |args, _, memory| release(&shared, args, memory),
             );
-            vtable.push(expose(registry, "Release")?);
+            vtable.push(expose(registry, SLOTS, "Release")?);
         }
 
         let guard = object_guard(&self.inner);
@@ -717,7 +956,152 @@ impl PrivateRuntimeApi {
             .inner
             .lock()
             .map_err(|_| "private runtime state poisoned")?;
-        inner.vtable = vtable;
+        inner.threading.vtable = vtable;
+        Ok(())
+    }
+
+    /// Bind the user class's 35 slots. Implemented slots alias the same-named
+    /// `xgameruntime.dll` exports when those exist; the pure compare and
+    /// change-event registration are local; `XUserGetState` aliases when a
+    /// named export provides it and otherwise answers signed-in (0) for a
+    /// handle the live user table holds. Remaining slots are error-complete
+    /// `E_NOTIMPL` stubs, so a title probing them fails instead of waiting.
+    fn bind_user_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
+        if registry.is_image_provider(USER_SLOTS) {
+            return Err("interface slot ownership conflict");
+        }
+        for name in ["QueryInterface", "AddRef", "Release"]
+            .into_iter()
+            .chain(USER_SLOTS_NAMES)
+        {
+            if registry.has_binding(USER_SLOTS, name) {
+                return Err("interface slot ownership conflict");
+            }
+        }
+
+        let mut vtable = Vec::with_capacity(USER_VTABLE_SLOTS);
+        {
+            let shared = Arc::clone(&self.inner);
+            registry.register_with_status(
+                USER_SLOTS,
+                "QueryInterface",
+                ServiceStatus::Partial,
+                move |args, _, memory| query_interface(&shared, args, memory),
+            );
+            vtable.push(expose(registry, USER_SLOTS, "QueryInterface")?);
+        }
+        {
+            let shared = Arc::clone(&self.inner);
+            registry.register_with_status(
+                USER_SLOTS,
+                "AddRef",
+                ServiceStatus::Partial,
+                move |args, _, memory| add_ref(&shared, args, memory),
+            );
+            vtable.push(expose(registry, USER_SLOTS, "AddRef")?);
+        }
+        {
+            let shared = Arc::clone(&self.inner);
+            registry.register_with_status(
+                USER_SLOTS,
+                "Release",
+                ServiceStatus::Partial,
+                move |args, _, memory| release(&shared, args, memory),
+            );
+            vtable.push(expose(registry, USER_SLOTS, "Release")?);
+        }
+
+        let guard = object_guard(&self.inner);
+        for name in USER_SLOTS_NAMES {
+            let index = match name {
+                "XUserCompare" => {
+                    let shared = Arc::clone(&self.inner);
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(user_compare(&shared, args)),
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                "XUserRegisterForChangeEvent" => {
+                    let shared = Arc::clone(&self.inner);
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| register_change_event(&shared, args, memory),
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                "XUserUnregisterForChangeEvent" => {
+                    let shared = Arc::clone(&self.inner);
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(if owned(&shared, args.rcx) { 1 } else { 0 }),
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                "XUserGetState" if registry.service_index(DLL, name).is_none() => {
+                    let shared = Arc::clone(&self.inner);
+                    let state_ref = shared
+                        .lock()
+                        .map_err(|_| "private runtime state poisoned")?
+                        .state
+                        .clone();
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, memory| user_get_state(&shared, &state_ref, args, memory),
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+                _ if user_alias_arity(name).is_some()
+                    && registry.service_index(DLL, name).is_some() =>
+                {
+                    registry
+                        .register_method_alias(
+                            USER_SLOTS,
+                            name,
+                            DLL,
+                            name,
+                            user_alias_arity(name).expect("checked above"),
+                            Arc::clone(&guard),
+                        )
+                        .map_err(|_| "interface slot registration conflict")?
+                }
+                _ => {
+                    let shared = Arc::clone(&self.inner);
+                    registry.register_with_status(
+                        USER_SLOTS,
+                        name,
+                        ServiceStatus::Stub,
+                        move |args, _, _| Ok(not_implemented(&shared, args)),
+                    );
+                    registry
+                        .service_index(USER_SLOTS, name)
+                        .ok_or("interface slot registration missing")?
+                }
+            };
+            vtable.push(registry.dynamic_trampolines().expose(index));
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "private runtime state poisoned")?;
+        inner.user.vtable = vtable;
         Ok(())
     }
 
@@ -745,6 +1129,14 @@ impl PrivateRuntimeApi {
 fn alias_arity(name: &str) -> Option<u8> {
     ALIAS_ARITY
         .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, arity)| *arity)
+}
+
+fn user_alias_arity(name: &str) -> Option<u8> {
+    USER_ALIASES
+        .iter()
+        .chain(USER_OPTIONAL_ALIASES.iter())
         .find(|(candidate, _)| *candidate == name)
         .map(|(_, arity)| *arity)
 }
@@ -1317,5 +1709,116 @@ mod tests {
         assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
         assert_eq!(private.inner.lock().unwrap().refs, 0);
         assert_eq!(private.inner.lock().unwrap().objects.len(), 0);
+    }
+
+    #[test]
+    fn user_class_adds_a_user_and_reports_signed_in_through_its_vtable() {
+        let (_state, registry, private, mut memory) = setup();
+        // The standard user services carry the deterministic default fixture
+        // user (no host profile selection in the test environment).
+
+        // Foreign interface on the served user class is refused; the class
+        // itself and its main interface id are served.
+        memory.write_bytes(0x10000, &USER_CLASS).unwrap();
+        memory.write_bytes(0x10010, &[0x5a; 16]).unwrap();
+        memory.write_u64(0x10020, u64::MAX).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "QueryApiImpl",
+                [0x10000, 0x10010, 0x10020, 0]
+            ),
+            E_NOINTERFACE
+        );
+        assert_eq!(memory.read_u64(0x10020).unwrap(), 0);
+
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [10002, 7901, 2, 0]
+            ),
+            S_OK
+        );
+        memory.write_bytes(0x10010, &USER_CLASS).unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "QueryApiImpl",
+                [0x10000, 0x10010, 0x10020, 0]
+            ),
+            S_OK
+        );
+        let object = memory.read_u64(0x10020).unwrap();
+        assert_ne!(object, 0);
+        let vtable = memory.read_u64(object).unwrap();
+        for slot in 0..USER_VTABLE_SLOTS {
+            assert_ne!(
+                memory.read_u64(vtable + slot as u64 * 8).unwrap(),
+                0,
+                "slot {slot}"
+            );
+        }
+
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        let slot_call = |cpu: &mut CpuState, memory: &mut GuestMemory, slot: usize| {
+            let method = memory.read_u64(vtable + slot as u64 * 8).unwrap();
+            cpu.set(Register::Rsp, 0x10100);
+            memory.write_u64(0x10100, RETURN).unwrap();
+            registry.dispatch(method, cpu, memory).unwrap();
+            assert_eq!(cpu.rip, RETURN);
+            cpu.get(Register::Rax)
+        };
+
+        // Slot 7 XUserAddAsync(options=1, block): completes offline.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, 1);
+        cpu.set(Register::R8, 0x10080);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 7), S_OK);
+
+        // Slot 8 XUserAddResult(block, &handle).
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, 0x10080);
+        cpu.set(Register::R8, 0x10090);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 8), S_OK);
+        let handle = memory.read_u64(0x10090).unwrap();
+        assert_ne!(handle, 0);
+
+        // Slot 14 XUserGetState(handle, &state): signed in (0), via the named
+        // export when one is registered, else the state-validated local slot.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, handle);
+        cpu.set(Register::R8, 0x10098);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 14), S_OK);
+        assert_eq!(memory.read_u32(0x10098).unwrap(), 0);
+
+        // Slot 9 XUserGetLocalId(handle, &local_id).
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, handle);
+        cpu.set(Register::R8, 0x100a0);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 9), S_OK);
+        assert_ne!(memory.read_u64(0x100a0).unwrap(), 0);
+
+        // Slot 5 XUserCompare(handle, handle) is the pure ordering: equal.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, handle);
+        cpu.set(Register::R8, handle);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 5), 0);
+
+        // Slot 2 Release frees the user object.
+        cpu.set(Register::Rcx, object);
+        cpu.set(Register::Rdx, 0);
+        cpu.set(Register::R8, 0);
+        cpu.set(Register::R9, 0);
+        assert_eq!(slot_call(&mut cpu, &mut memory, 2), 0);
+        assert_eq!(private.inner.lock().unwrap().user_objects.len(), 0);
     }
 }

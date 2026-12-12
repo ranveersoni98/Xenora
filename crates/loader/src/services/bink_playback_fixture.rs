@@ -65,6 +65,12 @@ struct Job {
     worker: u32,
     generation: u64,
     frame: usize,
+    // Fixture-only completion instant (performance_count ticks): one frame
+    // interval after submission. No host worker runs; a wait materialises
+    // the completion only once `now` reaches this instant (or on an
+    // INFINITE wait). This is a modelling choice for the fallback fixture,
+    // not a measured Bink2Scarlett decode time.
+    due: u64,
 }
 struct Playback {
     movie: Movie,
@@ -222,7 +228,7 @@ impl State {
         }
         Ok(())
     }
-    fn submit(&mut self, h: u64, ids: &[u32]) -> R<()> {
+    fn submit(&mut self, h: u64, ids: &[u32], now: u64) -> R<()> {
         if ids.iter().any(|id| self.workers.get(id) != Some(&true)) {
             return Err(INVALID);
         };
@@ -242,10 +248,12 @@ impl State {
         };
         p.packet = None;
         let (generation, frame) = p.stamp();
+        let due = wave46_job_due(&p.movie, now);
         p.job = Some(Job {
             worker,
             generation,
             frame,
+            due,
         });
         Ok(())
     }
@@ -608,7 +616,7 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
             )
         }
         "StartWorker" => s.start(u32::try_from(a.rcx).map_err(|_| INVALID)?),
-        "SubmitPacketJob" => s.submit(a.rcx, &ids(m, a.rdx, a.r8)?),
+        "SubmitPacketJob" => s.submit(a.rcx, &ids(m, a.rdx, a.r8)?, now),
         "WaitPacketJob" => s.wait_job(a.rcx),
         "RequestStopWorkers" => s.stop(&ids(m, a.rcx, a.rdx)?),
         "JoinWorkers" => s.join(&ids(m, a.rcx, a.rdx)?),
@@ -864,16 +872,47 @@ fn wave46_sync(p: &mut Playback) -> R<u64> {
     // Fixture status only. This marks a compressed packet, not decoded pixels.
     Ok(0)
 }
-fn wave46_wait(s: &mut State, h: u64, timeout: i32) -> R<u64> {
+// performance_count ticks per second (100 ns ticks; see services clock).
+const W46_TICKS_PER_SECOND: u64 = 10_000_000;
+fn wave46_job_due(movie: &Movie, now: u64) -> u64 {
+    // One frame interval, matching the presentation cadence movie
+    // timestamps already use. Saturating: an extreme rate yields a due
+    // instant no finite wait can reach early, never a wrap into the past.
+    let interval = u128::from(movie.fps_den) * u128::from(W46_TICKS_PER_SECOND)
+        / u128::from(movie.fps_num.max(1));
+    now.saturating_add(u64::try_from(interval).unwrap_or(u64::MAX))
+}
+fn wave46_wait(s: &mut State, h: u64, timeout: i32, now: u64) -> R<u64> {
     let p = s.get(h)?;
     if timeout < -1 {
         return Err(INVALID);
     }
     if p.job.is_none() {
+        // Settled: a ready packet reports finished immediately, for every
+        // timeout including zero.
         return Ok(u64::from(p.ready().is_ok()));
     }
-    // A zero-time poll never advances the deterministic fixture job.
-    if timeout == 0 {
+    if timeout == -1 {
+        // INFINITE keeps the inline completion, deliberately: the caller
+        // asked to wait without bound, so there is no finite budget for an
+        // inline wait to overrun. `wait_job` here is deterministic O(1)
+        // materialisation of the symbolic job (inspect the packet), not a
+        // host sleep or spin, and parking instead would deadlock: the
+        // fixture has no guest-thread wait entry or background worker to
+        // signal completion, and GuestBlocked carries no deadline wake.
+        s.wait_job(h)?;
+        return Ok(1);
+    }
+    // Finite timeouts (including the zero poll) never block inline and
+    // never complete the job early. This handler cannot park cooperatively
+    // for the reason above, so it takes the non-blocking fallback: report
+    // not-finished (0) promptly while `now` is before the job's due
+    // instant, whatever the finite budget, and let the caller retry.
+    // Once due, materialise the completion and report finished (1) even
+    // for a zero poll, so repeated polls eventually advance instead of
+    // reporting not-finished forever.
+    let due = p.job.map_or(u64::MAX, |j| j.due);
+    if now < due {
         return Ok(0);
     }
     s.wait_job(h)?;
@@ -924,18 +963,18 @@ fn wave46_dispatch(
         }
         "BinkDoFrameAsync" => {
             let worker = u32::try_from(a.rdx).map_err(|_| INVALID)?;
-            s.submit(a.rcx, &[worker])?;
+            s.submit(a.rcx, &[worker], now)?;
             wave48_sync_handle(s, a.rcx, m)?;
             Ok(1)
         }
         "BinkDoFrameAsyncMulti" => {
             let workers = ids(m, a.rdx, a.r8 as u32 as u64)?;
-            s.submit(a.rcx, &workers)?;
+            s.submit(a.rcx, &workers, now)?;
             wave48_sync_handle(s, a.rcx, m)?;
             Ok(1)
         }
         "BinkDoFrameAsyncWait" => {
-            let done = wave46_wait(s, a.rcx, a.rdx as u32 as i32)?;
+            let done = wave46_wait(s, a.rcx, a.rdx as u32 as i32, now)?;
             wave48_sync_handle(s, a.rcx, m)?;
             Ok(done)
         }
@@ -1546,17 +1585,54 @@ mod tests {
         let mut s = State::default();
         let h = s.open(&fixture(), 0).unwrap();
         s.start(1).unwrap();
-        s.submit(h, &[1]).unwrap();
+        s.submit(h, &[1], 0).unwrap();
         assert_eq!(wave46_sync(s.get(h).unwrap()), Err(BUSY));
-        assert_eq!(wave46_wait(&mut s, h, -2), Err(INVALID));
-        assert_eq!(wave46_wait(&mut s, h, 0), Ok(0));
+        assert_eq!(wave46_wait(&mut s, h, -2, 0), Err(INVALID));
+        assert_eq!(wave46_wait(&mut s, h, 0, 0), Ok(0));
         assert!(s.get(h).unwrap().job.is_some());
-        assert_eq!(wave46_wait(&mut s, h, -1), Ok(1));
+        assert_eq!(wave46_wait(&mut s, h, -1, 0), Ok(1));
         assert!(s.get(h).unwrap().job.is_none());
-        assert_eq!(wave46_wait(&mut s, h, 0), Ok(1));
+        assert_eq!(wave46_wait(&mut s, h, 0, 0), Ok(1));
         assert_eq!(s.get(h).unwrap().advance(0), Ok(true));
-        assert_eq!(wave46_wait(&mut s, h, 0), Ok(0));
-        assert_eq!(wave46_wait(&mut s, 0, -1), Err(INVALID));
+        assert_eq!(wave46_wait(&mut s, h, 0, 0), Ok(0));
+        assert_eq!(wave46_wait(&mut s, 0, -1, 0), Err(INVALID));
+    }
+
+    #[test]
+    fn wave46_finite_timeout_returns_promptly_and_poll_completes_at_due() {
+        let mut s = State::default();
+        let h = s.open(&fixture(), 0).unwrap();
+        s.start(1).unwrap();
+        // Submitted at t=1000; the fixture movie runs at 25 fps, so its
+        // one-frame-interval due instant is 400_000 ticks later.
+        s.submit(h, &[1], 1_000).unwrap();
+        let due = s.get(h).unwrap().job.unwrap().due;
+        assert_eq!(due, 401_000);
+        // A large finite timeout before due must return promptly with
+        // not-finished and must not complete the job inline (the old
+        // behaviour completed it regardless of the budget).
+        let started = std::time::Instant::now();
+        assert_eq!(wave46_wait(&mut s, h, 60_000, 1_000), Ok(0));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(s.get(h).unwrap().job.is_some());
+        // A zero-time poll before due also reports not-finished without
+        // advancing the job.
+        assert_eq!(wave46_wait(&mut s, h, 0, due - 1), Ok(0));
+        assert!(s.get(h).unwrap().job.is_some());
+        // Repeated polls eventually report finished at/after due, even
+        // for a zero timeout, and the packet becomes ready.
+        assert_eq!(wave46_wait(&mut s, h, 0, due), Ok(1));
+        assert!(s.get(h).unwrap().job.is_none());
+        assert_eq!(s.get(h).unwrap().ready(), Ok(()));
+        // A finite timeout at/after due on a fresh job likewise completes
+        // (never before its due instant).
+        assert_eq!(s.get(h).unwrap().advance(due), Ok(true));
+        s.submit(h, &[1], due).unwrap();
+        let due2 = s.get(h).unwrap().job.unwrap().due;
+        assert_eq!(wave46_wait(&mut s, h, 1, due2 - 1), Ok(0));
+        assert!(s.get(h).unwrap().job.is_some());
+        assert_eq!(wave46_wait(&mut s, h, 1, due2), Ok(1));
+        assert!(s.get(h).unwrap().job.is_none());
     }
 
     #[test]
@@ -1592,7 +1668,7 @@ mod tests {
         let mut s = State::default();
         let h = s.open(&fixture(), 0).unwrap();
         s.start(1).unwrap();
-        s.submit(h, &[1]).unwrap();
+        s.submit(h, &[1], 0).unwrap();
         assert_eq!(wave38_control(&mut s, "BinkGoto", h, 3, 0, 0), Err(BUSY));
         assert_eq!(s.get(h).unwrap().cursor.position(), 0);
         assert_eq!(wave38_control(&mut s, "BinkGoto", 0, 1, 0, 0), Err(INVALID));
@@ -1823,7 +1899,7 @@ mod tests {
         let mut s = State::default();
         let h = s.open(&fixture(), 0).unwrap();
         s.start(1).unwrap();
-        s.submit(h, &[1]).unwrap();
+        s.submit(h, &[1], 0).unwrap();
         assert_eq!(wave37_control(&mut s, "BinkClose", h, 0, 0, 0), Err(BUSY));
         assert_eq!(wave37_control(&mut s, "BinkPause", h, 1, 0, 0), Err(BUSY));
         assert_eq!(
@@ -1914,7 +1990,7 @@ mod tests {
         let mut s = State::default();
         let h = s.open(&fixture(), 0).unwrap();
         s.start(1).unwrap();
-        s.submit(h, &[1]).unwrap();
+        s.submit(h, &[1], 0).unwrap();
         assert_eq!(s.close(h), Err(BUSY));
         s.stop(&[1]).unwrap();
         assert_eq!(s.join(&[1]), Err(BUSY));
@@ -1928,10 +2004,10 @@ mod tests {
         let a = s.open(&fixture(), 0).unwrap();
         let b = s.open(&fixture(), 0).unwrap();
         s.start(1).unwrap();
-        s.submit(a, &[1]).unwrap();
-        assert_eq!(s.submit(b, &[1]), Err(BUSY));
+        s.submit(a, &[1], 0).unwrap();
+        assert_eq!(s.submit(b, &[1], 0), Err(BUSY));
         s.start(2).unwrap();
-        s.submit(b, &[1, 2]).unwrap();
+        s.submit(b, &[1, 2], 0).unwrap();
         s.wait_job(a).unwrap();
         s.wait_job(b).unwrap();
     }
@@ -1954,7 +2030,7 @@ mod tests {
         let h = s.open(&fixture(), 0).unwrap();
         s.start(1).unwrap();
         s.get(h).unwrap().cursor.pause(0).unwrap();
-        assert_eq!(s.submit(h, &[1]), Err(BUSY));
+        assert_eq!(s.submit(h, &[1], 0), Err(BUSY));
     }
     #[test]
     fn wave48_prefix_and_sync() {

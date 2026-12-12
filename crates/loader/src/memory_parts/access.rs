@@ -296,18 +296,30 @@ impl GuestMemory {
         self.read_checked(address, dst, Some("read"))
     }
 
-    /// Fast DBT verification only for one readable, executable mapping.
-    /// All other spans must use instruction fetch to preserve fault semantics.
-    pub(crate) fn read_contiguous_code(&self, address: u64, dst: &mut [u8]) -> bool {
-        let Some((index, range)) = self.contiguous_region(address, dst.len()) else {
-            return false;
-        };
+    /// Compare dense code directly in its validated mapping. Sparse and
+    /// shared mappings use their storage-specific read rules. None requires
+    /// bytewise instruction fetch for permissions or a split span.
+    pub(crate) fn contiguous_code_matches<const MAX: usize>(
+        &self,
+        address: u64,
+        expected: &[u8],
+    ) -> Option<bool> {
+        if expected.is_empty() || expected.len() > MAX {
+            return None;
+        }
+        address.checked_add(expected.len() as u64)?;
+        let (index, range) = self.contiguous_region(address, expected.len())?;
         let region = &self.regions[index];
         if region.guard || !region.permissions.execute || !region.permissions.read {
-            return false;
+            return None;
         }
+        if let RegionData::Dense(bytes) = &region.data {
+            return Some(&bytes[range] == expected);
+        }
+        let mut scratch = [0; MAX];
+        let dst = &mut scratch[..expected.len()];
         region.data.read(range.start, dst);
-        true
+        Some(dst == expected)
     }
 
     // Only the first eligible mapping may supply the whole span. Otherwise

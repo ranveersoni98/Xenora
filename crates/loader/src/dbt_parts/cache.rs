@@ -231,18 +231,13 @@ struct SelectedBlock {
 
 impl CachedBlock {
     fn is_current(&self, memory: &GuestMemory) -> bool {
-        // Resolve permissions and copy in one lookup. Split spans and
+        // Resolve permissions and compare in one lookup. Split spans and
         // execute-only mappings still use the instruction fetch path.
         const MAX_SOURCE_LEN: usize = MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN;
-        let len = self.source.len();
-        if (1..=MAX_SOURCE_LEN).contains(&len)
-            && self.start.checked_add(len as u64).is_some()
+        if let Some(matches) =
+            memory.contiguous_code_matches::<MAX_SOURCE_LEN>(self.start, &self.source)
         {
-            let mut bytes = [0; MAX_SOURCE_LEN];
-            let bytes = &mut bytes[..len];
-            if memory.read_contiguous_code(self.start, bytes) {
-                return bytes == self.source.as_ref();
-            }
+            return matches;
         }
 
         self.source.iter().enumerate().all(|(offset, &byte)| {

@@ -7,40 +7,43 @@ use std::{path::Path, process::ExitCode};
 use xenora_import_gen::typed::{generate_report, generate_rust, parse_with_test_suites};
 
 const REGISTRY: &str = "crates/loader/runtime/services.txt";
-const TESTS: &str = "crates/loader/tests/runtime_services.rs";
 const RUST: &str = "crates/loader/src/runtime_table.rs";
 const REPORT: &str = "docs/runtime/services.md";
 
 fn run(mode: &str, root: &Path) -> Result<String, String> {
     let read =
         |path: &str| std::fs::read_to_string(root.join(path)).map_err(|e| format!("{path}: {e}"));
-    // Only follow the literal split-suite includes that rustc also sees.
-    // Scanning the directory would admit orphaned witnesses.
-    let suite = read(TESTS)?;
-    let mut witnesses = suite.clone();
-    for line in suite.lines() {
-        let Some(part) = line
-            .strip_prefix(r#"include!("runtime_services_parts/"#)
-            .and_then(|line| line.strip_suffix(r#"");"#))
-        else {
-            continue;
-        };
-        if !part.ends_with(".rs")
-            || !part
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))
-        {
-            return Err(format!("invalid runtime service test part {part:?}"));
+    // Resolve literal split-suite includes only. Scanning all files in the
+    // directory would incorrectly count unreferenced test witnesses.
+    let read_suite = |name: &str| -> Result<String, String> {
+        let suite = read(&format!("crates/loader/tests/{name}.rs"))?;
+        let prefix = format!("include!(\"{name}_parts/");
+        let mut witnesses = String::new();
+        for line in suite.lines() {
+            let Some(part) = line
+                .strip_prefix(&prefix)
+                .and_then(|line| line.strip_suffix(r#"");"#))
+            else {
+                continue;
+            };
+            if !part.ends_with(".rs")
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))
+            {
+                return Err(format!("invalid test suite part {part:?}"));
+            }
+            witnesses.push_str(&read(&format!("crates/loader/tests/{name}_parts/{part}"))?);
+            witnesses.push('\n');
         }
-        witnesses.push('\n');
-        witnesses.push_str(&read(&format!(
-            "crates/loader/tests/runtime_services_parts/{part}"
-        ))?);
-    }
-    let services = parse_with_test_suites(&read(REGISTRY)?, &witnesses, |suite| {
-        read(&format!("crates/loader/tests/{suite}.rs"))
-            .map_err(|error| format!("could not read test suite {suite}: {error}"))
-    })
+        witnesses.push_str(&suite);
+        Ok(witnesses)
+    };
+    let services = parse_with_test_suites(
+        &read(REGISTRY)?,
+        &read_suite("runtime_services")?,
+        read_suite,
+    )
     .map_err(|e| format!("{REGISTRY}: {e}"))?;
     let outputs = [
         (RUST, generate_rust(&services)),

@@ -293,7 +293,7 @@ pub(crate) const DYNAMIC_BUDGET: u64 = MAX_DYNAMIC_BYTES as u64;
 /// fastest of 0, 4 and 8 in `region_lookup_timing` on an Apple M1 Max (#102).
 const FRONT_SCAN: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AllocationKind {
     ImageOrStatic,
     Virtual,

@@ -368,7 +368,15 @@ fn run_startup_with(
     stage_finished(StartupStage::RegisterExceptions);
     // This runtime commits the bounded stack up front. Claim it before TLS
     // and import binding so their allocations cannot overlap its reserve.
-    memory.map_region(stack_base, stack_size, MemoryPermissions::READ_WRITE)?;
+    // Guest _chkstk probes write guard pages below the TEB StackLimit, so
+    // map a reserve under the stack base and point StackLimit at it.
+    const MAIN_STACK_RESERVE: u64 = 0x100_0000;
+    let stack_reserve_base = stack_base - MAIN_STACK_RESERVE;
+    memory.map_region(
+        stack_reserve_base,
+        stack_size + MAIN_STACK_RESERVE as usize,
+        MemoryPermissions::READ_WRITE,
+    )?;
     // The thread's TLS array, data block and environment block belong to
     // thread initialization, which Windows performs before the process heap
     // serves its first allocation. Binding imports allocates from the guest
@@ -401,7 +409,7 @@ fn run_startup_with(
         teb_base,
         layout.stack_top,
         layout.tls_base,
-        stack_base,
+        stack_reserve_base,
     )?;
     // Match explicit-package startup: publish the initial image's static TLS
     // template before executing callbacks or guest entry. The worker setup

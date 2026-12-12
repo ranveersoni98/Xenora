@@ -118,6 +118,16 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         |args, _, mem| compare_types(mem, args.rcx, args.rdx),
     );
+    // __std_type_info_destroy_list: walks and frees the type-info name
+    // list at DLL detach. Xenora's synthetic type names are never
+    // heap-owned by the guest, so destroying is a no-op here (the
+    // api-ms-win-crt-private `_o_` spelling keeps the tracked cleanup).
+    registry.register_with_status(
+        DLL,
+        "__std_type_info_destroy_list",
+        ServiceStatus::Partial,
+        |_, _, _| Ok(0),
+    );
     let handler = Arc::new(Mutex::new(0u64));
     let h = Arc::clone(&handler);
     registry.register_with_status(

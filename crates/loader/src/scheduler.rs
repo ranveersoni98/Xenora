@@ -67,6 +67,11 @@ pub struct Scheduler {
     cx_wait_trace: bool,
     cx_wait_sites: Mutex<std::collections::BTreeSet<(u32, u64, u64, u64)>>,
     cix_coalesce: bool,
+    // Stall dump: threshold seconds (`XENORA_STALL_S`, 0 = off) and the
+    // flat-counter episode state sampled by `cix_snapshot`. Only consulted
+    // when `cix_trace` is on, so the detector costs nothing otherwise.
+    stall_s: u64,
+    stall: Mutex<StallState>,
     cix_steps: Mutex<std::collections::BTreeMap<u32, usize>>,
     interpreter_exit: Mutex<Option<u32>>,
     // PHOENIX_WAKE_GATE: the generation itself lives in the service hooks
@@ -76,6 +81,114 @@ pub struct Scheduler {
     // differs from the one at its last retry, a wait deadline is due, or no
     // thread can run (forced pass before `idle`, preserving deadlock checks).
     wake_last_tried: Mutex<std::collections::BTreeMap<u32, u64>>,
+}
+
+/// Flat-counter episode tracked across `cix_snapshot` samples for the
+/// stall dump. An episode is a run of consecutive snapshots in which the
+/// heartbeat advanced while `jobs_flag == 0` and `jobs_outstanding == 0`;
+/// any frozen heartbeat, nonzero flag, or nonzero outstanding count ends
+/// it. `dumped` makes the dump one-shot per episode.
+#[derive(Default)]
+struct StallState {
+    prev_heartbeat: Option<u64>,
+    flat_since: Option<std::time::Instant>,
+    flat_heartbeat_start: Option<u64>,
+    flat_jobs_word_start: Option<u32>,
+    flat_snapshots: usize,
+    dumped: bool,
+}
+
+/// Counters captured when a stall episode reaches the threshold.
+#[derive(Debug)]
+struct StallSummary {
+    elapsed: std::time::Duration,
+    snapshots: usize,
+    heartbeat_start: u64,
+    heartbeat: u64,
+    jobs_outstanding: u32,
+    jobs_word: u32,
+    jobs_word_start: u32,
+    jobs_flag: u8,
+}
+
+impl StallState {
+    /// Forget the previous sample and any open episode (heartbeat not
+    /// readable this snapshot, so advancing cannot be claimed).
+    fn reset(&mut self) {
+        self.prev_heartbeat = None;
+        self.flat_since = None;
+        self.flat_heartbeat_start = None;
+        self.flat_jobs_word_start = None;
+        self.flat_snapshots = 0;
+        self.dumped = false;
+    }
+
+    /// Record one snapshot. Returns a summary exactly once per episode,
+    /// when the flat condition has held for at least `threshold_s`
+    /// seconds; a zero threshold disables detection entirely.
+    fn observe(
+        &mut self,
+        now: std::time::Instant,
+        heartbeat: u64,
+        jobs_outstanding: u32,
+        jobs_word: u32,
+        jobs_flag: u8,
+        threshold_s: u64,
+    ) -> Option<StallSummary> {
+        let advancing = self.prev_heartbeat.is_some_and(|prev| prev != heartbeat);
+        self.prev_heartbeat = Some(heartbeat);
+        if threshold_s == 0 || !advancing || jobs_flag != 0 || jobs_outstanding != 0 {
+            self.flat_since = None;
+            self.flat_heartbeat_start = None;
+            self.flat_jobs_word_start = None;
+            self.flat_snapshots = 0;
+            self.dumped = false;
+            return None;
+        }
+        let (since, heartbeat_start, jobs_word_start) = match self.flat_since {
+            Some(since) => {
+                self.flat_snapshots += 1;
+                (
+                    since,
+                    self.flat_heartbeat_start.unwrap_or(heartbeat),
+                    self.flat_jobs_word_start.unwrap_or(jobs_word),
+                )
+            }
+            None => {
+                self.flat_since = Some(now);
+                self.flat_heartbeat_start = Some(heartbeat);
+                self.flat_jobs_word_start = Some(jobs_word);
+                self.flat_snapshots = 1;
+                (now, heartbeat, jobs_word)
+            }
+        };
+        let elapsed = now.duration_since(since);
+        if self.dumped || elapsed < std::time::Duration::from_secs(threshold_s) {
+            return None;
+        }
+        self.dumped = true;
+        Some(StallSummary {
+            elapsed,
+            snapshots: self.flat_snapshots,
+            heartbeat_start,
+            heartbeat,
+            jobs_outstanding,
+            jobs_word,
+            jobs_word_start,
+            jobs_flag,
+        })
+    }
+}
+
+/// Stall threshold from `XENORA_STALL_S`: default 20s, 0 disables, invalid
+/// values fall back to the default. Forced to 0 when the CIX trace (and
+/// therefore snapshots) is off, so detection adds no overhead there.
+fn parse_stall_threshold_s(cix_trace: bool, raw: Option<&str>) -> u64 {
+    if !cix_trace {
+        return 0;
+    }
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(20)
 }
 
 enum Turn {
@@ -185,13 +298,18 @@ impl Scheduler {
     /// `quantum` is at least one instruction; a turn ends at the first block
     /// boundary that reaches it.
     pub fn new(state: Arc<ServicesState>, quantum: usize) -> Self {
+        let cix_trace = std::env::var_os("XENORA_CIX_SCHED_TRACE").is_some();
+        let stall_s =
+            parse_stall_threshold_s(cix_trace, std::env::var("XENORA_STALL_S").ok().as_deref());
         Self {
             state,
             quantum: quantum.max(1),
-            cix_trace: std::env::var_os("XENORA_CIX_SCHED_TRACE").is_some(),
+            cix_trace,
             cx_wait_trace: std::env::var_os("XENORA_CX_WAIT_TRACE").is_some(),
             cx_wait_sites: Mutex::new(std::collections::BTreeSet::new()),
             cix_coalesce: std::env::var("XENORA_CIX_SLEEP_COALESCE").ok().as_deref() == Some("1"),
+            stall_s,
+            stall: Mutex::new(StallState::default()),
             cix_steps: Mutex::new(std::collections::BTreeMap::new()),
             interpreter_exit: Mutex::new(None),
             wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
@@ -518,7 +636,13 @@ impl Scheduler {
         Ok(())
     }
 
-    fn cix_snapshot(&self, phase: &str, main_id: u32, report: &ScheduleReport, memory: &GuestMemory) {
+    fn cix_snapshot(
+        &self,
+        phase: &str,
+        main_id: u32,
+        report: &ScheduleReport,
+        memory: &GuestMemory,
+    ) {
         let now = self.state.clock.performance_count();
         let steps = self.cix_steps.lock().expect("CIX counters");
         let table = self.state.threads.lock().expect("guest thread table");
@@ -528,13 +652,17 @@ impl Scheduler {
         // frame loop cycling means the main loop is alive and a
         // subsystem is parked; a frozen one means the watchdog thread
         // itself is starved or the build differs.
+        // (heartbeat, quit byte, jobs outstanding, jobs word, jobs flag)
+        let mut sample = None;
         if let Some(main) = memory.main_image {
             let trap = main.base.saturating_add(0x23cf683);
             let heartbeat = main.base.saturating_add(0x71b6338);
             let mut trap_bytes = [0u8; 11];
             if memory.read_bytes(trap, &mut trap_bytes).is_ok()
                 && trap_bytes
-                    == [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d]
+                    == [
+                        0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d,
+                    ]
                 && let Ok(value) = memory.read_u64(heartbeat)
             {
                 let quit = memory.read_u8(heartbeat + 8).unwrap_or(0);
@@ -551,8 +679,48 @@ impl Scheduler {
                 let jobs_flag = memory
                     .read_u8(main.base.saturating_add(0x7c21bac))
                     .unwrap_or(u8::MAX);
-                eprintln!("[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag}");
+                sample = Some((value, quit, jobs, jobs_word, jobs_flag));
             }
+        }
+        if let Some((value, quit, jobs, jobs_word, jobs_flag)) = sample {
+            eprintln!(
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag}"
+            );
+            // Stall dump: main loop alive (heartbeat advancing) but the
+            // job counters flat at zero for the whole threshold window.
+            // One marker per episode; the per-thread dump is the
+            // `cix_trace` call at the end of this snapshot. Gated on
+            // `cix_trace` like the snapshots themselves (and `stall_s`
+            // is forced to 0 when that trace is off).
+            if self.cix_trace && self.stall_s > 0 {
+                let summary = self.stall.lock().expect("stall state").observe(
+                    std::time::Instant::now(),
+                    value,
+                    jobs,
+                    jobs_word,
+                    jobs_flag,
+                    self.stall_s,
+                );
+                if let Some(summary) = summary {
+                    eprintln!(
+                        "[xenora-stall] phase={phase} threshold_s={} flat_s={} snapshots={} heartbeat={}..{} heartbeat_delta={} jobs_outstanding={} jobs_word={} jobs_word_at_start={} jobs_flag={} qpc={now}",
+                        self.stall_s,
+                        summary.elapsed.as_secs(),
+                        summary.snapshots,
+                        summary.heartbeat_start,
+                        summary.heartbeat,
+                        summary.heartbeat.wrapping_sub(summary.heartbeat_start),
+                        summary.jobs_outstanding,
+                        summary.jobs_word,
+                        summary.jobs_word_start,
+                        summary.jobs_flag,
+                    );
+                }
+            }
+        } else if self.cix_trace && self.stall_s > 0 {
+            // No readable heartbeat this snapshot: advancing cannot be
+            // claimed, so any open episode (and its one-shot credit) ends.
+            self.stall.lock().expect("stall state").reset();
         }
         eprintln!(
             "[phoenix-cix] phase={phase} qpc={now} main_id={main_id} main_rip={:#x} total_steps={} turns={} live_threads={} ready_queue={:?} next_deadline={:?} outcome={:?}",
@@ -1107,5 +1275,120 @@ mod wake_gate_tests {
         assert!(fence_values_changed(&[Some(3)], &[Some(4)]));
         assert!(fence_values_changed(&[None], &[Some(0)]));
         assert!(fence_values_changed(&[Some(1), Some(2)], &[Some(1)]));
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::{StallState, parse_stall_threshold_s};
+    use std::time::{Duration, Instant};
+
+    fn at(base: Instant, secs: u64) -> Instant {
+        base + Duration::from_secs(secs)
+    }
+
+    fn observe(
+        state: &mut StallState,
+        when: Instant,
+        heartbeat: u64,
+        jobs_outstanding: u32,
+        jobs_word: u32,
+        jobs_flag: u8,
+        threshold_s: u64,
+    ) -> Option<super::StallSummary> {
+        state.observe(
+            when,
+            heartbeat,
+            jobs_outstanding,
+            jobs_word,
+            jobs_flag,
+            threshold_s,
+        )
+    }
+
+    #[test]
+    fn threshold_defaults_to_20_and_trace_off_forces_zero() {
+        assert_eq!(parse_stall_threshold_s(false, Some("5")), 0);
+        assert_eq!(parse_stall_threshold_s(false, None), 0);
+        assert_eq!(parse_stall_threshold_s(true, None), 20);
+        assert_eq!(parse_stall_threshold_s(true, Some("0")), 0);
+        assert_eq!(parse_stall_threshold_s(true, Some("7")), 7);
+        assert_eq!(parse_stall_threshold_s(true, Some("junk")), 20);
+        assert_eq!(parse_stall_threshold_s(true, Some("-3")), 20);
+    }
+
+    #[test]
+    fn dumps_once_when_heartbeat_advances_over_flat_zero_jobs() {
+        let t0 = Instant::now();
+        let mut state = StallState::default();
+        // First sample only establishes the previous heartbeat.
+        assert!(observe(&mut state, t0, 100, 0, 5, 0, 20).is_none());
+        // Episode starts here; jobs word moves but is not part of the trigger.
+        assert!(observe(&mut state, at(t0, 10), 110, 0, 5, 0, 20).is_none());
+        assert!(observe(&mut state, at(t0, 20), 120, 0, 7, 0, 20).is_none());
+        let summary = observe(&mut state, at(t0, 30), 130, 0, 9, 0, 20)
+            .expect("flat for 20s with advancing heartbeat dumps");
+        assert_eq!(summary.elapsed, Duration::from_secs(20));
+        assert_eq!(summary.snapshots, 3);
+        assert_eq!(summary.heartbeat_start, 110);
+        assert_eq!(summary.heartbeat, 130);
+        assert_eq!(summary.jobs_outstanding, 0);
+        assert_eq!(summary.jobs_word, 9);
+        assert_eq!(summary.jobs_word_start, 5);
+        assert_eq!(summary.jobs_flag, 0);
+        // One-shot: still flat and advancing, but no second dump this episode.
+        assert!(observe(&mut state, at(t0, 40), 140, 0, 9, 0, 20).is_none());
+    }
+
+    #[test]
+    fn nonzero_jobs_flag_or_outstanding_resets_the_episode() {
+        let t0 = Instant::now();
+        let mut state = StallState::default();
+        assert!(observe(&mut state, t0, 100, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 3), 110, 0, 0, 0, 5).is_none());
+        // Flag becomes nonzero: episode ends.
+        assert!(observe(&mut state, at(t0, 4), 120, 0, 0, 1, 5).is_none());
+        // Flat again, but the clock restarted at this sample.
+        assert!(observe(&mut state, at(t0, 9), 130, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 13), 140, 0, 0, 0, 5).is_none());
+        // Outstanding jobs nonzero also ends the (already dumped) episode.
+        assert!(observe(&mut state, at(t0, 14), 150, 0, 0, 0, 5).is_some());
+        assert!(observe(&mut state, at(t0, 15), 160, 3, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 20), 170, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 25), 180, 0, 0, 0, 5).is_some());
+    }
+
+    #[test]
+    fn frozen_heartbeat_resets_the_episode() {
+        let t0 = Instant::now();
+        let mut state = StallState::default();
+        assert!(observe(&mut state, t0, 100, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 3), 110, 0, 0, 0, 5).is_none());
+        // Watchdog case: heartbeat frozen ends the episode immediately.
+        assert!(observe(&mut state, at(t0, 9), 110, 0, 0, 0, 5).is_none());
+        // Advancing again starts a fresh episode, not a dump.
+        assert!(observe(&mut state, at(t0, 10), 120, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 15), 130, 0, 0, 0, 5).is_some());
+    }
+
+    #[test]
+    fn zero_threshold_never_dumps() {
+        let t0 = Instant::now();
+        let mut state = StallState::default();
+        assert!(observe(&mut state, t0, 100, 0, 0, 0, 0).is_none());
+        assert!(observe(&mut state, at(t0, 3600), 200, 0, 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn reset_clears_previous_heartbeat() {
+        let t0 = Instant::now();
+        let mut state = StallState::default();
+        assert!(observe(&mut state, t0, 100, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 3), 110, 0, 0, 0, 5).is_none());
+        state.reset();
+        // No previous heartbeat after reset, so this cannot start an episode.
+        assert!(observe(&mut state, at(t0, 100), 120, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 105), 130, 0, 0, 0, 5).is_none());
+        assert!(observe(&mut state, at(t0, 110), 140, 0, 0, 0, 5).is_some());
     }
 }

@@ -231,6 +231,10 @@ pub(super) struct Object {
     fence_completed_cell: Option<u64>,
     dxil_pipeline: Option<u32>,
     dxil_mode: bool,
+    /// The list bound a recorded-but-uncompiled pipeline. Draws on this
+    /// list are dropped until a compiled pipeline is bound again, so a
+    /// previous list's pipeline can never leak into the frame.
+    dxil_suppressed: bool,
     cxviii_queue_desc: Option<[u8; 16]>,
     cxx_list_desc: Option<[u8; 16]>,
     cxxviii_placed_desc: Option<[u8; 64]>,
@@ -336,6 +340,7 @@ pub(super) fn allocate(
             fence_completed_cell: None,
             dxil_pipeline: None,
             dxil_mode: false,
+            dxil_suppressed: false,
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,

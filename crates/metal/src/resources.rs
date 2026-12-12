@@ -1200,6 +1200,21 @@ impl PhoenixV16Msaa {
     pub fn aliases(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.heap, &other.heap)
     }
+    /// Direct retained color draws require exclusive heap ownership, just
+    /// like the CPU upload and readback paths.
+    pub fn checked_color_target(&self) -> Result<&Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+        let texture = self.texture();
+        if Arc::strong_count(&self.heap) != 1
+            || texture.sampleCount() != 1
+            || !matches!(texture.pixelFormat(), MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::RGBA8Unorm)
+            || !(1..=4096).contains(&texture.width())
+            || !(1..=4096).contains(&texture.height())
+        {
+            return Err(MetalError::new("retained color", "shape, format or alias"));
+        }
+        Ok(texture)
+    }
+
     pub(crate) fn phoenix_v368_depth_texture(
         &self,
     ) -> Result<&ProtocolObject<dyn MTLTexture>, MetalError> {

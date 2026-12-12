@@ -400,6 +400,16 @@ impl NativeCompute {
             };
             let mut retained_buffers = Vec::new();
             for stream in vertex_buffers {
+                if (1..=4096).contains(&stream.bytes.len()) {
+                    let ptr = NonNull::from(stream.bytes).cast();
+                    let slot = usize::from(stream.slot);
+                    // SAFETY: the slot was validated above. Metal copies the
+                    // nonempty inline slice before the binding call returns.
+                    unsafe {
+                        encoder.setVertexBytes_length_atIndex(ptr, stream.bytes.len(), slot);
+                    }
+                    continue;
+                }
                 let buffer = self.new_stream_buffer(stream.bytes)?;
                 // SAFETY: stream.slot <= MAX_GEOMETRY_SLOT.
                 unsafe {
@@ -412,6 +422,17 @@ impl NativeCompute {
                 retained_buffers.push(buffer);
             }
             for stream in constant_buffers {
+                if (1..=4096).contains(&stream.bytes.len()) {
+                    let ptr = NonNull::from(stream.bytes).cast();
+                    let slot = usize::from(stream.slot);
+                    // SAFETY: the slot was validated above. Metal copies the
+                    // nonempty inline slice before the binding call returns.
+                    unsafe {
+                        encoder.setVertexBytes_length_atIndex(ptr, stream.bytes.len(), slot);
+                        encoder.setFragmentBytes_length_atIndex(ptr, stream.bytes.len(), slot);
+                    }
+                    continue;
+                }
                 let buffer = self.new_stream_buffer(stream.bytes)?;
                 // SAFETY: stream.slot <= MAX_GEOMETRY_SLOT.
                 unsafe {
@@ -491,7 +512,22 @@ impl NativeCompute {
                 }
             }
             encoder.endEncoding();
-            complete_command(&command)?;
+            static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let start = PROFILE
+                .get_or_init(|| std::env::var_os("XENORA_PROFILE_DRAWS").is_some_and(|v| v == "1"))
+                .then(Instant::now);
+            let result = complete_command(&command);
+            if let Some(start) = start {
+                let host_ns = start.elapsed().as_nanos();
+                let gpu_seconds = command.GPUEndTime() - command.GPUStartTime();
+                let gpu_ns = (command.GPUStartTime() > 0.0 && gpu_seconds.is_finite() && gpu_seconds >= 0.0)
+                    .then(|| (gpu_seconds * 1e9).round() as u64);
+                eprintln!(
+                    "[prepared-draw] extent={width}x{height} retained={} commit_to_completion_ns={host_ns} gpu_ns={gpu_ns:?} command_ok={}",
+                    target_texture.is_some(), result.is_ok()
+                );
+            }
+            result?;
             if let Some(buffer) = fault_buffer {
                 // SAFETY: the renderer allocated one shared u32, initialized it,
                 // and waited for the command buffer to complete before reading.

@@ -974,6 +974,9 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
+        if let Some(base) = cpu_base {
+            self.cpu_heap_bases.insert(base, handle.id);
+        }
         self.descriptor_heaps.insert(
             handle.id,
             DescriptorHeap {
@@ -1149,11 +1152,11 @@ impl GraphicsContext {
     }
 
     pub(crate) fn decode_cpu_descriptor_handle(&self, value: u64) -> Option<(GraphicsHandle, u32)> {
-        for heap in self.descriptor_heaps.values() {
-            let Some(base) = heap.cpu_base else { continue };
-            let Some(delta) = value.checked_sub(base) else {
-                continue;
-            };
+        // Creation rejects overlapping ranges. Only the nearest preceding
+        // explicit base can cover this address. Gaps may hold synthetic IDs.
+        if let Some((&base, id)) = self.cpu_heap_bases.range(..=value).next_back() {
+            let heap = self.descriptor_heaps.get(id)?;
+            let delta = value - base;
             if delta % u64::from(DESCRIPTOR_HANDLE_INCREMENT) == 0
                 && delta / u64::from(DESCRIPTOR_HANDLE_INCREMENT) < heap.slots.len() as u64
             {
@@ -2404,7 +2407,9 @@ impl GraphicsContext {
         if bound {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        self.descriptor_heaps.remove(&heap.id);
+        if let Some(base) = self.descriptor_heaps.remove(&heap.id).and_then(|h| h.cpu_base) {
+            self.cpu_heap_bases.remove(&base);
+        }
         self.reap_address_r8_resources();
         Ok(())
     }

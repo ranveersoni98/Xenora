@@ -1845,6 +1845,8 @@ struct PhoenixV36GraphicsPlan {
 
 /// Draw contract for the opt-in V36 vertex-pulling renderer.
 pub struct PhoenixV36GraphicsDraw<'a> {
+    /// Includes the registry generation, so a reused slot cannot match a stale draw.
+    pub target_handle: GraphicsHandle,
     pub prepared: &'a Arc<dyn std::any::Any + Send + Sync>,
     pub root_packet: &'a [u8],
     pub indices: Option<&'a [u32]>,
@@ -2353,6 +2355,11 @@ pub struct FramePresentation {
 pub type NativePresenter =
     Box<dyn Fn(&[u8], usize, usize, u64) -> Result<(), GraphicsError> + Send + Sync>;
 
+type ResourcePresenter = Box<
+    dyn Fn(&[u8], usize, usize, u64, Option<GraphicsHandle>) -> Result<(), GraphicsError>
+        + Send + Sync,
+>;
+
 /// Parameters of a DXGI swapchain managed by [`GraphicsContext`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwapChainDesc {
@@ -2653,6 +2660,8 @@ pub struct GraphicsContext {
     resources: HashMap<GraphicsHandle, GraphicsResource>,
     /// Descriptor heaps by handle ID, which descriptor handles encode.
     descriptor_heaps: HashMap<u32, DescriptorHeap>,
+    /// Non-overlapping, explicitly addressed CPU heaps only.
+    cpu_heap_bases: std::collections::BTreeMap<u64, u32>,
     root_signatures: HashMap<GraphicsHandle, RootSignature>,
     pub last_presentation: Arc<Mutex<FramePresentation>>,
     pub presented_frames: Arc<Mutex<Vec<SwapChainPresentedFrame>>>,
@@ -2661,7 +2670,7 @@ pub struct GraphicsContext {
     next_swapchain_id: u32,
     present_sequence: u64,
     phoenix_v36_5_presented_draw: bool,
-    native_presenter: Option<NativePresenter>,
+    native_presenter: Option<ResourcePresenter>,
     /// Optional active backend renderer (e.g. Native Metal).
     backend: Option<SharedBackendRenderer>,
     /// Optional backend renderer for textured draws.

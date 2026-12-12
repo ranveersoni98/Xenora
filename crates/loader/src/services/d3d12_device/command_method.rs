@@ -47,6 +47,7 @@ fn command_method(
                     if let Some(list_obj) = o.0.get_mut(&a.rcx) {
                         list_obj.dxil_mode = false;
                         list_obj.dxil_suppressed = false;
+                        list_obj.multi_target = false;
                     }
                     Ok(0)
                 } else {

@@ -277,7 +277,7 @@ impl Scheduler {
             if self.cix_trace {
                 cix_sample = cix_sample.wrapping_add(1);
                 if cix_sample % 256 == 0 && cix_last.elapsed().as_secs() >= 1 {
-                    self.cix_snapshot("periodic", main_id, &report);
+                    self.cix_snapshot("periodic", main_id, &report, memory);
                     cix_last = std::time::Instant::now();
                 }
             }
@@ -293,7 +293,7 @@ impl Scheduler {
             report.outcome = Outcome::AllThreadsExited;
         }
         if self.cix_trace {
-            self.cix_snapshot("stop", main_id, &report);
+            self.cix_snapshot("stop", main_id, &report, memory);
         }
         let continues = report.outcome == Outcome::BudgetExhausted;
         self.state
@@ -515,10 +515,29 @@ impl Scheduler {
         Ok(())
     }
 
-    fn cix_snapshot(&self, phase: &str, main_id: u32, report: &ScheduleReport) {
+    fn cix_snapshot(&self, phase: &str, main_id: u32, report: &ScheduleReport, memory: &GuestMemory) {
         let now = self.state.clock.performance_count();
         let steps = self.cix_steps.lock().expect("CIX counters");
         let table = self.state.threads.lock().expect("guest thread table");
+        // Title watchdog heartbeat (reference-measured offsets, gated on
+        // the trap instruction bytes so a different build never reads
+        // meaning into unrelated data): a changing heartbeat with the
+        // frame loop cycling means the main loop is alive and a
+        // subsystem is parked; a frozen one means the watchdog thread
+        // itself is starved or the build differs.
+        if let Some(main) = memory.main_image {
+            let trap = main.base.saturating_add(0x23cf683);
+            let heartbeat = main.base.saturating_add(0x71b6338);
+            let mut trap_bytes = [0u8; 11];
+            if memory.read_bytes(trap, &mut trap_bytes).is_ok()
+                && trap_bytes
+                    == [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d]
+                && let Ok(value) = memory.read_u64(heartbeat)
+            {
+                let quit = memory.read_u8(heartbeat + 8).unwrap_or(0);
+                eprintln!("[phoenix-cix] heartbeat={value} quit_byte={quit}");
+            }
+        }
         eprintln!(
             "[phoenix-cix] phase={phase} qpc={now} main_id={main_id} main_rip={:#x} total_steps={} turns={} live_threads={} ready_queue={:?} next_deadline={:?} outcome={:?}",
             report.main.rip,
@@ -606,6 +625,17 @@ impl Scheduler {
     /// would only re-evaluate unchanged host state. Timeouts still fire the
     /// turn their deadline passes, and signals bump the generation before
     /// the next retry.
+    /// Cheap readiness probe for a blocked thread whose wake generation has
+    /// not moved: host-side publications (controller input, pump results,
+    /// plain guest-memory writes) can satisfy a wait without any service
+    /// signal bumping the generation. Probing here is the cooperative
+    /// equivalent of the reference model's poll-before-block: the retry
+    /// itself (1 instruction) re-evaluates the full resume predicate.
+    fn probe_wait_ready(&self, memory: &GuestMemory, id: u32) -> bool {
+        let table = self.state.threads.lock().expect("guest thread table");
+        table.wait_probe_ready(memory, id)
+    }
+
     fn wake(
         &self,
         engine: &mut SliceEngine<'_>,
@@ -630,7 +660,9 @@ impl Scheduler {
                     return None;
                 }
                 let generation = self.wake_generation.load(Ordering::Relaxed);
-                if !wake_retry_due(self.wake_tried(id), generation, forced_pass) {
+                if !wake_retry_due(self.wake_tried(id), generation, forced_pass)
+                    && !self.probe_wait_ready(memory, id)
+                {
                     continue;
                 }
                 let stop = self.run_thread(engine, memory, id, main_id, 1, report);

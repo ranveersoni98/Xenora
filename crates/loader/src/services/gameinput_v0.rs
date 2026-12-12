@@ -864,6 +864,30 @@ enum DeviceTarget {
     Keyboard,
 }
 
+/// Refresh a gamepad device's stored connection from its slot's current
+/// publication. Device identity is slot-stable (see
+/// `xinput_publication_slot`), but the stored `XInputConnection` carries
+/// the generation from when the device object was created; after the
+/// fallback stand-in is withdrawn and re-adopted (or a pad disconnects
+/// and reconnects) that generation goes stale, and the
+/// generation-exact temporal/adjacent lookups then miss every
+/// current-history entry (adjacent reports DISCONNECTED). The
+/// reference emulator's devices are index-stable with no generation,
+/// so its temporal/adjacent walks keep working across reconnects;
+/// refreshing at those entries gives the same behaviour.
+/// GetCurrentReading is slot-based and needs no refresh.
+fn refresh_device_connection(s: &mut InputState, host: &ServicesState, address: u64) {
+    let Some(device) = s.devices.get_mut(&address) else {
+        return;
+    };
+    let DeviceKind::Gamepad(connection) = device.kind else {
+        return;
+    };
+    if let Some(publication) = host.xinput_publication_slot(connection.slot()) {
+        device.kind = DeviceKind::Gamepad(publication.connection);
+    }
+}
+
 fn device_filter(s: &InputState, device: u64) -> Result<DeviceTarget, ()> {
     if device == 0 {
         return Ok(DeviceTarget::Any);
@@ -888,22 +912,30 @@ fn adjacent_reading(
         return Ok(POINTER);
     }
     s.clear_output(m, output)?;
-    let Some(reference) = s.readings.get(&args.rdx) else {
+    // Copy the reference reading's fields out before the refresh below
+    // (which needs `&mut s`): publication is Copy, kind/seq are scalars.
+    let Some(reference_fields) = s
+        .readings
+        .get(&args.rdx)
+        .map(|reading| (reading.kind, reading.seq, reading.publication))
+    else {
         return Ok(INVALID);
     };
+    let (reference_kind, reference_seq, reference_publication) = reference_fields;
     let filter = args.r8 as u32;
     if filter == 0 {
         return Ok(INVALID);
     }
+    refresh_device_connection(s, host, args.r9);
     let Ok(target) = device_filter(s, args.r9) else {
         return Ok(DISCONNECTED);
     };
     // Keyboard reference: walk the bounded keyboard history by sequence.
-    if reference.kind == KEYBOARD {
+    if reference_kind == KEYBOARD {
         if filter & KEYBOARD == 0 {
             return Ok(READING_NOT_FOUND);
         }
-        let seq = reference.seq;
+        let seq = reference_seq;
         let history: Vec<KeyboardSnapshot> = s.keyboard_history.iter().cloned().collect();
         let at = history.iter().position(|snap| snap.seq == seq);
         let neighbor = at.and_then(|index| {
@@ -924,9 +956,9 @@ fn adjacent_reading(
             None => Ok(READING_NOT_FOUND),
         };
     }
-    let (connection, publication_ref) = match (target, &reference.publication) {
-        (DeviceTarget::Gamepad(c), _) => (Some(c), reference.publication),
-        (DeviceTarget::Any, _) => (None, reference.publication),
+    let (connection, publication_ref) = match (target, &reference_publication) {
+        (DeviceTarget::Gamepad(c), _) => (Some(c), reference_publication),
+        (DeviceTarget::Any, _) => (None, reference_publication),
         (DeviceTarget::Keyboard, _) => return Ok(READING_NOT_FOUND),
     };
     let Some(publication_ref) = publication_ref else {
@@ -1706,6 +1738,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
                             );
                         }
                     }
+                    refresh_device_connection(&mut s, &host, a.r8);
                     let Ok(target) = device_filter(&s, a.r8) else {
                         return Ok(DISCONNECTED);
                     };
@@ -2002,5 +2035,55 @@ mod tests {
         let first = next_live_delivery(&s, &mut queue).expect("live delivery");
         assert_eq!(first.token, 2, "stopped and unknown tokens are skipped");
         assert!(next_live_delivery(&s, &mut queue).is_none());
+    }
+
+    #[test]
+    fn refresh_device_connection_tracks_fallback_readoption_generation() {
+        use crate::services::MockClock;
+        let host = ServicesState::new(Arc::new(MockClock::new(0)));
+        let first = host
+            .xinput_ensure_fallback_publication()
+            .expect("fallback publication");
+        let mut s = InputState::default();
+        s.devices.insert(
+            0x2000,
+            Device {
+                kind: DeviceKind::Gamepad(first.connection),
+                refs: 1,
+                guest_refs: 0,
+                info: 0,
+                id: [0; 32],
+            },
+        );
+        // Withdraw and re-adopt the stand-in: the slot's connection
+        // generation advances while the guest device object (and its
+        // stored connection) stays the same.
+        host.xinput_clear_fallback_publication();
+        let second = host
+            .xinput_ensure_fallback_publication()
+            .expect("re-adopted fallback publication");
+        assert_ne!(second.connection, first.connection);
+        // With the stale stored connection, the adjacent lookup the
+        // temporal/adjacent paths perform reports DISCONNECTED.
+        assert!(matches!(
+            host.xinput_adjacent_publication(first, Some(first.connection), true),
+            Err(XInputHistoryError::Disconnected)
+        ));
+        refresh_device_connection(&mut s, &host, 0x2000);
+        let DeviceKind::Gamepad(stored) = s.devices[&0x2000].kind else {
+            panic!("gamepad device stays a gamepad device");
+        };
+        assert_eq!(stored, second.connection);
+        // Refreshed, the next-reading walk finds the re-adopted entry
+        // and a temporal lookup at/after re-adoption returns it.
+        let next = host
+            .xinput_adjacent_publication(first, Some(stored), true)
+            .expect("adjacent lookup succeeds")
+            .expect("next reading exists");
+        assert_eq!(next.ordinal, second.ordinal);
+        let temporal = host
+            .xinput_temporal_publication(Some(stored), u64::MAX)
+            .expect("temporal reading exists");
+        assert_eq!(temporal.ordinal, second.ordinal);
     }
 }

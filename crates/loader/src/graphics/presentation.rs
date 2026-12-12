@@ -684,10 +684,9 @@ impl GraphicsContext {
             {
                 return Err(GraphicsError::ResourceLifetimeViolation);
             }
-            if res.rendered_epoch == 0
-                || res.rendered_epoch <= res.presented_epoch
-                || res.draw_count_since_present == 0
-            {
+            let fresh_draw = res.rendered_epoch > res.presented_epoch
+                && res.draw_count_since_present > 0;
+            if !fresh_draw && !res.explicit_clear_since_present {
                 return Err(GraphicsError::ResourceLifetimeViolation);
             }
             let w = res.desc.width as usize;
@@ -718,6 +717,7 @@ impl GraphicsContext {
         let presented_ns = monotonic_nanos().max(gpu_completed_ns);
         {
             let res = self.resources.get_mut(&buf_handle).unwrap();
+            res.explicit_clear_since_present = false;
             res.presented_epoch = res.rendered_epoch;
             res.draw_count_since_present = 0;
         }

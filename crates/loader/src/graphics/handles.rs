@@ -285,6 +285,8 @@ pub struct GraphicsResource {
     pub presented_epoch: u64,
     /// Number of genuine draws targeting this resource since its last present.
     pub draw_count_since_present: usize,
+    /// One completed explicit RTV clear, independent of genuine draw evidence.
+    pub explicit_clear_since_present: bool,
     /// Monotonic nanosecond timestamp when the latest drawing submission began.
     pub last_submitted_ns: u64,
     /// Monotonic nanosecond timestamp when that drawing submission completed.
@@ -2154,6 +2156,7 @@ struct PhoenixV36ExecState {
     vertex_stride: usize,
     index_buffer: Option<(GraphicsHandle, usize, IndexFormat)>,
     rendered_output: Option<((usize, usize), Vec<u8>)>,
+    explicit_clears: std::collections::HashSet<GraphicsHandle>,
     pending_clear: bool,
     draw_count: usize,
     phoenix_v18_attachment_work: bool,
@@ -2187,6 +2190,7 @@ impl PhoenixV36ExecState {
             vertex_stride: 0,
             index_buffer: None,
             rendered_output: None,
+            explicit_clears: Default::default(),
             pending_clear: false,
             draw_count: 0,
             phoenix_v18_attachment_work: false,

@@ -44,6 +44,7 @@ fn phoenix_v29_reset_x(
         list.parent = Some(a.rdx);
         list.dxil_mode = false;
         list.dxil_suppressed = false;
+        list.multi_target = false;
         (old != a.rdx).then_some(old)
     };
     // release acquires the object and graphics locks itself.

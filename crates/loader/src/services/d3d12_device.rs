@@ -235,6 +235,10 @@ pub(super) struct Object {
     /// list are dropped until a compiled pipeline is bound again, so a
     /// previous list's pipeline can never leak into the frame.
     dxil_suppressed: bool,
+    /// The list bound more than one render target. Multi-target output is
+    /// not translated yet, so its draws are dropped rather than recorded
+    /// against a single attachment.
+    multi_target: bool,
     cxviii_queue_desc: Option<[u8; 16]>,
     cxx_list_desc: Option<[u8; 16]>,
     cxxviii_placed_desc: Option<[u8; 64]>,
@@ -341,6 +345,7 @@ pub(super) fn allocate(
             dxil_pipeline: None,
             dxil_mode: false,
             dxil_suppressed: false,
+            multi_target: false,
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,

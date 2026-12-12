@@ -517,6 +517,7 @@ fn dxil_method(
     let list_handle = list_obj.handle;
     let dxil_mode = list_obj.dxil_mode;
     let dxil_suppressed = list_obj.dxil_suppressed;
+    let multi_target = list_obj.multi_target;
     let device = list_device(&o, a.rcx).ok_or(FAULT)?;
     match name {
         "ListDxilPipeline" => {
@@ -609,13 +610,28 @@ fn dxil_method(
             let num_rtv = a.rdx as u32;
             let single_handle = a.r9 as u32;
             let dsv_ptr = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            if num_rtv > 1 || single_handle > 1 || (dxil_mode && num_rtv == 0) {
+                // Multiple render targets (or none at all) have no translated
+                // output path yet. Suppress this list's draws instead of
+                // faulting the guest; nothing is recorded, so a previous
+                // single-target binding cannot leak into the frame.
+                eprintln!(
+                    "[PHOENIX-MRT-SUPPRESS] list={:#x} rtv={num_rtv} mode={}",
+                    a.rcx,
+                    if dxil_mode { "dxil" } else { "state" }
+                );
+                let list = o.0.get_mut(&a.rcx).unwrap();
+                list.dxil_suppressed = false;
+                list.multi_target = true;
+                return Ok(0);
+            }
             if dxil_mode {
-                if num_rtv != 1 || a.r8 == 0 || single_handle > 1 || dsv_ptr != 0 {
+                if a.r8 == 0 || dsv_ptr != 0 {
                     return Err(FAULT);
                 }
-            } else if num_rtv > 1 || single_handle > 1 {
-                return Err(FAULT);
             }
+            // A single-target bind clears any earlier multi-target suppression.
+            o.0.get_mut(&a.rcx).unwrap().multi_target = false;
             let mut target_handle = None;
             let mut depth_handle = None;
             if num_rtv == 1 {
@@ -678,10 +694,10 @@ fn dxil_method(
         }
         "ListDxilDraw" => {
             let start_instance = a.get(4, m).map_err(ExitReason::MemoryFault)?;
-            if dxil_suppressed {
-                // Uncompiled pipeline bound earlier on this list: drop
-                // the draw rather than record it against whatever
-                // pipeline was bound before.
+            if dxil_suppressed || multi_target {
+                // Uncompiled pipeline or multi-target output bound earlier on
+                // this list: drop the draw rather than record it against
+                // whatever state was bound before.
                 return Ok(0);
             }
             let mut g = state.graphics.lock().unwrap();

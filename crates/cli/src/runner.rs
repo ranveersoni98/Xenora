@@ -302,9 +302,76 @@ fn install_asset_snapshot(state: &ServicesState) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// PHOENIX_CXIII_STREAM: host-selected directory, root regular RPFs only.
-// No guest path is ever concatenated with a host path. Descriptors are
-// opened once, read-only; data is fetched by the existing bounded ReadFile.
+// PHOENIX_CXIII_STREAM: host-selected directory, walked recursively like
+// the reference runtime mounting the whole title tree at `G:` (its
+// `run.rs` mounts the title directory and resolves guest paths beneath
+// it). Xenora instead admits explicit host descriptors up front: every
+// regular `.rpf`/`.bik` beneath the selected root is keyed by its
+// root-relative guest path (`data\levels.rpf`, `movies\intro.bik`; a root
+// file keeps its bare name). Symlinks and non-regular files are not
+// followed, and no guest path is ever concatenated with a host path.
+// Descriptors are opened once, read-only; data is fetched by the existing
+// bounded ReadFile. The count mirrors the loader drive's file limit; the
+// loader bounds each file's length and the parent-directory count it
+// materialises, and the aggregate below is overflow-checked (streamed
+// descriptors copy no bytes, so the snapshot byte budgets do not apply).
+const MAX_ASSET_STREAMS: usize = 256;
+
+fn asset_stream_guest_key(relative: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\\"))
+}
+
+fn collect_asset_streams(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
+    let mut archives = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                if entry.file_name().to_str().is_some() {
+                    pending.push(path);
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".rpf") && !lower.ends_with(".bik") {
+                continue;
+            }
+            if archives.len() >= MAX_ASSET_STREAMS {
+                return Err("too many recursive RPF/BIK archives".into());
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let Some(key) = asset_stream_guest_key(relative) else {
+                continue;
+            };
+            archives.push((key, path));
+        }
+    }
+    archives.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(archives)
+}
+
 fn install_asset_streams(state: &ServicesState) -> Result<(), Box<dyn Error>> {
     let Some(root) = std::env::var_os("XENORA_ASSET_STREAM_ROOT") else {
         return Ok(());
@@ -318,27 +385,9 @@ fn install_asset_streams(state: &ServicesState) -> Result<(), Box<dyn Error>> {
     if !root.is_dir() {
         return Err("asset stream root must be a directory".into());
     }
-    let mut archives = Vec::new();
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.to_ascii_lowercase().ends_with(".rpf") {
-            continue;
-        }
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        if archives.len() >= 32 {
-            return Err("too many root RPF archives".into());
-        }
-        archives.push((name.to_owned(), entry.path()));
-    }
-    archives.sort_by(|a, b| a.0.cmp(&b.0));
+    let archives = collect_asset_streams(&root)?;
     if archives.is_empty() {
-        return Err("no regular RPF archives found at stream root".into());
+        return Err("no regular RPF/BIK archives found at stream root".into());
     }
     let mut total = 0u64;
     for (name, path) in archives {
@@ -2850,6 +2899,51 @@ mod tests {
         ] {
             assert_eq!(parse_sha256(wrong), None, "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn asset_stream_collection_walks_subdirectories_with_relative_keys() {
+        use super::collect_asset_streams;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "xenora-asset-streams-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("movies/nested")).unwrap();
+        let _scratch = Scratch(root.clone());
+        for relative in [
+            "root.rpf",
+            "data/levels.rpf",
+            "movies/intro.bik",
+            "movies/nested/deep.BIK",
+            "data/ignored.txt",
+        ] {
+            std::fs::write(root.join(relative), b"x").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("root.rpf"), root.join("linked.rpf")).unwrap();
+
+        let collected = collect_asset_streams(&root).unwrap();
+        let keys: Vec<&str> = collected.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "data\\levels.rpf",
+                "movies\\intro.bik",
+                "movies\\nested\\deep.BIK",
+                "root.rpf",
+            ]
+        );
     }
 }
 

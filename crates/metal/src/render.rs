@@ -378,11 +378,22 @@ impl NativeCompute {
         &self,
         bytes: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, MetalError> {
-        let words: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-            .collect();
-        self.new_buffer(&words)
+        if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+            return Err(MetalError::new(
+                "stream buffer",
+                "empty or unaligned stream",
+            ));
+        }
+        // SAFETY: Metal copies the entire initialized slice synchronously.
+        // Native ARM64 and the guest both use little-endian stream bytes.
+        unsafe {
+            self.device.newBufferWithBytes_length_options(
+                NonNull::from(bytes).cast(),
+                bytes.len(),
+                objc2_metal::MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .ok_or_else(|| MetalError::new("newBufferWithBytes", "stream allocation failed"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -648,6 +659,7 @@ include!("render_parts/blend.rs");
 include!("render_parts/prepared_types.rs");
 
 include!("render_parts/prepared_prepare.rs");
+include!("render_parts/retained_queue.rs");
 include!("render_parts/prepared_wrappers.rs");
 include!("render_parts/prepared_impl.rs");
 

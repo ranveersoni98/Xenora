@@ -165,7 +165,28 @@ impl GraphicsContext {
                 .submitted_lists
                 .retain(|submitted| *submitted != list);
         }
+        self.reap_released_back_buffers();
         Ok(())
+    }
+
+    /// The last COM owner can disappear before a closed list releases its
+    /// recorded references. Keep the storage live for replay until reset or
+    /// list destruction. Never defer an in-flight, mapped or viewed resource.
+    pub(crate) fn release_swapchain_buffer(&mut self, handle: GraphicsHandle) -> Result<(), GraphicsError> {
+        let refs = self.resource_references(handle);
+        if refs.recorded > 0 && refs.recorded == refs.total() && self.resources.contains_key(&handle) {
+            self.released_back_buffers.push(handle);
+            return Ok(());
+        }
+        self.destroy_resource(handle)
+    }
+
+    fn reap_released_back_buffers(&mut self) {
+        let mut pending = std::mem::take(&mut self.released_back_buffers);
+        pending.retain(|&handle| {
+            self.resources.contains_key(&handle) && self.destroy_resource(handle).is_err()
+        });
+        self.released_back_buffers = pending;
     }
 
     /// Destroy a committed resource (`ID3D12Resource` release).

@@ -6,6 +6,29 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Fixed a race between headless Metal fence signals and immediate guest completion reads. Headless verification waits for the actual shared event with a one-second deadline. Windowed signaling remains asynchronous.
+
+- Kept released swapchain buffers alive while command lists still reference their contents. List reset and destruction retry reclamation.
+
+- Fixed descriptor binding validation so explicitly addressed console heaps retain their guest addressing while synthetic CPU handles cannot stand in for GPU handles. Authored texture tables now invalidate on root object changes without dropping equal console layouts.
+
+- Registered Metal fence completion handlers before committing their command buffers so deadline retries share the original wakeup.
+- Fixed runtime catalog verification to recognize the test files included by the split service suite without accepting orphaned files.
+
+- Fixed swapchain presentation of an explicitly cleared back buffer without a render-target bind. A completed clear can be presented once and never increments the genuine draw count.
+
+- Added `XENORA_FRAME_PREWARM=used` to prepare previously submitted synthetic frame pipeline states at creation. Only bounded usage hints persist. The translated draw manifest reuses its open append handle.
+
+- Added separate counters for actual MetalFX spatial encodes and bypassed requests. The headless spatial comparison rejects bypasses, missing timestamps and incorrect color witnesses before reporting timings.
+
+- Added a bounded asynchronous Metal queue for independent retained color draws, with ordered shader fault reporting and rejection of in-flight target reuse. Guest paths requiring immediate results still wait for completion.
+
+- Merged adjacent compatible synthetic frame passes and folded matching color clears into their first encoder. Added optional frame pipeline preparation at creation with `XENORA_FRAME_PREWARM=1` and a two or three drawable window limit with `XENORA_PRESENT_FRAMES_IN_FLIGHT`.
+
+- Changed native graphics to draw into retained BGRA targets, bind small prepared streams inline, and check resource identity and generation before routing window textures. Plane composition avoids intermediate image clones.
+- Added rolling display interval percentiles and opt-in prepared draw timing with `XENORA_PROFILE_DRAWS=1`. Host completion includes GPU work.
+- Reduced repeated descriptor heap scans and guest code mapping lookups during ARM64 translation cache verification. Dense code bytes are compared in place while shared and sparse mappings keep their storage-specific reads. Local synthetic coverage only. Independent acceptance and game FPS remain unverified.
+
 - Fixed the maintainer PE run's black opening frames and placement trap: guest-placed linear layout-`0x100` textures (fmt65 2048²/1024², fmt41 128×72/7mip) are now admitted at the alignment the allocation services promised (XG linear surface alignment `0x100`, not a hard 64 KiB) in both the placement service and the native factory, with backing/overlap checks unchanged; a bounded placed-resource `RawSrvX` branch now resolves those textures by resource-description equality and installs a real sampled SRV; and an opt-in present-time association (`XENORA_PHOENIX_V36_8_PRESENT_RESOLVE=1`) presents the last successful in-place draw's pixels for a clear-only display plane (the measured guest shape issues no copy/resolve call), logged distinctly as `[PHOENIX-V36.8-PRESENT-RESOLVE]`. Also sampled the per-frame frame-content hash (seq 1 + every 120th), skipped the single-plane present compose clone, and added opt-in window activation (`XENORA_ACTIVATE_WINDOW=1`) so unattended runs are not fully occlusion-dropped. Verified on the maintainer PE across runs 1–4: placements admitted, 743 present-resolves with `genuine_draw=true` in run 3, guest progressed past the former INT3 trap to a later SRV gate (fixed as above). The drawn fullscreen content is still opaque black pending root-packet diagnosis; no 30/60 fps or sustained-frame claim is made, and audio for this title (Xbox ACP/Bink, no XAudio2) remains unimplemented.
 
 - Kept initial package images alive through package detach while retaining worker-thread notifications, and cleaned up package-owned catalog and TLS state after shutdown.

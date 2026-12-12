@@ -1117,6 +1117,7 @@ impl GraphicsContext {
         if self.frame.pipelines.len() >= MAX_FRAME_PIPELINES {
             return Err(FrameError::OutOfMemory("pipeline states"));
         }
+        self.frame.backend.prepare_pipeline(desc)?;
         let handle = self.allocate_handle();
         self.frame
             .pipelines

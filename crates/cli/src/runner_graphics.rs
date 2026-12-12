@@ -15,8 +15,8 @@ use xenora_loader::graphics::{
     AbiGeometryDraw, CompiledRdna2Pipeline, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
     D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
-    GraphicsBackendId, GraphicsError, NativeFence, Rdna2Draw, SamplerDesc as GuestSamplerDesc,
-    TextureFormat, TexturedDraw,
+    GraphicsBackendId, GraphicsError, GraphicsHandle, NativeFence, Rdna2Draw,
+    SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
 };
 use xenora_loader::memory_ledger::{self, MetalMemoryReading};
 use xenora_metal::frame::MetalFrameBackend;
@@ -204,24 +204,8 @@ pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Syn
 /// `PresentFrame::encode_present_texture` in xenora-metal for the full
 /// validation/ordering contract.
 ///
-/// Seam status: the loader's native-presenter callback
-/// (`set_native_presenter` in `crates/loader/src/graphics/presentation.rs`,
-/// typed `Fn(&[u8], usize, usize, u64)` in
-/// `crates/loader/src/graphics/handles.rs`) still carries no texture
-/// identity, and loader present targets are ordinary `GraphicsResource`
-/// buffers kept separate from retained native tokens, so a present
-/// call cannot name its texture. The one texture source this file can
-/// soundly observe itself is an in-place retained-target draw (see
-/// `PhoenixV36GraphicsDraw::retained_target`): that renderer waits for
-/// GPU completion, so on success the token texture provably holds the
-/// just-drawn frame. `install_metal_backend` records that texture in
-/// a consume-once slot (below); the presenter closure invokes this
-/// observer with it when it is still pending at the next loader
-/// present and its extent matches the presented frame, and otherwise
-/// falls back to the pixel observer with the frame bytes unchanged.
-/// Eligibility is therefore recency-plus-extent, not handle-exact:
-/// making the loader pass the token alongside the pixels remains the
-/// loader-side seam work that would upgrade this to identity-exact.
+/// Only a single plane with the same resource ID, generation and extent
+/// as the completed draw may use the retained texture.
 pub type WindowTextureFrameObserver =
     Arc<dyn Fn(&xenora_metal::presentation::TextureFrameSource, usize, usize, u64) + Send + Sync>;
 
@@ -233,6 +217,7 @@ pub type WindowTextureFrameObserver =
 /// must not rewrite the texture until the presenting command buffer
 /// completes, per `encode_present_texture`'s ordering contract.
 struct PendingTextureFrame {
+    handle: GraphicsHandle,
     source: xenora_metal::presentation::TextureFrameSource,
     width: usize,
     height: usize,
@@ -808,12 +793,31 @@ fn install_metal_backend(
             .phoenix_v370_write_bgra(native, bytes)
             .map_err(backend_error)
     });
+    // The headless verification backend publishes completed frame evidence
+    // synchronously. A window instead consumes asynchronous submissions and
+    // must not stall the guest on each queue signal.
+    let synchronous_fences = frame_observer.is_none() && frame_texture_observer.is_none();
     let fence_gpu = Arc::clone(&gpu);
     graphics.set_native_fence_factory(move |initial| {
         let fence = fence_gpu.new_render_fence(initial).map_err(backend_error)?;
         let adapter: NativeFence = Box::new(move |operation| {
             match operation {
                 FenceOperation::CompletedValue => fence.completed_value(),
+                FenceOperation::Signal(value) if synchronous_fences => {
+                    let observed = fence.signal(value).map_err(backend_error)?;
+                    if observed >= value {
+                        return Ok(observed);
+                    }
+                    let completed = fence
+                        .host_wait(value, Duration::from_secs(1))
+                        .map_err(backend_error)?;
+                    if completed < value {
+                        return Err(backend_error(format!(
+                            "headless Metal fence timed out at {completed}, expected {value}"
+                        )));
+                    }
+                    return Ok(completed);
+                }
                 FenceOperation::Signal(value) => fence.signal(value),
                 FenceOperation::QueueWait { value, timeout } => fence.queue_wait(value, timeout),
                 FenceOperation::HostWait { value, timeout } => fence.host_wait(value, timeout),
@@ -822,7 +826,19 @@ fn install_metal_backend(
         });
         Ok(adapter)
     })?;
-    graphics.set_frame_backend(MetalFrameBackend::new(&gpu)?)?;
+    let mut frames = MetalFrameBackend::new(&gpu)?;
+    match std::env::var("XENORA_FRAME_PREWARM").as_deref() {
+        Ok("1") => frames.set_pipeline_prewarming(true),
+        Ok("used") => {
+            let session = archive_session
+                .as_ref()
+                .ok_or("XENORA_FRAME_PREWARM=used requires an active binary archive directory")?;
+            frames.use_pipeline_history(session.summary_path.with_file_name("frame-used.bin"))?;
+        }
+        Ok("0") | Err(std::env::VarError::NotPresent) => {}
+        _ => return Err("XENORA_FRAME_PREWARM must be 0, 1 or used".into()),
+    }
+    graphics.set_frame_backend(frames)?;
     let flat_gpu = Arc::clone(&gpu);
     let flat_profile = profile.clone();
     graphics.set_metal_backend(move |vertices, (width, height), clear| {
@@ -1144,6 +1160,7 @@ fn install_metal_backend(
     // after a completed in-place draw; the presenter takes it at the
     // next loader present (see `PendingTextureSlot`).
     let pending_texture: PendingTextureSlot = Arc::new(Mutex::new(None));
+    let observe_texture = frame_texture_observer.is_some();
     let v36_pending_texture = Arc::clone(&pending_texture);
     graphics.set_phoenix_v36_graphics_backend(
         move |vs, ps, color_format, depth_format, blend| {
@@ -1182,6 +1199,13 @@ fn install_metal_backend(
                 .prepared
                 .downcast_ref::<PreparedRenderPipeline>()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
+            if observe_texture {
+                // Even a rejected draw invalidates the previous candidate.
+                v36_pending_texture
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+            }
             if let Some(target_token) = draw.retained_target {
                 // In-place render into the retained token texture: no
                 // initial upload, no readback; returns empty bytes.
@@ -1213,8 +1237,8 @@ fn install_metal_backend(
                 } else {
                     None
                 };
-                let rendered = v36_render_gpu
-                    .render_prepared_pipeline_into_texture_checked(
+                v36_render_gpu
+                    .render_retained_with_stencil_checked(
                         prepared,
                         MetalBufferStream {
                             slot: 0,
@@ -1226,21 +1250,17 @@ fn install_metal_backend(
                         xenora_shader::phoenix_v36_graphics::FAULT_SLOT,
                         draw.blend_factor,
                         depth_arg,
-                        native.texture(),
+                        draw.depth
+                            .map(|_| (draw.stencil_state, draw.stencil_reference)),
+                        native.checked_color_target().map_err(backend_error)?,
                     )
                     .map_err(backend_error)?;
-                // The into-texture render waits for GPU completion
-                // before returning, so the retained texture now holds
-                // this draw's frame. Publish it for the presenter
-                // closure, which consumes it at the next loader present
-                // if a texture observer is installed and extents match;
-                // the clone is a refcount bump, no texel copy. A failed
-                // draw publishes nothing.
-                {
-                    let mut slot = v36_pending_texture
+                // Only RGBA textures are eligible for the window observer.
+                if draw.color_format == 28 && observe_texture {
+                    *v36_pending_texture
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    *slot = Some(PendingTextureFrame {
+                        .unwrap_or_else(PoisonError::into_inner) = Some(PendingTextureFrame {
+                        handle: draw.target_handle,
                         source: xenora_metal::presentation::TextureFrameSource(
                             native.texture().clone(),
                         ),
@@ -1347,45 +1367,12 @@ fn install_metal_backend(
     let presenter_pending_texture = Arc::clone(&pending_texture);
     let presenter_slot: Mutex<Option<HeadlessPresenter>> = Mutex::new(None);
     let scaled_headless = config.explicit_output_resolution && frame_observer.is_none();
-    graphics.set_native_presenter(move |pixels, width, height, sequence| {
-        // A window observer is already the real presentation path
-        // (present_window.rs encodes scaled to the CAMetalLayer), so
-        // every frame -- including the seq 1 / every-120th sampled ones
-        // -- goes straight to the observer when one is installed. The
-        // redundant headless upload + finish_and_wait + full-frame
-        // readback below is kept only for the headless/no-observer path
-        // (gate: observer present), where it is the sole verification.
-        //
-        // Texture preference: the V36 retained-target renderer (above)
-        // publishes a pending retained texture when an in-place draw
-        // completes; the into-texture render waits for GPU completion,
-        // so the texture provably holds that draw's frame. This call
-        // is the frame boundary: taking the slot here makes a pending
-        // texture eligible only for the first loader present after
-        // its draw, and clears it either way so it can never be reused
-        // stale. When the taken texture's extent matches this frame
-        // and a texture observer is installed, the texture observer
-        // is invoked and no pixel bytes are sent for this frame (the
-        // window mailbox encodes it directly from the retained
-        // texture). Every other case keeps the historical byte path
-        // exactly: a texture observer alone still counts as "window
-        // presentation requested" (headless verification skipped), and
-        // the pixel observer, when installed, receives the frame
-        // bytes. The texture observer is deliberately NOT fed a
-        // texture fabricated from `pixels`: uploading CPU bytes into
-        // a fresh texture merely to hand the texture over moves the
-        // `replaceRegion` copy from the window thread to this one and
-        // adds a per-frame allocation, which is not the zero-copy
-        // GPU-resident path this observer exists for. Eligibility is
-        // recency-plus-extent, not handle-exact, because the loader
-        // presenter seam still carries no texture identity (see
-        // `WindowTextureFrameObserver`); poison is recovered so a
-        // poisoned slot degrades to the pixel path, never to a
-        // failed present.
+    graphics.set_resource_presenter(move |pixels, width, height, sequence, handle| {
         let pending = presenter_pending_texture
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
+            .take()
+            .filter(|frame| Some(frame.handle) == handle);
         let pending_extent = pending.as_ref().map(|p| (p.width, p.height));
         match present_route(
             frame_observer.is_some(),
@@ -1813,8 +1800,14 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
     // No pending texture (the loader seam's usual state): the pixel
     // path, byte for byte, whenever any window observer is installed.
     assert_eq!(present_route(true, true, None, frame), PresentRoute::Pixels);
-    assert_eq!(present_route(true, false, None, frame), PresentRoute::Pixels);
-    assert_eq!(present_route(false, true, None, frame), PresentRoute::Pixels);
+    assert_eq!(
+        present_route(true, false, None, frame),
+        PresentRoute::Pixels
+    );
+    assert_eq!(
+        present_route(false, true, None, frame),
+        PresentRoute::Pixels
+    );
     // A pending texture is never used without a texture observer, and
     // never on an extent mismatch -- no guessing across frames/sizes.
     assert_eq!(
@@ -1834,7 +1827,10 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
         present_route(false, false, Some(frame), frame),
         PresentRoute::HeadlessVerify
     );
-    assert_eq!(present_route(false, false, None, frame), PresentRoute::HeadlessVerify);
+    assert_eq!(
+        present_route(false, false, None, frame),
+        PresentRoute::HeadlessVerify
+    );
 }
 
 // PHOENIX_V40_WAVE_RUNNER

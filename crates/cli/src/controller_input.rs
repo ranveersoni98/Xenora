@@ -901,10 +901,7 @@ mod tests {
 
         let shared = SharedState::new();
         assert_eq!(shared.pressed_keys(), Vec::<u16>::new());
-        assert_eq!(
-            shared.keyboard_xinput_state(),
-            pressed_keys_to_xinput(&[])
-        );
+        assert_eq!(shared.keyboard_xinput_state(), pressed_keys_to_xinput(&[]));
 
         shared.record_key(keycode::RETURN, true);
         shared.record_key(keycode::SPACE, true);

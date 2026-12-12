@@ -242,3 +242,95 @@ fn phoenix_v36_root_packet_does_not_expand_declared_extent() {
     assert!(v36::root_packet(&[], 0, 0x1000).is_err());
     assert!(v36::root_packet(&[0; 4], 0, 1u64 << 48).is_err());
 }
+
+#[test]
+fn retained_bgra_preserves_border_and_channel_order() {
+    let gpu = NativeCompute::new().expect("native Metal device required");
+    let compiled = v36::compile_decoded(&vertex(), &pixel(), &v36::Abi::new(0)).unwrap();
+    let mut desc =
+        PreparedPipelineDesc::single_rgba8(compiled.msl, v36::VERTEX_ENTRY, v36::PIXEL_ENTRY);
+    desc.color_formats[0] = xenora_metal::PreparedRenderTargetFormat::Bgra8Unorm;
+    let pipeline = gpu.prepare_render_pipeline(&desc).unwrap();
+    let target = gpu
+        .phoenix_v370_place_typed(32, 32, 1, false, 65536, None, 87, 1)
+        .unwrap();
+    let border = [19, 11, 7, 255];
+    gpu.phoenix_v370_write_bgra(&target, &border.repeat(32 * 32))
+        .unwrap();
+    let packet = v36::root_packet(&data(), 0, 0x1234_0000).unwrap();
+    gpu.render_prepared_pipeline_into_texture_checked(
+        &pipeline,
+        MetalBufferStream {
+            slot: 0,
+            bytes: &packet,
+        },
+        None,
+        3,
+        [32, 32],
+        v36::FAULT_SLOT,
+        [0.0; 4],
+        None,
+        target.checked_color_target().unwrap(),
+    )
+    .unwrap();
+    let pixels = gpu.phoenix_v370_read_color(&target).unwrap();
+    assert_eq!(&pixels[..4], &border);
+    let center = (16 * 32 + 16) * 4;
+    for (actual, expected) in pixels[center..center + 4].iter().zip([191, 128, 64, 255]) {
+        assert!(
+            actual.abs_diff(expected) <= 1,
+            "actual={actual}, expected={expected}"
+        );
+    }
+}
+
+#[test]
+fn independent_retained_draws_retire_faults_in_order() {
+    let gpu = NativeCompute::new().expect("native Metal device required");
+    let compiled = v36::compile_decoded(&vertex(), &pixel(), &v36::Abi::new(0)).unwrap();
+    let desc =
+        PreparedPipelineDesc::single_rgba8(compiled.msl, v36::VERTEX_ENTRY, v36::PIXEL_ENTRY);
+    let pipeline = gpu.prepare_render_pipeline(&desc).unwrap();
+    let target = || {
+        gpu.phoenix_v370_place_typed(32, 32, 1, false, 65536, None, 28, 1)
+            .unwrap()
+    };
+    let first = target();
+    let second = target();
+    let third = target();
+    let valid = v36::root_packet(&data(), 0, 0x1234_0000).unwrap();
+    let truncated = v36::root_packet(&data()[..32], 0, 0x1234_0000).unwrap();
+    assert!(gpu.retained_draw_queue(0).is_err());
+    assert!(gpu.retained_draw_queue(4).is_err());
+    let mut queue = gpu.retained_draw_queue(2).unwrap();
+    assert!(!queue.poll_oldest().unwrap());
+    let submit = |queue: &mut xenora_metal::RetainedDrawQueue<'_>, target, bytes: &[u8]| {
+        queue.submit(
+            &pipeline,
+            MetalBufferStream { slot: 0, bytes },
+            None,
+            3,
+            [32, 32],
+            v36::FAULT_SLOT,
+            [0.0; 4],
+            target,
+        )
+    };
+    submit(&mut queue, &first, &truncated).unwrap();
+    assert!(submit(&mut queue, &first, &valid).is_err());
+    submit(&mut queue, &second, &valid).unwrap();
+    assert!(submit(&mut queue, &third, &valid).is_err());
+    assert_eq!(queue.pending_count(), 2);
+    assert_eq!(
+        queue.wait_oldest().unwrap_err().operation,
+        "V36 shader execution"
+    );
+    assert_eq!(queue.pending_count(), 1);
+    assert!(queue.wait_oldest().unwrap());
+    assert!(!queue.wait_oldest().unwrap());
+    let pixels = gpu.phoenix_v370_read_color(&second).unwrap();
+    let center = (16 * 32 + 16) * 4;
+    for (actual, expected) in pixels[center..center + 4].iter().zip([64, 128, 191, 255]) {
+        assert!(actual.abs_diff(expected) <= 1);
+    }
+}

@@ -778,6 +778,53 @@ mod phoenix_xii_resource_tests {
         .unwrap()
     }
     #[test]
+    fn ordered_render_targets_track_lifetimes_and_commit_atomically() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let allocator = g.create_command_allocator(device, CommandListType::Direct).unwrap();
+        let list = g.create_command_list(device, allocator, CommandListType::Direct).unwrap();
+        let formats = [29, 28, 28, 28, 28];
+        let mut colors = Vec::new();
+        for (i, format) in formats.into_iter().enumerate() {
+            let h = g.create_committed_resource(device, ResourceDesc {
+                dimension: ResourceDimension::Texture2D, width: 2, height: 2,
+                depth_or_array_size: 1, mip_levels: 1, format_rgba8: true,
+            }, ResourceStates::RENDER_TARGET, None).unwrap();
+            let r = g.resources.get_mut(&h).unwrap();
+            r.dxgi_format = format;
+            r.data.fill(i as u8);
+            colors.push(h);
+        }
+        assert!(g.bind_color_targets(list, &[colors[0], colors[0]], None).is_err());
+        assert!(g.command_lists[&list].commands.is_empty());
+        g.bind_color_targets(list, &colors, None).unwrap();
+        let cmd = &g.command_lists[&list].commands[0];
+        let mut refs = Vec::new();
+        GraphicsContext::collect_command_resources(cmd, &mut refs);
+        assert_eq!(refs, colors);
+        assert!(GraphicsContext::command_references_resource(cmd, colors[4]));
+        let mut st = PhoenixV36ExecState::new();
+        st.viewport = (2,2);
+        let GraphicsCommand::SetRenderTargets { additional, .. } = cmd else { panic!() };
+        st.additional = *additional;
+        assert!(g.render_color_set(&mut st, device, colors[0], 29, &formats[1..], |_| {
+            let mut outputs = vec![vec![99;16];5];
+            outputs[4].pop();
+            Ok(outputs)
+        }).is_err());
+        g.render_color_set(&mut st, device, colors[0], 29, &formats[1..], |seeds| {
+            for (i, seed) in seeds.iter().enumerate() { assert_eq!(*seed, &[i as u8;16]); }
+            Ok((10..15).map(|v| vec![v;16]).collect())
+        }).unwrap();
+        assert_eq!(st.draw_count, 1);
+        assert_eq!(st.color_draws.len(), 5);
+        for (i,h) in colors.iter().enumerate() {
+            assert_eq!(st.color_draws[h], 1);
+            assert_eq!(g.resources[h].data.as_slice(), &[10+i as u8;16]);
+        }
+    }
+
+    #[test]
     fn phoenix_xii_foreign_resources_rejected_without_recording() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();

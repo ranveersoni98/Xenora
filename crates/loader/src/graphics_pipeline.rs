@@ -139,7 +139,7 @@ impl InputElement {
     }
 }
 
-/// A pipeline that the bounded native renderer can execute.
+/// Parsed pipeline state. Backend admission checks the selected draw path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineSpec {
     pub abi: GraphicsAbi,
@@ -253,7 +253,11 @@ fn phoenix_v36_8_depth_state_translation() {
 
 // Exact public D3D12 fixed-function state, not shader emulation.
 pub(crate) fn phoenix_v371_blend(b: &PublicBlend) -> Option<[u8; 8]> {
-    let t = &b.targets[0];
+    attachment_blend(b, 0)
+}
+
+pub(crate) fn attachment_blend(b: &PublicBlend, index: usize) -> Option<[u8; 8]> {
+    let t = b.targets.get(if b.independent_blend { index } else { 0 })?;
     if b.alpha_to_coverage || t.logic_op_enable || t.write_mask & !15 != 0 {
         return None;
     }
@@ -429,7 +433,7 @@ impl PipelineSpec {
         )
     }
 
-    /// Extended color formats only on the V36 translated single-target path.
+    /// Validate every active format and effective blend equation on the native path.
     pub(crate) fn derive_with_textures_v366(
         stream: &PipelineStream<'_>,
         stage: ShaderStage,
@@ -472,14 +476,12 @@ impl PipelineSpec {
         let render_targets = stream
             .render_target_formats()
             .map_err(|_| AbiError::Unsupported("render target formats"))?;
-        if !(1..=4).contains(&usize::from(render_targets.count)) {
+        if !(1..=render_targets.formats.len()).contains(&usize::from(render_targets.count)) {
             return Err(AbiError::OutOfRange("render target count"));
         }
         if render_targets.active().iter().any(|&format| {
             format != DXGI_FORMAT_R8G8B8A8_UNORM
-                && !(extended
-                    && render_targets.count == 1
-                    && phoenix_v36_6_color_bpp(format).is_some())
+                && !(extended && phoenix_v36_6_color_bpp(format).is_some())
         }) {
             return Err(AbiError::Unsupported("render target format"));
         }
@@ -489,11 +491,11 @@ impl PipelineSpec {
         if blend.alpha_to_coverage {
             return Err(AbiError::Unsupported("alpha to coverage"));
         }
-        if extended && render_targets.count == 1 {
-            if phoenix_v371_blend(&blend).is_none() {
+        if extended {
+            if (0..usize::from(render_targets.count)).any(|i| attachment_blend(&blend, i).is_none()) {
                 return Err(AbiError::Unsupported("V37.1 blend equation"));
             }
-            // Inactive attachments have no effect on a single-target PSO.
+            // Inactive attachments have no effect on the PSO.
         } else {
             if blend.targets[0].write_mask != 0xf
                 || blend.targets[0].blend_enable
@@ -627,6 +629,10 @@ mod tests {
     }
 
     fn stream() -> Vec<u8> {
+        stream_with_formats(&[28])
+    }
+
+    fn stream_with_formats(formats: &[u32]) -> Vec<u8> {
         PipelineStreamBuilder::new()
             .subobject(
                 SubobjectKind::Blend,
@@ -639,10 +645,41 @@ mod tests {
             .subobject(SubobjectKind::PrimitiveTopology, &3u32.to_le_bytes())
             .subobject(
                 SubobjectKind::RenderTargetFormats,
-                &render_target_formats_payload(&[28]),
+                &render_target_formats_payload(formats),
             )
             .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
             .build()
+    }
+
+    #[test]
+    fn shared_and_independent_blend_masks_are_positional() {
+        let bytes = stream_with_formats(&[29, 28, 28, 28, 28]);
+        let parsed = PipelineStream::parse(&bytes).unwrap();
+        let mut b = parsed.blend().unwrap();
+        b.targets[0].write_mask = 0;
+        b.targets[4].write_mask = 7;
+        assert_eq!(attachment_blend(&b, 4).unwrap()[1], 0);
+        b.independent_blend = true;
+        assert_eq!(attachment_blend(&b, 4).unwrap()[1], 7);
+        b.targets[4].logic_op_enable = true;
+        assert!(attachment_blend(&b, 4).is_none());
+    }
+
+    #[test]
+    fn pipeline_spec_preserves_all_active_color_formats() {
+        for count in 1..=8 {
+            let formats = &[28; 8][..count];
+            let bytes = stream_with_formats(formats);
+            let parsed = PipelineStream::parse(&bytes).unwrap();
+            let spec = PipelineSpec::derive(&parsed, ShaderStage::Vertex, 0, &[]).unwrap();
+            assert_eq!(spec.render_targets.active(), formats);
+        }
+        let bytes = stream_with_formats(&[28, 28, 28, 28, 0xffff]);
+        let parsed = PipelineStream::parse(&bytes).unwrap();
+        assert!(matches!(
+            PipelineSpec::derive(&parsed, ShaderStage::Vertex, 0, &[]),
+            Err(AbiError::Unsupported("render target format"))
+        ));
     }
 
     #[test]

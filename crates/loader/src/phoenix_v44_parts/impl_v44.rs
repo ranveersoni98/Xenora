@@ -15,6 +15,23 @@ impl GraphicsContext {
             + 'static,
         R: Fn(&PhoenixV44Draw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync + 'static,
     {
+        self.set_phoenix_v44_attachment_backend(
+            move |vs, ps, va, pa, attachments, depth| {
+                let [(color, blend)] = attachments else {
+                    return Err(GraphicsError::Unsupported("single-target compiler"));
+                };
+                compiler(vs, ps, va, pa, *color, depth, *blend)
+            },
+            move |draw| renderer(draw).map(|pixels| vec![pixels]),
+        );
+    }
+
+    pub fn set_phoenix_v44_attachment_backend<C, R>(&mut self, compiler: C, renderer: R)
+    where
+        C: Fn(&[u8], &[u8], &GraphicsAbi, &GraphicsAbi, &[(u32, [u8; 8])], u32)
+            -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync + 'static,
+        R: Fn(&PhoenixV44Draw<'_>) -> Result<Vec<Vec<u8>>, GraphicsError> + Send + Sync + 'static,
+    {
         self.phoenix_v44_compiler = Some(Arc::new(compiler));
         self.phoenix_v44_renderer = Some(Arc::new(renderer));
         self.backend_id = GraphicsBackendId::MetalNative;
@@ -930,15 +947,11 @@ impl GraphicsContext {
         if layout.device != device || !self.devices.contains_key(&device) {
             return Err(GraphicsError::Unsupported("V44 explicit device mismatch"));
         }
-        if spec.render_targets.count != 1 {
-            return Err(GraphicsError::Unsupported(
-                "V44 explicit render target count",
-            ));
+        let formats = spec.render_targets.active();
+        if !(1..=8).contains(&formats.len()) {
+            return Err(GraphicsError::Unsupported("V44 explicit render target count"));
         }
-        if !matches!(
-            spec.render_targets.active()[0],
-            28 | 87 | 10 | 24 | 29 | 61 | 65 | 91
-        ) {
+        if formats.iter().any(|&fmt| !matches!(fmt, 28 | 87 | 10 | 24 | 29 | 61 | 65 | 91)) {
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(
                     "[PHOENIX-V44-RT-REJECT] active={:?} count={} raw={:?}",
@@ -1035,8 +1048,10 @@ impl GraphicsContext {
         for b in &bindings {
             phoenix_v44_check_binding(layout, b)?;
         }
-        let blend = crate::graphics_pipeline::phoenix_v371_blend(&spec.blend)
-            .ok_or_else(|| phoenix_v61_invalid())?;
+        let attachments = formats.iter().enumerate().map(|(i, &format)| {
+            crate::graphics_pipeline::attachment_blend(&spec.blend, i)
+                .map(|blend| (format, blend)).ok_or_else(phoenix_v61_invalid)
+        }).collect::<Result<Vec<_>, _>>()?;
         let color = spec.render_targets.active()[0];
         let compiler = self
             .phoenix_v44_compiler
@@ -1046,7 +1061,7 @@ impl GraphicsContext {
             return Err(GraphicsError::NativeMetalRequired);
         }
         let compiled =
-            compiler(vertex, pixel, v, p, color, spec.depth_format, blend).map_err(|e| {
+            compiler(vertex, pixel, v, p, &attachments, spec.depth_format).map_err(|e| {
                 phoenix_v70_diag(
                     4,
                     phoenix_v70_identity(vertex, pixel),
@@ -1062,6 +1077,7 @@ impl GraphicsContext {
             bindings,
             textures,
             color,
+            additional_formats: formats[1..].to_vec(),
             depth: spec.depth_format,
             depth_state,
             stencil,
@@ -1568,7 +1584,7 @@ impl GraphicsContext {
             .phoenix_v44_renderer
             .clone()
             .ok_or(GraphicsError::NativeMetalRequired)?;
-        let render = |initial: Option<&[u8]>| {
+        let invoke = |initial: Option<&[u8]>, additional: &[&[u8]]| {
             renderer(&PhoenixV44Draw {
                 prepared,
                 vertex_buffers: &vertices,
@@ -1578,6 +1594,7 @@ impl GraphicsContext {
                 vertex_count: count,
                 viewport: st.viewport,
                 initial,
+                additional,
                 clear: st.clear_color,
                 depth: depth.as_ref(),
                 depth_state: plan.depth_state,
@@ -1585,7 +1602,26 @@ impl GraphicsContext {
                 stencil_reference: st.stencil_reference,
             })
         };
-        if plan.color == 87 {
+        let render = |initial: Option<&[u8]>| {
+            let mut outputs = invoke(initial, &[])?;
+            if outputs.len() != 1 {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            Ok(outputs.remove(0))
+        };
+        if !plan.additional_formats.is_empty() || st.additional[0].is_some() {
+            let viewport = st.viewport;
+            let clear = st.clear_color;
+            let stencil_reference = st.stencil_reference;
+            return self.render_color_set(st, device, target, plan.color, &plan.additional_formats, |seeds| {
+                renderer(&PhoenixV44Draw {
+                    prepared, vertex_buffers: &vertices, constant_buffers: &constants,
+                    textures: &textures, samplers: &samplers, vertex_count: count, viewport,
+                    initial: Some(seeds[0]), additional: &seeds[1..], clear, depth: depth.as_ref(),
+                    depth_state: plan.depth_state, stencil: plan.stencil, stencil_reference,
+                })
+            });
+        } else if plan.color == 87 {
             let r = self.phoenix_v370_color_entry(target, 87)?;
             if r.device != device
                 || r.state != ResourceStates::RENDER_TARGET

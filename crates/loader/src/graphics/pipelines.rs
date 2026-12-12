@@ -809,8 +809,102 @@ impl GraphicsContext {
         }
         Ok(())
     }
-    /// Validate both attachments before recording either; list reset drops
-    /// both resource references. Native MSAA color draw remains unsupported.
+    /// Validate all color outputs before committing any of the returned bytes.
+    fn render_color_set(
+        &mut self, st: &mut PhoenixV36ExecState, device: GraphicsHandle,
+        target: GraphicsHandle, first_format: u32, additional_formats: &[u32],
+        render: impl FnOnce(&[&[u8]]) -> Result<Vec<Vec<u8>>, GraphicsError>,
+    ) -> Result<(), GraphicsError> {
+        let (w,h) = st.viewport;
+        if st.scissor.is_some_and(|r| r != (0, 0, w as i32, h as i32)) {
+            return Err(GraphicsError::Unsupported("multi-target partial scissor"));
+        }
+        let handles: Vec<_> = std::iter::once(target)
+            .chain(st.additional.iter().flatten().copied()).collect();
+        if handles.len() != 1 + additional_formats.len() {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if handles.len() > 1 {
+            // OM binding does not clear. Preserve each attachment's contents
+            // for blending, partial masks and pixels outside the primitive.
+            let formats = std::iter::once(&first_format).chain(additional_formats);
+            let mut seeds = Vec::with_capacity(handles.len());
+            for (i, (&handle, &fmt)) in handles.iter().zip(formats).enumerate() {
+                let r = self.resources.get(&handle).ok_or(GraphicsError::InvalidResourceHandle)?;
+                let size = crate::graphics_pipeline::phoenix_v36_6_color_bpp(fmt)
+                    .and_then(|n| n.checked_mul(w)?.checked_mul(h))
+                    .filter(|&n| n <= 128 * 1024 * 1024)
+                    .ok_or(GraphicsError::InvalidViewport)?;
+                if handles[..i].contains(&handle) || r.device != device || r.dxgi_format != fmt
+                    || r.state != ResourceStates::RENDER_TARGET
+                    || r.desc.dimension != ResourceDimension::Texture2D
+                    || r.desc.depth_or_array_size != 1 || r.desc.mip_levels != 1
+                    || r.desc.width != w as u64 || r.desc.height as usize != h
+                    || r.data.len() != size || r.guest_backing_addr.is_some()
+                    || self.swizzle_modes.contains_key(&handle) {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                seeds.push(r.data.as_slice());
+            }
+            let outputs = render(&seeds)?;
+            if outputs.len() != handles.len()
+                || outputs.iter().zip(&seeds).any(|(out, seed)| out.len() != seed.len()) {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                eprintln!("[PHOENIX-MRT-COMMIT] targets={handles:?} extent={w}x{h}");
+            }
+            for (handle, pixels) in handles.into_iter().zip(outputs) {
+                self.resources.get_mut(&handle).unwrap().data = pixels;
+                *st.color_draws.entry(handle).or_default() += 1;
+            }
+            st.draw_count += 1;
+            st.multi_draw_count += 1;
+            st.rendered_output = None;
+            st.pending_clear = false;
+            st.phoenix_v18_attachment_work = true;
+        } else {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_color_targets(
+        &mut self, list: GraphicsHandle, colors: &[GraphicsHandle], depth: Option<GraphicsHandle>,
+    ) -> Result<(), GraphicsError> {
+        if !(2..=8).contains(&colors.len()) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let cl = self.command_lists.get(&list).ok_or(GraphicsError::InvalidCommandListHandle)?;
+        let mut additional = [None; 7];
+        for (index, &handle) in colors.iter().enumerate() {
+            let r = self.resources.get(&handle).ok_or(GraphicsError::InvalidResourceHandle)?;
+            if r.device != cl.device || r.desc.dimension != ResourceDimension::Texture2D
+                || self.swizzle_modes.contains_key(&handle) || colors[..index].contains(&handle)
+                || depth == Some(handle) || r.guest_backing_addr.is_some() {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            if index != 0 {
+                additional[index - 1] = Some(handle);
+            }
+        }
+        if !cl.is_recording || cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if let Some(h) = depth {
+            let r = self.phoenix_v16_msaa.get(&h).ok_or(GraphicsError::InvalidResourceHandle)?;
+            if r.device != cl.device || !r.desc.depth {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+        }
+        let commands = &mut self.command_lists.get_mut(&list).unwrap().commands;
+        commands.push(GraphicsCommand::SetRenderTargets {
+            color_target: Some(colors[0]), additional, clear_color: [0, 0, 0, 255],
+        });
+        commands.push(GraphicsCommand::PhoenixV368DepthTarget { depth });
+        Ok(())
+    }
+
     pub(crate) fn phoenix_v368_set_targets(
         &mut self,
         list: GraphicsHandle,
@@ -869,6 +963,7 @@ impl GraphicsContext {
             }
             self.command_lists.get_mut(&list).unwrap().commands.push(
                 GraphicsCommand::SetRenderTargets {
+                    additional: [None; 7],
                     color_target: Some(h),
                     clear_color: [0, 0, 0, 255],
                 },
@@ -1515,6 +1610,24 @@ impl GraphicsContext {
             + Sync
             + 'static,
     {
+        self.set_phoenix_v36_attachment_backend(
+            move |vs, ps, colors, depth| {
+                let [(format, blend)] = colors else {
+                    return Err(GraphicsError::Unsupported("single-target compiler"));
+                };
+                compiler(vs, ps, *format, depth, *blend)
+            },
+            move |draw| renderer(draw).map(|out| vec![out]),
+        );
+    }
+
+    pub fn set_phoenix_v36_attachment_backend<C, R>(&mut self, compiler: C, renderer: R)
+    where
+        C: Fn(&[u8], &[u8], &[(u32, [u8; 8])], u32) -> Result<CompiledRdna2Pipeline, GraphicsError>
+            + Send + Sync + 'static,
+        R: Fn(&PhoenixV36GraphicsDraw<'_>) -> Result<Vec<Vec<u8>>, GraphicsError>
+            + Send + Sync + 'static,
+    {
         self.phoenix_v36_graphics_compiler = Some(Arc::new(compiler));
         self.phoenix_v36_graphics_renderer = Some(Arc::new(renderer));
         self.backend_id = GraphicsBackendId::MetalNative;
@@ -1560,7 +1673,7 @@ impl GraphicsContext {
             || ps.wave32
             || vs.slot != "VS"
             || ps.slot != "PS"
-            || spec.render_targets.count != 1
+            || !(1..=8).contains(&spec.render_targets.count)
             || !matches!(spec.depth_format, 0 | 20)
             || !spec.abi.vertex_buffers.is_empty()
             || !spec.abi.scalar_constants.is_empty()
@@ -1718,9 +1831,11 @@ impl GraphicsContext {
         if self.phoenix_v36_graphics_renderer.is_none() {
             return Err(GraphicsError::NativeMetalRequired);
         }
-        let blend = crate::graphics_pipeline::phoenix_v371_blend(&spec.blend)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-        let compiled = compiler(vertex, pixel, color_format, spec.depth_format, blend)?;
+        let attachments = spec.render_targets.active().iter().enumerate()
+            .map(|(i, &format)| crate::graphics_pipeline::attachment_blend(&spec.blend, i)
+                .map(|blend| (format, blend)).ok_or(GraphicsError::InvalidDescriptor))
+            .collect::<Result<Vec<_>, _>>()?;
+        let compiled = compiler(vertex, pixel, &attachments, spec.depth_format)?;
         if compiled.prepared.is_none() || compiled.msl != translated.msl {
             return Err(GraphicsError::Unsupported(
                 "V36 backend did not prepare the exact translation",
@@ -1734,6 +1849,7 @@ impl GraphicsContext {
             register: root.register,
             register_space,
             color_format,
+            additional_formats: spec.render_targets.active()[1..].to_vec(),
             depth_format: spec.depth_format,
             depth_state,
             stencil_state,
@@ -1939,6 +2055,32 @@ impl GraphicsContext {
         let target_handle = st
             .target_handle
             .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if !plan.additional_formats.is_empty() || st.additional[0].is_some() {
+            if plan.depth_format != 0 || st.depth_target.is_some() {
+                return Err(GraphicsError::Unsupported("V36 multi-target depth attachment"));
+            }
+            let prepared = entry.compiled.as_ref().and_then(|c| c.prepared.as_ref())
+                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let renderer = self.phoenix_v36_graphics_renderer.clone()
+                .ok_or(GraphicsError::NativeMetalRequired)?;
+            let viewport = st.viewport;
+            let clear_color = st.clear_color;
+            let (stencil_reference, blend_factor, quad_mask, depth_bounds) =
+                (st.stencil_reference, st.blend_factor, st.quad_mask, st.depth_bounds);
+            return self.render_color_set(st, device, target_handle, plan.color_format, &plan.additional_formats, |seeds| {
+                renderer(&PhoenixV36GraphicsDraw {
+                    target_handle, prepared, root_packet: &packet, indices, vertex_count: count,
+                    viewport, clear_color, initial_pixels: Some(seeds[0]), additional: &seeds[1..],
+                    color_format: plan.color_format, depth: None, depth_state: plan.depth_state,
+                    stencil_state: plan.stencil_state, stencil_reference, blend_factor, quad_mask,
+                    retained_target: None, depth_bounds,
+                })
+            });
+        }
+        let single_output = |mut outputs: Vec<Vec<u8>>| {
+            if outputs.len() != 1 { return Err(GraphicsError::InvalidDescriptor); }
+            Ok(outputs.remove(0))
+        };
         let msaa_fmt = self.phoenix_v16_msaa.get(&target_handle).map(|r| {
             u32::from_le_bytes(r.desc.clear[..4].try_into().unwrap())
         });
@@ -2036,6 +2178,7 @@ impl GraphicsContext {
             // action): no initial readback/upload, no result readback or
             // write-back. The token holds the frame afterwards.
             let _pixels = renderer(&PhoenixV36GraphicsDraw {
+                additional: &[],
                 target_handle,
                 prepared,
                 root_packet: &packet,
@@ -2053,7 +2196,7 @@ impl GraphicsContext {
                 quad_mask: st.quad_mask,
                 retained_target: Some(&token),
                 depth_bounds: st.depth_bounds,
-            })?;
+            }).and_then(single_output)?;
             st.pending_clear = false;
             st.rendered_output = None;
             st.draw_count += 1;
@@ -2171,6 +2314,7 @@ impl GraphicsContext {
                 .clone()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
             let pixels = renderer(&PhoenixV36GraphicsDraw {
+                additional: &[],
                 target_handle,
                 prepared,
                 root_packet: &packet,
@@ -2188,7 +2332,7 @@ impl GraphicsContext {
                 quad_mask: st.quad_mask,
                 retained_target: Some(&token),
                 depth_bounds: st.depth_bounds,
-            })?;
+            }).and_then(single_output)?;
             if !pixels.is_empty() {
                 return Err(GraphicsError::InvalidDescriptor);
             }
@@ -2262,6 +2406,7 @@ impl GraphicsContext {
                 .clone()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
             let pixels = renderer(&PhoenixV36GraphicsDraw {
+                additional: &[],
                 target_handle,
                 prepared,
                 root_packet: &packet,
@@ -2279,7 +2424,7 @@ impl GraphicsContext {
                 quad_mask: st.quad_mask,
                 retained_target: None,
                 depth_bounds: st.depth_bounds,
-            })?;
+            }).and_then(single_output)?;
             if pixels.len() != total {
                 return Err(GraphicsError::BackendError(
                     "V36.6 wrong raw framebuffer extent".into(),
@@ -2347,6 +2492,7 @@ impl GraphicsContext {
             .clone()
             .ok_or(GraphicsError::NativeMetalRequired)?;
         let pixels = renderer(&PhoenixV36GraphicsDraw {
+                additional: &[],
             target_handle,
             prepared,
             root_packet: &packet,
@@ -2364,7 +2510,7 @@ impl GraphicsContext {
             quad_mask: st.quad_mask,
                 retained_target: None,
                 depth_bounds: st.depth_bounds,
-        })?;
+        }).and_then(single_output)?;
         if pixels.len() != total {
             return Err(GraphicsError::BackendError(
                 "V36 wrong framebuffer extent".into(),

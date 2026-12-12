@@ -1455,18 +1455,21 @@ pub(crate) fn phoenix_v65_scalar_op(op: xenora_decoder::ScalarAluOp) -> bool {
             | Lshl4AddU32
     )
 }
+#[test]
+fn wave64_graphics_admits_compressed_high_targets() {
+    // exp mrt4 v8, v9 compr vm; exp mrt7 v8, v9 compr done vm; s_endpgm
+    let code: Vec<_> = [0xf800_144fu32, 0x0908, 0xf800_1c7f, 0x0908, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(
+        phoenix_v33b_graphics_code(&code, false),
+        Ok(code.as_slice())
+    );
+}
+
 pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'static str> {
-    let code = phoenix_v47_graphics_extent(code)?;
-    let decoded =
-        decode_fixture(Architecture::Gfx1030, code).map_err(|_| "V33B graphics decode")?;
-    if decoded.is_empty()
-        || !matches!(
-            decoded.last().map(|d| d.instruction),
-            Some(Instruction::EndProgram)
-        )
-    {
-        return Err("V33B graphics missing end program");
-    }
+    let (code, decoded) = decode_native_graphics(Architecture::Gfx1030, code)?;
     if wave32 {
         return Ok(code);
     }
@@ -1482,7 +1485,7 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
             Instruction::ScalarUnary {
                 op: ScalarUnaryOp::MovB32,
                 dst: 124,
-                src: ScalarSource::Register(12),
+                src: ScalarSource::Register(10 | 12 | 14),
             } => std::env::var_os("XENORA_PHOENIX_V63_INTERP_M0").is_some_and(|v| v == "1"),
             // V77-D: s_and_b64 vcc, exec, cmp_pair (masklogic-to-VCC) is
             // lane-local at full EXEC; the lifter enforces that the other
@@ -1679,6 +1682,7 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
             }
             Instruction::ScalarBufferLoad { .. } | Instruction::WaitScalarLoad => true,
             Instruction::Interpolate { .. }
+            | Instruction::InterpolateMove { parameter: 2, attribute: 0..=7, .. }
             | Instruction::ImageSampleLz { .. }
             | Instruction::ImageSampleL { .. }
             | Instruction::NativeImageSample2d { .. }
@@ -1690,7 +1694,7 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
                 target,
                 valid_mask: true,
                 ..
-            } if target < 4 => true,
+            } if target < 8 => true,
             // Unknown instructions, control flow, lane reads, LDS, masks,
             // DPP and VCC comparisons are not admitted by this subset.
             _ => false,
@@ -1845,12 +1849,19 @@ pub fn phoenix_v70_load_resources(code: &[u8]) -> Result<Vec<u8>, &'static str> 
 /// into discarded storage is rejected by the decoder's boundary validation.
 /// No unsupported instruction inside the executable prefix is skipped.
 pub fn phoenix_v47_graphics_extent(code: &[u8]) -> Result<&[u8], &'static str> {
+    decode_native_graphics(Architecture::Gfx1030, code).map(|(extent, _)| extent)
+}
+
+fn decode_native_graphics(
+    architecture: Architecture,
+    code: &[u8],
+) -> Result<(&[u8], Vec<DecodedInstruction>), &'static str> {
     if code.is_empty() || code.len() > 1024 * 1024 || code.len() % 4 != 0 {
         return Err("V47 invalid graphics code extent");
     }
     let mut offset = 0usize;
     while offset < code.len() {
-        let node = xenora_decoder::decode_at(Architecture::Gfx1030, code, offset).map_err(|e| {
+        let node = xenora_decoder::decode_at(architecture, code, offset).map_err(|e| {
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 let w0 = code
                     .get(offset..offset + 4)
@@ -1880,7 +1891,7 @@ pub fn phoenix_v47_graphics_extent(code: &[u8]) -> Result<&[u8], &'static str> {
             if !padding {
                 return Err("V47 nonpadding bytes after end program");
             }
-            xenora_decoder::decode(Architecture::Gfx1030, &code[..offset]).map_err(|e| {
+            let decoded = xenora_decoder::decode(architecture, &code[..offset]).map_err(|e| {
                 phoenix_v47_decode_report(&e, offset);
                 "V47 graphics branch or decode validation"
             })?;
@@ -1891,7 +1902,7 @@ pub fn phoenix_v47_graphics_extent(code: &[u8]) -> Result<&[u8], &'static str> {
                     code.len() - offset
                 ));
             }
-            return Ok(&code[..offset]);
+            return Ok((&code[..offset], decoded));
         }
     }
     Err("V47 graphics missing end program")
@@ -2297,6 +2308,8 @@ fn phoenix_v58_relocate_impl(
     // merges conservatively at the target (written registers lose entry
     // identity on the skip path).
     let mut exec_region: Option<usize> = None;
+    let mut branch_entry = None;
+    let mut arm_pending = None;
     let mut exec_written = [false; 256];
     let mut prev_cmpx = false;
     // PHOENIX_V70_CMP_MIXED: a mixed VOP3 compare, optionally followed by a
@@ -2311,6 +2324,12 @@ fn phoenix_v58_relocate_impl(
             return Err("V58 internal transfer in input");
         }
         if exec_region == Some(item.offset) {
+            if let Some(pending) = arm_pending.take() {
+                for (slot, other) in pending_regs.iter_mut().zip(pending) {
+                    *slot |= other;
+                }
+            }
+            branch_entry = None;
             for r in 0..256 {
                 if exec_written[r] {
                     entry_word[r] = None;
@@ -2323,6 +2342,15 @@ fn phoenix_v58_relocate_impl(
             loop_snapshots
                 .entry(item.offset)
                 .or_insert((entry_word, known_zero));
+        }
+        if matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. })
+            && item.branch_target().is_some_and(|target| target > item.offset)
+        {
+            branch_entry = if exec_region.is_none() {
+                Some((entry_word, known_zero, pending_regs))
+            } else {
+                None
+            };
         }
         let is_vcc_masklogic = matches!(
             item.instruction,
@@ -2384,6 +2412,20 @@ fn phoenix_v58_relocate_impl(
             } else if exec_region.is_none() {
                 exec_region = Some(target);
                 exec_written = [false; 256];
+            } else if exec_region == Some(item.offset + usize::from(item.byte_len))
+                && target > item.offset + usize::from(item.byte_len)
+                && arm_pending.is_none()
+            {
+                // A forward diamond. The alternate arm starts with the
+                // pre-branch provenance. Both arms contribute writes and
+                // outstanding waits at the common join.
+                let (words, zero, pending) = branch_entry.take()
+                    .ok_or("V50 unconditional branch crosses a structured region")?;
+                arm_pending = Some(pending_regs);
+                entry_word = words;
+                known_zero = zero;
+                pending_regs = pending;
+                exec_region = Some(target);
             } else {
                 return Err("V50 unconditional branch crosses a structured region");
             }
@@ -2779,6 +2821,14 @@ fn phoenix_v70_relocation_exec_region() {
         0xbf810000,
     ]);
     let (_, mapped) = phoenix_v50_descriptor_origins(&code, &origins).unwrap();
+    assert_eq!(mapped, [Some(0), Some(4)]);
+    // VCC branches to the alternate arm. The first arm jumps over
+    // exactly one instruction to the common join.
+    let diamond = words(&[
+        0xf40c0004, 0xfa000000, 0xbf8cc07f, 0xbf860002, 0xbf800000,
+        0xbf820001, 0xbf800000, 0xbf810000,
+    ]);
+    let (_, mapped) = phoenix_v50_descriptor_origins(&diamond, &origins).unwrap();
     assert_eq!(mapped, [Some(0), Some(4)]);
     // The same transfer inside the divergent region is refused.
     let inside = words(&[0x7da40f08, 0xbf880002, 0xf40c0004, 0xfa000000, 0xbf810000]);

@@ -132,11 +132,21 @@ fn phoenix_v14_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,De
         if dst>253||resource>102{return Err(unsupported("buffer_load_dwordx3","register span"));}
         return Ok(Some((Instruction::NativeBufferLoad3{dst,address,resource},8)));
     }
-    if first&0xffff_fccf==0xf800_1c0f {
-        let second=word(bytes,8)?;
-        let target=((first>>4)&63)as u8;
-        if target>3 || second>>16!=0{return Err(unsupported("exp","compressed MRT encoding"));}
-        return Ok(Some((Instruction::NativeCompressedExport{target,sources:[second as u8,(second>>8)as u8],done:first&0x800!=0,valid_mask:first&0x1000!=0},8)));
+    // Full compressed color export with VM. Only the MRT index and DONE vary.
+    if first & 0xffff_f78f == 0xf800_140f {
+        let second = word(bytes, 8)?;
+        if second >> 16 != 0 {
+            return Err(unsupported("exp", "compressed MRT encoding"));
+        }
+        return Ok(Some((
+            Instruction::NativeCompressedExport {
+                target: ((first >> 4) & 7) as u8,
+                sources: [second as u8, (second >> 8) as u8],
+                done: first & 0x800 != 0,
+                valid_mask: true,
+            },
+            8,
+        )));
     }
     if first&0xfe01_fe00==0x7e00_4e00 {
         let (src,len)=if let Some(bits)=phoenix_v13_fp32_inline(first&511){(VectorSource::Immediate(bits),4)}else{vector_src0(first,bytes,"v_log_f32")?};

@@ -281,6 +281,11 @@ fn list_batch3_method(
             Ok(0)
         }
         "ListDrawIndexed" => {
+            let list = o.0.get(&a.rcx).ok_or(FAULT)?;
+            if list.dxil_suppressed || list.multi_target {
+                eprintln!("[PHOENIX-LIST-DRAW-DROP] indexed=true pipeline_suppressed={} target_suppressed={}", list.dxil_suppressed, list.multi_target);
+                return Ok(0);
+            }
             let start_instance = a.get(5, m).map_err(ExitReason::MemoryFault)? as u32;
             let base_vertex = a.get(4, m).map_err(ExitReason::MemoryFault)? as i32;
             state

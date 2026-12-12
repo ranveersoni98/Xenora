@@ -929,7 +929,14 @@ mod finite_graphics_tests {
             facts(&operations),
             [true, false, false, false, false, false]
         );
-        assert_eq!(value_line(&operations, 5), plain_legacy_line(Value(1), Value(0), 5));
+        // Only the constant operand is proven finite. Its zero test must
+        // remain because the loop value can be non-finite.
+        assert_eq!(
+            value_line(&operations, 5),
+            "    float t5 = as_type<float>(((as_type<uint>(t0) & 0x7fffffffu) == 0u) ? \
+             ((as_type<uint>(t1) ^ as_type<uint>(t0)) & 0x80000000u) : \
+             as_type<uint>(as_type<float>(as_type<uint>(t1)) * as_type<float>(as_type<uint>(t0))));"
+        );
     }
 }
 
@@ -1143,17 +1150,17 @@ mod emit_scalar_alu_missing_ops_tests {
     #[test]
     fn scalar_alu_bitwise_and_mask_ops_emit() {
         for (op, needle) in [
-            (ScalarAluOp::Orn2B32, "as_type<uint>(v0) | ~as_type<uint>(v1)"),
-            (ScalarAluOp::NandB32, "~(as_type<uint>(v0) & as_type<uint>(v1))"),
-            (ScalarAluOp::NorB32, "~(as_type<uint>(v0) | as_type<uint>(v1))"),
-            (ScalarAluOp::XnorB32, "~(as_type<uint>(v0) ^ as_type<uint>(v1))"),
+            (ScalarAluOp::Orn2B32, "as_type<uint>(t0) | ~as_type<uint>(t1)"),
+            (ScalarAluOp::NandB32, "~(as_type<uint>(t0) & as_type<uint>(t1))"),
+            (ScalarAluOp::NorB32, "~(as_type<uint>(t0) | as_type<uint>(t1))"),
+            (ScalarAluOp::XnorB32, "~(as_type<uint>(t0) ^ as_type<uint>(t1))"),
             (
                 ScalarAluOp::BfmB32,
-                "((1u << (as_type<uint>(v0) & 31u)) - 1u) << (as_type<uint>(v1) & 31u)",
+                "((1u << (as_type<uint>(t0) & 31u)) - 1u) << (as_type<uint>(t1) & 31u)",
             ),
         ] {
             let (ir, msl) = emit_one(op);
-            assert!(ir.contains(&format!("scalar.{op:?} v0, v1")), "{ir}");
+            assert!(ir.contains(&format!("scalar.{op:?} t0, t1")), "{ir}");
             assert!(msl.contains(needle), "{op:?}: {msl}");
             assert!(msl.contains("as_type<float>("), "{msl}");
         }
@@ -1164,27 +1171,27 @@ mod emit_scalar_alu_missing_ops_tests {
         for (op, needle) in [
             (
                 ScalarAluOp::BfeU32,
-                ">= 32u ? (as_type<uint>(v0) >> (as_type<uint>(v1) & 31u))",
+                ">= 32u ? (as_type<uint>(t0) >> (as_type<uint>(t1) & 31u))",
             ),
             (
                 ScalarAluOp::BfeI32,
-                ">= 32u ? as_type<uint>(as_type<int>(as_type<uint>(v0))",
+                ">= 32u ? as_type<uint>(as_type<int>(as_type<uint>(t0))",
             ),
             (
                 ScalarAluOp::AbsdiffI32,
-                "(as_type<int>(as_type<uint>(v0) - as_type<uint>(v1)) >= 0)",
+                "(as_type<int>(as_type<uint>(t0) - as_type<uint>(t1)) >= 0)",
             ),
             (
                 ScalarAluOp::MulHiU32,
-                "mulhi(as_type<uint>(v0), as_type<uint>(v1))",
+                "mulhi(as_type<uint>(t0), as_type<uint>(t1))",
             ),
             (
                 ScalarAluOp::MulHiI32,
-                "mulhi(as_type<int>(as_type<uint>(v0)), as_type<int>(as_type<uint>(v1)))",
+                "mulhi(as_type<int>(as_type<uint>(t0)), as_type<int>(as_type<uint>(t1)))",
             ),
         ] {
             let (ir, msl) = emit_one(op);
-            assert!(ir.contains(&format!("scalar.{op:?} v0, v1")), "{ir}");
+            assert!(ir.contains(&format!("scalar.{op:?} t0, t1")), "{ir}");
             assert!(msl.contains(needle), "{op:?}: {msl}");
         }
         // Descriptor width is bits 22:16 of the second operand.

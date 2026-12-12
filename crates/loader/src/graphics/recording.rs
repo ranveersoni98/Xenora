@@ -223,6 +223,7 @@ impl GraphicsContext {
             }
         }
         cmd_list.commands.push(GraphicsCommand::SetRenderTargets {
+            additional: [None; 7],
             color_target,
             clear_color,
         });

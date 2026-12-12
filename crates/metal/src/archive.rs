@@ -9,6 +9,7 @@
 //! `MTL_SHADER_VALIDATION` mode matching so cached pipelines never silently
 //! cross validation configurations.
 
+use std::ffi::{CStr, c_char, c_void};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +61,127 @@ static ARCHIVE_TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn binary_archive_trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("XENORA_BINARY_ARCHIVE_TRACE").as_deref() == Ok("1"))
+}
+
+/// Apple `os_signpost` intervals (Instruments visibility) for the compile
+/// and archive-creation paths. The log uses category `DynamicTracing`, so
+/// `os_signpost_enabled` is true only while a performance tool records
+/// (SDK `<os/signpost.h>`), and the process-lifetime handle is created
+/// once via `_os_log_create` with the dso anchor below (the `os_log_create`
+/// macro's `&__dso_handle`) and intentionally never released. `begin` is
+/// the single enablement check per interval: the latched trace gate
+/// first (no allocation, FFI, log creation, or id generation when off),
+/// then one `os_signpost_enabled` call, then the generated id. Ids come
+/// from `os_signpost_id_generate` because leaders for different pipeline
+/// keys build in parallel and archive creation may run on several
+/// threads. `Drop` emits END with the stored id, so every exit path
+/// (`?`, early return, unwind) closes the interval; END does not
+/// re-check enablement.
+#[used]
+static SIGNPOST_DSO: u8 = 0;
+
+unsafe extern "C" {
+    fn _os_log_create(
+        dso: *mut c_void,
+        subsystem: *const c_char,
+        category: *const c_char,
+    ) -> *mut c_void;
+    fn os_signpost_enabled(log: *mut c_void) -> bool;
+    fn os_signpost_id_generate(log: *mut c_void) -> u64;
+    fn _os_signpost_emit_with_name_impl(
+        dso: *mut c_void,
+        log: *mut c_void,
+        signpost_type: u8,
+        signpost_id: u64,
+        name: *const c_char,
+        format: *const c_char,
+        buf: *mut u8,
+        size: u32,
+    );
+}
+
+const SIGNPOST_INTERVAL_BEGIN: u8 = 1;
+const SIGNPOST_INTERVAL_END: u8 = 2;
+
+fn signpost_dso() -> *mut c_void {
+    &raw const SIGNPOST_DSO as *mut c_void
+}
+
+fn signpost_log() -> *mut c_void {
+    // Stored as an address: raw pointers are neither `Send` nor `Sync`
+    // for the `OnceLock`, while `os_log_t` handles are thread-safe and
+    // this one is process-lifetime.
+    static LOG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| unsafe {
+        _os_log_create(
+            signpost_dso(),
+            c"org.xenora.app".as_ptr(),
+            c"DynamicTracing".as_ptr(),
+        ) as usize
+    }) as *mut c_void
+}
+
+fn signpost_emit(signpost_type: u8, signpost_id: u64, name: &CStr) {
+    // SAFETY: `signpost_log` is process-lifetime and never null in
+    // practice (checked by callers of the BEGIN/END pair's id path);
+    // `name` is a `&'static CStr` and the empty format carries no
+    // arguments. The buffer replicates the SDK macro's no-argument form
+    // exactly: `__builtin_os_log_format_buffer_size("")` is 2 and the
+    // packed bytes for an empty format are `00 00`, so a zeroed buffer
+    // passed with size 2 matches `OS_LOG_CALL_WITH_FORMAT_NAME`. (A null
+    // buffer with size 0 traps inside libsystem even while signposts are
+    // enabled; the zeroed 2-byte form survives in both states.)
+    let mut buf = [0u64; 1];
+    unsafe {
+        _os_signpost_emit_with_name_impl(
+            signpost_dso(),
+            signpost_log(),
+            signpost_type,
+            signpost_id,
+            name.as_ptr(),
+            c"".as_ptr(),
+            buf.as_mut_ptr().cast::<u8>(),
+            2,
+        );
+    }
+}
+
+/// One `os_signpost` interval (see the note above). `id == 0`
+/// (`OS_SIGNPOST_ID_NULL`, also what id generation returns while disabled)
+/// is the inactive interval: construction and drop are then no-ops beyond
+/// the latched-gate check.
+pub(crate) struct SignpostInterval {
+    id: u64,
+    name: &'static CStr,
+}
+
+impl SignpostInterval {
+    pub(crate) fn begin(name: &'static CStr) -> Self {
+        if !binary_archive_trace_enabled() {
+            return Self { id: 0, name };
+        }
+        let log = signpost_log();
+        // SAFETY: `log` is the process-lifetime handle from `signpost_log`.
+        let id = unsafe {
+            if log.is_null() || !os_signpost_enabled(log) {
+                0
+            } else {
+                os_signpost_id_generate(log)
+            }
+        };
+        if id != 0 {
+            signpost_emit(SIGNPOST_INTERVAL_BEGIN, id, name);
+        }
+        Self { id, name }
+    }
+}
+
+impl Drop for SignpostInterval {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            signpost_emit(SIGNPOST_INTERVAL_END, self.id, self.name);
+        }
+    }
 }
 
 /// One traced binary-archive interval. Creation emits the BEGIN line,
@@ -249,6 +371,7 @@ impl PipelineBinaryArchive {
         device: &ProtocolObject<dyn MTLDevice>,
         path: Option<&Path>,
     ) -> Result<Self, MetalError> {
+        let _signpost = SignpostInterval::begin(c"archive_create");
         let shader_validation = current_shader_validation();
         let mut opened_existing = false;
         autoreleasepool(|_| {

@@ -91,6 +91,286 @@ fn map_graphics_sync_error(err: GraphicsError) -> u64 {
     }
 }
 
+/// Wakeable registration behind a null-event fence park, keyed like
+/// `SCHEDULER_FENCE_CELLS` by the identity of the state's graphics
+/// context (a `Weak` upgrade plus pointer equality, pruned on each use,
+/// so a later context reusing a dropped allocation cannot match).
+/// One synthetic manual-reset event per (fence, target value): any
+/// graphics poll site that observes the fence reached signals it
+/// through the ordinary guest-event path, releasing every thread
+/// parked on that pair. `tebs` are the parked callers identified by
+/// `null_event_caller_teb`; `fallback` records that at least one
+/// unidentifiable caller may be parked, in which case the synthetic
+/// handle is retained until an unidentified caller completes.
+struct NullEventFenceWait {
+    graphics: std::sync::Weak<Mutex<crate::graphics::GraphicsContext>>,
+    fence: GraphicsHandle,
+    value: u64,
+    event: u64,
+    waitable: Arc<Mutex<super::events::Waitable>>,
+    tebs: Vec<u64>,
+    fallback: bool,
+}
+
+static NULL_EVENT_FENCE_WAITS: Mutex<Vec<NullEventFenceWait>> = Mutex::new(Vec::new());
+
+/// The TEB of the guest thread executing this service call, when it can
+/// be identified from this layer. The signature carries no TEB/CPU, but
+/// the scheduler takes the running thread's `CpuState` out of the table
+/// for the slice, so exactly one entry has `cpu == None` while a slice
+/// runs (the scheduler's one host thread); a direct invocation with a
+/// single attached thread (tests) identifies by elimination. Anything
+/// else (parallel slices, several candidates) is unidentified and the
+/// caller falls back to registration-only release. `GuestThread.teb`
+/// is private to the threads module, so the TEB is paired with the
+/// thread id by zipping `threads.keys()` with `thread_tebs()`, which
+/// iterate the same `BTreeMap` in the same order under one lock.
+fn null_event_caller_teb(state: &ServicesState) -> Option<u64> {
+    let table = state.threads.lock().unwrap();
+    let teb_of = |id: u32, tebs: &[u64]| {
+        table
+            .threads
+            .keys()
+            .position(|key| *key == id)
+            .and_then(|index| tebs.get(index).copied())
+    };
+    let running: Vec<u32> = table
+        .threads
+        .iter()
+        .filter(|(_, thread)| thread.cpu.is_none())
+        .map(|(id, _)| *id)
+        .collect();
+    if running.len() == 1 {
+        return teb_of(running[0], &table.thread_tebs());
+    }
+    if table.threads.len() == 1 {
+        let id = *table.threads.keys().next()?;
+        return teb_of(id, &table.thread_tebs());
+    }
+    None
+}
+
+/// Drop synthetic registrations for graphics contexts that are gone and
+/// for this context whose identified waiters have all ended (a thread
+/// terminated while parked), removing their guest handles. Lock order:
+/// the registry lock first, the object-table lock only after it is
+/// dropped; callers hold no other lock. The graphics-side registration
+/// for a pruned entry drains harmlessly on the next poll (the handle
+/// lookup then simply fails).
+fn sweep_null_event_waits(state: &ServicesState) {
+    let live = state.threads.lock().unwrap().thread_tebs();
+    let graphics = Arc::downgrade(&state.graphics);
+    let mut pruned = Vec::new();
+    {
+        let mut waits = NULL_EVENT_FENCE_WAITS.lock().unwrap();
+        let mut kept = Vec::with_capacity(waits.len());
+        for mut entry in std::mem::take(&mut *waits) {
+            if !std::sync::Weak::ptr_eq(&entry.graphics, &graphics) {
+                if entry.graphics.upgrade().is_some() {
+                    kept.push(entry);
+                }
+                continue;
+            }
+            entry.tebs.retain(|teb| live.contains(teb));
+            if entry.tebs.is_empty() && !entry.fallback {
+                pruned.push(entry.event);
+            } else {
+                kept.push(entry);
+            }
+        }
+        *waits = kept;
+    }
+    if !pruned.is_empty() {
+        let mut objects = state.objects.lock().unwrap();
+        for handle in pruned {
+            objects.handles.remove(&handle);
+        }
+    }
+}
+
+/// Get or create the synthetic event for `(fence, value)` in this
+/// state's graphics context, returning its guest handle and waitable.
+/// `None` only when the guest handle table is full.
+fn null_event_wait_registration(
+    state: &ServicesState,
+    fence: GraphicsHandle,
+    value: u64,
+) -> Option<(u64, Arc<Mutex<super::events::Waitable>>)> {
+    let graphics = Arc::downgrade(&state.graphics);
+    let mut waits = NULL_EVENT_FENCE_WAITS.lock().unwrap();
+    waits.retain(|entry| entry.graphics.upgrade().is_some());
+    if let Some(entry) = waits.iter().find(|entry| {
+        std::sync::Weak::ptr_eq(&entry.graphics, &graphics)
+            && entry.fence == fence
+            && entry.value == value
+    }) {
+        return Some((entry.event, Arc::clone(&entry.waitable)));
+    }
+    let waitable = Arc::new(Mutex::new(super::events::Waitable::Event {
+        manual_reset: true,
+        signaled: false,
+    }));
+    let event = {
+        let mut objects = state.objects.lock().unwrap();
+        let handle = objects.next_handle()?;
+        objects.insert_handle(
+            handle,
+            super::GuestObject::Waitable {
+                state: Arc::clone(&waitable),
+                access: super::events::EVENT_ALL_ACCESS,
+            },
+        );
+        handle
+    };
+    waits.push(NullEventFenceWait {
+        graphics,
+        fence,
+        value,
+        event,
+        waitable: Arc::clone(&waitable),
+        tebs: Vec::new(),
+        fallback: false,
+    });
+    Some((event, waitable))
+}
+
+/// Record `caller` as a waiter on the `(fence, value)` registration.
+fn note_null_event_waiter(
+    state: &ServicesState,
+    fence: GraphicsHandle,
+    value: u64,
+    caller: Option<u64>,
+) {
+    let graphics = Arc::downgrade(&state.graphics);
+    let mut waits = NULL_EVENT_FENCE_WAITS.lock().unwrap();
+    let Some(entry) = waits.iter_mut().find(|entry| {
+        std::sync::Weak::ptr_eq(&entry.graphics, &graphics)
+            && entry.fence == fence
+            && entry.value == value
+    }) else {
+        return;
+    };
+    match caller {
+        Some(teb) => {
+            if !entry.tebs.contains(&teb) {
+                entry.tebs.push(teb);
+            }
+        }
+        None => entry.fallback = true,
+    }
+}
+
+/// The synthetic waitable for `(fence, value)` in this context, if any.
+fn null_event_waitable(
+    state: &ServicesState,
+    fence: GraphicsHandle,
+    value: u64,
+) -> Option<Arc<Mutex<super::events::Waitable>>> {
+    let graphics = Arc::downgrade(&state.graphics);
+    let waits = NULL_EVENT_FENCE_WAITS.lock().unwrap();
+    waits
+        .iter()
+        .find(|entry| {
+            std::sync::Weak::ptr_eq(&entry.graphics, &graphics)
+                && entry.fence == fence
+                && entry.value == value
+        })
+        .map(|entry| Arc::clone(&entry.waitable))
+}
+
+/// End this caller's park on `(fence, value)`: remove its scheduler
+/// pending entry when that entry is the one recorded for this wait
+/// (never a different wait the thread may have moved on to), and prune
+/// the synthetic registration once no waiter remains. No-op when no
+/// registration exists (the wait completed on first entry). Locks are
+/// taken one at a time, never nested.
+fn finish_null_event_wait(state: &ServicesState, fence: GraphicsHandle, value: u64) {
+    let Some(waitable) = null_event_waitable(state, fence, value) else {
+        return;
+    };
+    let caller = null_event_caller_teb(state);
+    if let Some(teb) = caller {
+        let mut table = state.threads.lock().unwrap();
+        let ours = matches!(
+            table.waits.get(&teb),
+            Some(super::threads::Pending::Objects(wait))
+                if wait.objects.len() == 1 && Arc::ptr_eq(&wait.objects[0], &waitable)
+        );
+        if ours {
+            table.waits.remove(&teb);
+        }
+    }
+    let graphics = Arc::downgrade(&state.graphics);
+    let mut pruned = None;
+    {
+        let mut waits = NULL_EVENT_FENCE_WAITS.lock().unwrap();
+        if let Some(position) = waits.iter().position(|entry| {
+            std::sync::Weak::ptr_eq(&entry.graphics, &graphics)
+                && entry.fence == fence
+                && entry.value == value
+        }) {
+            let entry = &mut waits[position];
+            match caller {
+                Some(teb) => entry.tebs.retain(|waiter| *waiter != teb),
+                None => entry.fallback = false,
+            }
+            if entry.tebs.is_empty() && !entry.fallback {
+                pruned = Some(waits.swap_remove(position).event);
+            }
+        }
+    }
+    if let Some(handle) = pruned {
+        state.objects.lock().unwrap().handles.remove(&handle);
+    }
+}
+
+/// Park the calling guest thread on `(fence, value)` cooperatively:
+/// sweep stale registrations, register the synthetic event with the
+/// graphics fence, record a scheduler `Pending::Objects` on it for the
+/// caller when identifiable, then recheck completion — the recheck
+/// after recording is what makes a signal arriving between the first
+/// check and the park unlosable (the larp `wait_while` predicate).
+/// Returns `Ok(0)` when the recheck finds the fence reached, else
+/// `GuestBlocked` with RIP left on the trampoline for re-dispatch.
+fn park_null_event_fence_wait(
+    state: &ServicesState,
+    fence: GraphicsHandle,
+    value: u64,
+) -> Result<u64, ExitReason> {
+    sweep_null_event_waits(state);
+    let caller = null_event_caller_teb(state);
+    let Some((event, waitable)) = null_event_wait_registration(state, fence, value) else {
+        // Handle table full: no wakeable entry can be recorded, so
+        // keep the previous plain park (release then rides the
+        // scheduler's forced pass, as before this change).
+        return Err(ExitReason::GuestBlocked);
+    };
+    {
+        let mut graphics = state.graphics.lock().unwrap();
+        // Best effort: a limit failure leaves the pending entry in
+        // place for the forced/generation retries, exactly as a
+        // plain park behaved.
+        let _ = graphics.set_fence_event_on_completion(fence, value, event);
+    }
+    if let Some(teb) = caller {
+        let pending = super::threads::Pending::Objects(super::threads::PendingWait {
+            objects: vec![Arc::clone(&waitable)],
+            all: false,
+            deadline: None,
+        });
+        state.threads.lock().unwrap().waits.insert(teb, pending);
+    }
+    note_null_event_waiter(state, fence, value, caller);
+    let completed = state.graphics.lock().unwrap().fence_completed_value(fence);
+    match completed {
+        Ok(done) if done >= value => {
+            finish_null_event_wait(state, fence, value);
+            Ok(0)
+        }
+        _ => Err(ExitReason::GuestBlocked),
+    }
+}
+
 fn fence_set_event(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -115,87 +395,67 @@ fn fence_set_event(
             let o = objects.lock().unwrap();
             publish_scheduler_fence_cells(state, &o);
         }
-        // Poll first: an already-reached fence returns without waiting.
-        // Ready fence events are signalled here exactly as after a wait.
-        let (completed, native, ready) = {
+        // Settle first (the larp `wait_null_event_with` shape: check,
+        // settle once without holding the waiter lock, then wait under a
+        // rechecked predicate so no signal is lost between check and
+        // park): poll ready fence events and signal them, then read the
+        // completed value. The queued-job pumps that advance fences from
+        // guest memory need the caller's `GuestMemory`, which this
+        // signature does not carry (the `FenceSetEvent` trampoline drops
+        // it in `command_method`); the scheduler pump runs those between
+        // slices and polls fence events at the end of each pass, which
+        // releases the entry recorded below.
+        let (completed, ready) = {
             let mut g = state.graphics.lock().unwrap();
             let completed = g.fence_completed_value(handle);
-            let native = completed
-                .is_ok()
-                .then(|| g.fence_is_native(handle).unwrap_or(false))
-                .unwrap_or(false);
             let ready = g.poll_ready_fence_events().unwrap_or_default();
-            (completed, native, ready)
+            (completed, ready)
         };
         for ev in ready {
             super::events::signal_event_handle(state, ev);
         }
         match completed {
-            Err(err) => return Ok(map_graphics_sync_error(err)),
-            Ok(done) if done >= a.rdx => return Ok(0),
+            Err(err) => {
+                finish_null_event_wait(state, handle, a.rdx);
+                return Ok(map_graphics_sync_error(err));
+            }
+            Ok(done) if done >= a.rdx => {
+                finish_null_event_wait(state, handle, a.rdx);
+                return Ok(0);
+            }
             Ok(_) => {}
         }
-        if state.hooks.is_attached() && !native {
-            // Cooperative park. The previous shape host-slept up to one
-            // second here, which stalled the scheduler's only host
-            // thread: guest threads that would signal this fence could
-            // not run, and queued V33/V36 signal jobs could not pump.
-            // Returning GuestBlocked keeps RIP on this trampoline; the
-            // scheduler re-dispatches the call when its graphics pump
-            // advances queued jobs (and bumps the wake generation on
-            // completed-value changes) or another thread signals. No
-            // Pending entry can be recorded from this layer (the
-            // signature carries no TEB/CPU; plumbing one through
-            // command_method/register_objects is outside this change),
-            // so retry gating rides those generation bumps plus the
-            // forced pass when no thread is ready; an unreachable fence
-            // surfaces as scheduler deadlock instead of a silent
-            // host-sleep timeout. Re-entry simply re-checks the fence,
-            // so parking is idempotent. Detached callers (tests, direct
-            // registry invocation) fall through to the bounded wait.
-            return Err(ExitReason::GuestBlocked);
+        if state.hooks.is_attached() {
+            // Cooperative park, native and non-native alike.
+            // `park_null_event_fence_wait` records a wakeable entry
+            // (a synthetic event registered with the graphics fence
+            // plus, when the caller can be identified, a scheduler
+            // `Pending::Objects` on it) so any fence signal that
+            // reaches a poll site releases this thread: the poll
+            // signals the synthetic event, which both satisfies the
+            // scheduler's readiness probe and bumps the wake
+            // generation through the hooks switch flag. Before this,
+            // the park recorded nothing, so release depended on a
+            // slot-12 cell change bumping the generation — a plain
+            // cross-thread signal on a cell-less fence could leave
+            // the thread parked forever while other threads kept
+            // running (no forced pass ever fires). A native fence
+            // parks the same way instead of host-waiting one second
+            // and returning INVALID: its GPU completion is observed
+            // by the scheduler pump's fence poll, which signals the
+            // synthetic event. Re-entry re-checks the fence, so
+            // parking is idempotent; an unreachable fence surfaces
+            // as scheduler deadlock instead of a silent timeout.
+            // Detached callers (tests, direct registry invocation)
+            // fall through to the bounded wait below.
+            return park_null_event_fence_wait(state, handle, a.rdx);
         }
-        if native {
-            // A native timeline completes on the GPU without guest
-            // threads, so a bounded host wait is the independent agent
-            // here (the same shape events.rs uses before parking an
-            // object wait). Wait in short slices and poll/signal ready
-            // fence events between slices instead of sleeping the whole
-            // budget in one call.
-            let budget = std::time::Duration::from_secs(1);
-            let started = std::time::Instant::now();
-            loop {
-                let remaining = budget.saturating_sub(started.elapsed());
-                let slice = remaining.min(std::time::Duration::from_millis(10));
-                let wait_result = state
-                    .graphics
-                    .lock()
-                    .unwrap()
-                    .wait_for_fence(handle, a.rdx, slice);
-                let ready = state
-                    .graphics
-                    .lock()
-                    .unwrap()
-                    .poll_ready_fence_events()
-                    .unwrap_or_default();
-                for ev in ready {
-                    super::events::signal_event_handle(state, ev);
-                }
-                match wait_result {
-                    Ok(()) => return Ok(0),
-                    Err(GraphicsError::FenceTimeout { .. })
-                        if started.elapsed() < budget =>
-                    {
-                        continue;
-                    }
-                    Err(err) => return Ok(map_graphics_sync_error(err)),
-                }
-            }
-        }
-        // Detached, non-native: no scheduler exists to park on, and no
-        // other thread can advance this fence during the wait, so the
-        // graphics layer now reports the timeout promptly (previously
-        // it host-slept the full second to the same outcome).
+        // Detached: no scheduler exists to park on, and no other
+        // thread can advance this fence during the wait, so the
+        // graphics layer reports the timeout promptly for a
+        // non-native fence (previously it host-slept the full second
+        // to the same outcome); a native fence still gets its
+        // bounded host wait on the GPU event inside `wait_for_fence`.
         let wait_result = state
             .graphics
             .lock()
@@ -548,6 +808,85 @@ mod fence_wait_tests {
             "detached wait host-slept instead of returning promptly: {:?}",
             started.elapsed()
         );
+    }
+
+    /// The park must record a wakeable pending entry: a synthetic event
+    /// registered with the graphics fence (one extra guest handle) and
+    /// a scheduler `Pending::Objects` for the caller, so a fence signal
+    /// releases the thread through the scheduler's readiness probe —
+    /// without any slot-12 cell or wake-generation bump. Completion
+    /// removes both the pending entry and the synthetic handle.
+    #[test]
+    fn null_event_park_records_wakeable_pending_entry() {
+        use crate::services::threads::{Pending, WaitProbe};
+
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::MockClock::new(0),
+        )));
+        let (objects, fence_object, fence) = fence_object(&state);
+        let mut memory = GuestMemory::new();
+        let cpu = crate::cpu::CpuState::new(0, 0);
+        let id = state.attach_scheduler(&cpu, &memory).unwrap();
+        let handles_before = state.open_handle_count();
+
+        let parked = fence_set_event(&state, &objects, &null_event_args(fence_object, 5));
+        assert!(
+            matches!(parked, Err(ExitReason::GuestBlocked)),
+            "unreached fence must park, got {parked:?}"
+        );
+        // Re-parking (the scheduler re-dispatch) is idempotent: still
+        // exactly one synthetic handle for this (fence, value).
+        assert!(matches!(
+            fence_set_event(&state, &objects, &null_event_args(fence_object, 5)),
+            Err(ExitReason::GuestBlocked)
+        ));
+        assert_eq!(
+            state.open_handle_count(),
+            handles_before + 1,
+            "park must record exactly one synthetic event registration"
+        );
+
+        let teb = state.threads.lock().unwrap().thread_tebs()[0];
+        {
+            let table = state.threads.lock().unwrap();
+            assert!(
+                matches!(table.waits.get(&teb), Some(Pending::Objects(wait)) if wait.objects.len() == 1),
+                "park must record a Pending::Objects entry for the caller"
+            );
+            assert!(
+                matches!(table.wait_probe_snapshot(id, 0), WaitProbe::NotReady),
+                "unreached fence must not probe ready"
+            );
+        }
+
+        // A plain cross-thread signal (no cell, no generation bump from
+        // a cell sync): the graphics poll signals the synthetic event,
+        // and the scheduler probe alone now sees the wait as ready.
+        state.graphics.lock().unwrap().fence_signal(fence, 5).unwrap();
+        state.poll_ready_fence_events();
+        {
+            let table = state.threads.lock().unwrap();
+            assert!(
+                matches!(table.wait_probe_snapshot(id, 0), WaitProbe::Ready),
+                "signalled synthetic event must probe ready without a generation bump"
+            );
+        }
+
+        assert_eq!(
+            fence_set_event(&state, &objects, &null_event_args(fence_object, 5)),
+            Ok(0),
+            "retry after the signal must complete the wait"
+        );
+        assert!(
+            state.threads.lock().unwrap().waits.get(&teb).is_none(),
+            "completion must remove the pending entry"
+        );
+        assert_eq!(
+            state.open_handle_count(),
+            handles_before,
+            "completion must prune the synthetic event handle"
+        );
+        state.detach_scheduler(&mut memory, None);
     }
 }
 

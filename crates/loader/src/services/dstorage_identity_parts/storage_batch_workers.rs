@@ -59,6 +59,8 @@ struct FileJob {
     input: usize,
     output: usize,
     zlib: bool,
+    bcpack: u8,
+    intermediate: usize,
     scratch: Vec<u8>,
 }
 
@@ -107,12 +109,17 @@ impl FileJob {
             io.read_time = start.elapsed();
             result?;
             io.read_bytes = self.input as u64;
-            if !self.zlib {
+            if !self.zlib && self.bcpack == 0 {
                 return Ok(FileData::Plain);
             }
             let start = Instant::now();
-            let result = crate::zlib::decompress_zlib_exact(&self.scratch, self.output, MAX_COPY)
-                .map_err(|_| ());
+            let result = decode_transfer_bytes(
+                &self.scratch,
+                self.output,
+                self.zlib,
+                self.bcpack,
+                self.intermediate,
+            );
             io.decode_time = start.elapsed();
             if let Ok(data) = &result {
                 io.decoded_bytes = data.len() as u64;
@@ -178,6 +185,8 @@ impl FileWorker {
                 input: transfer.input,
                 output: transfer.output,
                 zlib: transfer.zlib,
+                bcpack: transfer.bcpack,
+                intermediate: transfer.intermediate,
                 scratch,
             })
             .map_err(|_| ())

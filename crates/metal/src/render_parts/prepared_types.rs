@@ -1,7 +1,23 @@
+// Color contract, rule 1 (canonical statement in presentation.rs on
+// `PRESENT_PIXEL_FORMAT`): DXGI-tagged formats keep DXGI semantics.
+// DXGI 28/87 (`*_UNORM`) map to the non-sRGB Metal formats — sampled
+// values are the stored bytes scaled by 1/255, written values are
+// stored unchanged. DXGI 29/91 (`*_UNORM_SRGB`) map to the `_sRGB`
+// Metal formats — sampling decodes sRGB to linear in hardware and
+// rendering encodes linear back to sRGB bytes. Alpha is never
+// converted. These mappings are sampler-visible and must not be
+// "simplified" into aliases of each other: through a passthrough
+// shader, byte 128 sampled from a 29 texture and written to a 28
+// target becomes byte 55, which is exactly DXGI behavior. The final
+// present chain is a separate, byte-exact passthrough contract (see
+// presentation.rs); a 29/91 texture must not be fed to it as if it
+// were already-encoded bytes.
 /// Supported render-target pixel formats for prepared native Metal pipelines.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PreparedRenderTargetFormat {
+    /// DXGI 28: linear values, no decode on sample, no encode on write.
     Rgba8Unorm,
+    /// DXGI 87: linear values, BGRA channel order.
     Bgra8Unorm,
     Rgba16Float,
     R8Unorm,
@@ -9,7 +25,10 @@ pub enum PreparedRenderTargetFormat {
     /// land in **alpha**. Metal's `A8Unorm` has the identical layout, so the
     /// guest's alpha-only masks/coverage targets keep their meaning.
     A8Unorm,
+    /// DXGI 29: sRGB-encoded; hardware decodes on sample and encodes
+    /// on render-target write (alpha unaffected).
     Rgba8Srgb,
+    /// DXGI 91: sRGB-encoded, BGRA channel order.
     Bgra8Srgb,
     Rgb10A2Unorm,
     Rg11B10Float,
@@ -52,6 +71,15 @@ impl PreparedRenderTargetFormat {
             Self::Rgb10A2Unorm => MTLPixelFormat::RGB10A2Unorm,
             Self::Rg11B10Float => MTLPixelFormat::RG11B10Float,
         }
+    }
+
+    /// Whether this format carries the hardware sRGB decode-on-sample /
+    /// encode-on-write behavior (DXGI 29/91 only). The present chain's
+    /// byte-exact passthrough contract excludes these formats; see the
+    /// contract comment on [`PreparedRenderTargetFormat`].
+    #[must_use]
+    pub const fn is_srgb(self) -> bool {
+        matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb)
     }
 }
 
@@ -230,6 +258,63 @@ impl std::fmt::Debug for PreparedRenderPipeline {
             .field("fragment_texture_slots", &self.fragment_texture_slots)
             .field("fragment_sampler_slots", &self.fragment_sampler_slots)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod color_contract_tests {
+    use super::*;
+
+    #[test]
+    fn dxgi_unorm_and_srgb_variants_map_to_distinct_metal_formats() {
+        // DXGI 28 (R8G8B8A8_UNORM): linear, identity sampling.
+        assert_eq!(
+            PreparedRenderTargetFormat::from_dxgi(28),
+            Some(PreparedRenderTargetFormat::Rgba8Unorm)
+        );
+        assert_eq!(
+            PreparedRenderTargetFormat::Rgba8Unorm.metal(),
+            MTLPixelFormat::RGBA8Unorm
+        );
+        assert!(!PreparedRenderTargetFormat::Rgba8Unorm.is_srgb());
+        // DXGI 29 (R8G8B8A8_UNORM_SRGB): hardware decode/encode. This
+        // must never collapse onto the 28 mapping: sampled values
+        // change (byte 128 decodes to ~0.216 linear, not 128/255).
+        assert_eq!(
+            PreparedRenderTargetFormat::from_dxgi(29),
+            Some(PreparedRenderTargetFormat::Rgba8Srgb)
+        );
+        assert_eq!(
+            PreparedRenderTargetFormat::Rgba8Srgb.metal(),
+            MTLPixelFormat::RGBA8Unorm_sRGB
+        );
+        assert!(PreparedRenderTargetFormat::Rgba8Srgb.is_srgb());
+        // BGRA pair: DXGI 87 linear vs DXGI 91 sRGB.
+        assert_eq!(
+            PreparedRenderTargetFormat::from_dxgi(87),
+            Some(PreparedRenderTargetFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            PreparedRenderTargetFormat::Bgra8Unorm.metal(),
+            MTLPixelFormat::BGRA8Unorm
+        );
+        assert!(!PreparedRenderTargetFormat::Bgra8Unorm.is_srgb());
+        assert_eq!(
+            PreparedRenderTargetFormat::from_dxgi(91),
+            Some(PreparedRenderTargetFormat::Bgra8Srgb)
+        );
+        assert_eq!(
+            PreparedRenderTargetFormat::Bgra8Srgb.metal(),
+            MTLPixelFormat::BGRA8Unorm_sRGB
+        );
+        assert!(PreparedRenderTargetFormat::Bgra8Srgb.is_srgb());
+        // Non-color formats are unaffected by the sRGB distinction.
+        assert_eq!(
+            PreparedRenderTargetFormat::from_dxgi(10),
+            Some(PreparedRenderTargetFormat::Rgba16Float)
+        );
+        assert!(!PreparedRenderTargetFormat::Rgba16Float.is_srgb());
+        assert_eq!(PreparedRenderTargetFormat::from_dxgi(999), None);
     }
 }
 

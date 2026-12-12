@@ -201,6 +201,23 @@ impl<'a> TiledBcUpload<'a> {
             .surface
             .detile_to_linear(subresource.bytes)
     }
+
+    /// CPU-linearizes one subresource into the first
+    /// [`TiledBcFootprint::linear_bytes`] bytes of `out`, so an upload batch
+    /// can reuse one destination buffer for every layer and mip instead of
+    /// allocating a fresh vector per subresource.
+    pub fn linearize_cpu_into(
+        &self,
+        layer: usize,
+        mip: u32,
+        out: &mut [u8],
+    ) -> Result<(), TextureError> {
+        let subresource = self.subresource(layer, mip)?;
+        subresource
+            .footprint
+            .surface
+            .detile_into(subresource.bytes, out)
+    }
 }
 
 #[cfg(test)]
@@ -253,9 +270,19 @@ mod tests {
             }
         }
         let upload = TiledBcUpload::new(&layout, &tiled).unwrap();
-        for (layer, mip, linear) in expected {
-            assert_eq!(upload.linearize_cpu(layer, mip).unwrap(), linear);
+        // One reused destination buffer serves every subresource in the batch.
+        let mut reused = vec![0xAAu8; 4096];
+        for (layer, mip, linear) in &expected {
+            assert_eq!(upload.linearize_cpu(*layer, *mip).unwrap(), *linear);
+            upload
+                .linearize_cpu_into(*layer, *mip, &mut reused)
+                .unwrap();
+            assert_eq!(&reused[..linear.len()], linear.as_slice());
         }
+        assert_eq!(
+            upload.linearize_cpu_into(0, 0, &mut reused[..8]),
+            Err(TextureError::InvalidByteLength)
+        );
         assert_eq!(
             TiledBcUpload::new(&layout, &tiled[..tiled.len() - 1]).unwrap_err(),
             TextureError::InvalidByteLength

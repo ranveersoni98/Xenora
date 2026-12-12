@@ -57,7 +57,7 @@ pub enum ComputeOutputMemory {
     FlatAperture,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CompiledShader {
     pub disassembly: String,
     pub ir: String,
@@ -70,6 +70,62 @@ pub struct CompiledShader {
     /// sampler arguments, so backend checks must compare against this
     /// used set rather than every declared binding.
     pub used_sampler_slots: Vec<u8>,
+}
+
+/// In-process memoization of whole translations, following the `larp`
+/// oracle's shader-cache pattern (`larp-gpu` `shader_cache`): a translation
+/// is a pure function of its input bytes, architecture, options/ABI and the
+/// environment switches the lifter reads, so recompiling the same shader
+/// for many pipelines (a title may build tens of thousands of pipelines
+/// from far fewer distinct shaders) reuses the first result byte-for-byte.
+/// Only successful translations are kept, the map is bounded (cleared when
+/// full), and the compile itself runs outside the lock.
+const TRANSLATION_CACHE_CAP: usize = 2048;
+
+static TRANSLATION_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<Vec<u8>, CompiledShader>>> =
+    std::sync::OnceLock::new();
+
+fn translation_cache() -> &'static std::sync::Mutex<HashMap<Vec<u8>, CompiledShader>> {
+    TRANSLATION_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Append the lifter-read environment switches to a cache key: `lift`
+/// accepts different instruction forms depending on them, so a key without
+/// them could serve a translation made under other settings.
+fn push_translation_cache_env(key: &mut Vec<u8>) {
+    for name in ["XENORA_PHOENIX_V63_INTERP_M0", "XENORA_SLOT86_TRACE"] {
+        match std::env::var_os(name) {
+            Some(value) => {
+                key.push(1);
+                key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                key.extend(value.as_encoded_bytes());
+            }
+            None => key.push(0),
+        }
+    }
+}
+
+fn cached_translation(
+    key: Vec<u8>,
+    compile: impl FnOnce() -> Result<CompiledShader, CompileError>,
+) -> Result<CompiledShader, CompileError> {
+    {
+        let cache = translation_cache();
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shader) = map.get(&key) {
+            return Ok(shader.clone());
+        }
+    }
+    let shader = compile()?;
+    {
+        let cache = translation_cache();
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= TRANSLATION_CACHE_CAP {
+            map.clear();
+        }
+        map.insert(key, shader.clone());
+    }
+    Ok(shader)
 }
 
 /// Optional translation passes applied after verification.
@@ -1682,7 +1738,11 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
             }
             Instruction::ScalarBufferLoad { .. } | Instruction::WaitScalarLoad => true,
             Instruction::Interpolate { .. }
-            | Instruction::InterpolateMove { parameter: 2, attribute: 0..=7, .. }
+            | Instruction::InterpolateMove {
+                parameter: 2,
+                attribute: 0..=7,
+                ..
+            }
             | Instruction::ImageSampleLz { .. }
             | Instruction::ImageSampleL { .. }
             | Instruction::NativeImageSample2d { .. }
@@ -2343,8 +2403,12 @@ fn phoenix_v58_relocate_impl(
                 .entry(item.offset)
                 .or_insert((entry_word, known_zero));
         }
-        if matches!(item.instruction, Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. })
-            && item.branch_target().is_some_and(|target| target > item.offset)
+        if matches!(
+            item.instruction,
+            Instruction::BranchVccZero { .. } | Instruction::BranchVccNonzero { .. }
+        ) && item
+            .branch_target()
+            .is_some_and(|target| target > item.offset)
         {
             branch_entry = if exec_region.is_none() {
                 Some((entry_word, known_zero, pending_regs))
@@ -2357,6 +2421,16 @@ fn phoenix_v58_relocate_impl(
             Instruction::NativeMaskLogic { dst: 106, .. }
         );
         if let Instruction::BranchExecZero { target } = item.instruction {
+            if !prev_cmpx || target <= item.offset {
+                return Err("V50 relocation requires straight-line control flow");
+            }
+            exec_region = Some(target);
+            exec_written = [false; 256];
+        } else if let Instruction::BranchExecNonzero { target } = item.instruction {
+            // Symmetric skip edge: the fallthrough arm executes when EXEC
+            // is zero and the taken edge bypasses it, so the join merge
+            // (written registers lose entry identity) is the same proof
+            // obligation as for BranchExecZero.
             if !prev_cmpx || target <= item.offset {
                 return Err("V50 relocation requires straight-line control flow");
             }
@@ -2419,7 +2493,8 @@ fn phoenix_v58_relocate_impl(
                 // A forward diamond. The alternate arm starts with the
                 // pre-branch provenance. Both arms contribute writes and
                 // outstanding waits at the common join.
-                let (words, zero, pending) = branch_entry.take()
+                let (words, zero, pending) = branch_entry
+                    .take()
                     .ok_or("V50 unconditional branch crosses a structured region")?;
                 arm_pending = Some(pending_regs);
                 entry_word = words;
@@ -2451,17 +2526,40 @@ fn phoenix_v58_relocate_impl(
         // V77-D: waits/nops/prefetches between a compare and its branch
         // do not disturb EXEC/VCC provenance; keep the prev flags sticky
         // across them instead of rejecting the straight-line shape.
-        let benign = matches!(
-            item.instruction,
-            Instruction::WaitLoad
-                | Instruction::WaitStore
-                | Instruction::WaitScalarLoad
-                | Instruction::NativeWaitCounts { .. }
-                | Instruction::VectorNop
-                | Instruction::InstructionPrefetch { .. }
-        ) || matches!(item.instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000);
+        // PHOENIX_V58_EXEC_NEUTRAL: the same holds for any instruction with
+        // no scalar-register effect that is not itself a branch or an
+        // EXEC-setting compare (pure vector work such as v_log_f32_e32
+        // between v_cmpx and s_cbranch_execz in the measured PS shape).
+        // EXEC is a register: only instructions that write it (cmpx forms,
+        // saveexec/mask pairs, scalar moves into the mask pair) disturb
+        // the predicate, and every one of those has an sgpr effect here.
+        // Unknown-effect instructions stay non-benign and still reject.
+        let exec_neutral = item.branch_target().is_none()
+            && !matches!(
+                item.instruction,
+                Instruction::NativeCmpxEqU32 { .. }
+                    | Instruction::NativeCmpxEqU32Mixed { .. }
+                    | Instruction::NativeCmpxF32 { .. }
+            )
+            && matches!(phoenix_v56_sgpr_effect(item.instruction), Some(None));
+        let benign = exec_neutral
+            || matches!(
+                item.instruction,
+                Instruction::WaitLoad
+                    | Instruction::WaitStore
+                    | Instruction::WaitScalarLoad
+                    | Instruction::NativeWaitCounts { .. }
+                    | Instruction::VectorNop
+                    | Instruction::InstructionPrefetch { .. }
+            )
+            || matches!(item.instruction, Instruction::ScalarNop { cycles } if cycles < 0x8000);
         if !benign {
-            if prev_cmpx && !matches!(item.instruction, Instruction::BranchExecZero { .. }) {
+            if prev_cmpx
+                && !matches!(
+                    item.instruction,
+                    Instruction::BranchExecZero { .. } | Instruction::BranchExecNonzero { .. }
+                )
+            {
                 if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                     static FAIL: std::sync::atomic::AtomicUsize =
                         std::sync::atomic::AtomicUsize::new(0);
@@ -2825,8 +2923,8 @@ fn phoenix_v70_relocation_exec_region() {
     // VCC branches to the alternate arm. The first arm jumps over
     // exactly one instruction to the common join.
     let diamond = words(&[
-        0xf40c0004, 0xfa000000, 0xbf8cc07f, 0xbf860002, 0xbf800000,
-        0xbf820001, 0xbf800000, 0xbf810000,
+        0xf40c0004, 0xfa000000, 0xbf8cc07f, 0xbf860002, 0xbf800000, 0xbf820001, 0xbf800000,
+        0xbf810000,
     ]);
     let (_, mapped) = phoenix_v50_descriptor_origins(&diamond, &origins).unwrap();
     assert_eq!(mapped, [Some(0), Some(4)]);
@@ -2836,6 +2934,50 @@ fn phoenix_v70_relocation_exec_region() {
     // A branch with no preceding EXEC compare is refused.
     let bare = words(&[0xbf880002, 0xbf800000, 0xbf800000, 0xbf810000]);
     assert!(phoenix_v50_descriptor_origins(&bare, &origins).is_err());
+}
+
+// PHOENIX_V58_EXEC_NEUTRAL: measured PS shape (576-byte PS, six pipelines)
+// is v_cmpx -> v_log_f32_e32 v2, v2 -> s_cbranch_execz. The vector op has
+// no scalar-register effect and cannot write EXEC, so the compare stays
+// live across it; an intervening scalar-register writer still rejects.
+#[cfg(test)]
+#[test]
+fn phoenix_v58_relocation_exec_neutral_interleave() {
+    let words = |ws: &[u32]| ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    let origins = [
+        PhoenixV50DescriptorOrigin {
+            base: 8,
+            byte_offset: 0,
+            words: 4,
+        },
+        PhoenixV50DescriptorOrigin {
+            base: 8,
+            byte_offset: 16,
+            words: 4,
+        },
+    ];
+    // Transfer + wait, cmpx, v_log_f32_e32 v2, v2 (0x7e044f02), then
+    // s_cbranch_execz over two nops to the join.
+    let code = words(&[
+        0xf40c0004, 0xfa000000, 0xbf8cc07f, 0x7da40f08, 0x7e044f02, 0xbf880002, 0xbf800000,
+        0xbf800000, 0xbf810000,
+    ]);
+    let (_, mapped) = phoenix_v50_descriptor_origins(&code, &origins).unwrap();
+    assert_eq!(mapped, [Some(0), Some(4)]);
+    // The symmetric nonzero form consumes the same sticky predicate.
+    let nonzero = words(&[
+        0xf40c0004, 0xfa000000, 0xbf8cc07f, 0x7da40f08, 0x7e044f02, 0xbf890002, 0xbf800000,
+        0xbf800000, 0xbf810000,
+    ]);
+    let (_, mapped) = phoenix_v50_descriptor_origins(&nonzero, &origins).unwrap();
+    assert_eq!(mapped, [Some(0), Some(4)]);
+    // An intervening scalar-register writer (s_mov_b32 s8, 0) can disturb
+    // the mask pair, so the compare no longer proves the branch.
+    let disturbed = words(&[
+        0xf40c0004, 0xfa000000, 0xbf8cc07f, 0x7da40f08, 0xbe880380, 0xbf880002, 0xbf800000,
+        0xbf800000, 0xbf810000,
+    ]);
+    assert!(phoenix_v50_descriptor_origins(&disturbed, &origins).is_err());
 }
 
 #[cfg(test)]

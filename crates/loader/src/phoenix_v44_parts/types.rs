@@ -97,6 +97,8 @@ pub struct PhoenixV44Texture {
 }
 #[derive(Clone, Debug)]
 struct PhoenixV44Plan {
+    /// Pipeline primitive topology (triangle list or rectangle list).
+    topology: crate::pipeline_stream::PrimitiveTopology,
     root: GraphicsHandle,
     bindings: Vec<PhoenixV44Binding>,
     textures: Vec<PhoenixV44Texture>,

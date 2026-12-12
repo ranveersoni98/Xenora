@@ -30,6 +30,7 @@ impl GraphicsContext {
                 list_type,
                 submitted_lists: Vec::new(),
                 fence_waits: Vec::new(),
+                pending_signals: std::collections::VecDeque::new(),
                 phoenix_v33_jobs: std::collections::VecDeque::new(),
                 phoenix_v33_failed: false,
                 phoenix_v36_jobs: std::collections::VecDeque::new(),

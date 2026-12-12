@@ -31,10 +31,10 @@
 
 mod text;
 
+use crate::ConfigError;
 use crate::buttons;
 use crate::controller::{Family, RawController, element};
-use crate::pad::{Direction, PadState, Target, axis, is_valid_button};
-use crate::{ConfigError, merge};
+use crate::pad::{Direction, PadState, Target, axis, is_valid_button, merge_pair};
 
 /// The version of the profile text format this build reads and writes.
 pub const PROFILE_VERSION: u32 = 1;
@@ -314,6 +314,12 @@ impl Profile {
             .right_trigger
             .max(trigger_value(&self.right_trigger, raw.right_trigger));
 
+        // No digital stick binding fired: the digital snapshot would
+        // be all-neutral, and merging it changes nothing, so the
+        // common case skips both the axis shaping and the merge.
+        if digital_left == [0.0, 0.0] && digital_right == [0.0, 0.0] {
+            return state;
+        }
         let digital_left = digital_axis(digital_left);
         let digital_right = digital_axis(digital_right);
         let digital = PadState {
@@ -324,7 +330,7 @@ impl Profile {
             ..PadState::default()
         };
 
-        merge(&[state, digital])
+        merge_pair(&state, &digital)
     }
 
     /// Scales a motor speed by the strength of the profile.
@@ -472,6 +478,9 @@ fn push_direction(vector: &mut [f64; 2], direction: Direction) {
 }
 
 fn digital_axis(vector: [f64; 2]) -> (i16, i16) {
+    if vector == [0.0, 0.0] {
+        return (0, 0);
+    }
     let length = vector[0].hypot(vector[1]);
     if length == 0.0 {
         return (0, 0);

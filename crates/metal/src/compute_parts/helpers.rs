@@ -221,6 +221,22 @@ fn verify_shader_validation(
     Ok(())
 }
 
+/// Allocate a readback destination without initializing it.
+///
+/// Contract: the caller must overwrite every element before reading any of
+/// them. The submission retire path copies the full output word count over
+/// this vector before it can be observed, and drops it unread when the
+/// command reports an error, so no uninitialized element is ever read.
+/// `u32` has no invalid bit patterns, which makes the uninitialized storage
+/// sound to hold and drop; it only must not be read first.
+fn uninitialized_words(word_count: usize) -> Vec<u32> {
+    let mut words = Vec::with_capacity(word_count);
+    // SAFETY: capacity is at least word_count and the caller overwrites all
+    // word_count elements before any read (see the contract above).
+    unsafe { words.set_len(word_count) };
+    words
+}
+
 fn size(width: usize) -> MTLSize {
     MTLSize {
         width,

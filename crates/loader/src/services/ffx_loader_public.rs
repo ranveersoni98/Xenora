@@ -2,8 +2,18 @@
 //! Public FidelityFX loader ABI, restricted to provider discovery and pure
 //! upscaler queries. The public Xbox-GDK-Samples AMD_FSR sample uses the same
 //! ffxFunctions table for amd_fidelityfx_loader_xbox.dll and the PC loader.
-//! No effect provider is available: creation reports NO_PROVIDER; invalid
+//! No effect provider is available on this host (no DLSS/FSR folder answers,
+//! as in larp's no-folder run): creation reports NO_PROVIDER; invalid
 //! context operations fail. No GPU work or fabricated context handles.
+//!
+//! Query answers mirror the AMD SDK loader (`ffx_api.cpp` `ffxQuery` plus
+//! `ffx_query_fallback.cpp`) with zero providers, which is what a
+//! no-upscaler profile reports: a null-context GET_VERSIONS answers OK with
+//! count 0 — the feature-detect decline a guest can act on from frame one —
+//! and the pure upscale queries decline NO_PROVIDER with their outputs
+//! zero-filled (the loader's null-context fallback defaults), never
+//! computed provider values. A chained backend descriptor only routes a
+//! query to a provider in the SDK, so with none it changes no answer.
 //!
 //! Larp issue #81 taxonomy, applied to Xenora: a title that stays on its
 //! FidelityFX/FSR path (its own mode 7) while creation fails here dispatches
@@ -13,7 +23,7 @@
 //! detour of guest code; Xenora does not rewrite guest picks) is the guest's
 //! decision. The bounded `[ffx-no-provider]` lines below exist so that shape
 //! is distinguishable in a log from unrelated black frames; they change no
-//! guest-visible result.
+//! guest-visible result beyond the query contract above.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
@@ -29,11 +39,14 @@ const RATIO: u64 = 0x10002;
 const RESOLUTION: u64 = 0x10003;
 const PHASE_COUNT: u64 = 0x10004;
 const JITTER: u64 = 0x10005;
-const MAX_DIM: u32 = 32768;
+const GPU_MEMORY: u64 = 0x10008;
+const GPU_MEMORY_V2: u64 = 0x10009;
+/// No-provider/new-desctype code the SDK loader's fallback substitutes for
+/// the V2 memory query when its usage output pointer is present.
+const NO_SUPPORT_NEW_DESCTYPE: u64 = 7;
+const EFFECT_MASK: u64 = 0x00ff_0000;
+const EFFECT_COUNT: u64 = 6;
 
-fn read32(m: &GuestMemory, p: u64, o: u64) -> Option<u32> {
-    m.read_u32(p.checked_add(o)?).ok()
-}
 fn read64(m: &GuestMemory, p: u64, o: u64) -> Option<u64> {
     m.read_u64(p.checked_add(o)?).ok()
 }
@@ -43,52 +56,14 @@ fn header(m: &GuestMemory, p: u64) -> Option<(u64, u64)> {
     }
     Some((read64(m, p, 0)?, read64(m, p, 8)?))
 }
-fn ratio(q: u32) -> Option<f32> {
-    [1.0, 1.5, 1.7, 2.0, 3.0].get(q as usize).copied()
-}
-fn dimension(n: u32) -> bool {
-    n > 0 && n <= MAX_DIM
-}
-fn resolution(w: u32, h: u32, q: u32) -> Option<(u32, u32)> {
-    if !dimension(w) || !dimension(h) {
-        return None;
+/// Zero the two u64 words (total, aliasable) of an effect-memory-usage
+/// output. A null pointer writes nothing, as in the SDK loader's fallback.
+fn zero_memory_usage(m: &mut GuestMemory, p: u64) -> Option<()> {
+    if p == 0 {
+        return Some(());
     }
-    let r = ratio(q)?;
-    let out = ((w as f32 / r) as u32, (h as f32 / r) as u32);
-    if out.0 == 0 || out.1 == 0 {
-        None
-    } else {
-        Some(out)
-    }
-}
-fn phase_count(render: u32, display: u32) -> Option<u32> {
-    if !dimension(render) || !dimension(display) || render > display {
-        return None;
-    }
-    let r = display as f32 / render as f32;
-    let n = 8.0 * r * r;
-    if n >= i32::MAX as f32 {
-        None
-    } else {
-        Some(n as u32)
-    }
-}
-fn radical(mut i: u32, base: u32) -> f32 {
-    let mut factor = 1.0f32;
-    let mut value = 0.0f32;
-    while i != 0 {
-        factor /= base as f32;
-        value += factor * (i % base) as f32;
-        i /= base;
-    }
-    value
-}
-fn jitter(index: i32, count: i32) -> Option<(f32, f32)> {
-    if index < 0 || count <= 0 {
-        return None;
-    }
-    let i = (index % count) as u32 + 1;
-    Some((radical(i, 2) - 0.5, radical(i, 3) - 0.5))
+    m.write_u64(p, 0).ok()?;
+    m.write_u64(p.checked_add(8)?, 0).ok()
 }
 fn put32(m: &mut GuestMemory, p: u64, v: u32) -> Option<()> {
     if p == 0 {
@@ -110,55 +85,78 @@ fn outputs32(m: &mut GuestMemory, a: u64, x: u32, b: u64, y: u32) -> Option<()> 
     put32(m, b, y)?;
     Some(())
 }
-// Only unchained, public scalar descriptors. Platform-specific extensions
-// are not interpreted. Query output pointers are validated before writes.
+// Only public scalar descriptors. Platform-specific extensions are not
+// interpreted, and a chained descriptor is not rejected: in the SDK loader
+// the chain only routes a null-context query to a provider/device, and
+// Xenora has none, so the no-provider answers below hold chained or not.
+// Query output pointers are validated before writes.
 fn query(a: &Win64Args, m: &mut GuestMemory) -> Option<u64> {
-    if a.rcx != 0 {
-        return Some(PARAM);
-    }
     let d = a.rdx;
-    let (ty, next) = header(m, d)?;
-    if next != 0 {
-        return Some(UNKNOWN);
+    let (ty, _next) = header(m, d)?;
+    if a.rcx != 0 {
+        // With-context path: the SDK loader requires a non-null context slot
+        // and otherwise an associated provider. Xenora creates no context,
+        // so a null/unreadable slot is PARAM and any other slot has no
+        // provider; outputs stay untouched in both cases.
+        return match m.read_u64(a.rcx) {
+            Ok(0) | Err(_) => Some(PARAM),
+            Ok(_) => Some(NO_PROVIDER),
+        };
     }
     match ty {
         VERSIONS => {
-            let _effect = read64(m, d, 16)?;
-            let _device = read64(m, d, 24)?;
+            let create_type = read64(m, d, 16)?;
             let count = read64(m, d, 32)?;
-            let _ids = read64(m, d, 40)?;
-            let _names = read64(m, d, 48)?;
-            if count == 0 {
+            let effect = ((create_type & EFFECT_MASK) >> 16).wrapping_sub(1);
+            if effect >= EFFECT_COUNT {
+                if count != 0 {
+                    m.write_u64(count, 0).ok()?;
+                }
                 return Some(PARAM);
             }
-            m.read_u64(count).ok()?;
-            m.write_u64(count, 0).ok()?; // no providers; no version/name entries are produced
+            // Either two-phase shape (count probe or capacity in): zero
+            // providers are offered, so the count out is 0 and no
+            // version/name entries are produced.
+            if count != 0 {
+                m.write_u64(count, 0).ok()?;
+            }
+            Some(OK)
         }
         RATIO => {
-            let q = read32(m, d, 16)?;
-            let p = read64(m, d, 24)?;
-            put32(m, p, ratio(q)?.to_bits())?;
+            // Declined with the SDK fallback default (ratio 0.0), not a
+            // computed provider ratio: no provider exists here.
+            put32(m, read64(m, d, 24)?, 0)?;
+            Some(NO_PROVIDER)
         }
         RESOLUTION => {
-            let (w, h) = resolution(read32(m, d, 16)?, read32(m, d, 20)?, read32(m, d, 24)?)?;
-            let a = read64(m, d, 32)?;
-            let b = read64(m, d, 40)?;
-            outputs32(m, a, w, b, h)?;
+            outputs32(m, read64(m, d, 32)?, 0, read64(m, d, 40)?, 0)?;
+            Some(NO_PROVIDER)
         }
         PHASE_COUNT => {
-            let n = phase_count(read32(m, d, 16)?, read32(m, d, 20)?)?;
-            let p = read64(m, d, 24)?;
-            put32(m, p, n)?;
+            put32(m, read64(m, d, 24)?, 0)?;
+            Some(NO_PROVIDER)
         }
         JITTER => {
-            let (x, y) = jitter(read32(m, d, 16)? as i32, read32(m, d, 20)? as i32)?;
-            let a = read64(m, d, 24)?;
-            let b = read64(m, d, 32)?;
-            outputs32(m, a, x.to_bits(), b, y.to_bits())?;
+            outputs32(m, read64(m, d, 24)?, 0, read64(m, d, 32)?, 0)?;
+            Some(NO_PROVIDER)
         }
-        _ => return Some(NO_PROVIDER),
+        GPU_MEMORY => {
+            zero_memory_usage(m, read64(m, d, 16)?)?;
+            Some(NO_PROVIDER)
+        }
+        GPU_MEMORY_V2 => {
+            let usage = read64(m, d, 48)?;
+            zero_memory_usage(m, usage)?;
+            // The SDK fallback substitutes this code for V2 only when the
+            // usage output pointer is present.
+            Some(if usage == 0 {
+                NO_PROVIDER
+            } else {
+                NO_SUPPORT_NEW_DESCTYPE
+            })
+        }
+        _ => Some(NO_PROVIDER),
     }
-    Some(OK)
 }
 fn create(a: &Win64Args, m: &mut GuestMemory) -> Option<u64> {
     if a.rcx == 0 || read64(m, a.rcx, 0)? != 0 {
@@ -236,29 +234,6 @@ pub(super) fn register(registry: &mut ImportRegistry) {
 mod tests {
     use super::*;
     #[test]
-    fn wave24_quality_modes() {
-        assert_eq!(ratio(0), Some(1.0));
-        assert_eq!(ratio(1), Some(1.5));
-        assert_eq!(ratio(2), Some(1.7));
-        assert_eq!(ratio(3), Some(2.0));
-        assert_eq!(ratio(4), Some(3.0));
-        assert_eq!(ratio(5), None);
-    }
-    #[test]
-    fn wave24_render_resolution() {
-        assert_eq!(resolution(3840, 2160, 1), Some((2560, 1440)));
-        assert_eq!(resolution(1920, 1080, 3), Some((960, 540)));
-        assert_eq!(resolution(0, 1080, 1), None);
-        assert_eq!(resolution(1, 1, 4), None);
-    }
-    #[test]
-    fn wave24_phase_count() {
-        assert_eq!(phase_count(1920, 1920), Some(8));
-        assert_eq!(phase_count(960, 1920), Some(32));
-        assert_eq!(phase_count(0, 1920), None);
-        assert_eq!(phase_count(1920, 960), None);
-    }
-    #[test]
     fn no_provider_log_budget_is_bounded() {
         // Post-increment counts: the first four failures always say, then
         // only powers of two, so a per-frame dispatch loop cannot flood.
@@ -274,12 +249,14 @@ mod tests {
         }
     }
     #[test]
-    fn wave24_jitter_sequence() {
-        let (x, y) = jitter(0, 8).unwrap();
-        assert_eq!(x, 0.0);
-        assert!((y + 1.0 / 6.0).abs() < 1e-6);
-        assert_eq!(jitter(0, 8), jitter(8, 8));
-        assert_eq!(jitter(-1, 8), None);
-        assert_eq!(jitter(0, 0), None);
+    fn versions_effect_ids_follow_the_sdk_loader() {
+        // The SDK loader maps the create-desc effect id to a zero-based
+        // index and rejects it when it falls outside its effect count;
+        // zero (the general id) underflows to invalid.
+        let effect = |create_type: u64| ((create_type & EFFECT_MASK) >> 16).wrapping_sub(1);
+        assert_eq!(effect(0x0001_0000), 0); // upscale
+        assert_eq!(effect(0x0002_0000), 1); // frame generation
+        assert!(effect(0) >= EFFECT_COUNT);
+        assert!(effect(0x0007_0000) >= EFFECT_COUNT);
     }
 }

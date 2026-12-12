@@ -110,7 +110,9 @@ pub fn decode(
     architecture: Architecture,
     bytes: &[u8],
 ) -> Result<Vec<DecodedInstruction>, DecodeError> {
-    let mut result = Vec::new();
+    // Most instructions are 8 bytes; sizing for 8-byte forms (capped)
+    // avoids repeated growth without allocating the 4-byte upper bound.
+    let mut result = Vec::with_capacity((bytes.len() / 8).min(4096));
     let mut offset = 0;
     while offset < bytes.len() {
         let decoded = decode_at(architecture, bytes, offset)?;
@@ -137,6 +139,7 @@ pub fn decode(
 /// boundary is left to the caller, which knows the rest of the stream.
 /// Returns `offset` with a truncated instruction, unsupported opcode or
 /// unsupported form. An `offset` at or past the end is truncated.
+#[inline]
 pub fn decode_at(
     architecture: Architecture,
     bytes: &[u8],
@@ -155,21 +158,40 @@ pub fn decode_at(
     })
 }
 
+#[inline]
 fn word(bytes: &[u8], end: u8) -> Result<u32, DecodeErrorKind> {
-    let end_index = usize::from(end);
-    let Some(word) = bytes
-        .get(end_index - 4..end_index)
-        .and_then(|word| <[u8; 4]>::try_from(word).ok())
-    else {
+    let end = usize::from(end);
+    if end < 4 || bytes.len() < end {
         return Err(DecodeErrorKind::Truncated {
-            needed: end,
+            needed: end as u8,
             available: bytes.len(),
         });
-    };
-    Ok(u32::from_le_bytes(word))
+    }
+    let start = end - 4;
+    Ok(u32::from_le_bytes([
+        bytes[start],
+        bytes[start + 1],
+        bytes[start + 2],
+        bytes[start + 3],
+    ]))
 }
 
+#[inline(always)]
 fn unsupported(mnemonic: &'static str, detail: &'static str) -> DecodeErrorKind {
     DecodeErrorKind::UnsupportedForm { mnemonic, detail }
 }
 
+/// Runs `lookup` only when the cheap inline encoding-mask test `cond`
+/// passes. The `from_word`/`matches` helpers in `xenora-isa` are not
+/// inlined across the crate boundary (no LTO in every profile), so
+/// gating the call on the same mask the helper would test first saves
+/// a call for every instruction outside the helper's encoding family.
+/// `cond` must be implied by the helper returning `Some`/`true`.
+#[inline(always)]
+fn masked<T>(cond: bool, lookup: impl FnOnce() -> Option<T>) -> Option<T> {
+    if cond {
+        lookup()
+    } else {
+        None
+    }
+}

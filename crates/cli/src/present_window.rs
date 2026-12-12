@@ -14,7 +14,11 @@ use xenora::hosted_graphics::{
 use crate::runner::controller_input::{KeyEdge, SharedState};
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::rc::Rc;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::sync::{Condvar, Mutex};
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use objc2::rc::{Allocated, Retained};
@@ -26,6 +30,8 @@ use objc2_app_kit::{NSApplication, NSWindow, NSWindowOcclusionState};
 use objc2_foundation::{NSObject, NSObjectProtocol};
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use objc2_quartz_core::{CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use xenora_metal::{MetalPresenter, UpscaleFilter};
 
 /// Apple `QOS_CLASS_USER_INITIATED` raw value (`<sys/qos.h>` in the macOS
 /// SDK: `USER_INTERACTIVE=0x21`, `USER_INITIATED=0x19`, `DEFAULT=0x15`,
@@ -40,6 +46,19 @@ const QOS_CLASS_USER_INITIATED: u32 = 0x19;
 unsafe extern "C" {
     // Available since macOS 10.10; `qos_class_t` is an unsigned int.
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    // QuartzCore's media-time clock (the timebase `targetTimestamp()` is
+    // expressed in). objc2-quartz-core gates its typed wrapper behind
+    // the `CABase` feature, which this crate does not enable, so bind
+    // the C symbol directly (QuartzCore is already linked for
+    // CAMetalLayer/CAMetalDisplayLink).
+    fn CACurrentMediaTime() -> f64;
+}
+
+/// `CACurrentMediaTime()` wrapper; see the extern declaration above.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn ca_current_media_time() -> f64 {
+    // SAFETY: CACurrentMediaTime is a pure clock read in QuartzCore.
+    unsafe { CACurrentMediaTime() }
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -66,33 +85,144 @@ fn apply_guest_worker_qos() {
     let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) };
 }
 
-/// Phase 0/A `CAMetalDisplayLink` spike state (opt-in via
+/// One queued guest frame: either the legacy CPU byte packet (one
+/// buffer-recycling copy in the observer, made outside the mailbox
+/// lock, then a `replaceRegion` upload in the presenter) or a GPU
+/// texture packet (the producer's retained texture, zero CPU copies;
+/// the presenter samples/blits it in place). Both variants share the
+/// single latest-wins slot below, so the superseded-accounting is
+/// identical either way. Module-level (not function-local) so the
+/// `CAMetalDisplayLink` delegate below can drain the same mailbox.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+enum FramePacket {
+    Pixels {
+        pixels: Vec<u8>,
+        width: usize,
+        height: usize,
+        sequence: u64,
+    },
+    Texture {
+        texture: xenora_metal::presentation::TextureFrameSource,
+        width: usize,
+        height: usize,
+        sequence: u64,
+    },
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl FramePacket {
+    fn width(&self) -> usize {
+        match self {
+            Self::Pixels { width, .. } | Self::Texture { width, .. } => *width,
+        }
+    }
+    fn height(&self) -> usize {
+        match self {
+            Self::Pixels { height, .. } | Self::Texture { height, .. } => *height,
+        }
+    }
+    fn sequence(&self) -> u64 {
+        match self {
+            Self::Pixels { sequence, .. } | Self::Texture { sequence, .. } => *sequence,
+        }
+    }
+    /// Consume the packet, returning its pixel buffer for capacity
+    /// recycling when it carries one; texture packets return `None`.
+    /// The caller stashes the buffer in the mailbox spare slot so the
+    /// next pixel packet reuses its capacity instead of allocating a
+    /// fresh full-frame `Vec` (an 8.3 MB allocation/free per frame at
+    /// 1440p, plus the associated page faults).
+    fn into_pixel_buffer(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Pixels { pixels, .. } => Some(pixels),
+            Self::Texture { .. } => None,
+        }
+    }
+}
+
+/// Latest-wins mailbox state: at most one queued packet. A guest-side
+/// replacement of a still-queued packet increments `superseded`; the
+/// presenter (window loop, or the display-link delegate callback when
+/// `XENORA_DISPLAY_LINK=1`) folds that count into its dropped total
+/// when it next takes the packet, so presented + dropped == frames sent.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+struct MailboxState {
+    packet: Option<FramePacket>,
+    superseded: u64,
+    /// Recycled pixel-buffer capacity handed between the presenter
+    /// (which returns the drained packet's buffer) and the pixel
+    /// observer (which fills it for the next packet). Empty until the
+    /// first pixel packet is presented or superseded; thereafter it
+    /// retains the largest frame's capacity for the loop's lifetime,
+    /// the same retention class as the presenter's source-texture ring.
+    spare_pixel_buffer: Vec<u8>,
+}
+
+/// Shared mailbox handle: `(state, condvar)` as used by the guest
+/// observers, the legacy loop, and the display-link delegate.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+type Mailbox = Arc<(Mutex<MailboxState>, Condvar)>;
+
+/// Stash a just-consumed pixel buffer as the spare, unless a spare is
+/// already stocked (a concurrent presenter return won the race while
+/// this packet was in flight); the displaced buffer is then dropped.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn stash_spare_pixel_buffer(state: &mut MailboxState, buffer: Vec<u8>) {
+    if state.spare_pixel_buffer.capacity() == 0 {
+        state.spare_pixel_buffer = buffer;
+    }
+}
+
+/// `CAMetalDisplayLink` delegate state (opt-in via
 /// `XENORA_DISPLAY_LINK=1`; inert otherwise, see the setup site in
 /// `run_with_window_config_and_texture_observer`).
 ///
-/// Borrow discipline: this is the only mutable tick state, and it is
-/// private to the delegate object. The `Cell`s are mutated only from the
-/// delegate callback itself, on the main run loop thread. The window
-/// loop never borrows these ivars -- in particular never across
-/// `nextEventMatchingMask_...`, the call during which run-loop callbacks
-/// (including this delegate) fire and would re-enter an outstanding
-/// borrow. The loop's one read is after teardown invalidation. There is
-/// no shared `Rc<RefCell<...>>` state for the callback to alias.
+/// Unlike the Phase 0/A spike, whose callback only counted ticks and
+/// never presented (so nothing ever reached the glass through the
+/// link), this delegate performs the production present: on each tick
+/// it drains the latest-wins mailbox and encodes that frame into,
+/// and plain-presents, `update.drawable()`.
+///
+/// Borrow discipline: the `Cell`s are mutated only from the delegate
+/// callback itself, on the main run loop thread. The presenter is
+/// shared as `Rc<RefCell<MetalPresenter>>` (the callback needs
+/// `&mut`, because `PresentFrame` borrows the presenter mutably);
+/// the window loop holds the same `Rc` clone and borrows it only in
+/// short scopes that never span `nextEventMatchingMask_...` (the
+/// call during which run-loop callbacks, including this delegate,
+/// fire and would re-enter an outstanding borrow). The callback
+/// uses `try_borrow_mut` so a hypothetical re-entrant borrow drops
+/// the tick's frame instead of panicking. The loop's reads of the
+/// counters happen after teardown invalidation, when no callback
+/// can fire.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-struct DisplayLinkSpikeIvars {
+struct DisplayLinkIvars {
     window: Retained<NSWindow>,
     app: Retained<NSApplication>,
+    presenter: Rc<RefCell<MetalPresenter>>,
+    mailbox: Mailbox,
+    aspect_fit: Option<(usize, usize)>,
     tick_count: Cell<u64>,
     prev_target_timestamp: Cell<f64>,
     prev_target_presentation_timestamp: Cell<f64>,
     has_prev: Cell<bool>,
+    presented_count: Cell<u64>,
+    texture_presented_count: Cell<u64>,
+    dropped_count: Cell<u64>,
+    occluded_dropped_count: Cell<u64>,
+    first_sequence: Cell<Option<u64>>,
+    last_source_extent: Cell<(usize, usize)>,
+    empty_ticks: Cell<u64>,
+    budget_missed_ticks: Cell<u64>,
+    acquire_refused_logged: Cell<bool>,
+    encode_refused_logged: Cell<bool>,
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 objc2::define_class!(
     // SAFETY:
     // - `NSObject` has no subclassing requirements relevant here.
-    // - `DisplayLinkSpikeDelegate` does not implement `Drop`; the runtime
+    // - `DisplayLinkDelegate` does not implement `Drop`; the runtime
     //   releases the ivars when the last strong reference (the retained
     //   local in the window loop) drops at scope end.
     // - The class is main-thread-only, matching the main run loop the
@@ -101,14 +231,14 @@ objc2::define_class!(
     #[unsafe(super(NSObject))]
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = DisplayLinkSpikeIvars]
-    struct DisplayLinkSpikeDelegate;
+    #[ivars = DisplayLinkIvars]
+    struct DisplayLinkDelegate;
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    unsafe impl NSObjectProtocol for DisplayLinkSpikeDelegate {}
+    unsafe impl NSObjectProtocol for DisplayLinkDelegate {}
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    unsafe impl CAMetalDisplayLinkDelegate for DisplayLinkSpikeDelegate {
+    unsafe impl CAMetalDisplayLinkDelegate for DisplayLinkDelegate {
         #[unsafe(method(metalDisplayLink:needsUpdate:))]
         fn metalDisplayLink_needsUpdate(
             &self,
@@ -118,67 +248,271 @@ objc2::define_class!(
             let ivars = self.ivars();
             let tick = ivars.tick_count.get() + 1;
             ivars.tick_count.set(tick);
-            // Spike rule: never touch `update.drawable()` here. Phase A
-            // must not present from the callback, and retaining the
-            // pre-acquired drawable would starve the layer's drawable
-            // pool; the system releases it when this callback returns.
             let target = update.targetTimestamp();
             let target_presentation = update.targetPresentationTimestamp();
             let (dt_target_ms, dt_presentation_ms) = if ivars.has_prev.get() {
                 (
-                    format!(
-                        "{:.3}",
-                        (target - ivars.prev_target_timestamp.get()) * 1000.0
-                    ),
-                    format!(
-                        "{:.3}",
-                        (target_presentation - ivars.prev_target_presentation_timestamp.get())
-                            * 1000.0
-                    ),
+                    (target - ivars.prev_target_timestamp.get()) * 1000.0,
+                    (target_presentation - ivars.prev_target_presentation_timestamp.get()) * 1000.0,
                 )
             } else {
-                ("n/a".to_string(), "n/a".to_string())
+                (f64::NAN, f64::NAN)
             };
             ivars.prev_target_timestamp.set(target);
             ivars
                 .prev_target_presentation_timestamp
                 .set(target_presentation);
             ivars.has_prev.set(true);
-            let occluded = !ivars
-                .window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::Visible);
-            eprintln!(
-                "[display-link] tick={} dt_target_ms={} dt_presentation_ms={} target_timestamp={:.6} target_presentation_timestamp={:.6} occluded={} window_visible={} app_active={} link_paused={}",
-                tick,
-                dt_target_ms,
-                dt_presentation_ms,
+
+            // Pause-when-occluded is driven by the window loop (it owns
+            // the link there); the callback re-checks so a tick racing
+            // the pause never encodes into an occluded window. The
+            // drawable for this tick is left untouched and the system
+            // releases it on return.
+            let occluded = ivars.window.isMiniaturized()
+                || !ivars
+                    .window
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::Visible);
+            if occluded {
+                if !link.isPaused() {
+                    link.setPaused(true);
+                }
+                // Fold any queued packet into the dropped accounting
+                // exactly as the legacy occluded path does (the loop
+                // normally pauses the link first, so ticks while
+                // occluded should be rare).
+                let drained = {
+                    let mut state = ivars
+                        .mailbox
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let superseded = state.superseded;
+                    state.superseded = 0;
+                    ivars
+                        .dropped_count
+                        .set(ivars.dropped_count.get() + superseded);
+                    state.packet.take()
+                };
+                if let Some(packet) = drained {
+                    ivars.dropped_count.set(ivars.dropped_count.get() + 1);
+                    ivars
+                        .occluded_dropped_count
+                        .set(ivars.occluded_dropped_count.get() + 1);
+                    if let Some(buffer) = packet.into_pixel_buffer() {
+                        let mut state = ivars
+                            .mailbox
+                            .0
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        stash_spare_pixel_buffer(&mut state, buffer);
+                    }
+                }
+                return;
+            }
+            if link.isPaused() {
+                link.setPaused(false);
+            }
+
+            // Drain the latest-wins mailbox (folding guest-side
+            // supersessions into dropped, as the legacy loop does).
+            // With no frame queued this tick presents nothing: the
+            // tick's drawable is released unused when we return.
+            let packet = {
+                let mut state = ivars
+                    .mailbox
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let superseded = state.superseded;
+                state.superseded = 0;
+                ivars
+                    .dropped_count
+                    .set(ivars.dropped_count.get() + superseded);
+                state.packet.take()
+            };
+            let Some(packet) = packet else {
+                ivars.empty_ticks.set(ivars.empty_ticks.get() + 1);
+                return;
+            };
+
+            // Encode budget for this tick: time left until the target
+            // refresh on the CACurrentMediaTime timebase. Sampled
+            // before acquiring the drawable so the number reflects
+            // the work still ahead. A missed budget is counted but
+            // the frame is still presented (plain presentDrawable:
+            // lands on a later refresh; dropping would lose it).
+            let budget_s = xenora_metal::presentation::display_link_encode_budget_seconds(
                 target,
-                target_presentation,
-                occluded,
-                ivars.window.isVisible(),
-                ivars.app.isActive(),
-                link.isPaused()
+                ca_current_media_time(),
             );
+            if budget_s <= 0.0 {
+                ivars
+                    .budget_missed_ticks
+                    .set(ivars.budget_missed_ticks.get() + 1);
+            }
+
+            // Acquire the tick's drawable as late as possible (only
+            // now that a frame will actually be encoded into it),
+            // then encode and plain-present it. The presenter's
+            // display_link_active flag (set at link setup) makes
+            // finish use plain presentDrawable: -- timed presents
+            // assert under an active display link.
+            let drawable = update.drawable();
+            let sequence = packet.sequence();
+            let source_extent = (packet.width(), packet.height());
+            let is_texture = matches!(packet, FramePacket::Texture { .. });
+            // Stringified errors: MetalError::new is crate-private to
+            // xenora-metal, so the borrow-refusal tick cannot build one.
+            let mut acquire_refused = false;
+            let result: Result<xenora_metal::PresentedFrame, String> =
+                match ivars.presenter.try_borrow_mut() {
+                    Ok(mut presenter) => match &packet {
+                        FramePacket::Pixels {
+                            pixels,
+                            width,
+                            height,
+                            ..
+                        } => presenter
+                            .present_rgba8_with_drawable(
+                                drawable.as_ref(),
+                                pixels,
+                                *width,
+                                *height,
+                                UpscaleFilter::Bilinear,
+                                ivars.aspect_fit,
+                            )
+                            .map_err(|e| e.to_string()),
+                        FramePacket::Texture { texture, .. } => presenter
+                            .present_texture_with_drawable(
+                                drawable.as_ref(),
+                                &texture.0,
+                                UpscaleFilter::Bilinear,
+                                ivars.aspect_fit,
+                            )
+                            .map_err(|e| e.to_string()),
+                    },
+                    Err(_) => {
+                        acquire_refused = true;
+                        Err(
+                            "presenter borrowed by the window loop during display-link tick"
+                                .to_string(),
+                        )
+                    }
+                };
+            // Return the drained packet's pixel buffer to the spare
+            // slot on every outcome (texture packets return None).
+            if let Some(buffer) = packet.into_pixel_buffer() {
+                let mut state = ivars
+                    .mailbox
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                stash_spare_pixel_buffer(&mut state, buffer);
+            }
+            match result {
+                Ok(_) => {
+                    ivars.presented_count.set(ivars.presented_count.get() + 1);
+                    if is_texture {
+                        ivars
+                            .texture_presented_count
+                            .set(ivars.texture_presented_count.get() + 1);
+                    }
+                    ivars.last_source_extent.set(source_extent);
+                    if ivars.first_sequence.get().is_none() {
+                        ivars.first_sequence.set(Some(sequence));
+                        let (out_w, out_h) = ivars.presenter.borrow().extent();
+                        eprintln!(
+                            "[first-light] first guest frame presented on native CAMetalLayer via display link: sequence={} source={}x{} output={}x{} scale={}x",
+                            sequence,
+                            source_extent.0,
+                            source_extent.1,
+                            out_w,
+                            out_h,
+                            ivars.window.backingScaleFactor().max(1.0)
+                        );
+                    }
+                }
+                Err(error) => {
+                    // The callback cannot propagate an error the way
+                    // the legacy loop returns pixel-encode failures;
+                    // count and log (once per kind) instead of
+                    // silently dropping.
+                    ivars.dropped_count.set(ivars.dropped_count.get() + 1);
+                    let logged = if acquire_refused {
+                        &ivars.acquire_refused_logged
+                    } else {
+                        &ivars.encode_refused_logged
+                    };
+                    if !logged.get() {
+                        logged.set(true);
+                        eprintln!(
+                            "[display-link] {} refused, frame dropped: {error}",
+                            if is_texture {
+                                "texture encode"
+                            } else {
+                                "pixel encode"
+                            }
+                        );
+                    }
+                }
+            }
+
+            // Periodic tick summary (the spike logged every tick; a
+            // production run must not).
+            if tick % 600 == 0 {
+                eprintln!(
+                    "[display-link] tick={} dt_target_ms={:.3} dt_presentation_ms={:.3} target_timestamp={:.6} target_presentation_timestamp={:.6} budget_ms={:.3} app_active={} link_paused={} presented={} empty_ticks={} budget_missed={}",
+                    tick,
+                    dt_target_ms,
+                    dt_presentation_ms,
+                    target,
+                    target_presentation,
+                    budget_s * 1000.0,
+                    ivars.app.isActive(),
+                    link.isPaused(),
+                    ivars.presented_count.get(),
+                    ivars.empty_ticks.get(),
+                    ivars.budget_missed_ticks.get()
+                );
+            }
         }
     }
 );
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-impl DisplayLinkSpikeDelegate {
-    fn new_spike(
+impl DisplayLinkDelegate {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
         mtm: MainThreadMarker,
         window: Retained<NSWindow>,
         app: Retained<NSApplication>,
+        presenter: Rc<RefCell<MetalPresenter>>,
+        mailbox: Mailbox,
+        aspect_fit: Option<(usize, usize)>,
     ) -> Retained<Self> {
         let allocated: Allocated<Self> = mtm.alloc();
-        let this = allocated.set_ivars(DisplayLinkSpikeIvars {
+        let this = allocated.set_ivars(DisplayLinkIvars {
             window,
             app,
+            presenter,
+            mailbox,
+            aspect_fit,
             tick_count: Cell::new(0),
             prev_target_timestamp: Cell::new(0.0),
             prev_target_presentation_timestamp: Cell::new(0.0),
             has_prev: Cell::new(false),
+            presented_count: Cell::new(0),
+            texture_presented_count: Cell::new(0),
+            dropped_count: Cell::new(0),
+            occluded_dropped_count: Cell::new(0),
+            first_sequence: Cell::new(None),
+            last_source_extent: Cell::new((0, 0)),
+            empty_ticks: Cell::new(0),
+            budget_missed_ticks: Cell::new(0),
+            acquire_refused_logged: Cell::new(false),
+            encode_refused_logged: Cell::new(false),
         });
         // SAFETY: `this` was just allocated with its ivars set; sending
         // `NSObject`'s `init` returns the retained, initialized object.
@@ -188,6 +522,105 @@ impl DisplayLinkSpikeDelegate {
     fn tick_count(&self) -> u64 {
         self.ivars().tick_count.get()
     }
+
+    /// Snapshot of the delegate-side presentation counters, read by
+    /// the window loop only after the link is invalidated (so no
+    /// callback can interleave with the read).
+    fn counters(&self) -> DisplayLinkCounters {
+        let ivars = self.ivars();
+        DisplayLinkCounters {
+            presented: ivars.presented_count.get(),
+            texture_presented: ivars.texture_presented_count.get(),
+            dropped: ivars.dropped_count.get(),
+            occluded_dropped: ivars.occluded_dropped_count.get(),
+            first_sequence: ivars.first_sequence.get(),
+            last_source_extent: ivars.last_source_extent.get(),
+            empty_ticks: ivars.empty_ticks.get(),
+            budget_missed_ticks: ivars.budget_missed_ticks.get(),
+        }
+    }
+}
+
+/// Tick-side presentation totals, folded into the window loop's
+/// summary counts at teardown when the display link drove presenting.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+struct DisplayLinkCounters {
+    presented: u64,
+    texture_presented: u64,
+    dropped: u64,
+    occluded_dropped: u64,
+    first_sequence: Option<u64>,
+    last_source_extent: (usize, usize),
+    empty_ticks: u64,
+    budget_missed_ticks: u64,
+}
+
+/// Preferred-frame-latency A/B selection for the display link:
+/// `XENORA_DISPLAY_LINK_FRAME_LATENCY` parses as `f32`; `1.0` targets
+/// lower latency, `2.0` (the Phase 0/A spike default) leaves more
+/// encode headroom. Out-of-range or unparseable values fall back to
+/// `2.0` so a typo never silently changes pacing.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn display_link_preferred_frame_latency() -> f32 {
+    match std::env::var("XENORA_DISPLAY_LINK_FRAME_LATENCY") {
+        Ok(value) => match value.trim().parse::<f32>() {
+            Ok(latency) if (1.0..=2.0).contains(&latency) => latency,
+            _ => 2.0,
+        },
+        Err(_) => 2.0,
+    }
+}
+
+/// Begin an `NSActivityUserInitiated` App Nap assertion for the
+/// present-window session and return the retained token (plus the
+/// `NSProcessInfo` singleton it must be ended on), or `None` when the
+/// selectors are unavailable. Without it, App Nap can throttle the
+/// guest worker/run loop timers while the window is backgrounded.
+/// `objc2-foundation`'s typed `NSProcessInfo` activity API is behind
+/// a feature this crate does not enable, so this uses the same
+/// respondsToSelector-guarded `msg_send` idiom as the thermal sampler
+/// below. Options value is `NSActivityUserInitiated`
+/// (`0x00FFFFFF`, which already includes `IdleSystemSleepDisabled`).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn begin_app_nap_activity() -> Option<(
+    Retained<objc2::runtime::AnyObject>,
+    Retained<objc2::runtime::AnyObject>,
+)> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    let class = AnyClass::get(c"NSProcessInfo")?;
+    // SAFETY: +[NSProcessInfo processInfo] is the Foundation singleton.
+    let info: Option<Retained<AnyObject>> = unsafe { msg_send![class, processInfo] };
+    let info = info?;
+    let begin_sel = objc2::sel!(beginActivityWithOptions:reason:);
+    let end_sel = objc2::sel!(endActivity:);
+    if !unsafe { msg_send![&*info, respondsToSelector: begin_sel] }
+        || !unsafe { msg_send![&*info, respondsToSelector: end_sel] }
+    {
+        return None;
+    }
+    let reason = objc2_foundation::NSString::from_str("Xenora present window");
+    // SAFETY: selector confirmed above; options is the documented
+    // NSActivityUserInitiated bitmask and reason is a valid NSString.
+    let token: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*info, beginActivityWithOptions: 0x00FF_FFFFu64, reason: &*reason] };
+    let token = token?;
+    Some((info, token))
+}
+
+/// End an activity begun by [`begin_app_nap_activity`]. Safe to call
+/// with the exact retained pair it returned; a no-op otherwise.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn end_app_nap_activity(
+    pair: &(
+        Retained<objc2::runtime::AnyObject>,
+        Retained<objc2::runtime::AnyObject>,
+    ),
+) {
+    use objc2::msg_send;
+    // SAFETY: `token` was returned by this info's
+    // beginActivityWithOptions:reason: in begin_app_nap_activity.
+    let _: () = unsafe { msg_send![&*pair.0, endActivity: &*pair.1] };
 }
 
 /// Run the window loop with the original pixel-only worker contract.
@@ -258,55 +691,9 @@ where
     use objc2_quartz_core::{CAFrameRateRange, CAMetalDisplayLink};
     use xenora_metal::{NativeCompute, PresentationPreset, UpscaleFilter, retina_drawable_extent};
 
-    // One queued guest frame: either the legacy CPU byte packet (one
-    // `pixels.to_vec()` copy in the observer, made outside the
-    // mailbox lock, then a `replaceRegion` upload in the presenter)
-    // or a GPU texture packet (the producer's retained texture, zero
-    // CPU copies; the presenter samples/blits it in place). Both
-    // variants share the single latest-wins slot below, so the
-    // superseded-accounting is identical either way.
-    enum FramePacket {
-        Pixels {
-            pixels: Vec<u8>,
-            width: usize,
-            height: usize,
-            sequence: u64,
-        },
-        Texture {
-            texture: xenora_metal::presentation::TextureFrameSource,
-            width: usize,
-            height: usize,
-            sequence: u64,
-        },
-    }
-
-    impl FramePacket {
-        fn width(&self) -> usize {
-            match self {
-                Self::Pixels { width, .. } | Self::Texture { width, .. } => *width,
-            }
-        }
-        fn height(&self) -> usize {
-            match self {
-                Self::Pixels { height, .. } | Self::Texture { height, .. } => *height,
-            }
-        }
-        fn sequence(&self) -> u64 {
-            match self {
-                Self::Pixels { sequence, .. } | Self::Texture { sequence, .. } => *sequence,
-            }
-        }
-    }
-
-    // Latest-wins mailbox state: at most one queued packet. A guest-side
-    // replacement of a still-queued packet increments `superseded`; the
-    // window loop folds that count into its dropped total when it next
-    // takes the packet, so presented + dropped == frames sent.
-    struct MailboxState {
-        packet: Option<FramePacket>,
-        superseded: u64,
-    }
-
+    // FramePacket / MailboxState / stash_spare_pixel_buffer are
+    // module-level (above) so the CAMetalDisplayLink delegate drains
+    // the same mailbox type.
     config.resolution.validate().map_err(|e| e.to_string())?;
     let (target_w, target_h) = config.resolution.extent();
     let aspect_fit = config.resolution.aspect_ratio();
@@ -474,6 +861,28 @@ where
             (target_w, target_h)
         };
 
+        // From here on the presenter is shared as Rc<RefCell<...>> so
+        // the CAMetalDisplayLink delegate (gate on) can borrow it
+        // mutably inside its callback to encode into
+        // update.drawable(). Every borrow below is a short scope that
+        // never spans a run-loop pump (nextEventMatchingMask_... /
+        // sendEvent), the calls during which callbacks fire. With the
+        // gate off the legacy loop borrows it the same way, per frame.
+        let presenter = Rc::new(RefCell::new(presenter));
+
+        // App Nap assertion for the present-window session: hold a
+        // UserInitiated activity so App Nap does not throttle the
+        // guest worker / run-loop timers while the window is merely
+        // backgrounded. Best-effort: unavailable selectors log once
+        // and the session runs without the assertion. Ended at
+        // teardown (after the loop); early `?` exits drop the token
+        // and the assertion dies with the process.
+        let app_nap_activity = begin_app_nap_activity();
+        match &app_nap_activity {
+            Some(_) => eprintln!("[present-window] App Nap activity held (UserInitiated)"),
+            None => eprintln!("[present-window] App Nap activity unavailable"),
+        }
+
         // Non-blocking guest -> window mailbox: the guest side replaces
         // any queued packet under a briefly held lock and never waits for
         // the window loop (the previous bounded sync_channel send could
@@ -484,6 +893,7 @@ where
             Mutex::new(MailboxState {
                 packet: None,
                 superseded: 0,
+                spare_pixel_buffer: Vec::new(),
             }),
             Condvar::new(),
         ));
@@ -510,15 +920,27 @@ where
                 return;
             }
             // The `&[u8]` observer contract (the loader presenter seam)
-            // makes this `to_vec` the single unavoidable owning copy:
-            // the queued packet must outlive the caller's borrowed
-            // frame. It runs under the submit lock only, never under
-            // the mailbox lock.
+            // makes the memcpy the single unavoidable owning copy: the
+            // queued packet must outlive the caller's borrowed frame.
+            // The copy runs under the submit lock only, never under the
+            // mailbox lock, and fills the recycled spare buffer (taken
+            // under a brief mailbox lock, returned by the presenter /
+            // supersession path below) so it does not allocate a fresh
+            // full-frame `Vec` per frame.
             let _submit_guard = observer_submit_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut buffer = {
+                let mut state = guest_mailbox
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut state.spare_pixel_buffer)
+            };
+            buffer.clear();
+            buffer.extend_from_slice(pixels);
             let packet = FramePacket::Pixels {
-                pixels: pixels.to_vec(),
+                pixels: buffer,
                 width,
                 height,
                 sequence,
@@ -526,9 +948,8 @@ where
             // Brief mailbox-lock hold: move the packet into the slot
             // (no clone) and fold a superseded queued packet into the
             // dropped accounting here, under the lock, as before. The
-            // replaced packet is dropped after the lock is released,
-            // so freeing its frame buffer cannot stall the window
-            // thread either.
+            // replaced packet is handled after the lock is released,
+            // so recycling its buffer cannot stall the window thread.
             let replaced = {
                 let mut state = guest_mailbox
                     .0
@@ -540,7 +961,16 @@ where
                 }
                 replaced
             };
-            drop(replaced);
+            // Recycle a superseded pixel packet's buffer capacity into
+            // the spare slot instead of freeing it (texture packets
+            // carry no CPU buffer and return `None`).
+            if let Some(buffer) = replaced.and_then(FramePacket::into_pixel_buffer) {
+                let mut state = guest_mailbox
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                stash_spare_pixel_buffer(&mut state, buffer);
+            }
             guest_mailbox.1.notify_all();
         });
 
@@ -549,7 +979,7 @@ where
         // supersession accounting, and the same notify. The only
         // difference is the payload -- a retained texture clone (a
         // refcount bump, no texel copy) instead of a full-frame
-        // `to_vec`. Dropping this observer (the legacy
+        // buffer fill. Dropping this observer (the legacy
         // `run_with_window_config` wrapper does) simply means no
         // texture packets are ever queued.
         let texture_observer: WindowTextureFrameObserver = {
@@ -585,7 +1015,16 @@ where
                     }
                     replaced
                 };
-                drop(replaced);
+                // Recycle a superseded pixel packet's buffer capacity into
+                // the spare slot instead of freeing it (texture packets
+                // carry no CPU buffer and return `None`).
+                if let Some(buffer) = replaced.and_then(FramePacket::into_pixel_buffer) {
+                    let mut state = guest_mailbox
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    stash_spare_pixel_buffer(&mut state, buffer);
+                }
                 guest_mailbox.1.notify_all();
             })
         };
@@ -620,6 +1059,12 @@ where
 
         // SAFETY: `NSDefaultRunLoopMode` is Foundation's immutable run-loop mode constant.
         let default_mode = unsafe { NSDefaultRunLoopMode };
+
+        // Hoisted once instead of recreated (retain/release churn) on
+        // every loop turn and every drained-event poll below:
+        // `distantPast` is Foundation's immutable past-date singleton,
+        // safe to reuse as the non-blocking expiration for the whole loop.
+        let distant_past = NSDate::distantPast();
 
         let apply_preset_without_restart = |preset: PresentationPreset| {
             let (pw, ph) = preset.extent();
@@ -747,28 +1192,40 @@ where
         }
         let mut last_thermal_check = window_started;
 
-        // Phase 0/A CAMetalDisplayLink spike, opt-in only: with
+        // CAMetalDisplayLink-driven presenting, opt-in only: with
         // `XENORA_DISPLAY_LINK` unset or not `"1"` this is `None`, no
         // link is created, `set_display_link_active` is never called,
-        // and the loop below is the legacy loop unchanged. When enabled
-        // the link only counts ticks in its delegate (which never
-        // presents and never touches `update.drawable()`); the legacy
-        // loop still does all presenting for this phase.
+        // and the loop below is the legacy loop unchanged. When
+        // enabled the delegate callback drains the mailbox and
+        // encodes + plain-presents into `update.drawable()` on each
+        // tick (plain `presentDrawable:` because timed presents assert
+        // under an active link); the loop below then only pumps
+        // events, handles resize/occlusion (pausing the link while
+        // occluded), and termination. Preferred frame latency is A/B
+        // selectable via XENORA_DISPLAY_LINK_FRAME_LATENCY (1.0 or
+        // 2.0; default 2.0, the Phase 0/A spike value).
         //
         // The delegate and link are retained strongly in this local for
         // the whole loop (the link's `delegate` property is weak, so
         // dropping either local early would silently stop ticks). The
-        // loop body never borrows the delegate's ivars; see
-        // `DisplayLinkSpikeIvars`. No app activation is performed here,
-        // preserving the startup invariant above: Phase A's question is
-        // precisely whether ticks fire while never activated.
-        let display_link_spike = if std::env::var("XENORA_DISPLAY_LINK")
-            .is_ok_and(|value| value == "1")
-        {
-            let delegate = DisplayLinkSpikeDelegate::new_spike(mtm, window.clone(), app.clone());
+        // loop body never borrows the delegate's ivars mid-loop; see
+        // `DisplayLinkIvars` for the borrow discipline. No app
+        // activation is performed here, preserving the startup
+        // invariant above.
+        let display_link_enabled =
+            std::env::var("XENORA_DISPLAY_LINK").is_ok_and(|value| value == "1");
+        let display_link = if display_link_enabled {
+            let delegate = DisplayLinkDelegate::new(
+                mtm,
+                window.clone(),
+                app.clone(),
+                Rc::clone(&presenter),
+                Arc::clone(&mailbox),
+                aspect_fit,
+            );
             let link = CAMetalDisplayLink::initWithMetalLayer(mtm.alloc(), &layer);
             link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-            link.setPreferredFrameLatency(2.0);
+            link.setPreferredFrameLatency(display_link_preferred_frame_latency());
             link.setPreferredFrameRateRange(CAFrameRateRange {
                 minimum: 30.0,
                 maximum: 30.0,
@@ -782,17 +1239,18 @@ where
             unsafe { link.addToRunLoop_forMode(&run_loop, NSRunLoopCommonModes) };
             // Only after the link is on the run loop: this flag makes
             // the presenter refuse timed presents (which assert under an
-            // active display link). No callback can interleave between
-            // the add and this call, because callbacks only fire when
-            // this thread pumps the run loop, i.e. inside the loop.
-            presenter.set_display_link_active(true);
+            // active display link) and take plain presentDrawable:.
+            // No callback can interleave between the add and this call,
+            // because callbacks only fire when this thread pumps the
+            // run loop, i.e. inside the loop.
+            presenter.borrow_mut().set_display_link_active(true);
             let range = link.preferredFrameRateRange();
             let maximum_frames_per_second = match window.screen() {
                 Some(screen) => screen.maximumFramesPerSecond().to_string(),
                 None => "unavailable".to_string(),
             };
             eprintln!(
-                "[display-link] spike enabled XENORA_DISPLAY_LINK=1 latency={} range_readback={}/{}/{} maximumFramesPerSecond={} app_active={} occluded={}",
+                "[display-link] enabled XENORA_DISPLAY_LINK=1 latency={} range_readback={}/{}/{} maximumFramesPerSecond={} app_active={} occluded={}",
                 link.preferredFrameLatency(),
                 range.minimum,
                 range.maximum,
@@ -827,14 +1285,13 @@ where
             // delayed by at most that bounded period. A queued packet or
             // a finished worker makes the AppKit call non-blocking.
             let mailbox_pending = lock_mailbox().packet.is_some();
-            let mut first_event = None;
-            if mailbox_pending || worker_finished {
-                first_event = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            let first_event = if !display_link_enabled && (mailbox_pending || worker_finished) {
+                app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
-                    Some(&NSDate::distantPast()),
+                    Some(&distant_past),
                     default_mode,
                     true,
-                );
+                )
             } else {
                 let now = Instant::now();
                 let frame_deadline = match last_drained_at {
@@ -848,17 +1305,17 @@ where
                     .checked_duration_since(now)
                     .unwrap_or(Duration::ZERO);
                 let expiration = if remaining.is_zero() {
-                    NSDate::distantPast()
+                    distant_past.clone()
                 } else {
                     NSDate::dateWithTimeIntervalSinceNow(remaining.as_secs_f64())
                 };
-                first_event = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                let timed_event = app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
                     Some(&expiration),
                     default_mode,
                     true,
                 );
-                if first_event.is_none() {
+                if timed_event.is_none() && !display_link_enabled {
                     let condvar_deadline = frame_deadline
                         .checked_add(FRAME_PERIOD)
                         .unwrap_or(frame_deadline);
@@ -877,7 +1334,8 @@ where
                         };
                     }
                 }
-            }
+                timed_event
+            };
 
             // Handle the event the blocking wait returned (if any), then
             // drain the rest non-blockingly as before.
@@ -885,7 +1343,7 @@ where
             while let Some(event) = pending_event.take().or_else(|| {
                 app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
-                    Some(&NSDate::distantPast()),
+                    Some(&distant_past),
                     default_mode,
                     true,
                 )
@@ -984,6 +1442,12 @@ where
                 window_closed.store(true, Ordering::Release);
                 break;
             }
+            // With a display link driving presenting, pause it while
+            // occluded/minimized (the callback also guards, but
+            // pausing stops ticks entirely instead of burning them).
+            if let Some((_, link)) = &display_link {
+                link.setPaused(minimized || occluded);
+            }
 
             let scale = window.backingScaleFactor().max(1.0);
             if (layer.contentsScale() - scale).abs() > f64::EPSILON {
@@ -997,8 +1461,9 @@ where
                 && observed_backing.1 > 0
                 && observed_backing != last_observed_backing
             {
-                if observed_backing != presenter.extent() {
+                if observed_backing != presenter.borrow().extent() {
                     presenter
+                        .borrow_mut()
                         .resize(observed_backing.0, observed_backing.1)
                         .map_err(|e| e.to_string())?;
                 }
@@ -1009,7 +1474,23 @@ where
             // folding guest-side supersessions into dropped. Counting
             // them keeps presented + dropped == frames sent by the guest.
             let mut drained_any = false;
-            let latest = {
+            // Legacy mode (gate off): take the packet here and present
+            // below. Link mode (gate on): the delegate callback already
+            // drained/presented it during the wait above; fold any
+            // supersessions it has not yet folded and report whether a
+            // packet is still queued so termination waits for a tick.
+            let latest = if display_link_enabled {
+                // Do not fold `superseded` here: the delegate folds it
+                // at drain time into its own counters (adopted at
+                // teardown), and folding it into the legacy local too
+                // would lose it when that local is overwritten.
+                let state = lock_mailbox();
+                if state.packet.is_some() {
+                    drained_any = true;
+                    last_drained_at = Some(Instant::now());
+                }
+                None
+            } else {
                 let mut state = lock_mailbox();
                 dropped_count += state.superseded;
                 state.superseded = 0;
@@ -1027,7 +1508,15 @@ where
                     dropped_count += 1;
                     occluded_dropped_count += 1;
                 } else {
-                    match presenter.acquire_frame() {
+                    // Acquire as late as possible: nextDrawable can
+                    // block this (main) thread up to the layer's
+                    // drawable timeout (~1 s) on a starved pool, so it
+                    // runs only once a packet is actually in hand.
+                    // The RefCell guard lives across encode+finish;
+                    // no run-loop pump happens in between, so the
+                    // display-link callback cannot re-enter it.
+                    let mut presenter_guard = presenter.borrow_mut();
+                    match presenter_guard.acquire_frame() {
                         Ok(mut frame) => {
                             // Texture packets take the zero-copy GPU
                             // path: the presenter's quad (or blit, when
@@ -1071,7 +1560,7 @@ where
                                     last_source_extent = (packet.width(), packet.height());
                                     if first_seq.is_none() {
                                         first_seq = Some(packet.sequence());
-                                        let out = presenter.extent();
+                                        let out = presenter_guard.extent();
                                         eprintln!(
                                             "[first-light] first guest frame presented on native CAMetalLayer: sequence={} source={}x{} output={}x{} scale={}x",
                                             packet.sequence(),
@@ -1098,6 +1587,15 @@ where
                         }
                     }
                 }
+                // Return the drained packet's pixel buffer to the spare
+                // slot for the guest observer's next packet (texture
+                // packets carry no CPU buffer and return `None`); this
+                // covers the presented, texture-refused, minimized and
+                // occluded paths alike, so capacity survives every drain.
+                if let Some(buffer) = packet.into_pixel_buffer() {
+                    let mut state = lock_mailbox();
+                    stash_spare_pixel_buffer(&mut state, buffer);
+                }
             }
 
             if !worker_finished {
@@ -1117,31 +1615,46 @@ where
             // condvar until the next event, packet, or frame deadline.
         }
 
-        // Spike teardown (no-op when the gate was off): pause and
-        // invalidate before clearing the presenter flag, and read the
-        // final tick count only after invalidation -- the loop is no
-        // longer pumping the run loop, so no callback can fire between
-        // the invalidate and this read. The retained locals themselves
-        // drop at scope end, releasing delegate and link.
-        if let Some((delegate, link)) = &display_link_spike {
+        // Display-link teardown (no-op when the gate was off): pause
+        // and invalidate before clearing the presenter flag, and read
+        // the delegate counters only after invalidation -- the loop is
+        // no longer pumping the run loop, so no callback can fire
+        // between the invalidate and this read. The retained locals
+        // themselves drop at scope end, releasing delegate and link.
+        // In link mode the delegate did all presenting, so its
+        // counters replace the (untouched) legacy locals here.
+        if let Some((delegate, link)) = &display_link {
             link.setPaused(true);
             link.invalidate();
-            presenter.set_display_link_active(false);
+            presenter.borrow_mut().set_display_link_active(false);
+            let counters = delegate.counters();
+            presented_count = counters.presented;
+            texture_presented_count = counters.texture_presented;
+            dropped_count = counters.dropped;
+            occluded_dropped_count = counters.occluded_dropped;
+            first_seq = counters.first_sequence;
+            last_source_extent = counters.last_source_extent;
             eprintln!(
-                "[display-link] spike stopped ticks={} (no callback presented)",
-                delegate.tick_count()
+                "[display-link] stopped ticks={} empty_ticks={} budget_missed={} presented={}",
+                delegate.tick_count(),
+                counters.empty_ticks,
+                counters.budget_missed_ticks,
+                counters.presented
             );
         }
 
-        presenter.flush().map_err(|e| e.to_string())?;
-        let stats = presenter.stats();
+        presenter.borrow().flush().map_err(|e| e.to_string())?;
+        let stats = presenter.borrow().stats();
+        if let Some(pair) = &app_nap_activity {
+            end_app_nap_activity(pair);
+        }
         if stats.spatial_encoded_frames + stats.spatial_bypassed_frames > 0 {
             eprintln!(
                 "window spatial scaling encoded={} bypassed={}",
                 stats.spatial_encoded_frames, stats.spatial_bypassed_frames
             );
         }
-        let output_extent = presenter.extent();
+        let output_extent = presenter.borrow().extent();
         window.close();
         let join_result = worker.join();
 

@@ -1,91 +1,95 @@
 impl Op {
-    fn operands(self) -> Vec<Value> {
+    /// Append this operation's operand values to `operands` without
+    /// allocating; callers reuse one scratch buffer across operations.
+    fn operands_into(self, operands: &mut Vec<Value>) {
         match self {
             Self::Load(_)
             | Self::LaneIndex
             | Self::DsLaneAddress
             | Self::Constant(_)
             | Self::ScalarBranch { .. }
-            | Self::ImageStoreBarrier => Vec::new(),
-            Self::BufferLoad { address, .. } => vec![address],
-            Self::BufferStore { address, value, .. } => vec![address, value],
-            Self::TypedBufferLoad { address, .. } => vec![address],
-            Self::TypedBufferStore { address, value, .. } => vec![address, value],
-            Self::BufferAtomicAdd { address, value } => vec![address, value],
+            | Self::ImageStoreBarrier
+            | Self::DsBarrier
+            | Self::RuntimeElse { .. } => {}
+            Self::BufferLoad { address, .. } => operands.push(address),
+            Self::BufferStore { address, value, .. } => operands.extend([address, value]),
+            Self::TypedBufferLoad { address, .. } => operands.push(address),
+            Self::TypedBufferStore { address, value, .. } => {
+                operands.extend([address, value]);
+            }
+            Self::BufferAtomicAdd { address, value } => operands.extend([address, value]),
             Self::BufferAtomicCmpSwap {
                 address,
                 source,
                 compare,
-            } => vec![address, source, compare],
-            Self::FlatLoad { offset, .. } => vec![offset],
-            Self::FlatStore { offset, value, .. } => vec![offset, value],
-            Self::ScratchLoad { offset, .. } => vec![offset],
-            Self::ScratchStore { offset, value, .. } => vec![offset, value],
-            Self::ScalarLoad { old, .. } => vec![old],
-            Self::Binary(_, left, right) => vec![left, right],
-            Self::Ternary(_, first, second, third) => vec![first, second, third],
-            Self::Packed { first, second, .. } => vec![first, second],
+            } => operands.extend([address, source, compare]),
+            Self::FlatLoad { offset, .. } => operands.push(offset),
+            Self::FlatStore { offset, value, .. } => operands.extend([offset, value]),
+            Self::ScratchLoad { offset, .. } => operands.push(offset),
+            Self::ScratchStore { offset, value, .. } => operands.extend([offset, value]),
+            Self::ScalarLoad { old, .. } => operands.push(old),
+            Self::Binary(_, left, right) => operands.extend([left, right]),
+            Self::Ternary(_, first, second, third) => {
+                operands.extend([first, second, third]);
+            }
+            Self::Packed { first, second, .. } => operands.extend([first, second]),
             Self::PackedMad {
                 first,
                 second,
                 third,
                 ..
-            } => vec![first, second, third],
-            Self::PackedDot(_, first, second, third) => vec![first, second, third],
-            Self::PackedF16 { first, second, .. } => vec![first, second],
+            } => operands.extend([first, second, third]),
+            Self::PackedDot(_, first, second, third) => {
+                operands.extend([first, second, third]);
+            }
+            Self::PackedF16 { first, second, .. } => operands.extend([first, second]),
             Self::PackedF16Fma {
                 first,
                 second,
                 third,
                 ..
-            } => vec![first, second, third],
-            Self::Unary(_, source) => vec![source],
+            } => operands.extend([first, second, third]),
+            Self::Unary(_, source) => operands.push(source),
             Self::MergeLanes {
                 active, inactive, ..
-            } => vec![active, inactive],
+            } => operands.extend([active, inactive]),
             Self::MergeRuntime {
                 mask,
                 active,
                 inactive,
-            } => vec![mask, active, inactive],
-            Self::Store { value, .. } => vec![value],
-            Self::DsWrite { address, value, .. } => vec![address, value],
+            } => operands.extend([mask, active, inactive]),
+            Self::Store { value, .. } => operands.push(value),
+            Self::DsWrite { address, value, .. } => operands.extend([address, value]),
             Self::DsWrite2 {
                 address,
                 first,
                 second,
                 ..
-            } => vec![address, first, second],
-            Self::DsRead { address, .. } => vec![address],
+            } => operands.extend([address, first, second]),
+            Self::DsRead { address, .. } => operands.push(address),
             Self::DsPermute {
                 selection,
                 data,
                 previous,
                 ..
             } => {
-                let address = match selection {
-                    DsLaneSelection::Indexed { address, .. } => Some(address),
-                    DsLaneSelection::Swizzle(_) => None,
-                };
-                std::iter::once(data)
-                    .chain(address)
-                    .chain(previous)
-                    .collect()
+                operands.push(data);
+                if let DsLaneSelection::Indexed { address, .. } = selection {
+                    operands.push(address);
+                }
+                operands.extend(previous);
             }
-
             Self::DsAtomic {
                 kind,
                 address,
                 value,
                 ..
             } => {
-                let mut operands = vec![address, value];
+                operands.extend([address, value]);
                 if let DsAtomicKind::Exchange(_, Some(extra)) = kind {
                     operands.push(extra);
                 }
-                operands
             }
-            Self::DsBarrier => Vec::new(),
             Self::LaneMask {
                 src0,
                 src1,
@@ -93,54 +97,50 @@ impl Op {
                 exec_runtime,
                 ..
             } => {
-                let mut operands = vec![src0, src1];
+                operands.extend([src0, src1]);
                 if let Some((left, right)) = high {
                     operands.extend([left, right]);
                 }
                 operands.extend(exec_runtime);
-                operands
             }
-            Self::RuntimeBranch { mask, .. } => vec![mask],
-            Self::RuntimeElse { .. } => Vec::new(),
-            Self::ScalarTest { left, right, .. } => vec![left, right],
+            Self::RuntimeBranch { mask, .. } => operands.push(mask),
+            Self::ScalarTest { left, right, .. } => operands.extend([left, right]),
             Self::ScalarTest64Eq {
                 left_lo,
                 left_hi,
                 right_lo,
                 right_hi,
                 ..
-            } => vec![left_lo, left_hi, right_lo, right_hi],
+            } => operands.extend([left_lo, left_hi, right_lo, right_hi]),
             Self::ScalarBitTest {
                 low,
                 high,
                 bit_index,
                 ..
             } => {
-                let mut operands = vec![low, bit_index];
+                operands.extend([low, bit_index]);
                 if let Some(high) = high {
                     operands.push(high);
                 }
-                operands
             }
             Self::VccArithmetic {
                 left, right, mask, ..
-            } => vec![left, right, mask],
+            } => operands.extend([left, right, mask]),
             Self::CarryMask {
                 flag, exec_runtime, ..
             } => {
-                let mut operands = vec![flag];
+                operands.push(flag);
                 operands.extend(exec_runtime);
-                operands
             }
             Self::JoinRuntime {
                 mask,
                 fallthrough,
                 taken,
                 ..
-            } => vec![mask, fallthrough, taken],
-            Self::Reuse(source) => vec![source],
-            Self::ImageLoad { x, y, mip, .. } => vec![x, y, mip],
-            Self::ImageGetResInfo { mip, .. } => vec![mip],
+            } => operands.extend([mask, fallthrough, taken]),
+            Self::Reuse(source) => operands.push(source),
+            Self::ImageLoad { x, y, mip, .. } => operands.extend([x, y, mip]),
+            Self::ImageGetResInfo { mip, .. } => operands.push(mip),
             Self::ImageStore {
                 x,
                 y,
@@ -149,15 +149,14 @@ impl Op {
                 dmask,
                 ..
             } => {
-                let mut values = vec![x, y, mip];
-                values.extend(
+                operands.extend([x, y, mip]);
+                operands.extend(
                     (0..4)
                         .filter(|&c| dmask & (1 << c) != 0)
                         .map(|c| components[c]),
                 );
-                values
             }
-            Self::Sample { u, v, lod, .. } => vec![u, v, lod],
+            Self::Sample { u, v, lod, .. } => operands.extend([u, v, lod]),
             Self::SampleD {
                 dudx,
                 dvdx,
@@ -166,8 +165,8 @@ impl Op {
                 u,
                 v,
                 ..
-            } => vec![dudx, dvdx, dudy, dvdy, u, v],
-            Self::Gather4 { u, v, .. } => vec![u, v],
+            } => operands.extend([dudx, dvdx, dudy, dvdy, u, v]),
+            Self::Gather4 { u, v, .. } => operands.extend([u, v]),
         }
     }
 

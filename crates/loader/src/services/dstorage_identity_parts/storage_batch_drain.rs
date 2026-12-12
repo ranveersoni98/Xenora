@@ -490,6 +490,8 @@ fn held_batch_releases_through_polled_marker_in_order() {
         input: 4,
         output: 4,
         zlib: false,
+        bcpack: 0,
+        intermediate: 0,
         tag: 0,
     };
     f.storage_batch.statuses.insert(
@@ -570,6 +572,8 @@ fn drain_test_copy(heap: u64, destination: u64) -> Transfer {
         input: 4,
         output: 4,
         zlib: false,
+        bcpack: 0,
+        intermediate: 0,
         tag: 0,
     }
 }
@@ -801,4 +805,91 @@ fn through_marker_preserves_failure_after_marker() {
     );
     assert_eq!(f.storage_batch.queues[&3].first_failure, 0);
     assert!(f.storage_batch.queues[&3].commands.is_empty());
+}
+
+#[test]
+fn plain_short_copy_writes_source_bytes_and_leaves_tail() {
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let (mut f, mut memory, heap) = drain_test_factory(
+        |heap| {
+            VecDeque::from([
+                Command::Copy(Transfer {
+                    source: Source::Memory(heap + 0x200),
+                    destination: heap + 0x300,
+                    input: 4,
+                    output: 12,
+                    zlib: false,
+                    bcpack: 0,
+                    intermediate: 0,
+                    tag: 0,
+                }),
+                Command::Marker(2, 0),
+            ])
+        },
+        0,
+    );
+    memory.write_bytes(heap + 0x300, b"unchanged!!!").unwrap();
+    assert_eq!(drain(&mut f, &mut memory, 3, false, &service), Ok(()));
+    assert_eq!(f.storage_batch.statuses[&2].values[0], 0);
+    let mut written = [0u8; 12];
+    memory.read_bytes(heap + 0x300, &mut written).unwrap();
+    assert_eq!(&written, b"abcdanged!!!");
+}
+
+#[test]
+fn bcpack_and_zlib_bcpack_chain_decode_at_drain() {
+    fn from_hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    // Two BC4 blocks (endpoints +10/-3 then +1 residuals against block 0,
+    // indices p&7 then (p+1)&7), packed for the shipped tables.
+    let packed = from_hex(
+        "000000000000000005050505040404040101010110101010020100000000000000001405d890ece4030302022c2c2c2c020000000000000000000000040404041010101000000000d890ece42c2c2c2c0000000000000000",
+    );
+    let chained = from_hex(
+        "78da63608000562060010246201000022646a8048308eb8d096f9e30333331e9000113030280d483d482d820352079981c00217e08b1",
+    );
+    let expected = from_hex("8a7dd0583fd0583f8b7e1aeb071aeb07");
+    let service = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let (mut f, mut memory, heap) = drain_test_factory(
+        |heap| {
+            VecDeque::from([
+                Command::Copy(Transfer {
+                    source: Source::Memory(heap + 0x200),
+                    destination: heap + 0x300,
+                    input: packed.len(),
+                    output: 16,
+                    zlib: false,
+                    bcpack: 4,
+                    intermediate: 0,
+                    tag: 0,
+                }),
+                Command::Marker(2, 0),
+                Command::Copy(Transfer {
+                    source: Source::Memory(heap + 0x400),
+                    destination: heap + 0x320,
+                    input: chained.len(),
+                    output: 16,
+                    zlib: true,
+                    bcpack: 4,
+                    intermediate: packed.len(),
+                    tag: 0,
+                }),
+                Command::Marker(2, 1),
+            ])
+        },
+        0,
+    );
+    memory.write_bytes(heap + 0x200, &packed).unwrap();
+    memory.write_bytes(heap + 0x400, &chained).unwrap();
+    assert_eq!(drain(&mut f, &mut memory, 3, false, &service), Ok(()));
+    assert_eq!(f.storage_batch.statuses[&2].values[..2], [0, 0]);
+    for destination in [heap + 0x300, heap + 0x320] {
+        let mut written = [0u8; 16];
+        memory.read_bytes(destination, &mut written).unwrap();
+        assert_eq!(written.to_vec(), expected);
+    }
 }

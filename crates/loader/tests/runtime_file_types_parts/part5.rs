@@ -11,29 +11,102 @@ fn wave24_fidelityfx_public_queries_and_unavailable_provider() {
     let d = SCRATCH;
     let out = d + 128;
     let ctx = d + 160;
+    let usage = d + 256;
+    // GET_VERSIONS (null context, upscale create type): the SDK no-provider
+    // feature-detect answer is OK with count 0.
     g.memory.write_u64(d, 4).unwrap();
+    g.memory.write_u64(d + 8, 0).unwrap();
+    g.memory.write_u64(d + 16, 0x1_0000).unwrap();
     g.memory.write_u64(d + 32, out).unwrap();
     g.memory.write_u64(out, 12).unwrap();
     assert_eq!(g.call("ffxQuery", &[0, d]), 0);
     assert_eq!(g.u64_at(out), 0);
+    // A chained backend descriptor does not change that answer.
+    g.memory.write_u64(d + 8, d + 64).unwrap();
+    g.memory.write_u64(out, 9).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
+    assert_eq!(g.u64_at(out), 0);
+    g.memory.write_u64(d + 8, 0).unwrap();
+    // An invalid effect id is PARAM with the count still zeroed.
+    g.memory.write_u64(d + 16, 0).unwrap();
+    g.memory.write_u64(out, 9).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 6);
+    assert_eq!(g.u64_at(out), 0);
+    // A null count pointer with a valid effect id still answers OK.
+    g.memory.write_u64(d + 16, 0x1_0000).unwrap();
+    g.memory.write_u64(d + 32, 0).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
+    // Pure upscale queries decline NO_PROVIDER (4) with zero-filled outputs
+    // (the SDK loader's null-context fallback defaults), never computed
+    // provider values.
     g.memory.write_u64(d, 0x10002).unwrap();
     g.memory.write_u32(d + 16, 1).unwrap();
     g.memory.write_u64(d + 24, out).unwrap();
-    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
-    assert_eq!(g.u32_at(out), 1.5f32.to_bits());
+    g.memory.write_u32(out, 1.5f32.to_bits()).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
+    assert_eq!(g.u32_at(out), 0);
     g.memory.write_u64(d, 0x10003).unwrap();
     g.memory.write_u32(d + 16, 3840).unwrap();
     g.memory.write_u32(d + 20, 2160).unwrap();
     g.memory.write_u32(d + 24, 1).unwrap();
     g.memory.write_u64(d + 32, out).unwrap();
     g.memory.write_u64(d + 40, out + 8).unwrap();
-    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
-    assert_eq!(g.u32_at(out), 2560);
-    assert_eq!(g.u32_at(out + 8), 1440);
+    g.memory.write_u32(out, 2560).unwrap();
+    g.memory.write_u32(out + 8, 1440).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
+    assert_eq!(g.u32_at(out), 0);
+    assert_eq!(g.u32_at(out + 8), 0);
     g.memory.write_u64(d + 40, 0x123).unwrap();
     g.memory.write_u32(out, 99).unwrap();
     assert_eq!(g.call("ffxQuery", &[0, d]), 6);
     assert_eq!(g.u32_at(out), 99);
+    g.memory.write_u64(d, 0x10004).unwrap();
+    g.memory.write_u32(d + 16, 960).unwrap();
+    g.memory.write_u32(d + 20, 1920).unwrap();
+    g.memory.write_u64(d + 24, out).unwrap();
+    g.memory.write_u32(out, 77).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
+    assert_eq!(g.u32_at(out), 0);
+    g.memory.write_u64(d, 0x10005).unwrap();
+    g.memory.write_u32(d + 16, 0).unwrap();
+    g.memory.write_u32(d + 20, 8).unwrap();
+    g.memory.write_u64(d + 24, out).unwrap();
+    g.memory.write_u64(d + 32, out + 8).unwrap();
+    g.memory.write_u32(out, 1.5f32.to_bits()).unwrap();
+    g.memory.write_u32(out + 8, 1.5f32.to_bits()).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
+    assert_eq!(g.u32_at(out), 0);
+    assert_eq!(g.u32_at(out + 8), 0);
+    // GPU-memory queries zero the usage pair and decline; V2 with a usage
+    // pointer present takes the SDK fallback's no-support code (7).
+    g.memory.write_u64(d, 0x10008).unwrap();
+    g.memory.write_u64(d + 16, usage).unwrap();
+    g.memory.write_u64(usage, 9).unwrap();
+    g.memory.write_u64(usage + 8, 9).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
+    assert_eq!(g.u64_at(usage), 0);
+    assert_eq!(g.u64_at(usage + 8), 0);
+    g.memory.write_u64(d, 0x10009).unwrap();
+    g.memory.write_u64(d + 48, usage).unwrap();
+    g.memory.write_u64(usage, 9).unwrap();
+    g.memory.write_u64(usage + 8, 9).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 7);
+    assert_eq!(g.u64_at(usage), 0);
+    assert_eq!(g.u64_at(usage + 8), 0);
+    // Provider-version requires a context: null context declines.
+    g.memory.write_u64(d, 6).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 4);
+    // With-context queries: a null slot is PARAM, a non-null slot has no
+    // provider (Xenora made no context); outputs stay untouched.
+    g.memory.write_u64(d, 0x10004).unwrap();
+    g.memory.write_u64(d + 24, out).unwrap();
+    g.memory.write_u64(ctx, 0).unwrap();
+    g.memory.write_u32(out, 77).unwrap();
+    assert_eq!(g.call("ffxQuery", &[ctx, d]), 6);
+    assert_eq!(g.u32_at(out), 77);
+    g.memory.write_u64(ctx, 0xdead_0000).unwrap();
+    assert_eq!(g.call("ffxQuery", &[ctx, d]), 4);
+    assert_eq!(g.u32_at(out), 77);
     g.memory.write_u64(d, 0x10000).unwrap();
     g.memory.write_u64(ctx, 0).unwrap();
     assert_eq!(g.call("ffxCreateContext", &[ctx, d, 0]), 4);

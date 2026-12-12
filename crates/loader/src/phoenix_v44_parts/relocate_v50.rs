@@ -119,7 +119,7 @@ fn phoenix_v50_relocate_stage(
         let i = ids[j];
         let u = &record.used[i];
         let mut matches = record.roots.iter().enumerate().filter(|(_, r)| {
-            r.kind == 3
+            r.kind == u32::from(u.root_kind)
                 && r.root_slot == u.root_slot
                 && r.register == u.register
                 && r.table_offset_dwords == u.table_offset_dwords

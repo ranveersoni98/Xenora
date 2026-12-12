@@ -2177,20 +2177,20 @@ impl PrivateRuntimeApi {
     /// register/unregister pair. Remaining slots are error stubs.
     fn bind_networking_slots(&self, registry: &mut ImportRegistry) -> Result<(), &'static str> {
         const NAMES: [&str; 15] = [
-            "XNetworkingGetPreferredUdpPort",          // 3
-            "XNetworkingGetPreferredUdpPortAsync",     // 4
-            "XNetworkingGetPreferredUdpPortResult",    // 5
-            "XNetworkingSlot6",                        // 6
-            "XNetworkingSlot7",                        // 7
-            "XNetworkingSecurityInformationAsync",     // 8
-            "XNetworkingSecurityInformationResultSize", // 9
-            "XNetworkingSecurityInformationResult",     // 10
-            "XNetworkingSlot11",                       // 11
-            "XNetworkingSlot12",                       // 12
-            "XNetworkingSlot13",                       // 13
-            "XNetworkingVerifyCertificate",            // 14
-            "XNetworkingGetConnectivityHint",          // 15
-            "XNetworkingRegisterConnectivityHintChanged", // 16
+            "XNetworkingGetPreferredUdpPort",               // 3
+            "XNetworkingGetPreferredUdpPortAsync",          // 4
+            "XNetworkingGetPreferredUdpPortResult",         // 5
+            "XNetworkingSlot6",                             // 6
+            "XNetworkingSlot7",                             // 7
+            "XNetworkingSecurityInformationAsync",          // 8
+            "XNetworkingSecurityInformationResultSize",     // 9
+            "XNetworkingSecurityInformationResult",         // 10
+            "XNetworkingSlot11",                            // 11
+            "XNetworkingSlot12",                            // 12
+            "XNetworkingSlot13",                            // 13
+            "XNetworkingVerifyCertificate",                 // 14
+            "XNetworkingGetConnectivityHint",               // 15
+            "XNetworkingRegisterConnectivityHintChanged",   // 16
             "XNetworkingUnregisterConnectivityHintChanged", // 17
         ];
         if registry.is_image_provider(NETWORKING_SLOTS) {
@@ -2227,7 +2227,9 @@ impl PrivateRuntimeApi {
                         NETWORKING_SLOTS,
                         name,
                         ServiceStatus::Partial,
-                        move |args, _, memory| net_udp_port_async(&shared, &state_ref, args, memory),
+                        move |args, _, memory| {
+                            net_udp_port_async(&shared, &state_ref, args, memory)
+                        },
                     );
                 }
                 "XNetworkingGetPreferredUdpPortResult" => {
@@ -2236,7 +2238,9 @@ impl PrivateRuntimeApi {
                         NETWORKING_SLOTS,
                         name,
                         ServiceStatus::Partial,
-                        move |args, _, memory| net_udp_port_result(&shared, &state_ref, args, memory),
+                        move |args, _, memory| {
+                            net_udp_port_result(&shared, &state_ref, args, memory)
+                        },
                     );
                 }
                 "XNetworkingSecurityInformationAsync" => {
@@ -2245,7 +2249,9 @@ impl PrivateRuntimeApi {
                         NETWORKING_SLOTS,
                         name,
                         ServiceStatus::Partial,
-                        move |args, _, memory| net_security_async(&shared, &state_ref, args, memory),
+                        move |args, _, memory| {
+                            net_security_async(&shared, &state_ref, args, memory)
+                        },
                     );
                 }
                 "XNetworkingSecurityInformationResultSize" => {

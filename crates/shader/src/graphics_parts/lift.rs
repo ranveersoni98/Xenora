@@ -1,3 +1,37 @@
+/// V77-D forward-diamond support: the scalar/auxiliary lifter state at
+/// the moment a divergent frame opens. Captured in a stack parallel to
+/// `exec_frames` (kept local to `lift` so `ExecFrame` in varying.rs is
+/// untouched) and restored when an unconditional branch turns the frame
+/// into the alternate arm of a forward diamond; the then-arm state is
+/// retained alongside it and merged per-register at the join.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScalarArmState {
+    values: [Option<(u8, u32)>; 256],
+    immediate: [Option<u32>; 256],
+    computed: [Option<Value>; 256],
+    from_buffer: [bool; 256],
+    unknown: [bool; 256],
+    pending: [bool; 256],
+    desc_consumed: [bool; 256],
+    live_slot: [Option<u8>; 256],
+    live_texture: [Option<u8>; 256],
+    saved_exec: [bool; 53],
+    mask_pair_predicate: [Option<Value>; 53],
+    scc_value: Option<Value>,
+    lane_vcc: Option<Value>,
+    last_cmp_sdst: Option<u8>,
+    exec_expanded: bool,
+    uniform_vgpr: [bool; 256],
+    vgpr_last_write: [usize; 256],
+}
+
+/// Pre-branch and then-arm scalar states for one forward diamond,
+/// merged into the alternate arm's end state at the join.
+struct DiamondArm {
+    pre: ScalarArmState,
+    then: ScalarArmState,
+}
+
 fn lift(
     stage: Stage,
     decoded: &[DecodedInstruction],
@@ -193,6 +227,12 @@ fn lift(
     // PHOENIX_V70_CMP_MIXED: SGPR pair of the most recent mixed VOP3 compare.
     let mut last_cmp_sdst: Option<u8> = None;
     let mut exec_frames: Vec<ExecFrame> = Vec::new();
+    // V77-D forward diamond: scalar state captured when each frame
+    // opened, plus the then-arm state once a frame becomes the
+    // alternate arm of a diamond. Both stacks stay parallel to
+    // exec_frames (push/pop at exactly the same sites).
+    let mut frame_snapshots: Vec<ScalarArmState> = Vec::new();
+    let mut diamond_arms: Vec<Option<DiamondArm>> = Vec::new();
     // V77-D loop support: index backward conditional branches by header
     // offset. Nested loops, exports, interpolation, and descriptor
     // transfers inside a body are honest rejections (one symbolic pass
@@ -255,6 +295,52 @@ fn lift(
     // an interpolation phase) reached the lifter at all.
     let diag_vgpr = std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some();
     let mut recent_instructions: Vec<String> = Vec::new();
+    // V77-D forward diamond: capture/restore of the scalar state above.
+    macro_rules! scalar_snapshot {
+        () => {
+            ScalarArmState {
+                values: scalar_values,
+                immediate: scalar_immediate,
+                computed: scalar_computed,
+                from_buffer: scalar_from_buffer,
+                unknown: scalar_unknown,
+                pending: scalar_pending,
+                desc_consumed,
+                live_slot,
+                live_texture,
+                saved_exec,
+                mask_pair_predicate,
+                scc_value,
+                lane_vcc,
+                last_cmp_sdst,
+                exec_expanded,
+                uniform_vgpr,
+                vgpr_last_write,
+            }
+        };
+    }
+    macro_rules! restore_scalar_snapshot {
+        ($snap:expr) => {{
+            let snap = $snap;
+            scalar_values = snap.values;
+            scalar_immediate = snap.immediate;
+            scalar_computed = snap.computed;
+            scalar_from_buffer = snap.from_buffer;
+            scalar_unknown = snap.unknown;
+            scalar_pending = snap.pending;
+            desc_consumed = snap.desc_consumed;
+            live_slot = snap.live_slot;
+            live_texture = snap.live_texture;
+            saved_exec = snap.saved_exec;
+            mask_pair_predicate = snap.mask_pair_predicate;
+            scc_value = snap.scc_value;
+            lane_vcc = snap.lane_vcc;
+            last_cmp_sdst = snap.last_cmp_sdst;
+            exec_expanded = snap.exec_expanded;
+            uniform_vgpr = snap.uniform_vgpr;
+            vgpr_last_write = snap.vgpr_last_write;
+        }};
+    }
     while pc < decoded.len() {
         let DecodedInstruction {
             instruction,
@@ -292,6 +378,8 @@ fn lift(
         // branch target, and require the EXEC compare to branch immediately.
         if exec_frames.last().is_some_and(|f| f.target == offset) {
             let frame = exec_frames.pop().unwrap();
+            let _ = frame_snapshots.pop();
+            let diamond = diamond_arms.pop().unwrap_or(None);
             for r in 0..256 {
                 if frame.written[r] {
                     if let (Some(new_value), Some(old_value)) = (registers[r], frame.saved[r]) {
@@ -302,10 +390,221 @@ fn lift(
                         };
                         registers[r] = Some(ir.push(Some(offset), merged));
                     }
+                    // A diamond join value is a per-lane select of the
+                    // two arms; uniformity is not re-proven here.
+                    if diamond.is_some() {
+                        uniform_vgpr[r] = false;
+                    }
                     if let Some(parent) = exec_frames.last_mut() {
                         parent.written[r] = true;
                     }
                 }
+            }
+            // V77-D forward diamond: merge the scalar state. A register
+            // changed in only one arm keeps that arm's definition;
+            // changed differently in both arms it becomes a per-lane
+            // LaneSelect of the two materialized values (computed,
+            // immediate, or uniform/buffer leaf, in that priority --
+            // the consumer resolution order). Pending flags union, so
+            // a post-join read still requires the wait either arm
+            // left outstanding. Anything else is an honest refusal.
+            if let Some(diamond) = diamond {
+                for r in 0..256 {
+                    let pre = &diamond.pre;
+                    let then = &diamond.then;
+                    let changed_then = then.values[r] != pre.values[r]
+                        || then.immediate[r] != pre.immediate[r]
+                        || then.computed[r] != pre.computed[r]
+                        || then.from_buffer[r] != pre.from_buffer[r]
+                        || then.unknown[r] != pre.unknown[r];
+                    let changed_else = scalar_values[r] != pre.values[r]
+                        || scalar_immediate[r] != pre.immediate[r]
+                        || scalar_computed[r] != pre.computed[r]
+                        || scalar_from_buffer[r] != pre.from_buffer[r]
+                        || scalar_unknown[r] != pre.unknown[r];
+                    let pending = then.pending[r] || scalar_pending[r];
+                    if changed_then && !changed_else {
+                        scalar_values[r] = then.values[r];
+                        scalar_immediate[r] = then.immediate[r];
+                        scalar_computed[r] = then.computed[r];
+                        scalar_from_buffer[r] = then.from_buffer[r];
+                        scalar_unknown[r] = then.unknown[r];
+                    } else if changed_then && changed_else {
+                        let same = then.values[r] == scalar_values[r]
+                            && then.immediate[r] == scalar_immediate[r]
+                            && then.computed[r] == scalar_computed[r]
+                            && then.from_buffer[r] == scalar_from_buffer[r]
+                            && then.unknown[r] == scalar_unknown[r];
+                        if !same {
+                            let materialize = |computed: Option<Value>,
+                                               immediate: Option<u32>,
+                                               values: Option<(u8, u32)>,
+                                               from_buffer: bool,
+                                               ir: &mut StageIr|
+                             -> Option<Value> {
+                                if let Some(value) = computed {
+                                    Some(value)
+                                } else if let Some(bits) = immediate {
+                                    Some(ir.push(Some(offset), Op::Constant(bits)))
+                                } else if let Some((slot, word)) = values {
+                                    Some(ir.push(
+                                        Some(offset),
+                                        if from_buffer {
+                                            Op::BufferLoad { slot, word }
+                                        } else {
+                                            Op::UniformConstant { slot, word }
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            };
+                            let then_value = materialize(
+                                then.computed[r],
+                                then.immediate[r],
+                                then.values[r],
+                                then.from_buffer[r],
+                                &mut ir,
+                            );
+                            let else_value = materialize(
+                                scalar_computed[r],
+                                scalar_immediate[r],
+                                scalar_values[r],
+                                scalar_from_buffer[r],
+                                &mut ir,
+                            );
+                            match (then_value, else_value) {
+                                (Some(then_value), Some(else_value)) => {
+                                    // frame is the alternate-arm frame:
+                                    // invert == !original invert, so the
+                                    // then condition is pred != 0 exactly
+                                    // when frame.invert is set. LaneSelect
+                                    // (p, a, b) emits (p != 0) ? b : a.
+                                    let merged = if frame.invert {
+                                        Op::LaneSelect(frame.predicate, else_value, then_value)
+                                    } else {
+                                        Op::LaneSelect(frame.predicate, then_value, else_value)
+                                    };
+                                    scalar_computed[r] = Some(ir.push(Some(offset), merged));
+                                    scalar_values[r] = None;
+                                    scalar_immediate[r] = None;
+                                    scalar_from_buffer[r] = false;
+                                    scalar_unknown[r] = false;
+                                }
+                                _ => {
+                                    return Err(CompileError::Verify {
+                                        offset,
+                                        reason: "V70 diamond join merges incompatible scalar definitions",
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    scalar_pending[r] = pending;
+                    // Descriptor lifetime joins conservatively.
+                    if then.desc_consumed[r] != pre.desc_consumed[r]
+                        && desc_consumed[r] == pre.desc_consumed[r]
+                    {
+                        desc_consumed[r] = then.desc_consumed[r];
+                    }
+                    if then.live_slot[r] != pre.live_slot[r] && live_slot[r] == pre.live_slot[r] {
+                        live_slot[r] = then.live_slot[r];
+                    } else if then.live_slot[r] != pre.live_slot[r]
+                        && live_slot[r] != pre.live_slot[r]
+                        && then.live_slot[r] != live_slot[r]
+                    {
+                        live_slot[r] = None;
+                    }
+                    if then.live_texture[r] != pre.live_texture[r]
+                        && live_texture[r] == pre.live_texture[r]
+                    {
+                        live_texture[r] = then.live_texture[r];
+                    } else if then.live_texture[r] != pre.live_texture[r]
+                        && live_texture[r] != pre.live_texture[r]
+                        && then.live_texture[r] != live_texture[r]
+                    {
+                        live_texture[r] = None;
+                    }
+                    if then.vgpr_last_write[r] != pre.vgpr_last_write[r]
+                        && vgpr_last_write[r] == pre.vgpr_last_write[r]
+                    {
+                        vgpr_last_write[r] = then.vgpr_last_write[r];
+                    } else if then.vgpr_last_write[r] != pre.vgpr_last_write[r]
+                        && vgpr_last_write[r] != pre.vgpr_last_write[r]
+                    {
+                        vgpr_last_write[r] = then.vgpr_last_write[r].max(vgpr_last_write[r]);
+                    }
+                }
+                for p in 0..53 {
+                    let pre_pair = (
+                        diamond.pre.saved_exec[p],
+                        diamond.pre.mask_pair_predicate[p],
+                    );
+                    let then_pair = (
+                        diamond.then.saved_exec[p],
+                        diamond.then.mask_pair_predicate[p],
+                    );
+                    let else_pair = (saved_exec[p], mask_pair_predicate[p]);
+                    if then_pair != pre_pair && else_pair == pre_pair {
+                        saved_exec[p] = then_pair.0;
+                        mask_pair_predicate[p] = then_pair.1;
+                    } else if then_pair != pre_pair
+                        && else_pair != pre_pair
+                        && then_pair != else_pair
+                    {
+                        saved_exec[p] = false;
+                        mask_pair_predicate[p] = None;
+                    }
+                }
+                // Predicate-carrying state: one-sided changes keep the
+                // changed side; two-sided changes select (they are
+                // Values) or drop to unknown (last_cmp_sdst is not).
+                let merge_predicate = |pre: Option<Value>,
+                                       then: Option<Value>,
+                                       else_: Option<Value>,
+                                       ir: &mut StageIr|
+                 -> Option<Value> {
+                    if then != pre && else_ == pre {
+                        then
+                    } else if then != pre && else_ != pre && then != else_ {
+                        match (then, else_) {
+                            (Some(then_value), Some(else_value)) => {
+                                let merged = if frame.invert {
+                                    Op::LaneSelect(frame.predicate, else_value, then_value)
+                                } else {
+                                    Op::LaneSelect(frame.predicate, then_value, else_value)
+                                };
+                                Some(ir.push(Some(offset), merged))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        else_
+                    }
+                };
+                scc_value = merge_predicate(
+                    diamond.pre.scc_value,
+                    diamond.then.scc_value,
+                    scc_value,
+                    &mut ir,
+                );
+                lane_vcc = merge_predicate(
+                    diamond.pre.lane_vcc,
+                    diamond.then.lane_vcc,
+                    lane_vcc,
+                    &mut ir,
+                );
+                if diamond.then.last_cmp_sdst != diamond.pre.last_cmp_sdst
+                    && last_cmp_sdst == diamond.pre.last_cmp_sdst
+                {
+                    last_cmp_sdst = diamond.then.last_cmp_sdst;
+                } else if diamond.then.last_cmp_sdst != diamond.pre.last_cmp_sdst
+                    && last_cmp_sdst != diamond.pre.last_cmp_sdst
+                    && diamond.then.last_cmp_sdst != last_cmp_sdst
+                {
+                    last_cmp_sdst = None;
+                }
+                exec_expanded = diamond.then.exec_expanded || exec_expanded;
             }
         }
         let error = |reason| CompileError::Verify { offset, reason };
@@ -679,6 +978,8 @@ fn lift(
                     written: [false; 256],
                     invert: false,
                 });
+                frame_snapshots.push(scalar_snapshot!());
+                diamond_arms.push(None);
             }
             // AND(original EXEC, WQM(original EXEC)) == original EXEC.
             // Only a proven restore is legal in this per-fragment backend.
@@ -877,6 +1178,8 @@ fn lift(
                         written: [false; 256],
                         invert,
                     });
+                    frame_snapshots.push(scalar_snapshot!());
+                    diamond_arms.push(None);
                 }
             }
             Instruction::BranchSccZero { target } | Instruction::BranchSccNonzero { target } => {
@@ -967,6 +1270,8 @@ fn lift(
                         written: [false; 256],
                         invert,
                     });
+                    frame_snapshots.push(scalar_snapshot!());
+                    diamond_arms.push(None);
                 }
             }
             Instruction::NativeMaskLogic {
@@ -3951,6 +4256,8 @@ fn lift(
                 if target <= offset {
                     return Err(error("V70 backward unconditional branch is unsupported"));
                 }
+                // pc already points past this branch.
+                let next_offset = decoded.get(pc).map(|n| n.offset);
                 if exec_frames.last().is_some_and(|f| f.target == target) {
                     // Fallthrough into the join: the enclosing frame merge
                     // at the target decides the values.
@@ -3963,6 +4270,74 @@ fn lift(
                         written: [false; 256],
                         invert: false,
                     });
+                    frame_snapshots.push(scalar_snapshot!());
+                    diamond_arms.push(None);
+                } else if next_offset == Some(target) {
+                    // V77-D: an unconditional branch to the immediately
+                    // following instruction inside a divergent region is
+                    // a no-op for every lane; fallthrough models it.
+                } else if exec_frames.last().is_some_and(|f| {
+                    next_offset == Some(f.target)
+                        && target > f.target
+                        && decoded.iter().any(|n| n.offset == target)
+                        && loop_stack.is_empty()
+                        && exec_predicate.is_none()
+                        && !pending_interp.iter().any(|p| p.get().is_some())
+                        && !loop_backedge.contains_key(&f.target)
+                        && exec_frames[..exec_frames.len() - 1]
+                            .iter()
+                            .all(|parent| parent.target < f.target || parent.target > target)
+                }) {
+                    // V77-D forward diamond (the guest shape at byte
+                    // 0xa0 of the captured slot86 pixel shader: a
+                    // per-lane conditional branch over the then arm to
+                    // the alternate arm, the then arm ends with
+                    // s_branch to the join past the alternate arm).
+                    // The innermost frame's target is the alternate
+                    // arm, which starts at the next instruction. Turn
+                    // the frame into the alternate arm's frame: merge
+                    // the then arm against the pre-branch values now,
+                    // restart VGPR and scalar state from the
+                    // pre-branch snapshot, and merge both arms at the
+                    // join (VGPR selects there, scalar join above).
+                    let frame = exec_frames.last_mut().unwrap();
+                    let pre = *frame_snapshots.last().unwrap();
+                    let then_state = scalar_snapshot!();
+                    let mut then_merged = registers;
+                    for r in 0..256 {
+                        if frame.written[r] {
+                            if let (Some(new_value), Some(old_value)) =
+                                (registers[r], frame.saved[r])
+                            {
+                                let merged = if frame.invert {
+                                    Op::LaneSelect(frame.predicate, new_value, old_value)
+                                } else {
+                                    Op::LaneSelect(frame.predicate, old_value, new_value)
+                                };
+                                then_merged[r] = Some(ir.push(Some(offset), merged));
+                            }
+                        }
+                    }
+                    let saved_pre = frame.saved;
+                    frame.invert = !frame.invert;
+                    frame.target = target;
+                    frame.saved = then_merged;
+                    // frame.written already holds the then-arm writes;
+                    // alternate-arm writes accumulate into it from here.
+                    *diamond_arms.last_mut().unwrap() = Some(DiamondArm {
+                        pre,
+                        then: then_state,
+                    });
+                    registers = saved_pre;
+                    restore_scalar_snapshot!(pre);
+                } else if exec_frames
+                    .last()
+                    .is_some_and(|f| next_offset == Some(f.target) && target > f.target)
+                    && !decoded.iter().any(|n| n.offset == target)
+                {
+                    return Err(error(
+                        "V70 unconditional branch target is not an instruction boundary",
+                    ));
                 } else {
                     return Err(error("V70 unconditional branch crosses a divergent region"));
                 }

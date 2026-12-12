@@ -52,25 +52,42 @@ fn request(
     let input = w(b, 48) as usize;
     let mem = options & (1 << 22) != 0;
     let zlib = options & 1 != 0;
-    // PAGE_DESTINATION (bit 21), BCPack (bits 1-4) and any nonzero
-    // intermediate_size (offset 52) are unsupported here: they fall into
-    // this gate and the caller queues them as Command::Failed, completed
-    // in order through the next status marker at drain.
-    if options & !((1u64 << 22) | 1) != 0 || w(b, 52) != 0 {
+    // BCPack format number in bits 1-4 (0: none).
+    let bcpack = ((options >> 1) & 0xf) as u8;
+    // The buffer between a zlib stage and a BCPack stage (offset 52);
+    // it has no meaning for a single-stage request.
+    let intermediate = if zlib && bcpack != 0 {
+        w(b, 52) as usize
+    } else {
+        0
+    };
+    // PAGE_DESTINATION (bit 21) and any option bit outside the zlib /
+    // BCPack / memory-source set are unsupported here: they fall into
+    // this gate and the caller queues them as Command::Failed,
+    // completed in order through the next status marker at drain.
+    // BCPack formats with no decoder (2 and 8-15) take the same path.
+    if options & !((1u64 << 22) | 1 | (0xfu64 << 1)) != 0
+        || !matches!(bcpack, 0 | 1 | 3 | 4 | 5 | 6 | 7)
+    {
         return Err(NOT_IMPL);
     }
+    // The destination is deliberately not validated here: the guest
+    // maps it only in its own Submit path, after enqueueing. Mapping
+    // and range checks happen at execute time (`write_output`, and the
+    // drain's range check), so a request whose destination is mapped
+    // by Submit time succeeds instead of failing at enqueue.
     if mem != lane.memory_source
         || q(b, 16) != 0
         || !(1..=MAX_COPY).contains(&input)
         || !(1..=MAX_COPY).contains(&output)
-        || (!zlib && input != output)
+        || intermediate > MAX_COPY
+        // A plain copy must fit its destination; a shorter source is a
+        // successful short copy (the tail stays unwritten). Compressed
+        // requests relate input to output through their stages instead.
+        || (!zlib && bcpack == 0 && input > output)
         || (mem && offset != 0)
         || offset.checked_add(input as u64).is_none()
         || lane.bytes > MAX_BYTES - PENDING_REQUEST_BYTES
-        || !range_free(f, destination, output as u64)
-        || memory
-            .validate_access(destination, output, "write")
-            .is_err()
     {
         return Err(CIV_INVALIDARG);
     }
@@ -94,7 +111,7 @@ fn request(
     };
     if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some() {
         eprintln!(
-            "[DS-REQUEST] memory={mem} zlib={zlib} offset={offset:#x} input={input} output={output}"
+            "[DS-REQUEST] memory={mem} zlib={zlib} bcpack={bcpack} intermediate={intermediate} offset={offset:#x} input={input} output={output}"
         );
     }
     Ok(Transfer {
@@ -103,6 +120,8 @@ fn request(
         input,
         output,
         zlib,
+        bcpack,
+        intermediate,
         tag: q(b, 56),
     })
 }
@@ -442,12 +461,14 @@ fn ds_status_poll_out_of_range_index_completes_with_invalidarg() {
     assert_eq!(f.storage_batch.queues[&3].commands.len(), 1);
 }
 
-/// PAGE_DESTINATION and BCPack requests classify as NOT_IMPL at
-/// enqueue; the caller queues them as failed commands that complete
-/// (as failures) through the next status marker at drain.
+/// PAGE_DESTINATION requests classify as NOT_IMPL at enqueue; the
+/// caller queues them as failed commands that complete (as failures)
+/// through the next status marker at drain. BCPack requests (bits 1-4)
+/// enqueue normally and decode at execute; only the formats with no
+/// decoder (2 and 8-15) stay NOT_IMPL.
 #[cfg(test)]
 #[test]
-fn ds_page_and_bcpack_requests_are_not_impl_at_enqueue() {
+fn ds_page_requests_are_not_impl_and_bcpack_requests_enqueue() {
     let service = super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0)));
     let mut f = Factory::default();
     let mut memory = GuestMemory::new();
@@ -481,11 +502,74 @@ fn ds_page_and_bcpack_requests_are_not_impl_at_enqueue() {
         request(&mut f, &memory, &service, 9, &req((1 << 21) | (1 << 22))).err(),
         Some(NOT_IMPL)
     );
+    // BC7 BCPack from memory source enqueues with its format recorded.
+    let bc7 = request(&mut f, &memory, &service, 9, &req((7 << 1) | (1 << 22)))
+        .expect("bcpack request enqueues");
+    assert_eq!(bc7.bcpack, 7);
+    assert!(!bc7.zlib);
+    // BC2 has no decoder here, and format 9 is not a BC format at all.
     assert_eq!(
-        request(&mut f, &memory, &service, 9, &req((7 << 1) | (1 << 22))).err(),
+        request(&mut f, &memory, &service, 9, &req((2 << 1) | (1 << 22))).err(),
         Some(NOT_IMPL)
     );
+    assert_eq!(
+        request(&mut f, &memory, &service, 9, &req((9 << 1) | (1 << 22))).err(),
+        Some(NOT_IMPL)
+    );
+    // zlib+BCPack carries the intermediate size through.
+    let mut chained = req(1 | (4 << 1) | (1 << 22));
+    chained[52..56].copy_from_slice(&123u32.to_le_bytes());
+    let chained = request(&mut f, &memory, &service, 9, &chained).expect("chained request");
+    assert_eq!((chained.zlib, chained.bcpack, chained.intermediate), (true, 4, 123));
     assert!(request(&mut f, &memory, &service, 9, &req(1 << 22)).is_ok());
+}
+
+/// A plain copy shorter than its destination enqueues (and copies only
+/// the source bytes at execute); a plain source larger than the
+/// destination is E_INVALIDARG. Destination mapping is not checked at
+/// enqueue: a destination the guest has not mapped yet still enqueues.
+#[cfg(test)]
+#[test]
+fn ds_plain_short_copy_enqueues_and_long_copy_is_invalidarg() {
+    let service = super::super::ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+    let mut f = Factory::default();
+    let mut memory = GuestMemory::new();
+    let heap = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+    f.storage_batch.queues.insert(
+        9,
+        Lane {
+            refs: 1,
+            identity: UNKNOWN,
+            capacity: 8,
+            memory_source: true,
+            priority: 0,
+            name: 0,
+            options: 1,
+            closed: false,
+            bytes: 0,
+            first_failure: 0,
+            commands: VecDeque::new(),
+        },
+    );
+    let req = |input: u32, output: u32, destination: u64| {
+        let mut b = [0u8; 72];
+        b[0..8].copy_from_slice(&(1u64 << 22).to_le_bytes());
+        b[8..16].copy_from_slice(&destination.to_le_bytes());
+        b[24..28].copy_from_slice(&output.to_le_bytes());
+        b[32..40].copy_from_slice(&heap.to_le_bytes());
+        b[48..52].copy_from_slice(&input.to_le_bytes());
+        b
+    };
+    // input 4 < output 16: accepted.
+    assert!(request(&mut f, &memory, &service, 9, &req(4, 16, heap + 0x200)).is_ok());
+    // input 16 > output 4: E_INVALIDARG, not a silent truncation.
+    assert_eq!(
+        request(&mut f, &memory, &service, 9, &req(16, 4, heap + 0x200)).err(),
+        Some(CIV_INVALIDARG)
+    );
+    // Destination not yet mapped (the guest maps it at Submit): the
+    // request still enqueues; validation is deferred to execute.
+    assert!(request(&mut f, &memory, &service, 9, &req(4, 16, 0xdead_0000)).is_ok());
 }
 
 /// Query reports capacity-1 usable slots: the empty count is

@@ -1311,7 +1311,13 @@ fn verify_fixture(path: &Path) -> Result<&'static [u8], Box<dyn Error>> {
 }
 
 fn hex(digest: [u8; 32]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 15)] as char);
+    }
+    out
 }
 
 fn deadline_message(wall: Duration) -> String {
@@ -1400,9 +1406,21 @@ fn read_program_snapshot(file: &mut impl Read, budget: u64) -> Result<Vec<u8>, B
                 format!("execution denied: executable exceeds the {budget} byte budget").into(),
             );
         }
-        bytes
-            .try_reserve_exact(n)
-            .map_err(|_| "execution denied: cannot allocate executable snapshot")?;
+        // Grow geometrically (capped at the budget) instead of reserving
+        // exactly one chunk at a time, which reallocates and recopies the
+        // whole snapshot on every chunk.
+        let needed = bytes.len() + n;
+        if bytes.capacity() < needed {
+            let budget_usize = usize::try_from(budget).unwrap_or(usize::MAX);
+            let target = bytes
+                .len()
+                .saturating_mul(2)
+                .max(needed)
+                .min(budget_usize.max(needed));
+            bytes
+                .try_reserve_exact(target - bytes.len())
+                .map_err(|_| "execution denied: cannot allocate executable snapshot")?;
+        }
         bytes.extend_from_slice(&chunk[..n]);
     }
     Ok(bytes)
@@ -1499,9 +1517,10 @@ fn auto_package_paths(
         .map(|name| name.to_ascii_lowercase())
         .collect();
     let mut modules: Vec<String> = Vec::new();
+    let program_lower = program_name.to_ascii_lowercase();
     for entry in &entries {
         let lower = entry.module.to_ascii_lowercase();
-        if lower == program_name.to_ascii_lowercase()
+        if lower == program_lower
             || explicit.contains(&lower)
             || modules
                 .iter()
@@ -1638,22 +1657,32 @@ fn run_program(
         // Mirror the xenora-pe-session line protocol
         // (crates/cli/src/bin/xenora-pe-session/host_output.rs) on stdout:
         // one flushed line per presented frame, with the RGBA bytes as hex.
-        let observer: graphics::WindowFrameObserver =
-            Arc::new(|rgba: &[u8], width: usize, height: usize, sequence: u64| {
+        // Reused across frames: the previous form issued two write_all
+        // syscalls per pixel byte. The emitted line is byte-identical.
+        let scratch = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let observer: graphics::WindowFrameObserver = Arc::new(
+            move |rgba: &[u8], width: usize, height: usize, sequence: u64| {
                 let digest = Sha256::digest(rgba);
-                let mut stdout = std::io::stdout().lock();
+                let mut buf = scratch.lock().unwrap_or_else(|poison| poison.into_inner());
+                buf.clear();
                 let _ = write!(
-                    stdout,
+                    &mut buf,
                     "frame {sequence} width={width} height={height} sha256={digest:x} rgba="
                 );
                 const HEX: &[u8; 16] = b"0123456789abcdef";
-                for byte in rgba {
-                    let _ = stdout
-                        .write_all(&[HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]);
+                if let Some(extra) = rgba.len().checked_mul(2) {
+                    buf.reserve(extra);
                 }
-                let _ = writeln!(stdout);
+                for byte in rgba {
+                    buf.push(HEX[usize::from(byte >> 4)]);
+                    buf.push(HEX[usize::from(byte & 15)]);
+                }
+                buf.push(b'\n');
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(&buf);
                 let _ = stdout.flush();
-            });
+            },
+        );
         return run_program_inner(&options, steps, wall, reporter, Some(observer), None);
     }
     run_program_inner(&options, steps, wall, reporter, None, None)
@@ -2030,7 +2059,8 @@ fn run_program_inner(
                 entered |= matches!(event, StartupEvent::Entering { .. });
                 reporter.observed(&event);
                 if options.trace {
-                    eprintln!("{}", startup_line(&event));
+                    let mut stderr = std::io::stderr().lock();
+                    write_startup_line(&mut stderr, &event);
                 }
             },
         )
@@ -2376,32 +2406,46 @@ fn report_package_startup_stages(reporter: &Reporter, tls_completed: bool) {
 }
 
 fn trace_startup(event: StartupEvent) {
-    println!("{}", startup_line(&event));
+    let mut stdout = std::io::stdout().lock();
+    write_startup_line(&mut stdout, &event);
 }
 
-fn startup_line(event: &StartupEvent) -> String {
+/// Write one trace line directly to `out` instead of building a String and
+/// formatting it a second time. The bytes written are unchanged.
+fn write_startup_line(out: &mut impl Write, event: &StartupEvent) {
     match event {
         StartupEvent::Parsed {
             sections,
             entry_rva,
-        } => format!("trace stage=parsed sections={sections} entry_rva={entry_rva:#x}"),
+        } => {
+            let _ = writeln!(
+                out,
+                "trace stage=parsed sections={sections} entry_rva={entry_rva:#x}"
+            );
+        }
         StartupEvent::Mapped { entry_va } => {
-            format!("trace stage=mapped base={IMAGE_BASE:#x} entry_va={entry_va:#x}")
+            let _ = writeln!(
+                out,
+                "trace stage=mapped base={IMAGE_BASE:#x} entry_va={entry_va:#x}"
+            );
         }
         StartupEvent::Relocated { applied_dir64 } => {
-            format!("trace stage=relocated dir64_applied={applied_dir64}")
+            let _ = writeln!(out, "trace stage=relocated dir64_applied={applied_dir64}");
         }
         StartupEvent::ImportsBound { count } => {
-            format!("trace stage=imports_bound bound_imports={count}")
+            let _ = writeln!(out, "trace stage=imports_bound bound_imports={count}");
         }
         StartupEvent::TlsCompleted {
             callbacks,
             native_steps,
-        } => format!(
-            "trace stage=tls_completed tls_callbacks={callbacks} native_steps={native_steps}"
-        ),
+        } => {
+            let _ = writeln!(
+                out,
+                "trace stage=tls_completed tls_callbacks={callbacks} native_steps={native_steps}"
+            );
+        }
         StartupEvent::Entering { step_limit } => {
-            format!("trace stage=entry step_limit={step_limit}")
+            let _ = writeln!(out, "trace stage=entry step_limit={step_limit}");
         }
     }
 }

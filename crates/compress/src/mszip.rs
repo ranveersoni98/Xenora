@@ -178,7 +178,16 @@ const DIST_EXTRA: [u32; 30] = [
     13,
 ];
 
-fn fixed_tables() -> Result<(Huffman, Huffman)> {
+fn fixed_tables() -> Result<(&'static Huffman, &'static Huffman)> {
+    static TABLES: std::sync::OnceLock<(Huffman, Huffman)> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        let (literal, distance) = build_fixed_tables().unwrap();
+        (literal, distance)
+    });
+    Ok((&tables.0, &tables.1))
+}
+
+fn build_fixed_tables() -> Result<(Huffman, Huffman)> {
     let mut lit = [0u8; 288];
     for (index, item) in lit.iter_mut().enumerate() {
         *item = match index {
@@ -240,20 +249,26 @@ fn inflate_codes(
                     copy_match(out, expected, distance, length)?;
                 } else {
                     // MSZIP permits the match to reach into the preceding
-                    // block/dictionary. Resolve those leading bytes through a
-                    // temporary concatenated view. Appending to that view also
-                    // implements overlap inside the match itself.
-                    let mut joined = Vec::with_capacity(dictionary.len() + out.len() + length);
-                    joined.extend_from_slice(dictionary);
-                    joined.extend_from_slice(out);
-                    for _ in 0..length {
-                        if distance > joined.len() {
-                            return Err(CompressError::Corrupt);
-                        }
-                        let byte = joined[joined.len() - distance];
-                        joined.push(byte);
+                    // block/dictionary. Resolve the virtual history
+                    // (dictionary ++ out, growing with the match itself)
+                    // through a stack buffer instead of allocating a
+                    // concatenated copy per match.
+                    let base = dictionary.len() + out.len();
+                    if distance > base {
+                        return Err(CompressError::Corrupt);
                     }
-                    out.extend_from_slice(&joined[dictionary.len() + out.len()..]);
+                    let mut staged = [0u8; 258];
+                    for index in 0..length {
+                        let virtual_pos = base - distance + index;
+                        staged[index] = if virtual_pos < dictionary.len() {
+                            dictionary[virtual_pos]
+                        } else if virtual_pos < base {
+                            out[virtual_pos - dictionary.len()]
+                        } else {
+                            staged[virtual_pos - base]
+                        };
+                    }
+                    out.extend_from_slice(&staged[..length]);
                 }
             }
             _ => return Err(CompressError::Corrupt),
@@ -296,7 +311,7 @@ pub fn inflate(input: &[u8], expected: usize, dictionary: &[u8]) -> Result<(Vec<
             }
             1 => {
                 let (lit, dist) = fixed_tables()?;
-                inflate_codes(&mut bits, &lit, &dist, expected, dictionary, &mut out)?;
+                inflate_codes(&mut bits, lit, dist, expected, dictionary, &mut out)?;
             }
             2 => {
                 let hlit = bits.bits(5)? as usize + 257;

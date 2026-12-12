@@ -683,49 +683,52 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     }
 
     const MUBUF_OPCODE_MASK: u32 = 0xfffc_0000;
-    let load_width = [
-        (0xe020_0000, BufferLoadWidth::U8, "buffer_load_ubyte"),
-        (0xe024_0000, BufferLoadWidth::S8, "buffer_load_sbyte"),
-        (0xe028_0000, BufferLoadWidth::U16, "buffer_load_ushort"),
-        (0xe02c_0000, BufferLoadWidth::S16, "buffer_load_sshort"),
-        (0xe030_0000, BufferLoadWidth::Dword, "buffer_load_dword"),
-    ]
-    .into_iter()
-    .find(|(bits, _, _)| first & MUBUF_OPCODE_MASK == *bits);
-    if let Some((_, width, mnemonic)) = load_width {
-        let len = 8;
-        let second = word(bytes, len)?;
-        let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
-        return Ok((
-            Instruction::BufferLoad {
-                data,
-                index,
-                resource,
-                width,
-            },
-            len,
-        ));
-    }
-    let store_width = [
-        (0xe060_0000, BufferStoreWidth::Byte, "buffer_store_byte"),
-        (0xe068_0000, BufferStoreWidth::Short, "buffer_store_short"),
-        (0xe070_0000, BufferStoreWidth::Dword, "buffer_store_dword"),
-    ]
-    .into_iter()
-    .find(|(bits, _, _)| first & MUBUF_OPCODE_MASK == *bits);
-    if let Some((_, width, mnemonic)) = store_width {
-        let len = 8;
-        let second = word(bytes, len)?;
-        let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
-        return Ok((
-            Instruction::BufferStore {
-                data,
-                index,
-                resource,
-                width,
-            },
-            len,
-        ));
+    // MUBUF encodings only (111000); other families skip the width scans (larp gfx10 top-bits dispatch).
+    if first >> 26 == 0x38 {
+        let load_width = [
+            (0xe020_0000, BufferLoadWidth::U8, "buffer_load_ubyte"),
+            (0xe024_0000, BufferLoadWidth::S8, "buffer_load_sbyte"),
+            (0xe028_0000, BufferLoadWidth::U16, "buffer_load_ushort"),
+            (0xe02c_0000, BufferLoadWidth::S16, "buffer_load_sshort"),
+            (0xe030_0000, BufferLoadWidth::Dword, "buffer_load_dword"),
+        ]
+        .into_iter()
+        .find(|(bits, _, _)| first & MUBUF_OPCODE_MASK == *bits);
+        if let Some((_, width, mnemonic)) = load_width {
+            let len = 8;
+            let second = word(bytes, len)?;
+            let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
+            return Ok((
+                Instruction::BufferLoad {
+                    data,
+                    index,
+                    resource,
+                    width,
+                },
+                len,
+            ));
+        }
+        let store_width = [
+            (0xe060_0000, BufferStoreWidth::Byte, "buffer_store_byte"),
+            (0xe068_0000, BufferStoreWidth::Short, "buffer_store_short"),
+            (0xe070_0000, BufferStoreWidth::Dword, "buffer_store_dword"),
+        ]
+        .into_iter()
+        .find(|(bits, _, _)| first & MUBUF_OPCODE_MASK == *bits);
+        if let Some((_, width, mnemonic)) = store_width {
+            let len = 8;
+            let second = word(bytes, len)?;
+            let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
+            return Ok((
+                Instruction::BufferStore {
+                    data,
+                    index,
+                    resource,
+                    width,
+                },
+                len,
+            ));
+        }
     }
     if let Some(native) = phoenix_v17_decode(first, bytes)? {
         return Ok(native);
@@ -736,217 +739,222 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some(native) = phoenix_v15_decode(first, bytes)? {
         return Ok(native);
     }
-    for (opcode, dwords, store) in [
-        (BUFFER_LOAD_DWORDX2, 2_u8, false),
-        (BUFFER_LOAD_DWORDX4, 4, false),
-        (BUFFER_STORE_DWORDX2, 2, true),
-        (BUFFER_STORE_DWORDX4, 4, true),
-    ] {
-        if opcode.matches(first) {
-            let len = opcode.byte_len();
-            let second = word(bytes, len)?;
-            let mnemonic = if store {
-                if dwords == 2 {
-                    "buffer_store_dwordx2"
+    if first >> 26 == 0x38 {
+        for (opcode, dwords, store) in [
+            (BUFFER_LOAD_DWORDX2, 2_u8, false),
+            (BUFFER_LOAD_DWORDX4, 4, false),
+            (BUFFER_STORE_DWORDX2, 2, true),
+            (BUFFER_STORE_DWORDX4, 4, true),
+        ] {
+            if opcode.matches(first) {
+                let len = opcode.byte_len();
+                let second = word(bytes, len)?;
+                let mnemonic = if store {
+                    if dwords == 2 {
+                        "buffer_store_dwordx2"
+                    } else {
+                        "buffer_store_dwordx4"
+                    }
+                } else if dwords == 2 {
+                    "buffer_load_dwordx2"
                 } else {
-                    "buffer_store_dwordx4"
+                    "buffer_load_dwordx4"
+                };
+                let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
+                // RDNA 2 ISA §3.6.4: operations using VGPR pairs have no
+                // alignment restrictions, and §3.6.1 requires only that the
+                // whole destination span (VDST..VDST+3 for DWORDX4) be in
+                // range. Multiword loads therefore admit any data register
+                // with an in-range span; stores remain aligned in this subset.
+                if (store && !data.is_multiple_of(dwords)) || data.checked_add(dwords - 1).is_none()
+                {
+                    return Err(unsupported(
+                        mnemonic,
+                        "expected an aligned consecutive VGPR range",
+                    ));
                 }
-            } else if dwords == 2 {
-                "buffer_load_dwordx2"
-            } else {
-                "buffer_load_dwordx4"
-            };
-            let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
-            // RDNA 2 ISA §3.6.4: operations using VGPR pairs have no
-            // alignment restrictions, and §3.6.1 requires only that the
-            // whole destination span (VDST..VDST+3 for DWORDX4) be in
-            // range. Multiword loads therefore admit any data register
-            // with an in-range span; stores remain aligned in this subset.
-            if (store && !data.is_multiple_of(dwords)) || data.checked_add(dwords - 1).is_none() {
-                return Err(unsupported(
-                    mnemonic,
-                    "expected an aligned consecutive VGPR range",
-                ));
+                let instruction = match (store, dwords) {
+                    (false, 2) => Instruction::BufferLoad {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::Dwordx2,
+                    },
+                    (false, _) => Instruction::BufferLoad {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::Dwordx4,
+                    },
+                    (true, 2) => Instruction::BufferStore {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Dwordx2,
+                    },
+                    (true, _) => Instruction::BufferStore {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Dwordx4,
+                    },
+                };
+                return Ok((instruction, len));
             }
-            let instruction = match (store, dwords) {
-                (false, 2) => Instruction::BufferLoad {
-                    data,
-                    index,
-                    resource,
-                    width: BufferLoadWidth::Dwordx2,
-                },
-                (false, _) => Instruction::BufferLoad {
-                    data,
-                    index,
-                    resource,
-                    width: BufferLoadWidth::Dwordx4,
-                },
-                (true, 2) => Instruction::BufferStore {
-                    data,
-                    index,
-                    resource,
-                    width: BufferStoreWidth::Dwordx2,
-                },
-                (true, _) => Instruction::BufferStore {
-                    data,
-                    index,
-                    resource,
-                    width: BufferStoreWidth::Dwordx4,
-                },
-            };
-            return Ok((instruction, len));
         }
-    }
-    for (opcode, cmpswap) in [(BUFFER_ATOMIC_CMPSWAP, true), (BUFFER_ATOMIC_ADD, false)] {
-        if opcode.matches(first) {
-            let len = opcode.byte_len();
-            let second = word(bytes, len)?;
-            let mnemonic = if cmpswap {
-                "buffer_atomic_cmpswap"
-            } else {
-                "buffer_atomic_add"
-            };
-            let (data, index, resource, returning) =
-                buffer_operands(first, second, mnemonic, true)?;
-            if cmpswap && (!data.is_multiple_of(2) || data == u8::MAX) {
-                return Err(unsupported(
-                    mnemonic,
-                    "expected an even consecutive VGPR pair",
-                ));
+        for (opcode, cmpswap) in [(BUFFER_ATOMIC_CMPSWAP, true), (BUFFER_ATOMIC_ADD, false)] {
+            if opcode.matches(first) {
+                let len = opcode.byte_len();
+                let second = word(bytes, len)?;
+                let mnemonic = if cmpswap {
+                    "buffer_atomic_cmpswap"
+                } else {
+                    "buffer_atomic_add"
+                };
+                let (data, index, resource, returning) =
+                    buffer_operands(first, second, mnemonic, true)?;
+                if cmpswap && (!data.is_multiple_of(2) || data == u8::MAX) {
+                    return Err(unsupported(
+                        mnemonic,
+                        "expected an even consecutive VGPR pair",
+                    ));
+                }
+                let instruction = if cmpswap {
+                    Instruction::BufferAtomicCmpSwap {
+                        data,
+                        index,
+                        resource,
+                        returning,
+                    }
+                } else {
+                    Instruction::BufferAtomicAdd {
+                        data,
+                        index,
+                        resource,
+                        returning,
+                    }
+                };
+                return Ok((instruction, len));
             }
-            let instruction = if cmpswap {
-                Instruction::BufferAtomicCmpSwap {
-                    data,
-                    index,
-                    resource,
-                    returning,
-                }
-            } else {
-                Instruction::BufferAtomicAdd {
-                    data,
-                    index,
-                    resource,
-                    returning,
-                }
-            };
-            return Ok((instruction, len));
         }
     }
-    for (opcode, global, load, dwords) in [
-        (FLAT_LOAD_DWORD, false, true, 1_u8),
-        (FLAT_LOAD_DWORDX4, false, true, 4),
-        (FLAT_STORE_DWORD, false, false, 1),
-        (FLAT_STORE_DWORDX4, false, false, 4),
-        (GLOBAL_LOAD_DWORD, true, true, 1),
-        (GLOBAL_LOAD_DWORDX4, true, true, 4),
-        (GLOBAL_STORE_DWORD, true, false, 1),
-        (GLOBAL_STORE_DWORDX4, true, false, 4),
-    ] {
-        if opcode.matches(first) {
-            let len = opcode.byte_len();
-            let second = word(bytes, len)?;
-            let mnemonic = match (global, load, dwords) {
-                (false, true, 1) => "flat_load_dword",
-                (false, true, _) => "flat_load_dwordx4",
-                (false, false, 1) => "flat_store_dword",
-                (false, false, _) => "flat_store_dwordx4",
-                (true, true, 1) => "global_load_dword",
-                (true, true, _) => "global_load_dwordx4",
-                (true, false, 1) => "global_store_dword",
-                (true, false, _) => "global_store_dwordx4",
-            };
-            let (data, addr) = flat_operands(first, second, mnemonic, load, dwords)?;
-            let instruction = match (global, load, dwords) {
-                (false, true, 1) => Instruction::FlatLoadDword { data, addr },
-                (false, true, _) => Instruction::FlatLoadDwordx4 { data, addr },
-                (false, false, 1) => Instruction::FlatStoreDword { data, addr },
-                (false, false, _) => Instruction::FlatStoreDwordx4 { data, addr },
-                (true, true, 1) => Instruction::GlobalLoadDword { data, addr },
-                (true, true, _) => Instruction::GlobalLoadDwordx4 { data, addr },
-                (true, false, 1) => Instruction::GlobalStoreDword { data, addr },
-                (true, false, _) => Instruction::GlobalStoreDwordx4 { data, addr },
-            };
-            return Ok((instruction, len));
+    if first >> 26 == 0x37 {
+        for (opcode, global, load, dwords) in [
+            (FLAT_LOAD_DWORD, false, true, 1_u8),
+            (FLAT_LOAD_DWORDX4, false, true, 4),
+            (FLAT_STORE_DWORD, false, false, 1),
+            (FLAT_STORE_DWORDX4, false, false, 4),
+            (GLOBAL_LOAD_DWORD, true, true, 1),
+            (GLOBAL_LOAD_DWORDX4, true, true, 4),
+            (GLOBAL_STORE_DWORD, true, false, 1),
+            (GLOBAL_STORE_DWORDX4, true, false, 4),
+        ] {
+            if opcode.matches(first) {
+                let len = opcode.byte_len();
+                let second = word(bytes, len)?;
+                let mnemonic = match (global, load, dwords) {
+                    (false, true, 1) => "flat_load_dword",
+                    (false, true, _) => "flat_load_dwordx4",
+                    (false, false, 1) => "flat_store_dword",
+                    (false, false, _) => "flat_store_dwordx4",
+                    (true, true, 1) => "global_load_dword",
+                    (true, true, _) => "global_load_dwordx4",
+                    (true, false, 1) => "global_store_dword",
+                    (true, false, _) => "global_store_dwordx4",
+                };
+                let (data, addr) = flat_operands(first, second, mnemonic, load, dwords)?;
+                let instruction = match (global, load, dwords) {
+                    (false, true, 1) => Instruction::FlatLoadDword { data, addr },
+                    (false, true, _) => Instruction::FlatLoadDwordx4 { data, addr },
+                    (false, false, 1) => Instruction::FlatStoreDword { data, addr },
+                    (false, false, _) => Instruction::FlatStoreDwordx4 { data, addr },
+                    (true, true, 1) => Instruction::GlobalLoadDword { data, addr },
+                    (true, true, _) => Instruction::GlobalLoadDwordx4 { data, addr },
+                    (true, false, 1) => Instruction::GlobalStoreDword { data, addr },
+                    (true, false, _) => Instruction::GlobalStoreDwordx4 { data, addr },
+                };
+                return Ok((instruction, len));
+            }
         }
-    }
-    for (opcode, kind) in [
-        (SCRATCH_LOAD_UBYTE, 0_u8),
-        (SCRATCH_LOAD_SBYTE, 1),
-        (SCRATCH_LOAD_USHORT, 2),
-        (SCRATCH_LOAD_SSHORT, 3),
-    ] {
-        if opcode.matches(first) {
-            let len = opcode.byte_len();
-            let second = word(bytes, len)?;
-            let mnemonic = match kind {
-                0 => "scratch_load_ubyte",
-                1 => "scratch_load_sbyte",
-                2 => "scratch_load_ushort",
-                _ => "scratch_load_sshort",
-            };
-            let (data, addr, imm) = scratch_operands(first, second, mnemonic, true, 1)?;
-            let instruction = match kind {
-                0 => Instruction::ScratchLoadUbyte { data, addr, imm },
-                1 => Instruction::ScratchLoadSbyte { data, addr, imm },
-                2 => Instruction::ScratchLoadUshort { data, addr, imm },
-                _ => Instruction::ScratchLoadSshort { data, addr, imm },
-            };
-            return Ok((instruction, len));
+        for (opcode, kind) in [
+            (SCRATCH_LOAD_UBYTE, 0_u8),
+            (SCRATCH_LOAD_SBYTE, 1),
+            (SCRATCH_LOAD_USHORT, 2),
+            (SCRATCH_LOAD_SSHORT, 3),
+        ] {
+            if opcode.matches(first) {
+                let len = opcode.byte_len();
+                let second = word(bytes, len)?;
+                let mnemonic = match kind {
+                    0 => "scratch_load_ubyte",
+                    1 => "scratch_load_sbyte",
+                    2 => "scratch_load_ushort",
+                    _ => "scratch_load_sshort",
+                };
+                let (data, addr, imm) = scratch_operands(first, second, mnemonic, true, 1)?;
+                let instruction = match kind {
+                    0 => Instruction::ScratchLoadUbyte { data, addr, imm },
+                    1 => Instruction::ScratchLoadSbyte { data, addr, imm },
+                    2 => Instruction::ScratchLoadUshort { data, addr, imm },
+                    _ => Instruction::ScratchLoadSshort { data, addr, imm },
+                };
+                return Ok((instruction, len));
+            }
         }
-    }
-    for (opcode, short) in [(SCRATCH_STORE_BYTE, false), (SCRATCH_STORE_SHORT, true)] {
-        if opcode.matches(first) {
-            let len = opcode.byte_len();
-            let second = word(bytes, len)?;
-            let mnemonic = if short {
-                "scratch_store_short"
-            } else {
-                "scratch_store_byte"
-            };
-            let (data, addr, imm) = scratch_operands(first, second, mnemonic, false, 1)?;
-            let instruction = if short {
-                Instruction::ScratchStoreShort { data, addr, imm }
-            } else {
-                Instruction::ScratchStoreByte { data, addr, imm }
-            };
-            return Ok((instruction, len));
+        for (opcode, short) in [(SCRATCH_STORE_BYTE, false), (SCRATCH_STORE_SHORT, true)] {
+            if opcode.matches(first) {
+                let len = opcode.byte_len();
+                let second = word(bytes, len)?;
+                let mnemonic = if short {
+                    "scratch_store_short"
+                } else {
+                    "scratch_store_byte"
+                };
+                let (data, addr, imm) = scratch_operands(first, second, mnemonic, false, 1)?;
+                let instruction = if short {
+                    Instruction::ScratchStoreShort { data, addr, imm }
+                } else {
+                    Instruction::ScratchStoreByte { data, addr, imm }
+                };
+                return Ok((instruction, len));
+            }
         }
-    }
-    for (opcode, load, dwords) in [
-        (SCRATCH_LOAD_DWORD, true, 1_u8),
-        (SCRATCH_LOAD_DWORDX2, true, 2),
-        (SCRATCH_LOAD_DWORDX3, true, 3),
-        (SCRATCH_LOAD_DWORDX4, true, 4),
-        (SCRATCH_STORE_DWORD, false, 1),
-        (SCRATCH_STORE_DWORDX2, false, 2),
-        (SCRATCH_STORE_DWORDX3, false, 3),
-        (SCRATCH_STORE_DWORDX4, false, 4),
-    ] {
-        if opcode.matches(first) {
-            let len = opcode.byte_len();
-            let second = word(bytes, len)?;
-            let mnemonic = match (load, dwords) {
-                (true, 1) => "scratch_load_dword",
-                (true, 2) => "scratch_load_dwordx2",
-                (true, 3) => "scratch_load_dwordx3",
-                (true, _) => "scratch_load_dwordx4",
-                (false, 1) => "scratch_store_dword",
-                (false, 2) => "scratch_store_dwordx2",
-                (false, 3) => "scratch_store_dwordx3",
-                (false, _) => "scratch_store_dwordx4",
-            };
-            let (data, addr, imm) = scratch_operands(first, second, mnemonic, load, dwords)?;
-            let instruction = match (load, dwords) {
-                (true, 1) => Instruction::ScratchLoadDword { data, addr, imm },
-                (true, 2) => Instruction::ScratchLoadDwordx2 { data, addr, imm },
-                (true, 3) => Instruction::ScratchLoadDwordx3 { data, addr, imm },
-                (true, _) => Instruction::ScratchLoadDwordx4 { data, addr, imm },
-                (false, 1) => Instruction::ScratchStoreDword { data, addr, imm },
-                (false, 2) => Instruction::ScratchStoreDwordx2 { data, addr, imm },
-                (false, 3) => Instruction::ScratchStoreDwordx3 { data, addr, imm },
-                (false, _) => Instruction::ScratchStoreDwordx4 { data, addr, imm },
-            };
-            return Ok((instruction, len));
+        for (opcode, load, dwords) in [
+            (SCRATCH_LOAD_DWORD, true, 1_u8),
+            (SCRATCH_LOAD_DWORDX2, true, 2),
+            (SCRATCH_LOAD_DWORDX3, true, 3),
+            (SCRATCH_LOAD_DWORDX4, true, 4),
+            (SCRATCH_STORE_DWORD, false, 1),
+            (SCRATCH_STORE_DWORDX2, false, 2),
+            (SCRATCH_STORE_DWORDX3, false, 3),
+            (SCRATCH_STORE_DWORDX4, false, 4),
+        ] {
+            if opcode.matches(first) {
+                let len = opcode.byte_len();
+                let second = word(bytes, len)?;
+                let mnemonic = match (load, dwords) {
+                    (true, 1) => "scratch_load_dword",
+                    (true, 2) => "scratch_load_dwordx2",
+                    (true, 3) => "scratch_load_dwordx3",
+                    (true, _) => "scratch_load_dwordx4",
+                    (false, 1) => "scratch_store_dword",
+                    (false, 2) => "scratch_store_dwordx2",
+                    (false, 3) => "scratch_store_dwordx3",
+                    (false, _) => "scratch_store_dwordx4",
+                };
+                let (data, addr, imm) = scratch_operands(first, second, mnemonic, load, dwords)?;
+                let instruction = match (load, dwords) {
+                    (true, 1) => Instruction::ScratchLoadDword { data, addr, imm },
+                    (true, 2) => Instruction::ScratchLoadDwordx2 { data, addr, imm },
+                    (true, 3) => Instruction::ScratchLoadDwordx3 { data, addr, imm },
+                    (true, _) => Instruction::ScratchLoadDwordx4 { data, addr, imm },
+                    (false, 1) => Instruction::ScratchStoreDword { data, addr, imm },
+                    (false, 2) => Instruction::ScratchStoreDwordx2 { data, addr, imm },
+                    (false, 3) => Instruction::ScratchStoreDwordx3 { data, addr, imm },
+                    (false, _) => Instruction::ScratchStoreDwordx4 { data, addr, imm },
+                };
+                return Ok((instruction, len));
+            }
         }
     }
     // PHOENIX_FIRST_LIGHT_V14: observed GFX1030 forms, independently checked
@@ -954,7 +962,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some(native) = phoenix_v14_decode(first, bytes)? {
         return Ok(native);
     }
-    if EXP.matches(first) {
+    if first & 0xfc00_0000 == 0xf800_0000 && EXP.matches(first) {
         let len = EXP.byte_len();
         let sources = word(bytes, len)?.to_le_bytes();
         // RDNA 2 ISA Table 56. Match the four enable bits, compression,
@@ -989,7 +997,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         };
         return Ok((Instruction::Export { target, sources }, len));
     }
-    if let Some(op) = DataShareOp::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd800_0000, || {
+        DataShareOp::from_word(first)
+    }) {
         // Guide section 13.5.1: OFFSET0/OFFSET1 are the low bytes,
         // bit 16 is reserved clear, bit 17 is GDS (outside the LDS subset),
         // and the second word carries byte-wise VGPR operand fields.
@@ -1484,7 +1494,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         };
         return Ok((instruction, len));
     }
-    if let Some(op) = ImageSampleOp::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xf000_0000, || {
+        ImageSampleOp::from_word(first)
+    }) {
         // Non-NSA MIMG is two dwords; the form never takes a literal.
         let len = 8;
         let second = word(bytes, len)?;
@@ -1581,28 +1593,32 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             4,
         ));
     }
-    for (opcode, phase) in [
-        (V_INTERP_P1_F32, InterpolationPhase::First),
-        (V_INTERP_P2_F32, InterpolationPhase::Second),
-    ] {
-        if opcode.matches(first) {
-            return Ok((
-                Instruction::Interpolate {
-                    phase,
-                    dst: (first >> 18) as u8,
-                    coordinate: first as u8,
-                    attribute: ((first >> 10) & 0x3f) as u8,
-                    component: ((first >> 8) & 3) as u8,
-                },
-                opcode.byte_len(),
-            ));
+    if first & 0xfc00_0000 == 0xc800_0000 {
+        for (opcode, phase) in [
+            (V_INTERP_P1_F32, InterpolationPhase::First),
+            (V_INTERP_P2_F32, InterpolationPhase::Second),
+        ] {
+            if opcode.matches(first) {
+                return Ok((
+                    Instruction::Interpolate {
+                        phase,
+                        dst: (first >> 18) as u8,
+                        coordinate: first as u8,
+                        attribute: ((first >> 10) & 0x3f) as u8,
+                        component: ((first >> 8) & 3) as u8,
+                    },
+                    opcode.byte_len(),
+                ));
+            }
         }
     }
-    if V_MOV_B32.matches(first) {
+    if first & 0xfe00_0000 == 0x7e00_0000 && V_MOV_B32.matches(first) {
         return move_b32(first, bytes);
     }
     // AMD RDNA 2 ISA guide 13.3.2: VDST occupies bits 17–24 and SRC0 bits 0–8.
-    if let Some(op) = VectorUnaryOp::from_word(first) {
+    if let Some(op) = masked(first & 0xfe00_0000 == 0x7e00_0000, || {
+        VectorUnaryOp::from_word(first)
+    }) {
         let dst = (first >> 17) as u8;
         // The guide does not define how a binary32 rounding form reads an
         // integer inline constant (selectors 128-208), so they are refused.
@@ -1637,7 +1653,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let (src, len) = vector_src0(first, bytes, op.assembly_name())?;
         return Ok((Instruction::VectorUnary { op, dst, src }, len));
     }
-    if let Some(op) = VectorSwapOp::from_word(first) {
+    if let Some(op) = masked(first & 0xfe00_0000 == 0x7e00_0000, || {
+        VectorSwapOp::from_word(first)
+    }) {
         if first & 0x100 == 0 {
             return Err(unsupported(
                 op.assembly_name(),
@@ -1648,10 +1666,14 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let src = first as u8;
         return Ok((Instruction::VectorSwap { op, dst, src }, 4));
     }
-    if let Some(op) = VectorCompareOp::from_word(first) {
+    if let Some(op) = masked(first & 0xfe00_0000 == 0x7c00_0000, || {
+        VectorCompareOp::from_word(first)
+    }) {
         return vector_compare(op, first, bytes);
     }
-    if let Some(op) = VectorCompareVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorCompareVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         let sdst = first as u8;
         if sdst > VCC_LO {
@@ -1754,7 +1776,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             8,
         ));
     }
-    if let Some(op) = VectorCompareVop3PairOp::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorCompareVop3PairOp::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         let sdst = first as u8;
         if sdst > VCC_LO {
@@ -1780,55 +1804,81 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             8,
         ));
     }
-    if let Some(op) = VectorCndmaskVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorCndmaskVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return Ok((vop3_cndmask_vgpr(op, first, second)?, 8));
     }
-    if let Some(op) = VectorCarryVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorCarryVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return Ok((vop3sdst_carry_vcc(op, first, second)?, 8));
     }
-    if let Some(op) = VectorTernaryVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorTernaryVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return vop3_f32_ternary(op, first, second, bytes);
     }
-    if let Some(op) = VectorPackedOp::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xcc00_0000, || {
+        VectorPackedOp::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return vop3p_packed(op, first, second);
     }
-    if let Some(op) = VectorLdexpF16Vop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorLdexpF16Vop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return vop3_ldexp_f16(op, first, second, bytes);
     }
-    if let Some(op) = VectorPackF16Vop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorPackF16Vop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return vop3_pack_f16(op, first, second, bytes);
     }
-    if let Some(op) = VectorF16TernaryVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorF16TernaryVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return vop3_f16_ternary(op, first, second, bytes);
     }
-    if let Some(op) = VectorF16Vop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorF16Vop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return vop3_f16(op, first, second, bytes);
     }
-    if let Some(op) = VectorFloatAluVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorFloatAluVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return vop3_f32_legacy(op, first, second, bytes);
     }
-    if let Some(op) = VectorIntegerTernaryVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorIntegerTernaryVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return phoenix_v11_int3(op, first, second, bytes);
     }
-    if let Some(op) = VectorUnaryVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorUnaryVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return Ok((vop3_unary_vgpr(op, first, second)?, 8));
     }
-    if let Some(op) = VectorAluVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorAluVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         return Ok((vop3_vgpr2(op, first, second)?, 8));
     }
-    if let Some(op) = VectorMbcntOp::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorMbcntOp::from_word(first)
+    }) {
         // V_MBCNT_LO/HI_U32_B32 (guide 12.12, printed page 184): the count
         // reads ThreadPosition, never an implicit EXEC operand; a program
         // supplies the mask as SRC0 (ballot SGPR, `exec_lo`/`exec_hi`, or
@@ -1889,7 +1939,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             len,
         ));
     }
-    if let Some(op) = VectorBinaryVop3Op::from_word(first) {
+    if let Some(op) = masked(first & 0xfc00_0000 == 0xd400_0000, || {
+        VectorBinaryVop3Op::from_word(first)
+    }) {
         let second = word(bytes, 8)?;
         // PHOENIX_FIRST_LIGHT_V12: preserve the register class of integer operands.
         let x = second & 511;
@@ -1928,7 +1980,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             a.max(b),
         ));
     }
-    if let Some(op) = ScalarUnaryOp::from_word(first) {
+    if let Some(op) = masked(first & 0xff80_0000 == 0xbe80_0000, || {
+        ScalarUnaryOp::from_word(first)
+    }) {
         // SOP1: SSRC0 in bits 0-7, SDST in bits 16-22.
         let mnemonic = op.mnemonic();
         let dst = ((first >> 16) & 0x7f) as u8;
@@ -1959,7 +2013,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let (src, len) = scalar_source(first as u8, bytes, mnemonic)?;
         return Ok((Instruction::ScalarUnary { op, dst, src }, len));
     }
-    if let Some(op) = ScalarCompareOp::from_word(first) {
+    if let Some(op) = masked(first & 0xff80_0000 == 0xbf00_0000, || {
+        ScalarCompareOp::from_word(first)
+    }) {
         let mnemonic = op.mnemonic();
         let src0_bits = first as u8;
         let src1_bits = (first >> 8) as u8;
@@ -1993,7 +2049,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             len0.max(len1),
         ));
     }
-    if let Some(op) = ScalarBitTestOp::from_word(first) {
+    if let Some(op) = masked(first & 0xff80_0000 == 0xbf00_0000, || {
+        ScalarBitTestOp::from_word(first)
+    }) {
         let mnemonic = op.mnemonic();
         let src0_bits = first as u8;
         let src1_bits = (first >> 8) as u8;
@@ -2016,7 +2074,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             4,
         ));
     }
-    if let Some(op) = ScalarImmediateOp::from_word(first) {
+    if let Some(op) = masked(first & 0xf000_0000 == 0xb000_0000, || {
+        ScalarImmediateOp::from_word(first)
+    }) {
         // SOPK: SIMM16 in bits 0-15, SDST in bits 16-22; the word has no literal.
         let dst = ((first >> 16) & 0x7f) as u8;
         if dst > 105 {
@@ -2028,7 +2088,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let simm16 = first as u16;
         return Ok((Instruction::ScalarImmediate { op, dst, simm16 }, 4));
     }
-    if let Some(op) = ScalarImmediateCompareOp::from_word(first) {
+    if let Some(op) = masked(first & 0xf000_0000 == 0xb000_0000, || {
+        ScalarImmediateCompareOp::from_word(first)
+    }) {
         let src = ((first >> 16) & 0x7f) as u8;
         if src > 105 {
             return Err(unsupported(op.mnemonic(), "expected a normal SGPR operand"));
@@ -2093,7 +2155,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             4,
         ));
     }
-    if let Some(op) = SoppControlOp::from_word(first) {
+    if let Some(op) = masked(first & 0xff80_0000 == 0xbf80_0000, || {
+        SoppControlOp::from_word(first)
+    }) {
         let immediate = first as u16;
         if op
             .required_immediate()
@@ -2155,10 +2219,14 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             len0.max(len1),
         ));
     }
-    if let Some(op) = ScalarAluOp::from_word(first) {
+    if let Some(op) = masked(first & 0xc000_0000 == 0x8000_0000, || {
+        ScalarAluOp::from_word(first)
+    }) {
         return scalar_alu(op, first, bytes);
     }
-    if let Some(op) = VectorAluOp::from_word(first) {
+    if let Some(op) = masked(first & 0x8000_0000 == 0x0000_0000, || {
+        VectorAluOp::from_word(first)
+    }) {
         // VOP2: SRC0 in bits 0-8, VSRC1 in bits 9-16, VDST in bits 17-24.
         let dst = ((first >> 17) & 0xff) as u8;
         let src1 = ((first >> 9) & 0xff) as u8;
@@ -2168,7 +2236,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 OperandRule::Vop2Vgpr2
                     if matches!(first & 0x1ff, SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16) =>
                 {
-                    dpp_source(bytes, first & 0x1ff, op.assembly_name())?
+                    dpp_source(first, bytes, first & 0x1ff, op.assembly_name())?
                 }
                 // Without DPP, `vop2_vgpr2` admits only a direct VGPR (256-511).
                 // PHOENIX_FIRST_LIGHT_V13: mixed bitwise operands have integer semantics.
@@ -2239,7 +2307,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             len,
         ));
     }
-    if S_WAITCNT_VSCNT.matches(first) {
+    if first & 0xff80_0000 == 0xbb80_0000 && S_WAITCNT_VSCNT.matches(first) {
         return scalar_form(
             first,
             S_WAITCNT_VSCNT.byte_len(),

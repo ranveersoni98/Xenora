@@ -497,6 +497,10 @@ impl NativeCompute {
             };
             texture_descriptor.setStorageMode(MTLStorageMode::Shared);
             texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
+            // These targets are read back with `getBytes` below (CPU
+            // readback), so refuse the GPU-optimized layout: implicit
+            // optimization would only make that readback pay decompression.
+            texture_descriptor.setAllowGPUOptimizedContents(false);
             let textures = (0..target_count)
                 .map(|_| {
                     self.device
@@ -515,6 +519,10 @@ impl NativeCompute {
                 // SAFETY: target_count is bounded at four contiguous slots.
                 let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
                 attachment.setTexture(Some(texture));
+                // Clear (not DontCare) load: a single triangle does not
+                // provably cover every texel, and the clear color is part
+                // of this API's contract. Store (not DontCare): every
+                // target is read back with `getBytes` after completion.
                 attachment.setLoadAction(MTLLoadAction::Clear);
                 attachment.setClearColor(MTLClearColor {
                     red,
@@ -696,6 +704,8 @@ impl NativeCompute {
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
             let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             color.setTexture(Some(&texture));
+            // Clear+Store retained: the clear *is* this operation, and the
+            // result is read back with `getBytes` below.
             color.setLoadAction(MTLLoadAction::Clear);
             color.setStoreAction(MTLStoreAction::Store);
             let [red, green, blue, alpha] = rgba.map(f64::from);
@@ -796,16 +806,28 @@ impl NativeCompute {
                 MTLStorageMode::Shared,
                 MTLTextureUsage::RenderTarget,
             )?;
+            // Depth32Float depth is read back below by a compute dispatch,
+            // so it needs ShaderRead usage and a Store. Depth32FloatStencil8
+            // depth/stencil is never read back (this API returns `None` for
+            // it) and the texture is local to this call, so both its
+            // ShaderRead usage and its store are pass-local only.
+            let depth_read_back = depth_format == PreparedDepthFormat::Depth32Float;
+            let depth_usage = if depth_read_back {
+                MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead
+            } else {
+                MTLTextureUsage::RenderTarget
+            };
             let depth = self.new_target(
                 depth_format.metal(),
                 w,
                 h,
                 MTLStorageMode::Private,
-                MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
+                depth_usage,
             )?;
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
             let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             attachment.setTexture(Some(&color));
+            // Clear+Store retained: color is read back with `getBytes` below.
             attachment.setLoadAction(MTLLoadAction::Clear);
             attachment.setStoreAction(MTLStoreAction::Store);
             let [red, green, blue, alpha] = clear_color.map(f64::from);
@@ -815,17 +837,25 @@ impl NativeCompute {
                 blue,
                 alpha,
             });
+            // DontCare store for the stencil format skips the TBDR tile
+            // writeback of a texture nothing reads afterwards; the clear
+            // values still define the in-pass depth/stencil state.
+            let depth_store = if depth_read_back {
+                MTLStoreAction::Store
+            } else {
+                MTLStoreAction::DontCare
+            };
             let z = pass.depthAttachment();
             z.setTexture(Some(&depth));
             z.setLoadAction(MTLLoadAction::Clear);
             z.setClearDepth(f64::from(clear_depth));
-            z.setStoreAction(MTLStoreAction::Store);
+            z.setStoreAction(depth_store);
             if depth_format == PreparedDepthFormat::Depth32FloatStencil8 {
                 let stencil = pass.stencilAttachment();
                 stencil.setTexture(Some(&depth));
                 stencil.setLoadAction(MTLLoadAction::Clear);
                 stencil.setClearStencil(0);
-                stencil.setStoreAction(MTLStoreAction::Store);
+                stencil.setStoreAction(depth_store);
             }
             // Build all fallible buffers and depth states before beginning an encoder.
             let mut jobs = Vec::with_capacity(draws.len());

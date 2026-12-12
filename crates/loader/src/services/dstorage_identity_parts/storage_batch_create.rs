@@ -12,22 +12,63 @@
         input: usize,
         output: usize,
         zlib: bool,
+        // BCPack format number from options bits 1-4 (0: none).
+        bcpack: u8,
+        // Buffer size between a zlib stage and a following BCPack stage.
+        intermediate: usize,
         tag: u64,
     }
+
+    // Runs the decompression stages of a compressed transfer and returns
+    // the bytes produced (never more than `output`). Stage order follows
+    // the console: zlib inflation first, BCPack unpacking second, so a
+    // zlib+BCPack request inflates into an `intermediate`-sized buffer
+    // (a stream ending short of it keeps only the bytes written) and
+    // then unpacks those bytes. A lone zlib stream may likewise end
+    // short of `output`; the unwritten tail is left untouched.
+    fn decode_transfer_bytes(
+        input: &[u8],
+        output: usize,
+        zlib: bool,
+        bcpack: u8,
+        intermediate: usize,
+    ) -> Result<Vec<u8>, ()> {
+        if bcpack != 0 {
+            let inflated;
+            let stage_src: &[u8] = if zlib {
+                inflated = crate::zlib::decompress_zlib_at_most(input, intermediate)
+                    .map_err(|_| ())?;
+                &inflated
+            } else {
+                input
+            };
+            let mut decoded = vec![0u8; output];
+            decode_bcp(bcpack, stage_src, &mut decoded)?;
+            Ok(decoded)
+        } else if zlib {
+            crate::zlib::decompress_zlib_at_most(input, output).map_err(|_| ())
+        } else {
+            Err(())
+        }
+    }
+
     impl Transfer {
         fn cost(&self) -> usize { PENDING_REQUEST_BYTES }
         fn execute(&self, m: &mut GuestMemory, input: &mut Vec<u8>) -> Result<(), ()> {
-            m.validate_access(self.destination, self.output, "write")
-                .map_err(|_| ())?;
             reserve_input(input, self.input)?;
             match &self.source {
                 Source::Memory(ptr) => m.read_bytes(*ptr, input).map_err(|_| ())?,
                 Source::File(file, offset) => file.read_at(*offset, input).map_err(|_| ())?,
             }
             let decoded;
-            let bytes = if self.zlib {
-                decoded = crate::zlib::decompress_zlib_exact(input, self.output, MAX_COPY)
-                    .map_err(|_| ())?;
+            let bytes = if self.bcpack != 0 || self.zlib {
+                decoded = decode_transfer_bytes(
+                    input,
+                    self.output,
+                    self.zlib,
+                    self.bcpack,
+                    self.intermediate,
+                )?;
                 decoded.as_slice()
             } else {
                 input.as_slice()
@@ -36,8 +77,14 @@
         }
 
         fn write_output(&self, memory: &mut GuestMemory, bytes: &[u8]) -> Result<(), ()> {
-            if bytes.len() != self.output {
+            // Fewer bytes than `output` is a successful short transfer:
+            // the tail of the destination stays unwritten. More bytes
+            // than the destination holds is the only length failure.
+            if bytes.len() > self.output {
                 return Err(());
+            }
+            if bytes.is_empty() {
+                return Ok(());
             }
             memory
                 .validate_access(self.destination, bytes.len(), "write")

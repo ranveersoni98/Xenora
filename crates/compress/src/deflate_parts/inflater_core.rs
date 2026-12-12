@@ -135,6 +135,37 @@ impl Inflater {
         self.filled = (self.filled + 1).min(WINDOW);
     }
 
+    /// Append a whole slice to the output and the ring window in bulk.
+    /// `bytes` must not borrow `out` or `self.window`.
+    fn push_slice(&mut self, out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(bytes);
+        let first = bytes.len().min(WINDOW - self.window_at);
+        self.window[self.window_at..self.window_at + first].copy_from_slice(&bytes[..first]);
+        if bytes.len() > first {
+            self.window[..bytes.len() - first].copy_from_slice(&bytes[first..]);
+        }
+        self.window_at = (self.window_at + bytes.len()) & (WINDOW - 1);
+        self.filled = (self.filled + bytes.len()).min(WINDOW);
+    }
+
+    /// Append one back-reference match. The first `dist` bytes come from
+    /// the pre-existing window history (a ring segment of at most two
+    /// runs); any remainder repeats that pattern with period `dist`.
+    fn push_match(&mut self, out: &mut Vec<u8>, dist: usize, length: usize) {
+        let mut staged = [0u8; MAX_MATCH];
+        let start = (self.window_at + WINDOW - dist) & (WINDOW - 1);
+        let first = length.min(dist);
+        let segment = first.min(WINDOW - start);
+        staged[..segment].copy_from_slice(&self.window[start..start + segment]);
+        if first > segment {
+            staged[segment..first].copy_from_slice(&self.window[..first - segment]);
+        }
+        for index in first..length {
+            staged[index] = staged[index - dist];
+        }
+        self.push_slice(out, &staged[..length]);
+    }
+
     fn account(&mut self, count: usize) -> Step<()> {
         self.total_out += count as u64;
         self.member_out += count as u64;

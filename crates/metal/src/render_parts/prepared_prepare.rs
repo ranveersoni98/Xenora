@@ -38,9 +38,63 @@ fn apply_prepared_blend(
     }
 }
 
+/// Upper bound on memoized prepared render pipelines per device.
+///
+/// Apple documents pipeline-state creation as expensive enough that
+/// created states should be reused (`MTLDevice`: pipeline states store
+/// configurations "which can be expensive to create — so that you can
+/// reuse them"), and the synchronous creation API plus reflection can
+/// require significant memory (`Pipeline state creation`). The
+/// cross-run `MTLBinaryArchive` path in the compile below only reduces
+/// creation cost; an identical repeat prepare still pays archive
+/// lookup and creation. So `prepare_render_pipeline` memoizes by exact
+/// `PreparedPipelineKey` identity (full MSL text, both entries, color
+/// formats, depth format, sample count, and attachments with empty
+/// attachments normalized to defaults -- never a hash-only or
+/// source-normalized match) and returns the one shared
+/// `Arc<PreparedRenderPipeline>`.
+///
+/// The bound caps what retention costs: each entry keeps a full copy of
+/// its MSL (validated to at most 64 KiB) plus its driver pipeline
+/// state, so an unbounded map grows without limit on a run preparing
+/// tens of thousands of distinct pipelines. At the bound, inserting a
+/// new key first evicts one existing entry (see
+/// `evict_one_prepared_pipeline`); eviction is correctness-neutral --
+/// callers holding the evicted `Arc` keep their pipeline, and a later
+/// prepare of the evicted key simply recompiles it exactly.
+const MAX_CACHED_PREPARED_PIPELINES: usize = 512;
+
+/// Drop one entry from a full prepared-pipeline cache. Prefers an entry
+/// whose only strong reference is the cache itself (dropping it frees
+/// the pipeline state immediately); if every entry is also held by a
+/// caller, drops an arbitrary one (the caller keeps the pipeline alive
+/// through its own `Arc`). The caller holds the cache lock.
+fn evict_one_prepared_pipeline(
+    cache: &mut std::collections::HashMap<
+        PreparedPipelineKey,
+        std::sync::Arc<PreparedRenderPipeline>,
+    >,
+) {
+    let victim = cache
+        .iter()
+        .find(|(_, pipeline)| std::sync::Arc::strong_count(pipeline) == 1)
+        .map(|(key, _)| key.clone())
+        .or_else(|| cache.keys().next().cloned());
+    if let Some(victim) = victim {
+        cache.remove(&victim);
+    }
+}
+
 impl NativeCompute {
     /// Compile MSL, resolve entry points, build an `MTLRenderPipelineState` with
     /// reflection, and cache it by full pipeline state identity.
+    ///
+    /// An identical prepare (exact `PreparedPipelineKey` match) reuses
+    /// the cached pipeline state without recompiling MSL, searching
+    /// binary archives, or calling Metal creation; concurrent identical
+    /// prepares share one singleflight build. The cache is bounded by
+    /// [`MAX_CACHED_PREPARED_PIPELINES`]; a miss past the bound evicts
+    /// one entry rather than growing it.
     pub fn prepare_render_pipeline(
         &self,
         desc: &PreparedPipelineDesc,
@@ -57,17 +111,9 @@ impl NativeCompute {
                 "attachment blend state count must match color format count",
             ));
         }
-        if desc.sample_count == 0
-            || !self
-                .device
-                .supportsTextureSampleCount(desc.sample_count as usize)
-        {
-            return Err(MetalError::new(
-                "prepare_render_pipeline",
-                format!("unsupported sample count {}", desc.sample_count),
-            ));
-        }
         let entries_ref = [desc.entries[0].as_str(), desc.entries[1].as_str()];
+        // Cheap length/entry validation runs before the key clone below
+        // so an oversized source is rejected without copying it.
         validate_source(&desc.msl, &entries_ref)?;
 
         let key = PreparedPipelineKey {
@@ -93,6 +139,21 @@ impl NativeCompute {
             }
         }
 
+        // Cache miss: only now pay the device sample-count query. A hit
+        // above implies this exact sample count was supported when its
+        // pipeline was built on this same device, so re-querying it
+        // could only repeat the same answer.
+        if desc.sample_count == 0
+            || !self
+                .device
+                .supportsTextureSampleCount(desc.sample_count as usize)
+        {
+            return Err(MetalError::new(
+                "prepare_render_pipeline",
+                format!("unsupported sample count {}", desc.sample_count),
+            ));
+        }
+
         // Singleflight cache misses on this key: one leader builds the
         // pipeline (holding no cache lock) and inserts it into
         // `render_pipelines` before publishing, so followers share that one
@@ -101,7 +162,29 @@ impl NativeCompute {
         let (prepared_arc, _leader) = super::singleflight(
             &self.render_pipeline_in_flight,
             key.clone(),
-            || -> Result<std::sync::Arc<PreparedRenderPipeline>, MetalError> {
+            move || -> Result<std::sync::Arc<PreparedRenderPipeline>, MetalError> {
+                // Re-check the cache before compiling: a caller that
+                // missed the fast path above can register as leader
+                // after a concurrent build for this key already
+                // inserted its pipeline and left the in-flight registry,
+                // and must reuse that build instead of compiling a
+                // duplicate and discarding it.
+                {
+                    let cache = self
+                        .render_pipelines
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(hit) = cache.get(&key) {
+                        return Ok(std::sync::Arc::clone(hit));
+                    }
+                }
+                // Instruments interval for this leader build (see
+                // `crate::archive::SignpostInterval`): spans MSL compile,
+                // descriptor setup, pipeline creation, and reflection
+                // collection, and is dropped on every exit path below.
+                // Leaders for different keys build in parallel, so the
+                // interval id is generated, not exclusive.
+                let _signpost = crate::archive::SignpostInterval::begin(c"pipeline_compile");
                 let prepared =
                     autoreleasepool(|_| -> Result<PreparedRenderPipeline, MetalError> {
                         let options = compile_options()?;
@@ -298,10 +381,23 @@ impl NativeCompute {
                     .render_pipelines
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let entry = cache
-                    .entry(key.clone())
-                    .or_insert_with(|| std::sync::Arc::clone(&arc));
-                Ok(std::sync::Arc::clone(entry))
+                // Bounded insertion, atomic under this one lock hold:
+                // reuse a racing build if one landed, otherwise evict
+                // one entry when full (the key being inserted is
+                // absent, checked just above, so eviction cannot drop
+                // it), then insert. `key` moves into the cache for the
+                // vacant entry; the returned `Arc` is cloned either
+                // way, so followers and this caller share the one
+                // built pipeline state.
+                if let Some(hit) = cache.get(&key) {
+                    return Ok(std::sync::Arc::clone(hit));
+                }
+                if cache.len() >= MAX_CACHED_PREPARED_PIPELINES {
+                    evict_one_prepared_pipeline(&mut cache);
+                }
+                Ok(std::sync::Arc::clone(
+                    cache.entry(key).or_insert(arc),
+                ))
             },
             super::SingleflightPoison::Recover,
         )?;

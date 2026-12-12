@@ -2,10 +2,11 @@
 
 //! Shared graphics adapters for hosted PE workers.
 
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::frame_profile::MetalRenderProfile;
@@ -856,15 +857,22 @@ fn install_metal_backend(
             .map_err(backend_error)
         })
     });
+    // One content-addressed sampled-texture cache per hosted session,
+    // shared by every renderer below that binds sampled RGBA8 textures
+    // on this device (see `cached_sampled_rgba8_texture`).
+    let sampled_texture_cache = new_sampled_texture_cache();
     let sampled_gpu = Arc::clone(&gpu);
     let sampled_profile = profile.clone();
+    let sampled_cache = Arc::clone(&sampled_texture_cache);
     graphics.set_metal_textured_backend(move |draw| {
         profile_draw(sampled_profile.as_deref(), |_| {
-            render_sampled(&sampled_gpu, &sampled_msl, draw).map(|pixels| (pixels, None))
+            render_sampled(&sampled_gpu, &sampled_msl, draw, &sampled_cache)
+                .map(|pixels| (pixels, None))
         })
     });
     let rdna2_gpu = Arc::clone(&gpu);
     let rdna2_profile = profile;
+    let rdna2_cache = Arc::clone(&sampled_texture_cache);
     graphics.set_rdna2_pipeline_backend(
         |vs, ps| {
             let compiled = compile_graphics(Architecture::Gfx1030, vs, ps)
@@ -889,7 +897,8 @@ fn install_metal_backend(
                         texture,
                         sampler,
                     };
-                    render_sampled(&rdna2_gpu, draw.msl, &sampled).map(|pixels| (pixels, None))
+                    render_sampled(&rdna2_gpu, draw.msl, &sampled, &rdna2_cache)
+                        .map(|pixels| (pixels, None))
                 } else {
                     let colors = &[[0.0; 4]; 3];
                     let extent = [draw.viewport.0, draw.viewport.1];
@@ -931,6 +940,7 @@ fn install_metal_backend(
     });
     let abi_compile_gpu = Arc::clone(&gpu);
     let abi_gpu = Arc::clone(&gpu);
+    let abi_texture_cache = Arc::clone(&sampled_texture_cache);
     graphics.set_rdna2_abi_pipeline_backend(
         move |vs, ps, abi| {
             let compiled = compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
@@ -1018,16 +1028,21 @@ fn install_metal_backend(
                     sampler_desc.border_color = border_color(&samp)?;
                     let sampler =
                         MetalSampler::new(abi_gpu.device(), sampler_desc).map_err(backend_error)?;
-                    let desc = Rgba8TextureDesc::new(tex.width as usize, tex.height as usize, 1)
-                        .map_err(backend_error)?;
-                    let level = Rgba8MipLevel::new_packed(
-                        0,
-                        tex.width as usize,
-                        tex.height as usize,
-                        upload_bytes,
-                    );
-                    let texture = MetalRgba8Texture::upload(abi_gpu.device(), desc, &[level])
-                        .map_err(backend_error)?;
+                    let key = sampled_texture_key(tex.format, tex.width, tex.height, tex.bytes)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let texture = cached_sampled_rgba8_texture(&abi_texture_cache, key, || {
+                        let desc =
+                            Rgba8TextureDesc::new(tex.width as usize, tex.height as usize, 1)
+                                .map_err(backend_error)?;
+                        let level = Rgba8MipLevel::new_packed(
+                            0,
+                            tex.width as usize,
+                            tex.height as usize,
+                            upload_bytes,
+                        );
+                        MetalRgba8Texture::upload(abi_gpu.device(), desc, &[level])
+                            .map_err(backend_error)
+                    })?;
                     Some((texture, sampler))
                 } else {
                     None
@@ -1043,7 +1058,7 @@ fn install_metal_backend(
                         [draw.viewport.0, draw.viewport.1],
                         draw.clear_color,
                         draw.initial_pixels,
-                        uploaded.as_ref().map(|(t, s)| (t, s)),
+                        uploaded.as_ref().map(|(t, s)| (&**t, s)),
                     )
                     .map_err(backend_error)?;
                 phoenix_v39_exact_pixels(pixels, expected)
@@ -1075,6 +1090,7 @@ fn install_metal_backend(
     // attachment formats and separately bound VS/PS streams.
     let v44_compile_gpu = Arc::clone(&gpu);
     let v44_render_gpu = Arc::clone(&gpu);
+    let v44_texture_cache = Arc::clone(&sampled_texture_cache);
     // CompiledShader is not Clone, so hits share an Arc; the Metal prepare
     // below still runs per call (its own cache dedups prepared pipelines).
     let v44_compile_cache: Arc<
@@ -1129,9 +1145,13 @@ fn install_metal_backend(
                 TextureFormat::Rgba16Float=>{expanded=xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);expanded.as_slice()},
                 _=>return Err(GraphicsError::Unsupported("V46 sampled format")),
             };
-            let desc=Rgba8TextureDesc::new(tex.width as usize,tex.height as usize,1).map_err(backend_error)?;
-            let level=Rgba8MipLevel::new_packed(0,tex.width as usize,tex.height as usize,bytes);
-            uploaded.push((tex.slot,MetalRgba8Texture::upload(v44_render_gpu.device(),desc,&[level]).map_err(backend_error)?));
+            let key=sampled_texture_key(tex.format,tex.width,tex.height,tex.bytes).ok_or(GraphicsError::InvalidDescriptor)?;
+            let texture=cached_sampled_rgba8_texture(&v44_texture_cache,key,||{
+                let desc=Rgba8TextureDesc::new(tex.width as usize,tex.height as usize,1).map_err(backend_error)?;
+                let level=Rgba8MipLevel::new_packed(0,tex.width as usize,tex.height as usize,bytes);
+                MetalRgba8Texture::upload(v44_render_gpu.device(),desc,&[level]).map_err(backend_error)
+            })?;
+            uploaded.push((tex.slot,texture));
         }
         let mut native_samplers=Vec::new();
         for item in draw.samplers {
@@ -1146,7 +1166,7 @@ fn install_metal_backend(
             desc.address_u=address(s.address_u)?;desc.address_v=address(s.address_v)?;desc.border_color=border_color(s)?;
             native_samplers.push((item.slot,MetalSampler::new(v44_render_gpu.device(),desc).map_err(backend_error)?));
         }
-        let textures:Vec<_>=uploaded.iter().map(|(slot,texture)|xenora_metal::MetalTextureBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,texture}).collect();
+        let textures:Vec<_>=uploaded.iter().map(|(slot,texture)|xenora_metal::MetalTextureBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,texture:&**texture}).collect();
         let samplers:Vec<_>=native_samplers.iter().map(|(slot,sampler)|xenora_metal::MetalSamplerBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,sampler}).collect();
         let attachments: Vec<_> = std::iter::once(draw.initial)
             .chain(draw.additional.iter().copied().map(Some))
@@ -1176,13 +1196,18 @@ fn install_metal_backend(
                 v36::VERTEX_ENTRY,
                 v36::PIXEL_ENTRY,
             );
-            desc.color_formats = attachments.iter().map(|&(format, _)| {
-                xenora_metal::PreparedRenderTargetFormat::from_dxgi(format)
-                    .ok_or(GraphicsError::InvalidDescriptor)
-            }).collect::<Result<_, _>>()?;
+            desc.color_formats = attachments
+                .iter()
+                .map(|&(format, _)| {
+                    xenora_metal::PreparedRenderTargetFormat::from_dxgi(format)
+                        .ok_or(GraphicsError::InvalidDescriptor)
+                })
+                .collect::<Result<_, _>>()?;
             desc.depth_format = xenora_metal::PreparedDepthFormat::from_dxgi(depth_format)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
-            desc.attachments = attachments.iter().map(|&(_, blend)| phoenix_v371_native_blend(blend))
+            desc.attachments = attachments
+                .iter()
+                .map(|&(_, blend)| phoenix_v371_native_blend(blend))
                 .collect::<Result<_, _>>()?;
             let prepared = v36_compile_gpu
                 .prepare_render_pipeline(&desc)
@@ -1216,14 +1241,31 @@ fn install_metal_backend(
                 let attachments: Vec<_> = std::iter::once(draw.initial_pixels)
                     .chain(draw.additional.iter().copied().map(Some))
                     .map(|initial| xenora_metal::PreparedColorAttachment {
-                        clear: draw.clear_color, initial, retained: None,
-                    }).collect();
-                let outputs = v36_render_gpu.render_with_prepared_color_targets(
-                    prepared, &[MetalBufferStream { slot: 0, bytes: draw.root_packet }], &[],
-                    draw.indices.map(|i| (i, draw.vertex_count)), draw.vertex_count, 1,
-                    [draw.viewport.0, draw.viewport.1], &attachments, &[], &[],
-                    Some(xenora_shader::phoenix_v36_graphics::FAULT_SLOT), None, None,
-                ).map_err(backend_error)?;
+                        clear: draw.clear_color,
+                        initial,
+                        retained: None,
+                    })
+                    .collect();
+                let outputs = v36_render_gpu
+                    .render_with_prepared_color_targets(
+                        prepared,
+                        &[MetalBufferStream {
+                            slot: 0,
+                            bytes: draw.root_packet,
+                        }],
+                        &[],
+                        draw.indices.map(|i| (i, draw.vertex_count)),
+                        draw.vertex_count,
+                        1,
+                        [draw.viewport.0, draw.viewport.1],
+                        &attachments,
+                        &[],
+                        &[],
+                        Some(xenora_shader::phoenix_v36_graphics::FAULT_SLOT),
+                        None,
+                        None,
+                    )
+                    .map_err(backend_error)?;
                 return Ok(outputs);
             }
             if let Some(target_token) = draw.retained_target {
@@ -1368,7 +1410,7 @@ fn install_metal_backend(
                     draw.blend_factor,
                 )
                 .map(|pixels| vec![pixels])
-                    .map_err(backend_error)
+                .map_err(backend_error)
         },
     );
     let v366_clear_gpu = Arc::clone(&gpu);
@@ -1524,11 +1566,200 @@ fn profile_draw(
     Ok(pixels)
 }
 
+/// Content-addressed cache for sampled RGBA8 textures.
+///
+/// The guest draws above hand this module only texel bytes (see
+/// `TextureView` in xenora-loader: no resource ID or generation), so the
+/// only identity a repeated draw can be recognised by is its content.
+/// Every draw re-hashes the current source bytes, which is what makes
+/// the cache safe for CPU-written textures (movie planes and the like):
+/// a frame whose bytes changed hashes differently, misses, and is
+/// uploaded afresh exactly as before this cache existed; a frame whose
+/// bytes are unchanged hits and skips the allocation and the
+/// `replaceRegion` copy entirely.
+///
+/// On a miss the upload allocates a *new* texture rather than rewriting
+/// the cached one with `replaceRegion`. Apple's docs put coherence for
+/// Shared-storage textures on the caller ("ensure that all changes you
+/// schedule … complete before accessing that resource on the other
+/// processor", MTLStorageMode.shared), and a cached texture may still
+/// be sampled by an in-flight draw; never mutating a cached texture
+/// keeps the previous per-draw aliasing semantics intact. The cost of
+/// a miss is the same upload the code always paid.
+///
+/// Bounded FIFO (hits refresh position): at most
+/// `SAMPLED_TEXTURE_CACHE_MAX_ENTRIES` textures and
+/// `SAMPLED_TEXTURE_CACHE_MAX_BYTES` of RGBA8 texels are retained; a
+/// single texture larger than the byte budget is never cached.
+/// `XENORA_TEXTURE_CACHE=0` disables the cache (every draw uploads,
+/// byte for byte the pre-cache behaviour).
+const SAMPLED_TEXTURE_CACHE_MAX_ENTRIES: usize = 512;
+const SAMPLED_TEXTURE_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SampledTextureKey {
+    hash_lo: u64,
+    hash_hi: u64,
+    width: u32,
+    height: u32,
+    /// Codes the three source formats the RGBA8 renderers accept.
+    format_code: u8,
+}
+
+#[derive(Default)]
+struct SampledTextureCache {
+    textures: HashMap<SampledTextureKey, Arc<MetalRgba8Texture>>,
+    /// Insertion order, refreshed on hit; the front is evicted first.
+    order: VecDeque<SampledTextureKey>,
+    /// Retained RGBA8 texel bytes (`width * height * 4` per entry).
+    bytes: usize,
+}
+
+// SAFETY: every access to the cache is serialized by its `Mutex`. A
+// texture is published into the cache only after its upload completed
+// on the uploading thread, and a cached texture is never rewritten
+// afterwards (`replaceRegion` runs only on a freshly allocated texture
+// before publication), so sharing a cached texture between draw
+// threads only ever reads immutable contents. The `objc2` MTLTexture
+// trait object carries no Send/Sync markers; Metal textures may be
+// shared between encoders.
+unsafe impl Send for SampledTextureCache {}
+
+type SampledTextureCacheHandle = Arc<Mutex<SampledTextureCache>>;
+
+fn new_sampled_texture_cache() -> SampledTextureCacheHandle {
+    Arc::new(Mutex::new(SampledTextureCache::default()))
+}
+
+fn sampled_texture_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XENORA_TEXTURE_CACHE").as_deref() != Ok("0"))
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11ae);
+    value ^ (value >> 31)
+}
+
+/// Two independent 64-bit mixes over the byte stream (8-byte words plus
+/// the tail), seeded with the length. Deliberately not cryptographic:
+/// it only has to tell "this frame's bytes differ" from "they do not"
+/// for textures the guest itself supplied.
+fn sampled_texture_content_hash(bytes: &[u8]) -> (u64, u64) {
+    let len = bytes.len() as u64;
+    let mut lo = 0xcbf2_9ce4_8422_2325 ^ len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut hi = 0x8422_2325_cbf2_9ce4 ^ len.rotate_left(31);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        lo = (lo ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        hi = hi
+            .wrapping_add(word.rotate_left(23))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hi ^= hi >> 29;
+    }
+    for &byte in chunks.remainder() {
+        let word = u64::from(byte);
+        lo = (lo ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        hi = hi
+            .wrapping_add(word.rotate_left(17))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    (splitmix64(lo), splitmix64(hi ^ lo.rotate_left(27)))
+}
+
+/// Cache key for one sampled texture, or `None` for a format the RGBA8
+/// renderers do not accept (callers reject those before reaching here).
+fn sampled_texture_key(
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    source_bytes: &[u8],
+) -> Option<SampledTextureKey> {
+    let format_code = match format {
+        TextureFormat::Rgba8Unorm => 0,
+        TextureFormat::R8Unorm => 1,
+        TextureFormat::Rgba16Float => 2,
+        _ => return None,
+    };
+    let (hash_lo, hash_hi) = sampled_texture_content_hash(source_bytes);
+    Some(SampledTextureKey {
+        hash_lo,
+        hash_hi,
+        width,
+        height,
+        format_code,
+    })
+}
+
+fn sampled_texture_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+}
+
+/// Return the texture for `key`, uploading via `upload` on a miss (or
+/// unconditionally when the cache is disabled). The upload runs
+/// outside the cache lock so concurrent draws are not serialised on
+/// Metal work; if a peer inserted the same content first, its texture
+/// wins and the duplicate upload is dropped.
+fn cached_sampled_rgba8_texture(
+    cache: &SampledTextureCacheHandle,
+    key: SampledTextureKey,
+    upload: impl FnOnce() -> Result<MetalRgba8Texture, GraphicsError>,
+) -> Result<Arc<MetalRgba8Texture>, GraphicsError> {
+    let enabled = sampled_texture_cache_enabled();
+    if enabled {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let hit = guard.textures.get(&key).map(Arc::clone);
+        if let Some(texture) = hit {
+            if let Some(position) = guard.order.iter().position(|&queued| queued == key)
+                && let Some(queued) = guard.order.remove(position)
+            {
+                guard.order.push_back(queued);
+            }
+            return Ok(texture);
+        }
+    }
+    let texture = Arc::new(upload()?);
+    if !enabled {
+        return Ok(texture);
+    }
+    let Some(bytes) = sampled_texture_bytes(key.width, key.height) else {
+        return Ok(texture);
+    };
+    if bytes > SAMPLED_TEXTURE_CACHE_MAX_BYTES {
+        return Ok(texture);
+    }
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = guard.textures.get(&key) {
+        return Ok(Arc::clone(existing));
+    }
+    while guard.bytes + bytes > SAMPLED_TEXTURE_CACHE_MAX_BYTES
+        || guard.textures.len() >= SAMPLED_TEXTURE_CACHE_MAX_ENTRIES
+    {
+        let Some(evict) = guard.order.pop_front() else {
+            break;
+        };
+        if guard.textures.remove(&evict).is_some()
+            && let Some(evicted_bytes) = sampled_texture_bytes(evict.width, evict.height)
+        {
+            guard.bytes = guard.bytes.saturating_sub(evicted_bytes);
+        }
+    }
+    guard.textures.insert(key, Arc::clone(&texture));
+    guard.order.push_back(key);
+    guard.bytes += bytes;
+    Ok(texture)
+}
+
 /// Submit one guest textured draw through the production Metal device.
 fn render_sampled(
     gpu: &NativeCompute,
     msl: &str,
     draw: &TexturedDraw<'_>,
+    texture_cache: &SampledTextureCacheHandle,
 ) -> Result<Vec<u8>, GraphicsError> {
     let address = |mode| match mode {
         D3D12_TEXTURE_ADDRESS_MODE_CLAMP => Ok(AddressMode::ClampToEdge),
@@ -1581,10 +1812,18 @@ fn render_sampled(
             } else {
                 draw.texture.bytes
             };
-            let desc = Rgba8TextureDesc::new(width, height, 1).map_err(backend_error)?;
-            let level = Rgba8MipLevel::new_packed(0, width, height, bytes);
-            let texture =
-                MetalRgba8Texture::upload(gpu.device(), desc, &[level]).map_err(backend_error)?;
+            let key = sampled_texture_key(
+                draw.texture.format,
+                draw.texture.width,
+                draw.texture.height,
+                draw.texture.bytes,
+            )
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+            let texture = cached_sampled_rgba8_texture(texture_cache, key, || {
+                let desc = Rgba8TextureDesc::new(width, height, 1).map_err(backend_error)?;
+                let level = Rgba8MipLevel::new_packed(0, width, height, bytes);
+                MetalRgba8Texture::upload(gpu.device(), desc, &[level]).map_err(backend_error)
+            })?;
             gpu.render_rgba8_sampled(
                 msl,
                 entries,
@@ -1592,7 +1831,7 @@ fn render_sampled(
                 &draw.texcoords,
                 extent,
                 draw.clear_color,
-                Some((&texture, &sampler)),
+                Some((&*texture, &sampler)),
             )
             .map_err(backend_error)
         }
@@ -1854,6 +2093,49 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
         present_route(false, false, None, frame),
         PresentRoute::HeadlessVerify
     );
+}
+
+#[cfg(test)]
+#[test]
+fn sampled_texture_key_matches_only_identical_content() {
+    let frame_a = [1u8, 2, 3, 255, 5, 6, 7, 255];
+    let format = TextureFormat::Rgba8Unorm;
+    let key = sampled_texture_key(format, 2, 1, &frame_a).unwrap();
+
+    // Same bytes again (a repeated draw of an unchanged texture): the
+    // same key, so the cached texture is reused and nothing uploads.
+    assert_eq!(sampled_texture_key(format, 2, 1, &frame_a), Some(key));
+    assert_eq!(
+        sampled_texture_content_hash(&frame_a),
+        sampled_texture_content_hash(&frame_a)
+    );
+
+    // A CPU-written next frame (movie-plane style) differs in one byte:
+    // a different key, so the draw uploads fresh bytes instead of
+    // sampling the stale cached texture.
+    let mut frame_b = frame_a;
+    frame_b[4] = 9;
+    assert_ne!(sampled_texture_key(format, 2, 1, &frame_b), Some(key));
+
+    // Extent and format are part of the identity even for equal bytes.
+    assert_ne!(sampled_texture_key(format, 1, 2, &frame_a), Some(key));
+    assert_ne!(
+        sampled_texture_key(TextureFormat::R8Unorm, 2, 1, &frame_a),
+        Some(key)
+    );
+
+    // Hashing is length-sensitive in the tail path too, and formats
+    // the RGBA8 renderers reject never produce a cache key.
+    assert_ne!(
+        sampled_texture_content_hash(&frame_a),
+        sampled_texture_content_hash(&frame_a[..7])
+    );
+    assert_eq!(
+        sampled_texture_key(TextureFormat::Bc1Unorm, 2, 1, &frame_a),
+        None
+    );
+    assert_eq!(sampled_texture_bytes(0, 4), Some(0));
+    assert_eq!(sampled_texture_bytes(u32::MAX, 2), None);
 }
 
 // PHOENIX_V40_WAVE_RUNNER
@@ -2185,6 +2467,7 @@ mod sampler_tests {
     fn hosted_sampler_honours_address_modes_on_both_axes() {
         let gpu = NativeCompute::new().expect("native Metal device");
         let msl = compile_sampled_shader().expect("translated shader");
+        let texture_cache = new_sampled_texture_cache();
         let rgba = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
         for vertical in [false, true] {
             for (mode, coordinate, expected) in [
@@ -2223,7 +2506,7 @@ mod sampler_tests {
                     sampler: guest_sampler,
                 };
                 assert_eq!(
-                    render_sampled(&gpu, &msl, &draw).unwrap(),
+                    render_sampled(&gpu, &msl, &draw, &texture_cache).unwrap(),
                     [expected, 0, 0, 255],
                     "mode {mode}, vertical {vertical}"
                 );
@@ -2238,6 +2521,7 @@ mod sampler_tests {
     fn hosted_sampler_reads_each_border_colour_outside_the_texture() {
         let gpu = NativeCompute::new().expect("native Metal device");
         let msl = compile_sampled_shader().expect("translated shader");
+        let texture_cache = new_sampled_texture_cache();
         let rgba = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
         for vertical in [false, true] {
             for (colour, outside) in [
@@ -2276,7 +2560,7 @@ mod sampler_tests {
                         sampler: guest_sampler,
                     };
                     assert_eq!(
-                        render_sampled(&gpu, &msl, &draw).unwrap(),
+                        render_sampled(&gpu, &msl, &draw, &texture_cache).unwrap(),
                         expected,
                         "{colour:?} at {coordinate}, vertical {vertical}"
                     );

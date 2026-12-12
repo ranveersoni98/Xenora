@@ -8,8 +8,9 @@
 //! forms agree across them.
 
 use crate::x86_table::{
-    FIXED_RM_ALTERNATES, FORMS, GROUPS, ONE_BYTE, Op, THREE_BYTE_3A_66, THREE_BYTE_38_66,
-    THREE_BYTE_38_F2, THREE_BYTE_38_NP, TWO_BYTE, TWO_BYTE_66, TWO_BYTE_F2, TWO_BYTE_F3, VEX_FORMS,
+    FIXED_RM_ALTERNATES, FORMS, GROUPS, ONE_BYTE, ONE_BYTE_F3, Op, THREE_BYTE_3A_66,
+    THREE_BYTE_38_66, THREE_BYTE_38_F2, THREE_BYTE_38_NP, TWO_BYTE, TWO_BYTE_66, TWO_BYTE_F2,
+    TWO_BYTE_F3, VEX_FORMS,
 };
 
 /// Architectural x86-64 instruction length limit, in bytes.
@@ -686,7 +687,11 @@ pub fn decode<E>(
         if (repne && !compares) || (rep && opcode != 0x90 && !string) {
             return Err(DecodeError::Unsupported(if rep { 0xF3 } else { 0xF2 }));
         }
-        &ONE_BYTE
+        if rep && opcode == 0x90 {
+            &ONE_BYTE_F3
+        } else {
+            &ONE_BYTE
+        }
     } else if rep {
         &TWO_BYTE_F3
     } else if repne {
@@ -743,8 +748,11 @@ pub fn decode<E>(
         modrm = cursor.u8()?;
     }
 
-    // PHOENIX_V25_CLZERO: bounded unprefixed and 67H address-size forms.
-    if form.op == Op::Clzero
+    // Only MONITORX and CLZERO use the implicit address in RAX/EAX.
+    if matches!(form.op, Op::Mwaitx | Op::Rdpru) && cursor.len != 3 {
+        return Err(DecodeError::Unsupported(opcode));
+    }
+    if matches!(form.op, Op::Clzero | Op::Monitorx)
         && (any_rex
             || segment.is_some()
             || lock
@@ -764,8 +772,8 @@ pub fn decode<E>(
         OperandSize::Variable if operand_size => 2,
         OperandSize::Wide | OperandSize::Variable => 4,
     };
-    let takes_operand_size =
-        matches!(form.size, OperandSize::Byte | OperandSize::Variable) || form.op == Op::Nop;
+    let takes_operand_size = matches!(form.size, OperandSize::Byte | OperandSize::Variable)
+        || matches!(form.op, Op::Nop | Op::Pause);
     // REX.W takes precedence over 0x66 wherever the size is selectable.
     let overridden = rex_w && form.size == OperandSize::Wide;
     if operand_size && !takes_operand_size && !overridden {
